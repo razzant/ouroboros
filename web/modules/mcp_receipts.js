@@ -3,6 +3,7 @@
  *  one never comes back to it, not even as an earlier request. An answer's words stand while what they rest on is what the
  *  page shows; after that only its fact stays, without its advice. What the owner left in Sign-in options, its fold and a
  *  typed client ID, crosses a redraw here too. Nothing here sends a request. */
+import { fmt } from './i18n.js';
 import { setResult } from './ui_primitives.js';
 import { returnAddressHtml } from './mcp_recovery.js';
 
@@ -98,6 +99,9 @@ export function hushLine(lines, kind) {
     if (lines[kind]) lines[kind] = { press: lines[kind].press };
 }
 
+// A fact said again under a connection it no longer describes: it may name a server or quote one, so its own words are said first.
+const earlierWords = (text) => fmt('Earlier request: {text}', { text: { own: text } });
+
 /** What a line says now, or null. `rests(said)`: whether the page still holds what the press was made for (`same`), and
  *  whether its words stand there (`stands`). Words once reduced to their fact stay so: old advice never returns. */
 export function readLine(lines, kind, rests) {
@@ -112,7 +116,7 @@ export function readLine(lines, kind, rests) {
     const [text, tone, details] = said.fact;
     const { press, asked, fact, at, open } = said;
     lines[kind] = same ? { press, asked, fact, at, open, basis: null, text, tone, details }
-        : { press, asked: null, fact, open, text: `Earlier request: ${text}`, tone: 'warn', details };
+        : { press, asked: null, fact, open, text: earlierWords(text), tone: 'warn', details };
     return lines[kind];
 }
 
@@ -127,7 +131,7 @@ export function paintReceipt(node, said) {
     const previous = shown.get(node);
     if (previous ? previous.said === said && previous.earlier === earlier : !said) return;
     shown.set(node, { said, earlier });
-    setResult(node, earlier ? { text: `Earlier request: ${said.fact[0]}`, tone: 'warn', details: said.fact[2] } : said || {});
+    setResult(node, earlier ? { text: earlierWords(said.fact[0]), tone: 'warn', details: said.fact[2] } : said || {});
     if (said || node.hasAttribute('data-mcp-quiet')) node.hidden = !said;
     const details = said?.details ? node.querySelector('details') : null;
     if (!details) return;

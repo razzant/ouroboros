@@ -148,8 +148,6 @@ class ZaiStreamBatches:
 
 def private_batch_diagnostic(error):
     """Closed words for an interrupted tool reply; its vendor diagnostics remain private."""
-    from ouroboros.transport_custody import transport_exception_cause
-
     seen = set()
     while isinstance(error, BaseException) and id(error) not in seen:
         seen.add(id(error))
@@ -157,7 +155,7 @@ def private_batch_diagnostic(error):
             return str(error)  # The rejection carries only the host's finish label.
         if getattr(error, "private_batch", False) is True:
             return getattr(error, "display_message", "") or "The direct Z.ai tool response was interrupted."
-        error = transport_exception_cause(error)
+        error = error.__cause__
     return ""
 
 
@@ -214,8 +212,6 @@ def interrupted_stream_bill(reports, terminal_count, routing):
 
 def interrupted_batch_end(error, attempt_id):
     """True/False for a typed direct rejection, None if the chain carries no such rejection."""
-    from ouroboros.transport_custody import transport_exception_cause
-
     seen, interrupted = set(), False
     while isinstance(error, BaseException) and id(error) not in seen:
         seen.add(id(error))
@@ -229,7 +225,7 @@ def interrupted_batch_end(error, attempt_id):
             return bool(getattr(error, "adapter_typed_body", False) and getattr(error, "response_body_error", False)
                         and (receipt := chat_usage_receipt(error)) and receipt.attempt_id == attempt_id
                         and receipt.tiers.provider == "zai")
-        error = transport_exception_cause(error)
+        error = error.__cause__
     return None
 
 

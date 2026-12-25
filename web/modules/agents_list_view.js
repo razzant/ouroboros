@@ -10,6 +10,7 @@ import { comparisonRow } from './agent_computer_field.js';
 import { observeLayout } from './capsule.js';
 import { harnessIdentityMarkup, identityPartsHtml, META_PART_SEPARATOR } from './harness_presentation.js';
 import { fmt } from './i18n.js';
+import { madeOf } from './i18n_phrases.js';
 import { DEFAULT_API_PROVIDER, connectionParts, routeModelFields } from './route_editor_primitives.js';
 import { outcomeLine, setButtonBusy } from './settings_controls.js';
 import { isRestoringFocus } from './scroll_fade.js';
@@ -92,7 +93,29 @@ export function listHeadFacts(row, state, name, view = 'agents') {
 
 export function renderListFactsHtml({ readProblem = '', diagnostics = '' } = {}) {
     return `<div class="available-subagents-source" data-subagents-read-problem ${readProblem ? '' : 'hidden'}>${escapeHtml(readProblem)}</div>
-            <div data-subagents-diagnostics class="available-subagents-diagnostics" ${diagnostics ? '' : 'hidden'}>${escapeHtml(diagnostics)}</div>`;
+            <div data-subagents-diagnostics class="available-subagents-diagnostics" data-i18n-authored ${diagnostics ? '' : 'hidden'}>${escapeHtml(diagnostics)}</div>`;
+}
+
+/**
+ * A sentence that numbers setup's cards ("Subagents 2 and 3 are copies …"), said with the agents' own names
+ * (`nameOf(number)`; setup keeps its numbers). The names, what the sentence quotes and its other numbers are values of
+ * one template, so the translation memory is asked for the sentence and never for a name. A sentence that names no card
+ * and quotes nothing comes back as it is, and so does a phrase already said.
+ */
+export function namedSentence(text, nameOf = null) {
+    if (madeOf(text)) return text;
+    const values = {};
+    const slot = (kind, value) => {
+        const key = `${kind}${Object.keys(values).length + 1}`;
+        values[key] = value;
+        return `{${key}}`;
+    };
+    const template = String(text || '').replace(/Subagents? (\d+(?:(?:, | and )\d+)*)|“([^”]*)”|\d+/g, (part, cards, quoted) => {
+        if (quoted !== undefined) return `“${slot('quoted', quoted)}”`;
+        if (!cards) return slot('n', part);
+        return nameOf ? cards.replace(/\d+/g, (card) => slot('agent', nameOf(Number(card)))) : part.replace(/\d+/g, (card) => slot('n', card));
+    });
+    return /\{(?:agent|quoted)/.test(template) ? fmt(template, values) : String(text || '');
 }
 
 export function renderListAboveHtml(above = {}) {
@@ -149,7 +172,7 @@ function listHeadHtml(item) {
             <button type="button" class="settings-head-open ui-hit-area" data-subagent-field="open">
                 ${words}
             </button>
-            <div class="ui-row-actions">${view === 'reviewers' ? doorSignHtml() : toggleHtml('enabled', `Available: ${facts.name}`, item.enabled, true)}</div></div>`;
+            <div class="ui-row-actions">${view === 'reviewers' ? doorSignHtml() : toggleHtml('enabled', fmt('Available: {name}', { name: facts.name }), item.enabled, true)}</div></div>`;
 }
 
 // The owner's setting, said once over the reviewers: the mark and the agent's own switch are two facts, and a review asks
@@ -241,7 +264,7 @@ export function projectAgentsList(state, {
             allowEmpty: Boolean(state.allowEmptyReviewPool),
             copies: pool.copies ? said(pool.copies, seat) : '',
             keepOne: pool.keepOne !== false,
-            validation: errors[0] || '',
+            validation: said(errors[0] || ''),
         },
     };
 }
@@ -418,7 +441,7 @@ export function patchAgentsList(container, projection, {
                 }
                 if (!prev || prev.facts.name !== item.facts.name) {
                     const sw = node.querySelector('[data-entry-switch]');
-                    if (sw) sw.setAttribute('aria-label', `Available: ${item.facts.name}`);
+                    if (sw) sw.setAttribute('aria-label', fmt('Available: {name}', { name: item.facts.name }));
                 }
                 if (choice && prev?.chosen !== item.chosen) node.querySelector('[data-subagent-field="reviews"]').checked = item.chosen;
             }
@@ -445,7 +468,7 @@ export function storedRoster(value) {
 export function rosterResult(outcome) {
     if (outcome?.state === 'changed_elsewhere') return { text: 'The list changed elsewhere. This is how it stands now.', tone: 'warn' };
     const line = outcomeLine({ control: { kind: 'switch' }, writer: 'checker' }, { ...outcome, token: '' });
-    return line ? { text: [line.text, line.note].filter(Boolean).join('. '), tone: line.tone, details: line.details } : {};
+    return line ? { text: line.note ? fmt('{line}. {message}', { line: { own: line.text }, message: line.note }) : line.text, tone: line.tone, details: line.details } : {};
 }
 
 // A switch stands on one side in both of its forms, the one seen and the one read aloud.

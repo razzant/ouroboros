@@ -209,8 +209,7 @@ def test_initial_invalid_name_shape_stays_a_rejected_complete_response(subtests)
             assert accumulator.anomaly_facts()["count"] == 1
 
 
-@pytest.mark.parametrize("asynchronous", (False, True))
-def test_repeated_name_survives_physical_driver_normalization_and_private_receipt(isolated, asynchronous):
+def test_repeated_name_survives_physical_driver_normalization_and_private_receipt(isolated):
     fragments = ['{"q":"', *(["x"] * 10), '"}']
     wire = sse(
         *(chunk(call_delta("function", {"name": "send_file", "arguments": part})) for part in fragments),
@@ -224,7 +223,7 @@ def test_repeated_name_survives_physical_driver_normalization_and_private_receip
         sends.append(kwargs)
         return response
 
-    result = run_driver(send, payload(stream=True), target(), asynchronous=asynchronous).model_dump()
+    result = run_driver(send, payload(stream=True), target()).model_dump()
     message, _ = LLMClient()._normalize_remote_response(result, target(), skip_cost_fetch=True)
     assert message["tool_calls"] == [{
         "id": "call-0", "type": "function",

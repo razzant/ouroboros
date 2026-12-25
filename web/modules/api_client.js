@@ -546,8 +546,8 @@ export const skillSourcesApi = {
      * @param {'replace'|'keep'|'merge'} mode
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::SkillUpdateResponse`.
      */
-    updateSkill: (name, mode, digest, localDigest = '', { skipReview = false, author = '', version = '', sourceKey = '' } = {}) => jsonPost(`/api/skills/${encodeURIComponent(name)}/update`,
-        { mode, digest, ...(localDigest ? { local_digest: localDigest } : {}), ...(skipReview ? { skip_review: true } : {}), ...(author ? { author } : {}), ...(version ? { version } : {}), ...(sourceKey ? { expected_source_key: sourceKey } : {}) }, STRICT),
+    updateSkill: (name, mode, digest, localDigest = '', { skipReview = false, author = '', version = '' } = {}) => jsonPost(`/api/skills/${encodeURIComponent(name)}/update`,
+        { mode, digest, ...(localDigest ? { local_digest: localDigest } : {}), ...(skipReview ? { skip_review: true } : {}), ...(author ? { author } : {}), ...(version ? { version } : {}) }, STRICT),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::SkillUninstallResponse`. */
     uninstallSkill: (name) => jsonPost(`/api/skills/${encodeURIComponent(name)}/uninstall`, {}, STRICT),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::StarterSkillsResponse`. */
@@ -674,7 +674,8 @@ export const apiClient = {
     /** Live skill contributions (CLIENT_CONTRACT §11). @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contributions.py::UiContributionsResponse`. */
     uiContributions: (init = {}) => fetchJson('/api/ui/contributions', { cache: 'no-store', ...init }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nResponse`. */
-    uiI18n: () => fetchJson('/api/ui/i18n', { cache: 'no-store' }),
+    // `last`: the tag this window last showed, for a start that cannot read the settings which hold the choice.
+    uiI18n: (last = '') => fetchJson('/api/ui/i18n', { cache: 'no-store', ...(last ? { headers: { 'X-Ouroboros-Language': last } } : {}) }),
     /** @param {string|Object} payload — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nLanguageRequest`. */
     saveUiLanguage: (payload) => jsonPost('/api/ui/i18n/language', typeof payload === 'string' ? { language: payload } : payload),
     /** @param {Object} payload — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nMissingRequest`. */

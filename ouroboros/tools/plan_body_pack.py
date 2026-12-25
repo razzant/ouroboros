@@ -112,7 +112,8 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
     # a folder's own name is a common word, so ``touched_names`` has none for it
     beyond = [chapter for chapter in architecture.chapters if chapter.source_path not in CONTRACT_CHAPTERS]
     units, _introduced = book_units(beyond, touched_names(paths), resident_selectable=False)
-    sections = [source(path, text, why, section="" if title.startswith("opening block") else title, excerpt=bool(listing))
+    sections = [source(path, text, why, section="" if title.startswith("opening block") else title,
+                       excerpt=bool(listing) or path.endswith(LISTING))  # the words before a list's rows are no chapter either
                 for (listing, *_order), address, text, why in [*units, *cited_units(beyond, units)]
                 for path, title in [address.split("#", 1)]]
     first = Counter(found[0] for found in owners.values() if found)
@@ -196,7 +197,7 @@ class BodyPack:
                 + ("On this engine each book is one file, and a chapter begins at its title: "
                    + ", ".join(f"`{path}`" for path in copies.values()) + ". The other documents the map names are not here: "
                    "name the one you lack, and the author can attach it to the next ask."
-                   if copies else f"Its paths lie under `{self.root}`.")
+                   if copies else f"Its paths lie under `{self.root}`, a listed name in place of `<name>`.")
                 + f"\n\n{books}\n\n---\n\n"
                 + design_navigation(self.design, source=copies.get("DESIGN.md", "docs/DESIGN.md") if copies
                                     else str(self.root / "docs/DESIGN.md"))

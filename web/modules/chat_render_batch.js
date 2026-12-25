@@ -1,7 +1,7 @@
 // Chat timeline ordering, keyed item reconciliation and reading anchors.
 // These helpers own no history source, navigation or task authority.
 import { adoptsCardRowAddress, blocksLiveCardRowReplacement, findTimelineSource, matchesTimelineStoredRow, rememberPendingCardEdit, rowAddressStem,
-    timelineReadFields } from './chat_history_replay.js';
+    copiedAnswer, enrichChildReport, mergeHistoricalTimelineItem, sortBySource, timelineReadFields } from './chat_history_replay.js';
 import { foldWaitRow, syncWaitFace, waitFoldLine } from './task_checkpoints.js';
 import { noticeCardWords, taskPresentation } from './log_events.js';
 import { noticeWords } from './host_notice_text.js';
@@ -347,6 +347,8 @@ export function syncOutcomeActivity(record, summary, preview, showUntitledCause)
         record.showUntitledCause = showUntitledCause;
         const projection = summary.hostProjection;
         record.terminalActivity = record.causeHeld && projection?.terminalReason ? { projection, preview } : null;
+    } else if (summary.clearsChildPreview) {
+        record.collapsedActivity = record.collapsedActivityLead = '';
     } else if (summary.currentOutcome && record.causeHeld) {
         record.collapsedActivity = record.lastHumanHeadlineSource?.preview || '';
         record.causeHeld = false;
@@ -537,7 +539,10 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
     };
     const patchLine = (current, next, selection) => {
         const target = current.dataset.rowAddress || current.dataset.pendingRow;
+        const focused = current.ownerDocument.activeElement;
+        const reading = focused?.dataset.liveLineRead && current.contains(focused);
         const changed = patchNode(current, next, selection);
+        if (reading && !focused.isConnected) current.querySelector('[data-live-line-toggle]')?.focus({ preventScroll: true });
         generated.set(current, generated.get(next));
         if (target !== (current.dataset.rowAddress || current.dataset.pendingRow)) measure(() => current, addressed);
         return changed;
@@ -546,6 +551,8 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
     // cards measures theirs at once (`render(record, { scroll, kept })`: a page and its release); a timeline whose
     // scroll an earlier write of this batch still owes keeps the state that write read.
     const owed = new WeakMap(), heldLines = new Map();
+    // A host notice's row as last drawn beside the child's own report, without its copy of it (chat_history_replay.js shownLine).
+    const besideAnswer = new WeakSet();
     // The scroll is written once the batch's writes are done, with every other card's (layout_batch.js).
     const payScroll = (el, at) => {
         owed.set(el, at);
@@ -567,21 +574,34 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
             const retained = retainedRanges(), holds = saved && heldWithin(el, saved, retained);
             const selection = saved && (holds || before?.language && retained?.length) ? [saved, retained] : null;
             heldLines.delete(record);
+            const hold = (node) => { heldLines.set(record, (heldLines.get(record) || new Set()).add(node)); };
             reconcileDelegatedItems(record, holds ? {
-                holds: (item) => holds(byKey.get(item.lineKey)),
-                defer: (item) => {
-                    if (!heldLines.has(record)) heldLines.set(record, new Set());
-                    heldLines.get(record).add(byKey.get(item.lineKey));
-                },
+                holds: (item) => holds(byKey.get(item.lineKey)), defer: (item) => hold(byKey.get(item.lineKey)),
             } : null);
             const held = heldDelegatedRuns(record);
+            // The child's own report comes to stand beside the host's notice, which then drops its copy, or leaves it with the
+            // page it is on. An arriving report opens where the reader had the copy open. Either way a notice whose words are
+            // selected or focused is redrawn, from what is true then, once they are let go (retryHeldTimelines).
+            const pairing = new Map();
+            for (const notice of record.items.filter(item => item.report?.copied)) {
+                const node = byKey.get(notice.lineKey), answer = copiedAnswer(notice, record);
+                const open = record.expandedLineKeys.has(notice.lineKey);
+                if (node && open && answer && !byKey.has(answer.lineKey)) record.expandedLineKeys.add(answer.lineKey);
+                const body = node?.querySelector('.chat-live-line-body') || node?.lastElementChild;
+                const reading = body && besideAnswer.has(node) !== Boolean(answer)
+                    && open === (node.dataset.expanded === '1') && holds?.(body);
+                if (reading) hold(body);
+                pairing.set(notice, { answer, reading });
+            }
             let changed = false, moved = false, index = 0;
             for (const item of record.items) {
                 const key = String(item.lineKey || ''), current = byKey.get(key);
                 if (!current && held?.has(item.activity?.run_id)) continue;
-                const next = nodeFor(item, record, current);
+                const pair = pairing.get(item);
+                const next = pair?.reading ? current : nodeFor(item, record, current);
                 if (!next) continue;
                 const node = current || remember(next);
+                if (pair && !pair.reading) besideAnswer[pair.answer ? 'add' : 'delete'](node);
                 if (current) byKey.delete(key);
                 const before = current === next ? null : innerBox(current);
                 if (!current || (current !== next && patchLine(current, next, selection))) { updateInnerFade(before, node); changed = true; }
@@ -607,9 +627,11 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
             return changed && Boolean(el.isConnected);
         });
     };
+    // Another line can bring or take the report a host's notice copies: that child's lines are drawn together.
+    const together = record => record._timelineDirty || record.isSubagent && record.items.some(item => item.report?.copied);
     const append = (item, record) => {
         if (defer(record)) return false;
-        if (record._timelineDirty) return render(record);
+        if (together(record)) return render(record);
         const { timelineEl, root } = record;
         const pinned = root.dataset.expanded === '1' && timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight <= 24;
         const node = nodeFor(item, record);
@@ -623,7 +645,7 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
     // where it is, as a draw does (timelineScroll before the patch, keepPlace after the batch's writes).
     const replace = (item, record, current, keep = false) => {
         if (defer(record)) return false;
-        if (record._timelineDirty || !current) return render(record);
+        if (together(record) || !current) return render(record);
         const node = nodeFor(item, record, current);
         if (!node || node === current) return false;
         const el = record.timelineEl, at = keep ? owed.get(el) || { scroll: timelineScroll(record) } : null;
@@ -1107,6 +1129,17 @@ export function childProgressKey(record, occurrence) {
         if ([dedupeKey, occurrenceKey].some((key) => key?.startsWith('reasoning:'))) break;
     }
     return `subagent-progress:${occurrence}`;
+}
+
+/** A report of an earlier ending stays readable but never paints the card's current phase. */
+export function applyEarlierChildLine(record, summary, row, ts, rawTs) {
+    if (row?.history_id) return mergeHistoricalTimelineItem(record, summary, row, ts);
+    const { dedupeKey: syntheticKey, headline } = summary;
+    const held = record.items.find(item => item.dedupeKey === syntheticKey);
+    if (held) return enrichChildReport(held, summary);
+    updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKey, headline, inPlaceByKey: true });
+    sortBySource(record);
+    return true;
 }
 
 /** Update one live timeline item using the same keys the card's producer owns.

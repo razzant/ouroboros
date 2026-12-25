@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import copy
 from types import SimpleNamespace
@@ -512,8 +511,7 @@ def test_no_proxy_uses_the_same_custom_physical_send(monkeypatch):
     assert usage["request_wire"]["applied_tool_dialect"] == "openai_chat_custom"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_public_async_api_preserves_tool_calls(tmp_path, monkeypatch, asynchronous):
+def test_the_public_call_preserves_tool_calls(tmp_path, monkeypatch):
     from ouroboros.usage_accounting import UsageScope, usage_scope
 
     client = LLMClient(api_key="test")
@@ -523,18 +521,13 @@ def test_public_async_api_preserves_tool_calls(tmp_path, monkeypatch, asynchrono
         captured.append(kwargs)
         return _tool_response(_custom_call("call-one", "probe", '{"marker":"ok"}'))
 
-    async def create_async(**kwargs):
-        return create(**kwargs)
-
-    remote = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
-        create=create_async if asynchronous else create)))
+    remote = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     monkeypatch.setattr(client, "_resolve_remote_target", lambda _model: _target())
-    monkeypatch.setattr(client, "_get_async_remote_client" if asynchronous else "_get_remote_client",
-                        lambda _target: remote)
+    monkeypatch.setattr(client, "_get_remote_client", lambda _target: remote)
     call = dict(messages=[{"role": "user", "content": "Use a tool."}], model="openai::future-model-without-prefix",
                 tools=_tools(), reasoning_effort="medium")
     with usage_scope(UsageScope(drive_root=tmp_path, task_id="one-tool")):
-        message, usage = asyncio.run(client.chat_async(**call)) if asynchronous else client.chat(**call)
+        message, usage = client.chat(**call)
     assert len(captured) == 1 and captured[0]["tools"][0]["type"] == "custom"
     assert message["tool_calls"][0]["function"] == {"name": "probe", "arguments": '{"marker":"ok"}'}
     assert len(usage["ledger_attempt_ids"]) == 1

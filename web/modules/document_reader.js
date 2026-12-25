@@ -611,7 +611,9 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
             // The labelled heading is hidden with the chrome. Keep the dialog
             // named for assistive technology while the body remains focused.
             current.dialog.removeAttribute('aria-labelledby');
-            current.dialog.setAttribute('aria-label', current.file.title || current.file.filename || 'Image');
+            const name = current.file.title || current.file.filename;
+            if (name) current.dialog.dataset.i18nSkipAttrs = '';  // its label is the file's name; the words inside it translate
+            current.dialog.setAttribute('aria-label', name || 'Image');
             current.body.focus({ preventScroll: true });
         }
     }
@@ -794,8 +796,8 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
         // The page behind a modal is inert, so what an action answers is this dialog's own notice and leaves with it. An
         // answer that outlives this opening (a native close included, its event still queued) is the page's, never a
         // later reader's.
-        const notice = (message, tone) => showToast(message, tone,
-            session === current && dialog.open ? { host: dialog } : {});
+        const notice = (message, tone, options = {}) => showToast(message, tone,
+            { ...options, ...(session === current && dialog.open ? { host: dialog } : {}) });
         current.disposers.push(() => disposeNotices(dialog));
         listen(doc.defaultView, 'resize', () => {
             if (current.kind !== 'image') return;

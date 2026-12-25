@@ -194,9 +194,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/$EVIDENCE_NAME"
           printf '%s\n' "$WINDOW" > "$RUNNER_TEMP/$EVIDENCE_NAME/base.json"
-      # What the size check measures books with: the owner's `book-growth` label on a merged pull
-      # request of this window, read for each merge as its own push would be (book_growth_mode.py).
-      - name: Decide the reference-book growth mode of the merges
+      # Whether the owner allowed a growth: the `book-growth` label on a merged pull request of this window.
+      - name: Read the owner's book-growth label on the merges
         id: growth
         if: ${{ !cancelled() && steps.base.outcome == 'success' && contains(matrix.gates, '--size') }}
         timeout-minutes: 5

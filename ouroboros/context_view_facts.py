@@ -348,7 +348,8 @@ def mode_words(plan, mode):
     (a cold restore's capture may have lowered for another), its shortfall on that cause's basis
     (``memory_floor.lowered_need``); Max says Max is not measured where the row's own window text knows no window
     (``row_window``), whatever its start, a rebind or restore onto an unknown window too, and a window learned later
-    (a rebind, a refusal) is a measured Max. A first send that a refusal recorded on its connection lowered (the Body
+    (a rebind, a refusal) is a measured Max; a route whose requests are prepared within a limit meanwhile
+    (``response_limits.preparation_limit``) says that number. A first send that a refusal recorded on its connection lowered (the Body
     Map at its parts, every telling kept) is the same Low, temporarily, for the window; its cause is that refusal, which
     stated no window."""
     preferred = str(getattr(plan, "preferred_mode", "") or "")
@@ -368,7 +369,10 @@ def mode_words(plan, mode):
         return (f"{floor.TEMPORARY_LOW.lower()} (my human's mode: max)" + (f"; cause {cause}" if cause else "")
                 + (f"; short {short:,}{_SHORT_BASIS.get(cause, '')}" if short > 0 else ""))
     if mode == "max" and plan is not None and row_window(plan).usable is None:
-        return "max (window not known: Max not measured)"
+        from ouroboros.response_limits import preparation_limit
+
+        limit = preparation_limit(getattr(plan, "model", ""), getattr(plan, "provider", "") == "local")
+        return f"max (window not known: planning target {limit:,} tokens)" if limit else "max (window not known: Max not measured)"
     return mode
 
 
@@ -399,11 +403,16 @@ def _low_start_notice(receipt, mode, task_id, model):
     else:
         code = "low_start"
         why = _LOW_START_WHY[floor.lowered_cause(room)]
+        if "bound" in room:
+            why = why.replace("the window", "the preparation limit")
         values = {"model": model} if model and "{model}" in why else {}
         book = floor.REQUIRED_BOOK_WHOLE if room.get("book_required") else ""
         template = ("Task {task_id} runs in {ran} for now" + book + ", not in your {wanted}: "
                     + (why if values else why.replace("{model}", "this route"))
-                    + ("; {low} did not fit either" if mode == "nano" else "") + ". Your setting stays {wanted}.")
+                    + ("; {low} did not fit either" if mode == "nano" else "")
+                    + ("; the window is unknown, so planning used {limit} tokens" if "bound" in room else "")
+                    + ". Your setting stays {wanted}.")
+        values.update({"limit": f"{room['window']:,}"} if "bound" in room else {})
     modes = {"ran": mode if mode == "nano" else "low", "wanted": "max", **({"low": "low"} if mode == "nano" else {})}
     terms = {slot: context_mode_term(value) for slot, value in modes.items()}
     return phrase(code, template, terms=terms, task_id=task_id, **{slot: term["text"] for slot, term in terms.items()}, **values)
@@ -447,8 +456,8 @@ def low_start_episode(root, plan, mode, task_id, send):
     def periods(bits):  # None leaves the file as it is
         opened = {} if "since" in bits else bits  # the single episode written before periods: none open
         if held:
-            kept = {name: bit for name, bit in opened.items()
-                    if not (bit.get("room") == place and int(bit.get("levels") or 1) == (levels or 1))}
+            kept = {name: bit for name, bit in opened.items() if name.startswith("nano:")  # ``window_learning.note_nano``'s own
+                    or not (bit.get("room") == place and int(bit.get("levels") or 1) == (levels or 1))}
             return kept if len(kept) < len(opened) else None
         if key in opened or not send(line, meta):
             return None

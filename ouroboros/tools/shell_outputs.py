@@ -428,24 +428,33 @@ def _snapshot_declared_outputs(
     changed_paths: set[str] | None = None,
     binding: ResolvedResourceBinding | None = None,
     output_context: DockerOutputContext | None = None,
+    unread: List[str] | None = None,
 ) -> Dict[str, tuple[bool, int, str]]:
+    """What each declared output holds before the run. With ``unread`` one that cannot be read is told there and costs
+    the others nothing; without it the first such failure raises."""
     snapshots: Dict[str, tuple[bool, int, str]] = {}
     for raw_item in outputs or []:
         resolved = output_context.paths.get(str(raw_item).strip()) if output_context else None
-        # The static view, as the pre-launch refusal: a tracked file is judged
-        # changed or unchanged only after the run, so it keeps its baseline.
-        source, block_reason = _resolve_declared_output(
-            ctx,
-            str(raw_item or ""),
-            work_dir,
-            cwd_root=cwd_root,
-            changed_paths=changed_paths,
-            binding=binding,
-            judge_changes=False,
-            resolved_output=resolved,
-        )
-        if source is not None and not block_reason:
-            snapshots[str(source)] = _fingerprint_output(source, strict=True, resolved_output=resolved)
+        try:
+            # The static view, as the pre-launch refusal: a tracked file is judged
+            # changed or unchanged only after the run, so it keeps its baseline.
+            source, block_reason = _resolve_declared_output(
+                ctx,
+                str(raw_item or ""),
+                work_dir,
+                cwd_root=cwd_root,
+                changed_paths=changed_paths,
+                binding=binding,
+                judge_changes=False,
+                resolved_output=resolved,
+            )
+            if source is not None and not block_reason:
+                snapshots[str(source)] = _fingerprint_output(source, strict=True, resolved_output=resolved)
+        except Exception as exc:
+            if unread is None:
+                raise
+            named = "" if getattr(exc, "filename", None) else f" ({raw_item})"
+            unread.append(f"{type(exc).__name__}: {exc}{named}")
     return snapshots
 
 
@@ -458,22 +467,26 @@ def _declared_output_baseline(
     binding: ResolvedResourceBinding | None = None,
     output_context: DockerOutputContext | None = None,
 ) -> tuple[Dict[str, tuple[bool, int, str]], str]:
-    """``(baseline, problem)``: a baseline that could not be taken is said before launch.
+    """``(baseline, problem)``: a baseline that could not be taken is said before launch, of one output as of all;
+    the outputs that could be read keep theirs.
 
     Without it registration cannot tell an unchanged existing output from a new one,
     so the problem also rides in the result; no baseline evidence is invented."""
+    unread: List[str] = []
+    baseline: Dict[str, tuple[bool, int, str]] = {}
     try:
-        return _snapshot_declared_outputs(
+        baseline = _snapshot_declared_outputs(
             ctx, outputs, work_dir, cwd_root=cwd_root, changed_paths=changed_paths, binding=binding,
-            output_context=output_context,
-        ), ""
+            output_context=output_context, unread=unread,
+        )
     except Exception as exc:  # noqa: BLE001 — disclosed, never a clean empty baseline
-        problem = sanitize_tool_result_for_log(f"{type(exc).__name__}: {exc}")[:500]
-    if getattr(ctx, "emit_progress_fn", None):
+        unread.append(f"{type(exc).__name__}: {exc}")
+    problem = "; ".join(sanitize_tool_result_for_log(reason)[:500] for reason in unread)
+    if problem and getattr(ctx, "emit_progress_fn", None):
         # The owner's row states the fact; the exception text rides in the result only.
         ctx.emit_progress_fn("⚠️ Output baseline unavailable: an existing output may be registered "
                              "without proof that this run changed it; details in the tool result.")
-    return {}, problem
+    return baseline, problem
 
 
 def _scan_directory_output_members(
@@ -636,8 +649,9 @@ def _register_process_outputs(
             continue
         before = (before_outputs or {}).get(str(source), (False, -1, ""))
         after = _fingerprint_output(source, resolved_output=resolved)
-        if changed_only and (str(source) not in (before_outputs or {}) or before == after):
-            notes.append(f"{'unchanged by' if str(source) in (before_outputs or {}) else 'no pre-run state for'} "
+        if changed_only and (str(source) not in (before_outputs or {}) or before == after or not after[0]):
+            known = "unchanged by" if after[0] else "could not be read after"
+            notes.append(f"{known if str(source) in (before_outputs or {}) else 'no pre-run state for'} "
                          f"the failed command, not registered: {text}")
             continue
         # Present-but-unchanged is NOT a failure (a deterministic re-run, or a command that re-verifies

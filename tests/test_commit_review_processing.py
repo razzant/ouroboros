@@ -84,15 +84,12 @@ def test_empty_pool_main_processing_survives_commit_vectors(monkeypatch, dispatc
     assert settings == before
 
 
-@pytest.mark.parametrize(("processing", "native", "asynchronous"), [
-    pytest.param("", True, False, id='-native-chat'),
-    pytest.param("", True, True, id='-native-chat_async'),
-    pytest.param("economy", False, False, id='economy-packet-chat'),
-    pytest.param(None, True, False, id='None-native-chat'),
-    pytest.param(None, True, True, id='None-native-chat_async'),
+@pytest.mark.parametrize(("processing", "native"), [
+    pytest.param("", True, id='-native-chat'), pytest.param("economy", False, id='economy-packet-chat'),
+    pytest.param(None, True, id='None-native-chat')
 ])
 def test_local_candidate_keeps_captured_processing_or_inherits_when_unspecified(
-        monkeypatch, dispatch, asynchronous, native, processing):
+        monkeypatch, dispatch, native, processing):
     from ouroboros.llm import LLMClient
 
     plan = {"models": [MODEL], "routes": [ReviewRouteKind.API_CHAT], "slot_ids": ["main"],
@@ -113,10 +110,7 @@ def test_local_candidate_keeps_captured_processing_or_inherits_when_unspecified(
     monkeypatch.setattr(LLMClient, "_finalize_local_candidate", finalized)
     client = LLMClient()
     with pytest.raises(CandidateBuilt):
-        if asynchronous:
-            asyncio.run(client.chat_async(**kwargs))
-        else:
-            client.chat(**kwargs)
+        client.chat(**kwargs)
     [(target, payload)] = seen
     assert target["provider"] == "local" and payload["model"] == "local-model"
     assert target["processing_preference"] == ("fast" if processing is None else processing)

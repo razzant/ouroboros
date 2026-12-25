@@ -25,7 +25,6 @@ from ouroboros.owner_pause import OwnerPauseRefused, run_operation
 from ouroboros.config import runtime_setting
 from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait, monotonic_now, operation_wait_scope
 
-import asyncio
 import json
 import logging
 import time
@@ -350,11 +349,10 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
         return send_with_frames(self, self._send)
 
     def _send(self) -> ReviewAttemptResult:
-        chat_kwargs = self._kwargs()
         chat = getattr(self.llm, "chat", None)
-        async_chat = getattr(self.llm, "chat_async", None)
-        if not callable(chat) and not callable(async_chat):
+        if not callable(chat):  # refused before anything is prepared or stamped as paid
             raise ReviewRouteUnavailable("api_chat client exposes no callable transport", code="api_chat_unavailable")
+        chat_kwargs = self._kwargs()
         deadline_at = str(getattr(self.assignment.request, "deadline_at", "") or "")
         if owner_deadline_exhausted(deadline_at=deadline_at, reserve_sec=get_finalization_grace_sec()):
             raise _deadline_exhausted_error()
@@ -362,10 +360,7 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
 
         with bind_api_review_paid_stamp(self.assignment.dispatch_stamp), seated_review(self.assignment.slot):
             try:
-                if callable(chat):
-                    msg, usage = chat(**chat_kwargs)
-                else:
-                    msg, usage = asyncio.run(async_chat(**chat_kwargs))
+                msg, usage = chat(**chat_kwargs)
             except BaseException as exc:
                 # A provider-ambiguous exception is positive evidence that the
                 # physical boundary was crossed even when a test adapter or old
@@ -877,7 +872,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             "conformance": str(summary.get("outputConformance") or "").strip().lower(), "schema_asked": schema_asked,
             "sent_output_schema": sent_review_output_schema(run_request),
             "custody_durable": custody_durable, "idempotent_recovery": recovering,
-            "late_success_accepted": late_success, "settlement": settlement,
+            "late_success_accepted": late_success, "settlement": settlement, "custody_drive": custody_drive,
             "review_source_delivery": delivery_facts, "review_continuations": continuations,
             "route_id": str(entry.route_id), "run_dir": str(summary.get("runDir") or ""),
             "effective_route_ids": [observed["harness_id"]] if observed.get("harness_id") else [],
@@ -1077,8 +1072,10 @@ def _poll_session_terminal(gateway: Any, custody: Any, custody_drive: Any, entry
             seen = token  # acknowledged only once the rows it stands for were fetched
     return detail
 def session_identity_deltas(slot: Any, facts: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Disclose final-attempt identity versus the frozen request, also during pure collection."""
-    deltas = []
+    """Disclose final-attempt identity versus the frozen request, and words sent into the run, also during pure collection."""
+    from ouroboros.delegate_message_store import author_wrote_to
+
+    deltas = author_wrote_to(facts["custody_drive"], facts["run_id"]) if facts.get("custody_drive") else []
     effective_routes = facts.get("effective_route_ids") or []
     pinned = {"kind": "capability_delta", "requested": f"route {facts['route_id']} (pinned pool)"}
     if not effective_routes:

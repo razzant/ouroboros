@@ -9,7 +9,8 @@ import { forgetSettingRows, readSettings } from '../modules/settings_controls.js
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { agentName, parseAvailableSubagentsSetting } from '../modules/subagents_settings.js';
-import { rosterResult } from '../modules/agents_list_view.js';
+import { namedSentence, rosterResult } from '../modules/agents_list_view.js';
+import { pendingMisses } from '../modules/i18n.js';
 import { createAgentModelCatalog, legacySessionAnswered } from '../modules/agent_model_catalog.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { claudexorStatus } from '../modules/claudexor_status_store.js';
@@ -18,6 +19,7 @@ import { SAFETY_MODEL_KEYS } from '../modules/consciousness_api.js';
 import '../modules/settings_ui.js';  // the shared ownerCap codec, registered before any page as settings.js does
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { countedFilterFaults } from './helpers/shared_parts.js';
+import { ENGLISH, RUSSIAN, markupOf, overlaid, speak } from './helpers/overlay_page.js';
 
 const KEY = 'OUROBOROS_SUBAGENTS';
 const CHECKER = '/api/owner/safety-model';
@@ -581,6 +583,40 @@ test('no-op pool tick and review-pool chrome arrival preserve Add, Keep one per 
     assert.equal(page.container.querySelector('[data-agents-filter="all"]'), filterBtn);
     assert.equal(globalThis.document.activeElement, filterBtn, 'surviving filter keeps focus on chrome update');
     assert.equal(origin.open, true, 'open Reviewer origin stays open on non-row chrome update');
+});
+
+test('an agent\'s name, a snapshot and the server\'s diagnostics are never asked of the translator; the words around them are', async (t) => {
+    const env = setup(t), copy = { review_eligible: true };
+    const server = fakeServer(env, { items: [api('one', 'vendor/quill-model', copy), api('two', 'vendor/quill-model', copy), api('three', 'vendor/Settings')],
+        meta: { available_subagents: { source: 'configured', candidate: null, diagnostics: [{ code: 'quill', message: 'route is odd' }] } } });
+    env.routes.set('/api/review-pool', () => response({ pool: [{ subagent_id: 'one' }, { subagent_id: 'two' }], last_executions: {}, row_costs: {},
+        pool_without_credentials: ['quill-seat'], migration: { outcome: 'converted', source: 'file', snapshot: 'quill.json' } }));
+    speak(RUSSIAN);
+    const page = await open(t, 'agents', { env, server });
+    t.after(() => speak(ENGLISH));
+    const templates = pendingMisses();
+    const { page: drawn, asked } = overlaid(() => markupOf(page.container));
+    assert.deepEqual([...templates, ...asked].filter((key) => /quill/i.test(key)), []);
+    assert.deepEqual(drawn.querySelectorAll('[data-entry-switch]').map((node) => node.getAttribute('aria-label')),
+        ['Available: quill-model', 'Available: quill-model', 'Available: Settings']);
+    assert.match(drawn.querySelector('[data-review-pool-copies-text]').textContent, /^quill-model and quill-model are copies of one model/);
+    const said = templates.join('\n');
+    for (const part of ['Available: {name}', '{agent1} and {agent2} are copies of one model: a review that asks all of them pays for {n3} runs of it',
+        'No credentials in this install for {models}: those seats cannot answer.', 'snapshot {file}']) assert.ok(said.includes(part), `${part} is asked for`);
+    for (const key of ['Add agent', 'Keep one per model', 'Reviewer origin']) assert.ok(asked.includes(key), `${key} is asked for`);
+    assert.equal(namedSentence('At most 10 rows.', () => 'Quill'), 'At most 10 rows.', 'a sentence that names no card is left to the page');
+    // What a sentence quotes is the owner's (a stable ID), in setup too, which keeps the card's number.
+    const twins = overlaid(() => `<p>${namedSentence('Subagent 2 repeats stable ID “quill”.', () => 'Settings')}</p><p>${namedSentence('Subagent 2 repeats stable ID “quill”.')}</p>`);
+    assert.deepEqual([twins.page.textContent, twins.asked.sort()], ['Settings repeats stable ID “quill”.Subagent 2 repeats stable ID “quill”.',
+        ['Subagent {n1} repeats stable ID “{quoted2}”.', '{agent1} repeats stable ID “{quoted2}”.']]);
+});
+
+test('an agent\'s page is titled by its name as written: the name may spell the account it is pinned to', async (t) => {
+    const titles = [], pinned = session('quill', 'codex=gpt-test', { route: { kind: 'agent_session', target_id: 'codex=gpt-test', credential_profile_id: 'quill@private.test' } });
+    const options = { items: [pinned], ctx: { setLiteralTitle: (title) => titles.push(title) } };
+    await open(t, 'agents/quill', options);
+    assert.match(titles.at(-1), /quill@private\.test/);
+    await open(t, 'agents/new', { ctx: { setLiteralTitle: () => assert.fail('a new agent has no name yet') } });
 });
 
 test('translated chrome and live in-flight switch differences do not force full repaint or clobber translations', async (t) => {

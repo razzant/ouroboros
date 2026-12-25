@@ -1,4 +1,4 @@
-"""The post-merge check: base choice, book-growth mode, one retry, the size check, bisection to the
+"""The post-merge check: base choice, the owner's book-growth label, one retry, the size check, bisection to the
 culprit merge and the summary (the hand-over itself: tests/test_post_merge_routing.py).
 
 Deterministic: GitHub is a fake, test sessions are fakes that write tests/ci_evidence.py's files,
@@ -20,6 +20,7 @@ import pytest
 
 from scripts import post_merge_check as pmc
 from scripts.post_merge_bisect import PROTECTED
+from scripts.post_merge_routing import growth_allowed
 from ouroboros.update_qualification import CONTINUOUS_STEP, MEASURED_STEP, RANGE_TITLE
 from tests.ci_verdicts import write_json
 
@@ -462,48 +463,66 @@ def test_the_base_command_survives_an_api_error_and_publishes_its_choice(tmp_pat
 
 # --- growth ----------------------------------------------------------------------------------
 
-def test_each_merge_of_the_window_is_judged_as_its_own_push_and_one_approval_decides(tmp_path, monkeypatch):
-    asked = []
+def _label(event, login, name="book-growth"):
+    return {"event": event, "actor": {"login": login}, "label": {"name": name}}
 
-    def decide(environ):
-        asked.append(environ)
-        return "approved" if environ["SHA"] == "1" * 40 else "block"
 
-    environ = {"REPO": "razzant/ouroboros", "OWNER": "razzant", "GH_TOKEN": "t", "GITHUB_OUTPUT": "/dev/null",
-               "EVENT": "pull_request", "PR_NUMBER": "9"}
-    assert pmc.approved_merges(["2" * 40, "1" * 40], environ, decide) == ["1" * 40]
-    assert asked[0] == {"REPO": "razzant/ouroboros", "OWNER": "razzant", "GH_TOKEN": "t", "EVENT": "push",
-                        "REF": "refs/heads/ouroboros", "SHA": "2" * 40}  # nothing else of this job leaks in
+def _landed(number, sha="1" * 40, *, merged="2026-10-28T00:00:00Z", ref="ouroboros", repo="razzant/ouroboros"):
+    return {"number": number, "merged_at": merged, "merge_commit_sha": sha, "base": {"ref": ref, "repo": {"full_name": repo}}}
+
+
+class _Pages:
+    """The two lists the label is read from; a path in ``gone`` cannot be read."""
+
+    repo = "razzant/ouroboros"
+
+    def __init__(self, pulls, events, gone=""):
+        self.lists = {"commits/" + "1" * 40 + "/pulls": pulls, **{f"issues/{number}/events": rows for number, rows in events.items()}}
+        self.gone = gone
+
+    def pages(self, path):
+        if path == self.gone:
+            raise OSError("unavailable")
+        return self.lists.get(path, [])
+
+
+OWNER_ADDS = _label("labeled", "razzant")
+
+
+@pytest.mark.parametrize("pulls,events,allowed", [
+    ([_landed(7)], {7: [OWNER_ADDS]}, True),
+    ([_landed(7)], {7: []}, False),
+    ([_landed(7)], {7: [_label("labeled", "ouroboros-agent")]}, False),  # the agent's own token can add it too
+    ([_landed(7)], {7: [OWNER_ADDS, _label("unlabeled", "someone")]}, False),
+    ([_landed(7)], {7: [OWNER_ADDS, _label("unlabeled", "someone"), OWNER_ADDS, _label("labeled", "someone", "bug")]}, True),
+    ([_landed(7), _landed(8)], {8: [OWNER_ADDS]}, True),  # two pull requests can land as one commit
+    ([_landed(7, merged=None)], {7: [OWNER_ADDS]}, False),
+    ([_landed(7, "2" * 40)], {7: [OWNER_ADDS]}, False),
+    ([_landed(7, ref="main")], {7: [OWNER_ADDS]}, False),
+    ([_landed(7, repo="someone/fork")], {7: [OWNER_ADDS]}, False),
+])
+def test_only_the_owners_standing_label_on_what_landed_allows_a_growth(pulls, events, allowed):
+    assert growth_allowed(_Pages(pulls, events), "1" * 40, "razzant") is allowed
+    assert growth_allowed(_Pages(pulls, events), "1" * 40, "") is False  # an owner the run does not know
+
+
+def test_a_label_that_cannot_be_read_does_not_hide_the_one_beside_it(capsys):
+    landed = _Pages([_landed(7), _landed(8)], {8: [OWNER_ADDS]}, "issues/7/events")
+    assert growth_allowed(landed, "1" * 40, "razzant") is True
+    assert "label of #7 could not be read" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("gone,approved", [
+    ("", ["1" * 40]), ("commits/" + "1" * 40 + "/pulls", []), ("issues/7/events", []),
+])
+def test_one_labelled_merge_opens_its_window_and_an_unread_label_opens_nothing(tmp_path, monkeypatch, capsys, gone, approved):
     monkeypatch.setattr(pmc, "merges", lambda base, head: [("2" * 40, "Merge #2"), ("1" * 40, "Merge #1")])
     args = type("Args", (), {"evidence_dir": tmp_path, "base": "b" * 40, "head": HEAD})
-    for verdict, mode, approved in ((decide, "approved", ["1" * 40]), (lambda environ: "block", "block", [])):
-        assert pmc.command_growth(args, environ, verdict) == 0
-        assert json.loads((tmp_path / "growth.json").read_text(encoding="utf-8")) == {
-            "format": 1, "base": "b" * 40, "head": HEAD, "mode": mode, "merges": ["2" * 40, "1" * 40], "approved": approved}
-
-
-def test_the_growth_decision_is_book_growth_mode_for_one_push(monkeypatch):
-    """scripts/book_growth_mode.py itself decides each merge: the owner labelled its merged PR last."""
-    import io
-
-    from scripts import book_growth_mode
-
-    sha, events = "1" * 40, []
-    pages = {f"commits/{sha}/pulls": [{"number": 7, "state": "closed", "merged_at": "2026-10-28T00:00:00Z",
-                                       "merge_commit_sha": sha,
-                                       "base": {"ref": "ouroboros", "repo": {"full_name": "razzant/ouroboros"}}}],
-             "issues/7/events": events}
-
-    def urlopen(request, timeout):
-        response = io.BytesIO(json.dumps(pages[request.full_url.split("/razzant/ouroboros/")[1].split("?")[0]]).encode())
-        response.headers = {}
-        return response
-
-    monkeypatch.setattr(book_growth_mode.urllib.request, "urlopen", urlopen)
-    environ = {"REPO": "razzant/ouroboros", "OWNER": "razzant"}
-    assert pmc.approved_merges([sha], environ, pmc._book_growth_mode) == []
-    events.append({"event": "labeled", "actor": {"login": "razzant"}, "label": {"name": "book-growth"}})
-    assert pmc.approved_merges([sha], environ, pmc._book_growth_mode) == [sha]
+    assert pmc.command_growth(args, {"OWNER": "razzant"}, _Pages([_landed(7)], {7: [OWNER_ADDS]}, gone)) == 0
+    assert json.loads((tmp_path / "growth.json").read_text(encoding="utf-8")) == {
+        "format": 1, "base": "b" * 40, "head": HEAD, "mode": "approved" if approved else "block",
+        "merges": ["2" * 40, "1" * 40], "approved": approved}
+    assert ("could not be read" in capsys.readouterr().out) is bool(gone)
 
 
 # --- sessions --------------------------------------------------------------------------------
@@ -2959,7 +2978,7 @@ def test_each_leg_names_its_system_and_the_gates_it_ran(tmp_path, monkeypatch, c
         "selection": {"tier": "selected", "file_count": 3, "available": 40, "node": "success"}}), encoding="utf-8")
     text, red = pmc.render_summary(tmp_path)
     assert red and text.startswith("## Post-merge check on Linux — RED")
-    assert "Gates: ruff F, the size check against `aaaaaaaaaaaa` (book growth: approved by the owner at `111111111111`)." in text
+    assert "Gates: ruff F, the size check against `aaaaaaaaaaaa` (growth: approved by the owner at `111111111111`)." in text
     (tmp_path / "classification.json").write_text(json.dumps({
         "failed": [], "flaky": [], "problems": [], "gates": [],
         "selection": {"tier": "selected", "file_count": 3, "available": 40, "node": "success", "deferred_full": True}}),
@@ -2974,7 +2993,7 @@ def test_each_leg_names_its_system_and_the_gates_it_ran(tmp_path, monkeypatch, c
         "failed": [{"id": "tests/t.py::test_a", "why": "failed in call", "pass": "serial"}], "flaky": [], "problems": [],
         "gates": ["size"], "size": {"base": "a" * 40, "mode": "block", "decided": False}, "selection": {}}), encoding="utf-8")
     text, _ = pmc.render_summary(tmp_path)
-    assert "book growth: block, as the merges' labels were not read) (unchecked)." in text  # the gate never ran
+    assert "(growth: block, as the merges' labels were not read) (unchecked)." in text  # the gate never ran
     assert "A full escalation" not in text and "none on this leg" not in text
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)

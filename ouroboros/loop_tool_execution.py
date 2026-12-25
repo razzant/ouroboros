@@ -49,7 +49,7 @@ from ouroboros.tools.tool_result import (
     LegacyTextResultAdapter,
     ToolResult,
 )
-from ouroboros.usage_accounting import UsageAccountingError
+from ouroboros.usage_accounting import BudgetExceeded, UsageAccountingError
 from ouroboros.model_wait import pause_control_kind, typed_model_control
 from ouroboros.utils import (
     append_jsonl,
@@ -1123,8 +1123,9 @@ def handle_tool_calls(
                         if ended_by is None else  # nothing was entered: each call's own settlement
                         ([_left_by_control(tools, tc, ended_by, started=False, skipped=True) for tc in tool_calls], ended_by))
     if (ended_by is None and (control := typed_model_control(control)) is not None and not pause_control_kind(control)
+            and not isinstance(control, BudgetExceeded)
             and (isinstance(control, ModelWaitInterrupted) or not getattr(control, "effect_not_started", False))):
-        raise control  # a raw one leaves typed; a refusal before its call's effect leaves below, after its results
+        raise control  # a raw one leaves typed; a spent limit, or a refusal before its call's effect, leaves below, after the results
     errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
                                   fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
     from ouroboros.loop_nudges import observe_handover_work

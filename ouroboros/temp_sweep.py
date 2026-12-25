@@ -67,6 +67,7 @@ def atomic_temp_path(path: pathlib.Path, *, tag: str = "") -> pathlib.Path:
 
 def _atomic_temp_candidates(root: pathlib.Path) -> Iterator[pathlib.Path]:
     yield from root.glob(".*.tmp.*")
+    yield from root.glob("opened_files/.*.tmp.*")  # beside the copies; what stands inside their folders is a person's
     pruned = {root.joinpath(*parts) for parts in _ATOMIC_TEMP_PRUNED}
     for rel in ATOMIC_TEMP_DIRS:
         for current, dirs, files in os.walk(root / rel):  # never follows a symlinked directory

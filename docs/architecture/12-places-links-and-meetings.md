@@ -2,7 +2,7 @@
 
 My human connects outside conversations as places (`places.py`), where events can wake me.
 
-I judge whether to answer; in a Silent place I send nothing. I also exchange letters with linked installations and join live meetings. What is unknown is recorded as unknown. As a rule it counts neither as silence nor as consent, and it is no reason to send something again.
+This chapter also covers letters between linked installations and live meetings. What is unknown is recorded as unknown. As a rule it counts neither as silence nor as consent, and it is no reason to send something again.
 
 ### A place and its states
 
@@ -63,7 +63,7 @@ Checks of a skill's token and outbox reads use at most two of the server's share
 
 The turn runs in a worker for conversations (§5, `presence_carrier.py`). The worker takes the conversation and one of the slots for running turns. `OUROBOROS_PRESENCE_MAX_ACTIVE` limits the number of these slots across all processes. If the conversation or every slot is taken, the protocol version in the connector's request decides whether the event waits or must be sent again (CREATING_SKILLS "Presence continuation"). Until the server's queue and workers are ready, `/presence/turn` asks the connector to try again. If no worker can be started, a turn that is already on record runs inside the server. A Host Service that runs without the app needs no queue. A voice call runs on a thread of its own (`presence_call.py`).
 
-**One speaker.** `conversation_lease.py` locks conversations across processes, lends them and takes them back, and lets a Stop find a waiting author. Only sending words needs the conversation; a reading, a reaction or another change does not. If another turn holds the conversation, my send is refused and the refusal names that turn. That the refusal names a turn does not mean that a note would reach that turn.
+**One speaker.** `conversation_lease.py` locks conversations across processes, lends them and takes them back, and lets a Stop find a waiting author. Only sending words needs the conversation; a reading, a reaction or another change does not. If another turn holds the conversation, my send is refused and the refusal names that turn. That the refusal names a turn does not mean that a note would reach that turn. The same file records whether the loop of a turn or of a work still takes in messages (`open_author_intake`). So what my human writes after its last look goes to the room, and a message in a place can start a new turn; neither is left in a mailbox that nobody reads again.
 
 **What a turn in a place may do.** It runs with the autonomy level of Consciousness. It may spend what is left of the day's allowance, but no more than the limit for one task. It has no shorter list of tools of its own: besides the rules for all my works, only the state of the place and the Safety check limit what it may do there. `tell_task` reaches an author whether it was moved to a Project or not, and refuses, saying why, if the author is closed or cannot be read. One that was moved also hears what my human writes in that Project, while it still takes messages and is the only work that reads that room. The roster of works lists a moved turn, whichever process it runs in; a turn that stays in its place is shown apart from the roster.
 
@@ -111,6 +111,8 @@ During a wait these things hold:
 A returning author updates its own entry in `open_turns` (`first_lent_at` tells which record is newer) and never overwrites what a newer turn has written about the conversation's last turn.
 
 A connector may report its waiting messages, each with its whole text, with an event or a later POST about a work, never with a GET (`transport_queue`). `presence_observations.py` keeps that as a dated observation. It is not an inbox, admits nothing and proves no delivery. If the report is missing, the number of waiting messages is unknown.
+
+**What waits when two chats wake me at once.** Two arrivals from outside chats can hold both permits for wakes (§6.2 "Where prices come from"). Neither holds a permit for intake or for checking who is asking, nor a shared worker. A third waking message waits with its words saved, and a third opening of a call waits unsaved. A waking message from a linked Ouroboros takes no such permit and does occupy a shared worker.
 
 ### What I am shown and how I answer
 

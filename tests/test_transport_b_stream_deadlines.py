@@ -53,13 +53,11 @@ def isolated(tmp_path, monkeypatch):
         yield tmp_path
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_json_and_stream_parity_with_usage_tail(isolated, asynchronous):
+def test_json_and_stream_parity_with_usage_tail(isolated):
     wire = sse(chunk({"role": "assistant", "content": "do"}), chunk({"content": "ne"}, "stop"),
                chunk({"content": "", "role": "assistant"}, "stop", usage=completion()["usage"]))
     response = WireResponse(wire, step=lambda: assert_unsettled(isolated))
-    result = run_driver(lambda **k: SimpleNamespace(response=response), payload(stream=True), target(),
-                        asynchronous=asynchronous).model_dump()
+    result = run_driver(lambda **k: SimpleNamespace(response=response), payload(stream=True), target()).model_dump()
     receipt = result.pop("_stream_receipt")
     assert result == completion()
     client = LLMClient()
@@ -109,21 +107,10 @@ def test_recorded_gemini_multicall_frames_through_the_driver(isolated):
     assert normalized_usage["response_provider"] == "Google"
 
 
-@pytest.mark.parametrize(("failure", "asynchronous"), [
-    ("eof", False),
-    ("eof", True),
-    ("missing_finish", False),
-    ("error_first", False),
-    ("error_first", True),
-    ("error_mid", False),
-    ("error_free_claim", False),
-    ("error_free_claim", True),
-    ("disconnect", False),
-    ("cancel", False),
-    ("cancel", True),
-    ("malformed", False),
+@pytest.mark.parametrize("failure", [
+    "eof", "missing_finish", "error_first", "error_mid", "error_free_claim", "disconnect", "cancel", "malformed"
 ])
-def test_incomplete_stream_never_settles_or_replays(isolated, asynchronous, failure):
+def test_incomplete_stream_never_settles_or_replays(isolated, failure):
     wire = sse(chunk({"content": "partial", "tool_calls": [{"index": 0, "id": "t", "type": "function",
                            "function": {"name": "lookup", "arguments": '{"q":"ok"}'}}]}), done=False)
     error = {"error": {"code": "server_error", "message": "stream_options unsupported; upstream lost"}}
@@ -146,13 +133,13 @@ def test_incomplete_stream_never_settles_or_replays(isolated, asynchronous, fail
         calls.append(kw)
         return response
     with pytest.raises(BaseException) as caught:
-        run_driver(send, payload(stream=True), target(), asynchronous=asynchronous)
+        run_driver(send, payload(stream=True), target())
     exc = caught.value
     assert len(calls) == 1 and response.closed
-    from ouroboros.transport_custody import _capture_on_chain, transport_exception_cause
+    from ouroboros.transport_custody import _capture_on_chain
     assert _capture_on_chain(exc).state == "unresolved"
-    while not hasattr(exc, "stream_receipt") and transport_exception_cause(exc) is not None:
-        exc = transport_exception_cause(exc)
+    while not hasattr(exc, "stream_receipt") and exc.__cause__ is not None:
+        exc = exc.__cause__
     # missing_finish reached [DONE]: complete wire judged unusable (a verdict, not an
     # unknown outcome); without a usage frame its money stays unknown like the rest.
     rejected = failure == "missing_finish"
@@ -214,16 +201,16 @@ def test_rejected_terminal_body_settles_usage_and_classifies_provider_error(isol
     assert (classification.kind, classification.retry_same_request) == ("provider_error", False)
 
 
-@pytest.mark.parametrize("asynchronous,ttl,extra,expected", [
-    (False, "1h", {}, 5e-7), (True, "1h", {}, 5e-7), (False, "5m", {}, 2e-6),
-    (False, "1h", {"cache_creation": {"ephemeral_5m_input_tokens": 2}}, 2e-6),
-    (False, "1h", {"cache_creation": {"ephemeral_5m_input_tokens": 1}}, None),
-    (False, "", {}, None), (False, "default", {}, None),
-    (False, "1h", {"cost": 0}, 0), (False, "1h", {"cost": 0.031}, 0.031), (True, "1h", {"cost": 0.031}, 0.031),
-    (False, "", {"cost_evidence": {"cache_write_ttl": {"source": "sent_candidate", "ttl": "1h"}}}, None),
+@pytest.mark.parametrize("ttl,extra,expected", [
+    ("1h", {}, 5e-7), ("5m", {}, 2e-6),
+    ("1h", {"cache_creation": {"ephemeral_5m_input_tokens": 2}}, 2e-6),
+    ("1h", {"cache_creation": {"ephemeral_5m_input_tokens": 1}}, None),
+    ("", {}, None), ("default", {}, None),
+    ("1h", {"cost": 0}, 0), ("1h", {"cost": 0.031}, 0.031),
+    ("", {"cost_evidence": {"cache_write_ttl": {"source": "sent_candidate", "ttl": "1h"}}}, None),
 ])
 def test_rejected_router_frame_can_price_from_its_exact_send_without_claiming_an_observed_ttl(
-    isolated, monkeypatch, asynchronous, ttl, extra, expected,
+    isolated, monkeypatch, ttl, extra, expected,
 ):
     from ouroboros import pricing
     from ouroboros.llm_attempt import _applied_payload_cache_ttl
@@ -245,7 +232,7 @@ def test_rejected_router_frame_can_price_from_its_exact_send_without_claiming_an
         return WireResponse(sse(chunk({"tool_calls": 1}, "stop", usage=frame)))
 
     with pytest.raises(RejectedProviderStream) as caught:
-        run_driver(create, outgoing, {**public_openrouter_target(), "resolved_model": model, "usage_model": model}, asynchronous=asynchronous)
+        run_driver(create, outgoing, {**public_openrouter_target(), "resolved_model": model, "usage_model": model})
     attempt, = rows(isolated)
     assert sent_ttls == [ttl]
     assert caught.value.stream_receipt["attempt_id"] == attempt["attempt_id"]
@@ -925,9 +912,8 @@ def test_error_frame_carrying_its_own_usage_settles_the_attempt(isolated):
     assert rows(isolated)[-1]["state"] == "settled" and rows(isolated)[-1]["cost_usd"] == 0.25
 
 
-@pytest.mark.parametrize(("field", "asynchronous"), [
-    ("stream", False), ("stream_options", False), ("stream_options", True)])
-def test_stream_rejection_uses_existing_wire_recovery(isolated, asynchronous, field):
+@pytest.mark.parametrize("field", ["stream", "stream_options"])
+def test_stream_rejection_uses_existing_wire_recovery(isolated, field):
     calls = []
     def send(**kw):
         calls.append(kw)
@@ -936,14 +922,13 @@ def test_stream_rejection_uses_existing_wire_recovery(isolated, asynchronous, fi
         if kw.get("stream"):
             return WireResponse(sse(chunk({"content": "done"}, "stop", usage=completion()["usage"])))
         return AssembledResponse(completion())
-    run_driver(send, payload(stream=True, stream_options={"include_usage": True}), target(), asynchronous=asynchronous)
+    run_driver(send, payload(stream=True, stream_options={"include_usage": True}), target())
     assert len(calls) == 2 and field not in calls[1]
     assert ("stream" in calls[1]) == (field == "stream_options")
     assert calls[1]["max_tokens"] == 1024 and calls[1]["reasoning_effort"] == "high"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_each_recovery_reads_current_deadline(isolated, monkeypatch, asynchronous):
+def test_each_recovery_reads_current_deadline(isolated, monkeypatch):
     now = [100.0]
     monkeypatch.setattr(model_wait, "monotonic_now", lambda slot=None: now[0])
     calls = []
@@ -957,12 +942,11 @@ def test_each_recovery_reads_current_deadline(isolated, monkeypatch, asynchronou
         return AssembledResponse(completion())
     with model_wait.execution_deadline_scope(110):
         run_driver(send, payload(temperature=0.2, response_format={"type": "json_object"}, timeout=600),
-                   target(), asynchronous=asynchronous)
+                   target())
     assert [call["timeout"] for call in calls] == [10, 7, 4]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_exhaustion_preserves_earlier_paid_capture(isolated, monkeypatch, asynchronous):
+def test_exhaustion_preserves_earlier_paid_capture(isolated, monkeypatch):
     now = [100.0]
     monkeypatch.setattr(model_wait, "monotonic_now", lambda slot=None: now[0])
     calls = []
@@ -971,7 +955,7 @@ def test_exhaustion_preserves_earlier_paid_capture(isolated, monkeypatch, asynch
         now[0] = 111
         raise Rejected("temperature unsupported")
     with model_wait.execution_deadline_scope(110), pytest.raises(PhysicalDispatchInterrupted) as caught:
-        run_driver(send, payload(temperature=0.2), target(), asynchronous=asynchronous)
+        run_driver(send, payload(temperature=0.2), target())
     from ouroboros.transport_custody import is_pre_dispatch_transport_failure
     assert len(calls) == 1
     assert not is_pre_dispatch_transport_failure(caught.value)
@@ -1008,8 +992,7 @@ def test_slow_candidate_preparation_rechecks_before_dispatch(isolated, monkeypat
     assert caught.value.physical_attempt_capture.candidate_manifest_ref
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_slow_recovery_preparation_keeps_both_attempt_receipts(isolated, monkeypatch, asynchronous):
+def test_slow_recovery_preparation_keeps_both_attempt_receipts(isolated, monkeypatch):
     import ouroboros.observability as observability
     from ouroboros.transport_custody import is_pre_dispatch_transport_failure
     now, prepared, sent = [100], [], []
@@ -1026,7 +1009,7 @@ def test_slow_recovery_preparation_keeps_both_attempt_receipts(isolated, monkeyp
         raise Rejected("temperature unsupported")
     monkeypatch.setattr(observability, "persist_physical_candidate", persist)
     with model_wait.execution_deadline_scope(110), pytest.raises(PhysicalDispatchInterrupted) as caught:
-        run_driver(send, payload(temperature=0.2), target(), asynchronous=asynchronous)
+        run_driver(send, payload(temperature=0.2), target())
     assert len(sent) == 1
     assert caught.value.physical_attempt_capture.state == "unresolved"
     assert caught.value.deadline_attempt_capture.state == "released"
@@ -1086,16 +1069,15 @@ def test_quota_pause_is_execution_only_and_network_wait_spends_time(isolated, mo
         model_wait._CURRENT.reset(token)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_default_timeout_and_no_proxy_phases(isolated, monkeypatch, asynchronous):
+def test_default_timeout_and_no_proxy_phases(isolated, monkeypatch):
     seen = []
-    run_driver(lambda **kw: (seen.append(kw), AssembledResponse(completion()))[1], payload(), target(), asynchronous=asynchronous)
+    run_driver(lambda **kw: (seen.append(kw), AssembledResponse(completion()))[1], payload(), target())
     assert "timeout" not in seen[0]
     timeout = LLMClient._no_proxy_timeout(120)
     assert timeout.connect == 30 and timeout.read == 120
     monkeypatch.setattr(model_wait, "monotonic_now", lambda slot=None: 100)
     with model_wait.execution_deadline_scope(105):
-        run_driver(lambda **kw: (seen.append(kw), AssembledResponse(completion()))[1], payload(timeout=timeout), target(), asynchronous=asynchronous)
+        run_driver(lambda **kw: (seen.append(kw), AssembledResponse(completion()))[1], payload(timeout=timeout), target())
     assert seen[-1]["timeout"].as_dict() == {"connect": 5, "read": 5, "write": 5, "pool": 5}
 
 
@@ -1158,6 +1140,34 @@ def test_native_sse_private_receipt_and_json_parity(isolated, monkeypatch, forke
     assert "private-signature" not in json.dumps(public_custody_projection(msg))
     assert sent[0]["stream"] is True and sent[0]["json"]["stream"] is True
     assert response.closed and rows(isolated)[-1]["cost_usd"] == 0.4
+
+
+@pytest.mark.parametrize(("allowed", "streamed", "whole"), [
+    (None, True, False), (120, True, False), (2700, True, False), (60, False, True), (None, True, True)])
+def test_two_minutes_on_the_anthropic_key_bound_a_silence_and_not_the_whole_answer(isolated, monkeypatch, allowed, streamed, whole):
+    """A reviewer on the person's own Anthropic key names no time (``review_transport_timeout``) and asked for no stream,
+    so the lane's 120 seconds bounded all of its thinking: a review of three minutes was written for nobody, and so was
+    a deep self-review's report. It is a stream now, as Main's is; a caller that allows less keeps a whole answer, and a
+    gateway that answers whole all the same is read as before."""
+    import requests
+    events, expected = native_events()
+    sent = []
+
+    def post(*_args, **kw):
+        sent.append(kw)
+        if whole:
+            return SimpleNamespace(status_code=200, headers={"content-type": "application/json"}, json=lambda: expected)
+        response = WireResponse(sse(*events, done=False))
+        response.headers["content-type"] = "text/event-stream; charset=utf-8"
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    client = LLMClient()
+    msg, usage = client._chat_anthropic(target("anthropic"), MESSAGES, TOOLS, "high", 1024, "auto", timeout=allowed)
+    known, _ = client._normalize_anthropic_response(expected, target("anthropic"), prompt_cache_ttl=usage.get("prompt_cache_ttl"))
+    assert msg == known and usage["completion_tokens"] == 12
+    assert [bool(kw["json"].get("stream")) for kw in sent] == [bool(kw.get("stream")) for kw in sent] == [streamed]
+    assert sent[0]["timeout"] == (allowed or 120)
 
 
 @pytest.mark.parametrize(("fragments", "expected_args"), [
@@ -1308,8 +1318,7 @@ def test_native_http_200_sse_error_keeps_producer_facts_and_custody(isolated, mo
 
 
 @pytest.mark.parametrize("no_proxy", [False, True])
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_public_remote_chat_carries_stream_deadline_and_custom_receipts(isolated, monkeypatch, asynchronous, no_proxy):
+def test_public_remote_chat_carries_stream_deadline_and_custom_receipts(isolated, monkeypatch, no_proxy):
     client = LLMClient()
     calls = []
     wire = sse(chunk({"tool_calls": [{"index": 0, "id": "c", "type": "custom", "custom": {"name": "lookup", "input": '{"q":"yes"}'}}]},
@@ -1317,23 +1326,16 @@ def test_public_remote_chat_carries_stream_deadline_and_custom_receipts(isolated
     def send(**kw):
         calls.append(kw)
         return WireResponse(wire)
-    async def async_send(**kw):
-        return send(**kw)
-    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=async_send if asynchronous else send)))
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=send)))
     class Closer:
         def close(self):
             pass
-        async def aclose(self):
-            pass
     monkeypatch.setattr(client, "_resolve_remote_target", lambda model: target("openai"))
     monkeypatch.setattr(client, "_get_remote_client", lambda t: sdk)
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda t: sdk)
     monkeypatch.setattr(client, "_make_no_proxy_client", lambda t, timeout: (sdk, Closer()))
-    monkeypatch.setattr(client, "_make_no_proxy_async_client", lambda t, timeout: (sdk, Closer()))
     monkeypatch.setattr(deadline_utils, "utc_now", lambda: datetime.fromtimestamp(100, timezone.utc))
-    kwargs = dict(messages=MESSAGES, model="openai::test", tools=TOOLS, stream=True, caller_deadline_ts=110,
-                  reasoning_effort="high", max_tokens=1024, no_proxy=no_proxy)
-    msg, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    msg, usage = client.chat(messages=MESSAGES, model="openai::test", tools=TOOLS, stream=True, caller_deadline_ts=110,
+                             reasoning_effort="high", max_tokens=1024, no_proxy=no_proxy)
     assert msg["tool_calls"][0]["function"] == {"name": "lookup", "arguments": '{"q":"yes"}'}
     assert usage["_request_wire_custom_receipts"][0].allows_execution
     assert calls[0]["stream"] is True and calls[0]["stream_options"] == {"include_usage": True}
@@ -1397,8 +1399,7 @@ def test_native_recovery_rereads_execution_deadline(isolated, monkeypatch, forke
     assert seen[0]["json"]["max_tokens"] == seen[1]["json"]["max_tokens"] == 1024
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_local_and_model_operation_transports_receive_no_stream_option(isolated, monkeypatch, asynchronous):
+def test_local_and_model_operation_transports_receive_no_stream_option(isolated, monkeypatch):
     import ouroboros.llm_claudexor as operations
     client = LLMClient()
     seen = []
@@ -1409,25 +1410,21 @@ def test_local_and_model_operation_transports_receive_no_stream_option(isolated,
     def operation(*args, **kwargs):
         seen.append(kwargs)
         return {"content": "operation"}, {}
-    async def async_operation(*args, **kwargs):
-        return operation(*args, **kwargs)
     monkeypatch.setattr(client, "_chat_local", local)
     monkeypatch.setattr(client, "_resolve_remote_target", lambda model: target("claudexor"))
     monkeypatch.setattr(operations, "chat_claudexor", operation)
-    monkeypatch.setattr(operations, "chat_claudexor_async", async_operation)
     for use_local in (True, False):
-        kwargs = dict(messages=MESSAGES, model="claudexor::fixture::model", stream=True, use_local=use_local)
-        result = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+        result = client.chat(messages=MESSAGES, model="claudexor::fixture::model", stream=True, use_local=use_local)
         assert result[0]["content"] == ("local" if use_local else "operation")
     assert all("stream" not in kwargs and "stream_options" not in kwargs for kwargs in seen)
 
 
-@pytest.mark.parametrize(("terminal", "no_proxy", "asynchronous", "limit"), [
-    (False, False, False, False), (True, True, False, False), (True, True, True, False),
-    (True, False, False, True), (True, True, False, True), (True, True, True, True),  # a later output limit
+@pytest.mark.parametrize(("terminal", "no_proxy", "limit"), [
+    (False, False, False), (True, True, False),
+    (True, False, True), (True, True, True),  # a later output limit
 ])
-def test_actual_sdk_loopback_sse_and_cleanup(isolated, monkeypatch, asynchronous, no_proxy, terminal, limit):
-    """The real SDK's stream through public ``chat``/``chat_async``: its usage, a later output limit's plain label
+def test_actual_sdk_loopback_sse_and_cleanup(isolated, monkeypatch, no_proxy, terminal, limit):
+    """The real SDK's stream through public ``chat``: its usage, a later output limit's plain label
     included, stays JSON for every caller and for ``chat_observed``'s record (#4028)."""
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1460,15 +1457,7 @@ def test_actual_sdk_loopback_sse_and_cleanup(isolated, monkeypatch, asynchronous
     monkeypatch.setattr(client, "_resolve_remote_target", lambda model: route)
     try:
         kwargs = dict(messages=MESSAGES, model="openai-compatible::fixture", stream=True, no_proxy=no_proxy, timeout=5)
-        if asynchronous:
-            async def call_and_close():
-                try:
-                    return await client.chat_async(**kwargs)
-                finally:
-                    for sdk in client._async_remote_clients.values():
-                        await sdk.close()
-            operation = lambda: asyncio.run(call_and_close())
-        elif limit:
+        if limit:
             monkeypatch.setattr(llm_observability, "new_call_id", lambda kind: f"{kind}_fixture")
             operation = lambda: llm_observability.chat_observed(client, drive_root=isolated, task_id="t-obs", **kwargs)
         else:
@@ -1482,7 +1471,7 @@ def test_actual_sdk_loopback_sse_and_cleanup(isolated, monkeypatch, asynchronous
         assert usage["stream_receipt"]["anomalies"]["count"] == (0 if terminal else 1) + limit
         assert usage["response_finish_reason"] == "stop" and json.dumps(usage)
         assert usage.get(LATER_OUTPUT_LIMIT_USAGE_KEY) == ("length" if limit else None)
-        if limit and not asynchronous:
+        if limit:
             recorded = read_call_payload(isolated, task_id="t-obs", call_id="llm_call_fixture_response")[1]
             assert recorded["usage"][LATER_OUTPUT_LIMIT_USAGE_KEY] == "length"
         assert observed[0]["stream"] is True and observed[0]["stream_options"]["include_usage"] is True
@@ -1496,9 +1485,8 @@ def test_actual_sdk_loopback_sse_and_cleanup(isolated, monkeypatch, asynchronous
     assert not thread.is_alive()
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_native_async_cancellation_keeps_worker_until_physical_terminal(isolated, monkeypatch, asynchronous):
-    """An ordinary call leaves its sent request at the owner's Pause; an asynchronous one is cancelled and joins it."""
+def test_a_paused_native_call_leaves_its_worker_until_the_physical_terminal(isolated, monkeypatch):
+    """A call leaves its sent request at the owner's Pause; the worker settles it when the reply ends."""
     import threading
     import requests
     from ouroboros import owner_pause
@@ -1516,25 +1504,9 @@ def test_native_async_cancellation_keeps_worker_until_physical_terminal(isolated
     monkeypatch.setattr(requests, "post", lambda *a, **kw: response)
     client = LLMClient()
     monkeypatch.setattr(client, "_resolve_remote_target", lambda model: target("anthropic"))
-    asked = dict(messages=MESSAGES, model="anthropic::fixture", stream=True)
-    async def cancelled():
-        pending = asyncio.create_task(client.chat_async(**asked))
-        try:
-            assert await asyncio.to_thread(entered.wait, 5)
-            pending.cancel()
-            await asyncio.sleep(0)
-            assert not pending.done()
-            assert_unsettled(isolated)
-            release.set()
-            with pytest.raises(asyncio.CancelledError) as caught:
-                await pending
-            from ouroboros.transport_custody import _capture_on_chain
-            assert _capture_on_chain(caught.value).state == "settled"
-        finally:
-            release.set()
     async def paused():
         with receiver_abandonable():
-            pending = asyncio.create_task(asyncio.to_thread(client.chat, **asked))
+            pending = asyncio.create_task(asyncio.to_thread(client.chat, MESSAGES, "anthropic::fixture", stream=True))
         try:
             assert await asyncio.to_thread(entered.wait, 5)
             owner_pause.install_fence(isolated, "stream-task", request_id="pause")
@@ -1546,5 +1518,5 @@ def test_native_async_cancellation_keeps_worker_until_physical_terminal(isolated
             release.set()
         await asyncio.wrap_future(caught.value.model_sender_future)
     write_task_result(isolated, "stream-task", "running", root_task_id="stream-task")
-    asyncio.run(cancelled() if asynchronous else paused())
+    asyncio.run(paused())
     assert response.closed and rows(isolated)[-1]["state"] == "settled"

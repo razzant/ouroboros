@@ -10,6 +10,7 @@ archive validation; this file now covers registry-client boundaries.
 
 from __future__ import annotations
 
+import urllib.request
 from unittest import mock
 
 import pytest
@@ -17,6 +18,7 @@ import pytest
 from ouroboros.marketplace import clawhub as clawhub_mod
 from ouroboros.marketplace.clawhub import ClawHubClientError, info
 from tests._clawhub_registry import Registry
+from tests._proxies import PROXY, behind_a_proxy
 
 
 def _mock_response(body: bytes, *, status: int = 200, headers: dict | None = None):
@@ -67,7 +69,7 @@ def test_a_skill_is_asked_for_by_its_author_and_a_shared_name_answers_with_its_a
     assert registry.asked == [("packages weather", "Steipete"), ("download weather", "steipete")]
     assert info("oc-weather").slug == "hillstreet-ph/oc-weather", "a name one author publishes names its author"
 
-    with pytest.raises(clawhub_mod.ClawHubAuthorNeeded, match="on ClawHub: steipete, lfengwa2. Say whose") as asked:
+    with pytest.raises(clawhub_mod.ClawHubAuthorNeeded, match="on ClawHub: steipete/weather, lfengwa2/weather. Name one") as asked:
         info("weather")
     assert asked.value.choices == ["steipete/weather", "lfengwa2/weather"]
     with pytest.raises(clawhub_mod.ClawHubNotFoundError):
@@ -86,6 +88,12 @@ def test_the_registry_follows_the_process_proxy_rule(monkeypatch, stated, worker
     if stated is not None:
         monkeypatch.setenv(utils.TRANSPORT_NO_PROXY_ENV, stated)
     assert clawhub_mod._active_opener() is no_proxy
+
+
+def test_a_process_told_not_to_ask_the_system_keeps_the_environments_proxy(monkeypatch):
+    behind_a_proxy(monkeypatch, forked=True)
+    [handler] = [each for each in clawhub_mod._build_opener(True).handlers if isinstance(each, urllib.request.ProxyHandler)]
+    assert handler.proxies["https"] == PROXY
 
 
 # ---------------------------------------------------------------------------

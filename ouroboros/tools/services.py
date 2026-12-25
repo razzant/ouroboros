@@ -674,6 +674,8 @@ def _start_service(
         return _refused_before_start(ctx, output_refusal)
     before_outputs, baseline_problem = _declared_output_baseline(
         ctx, declared_outputs, workdir, cwd_root=cwd_root, binding=binding, output_context=output_context)
+    if baseline_problem:
+        before_outputs = {}  # whole or none: by an empty one the stop knows and says it (``_baseline_gap_note``)
     baseline_note = {"output_baseline_unavailable": baseline_problem} if baseline_problem else {}
     # Resolve the effective keep BEFORE choosing a backend: a task-level
     # service_teardown='keep' must reach the executor path too, else an

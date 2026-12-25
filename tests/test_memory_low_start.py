@@ -6,6 +6,9 @@ The start's own Max room decides (``memory_floor.lowered_cause``: memory, what t
 the line, without numbers, goes through the terminal outbox under one id per task attempt when its cause has no open
 period; a start of the opener's kind (its room and work room) that holds Max closes its periods silently; a delegated
 child or nanny, the owner's Low or Nano and an unknown window neither send nor touch the periods.
+
+A window's Nano has its own line (owner, 23.12.2026: nobody who chose Max or Low sits in it unseen), at a start and mid-run
+alike, after the first answer in it: ``window_learning.note_nano``. A live call has no such answer and keeps the line of its start.
 """
 import json
 from types import SimpleNamespace
@@ -212,3 +215,102 @@ def test_a_failing_outbox_never_fails_the_start_and_keeps_the_episode_closed(tmp
     loop._note_low_start(ctx, _plan(_room()), "low", "u", None)
     loop._note_low_start(ctx, _plan(_room()), "low", "v", None)
     assert [event["delivery_id"] for _root, event in sent] == ["low_start:t:1", "low_start:u:1"]
+
+
+# --- a window's Nano ----------------------------------------------------------------------------------------------
+
+def _answered(root, mode="nano", *, preferred="max", model="opus", room="1", task="rootA", role="integrator", long=False,
+              slot=None, core=True, at=1, window=300_000):
+    """One answered request of a work on ``model``, as the round hands it over."""
+    from ouroboros.window_learning import note_nano
+
+    plan = SimpleNamespace(core=object() if core else None, preferred_mode=preferred, model=model, low_start=long,
+                           window_record=None, window_tokens=window,
+                           projection=lambda _mode: SimpleNamespace(memory_facts={"role": role, "room_id": room}))
+    slot = slot or SimpleNamespace(task_metadata={"budget_drive_root": str(root)}, drive_root=root / "drive", task_attempt=None)
+    note_nano(SimpleNamespace(context_fit_plan=plan, tools=SimpleNamespace(_ctx=slot), active_context_mode=mode, task_id=task,
+                              round_idx=at, event_queue=None))
+    return slot
+
+
+@pytest.mark.parametrize("preferred", ["max", "low"])
+@pytest.mark.parametrize("window,long,why", [
+    (300_000, False, "by the counts so far what it starts with, your message included, leaves no room for the work there"),
+    (300_000, True, "by the counts so far the work itself is too long for that"), (0, True, "how large that window is could not be read yet")])
+def test_a_work_a_window_keeps_in_nano_says_why_and_what_ends_it(tmp_path, sent, preferred, window, long, why):
+    """For a chosen Max and a chosen Low, with the model and its window named, as the count it is, or that nobody knows it; the
+    notice carries the same line as one translatable template with its closed mode names."""
+    from ouroboros.host_notice import context_mode_term
+
+    chosen = preferred.capitalize()
+    _answered(tmp_path, preferred=preferred, long=long, window=window)
+    [(root, event)] = sent
+    assert event["text"] == (f"Task rootA runs in Nano, the reduced form, until the window of opus{' (300,000 tokens)' if window else ''} or a "
+                             f"wider one holds it in Low: {why}. Your setting stays {chosen}.")
+    notice = event["progress_meta"]["notice"]
+    assert notice["template"].format_map(notice["values"]) == event["text"] and notice["code"] == "window_nano"
+    assert notice["terms"] == {"nano": context_mode_term("nano"), "low": context_mode_term("low"), "chosen": context_mode_term(preferred)}
+    assert root == tmp_path.resolve() and (event["chat_id"], event["role"], event["system_type"]) == (7, "system", "low_start_notice")
+
+
+def test_the_nano_line_goes_once_a_period_beside_an_open_low_period(tmp_path, sent):
+    """The second work and the second request of a period add nothing; an open Low period silences neither line. An answer
+    above Nano on the same model closes the period without a word, so a later Nano speaks again; another model has its own.
+    A delegated focus, a Nano my human chose and a plan without a captured core send nothing and close nothing."""
+    ctx = SimpleNamespace(task_metadata={"budget_drive_root": str(tmp_path)}, drive_root=tmp_path / "drive", task_attempt=None)
+    bit = tmp_path.resolve() / "state" / "low_start_episode.json"
+    periods = lambda: set(json.loads(bit.read_text(encoding="utf-8"))) if bit.exists() else None
+    loop._note_low_start(ctx, _plan(_room(room_id="5")), "low", "rootL", None)
+    slot = _answered(tmp_path)
+    assert periods() == {"memory", "nano:opus:7"} and len(sent) == 2
+    _answered(tmp_path, slot=slot), _answered(tmp_path, task="rootB")
+    for silent in ({"role": "child"}, {"role": "nanny"}, {"preferred": "nano"}, {"core": False}):
+        _answered(tmp_path, model="other", task="quiet", **silent), _answered(tmp_path, mode="low", **silent)
+    assert periods() == {"memory", "nano:opus:7"} and len(sent) == 2
+    _answered(tmp_path, mode="low", model="wide")
+    for room in ("1", None):
+        loop._note_low_start(ctx, _plan(_room("held", room_id=room), model="wide"), "max", "wake", None)
+    assert "nano:opus:7" in periods()  # another model proves nothing of this window, nor does a start that holds Max on it
+    _answered(tmp_path, mode="low", slot=slot)
+    assert periods() == {"memory"} and len(sent) == 2
+    _answered(tmp_path, slot=slot, at=9)  # a later period of the same work: another id, which the outbox does not take for a replay
+    _answered(tmp_path, model="small")
+    assert [event["delivery_id"] for _root, event in sent] == [
+        "low_start:rootL:1", "nano:opus:rootA:1:1", "nano:opus:rootA:1:9", "nano:small:rootA:1:1"]
+    assert all(event["task_id"] == "" for _root, event in sent)
+
+
+def test_works_of_one_chat_share_the_period_and_none_is_lost_or_told_twice(tmp_path, sent, monkeypatch):
+    """The shared file alone opens and closes it. An answer above Nano closes it for a work that never left Low too, so the
+    next work's fall is told; a work told of its own stretch is not told again after that. A line nobody queued goes after the
+    next answer."""
+    low = _answered(tmp_path, mode="low", task="rootLow")
+    long = _answered(tmp_path, task="rootA")
+    _answered(tmp_path, mode="low", task="rootLow", slot=low, at=2), _answered(tmp_path, task="rootA", slot=long, at=2)
+    _answered(tmp_path, task="rootB")
+    monkeypatch.setattr(outbox, "enqueue_terminal_delivery_outcome", lambda *_args, **_kw: outbox.ENQUEUE_UNAVAILABLE)
+    lost = _answered(tmp_path, model="small", task="rootC")
+    monkeypatch.setattr(outbox, "enqueue_terminal_delivery_outcome", lambda root, event, **_kw: sent.append((root, event)) or "queued")
+    _answered(tmp_path, model="small", task="rootC", slot=lost, at=2)
+    assert [event["delivery_id"] for _root, event in sent] == ["nano:opus:rootA:1:1", "nano:opus:rootB:1:1", "nano:small:rootC:1:2"]
+
+
+@pytest.mark.parametrize("room,told", [("my Main", 1), ("my own messenger", 42_000), ("another person's messenger", 7), ("no room", 7),
+                                       ("a Project", "its room"), ("my Main, then moved to a Project", "its room")])
+def test_the_nano_line_goes_where_the_work_lives_now_and_never_to_another_person(tmp_path, sent, monkeypatch, room, told):
+    """The real registry, bindings and resolver. A messenger's chats share the numbers of Projects' rooms, so only a registered
+    Project and the chat bound as his own are my human's; everything else goes to his primary chat (7 here)."""
+    from ouroboros.contracts.chat_id_policy import is_project_chat_id
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from supervisor import state
+
+    monkeypatch.setattr(state, "control_in_copy", lambda _path, key: (True, 42_000 if key == "owner_external_chat_id" else None))
+    home = create_project(tmp_path, "beta")["chat_id"]
+    chat = {"my own messenger": 42_000, "another person's messenger": 55_555, "no room": None, "a Project": home}.get(room, 1)
+    assert is_project_chat_id(55_555)
+    slot = SimpleNamespace(task_id="rootA", task_metadata={"budget_drive_root": str(tmp_path)}, drive_root=tmp_path / "drive",
+                           task_attempt=None, current_chat_id=chat)
+    if "moved" in room:
+        bind_task_to_project(tmp_path, "rootA", "beta", origin={"absent": "post_hoc_unresolved"})
+    _answered(tmp_path, slot=slot, room=str(chat or 1))
+    assert [event["chat_id"] for _root, event in sent] == [home if told == "its room" else told]

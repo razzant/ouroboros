@@ -4,9 +4,9 @@ import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml, keepLineBreaks } from './utils.js';
 import { fetchJson, jsonPost } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { downloadViaHostBridge } from './ui_helpers.js';
+import { downloadViaHostBridge, openListedFile, shellBridgeApi } from './ui_helpers.js';
 import { bindMenu } from './ui_interactions.js';
-import { bindFilesWords, markField, markNote, refreshFailed, requestFailed, say, sizeLine } from './files_say.js';
+import { FILE_CHANGED, bindFilesWords, markField, markNote, refreshFailed, requestFailed, say, sizeLine } from './files_say.js';
 
 // A row is its folder or file glyph in the secondary ink (the folder is the Files page's own icon, the file the one
 // every attachment wears), the name, a file's size, and a folder's quiet chevron: what a row does is the row itself.
@@ -14,6 +14,7 @@ const entryIcon = (type) => `<span class="files-entry-icon" aria-hidden="true">$
 const CHOOSE_A_FILE = 'Choose a file to preview it.';
 // Why a text is only shown (the host's `read_only`), never saved back over the file.
 const READ_ONLY_WHY = { size: 'preview truncated', encoding: 'part of it is not readable as text' };
+const readOnlyWhy = (data) => data.read_only ?? (data.truncated ? ['size'] : []);  // an older host names no reason
 // A hidden (dot) entry follows the folder's own ones, in the meta ink (style.css), and Hidden files off leaves it out.
 const hiddenEntry = (entry) => entry.name.startsWith('.');
 
@@ -241,7 +242,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         saveBtn.textContent = state.editorSaving ? 'Saving…' : 'Save';
         const fileSelected = state.selectedType === 'file' && Boolean(state.selectedPath);
         downloadBtn.hidden = !fileSelected;
-        openExternalBtn.hidden = !fileSelected;
+        openExternalBtn.hidden = !fileSelected || !shellBridgeApi(window);  // elsewhere it would only download again
         markUnsaved();
     }
 
@@ -317,7 +318,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         textarea.addEventListener('input', (event) => {
             draftRevision += 1;
             state.editorValue = mark + keepLineBreaks(state.editorValue.slice(mark.length), textarea.value, state.editorOriginal.slice(mark.length),
-                { cut, undone: /^history/.test(event.inputType || '') });
+                { cut, undone: event.inputType === 'historyUndo' });
             state.editorDirty = state.editorValue !== state.editorOriginal || state.editorFilename !== state.editorOriginalFilename;
             showStatus('');
             updateEditorActions();
@@ -326,17 +327,8 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         return wrapper;
     }
 
-    async function showModal({ title, message, messageParams = null, input = false, initialValue = '', confirmLabel, cancelLabel = 'Cancel', danger = false }) {
-        const result = await openConfirmDialog({
-            title,
-            body: message,
-            bodyParams: messageParams,
-            input,
-            initialValue,
-            confirmLabel,
-            cancelLabel,
-            danger,
-        });
+    async function showModal({ message: body, messageParams: bodyParams = null, danger = false, ...options }) {
+        const result = await openConfirmDialog({ body, bodyParams, danger, ...options });
         return typeof result === 'boolean' ? { confirmed: result, value: '' } : result;
     }
 
@@ -544,15 +536,23 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         syncLayer(false);
     }
     listen(window, 'ouro:page-shown', (event) => watchPanes(event?.detail?.page === 'files'));
+    listen(window, 'focus', () => { if (panesShown()) void noticeChangedElsewhere(); });
     if (appState?.activePage === 'files') watchPanes(true);
 
-    // A draft kept (owner 2026-11-03) began from `editorOriginal`: shown again, Files says if the file changed meanwhile.
+    // Shown again or back in front, Files reads the open file anew: another program may have saved it meanwhile (Open
+    // externally hands over the file itself). Its new text takes the old one's place, unless another view was asked for
+    // meanwhile; a draft kept (owner 2026-11-03) stays, and the page says that the file changed under it.
     async function noticeChangedElsewhere() {
-        const { editorPath: path, editorOriginal: original } = state;
-        if (!state.editorDirty || state.editorIsNew || !path) return;
+        const { editorPath: path, editorOriginal: original, editorWritable: writable } = state, request = viewRequest;
+        if (state.editorSaving || !path) return;
         const data = await fetchJson(`/api/files/read?${new URLSearchParams({ path })}`).catch(() => null);
-        if (!data || state.editorPath !== path || state.editorOriginal !== original || !state.editorDirty) return;
-        if (!data.is_text || data.truncated || (data.content || '') !== original) showStatus('This file changed after this draft began; Save replaces those changes.', 'warn');
+        if (!data || state.editorPath !== path || state.editorOriginal !== original) return;
+        const content = data.content || '', why = readOnlyWhy(data);
+        // A text that grew here past what the host returns: its beginning and its length are compared, all of it when it is saved.
+        const grown = writable && why.includes('size') && content !== original && original.startsWith(content) && data.size === new Blob([original]).size;
+        if (data.is_text && (grown || (content === original && writable === !why.length))) return;
+        if (!state.editorDirty && request === viewRequest) await loadFile(state.selectedPath, true).catch(showError);
+        if (state.editorDirty && state.editorPath === path) showStatus('{name} was changed elsewhere; your draft does not have those changes.', 'warn', { name: state.editorFilename });
     }
 
     // `text` is an English template (or a fact, or several) and `params` its values: names, paths and diagnostics stay as given.
@@ -603,9 +603,9 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         }
     }
 
-    async function loadFile(path) {
+    async function loadFile(path, again = false) {
         // The file already in the editor, its draft as it was (on the list alone, its row reopens it).
-        if (state.selectedPath === path && state.editorPath) {
+        if (!again && state.selectedPath === path && state.editorPath) {
             showPane('file', previewEl);
             return;
         }
@@ -634,10 +634,10 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             shown.meta = sizeLine(data.size, say('PDF preview'));
             shown.html = `<iframe class="files-preview-frame" sandbox="allow-same-origin" src="${escapeHtmlAttr(data.content_url)}" title="${escapeHtmlAttr(data.name || 'PDF preview')}"></iframe>`;
         } else if (!data.is_text) {
-            shown.node = previewNote('This kind of file has no preview here. Download it or open it externally.');
+            shown.node = previewNote(`This kind of file has no preview here. Download it ${shellBridgeApi(window) ? 'or open it externally' : 'to open it'}.`);
         } else {
             const content = data.content || '', name = data.name || '';
-            const why = data.read_only ?? (data.truncated ? ['size'] : []);  // an older host names no reason
+            const why = readOnlyWhy(data);
             // Save goes to the file this text was read from, wherever a link pressed leads by then.
             Object.assign(state, { editorPath: data.path || path, editorOriginalFilename: name, editorFilename: name,
                 editorOriginal: content, editorValue: content, editorWritable: !why.length });
@@ -648,18 +648,18 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             shown.readOnly = why.length > 0;
         }
         setPreview(shown);
-        showPane('file', previewEl);
+        if (!again) showPane('file', previewEl);
     }
 
     async function downloadFile(path, { openExternal = false } = {}) {
         if (!path) return;
         const url = `/api/files/download?${new URLSearchParams({ path })}`;
         const filename = path.split('/').filter(Boolean).pop() || 'download';
+        if (openExternal && await openListedFile(path)) return void showStatus('Opened {name} externally.', 'success', { name: filename });
         const result = await downloadViaHostBridge(url, filename, { openExternal });
         if (!result.native) return;
         const saved = { name: filename, path: result.path || say('Downloads') };  // the host's real path as it came
-        if (openExternal) showStatus('Opened a copy of {name}, saved to {path}. Changes made there stay in that copy.', 'success', saved);
-        else showStatus('{name} saved to {path}.', 'success', saved);
+        showStatus(openExternal ? 'Opened a copy of {name}, saved to {path}. Changes made there stay in that copy.' : '{name} saved to {path}.', 'success', saved);
     }
 
     async function createDirectory() {
@@ -667,8 +667,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             title: 'New folder',
             message: 'Name',
             input: true,
-            confirmLabel: 'Create', danger: false,
-            cancelLabel: 'Cancel',
+            confirmLabel: 'Create',
         });
         const name = (result?.value || '').trim();
         if (!result?.confirmed || !name) return;
@@ -677,7 +676,9 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         showStatus('Folder {name} created.', 'success', { name });
     }
 
-    async function finishFileOperation(view, { directory, path = '', type = 'dir', message }) {
+    // `but`: what the same action could not do. It stands in the status line with what was done: a narrow page shows no other.
+    async function finishFileOperation(view, { directory, path = '', type = 'dir', message, but = [] }) {
+        const said = [message, ...but], tone = but.length ? 'error' : 'success';
         const currentView = view.request === viewRequest;
         const replacePreview = currentView && view.revision === draftRevision;
         if (replacePreview) {
@@ -685,19 +686,19 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             state.selectedPath = path;
             state.selectedType = type;
             updateEditorActions();
-            setPreview({ path: path || state.rootPath, meta: message });
+            setPreview({ path: path || state.rootPath, meta: but.length ? '' : message });
             // What changed is in the folder: its list says so, with the message over it on a narrow page.
             showPane('list');
         }
-        showStatus(message, 'success');
+        showStatus(said, tone);
         // A completed write remains real, but it cannot take over newer work.
         // Refreshing the original folder must not cancel a newer navigation.
         if (!currentView || (!replacePreview && directory !== state.path)) return;
         try {
             await loadDirectory(directory, { skipLeaveCheck: true, skipEditorReset: true, keepStatus: true });
-            showStatus(message, 'success');
+            showStatus(said, tone);
         } catch (err) {
-            showStatus(refreshFailed(message, err), 'error');
+            showStatus(refreshFailed(said, err), 'error');
         }
     }
 
@@ -706,7 +707,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!clipboard) return;
         if (!(await canLeaveEditor())) return;
         const view = { request: viewRequest, revision: draftRevision };
-
+        showStatus(clipboard.mode === 'move' ? 'Moving {name}…' : 'Copying {name}…', 'muted', { name: clipboard.name });
         const data = await jsonPost('/api/files/transfer', {
             source_path: clipboard.path,
             destination_dir: destinationPath || '.',
@@ -727,27 +728,26 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!entry) return;
         if (!(await canLeaveEditor())) return;
 
-        const type = entry.is_symlink ? 'symlink' : entry.type, tree = type === 'dir';  // of a link only the link goes
+        const type = entry.is_symlink ? 'symlink' : entry.type, { name } = entry;
+        const [title, message, done] = type === 'symlink'
+            ? ['Delete link?', 'Delete the link "{name}"? What it leads to stays.', say('Link deleted: {name}.', { name })]
+            : type === 'dir' ? ['Delete folder?', 'Delete "{name}" and all its contents? This cannot be undone.', say('Folder deleted: {name}.', { name })]
+                : ['Delete file?', 'Delete "{name}"? This cannot be undone.', say('File deleted: {name}.', { name })];
         const result = await showModal({
-            title: tree ? 'Delete folder?' : 'Delete file?',
-            message: tree
-                ? 'Delete "{name}" and all its contents? This cannot be undone.'
-                : 'Delete "{name}"? This cannot be undone.',
-            messageParams: { name: entry.name },
+            title, message, messageParams: { name },
             confirmLabel: 'Delete', danger: true,
-            cancelLabel: 'Cancel',
         });
         if (!result?.confirmed) return;
         const view = { request: viewRequest, revision: draftRevision };
         const directory = state.path || '.';
-
+        showStatus('Deleting {name}…', 'muted', { name });
         try {
             await jsonPost('/api/files/delete', { path, type });
         } catch (err) {  // refused: the list it was chosen from is old, so it is read again under the reason
             if (directory === (state.path || '.')) await loadDirectory(directory, { skipLeaveCheck: true, keepStatus: true }).catch(() => {});
             throw err;
         }
-        await finishFileOperation(view, { directory, message: say(tree ? 'Folder deleted: {name}.' : 'File deleted: {name}.', { name: entry.name }) });
+        await finishFileOperation(view, { directory, message: done });
     }
 
     // Bytes under a name nobody has: the host, an older one too, refuses a taken one (409) and replaces nothing.
@@ -765,7 +765,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!(await canLeaveEditor())) return;
         const uploadPath = state.path || '.';
         const view = { request: viewRequest, revision: draftRevision };
-        const landed = [], left = [];
+        const landed = [], reasons = new Map();  // why a file could not land: the names it held back
         let uploaded = null, why = null;
 
         for (const file of files) {  // one that cannot land, a taken name, leaves the others their turn
@@ -774,19 +774,21 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
                 uploaded = await putNew(uploadPath, file);
                 landed.push(file.name);
             } catch (error) {
-                left.push(file.name);
                 why ??= error;
+                const { detail } = requestFailed(error, 'File already exists: {name}').params;
+                reasons.set(detail, [...(reasons.get(detail) || []), file.name]);
             }
         }
 
-        // What landed is in the folder: its list says so first, then what did not and the first reason.
-        if (landed.length) await finishFileOperation(view, {
-            directory: uploadPath, path: uploaded.path || '', type: 'file',
-            message: left.length ? say('Uploaded {done} of {all}.', { done: landed.length, all: files.length })
-                : say('Upload complete: {names} in {path}.', { names: landed.join(', '), path: uploadPath }),
-        });
-        if (files.length === 1 && why) throw why;
-        if (why) showStatus([say('Not uploaded: {names}.', { names: left.join(', ') }), requestFailed(why, 'File already exists: {name}')], 'error');
+        // What landed is in the folder: its list says so, with every reason beside the names it held back, the taken ones last.
+        const but = [...reasons].sort(([a], [b]) => (a === undefined) - (b === undefined)).flatMap(([detail, names]) => (detail === undefined
+            ? [say('File already exists: {name}', { name: names.join(', ') })]
+            : [say('Not uploaded: {names}.', { names: names.join(', ') }), say('Request failed: {detail}', { detail: detail.replace(/[^.!?]$/, '$&.') })]));
+        if (landed.length) await finishFileOperation(view, { directory: uploadPath, path: uploaded.path || '', type: 'file', but,
+            message: why ? say('Uploaded {done} of {all}.', { done: landed.length, all: files.length })
+                : say('Upload complete: {names} in {path}.', { names: landed.join(', '), path: uploadPath }) });
+        else if (files.length === 1) throw why;
+        else showStatus(but, 'error');
     }
 
     async function saveCurrentFile() {
@@ -806,7 +808,17 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
                 const steps = `${state.path || '.'}/${relName.replace(/\\/g, '/')}`.split('/');
                 const name = steps.pop();
                 data = await putNew(steps.join('/'), new File([content], name));
-            } else data = await jsonPost('/api/files/write', { path: state.editorPath, content });
+            } else {
+                const text = { path: state.editorPath, content };
+                data = await jsonPost('/api/files/write', { ...text, expected: state.editorOriginal }).catch(async (err) => {
+                    if (err?.body?.code !== FILE_CHANGED) throw err;
+                    // Another program, or Ouroboros, saved the file since. Cancel holds the focus: the next space of whoever types on presses it.
+                    const { confirmed } = await showModal({ title: 'Replace what was saved elsewhere?', confirmLabel: 'Replace', danger: true, focusCancel: true, returnFocus: editor,
+                        message: '{name} was changed after it was read here. Your text will take the place of those changes.', messageParams: { name: relName } });
+                    return confirmed && jsonPost('/api/files/write', text);
+                });
+                if (!data) return showStatus('Not saved: {name} was changed elsewhere.', 'warn', { name: relName });
+            }
             if (editor !== previewContentEl.querySelector('.files-editor')) return;
             state.editorPath = data.path || state.editorPath;
             if (state.editorIsNew) Object.assign(state, { selectedPath: state.editorPath, selectedType: 'file' });
@@ -859,14 +871,8 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         renderList();
     });
 
-    newFileBtn.addEventListener('click', async () => {
-        if (!(await canLeaveEditor())) return;
-        createNewFile({ force: true });
-    });
-
-    newDirBtn.addEventListener('click', () => {
-        createDirectory().catch(showPathError);
-    });
+    newFileBtn.addEventListener('click', async () => { if (await canLeaveEditor()) createNewFile({ force: true }); });
+    newDirBtn.addEventListener('click', () => createDirectory().catch(showPathError));
 
     // A new file's draft is dropped whole: nothing was written, so nothing is asked.
     discardBtn.addEventListener('click', () => {
@@ -879,19 +885,10 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         showPane('list', listEl);
     });
 
-    pasteBtn.addEventListener('click', () => {
-        pasteClipboard().catch(showPathError);
-    });
-
-    saveBtn.addEventListener('click', () => {
-        saveCurrentFile().catch(showUploadError);
-    });
-    downloadBtn.addEventListener('click', () => {
-        downloadFile(state.selectedPath).catch(showError);
-    });
-    openExternalBtn.addEventListener('click', () => {
-        downloadFile(state.selectedPath, { openExternal: true }).catch(showError);
-    });
+    pasteBtn.addEventListener('click', () => pasteClipboard().catch(showPathError));
+    saveBtn.addEventListener('click', () => saveCurrentFile().catch(showUploadError));
+    downloadBtn.addEventListener('click', () => downloadFile(state.selectedPath).catch(showError));
+    openExternalBtn.addEventListener('click', () => downloadFile(state.selectedPath, { openExternal: true }).catch(showError));
 
     // A drag that carries files uploads here, the band's filter and location included, the overlay on the layout; any
     // other drag (words, a link) stays the browser's, so words dropped on the filter edit it as in any field.
@@ -959,7 +956,8 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     });
 
     refreshBtn.addEventListener('click', () => {
-        loadDirectory(state.path || '.').catch(showError);
+        const request = viewRequest + 1;  // a file or folder pressed before the list came is what the person wants now
+        loadDirectory(state.path || '.').then(() => request === viewRequest && noticeChangedElsewhere()).catch(showError);
     });
 
     listen(window, 'beforeunload', (event) => {

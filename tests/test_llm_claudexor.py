@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
-from concurrent.futures import Future
 from copy import deepcopy
 import hashlib
 import json
-import threading
 from types import SimpleNamespace
 
 import httpx
@@ -249,11 +246,7 @@ def test_same_model_roles_bind_separate_accounts_and_unlabelled_is_auto(setup, m
 
 
 @pytest.mark.parametrize(("override", "method"), [
-    (None, "chat"),
-    (None, "remote"),
-    ("", "chat"),
-    ("", "chat_async"),
-    ("account-b", "vision_query"),
+    (None, "chat"), (None, "remote"), ("", "chat"), ("account-b", "vision_query")
 ])
 def test_explicit_account_override_keeps_role_and_auto_semantics(setup, monkeypatch, method, override):
     _, gateway, client = setup
@@ -269,7 +262,7 @@ def test_explicit_account_override_keeps_role_and_auto_semantics(setup, monkeypa
                                        "auto", None, model_role="main", **options)
     else:
         value = getattr(client, method)([{"role": "user", "content": "hi"}], MODEL, model_role="main", **options)
-        _, usage = asyncio.run(value) if method == "chat_async" else value
+        _, usage = value
     role = "vision" if method == "vision_query" else "main"
     expected = f"{role}-pin" if override is None else override
     assert gateway.uploads[0][0]["account"] == ({"mode": "pin", "profileId": expected} if expected else {"mode": "auto"})
@@ -378,21 +371,13 @@ def test_stop_and_pause_end_the_wait_for_a_starting_engine_after_its_turn(setup,
     assert [row["state"] for row in ledger(root)] == ["released"]
 
 
-@pytest.mark.parametrize(("content", "asynchronous"), [
-    (None, False),
-    ("Original answer\r\n", False),
-    pytest.param([{"type": "text", "text": "Original block 🐍"}], False, id='content2-False'),
-    pytest.param([{"type": "text", "text": "Original block 🐍"}], True, id='content2-True'),
-])
-def test_direct_provider_history_keeps_refusal_text_and_omits_stop_metadata(setup, content, asynchronous):
+@pytest.mark.parametrize("content", [None, "Original answer\r\n", [{"type": "text", "text": "Original block 🐍"}]])
+def test_direct_provider_history_keeps_refusal_text_and_omits_stop_metadata(setup, content):
     _, gateway, client = setup
     refusal = "Cannot comply with this request. 🐍\r\n"
     messages = [{"role": "assistant", "content": content, "refusal": refusal, "stop_reason": "end_turn"}]
     original = deepcopy(messages)
-    if asynchronous:
-        asyncio.run(client.chat_async(messages, MODEL))
-    else:
-        client.chat(messages, MODEL)
+    client.chat(messages, MODEL)
     sent = gateway.uploads[0][0]["messages"][0]
     assert set(sent) == {"role", "content"}
     expected = (refusal if content is None else
@@ -402,21 +387,17 @@ def test_direct_provider_history_keeps_refusal_text_and_omits_stop_metadata(setu
     assert messages == original
 
 
-@pytest.mark.parametrize(("phase", "code", "status", "not_sent", "asynchronous"), [
-    ("create", "model_request_invalid", 400, True, False),
-    ("create", "model_request_invalid", 400, True, True),
-    ("get", "model_request_invalid", 400, False, False),
-    ("get", "model_request_invalid", 400, False, True),
-    ("create", "http_400", 400, False, False),
-    ("create", "auth_required", 401, False, False),
-    ("get", "subscription_window_exhausted", 429, False, False),
-    ("get", "subscription_window_exhausted", 429, False, True),
+@pytest.mark.parametrize(("phase", "code", "status", "not_sent"), [
+    ("create", "model_request_invalid", 400, True),
+    ("get", "model_request_invalid", 400, False),
+    ("create", "http_400", 400, False),
+    ("create", "auth_required", 401, False),
+    ("get", "subscription_window_exhausted", 429, False),
     # After engine retention, missing request bytes/receipts prove no old non-dispatch.
-    ("create", "resource_not_found", 404, False, False),
-    ("get", "model_operation_not_found", 404, False, False),
-    ("get", "model_operation_not_found", 404, False, True),
+    ("create", "resource_not_found", 404, False),
+    ("get", "model_operation_not_found", 404, False),
 ])
-def test_only_exact_pre_admission_create_refusal_releases_the_attempt(setup, monkeypatch, phase, code, status, not_sent, asynchronous):
+def test_only_exact_pre_admission_create_refusal_releases_the_attempt(setup, monkeypatch, phase, code, status, not_sent):
     root, gateway, client = setup
     calls = []
 
@@ -430,10 +411,7 @@ def test_only_exact_pre_admission_create_refusal_releases_the_attempt(setup, mon
     else:
         monkeypatch.setattr(gateway, "create_model_operation", refuse)
     with pytest.raises(transport.ClaudexorModelError) as caught:
-        if asynchronous:
-            asyncio.run(client.chat_async([], MODEL))
-        else:
-            client.chat([], MODEL)
+        client.chat([], MODEL)
     assert isinstance(caught.value, transport.ClaudexorModelNotDispatched) is not_sent
     assert caught.value.code == (code if not_sent else "model_outcome_unknown")
     assert ledger(root)[-1]["state"] == ("released" if not_sent else "unresolved")
@@ -605,13 +583,11 @@ def test_a_vendor_code_is_labelled_by_the_event_field_only_when_it_fills_that_fi
     assert (attempt_custody_event_fields(error).get("provider_error_type") == "v1") is (label == "provider_error_type")
 
 
-@pytest.mark.parametrize(("code", "vendor", "asynchronous"), [
-    ("invalid_request", "string_above_max_length", False),
-    ("invalid_request", "context_length_exceeded", False),
-    ("invalid_request", "context_length_exceeded", True),
-    ("provider_failed", "context_length_exceeded", False),
+@pytest.mark.parametrize(("code", "vendor"), [
+    ("invalid_request", "string_above_max_length"), ("invalid_request", "context_length_exceeded"),
+    ("provider_failed", "context_length_exceeded")
 ])
-def test_field_refusal_retains_then_acknowledges_once_with_display(setup, asynchronous, code, vendor):
+def test_field_refusal_retains_then_acknowledges_once_with_display(setup, code, vendor):
     root, gateway, client = setup
     problem = {"code": code, "message": "Codex model request was refused (HTTP 400).", "retryable": False,
                "context": {"httpStatus": 400, "vendorCode": vendor, "parameter": "input"}}
@@ -624,10 +600,7 @@ def test_field_refusal_retains_then_acknowledges_once_with_display(setup, asynch
 
     gateway.acknowledge_model_result = after_retention
     with pytest.raises(transport.ClaudexorModelError) as caught:
-        if asynchronous:
-            asyncio.run(client.chat_async([], MODEL, model_role="main"))
-        else:
-            client.chat([], MODEL, model_role="main")
+        client.chat([], MODEL, model_role="main")
     error = caught.value
     assert error.problem == problem and error.body == problem and error.code == code and error.type == vendor
     assert error.status_code == 400 and error.retryable is False
@@ -868,10 +841,8 @@ def test_native_reset_keeps_canonical_tools_and_only_claims_a_real_account_chang
                                                                   changed["credentialProfileId"])
 
 
-@pytest.mark.parametrize(("with_message_token", "asynchronous"), [(False, False), (True, False), (True, True)])
-def test_native_reset_clears_both_surfaces_and_adopts_the_new_turn(
-    setup, turn_engine, asynchronous, with_message_token,
-):
+@pytest.mark.parametrize("with_message_token", [False, True])
+def test_native_reset_clears_both_surfaces_and_adopts_the_new_turn(setup, turn_engine, with_message_token):
     root, gateway, client = setup
     failure = result(outcome="failed", route=ROUTE,
                      problem={"code": "invalid_continuation", "message": "same route refused"})
@@ -883,8 +854,6 @@ def test_native_reset_clears_both_surfaces_and_adopts_the_new_turn(
     original = deepcopy(messages)
 
     def send():
-        if asynchronous:
-            return asyncio.run(client.chat_async(messages, MODEL, model_turn_state=slot))
         return client.chat(messages, MODEL, model_turn_state=slot)
 
     _, usage = send()
@@ -911,8 +880,7 @@ def test_native_reset_clears_both_surfaces_and_adopts_the_new_turn(
     assert slot.envelope is None
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_dual_continuation_repair_is_bounded_to_one_retry(setup, turn_engine, asynchronous):
+def test_dual_continuation_repair_is_bounded_to_one_retry(setup, turn_engine):
     root, gateway, client = setup
     failure = result(outcome="failed", problem={"code": "invalid_continuation", "message": "refused"})
     gateway.results, gateway.dispatch = [failure, failure], ["not_started", "not_started"]
@@ -920,32 +888,24 @@ def test_dual_continuation_repair_is_bounded_to_one_retry(setup, turn_engine, as
     messages = [result()["message"]]
     original = deepcopy(messages)
     with pytest.raises(transport.ClaudexorModelNotDispatched):
-        if asynchronous:
-            asyncio.run(client.chat_async(messages, MODEL, model_turn_state=slot))
-        else:
-            client.chat(messages, MODEL, model_turn_state=slot)
+        client.chat(messages, MODEL, model_turn_state=slot)
     assert len(gateway.accepted_operations) == 2 and slot.envelope is None
     assert messages == original
     assert [row["state"] for row in ledger(root)] == ["released"] * 2
 
 
-@pytest.mark.parametrize(("dispatch", "asynchronous"), [("not_started", False), ("unknown", False), ("unknown", True)])
-def test_unresolved_dual_continuation_refusal_preserves_the_slot(
-    setup, turn_engine, monkeypatch, asynchronous, dispatch,
-):
+@pytest.mark.parametrize("dispatch", ["not_started", "unknown"])
+def test_unresolved_dual_continuation_refusal_preserves_the_slot(setup, turn_engine, monkeypatch, dispatch):
     root, gateway, client = setup
     failure = result(outcome="failed" if dispatch == "not_started" else "unknown",
                      problem={"code": "invalid_continuation", "message": "refused"})
     gateway.results, gateway.dispatch = [failure], [dispatch]
-    monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_: False)
+    monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_, **_kw: False)
     slot = transport.ModelTurnState(deepcopy(EARLIER))
     messages = [result()["message"]]
     original = deepcopy(messages)
     with pytest.raises(transport.ClaudexorModelError) as raised:
-        if asynchronous:
-            asyncio.run(client.chat_async(messages, MODEL, model_turn_state=slot))
-        else:
-            client.chat(messages, MODEL, model_turn_state=slot)
+        client.chat(messages, MODEL, model_turn_state=slot)
     assert raised.value.physical_attempt_capture.state == "unresolved"
     assert len(gateway.accepted_operations) == 1
     assert slot.envelope == EARLIER and messages == original
@@ -954,18 +914,14 @@ def test_unresolved_dual_continuation_refusal_preserves_the_slot(
                for path in (root / "logs").glob("*.jsonl"))
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_legacy_schema_message_repair_never_clears_the_unoffered_turn_slot(setup, monkeypatch, asynchronous):
+def test_legacy_schema_message_repair_never_clears_the_unoffered_turn_slot(setup, monkeypatch):
     _root, gateway, client = setup
     monkeypatch.setattr(transport, "owned_engine_version", lambda: "3.10.3")
     failure = result(outcome="failed", problem={"code": "invalid_continuation", "message": "refused"})
     gateway.results, gateway.dispatch = [failure, result()], ["not_started", "response_received"]
     slot = transport.ModelTurnState(deepcopy(EARLIER))
     messages = [result()["message"]]
-    if asynchronous:
-        asyncio.run(client.chat_async(messages, MODEL, model_turn_state=slot))
-    else:
-        client.chat(messages, MODEL, model_turn_state=slot)
+    client.chat(messages, MODEL, model_turn_state=slot)
     assert len(gateway.accepted_operations) == 2
     assert all("nativeContinuation" not in payload for payload, _key in gateway.uploads)
     assert "nativeContinuation" not in gateway.uploads[-1][0]["messages"][0]
@@ -1013,28 +969,14 @@ def test_optional_response_format_is_a_transport_capability(model, expected):
     assert LLMClient.supports_response_format(model, use_local=True) is False
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_async_tools_and_capture_remain_in_callers_context(setup, asynchronous):
+def test_tools_and_capture_remain_in_callers_context(setup):
     root, gateway, client = setup
-    asked = dict(messages=[{"role": "user", "content": "hi"}], model=MODEL,
-                 tools=[{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}])
-
-    async def run():
-        answer, usage = await client.chat_async(**asked) if asynchronous else client.chat(**asked)
-        capture = ua.last_physical_attempt_capture()
-        assert capture.state == "settled" and capture.attempt_id in usage["ledger_attempt_ids"]
-        assert answer == result()["message"]
-
-    asyncio.run(run())
+    answer, usage = client.chat([{"role": "user", "content": "hi"}], MODEL,
+                                tools=[{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}])
+    capture = ua.last_physical_attempt_capture()
+    assert capture.state == "settled" and capture.attempt_id in usage["ledger_attempt_ids"]
+    assert answer == result()["message"]
     assert len(gateway.accepted_operations) == 1 and ledger(root)[-1]["state"] == "settled"
-
-
-def test_gigachat_async_tools_still_refuse_before_provider_io(setup, monkeypatch):
-    _, gateway, client = setup
-    monkeypatch.setattr(client, "_resolve_remote_target", lambda _: {"provider": "gigachat"})
-    with pytest.raises(ValueError, match="does not support GigaChat tool calls"):
-        asyncio.run(client.chat_async([], "gigachat::some-model", tools=[{"type": "function"}]))
-    assert not gateway.creates
 
 
 @pytest.mark.parametrize("profile", [None, "account-b"])
@@ -1107,7 +1049,7 @@ def test_cold_actual_model_call_still_ensures_engine_after_unknown_metadata(setu
     assert gateway.closed == 1
 
 
-@pytest.mark.parametrize("method", ["chat", "chat_async", "vision_query"])
+@pytest.mark.parametrize("method", ["chat", "vision_query"])
 def test_operation_observer_has_recovery_identity_without_provider_content(setup, method):
     root, gateway, client = setup
     events = []
@@ -1115,9 +1057,7 @@ def test_operation_observer_has_recovery_identity_without_provider_content(setup
     if method == "vision_query":
         client.vision_query("describe", [{"url": "data:image/png;base64,AAAA"}], **kwargs)
     else:
-        call = getattr(client, method)([], **kwargs)
-        if method == "chat_async":
-            asyncio.run(call)
+        client.chat([], **kwargs)
     assert [value["operation_id"] for value in events] == ["", "op-0", "op-0"]
     assert [value["model_activity"]["phase"] for value in events] == ["preparing", "response_ready", "response_received"]
     assert events[0]["invocation_id"] == events[1]["invocation_id"]
@@ -1233,8 +1173,7 @@ def test_observer_failure_does_not_lose_response_or_repeat_generation(setup):
     assert len(gateway.accepted_operations) == 1 and ledger(root)[-1]["state"] == "settled"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_async_local_switch_projects_its_new_capture_to_the_caller(setup, monkeypatch, asynchronous):
+def test_a_local_switch_projects_its_new_capture_to_the_caller(setup, monkeypatch):
     root, _gateway, client = setup
 
     def local(*_args, **_kwargs):
@@ -1246,14 +1185,10 @@ def test_async_local_switch_projects_its_new_capture_to_the_caller(setup, monkey
 
     monkeypatch.setattr(client, "_chat_local", local)
 
-    async def run():
-        answer, usage = (await client.chat_async([], MODEL, use_local=True) if asynchronous
-                         else client.chat([], MODEL, use_local=True))
-        assert answer["content"] == "local answer"
-        assert ua.last_physical_attempt_capture().provider == "local"
-        assert ua.last_physical_attempt_capture().attempt_id in usage["ledger_attempt_ids"]
-
-    asyncio.run(run())
+    answer, usage = client.chat([], MODEL, use_local=True)
+    assert answer["content"] == "local answer"
+    assert ua.last_physical_attempt_capture().provider == "local"
+    assert ua.last_physical_attempt_capture().attempt_id in usage["ledger_attempt_ids"]
 
 
 def test_lost_result_read_recovers_same_operation(setup):
@@ -1310,8 +1245,7 @@ def test_unknown_engine_outcome_retains_response_without_resend_or_false_zero(se
     assert ledger(root)[-1].get("cost_usd") is None
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_tracked_send_is_recorded_before_create_and_hears_its_end(setup, asynchronous):
+def test_a_tracked_send_is_recorded_before_create_and_hears_its_end(setup):
     from ouroboros.llm_attempt import track_physical_attempts
 
     root, gateway, client = setup
@@ -1329,10 +1263,7 @@ def test_a_tracked_send_is_recorded_before_create_and_hears_its_end(setup, async
 
     tracker = Tracker()
     with track_physical_attempts(tracker):
-        if asynchronous:
-            asyncio.run(client.chat_async([{"role": "user", "content": "hi"}], MODEL))
-        else:
-            client.chat([{"role": "user", "content": "hi"}], MODEL)
+        client.chat([{"role": "user", "content": "hi"}], MODEL)
     assert tracker.creates_at_claim == [0]
     assert tracker.heard == [(tracker.claimed[0], "settled", True)]
     assert ledger(root)[-1]["attempt_id"] == tracker.claimed[0]
@@ -1355,7 +1286,7 @@ def test_unreleased_attempt_cannot_authorize_continuation_repair(setup, monkeypa
     changed = {**ROUTE, "credentialProfileId": "account-b"}
     gateway.results = [result(outcome="failed", route=changed, problem={"code": "invalid_continuation", "message": "different account"})]
     gateway.dispatch = ["not_started"]
-    monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_: False)
+    monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_, **_kw: False)
     with pytest.raises(transport.ClaudexorModelNotDispatched) as raised:
         client.chat([result()["message"]], MODEL)
     assert raised.value.physical_attempt_capture.state == "unresolved"
@@ -1562,106 +1493,6 @@ def test_caller_control_before_create_proves_no_dispatch(setup, uploaded):
     assert ua.usage_projection(root)["integrity_degraded"] is False
 
 
-@pytest.mark.parametrize("phase", ["upload", "result", "ack"])
-def test_async_cancellation_preserves_io_ownership_outside_polling(setup, monkeypatch, phase):
-    root, gateway, client = setup
-    entered, release, closed = Future(), threading.Event(), Future()
-    if phase == "result":  # the caller leaves while the terminal result of a finished operation is being read
-        gateway.results = [OVERLOADED]
-    name = {"upload": "upload_model_request", "result": "get_model_result", "ack": "acknowledge_model_result"}[phase]
-    original = getattr(gateway, name)
-    original_close = gateway.close
-
-    def blocked(*args, **kwargs):
-        entered.set_result(None)
-        release.wait()
-        assert not closed.done()
-        return original(*args, **kwargs)
-
-    def close():
-        original_close()
-        closed.set_result(None)
-
-    setattr(gateway, name, blocked)
-    gateway.close = close
-
-    async def run():
-        task = asyncio.create_task(client.chat_async([], MODEL))
-        try:
-            # Witness the I/O owner directly, without another executor waiter or
-            # a two-second performance requirement on request preparation.
-            await asyncio.wrap_future(entered)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert not closed.done()
-        finally:
-            task.cancel()
-            release.set()  # also unblock the owner if the scenario fails
-        await asyncio.wrap_future(closed)
-
-    asyncio.run(asyncio.wait_for(run(), timeout=30))
-    assert gateway.closed == 1
-    if phase == "upload":
-        assert not gateway.creates and ledger(root)[-1]["state"] == "released"
-        assert ua.usage_projection(root)["integrity_degraded"] is False
-    elif phase == "result":  # the late refusal is kept and counted; it is never adopted, priced or acknowledged
-        from ouroboros.route_inspection import inspect_route
-
-        row, = ledger(root)
-        assert retained(root) == OVERLOADED and not gateway.acks
-        assert row["state"] == "unresolved" and row.get("cost_usd") is None
-        assert row.get("model_response") == {"outcome": "failed", "cause": "overload", "status": 503}
-        monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
-        stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
-        assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (0, 1, 0)
-        assert stats["failure_causes"] == [{"status": 503, "words": "overload", "count": 1}]
-    else:
-        assert retained(root) == result() and ledger(root)[-1]["state"] == "settled"
-
-
-def test_async_cancellation_leaves_io_owner_to_cancel_and_close(setup, monkeypatch):
-    root, gateway, client = setup
-    entered, release, closed = Future(), threading.Event(), Future()
-    gateway.pending = True
-    original = gateway.get_model_operation
-    original_close = gateway.close
-
-    def read(*args, **kwargs):
-        entered.set_result(None)
-        release.wait()
-        return original(*args, **kwargs)
-
-    def close():
-        original_close()
-        closed.set_result(None)
-
-    gateway.get_model_operation, gateway.close = read, close
-
-    async def run():
-        task = asyncio.create_task(client.chat_async([{"role": "user", "content": "hi"}], MODEL))
-        try:
-            await asyncio.wrap_future(entered)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert not closed.done()
-        finally:
-            task.cancel()
-            release.set()
-        await asyncio.wrap_future(closed)
-
-    asyncio.run(asyncio.wait_for(run(), timeout=30))
-    assert gateway.cancels == [("op-0", "host_cancelled")]
-    assert ledger(root)[-1]["state"] == "unresolved" and not gateway.acks
-    from ouroboros.route_inspection import inspect_route
-
-    monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
-    stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
-    assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"],
-            stats["duration_samples"]) == (0, 0, 1, 0)
-
-
 TURN = {"route": ROUTE, "format": "codex.turn.v1", "payload": {"turnState": "opaque-turn-state"}}
 EARLIER = {"route": ROUTE, "format": "codex.turn.v1", "payload": {"turnState": "earlier-turn"}}
 
@@ -1723,11 +1554,9 @@ def test_a_not_dispatched_or_unknown_outcome_never_touches_the_slot(setup, turn_
     assert slot.envelope == EARLIER
 
 
-@pytest.mark.parametrize("method", ["chat", "chat_async"])
 @pytest.mark.parametrize(("case", "stated"), [("stateless", True), ("message_continuation", False),
                                               ("turn_continuation", False), ("incomplete", False)])
-def test_only_a_completed_reply_no_native_continuation_carries_is_stated_stateless(setup, turn_engine, case, stated,
-                                                                                    method):
+def test_only_a_completed_reply_no_native_continuation_carries_is_stated_stateless(setup, turn_engine, case, stated):
     """``claudexor.stateless_completed`` is the engine's proved ``completed`` result whose message and turn carry no
     native continuation; the finish stays unstated, so usability is unchanged. A native continuation (on the message or
     the turn) or an incomplete outcome states none, and only this provider's usage reaches the round's facts (#4028)."""
@@ -1741,9 +1570,8 @@ def test_only_a_completed_reply_no_native_continuation_carries_is_stated_statele
     if case == "turn_continuation":
         value["nativeContinuation"] = deepcopy(TURN)
     gateway.results = [value]
-    call = (client.chat_async if method == "chat_async" else client.chat)(
+    answer, usage = client.chat(
         [{"role": "user", "content": "hi"}], MODEL, model_turn_state=transport.ModelTurnState())
-    answer, usage = asyncio.run(call) if method == "chat_async" else call
     assert usage["claudexor"].get("stateless_completed", False) is stated and json.dumps(usage)
     assert usage.get("response_finish_reason") == ("length" if case == "incomplete" else None)
     facts = {}
@@ -1795,14 +1623,12 @@ DENIAL_PROBLEM = {"code": "provider_failed", "message": "Synthetic refusal text.
                   "context": {"vendorCode": "cyber_policy"}}  # shape of Claudexor run 44417855654, case 697/legacy-failure
 
 
-def _chat_once(client, method="chat"):
-    value = getattr(client, method)([{"role": "user", "content": "synthetic request"}], MODEL, model_role="main", timeout=2)
-    return asyncio.run(value) if method == "chat_async" else value
+def _chat_once(client):
+    return client.chat([{"role": "user", "content": "synthetic request"}], MODEL, model_role="main", timeout=2)
 
 
-@pytest.mark.parametrize("method", ["chat", "chat_async"])
 @pytest.mark.parametrize("code", ["provider_failed", "provider_content_refused"])
-def test_a_settled_codex_content_policy_denial_ends_its_call_with_custody_intact(setup, monkeypatch, method, code):
+def test_a_settled_codex_content_policy_denial_ends_its_call_with_custody_intact(setup, monkeypatch, code):
     from ouroboros import llm_substitution
 
     root, gateway, client = setup
@@ -1816,7 +1642,7 @@ def test_a_settled_codex_content_policy_denial_ends_its_call_with_custody_intact
     admitted = []
     monkeypatch.setattr(transport.SubstitutionBudget, "admit", lambda self, *a, **k: admitted.append(True) or False)
     with pytest.raises(transport.ClaudexorModelError) as raised:
-        _chat_once(client, method)
+        _chat_once(client)
     error = raised.value
     assert error.content_policy_denial is True and transport.codex_content_policy_denial(error)
     assert error.code == code and error.problem == problem

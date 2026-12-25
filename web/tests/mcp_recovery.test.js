@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { fmt } from '../modules/i18n.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import { hushLine, pressFor, readLine, receiptOf, takeLine } from '../modules/mcp_receipts.js';
 import { LIST_CHANGED, MCP_ADD_ENTRY, MCP_ADD_PATH, STEP_STALE, TWINS_FIX, UNSAVED_SIGN_IN, finishedSignIn, fixHint, listChanged, listingOutcome,
     mcpNeedsSignIn, mcpServerOn, mcpServerPath, mcpServerPlace, mcpTrouble, refreshOutcome, returnAddressHtml, returnAddressOf, signInOutcome,
@@ -385,4 +387,30 @@ test('saved servers that share one ID are told apart by what differs, and pointe
     assert.match(html, / · on · a saved key is hidden here</);
     assert.match(html, /give each of these entries its own &quot;id&quot; in MCP_SERVERS of settings\.json/);
     assert.ok(!/<button|<input/.test(html), 'nothing on this page changes, merges or reveals an entry');
+});
+
+test('a shared ID’s page and a skill’s hint name servers and skills as written, and ask only for the words around them', (t) => {
+    const page = overlayPage(t);
+    const root = page.draw(twinsHtml('quill_id', [{ entry: { id: 'quill_id', name: 'Settings', transport: 'streamable_http', url: 'https://quill.host/mcp' }, index: 0, on: true },
+        { entry: { slug: 'quill_id', transport: 'stdio', command: 'quill-serve' }, index: 1, on: false }]) + `<p>${fixHint({ transport: 'stdio', skill: 'quill_skill' })}</p>`);
+    assert.deepEqual(root.querySelectorAll('.ui-row-title').map((node) => node.textContent), ['Settings', 'quill_id'], 'a server may be called Settings');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    assert.ok(asked.includes('{n} saved servers use the ID {id}, so none of them runs.') && asked.includes(TWINS_FIX));
+    assert.ok(asked.some((key) => key.startsWith('The skill {skill} runs this server')));
+});
+
+test('an earlier request says its fact as it was said: the translator is asked for the words around it, never for the server', (t) => {
+    const page = overlayPage(t, { entries: { 'Listed.': { text: 'Перечислено.' }, 'Earlier request: {text}': { text: 'Прежний запрос: {text}' } } });
+    const earlier = (fact) => {
+        const lines = {};
+        takeLine(lines, 'list', receiptOf(pressFor({ id: 'notes' }), [`${fact} Press Sign in.`, 'ok'], { fact: [fact, 'ok'] }));
+        return readLine(lines, 'list', () => ({ same: false, stands: false })).text;
+    };
+    assert.equal(earlier('Listed.'), 'Прежний запрос: Перечислено.');
+    const named = earlier(fmt('Removed {server}.', { server: 'Quill notes' }));
+    assert.equal(named, 'Прежний запрос: Removed Quill notes.');
+    page.draw(`<span>${named}</span>`);
+    assert.deepEqual(page.asked().filter((said) => /quill|прежний/i.test(said)), []);
+    assert.ok(page.asked().includes('Removed {server}.'));
 });

@@ -465,34 +465,23 @@ def test_fail_closed_paid_stamp_replays_one_failure_to_every_dispatcher():
     assert stamp.fired is True
 
 
-def test_strict_api_stamp_veto_releases_sync_and_async_attempts(tmp_path):
-    import asyncio
+def test_strict_api_stamp_veto_releases_the_attempt(tmp_path):
     from ouroboros import usage_accounting as ua
     from ouroboros.review_dispatch import ReviewPaidStamp, bind_api_review_paid_stamp
 
-    def request(root):
-        return ua.AttemptRequest(model="local", provider="local", reservation_usd=1.0,
-                                 drive_root=root, task_id="t", root_task_id="t")
+    request = ua.AttemptRequest(model="local", provider="local", reservation_usd=1.0,
+                                drive_root=tmp_path, task_id="t", root_task_id="t")
 
-    def refuse(root):
-        assert ledger_rows(root)[-1]["state"] == "reserved"
+    def refuse():
+        assert ledger_rows(tmp_path)[-1]["state"] == "reserved"
         raise RuntimeError("wallet unavailable")
 
-    sync_root, sent = tmp_path / "sync", []
-    with bind_api_review_paid_stamp(ReviewPaidStamp(lambda: refuse(sync_root), fail_closed=True)):
+    sent = []
+    with bind_api_review_paid_stamp(ReviewPaidStamp(refuse, fail_closed=True)):
         with pytest.raises(ua.PhysicalAttemptPreparationFailed):
-            ua.execute_physical_attempt(request(sync_root), lambda: sent.append("sync"))
+            ua.execute_physical_attempt(request, lambda: sent.append("sent"))
     assert sent == []
-    assert ua.usage_projection(sync_root)["attempt_counts"] == {"released": 1}
-
-    async_root = tmp_path / "async"
-    async def run():
-        with bind_api_review_paid_stamp(ReviewPaidStamp(lambda: refuse(async_root), fail_closed=True)):
-            return await ua.execute_physical_attempt_async(
-                request(async_root), lambda: (_ for _ in ()).throw(AssertionError("sent")))
-    with pytest.raises(ua.PhysicalAttemptPreparationFailed):
-        asyncio.run(run())
-    assert ua.usage_projection(async_root)["attempt_counts"] == {"released": 1}
+    assert ua.usage_projection(tmp_path)["attempt_counts"] == {"released": 1}
 
 
 def test_late_strict_stamp_failure_is_logged_and_still_refuses_later_canonical_sends(tmp_path, caplog):

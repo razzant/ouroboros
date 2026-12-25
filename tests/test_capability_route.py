@@ -416,7 +416,7 @@ def test_transport_scopes_and_client_caches_ignore_metadata_changes(monkeypatch,
             build_request_wire_profile(target, payload, api_surface='chat.completions').fingerprint,
             vision_routing.image_route_scope(target),
             openrouter_cost.binding_for_target({**target, 'provider': 'openrouter'}),
-            client._get_remote_client(target), client._get_async_remote_client(target),
+            client._get_remote_client(target),
         )
 
     before = identities(target)

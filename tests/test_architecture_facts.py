@@ -274,6 +274,18 @@ def test_every_frozen_contract_row_is_reachable_from_its_owner_file():
     assert {(c.contract, c.path, c.role) for c in impact.contracts} == set(triples)
 
 
+def test_chapter_11_names_every_contract_of_the_table():
+    """A council on a body plan always reads chapter 11, but §11.1 only if the plan names a contract's file, so the short
+    list there has to name every row."""
+    from ouroboros.reference_books import load_reference_book
+
+    book = load_reference_book(REPO, "architecture")
+    chapter = next(source for source in book.chapters if source.source_path.endswith("/11-frozen-contracts-v1.md"))
+    short_list = chapter.raw.decode("utf-8")
+    missing = sorted({label for label, _path, _role in _frozen_contract_rows(REPO) if f"`{label}`" not in short_list})
+    assert not missing, f"docs/architecture/11-frozen-contracts-v1.md does not name these contracts of §11.1: {missing}"
+
+
 def test_protected_inventories_are_fully_categorized():
     from ouroboros.runtime_mode_policy import (
         FROZEN_CONTRACT_PATHS,

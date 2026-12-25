@@ -186,6 +186,7 @@ def _warm_cold_sources(drive: pathlib.Path, rows: List[Dict[str, Any]], source: 
 def _inspect_catalog_item(ctx: ToolContext, drive: pathlib.Path, rows: List[Dict[str, Any]],
                           item_id: str, *, network_ok: bool) -> str:
     """Preview one catalog entry (``SKILL.md``, permissions, keys, secret fields, sign-ins)."""
+    from ouroboros.marketplace.clawhub import ClawHubAuthorNeeded
     from ouroboros.skill_source_catalog import catalog_view, item_detail
     from ouroboros.skill_source_search import typed_zero_hit_recovery
 
@@ -214,6 +215,9 @@ def _inspect_catalog_item(ctx: ToolContext, drive: pathlib.Path, rows: List[Dict
     except PermissionError as exc:
         return _publish_tool_result(ctx, ToolResult(
             status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED", text=f"⚠️ RESOURCE_CONSTRAINT_BLOCKED: {exc}"))
+    except ClawHubAuthorNeeded as exc:
+        return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump({
+            "found": False, "id": target_id, "message": str(exc), "choices": exc.choices})))
     except LookupError as exc:
         view = catalog_view(drive, rows=rows, refresh=False, network_allowed=network_ok)
         recovery = typed_zero_hit_recovery(target_id, view["sources"], network_allowed=network_ok)
@@ -310,7 +314,7 @@ def _handle_skill_search(ctx: ToolContext, query: str = "", source: str = "", ca
         "items": [_compact(item, drive) for item in page],
         "omitted": max(0, len(items) - (offset + len(page))),
         "notes": notes, "categories": view["categories"],
-        "hint": "Inspect a candidate with skill_search(id='<source>/<name>') before proposing or installing; "
+        "hint": "Inspect a candidate with skill_search(id=...), its id as listed, before proposing or installing; "
                 "install with skill_install(id, reason).",
     }
     if not items:
@@ -381,7 +385,7 @@ def _handle_skill_install(ctx: ToolContext, id: str = "", reason: str = "", repl
     item_id = str(id or "").strip()
     if "/" not in item_id or "://" in item_id or item_id.startswith(("git@", "/", "~")):
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-            text="⚠️ SKILL_INSTALL_ERROR: id is a catalog id <source>/<name> from skill_search, never a URL."))
+            text="⚠️ SKILL_INSTALL_ERROR: id is a catalog id as skill_search lists it, never a URL."))
     if not str(reason or "").strip():
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
             text="⚠️ SKILL_INSTALL_ERROR: reason is required: say why this work needs the skill."))
@@ -539,12 +543,12 @@ _SCHEMAS = {
         "description": (
             "Check connected sources before authoring a tool, integration or skill. Ranked search across names, "
             "connects, when_to_use, pitch and descriptions (ClawHub joins text searches; source=clawhub lists "
-            "popular skills), or id='<source>/<name>' to preview SKILL.md, permissions, keys, secret_fields and "
+            "popular skills), or id=... to preview SKILL.md, permissions, keys, secret_fields and "
             "sign-ins. skill_install, skill_update and skill_sources are callable via call_tool."
         ),
         "properties": {
             "query": {"type": "string", "description": "Ranked words (partial fallback on multi-word misses); empty lists local catalogs."},
-            "id": {"type": "string", "description": "Preview one entry (<source>/<name> or unique local name)."},
+            "id": {"type": "string", "description": "Preview one entry: its listed id or unique local name."},
             "source": {"type": "string", "description": "Optional source id."},
             "category": {"type": "string", "description": "Optional category id."},
             "offset": {"type": "integer", "description": "Pagination offset (default 0)."},
@@ -559,7 +563,7 @@ _SCHEMAS = {
             "keyless trusted utility. Trusted activates under auto-grant; review runs async review (Cyber Pro: self-check)."
         ),
         "properties": {
-            "id": {"type": "string", "description": "Catalog id <source>/<name>."},
+            "id": {"type": "string", "description": "Catalog id as skill_search lists it."},
             "reason": {"type": "string", "description": "Why this work needs the skill."},
             "review_reason": {"type": "string", "description": "Why these reviewers when you name fewer than the whole pool; required then outside Cyber Pro."},
             "replace": {"type": "boolean", "description": "Replace another skill of the same name (owner's instruction)."},

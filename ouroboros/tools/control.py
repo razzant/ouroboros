@@ -187,7 +187,7 @@ _SCHEDULE_SUBAGENT_DESCRIPTION = (
     "workspace_root: existing (default mine; omit for genesis). "
     f"Owner picks computer. input_files: read-only file/git_range {STAGED_INDEX}. "
     "ACTING write_surface: self_worktree (Git only) isolates eligible files incl. uncommitted (integrate_subagent_patch); "
-    "external_workspace shares write_root or workspace_root (match if both), else my folder, else a new Git tree; "
+    "external_workspace shares write_root or workspace_root (match if both), else my folder, else the work's one Git tree, made once; "
     "in Git both take the worktree root, never a subfolder; "
     "genesis: own empty durable Git repo. Harness copies: integrate_delegated_patch. "
     "Non-acting sessions: private evidence-only copies, configured access or access='readonly'. "
@@ -329,7 +329,7 @@ def _finish_task_entry() -> ToolEntry:
                 "The hash the host named for a whole reply of mine it keeps.")},
             "rationale": {"type": "string", "description": (
                 "Required for a stop (what remains, whose step it is, why I end now) and when I finish before running "
-                "reviewers answer; over their findings, why I deliver. My human sees it on the task row.")},
+                "reviewers answer; over findings, why I deliver. My human sees it on the task row.")},
             "pending_review": {"type": "string", "enum": ["wait", "finish"], "description": (
                 "While a review of this result still runs: wait (the default) holds the finish for its verdict; "
                 "finish, where offered, delivers now, shown as Done with warnings, and the late verdict is kept for "

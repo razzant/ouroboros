@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from dataclasses import InitVar, dataclass, field, replace
+from dataclasses import InitVar, asdict, dataclass, field, replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional, Tuple
 
@@ -1142,6 +1142,33 @@ def _no_memory_tokens(plan: Any, rendered_mode: str) -> Optional[int]:
         return None
     value = ((getattr(projection(rendered_mode), "memory_facts", None) or {}).get("floor") or {}).get("no_memory_tokens")
     return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def measure_main_context_view(plan, messages, schemas, mode, effort, round_id, usage=None) -> dict:
+    """Measure an authored candidate without changing Main's dispatch policy.
+
+    Predictions inform the next ordinary reclaim/send; neither capacity nor
+    economy estimates veto a useful authored view. No route probe or model runs.
+    ``usage`` (the task's) supplies this conversation's own anchor; a candidate
+    view is a rewrite, so its estimate is labelled as one.
+    """
+    from ouroboros.context_anchor import main_input_anchor
+    from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
+
+    if plan is None:
+        return {"accepted": True, "strict_bound_proven": False,
+                "estimated_input_tokens": estimate_context_prompt_tokens(messages, schemas, reasoning_effort=effort),
+                "response_reserve_tokens": MAIN_LOOP_MAX_TOKENS, "capacity_total_tokens": None,
+                "measurement_basis": "cold_estimate", "reason": "main_route_capacity_unknown"}
+    anchor, accepted = main_input_anchor(usage, plan)
+    disposition = measure_main_fit(
+        plan, messages, schemas, profile=main_context_profile(plan, mode),
+        rendered_mode=mode, round_id=round_id, reasoning_effort=effort,
+        anchor=anchor, accepted_input_tokens=accepted,
+    )
+    return {"accepted": True, "strict_bound_proven": False,
+            "predicted_capacity_miss": disposition.predicted_capacity_miss,
+            **asdict(disposition.measurement)}
 
 
 def mode_cause(plan: Any, rendered_mode: str) -> str:

@@ -141,10 +141,7 @@ def qwen(tmp_path, monkeypatch):
     served = _QwenCloud()
     transport = httpx.MockTransport(served)
 
-    def client(async_client: bool = False, **_kwargs):
-        return (httpx.AsyncClient if async_client else httpx.Client)(transport=transport)
-
-    monkeypatch.setattr(net_transport, "keepalive_http_client", client)
+    monkeypatch.setattr(net_transport, "keepalive_http_client", lambda **_kwargs: httpx.Client(transport=transport))
     monkeypatch.setattr(net_transport, "remote_httpx_transport", lambda *_a, **_kwargs: transport)
     monkeypatch.setattr(net_transport, "env_proxies_configured", lambda: False)
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="qwen-task", root_task_id="qwen-task")):
@@ -289,25 +286,14 @@ AMBIENT = {"OPENAI_CUSTOM_HEADERS": "Authorization: Bearer ambient-custom\nX-Tra
 @pytest.mark.parametrize("header", ["Authorization", "authorization"])
 def test_only_the_rows_own_key_and_headers_reach_qwencloud(qwen, monkeypatch, header):
     """openai's SDK lays OPENAI_CUSTOM_HEADERS over its own Authorization (same case replaces the key, another case
-    sends both) and adds OPENAI_ORG_ID/OPENAI_PROJECT_ID. On QwenCloud the task's sync and async sends and the
-    Settings Test (``with_options``) carry the row's key and nothing from that environment."""
+    sends both) and adds OPENAI_ORG_ID/OPENAI_PROJECT_ID. On QwenCloud the task's send and the Settings Test
+    (``with_options``) carry the row's key and nothing from that environment."""
     for name, value in AMBIENT.items():
         monkeypatch.setenv(name, value.replace("Authorization", header))
     assert _chat(max_tokens=16)[0]["content"] == "Hello from Qwen."
     settings = {"OUROBOROS_CONNECTIONS": [ROW], "OUROBOROS_MODEL": ROUTE}
     assert LLMClient().probe_provider_readiness(ROUTE, settings=settings, timeout=20)["ok"] is True
-
-    async def run_async():
-        async_client = LLMClient()
-        try:
-            return (await async_client.chat_async(messages=[{"role": "user", "content": "hi"}], model=ROUTE,
-                                                  max_tokens=16, timeout=20))[0]["content"]
-        finally:
-            for sdk in async_client._async_remote_clients.values():
-                await sdk.close()
-
-    assert asyncio.run(run_async()) == "Hello from Qwen."
-    assert [r["authorization"] for r in qwen.chats()] == [[f"Bearer {KEY}"]] * 3
+    assert [r["authorization"] for r in qwen.chats()] == [[f"Bearer {KEY}"]] * 2
     assert not any({"x-trace", "openai-organization", "openai-project"} & r["headers"] for r in qwen.chats())
 
 
@@ -609,7 +595,7 @@ ELSEWHERE = [GENERIC, "http://ap-southeast-1.maas.qwencloudapi.com/compatible-mo
 @pytest.mark.parametrize("address", ELSEWHERE)
 def test_a_qwencloud_key_saved_at_another_address_is_refused_before_any_send(qwen, monkeypatch, address):
     """Settings never saves it (``connections_invalid``); a document that holds one anyway (environment, a hand edit)
-    sends nothing, sync, async or Test, and is not configured anywhere: the key goes to its endpoint or nowhere."""
+    sends nothing, a task's call or the Test, and is not configured anywhere: the key goes to its endpoint or nowhere."""
     from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.llm_routing import resolve_target
     from ouroboros.provider_connections import configured_connections, connections_meta
@@ -619,12 +605,6 @@ def test_a_qwencloud_key_saved_at_another_address_is_refused_before_any_send(qwe
     with pytest.raises(ConnectionUnavailable) as raised:
         _chat(max_tokens=16)
     assert raised.value.reason == "not_a_qwencloud_endpoint" and KEY not in str(raised.value)
-
-    async def run_async():
-        await LLMClient().chat_async(messages=[{"role": "user", "content": "hi"}], model=ROUTE, max_tokens=16, timeout=20)
-
-    with pytest.raises(ConnectionUnavailable):
-        asyncio.run(run_async())
     settings = {"OUROBOROS_CONNECTIONS": rows, "OUROBOROS_MODEL": ROUTE}
     with pytest.raises(ConnectionUnavailable):
         resolve_target(ROUTE, settings)
@@ -651,9 +631,9 @@ def test_a_qwencloud_key_sends_to_its_canonical_endpoint_and_follows_no_redirect
     transport = net_transport.remote_httpx_transport()
     follows: list[bool] = []
 
-    def keepalive(async_client: bool = False, *, follow_redirects: bool = True, target=None):
+    def keepalive(*, follow_redirects: bool = True, target=None):
         follows.append(follow_redirects)
-        return (httpx.AsyncClient if async_client else httpx.Client)(transport=transport, follow_redirects=follow_redirects)
+        return httpx.Client(transport=transport, follow_redirects=follow_redirects)
 
     monkeypatch.setattr(net_transport, "keepalive_http_client", keepalive)
     assert _chat(max_tokens=16)[0]["content"] == "Hello from Qwen."
@@ -666,7 +646,7 @@ def test_a_qwencloud_key_sends_to_its_canonical_endpoint_and_follows_no_redirect
     assert getattr(raised.value, "status_code", None) == 307
     assert not qwen.chats("us-east-1.maas.qwencloudapi.com") and len(qwen.chats()) == 2
     monkeypatch.setattr(net_transport, "keepalive_http_client",
-                        lambda async_client=False, **_kw: httpx.Client(transport=transport, follow_redirects=True))
+                        lambda **_kw: httpx.Client(transport=transport, follow_redirects=True))
     with pytest.raises(RuntimeError, match="must not follow redirects"):
         _chat(max_tokens=16)
     assert len(qwen.chats()) == 2
@@ -674,28 +654,16 @@ def test_a_qwencloud_key_sends_to_its_canonical_endpoint_and_follows_no_redirect
 
 def test_a_qwencloud_key_and_a_plain_key_at_one_address_and_key_never_share_a_client(qwen, monkeypatch):
     """An install moving to the profile may hold both rows at the same address with the same key. Each gets its own
-    SDK client, sync and async alike, in either order: the plain one keeps hearing the SDK environment and its
-    ``max_tokens``, the profile one never does."""
+    SDK client, in either order: the plain one keeps hearing the SDK environment and its ``max_tokens``, the profile
+    one never does."""
     for name, value in AMBIENT.items():
         monkeypatch.setenv(name, value.replace("Authorization", "X-Other"))
     monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([ROW, MANUAL]))
-    client = LLMClient()
-    _closing(client, lambda: [client.chat(messages=[{"role": "user", "content": "hi"}], model=route, max_tokens=16,
-                                          timeout=20) for route in (MANUAL_ROUTE, ROUTE, MANUAL_ROUTE)])
-    assert len(client._remote_clients) == 2
-
-    async def run_async():
-        async_client = LLMClient()
-        try:
-            for route in (ROUTE, MANUAL_ROUTE):
-                await async_client.chat_async(messages=[{"role": "user", "content": "hi"}], model=route, max_tokens=16,
-                                              timeout=20)
-            return len(async_client._async_remote_clients)
-        finally:
-            for sdk in async_client._async_remote_clients.values():
-                await sdk.close()
-
-    assert asyncio.run(run_async()) == 2
+    for routes in ((MANUAL_ROUTE, ROUTE, MANUAL_ROUTE), (ROUTE, MANUAL_ROUTE)):
+        client = LLMClient()
+        _closing(client, lambda: [client.chat(messages=[{"role": "user", "content": "hi"}], model=route, max_tokens=16,
+                                              timeout=20) for route in routes])
+        assert len(client._remote_clients) == 2
     sent = [("x-other" in r["headers"], "max_tokens" in r["body"]) for r in qwen.chats()]
     assert sent == [(True, True), (False, False), (True, True), (False, False), (True, True)]
     assert all(r["authorization"][-1] == f"Bearer {KEY}" for r in qwen.chats())

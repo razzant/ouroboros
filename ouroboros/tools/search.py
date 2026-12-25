@@ -814,7 +814,7 @@ def _web_search_openai(
             dispatched = False
             processing_refused = refused_before_work = True
         elif dispatched and stream is None and not work_seen:
-            proven_not_started = release_pre_dispatch_attempt(reservation, e)
+            proven_not_started = release_pre_dispatch_attempt(reservation, e) == "released"
             dispatched = not proven_not_started
         was_dispatched = send_started and not proven_not_started
         if reservation is not None and dispatched:

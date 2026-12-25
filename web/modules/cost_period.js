@@ -5,6 +5,7 @@
 // them (by tokens the input in no class, by money the cost not split): none of them is a verdict, and the card raises no signal. The page's totals and tables above stay all-time; the period governs this card alone.
 import { formatUsd, number } from './storage_format.js';
 import { apiFetch } from './api_client.js';
+import { fmt } from './i18n.js';
 import { patchRows, rowFrom, writeHtml, writeText } from './kept_rows.js';
 
 export const COST_PERIODS = [['24h', '24 hours'], ['7d', '7 days'], ['30d', '30 days']];
@@ -22,9 +23,19 @@ const WRITE_WORDS = Object.freeze({
     append: 'Next request of the task, only extended',
     not_recorded: 'Not recorded',
 });
-// The fact's own detail beside the words: the model a task came from, the block that changed, the seams that rewrote.
-const writeDetail = (name, detail) => (!detail ? '' : (name === 'entered_model' || name === 'returned_to_model')
-    ? ` after ${detail}` : ` (${String(detail).replaceAll('_', ' ')})`);
+// The fact's own detail beside the words: the model a task came from and the providers it moved between are names, which
+// only fill a template; the block that changed and the seams that rewrote are the host's own words.
+const NAMED_WRITES = Object.freeze({
+    entered_model: 'A running task switched to this model after {name}',
+    returned_to_model: 'A task came back to this model after {name}',
+    moved_upstream: 'Another provider served it ({name})',
+});
+function writeLabel({ class: name, detail }) {
+    const words = WRITE_WORDS[name] || name;
+    if (!detail) return words;
+    const said = name === 'entered_model' || name === 'returned_to_model' ? detail : String(detail).replaceAll('_', ' ');
+    return NAMED_WRITES[name] ? fmt(NAMED_WRITES[name], { name: said }) : `${words} (${said})`;
+}
 
 /** Tokens at the precision a glance needs: 1.2B, 345M, 12.4M, 630k, 812. */
 export function compactTokens(value) {
@@ -123,6 +134,7 @@ export function costPeriodPresentation(view) {
         const upstreams = Array.isArray(row.by_upstream) && row.by_upstream.length > 1
             ? row.by_upstream.map((item) => ({
                 provider: String(item.provider || 'unknown'),
+                named: Boolean(item.provider),
                 calls: number(item.calls),
                 cost: item.cost === null || item.cost === undefined ? '—' : formatUsd(item.cost),
                 perM: Number.isFinite(item.effective_usd_per_m) ? `${formatUsd(item.effective_usd_per_m)}/M` : '—',
@@ -141,7 +153,7 @@ export function costPeriodPresentation(view) {
         };
     });
     const writes = (view.cache_writes || []).map((row) => ({
-        label: `${WRITE_WORDS[row.class] || row.class}${writeDetail(row.class, row.detail)}`,
+        label: writeLabel(row),
         calls: number(row.calls),
         tokens: compactTokens(row.write_tokens),
         // A row only partly split says how many of its calls the amount leaves out.
@@ -151,7 +163,7 @@ export function costPeriodPresentation(view) {
                 ? ` for ${compactTokens(row.shared_write_tokens)} tokens · ${number(row.unshared_calls)} not split` : ''}`,
     }));
     const uncached = (view.uncached_input || []).map((row) => ({
-        label: `${WRITE_WORDS[row.class] || row.class}${writeDetail(row.class, row.detail)}`,
+        label: writeLabel(row),
         calls: number(row.calls),
         tokens: compactTokens(row.uncached_tokens),
     }));
@@ -172,7 +184,7 @@ export function costPeriodPresentation(view) {
 }
 
 const MODEL_HTML = `<article class="costs-period-model">
-        <div class="costs-period-head"><span class="costs-period-name"></span><span class="costs-period-sum"></span></div>
+        <div class="costs-period-head"><span class="costs-period-name" data-i18n-authored></span><span class="costs-period-sum"></span></div>
         <div class="costs-period-bar" role="img"></div>
         <dl class="costs-period-parts"></dl>
         <details class="ui-disclosure costs-period-upstreams"><summary></summary>
@@ -195,29 +207,22 @@ const partRow = {
     make: (part) => rowFrom(`<div><dt><i data-cost-class="${part.key}"></i>${part.label}</dt><dd></dd></div>`),
     write: (row, part) => writeText(row.querySelector('dd'), part.text),
 };
-// A table's row kept by its first field: its cells say `fields` of the item, the first at the left and the rest at the right.
-const cellRow = (fields) => ({
+// A table's row kept by its first field: its cells say `fields` of the item, the first at the left and the rest at the
+// right. A first cell that holds a name (`named`), never words of the page, keeps it as written.
+const cellRow = (fields, named = () => false) => ({
     key: (row) => row[fields[0]],
-    make() {
+    make(row) {
         const tr = document.createElement('tr');
         fields.forEach((_, at) => { tr.appendChild(document.createElement('td')).className = at ? 'cost-cell-right' : ''; });
+        if (named(row)) tr.children[0].setAttribute('data-i18n-authored', '');
         return tr;
     },
     write: (tr, row) => fields.map((field, at) => writeText(tr.children[at], row[field])).some(Boolean),
 });
 const writeRow = cellRow(['label', 'calls', 'tokens', 'cost']);
 const uncachedRow = cellRow(['label', 'calls', 'tokens']);
-const creditCells = cellRow(['account', 'admissions']);
-const creditRow = {
-    ...creditCells,
-    key: (row) => row.key,
-    make() {
-        const row = creditCells.make();
-        row.children[0].setAttribute('data-i18n-authored', '');
-        return row;
-    },
-};
-const upstreamRow = cellRow(['provider', 'calls', 'cost', 'perM', 'cacheHit']);
+const creditRow = { ...cellRow(['account', 'admissions'], () => true), key: (row) => row.key };
+const upstreamRow = cellRow(['provider', 'calls', 'cost', 'perM', 'cacheHit'], (row) => row.named);
 const MORE_MODELS = Symbol('more models');
 
 // A model's article keeps its nodes by its name. Its fold of providers opens as the owner last left it (`openUpstreams`)

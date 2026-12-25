@@ -647,6 +647,32 @@ def test_a_servers_own_failure_is_known_by_its_status_before_any_word(status, wo
     assert (found.kind, found.retry_same_request) == (kind, kind == "provider_transient")
 
 
+@pytest.mark.parametrize(("status", "body", "kind"), [
+    (422, {"detail": [{"type": "extra_forbidden", "loc": ["body", "seed"], "msg": "Extra inputs are not permitted"}]},
+     "bad_request"),
+    (400, {"error": {"code": "invalid_function_parameters", "message": "Invalid schema for 'billing_meter_create'."}},
+     "bad_request"),
+    (404, {"error": {"code": "model_not_found", "message": "The model 'acme/billing-assistant-v2' does not exist."}},
+     "provider_error"),
+    # What does name the key or its money still does: the status, a whole code, a phrase.
+    (403, {"error": {"message": "Forbidden"}}, "auth_error"),
+    (400, {"error": {"code": "unauthorized", "message": "The key was refused."}}, "auth_error"),
+    (400, {"error": {"code": "billing_hard_limit_reached", "message": "Billing hard limit has been reached."}},
+     "quota_exhausted"),
+    (400, {"error": {"type": "invalid_request_error", "message": "Your credit balance is too low to access the API."}},
+     "quota_exhausted"),
+])
+def test_a_refused_field_or_an_unknown_name_is_no_refused_key(status, body, kind):
+    """``extra_forbidden``, a tool's or a model's name with "billing" in it: the mind was told that the key or the money
+    was refused and that asking again would not help, while the cause was a field of the request."""
+    words = json.dumps(body)
+    error = _ProviderError(words, status_code=status)
+    error.body = body
+    error.physical_attempt_capture = SimpleNamespace(state="unresolved", provider="openai-compatible", route_is_loopback=False,
+                                                     provider_status_code=status)
+    assert classify_llm_exception(error).kind == kind
+
+
 @pytest.mark.parametrize("failure", [402, 4031, 14005, 429, 4121, "a body cut off", "a proxy that refused the tunnel"])
 def test_what_a_broken_connection_prints_is_no_answer_of_the_provider(failure):
     """The outcome stays unknown, so a possible bill stays open, whatever digits or words the printout carries."""
@@ -1091,8 +1117,9 @@ def test_dispatched_unknown_outcome_is_not_retried(tmp_path):
 
 
 def test_explicit_terminal_5xx_remains_retryable():
+    """The status decides before the words: "prefill" beside a 5xx is no refusal of the request."""
     for status in (500, 502, 503, 504, 599):
-        exc = _ProviderError("typed provider failure", status_code=status)
+        exc = _ProviderError("not enough memory for prefill", status_code=status)
         exc.physical_attempt_capture = SimpleNamespace(
             state="unresolved", provider_status_code=status,
             provider_code="", provider_error_type="APIStatusError",
@@ -1753,75 +1780,32 @@ def test_aborted_ladder_discards_staged_reasoning_pin(monkeypatch):
     assert "reasoning_pin" not in usage
 
 
-def test_concurrent_async_ladders_keep_pin_notes_isolated(monkeypatch):
-    """Two overlapping async calls on ONE event loop must not clear or consume
-    each other's staged reasoning_pin note (final-gate finding: the ContextVar
-    isolation needs a contract test — a threading.local slot fails this)."""
-    import asyncio
+def test_overlapping_ladders_keep_their_pin_notes_apart(monkeypatch):
+    """Two calls on ONE client in two threads (seats of one panel): a whole call of the other, which discards, stages
+    and reads its own note, runs between the send of this one and its reading, and takes nothing of it."""
+    import threading
     from ouroboros.llm import LLMClient
 
     client = LLMClient()
     monkeypatch.setattr(client, "_get_supported_parameters", lambda _m: None)
+    plain = [{"role": "user", "content": "q"}]
+    sealed = [*plain, {"role": "assistant", "reasoning_details": [{"type": "reasoning.encrypted", "data": "b"}]}]
 
-    sealed_msgs = [
-        {"role": "user", "content": "q"},
-        {"role": "assistant",
-         "reasoning_details": [{"type": "reasoning.encrypted", "data": "b"}]},
-    ]
-    plain_msgs = [{"role": "user", "content": "q"}]
+    def sent(model, messages):
+        target = client._resolve_remote_target(model)
+        kwargs = client._build_remote_kwargs(target, messages, "medium", 128, "auto", None, None)
+        body = {"id": model, "provider": "P", "usage": {"prompt_tokens": 1},
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        answer = client._create_chat_completion_with_retries(
+            lambda **_kw: SimpleNamespace(model_dump=lambda: body), kwargs, target)
+        return lambda: client._normalize_remote_response(answer.model_dump(), target, skip_cost_fetch=True)[1]
 
-    def _resp(rid):
-        class _R:
-            def model_dump(self):
-                return {"id": rid, "provider": "P",
-                        "choices": [{"message": {"content": "ok"},
-                                     "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 1}}
-        return _R()
-
-    sealed_staged = asyncio.Event()
-    sibling_done = asyncio.Event()
-
-    async def sealed_call():
-        target = client._resolve_remote_target("z-ai/glm-4.6")
-        kwargs = client._build_remote_kwargs(
-            target, sealed_msgs, "medium", 128, "auto", None, None)
-
-        async def create_fn(**_kw):
-            return _resp("gen-sealed")
-
-        resp = await client._create_chat_completion_with_retries_async(
-            create_fn, kwargs, target)
-        # The note is staged now; let the sibling run its WHOLE cycle
-        # (ladder-entry discard + stage-None + normalize) before we normalize.
-        sealed_staged.set()
-        await sibling_done.wait()
-        _msg, usage = client._normalize_remote_response(
-            resp.model_dump(), target, skip_cost_fetch=True)
-        return usage
-
-    async def plain_call():
-        await sealed_staged.wait()
-        target = client._resolve_remote_target("deepseek/deepseek-v4-flash-0731")
-        kwargs = client._build_remote_kwargs(
-            target, plain_msgs, "medium", 128, "auto", None, None)
-
-        async def create_fn(**_kw):
-            return _resp("gen-plain")
-
-        resp = await client._create_chat_completion_with_retries_async(
-            create_fn, kwargs, target)
-        _msg, usage = client._normalize_remote_response(
-            resp.model_dump(), target, skip_cost_fetch=True)
-        sibling_done.set()
-        return usage
-
-    async def main():
-        return await asyncio.gather(sealed_call(), plain_call())
-
-    sealed_usage, plain_usage = asyncio.run(main())
-    assert sealed_usage["reasoning_pin"] == {"sealed": True, "artifact": "encrypted"}
-    assert "reasoning_pin" not in plain_usage
+    other, read = [], sent("z-ai/glm-4.6", sealed)
+    thread = threading.Thread(target=lambda: other.append(sent("deepseek/deepseek-v4-flash-0731", plain)()))
+    thread.start()
+    thread.join(20)
+    assert read()["reasoning_pin"] == {"sealed": True, "artifact": "encrypted"}
+    assert len(other) == 1 and "reasoning_pin" not in other[0]
 
 
 def _api_error_rows(logs):
@@ -1853,7 +1837,6 @@ def test_a_cloud_route_without_its_key_ends_after_one_attempt_in_words_that_name
             raise openai.OpenAIError("Missing credentials. Please pass an `api_key`.")
 
     monkeypatch.setattr(openai, "OpenAI", _Sdk)
-    monkeypatch.setattr(openai, "AsyncOpenAI", _Sdk)
     monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *args, **kwargs: sleeps.append(args) or True)
     usage = {}
     with deny_real_network() as network:

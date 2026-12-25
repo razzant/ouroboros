@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import base64
 import html
 import json
 import logging
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -90,10 +87,12 @@ from ouroboros.launcher_bootstrap import (
     sync_existing_repo_from_bundle, launch_settings, apply_launcher_bind,
 )
 from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV
+from ouroboros.desktop_files import FileBridge
 from ouroboros.desktop_media import (attach_media_permissions, display_ready as _display_ready, host_environment,
                                      prepare_linux_bundle, require_host_gles, route_gtk_browser)
 from ouroboros.desktop_renderer import RendererWatch
 from ouroboros.git_selection import GitUnverified, select_git
+from ouroboros.loopback_http import open_url
 from ouroboros.runtime_venv import PREPARATION_DEPS_TIMEOUT_SEC, RuntimeVenvRefused, mark_ready, prepare_runtime_venv
 from ouroboros.stay_awake import hold as hold_computer_awake
 from ouroboros.launcher_onboarding import (
@@ -103,9 +102,10 @@ from ouroboros.launcher_onboarding import (
 )
 from ouroboros.launcher_background import (Background, DesktopApi, activate_running_instance, background_env, other_copy_line,
                                            request_panic_consciousness_start, request_tray_cleanup,
-                                           restore_tray_after_handoff, stop_tray_before_exit, yield_to_panic_exit)
+                                           restore_tray_after_handoff, stop_tray_before_exit,
+                                           yield_to_panic_exit)
 from ouroboros.launcher_server_reaper import (PanicExit, QuitEngineStop, end_process, kill_runtime_orphans,
-                                              reap_same_install_strays as _reap_same_install_strays_impl)
+                                              reap_same_install_strays as _reap_same_install_strays_impl, watch_saved_panic)
 from ouroboros.launcher_startup_failure import CrashFuse, FailurePageApi, StartOutput, StartupFailure, log_hint, show_git_required
 from ouroboros.launcher_context_menu import attach_every_window, enable_quote_menu
 from ouroboros.launcher_readiness import binding_is_current, wait_for_generation_endpoint, wait_for_ready_port
@@ -124,7 +124,7 @@ from ouroboros.platform_layer import (
     BUNDLE_DIR_ENV, IS_LINUX, IS_MACOS, IS_WINDOWS, assign_pid_to_job, close_job, common_tool_directories,
     create_kill_on_close_job, current_process_group_id, embedded_python_candidates, force_kill_pid,
     install_shutdown_signal_handlers, kill_pid_tree, kill_process_group_id, kill_process_tree, merge_hidden_kwargs,
-    open_path_external, pid_provably_gone, process_command, process_group_id, resume_process,
+    pid_provably_gone, process_command, process_group_id, resume_process,
     subprocess_new_group_kwargs, terminate_job, terminate_process_group_id,
 )
 from ouroboros.unindexed import bytecode_prefix
@@ -1016,7 +1016,7 @@ def _request_skill_key_grant(skill: str, keys: list, confirm_fn, *, enable_after
     try:
         timeout = 20 if allow_pending else float(runtime_setting(
             "OUROBOROS_SKILL_LIFECYCLE_TIMEOUT_SEC", SETTINGS_DEFAULTS["OUROBOROS_SKILL_LIFECYCLE_TIMEOUT_SEC"]))
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_url(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as exc:  # a typed refusal is the server's answer, not a transport failure
         try:
@@ -1188,7 +1188,8 @@ def main(argv=()):
         decorate = None if windows_icon is None else lambda window: attach_windows_window_icon(window, windows_icon)
         attach_every_window(webview, decorate=decorate)
 
-    if not acquire_pid_lock():
+    waited = False
+    while not acquire_pid_lock():
         log.error("Another instance already running.")
         if other_copy := ("" if options.launch_intent == "automatic" or _headless else other_copy_line(PID_FILE, PORT_FILE, _bundle_dir())):
             _already_running_window(other_copy)  # then the running window comes forward, as before
@@ -1203,6 +1204,9 @@ def main(argv=()):
             while time.time() < deadline and not _wait_for_server(port, timeout=1.0):
                 time.sleep(0.5)
                 port = _read_port_file()
+            if _external_ui and not waited and time.time() >= deadline:
+                waited = True  # nothing served there: a Stop was ending that launcher, and this Start is the newer word
+                continue
             existing_url = f"http://127.0.0.1:{port}"
             print(f"Ouroboros is already running at {existing_url}", file=sys.stderr)
             # Desktop-icon launches have no visible stderr, so the notice
@@ -1269,6 +1273,8 @@ def main(argv=()):
         background.listen(PID_FILE)
         atexit.unregister(finalizer)  # after CLR's unload registration: dispose the icon while CLR still lives
         atexit.register(finalizer)
+    elif os.environ.get("OUROBOROS_PRESENTATION") == "android_app":  # until a core answers, Stop there is a saved file
+        watch_saved_panic(_shutdown_event, lambda: (_agent_proc, _agent_job), _panic_exiting, lambda: _quit.lifecycle)
     if _shutdown_event.is_set():
         return  # Early Panic owns persistence and exit; bootstrap must not start beside it.
 
@@ -1405,41 +1411,9 @@ def main(argv=()):
         background.ended_before_main(lambda: _quit.stop_engine(server_stopped=stopped))  # after the server stop
         return
 
-    def _resolve_bridge_file_url(raw_url: str) -> str:
-        """Validate a loopback file-bridge URL, returning the resolved full URL.
-
-        Shared SSOT for both the download-to-Downloads and open-in-default-app
-        bridge methods so the loopback guard cannot drift between them.
-        """
-        full_url = urllib.parse.urljoin(f"http://127.0.0.1:{actual_port}", str(raw_url or ""))
-        parsed = urllib.parse.urlparse(full_url)
-        if parsed.scheme != "http":
-            raise ValueError("file URL must be http://")
-        if parsed.hostname not in {"127.0.0.1", "localhost"}:
-            raise ValueError("desktop file access is limited to the local Ouroboros server")
-        if parsed.port != actual_port:
-            raise ValueError("file URL port must match the local Ouroboros server")
-        if parsed.path != "/api/files/download" and not parsed.path.startswith(("/api/extensions/", "/api/tasks/")):
-            raise ValueError("file URL path must be /api/files/download, /api/extensions/<skill>/... or /api/tasks/...")
-        return full_url
-
-    def _unique_bridge_target(directory: pathlib.Path, filename: str) -> pathlib.Path:
-        safe_name = pathlib.Path(str(filename or "download")).name or "download"
-        directory.mkdir(parents=True, exist_ok=True)
-        target = directory / safe_name
-        stem, suffix = target.stem, target.suffix
-        counter = 1
-        while target.exists():
-            target = directory / f"{stem}-{counter}{suffix}"
-            counter += 1
-        return target
-
-    def _fetch_bridge_url_to(full_url: str, target: pathlib.Path) -> None:
-        with urllib.request.urlopen(full_url, timeout=60) as resp, target.open("wb") as fh:  # noqa: S310 - localhost validated above
-            shutil.copyfileobj(resp, fh)
-
-    class MainApi(DesktopApi):  # alerts, shell facts and system notifications: launcher_background.DesktopApi
-        _background = background
+    class MainApi(FileBridge, DesktopApi):  # files: desktop_files; alerts, shell facts, notifications: launcher_background
+        _background, _data_root = background, DATA_DIR
+        _server_port = staticmethod(lambda: _generation_port or actual_port)
         _shell_facts, _private_pipe = _shell_facts(), staticmethod(lambda: (_generation_port or actual_port, _send_agent_stdin_line))
         @staticmethod
         def _native_confirm(title: str, message: str) -> bool:
@@ -1505,54 +1479,8 @@ def main(argv=()):
                 log.warning("Skill grant native confirmation failed: %s", exc, exc_info=True)
                 return {"ok": False, "error": f"Native confirmation failed: {exc}"}
 
-        def download_file_to_downloads(self, url: str, filename: str, open_external: bool = False) -> dict:
-            try:
-                full_url = _resolve_bridge_file_url(url)
-                target = _unique_bridge_target(pathlib.Path.home() / "Downloads", filename)
-                _fetch_bridge_url_to(full_url, target)
-                if open_external:
-                    open_path_external(target)
-                return {"ok": True, "path": str(target)}
-            except Exception as exc:
-                log.warning("Desktop file download failed: %s", exc, exc_info=True)
-                return {"ok": False, "error": str(exc)}
-
         def open_external_url(self, url: str) -> dict:
             return _open_external_url(url)
-
-        def save_bytes_to_downloads(self, filename: str, b64: str) -> dict:
-            try:
-                target = _unique_bridge_target(pathlib.Path.home() / "Downloads", filename)
-                target.write_bytes(base64.b64decode(str(b64 or ""), validate=True))
-                return {"ok": True, "path": str(target)}
-            except Exception as exc:
-                log.warning("Desktop save-to-Downloads failed: %s", exc, exc_info=True)
-                return {"ok": False, "error": str(exc)}
-
-        def open_file_with_default_app(self, url: str, filename: str) -> dict:
-            """Open a delivered file in the OS default app (external window).
-
-            Fetches the loopback file into a private temp dir (NOT ~/Downloads)
-            and hands it to the platform default handler. This never navigates
-            the in-app WKWebView, which was the original fullscreen-lockup bug.
-            """
-            try:
-                full_url = _resolve_bridge_file_url(url)
-                # Per-open private dir: mkdtemp atomically creates a fresh 0700
-                # directory, so a pre-placed symlink/dir at a shared temp path
-                # cannot redirect the write (hardens over a fixed shared root).
-                open_root = pathlib.Path(tempfile.mkdtemp(prefix="ouroboros-open-"))
-                target = _unique_bridge_target(open_root, filename)
-                _fetch_bridge_url_to(full_url, target)
-                open_path_external(target)
-                return {"ok": True, "path": str(target)}
-            except Exception as exc:
-                log.warning("Desktop open-in-default-app failed: %s", exc, exc_info=True)
-                return {"ok": False, "error": str(exc)}
-
-    # Prune stale externally-opened temp copies from previous sessions (privacy + disk).
-    for _stale_open in pathlib.Path(tempfile.gettempdir()).glob("ouroboros-open-*"):
-        shutil.rmtree(_stale_open, ignore_errors=True)
 
     url = f"http://127.0.0.1:{actual_port}" if server_ready and _crash_fuse.failure is None else ""
 

@@ -11,7 +11,7 @@
 // side says that first, with its one next step. The facts are the place's (`/api/places`); the writes are the place's
 // own (`updatePlace`) and the link doors (peer_links_api.js); each result is written beside its control (.ui-result).
 import { escapeHtmlAttr as escapeHtml, errorWords, SAVE_ACK_MS, setResult } from './ui_primitives.js';
-import { fmt, tr } from './i18n.js';
+import { fmt, tr, tx } from './i18n.js';
 import { relativeAge } from './skill_presentation.js';
 import { updatePlace } from './consciousness_api.js';
 import { openConfirmDialog } from './confirm_dialog.js';
@@ -416,7 +416,7 @@ function bodyHtml(place, ui, state) {
         incomplete: again,
         unknown: talk('btn-ghost'),
     }[state] ?? talk('btn-default') + remove;
-    const quiet = place.quiet?.note ? `<p class="consciousness-foot" data-i18n-skip>${escapeHtml(tr(place.quiet.note, place.quiet.note))}</p>` : '';
+    const quiet = place.quiet?.note ? `<p class="consciousness-foot" data-i18n-skip>${escapeHtml(tx(place.quiet.note, place.quiet.note))}</p>` : '';
     const row = `<div class="ui-action-row">${actions}${resultHtml(`${place.id}:links`)}</div>`;
     const open = state === 'active' || state === 'paused' || state === 'silent';
     // Waiting for its code check, an opener whose introduction's tunnel is live (its holder's own state) shows it as it
@@ -443,7 +443,7 @@ export function ownRowHtml(place, ui = { open: '', editing: '', drafts: {}, busy
     // A receiver's listening door says nothing of the other computer: its row never claims Connected.
     const listening = isChannel && state === 'active' && place.link.channelRole === 'receiver';
     const word = chProblem ? chProblem.word
-        : state === 'active' && place.quiet?.word ? tr(place.quiet.word, place.quiet.word)
+        : state === 'active' && place.quiet?.word ? tx(place.quiet.word, place.quiet.word)
             : listening ? tr('peer.channel.listening', 'Letters door listening')
                 : tr(`peer.state.${state}`, view.word);
     const tone = chProblem ? chProblem.tone
@@ -574,7 +574,7 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
         } catch (error) {
             const conflict = error?.status === 409 && error?.body?.code === 'place_revision_conflict';
             say(slot, conflict ? { text: tr('places.conflict', 'Changed elsewhere; your text is kept.'), tone: 'warn' }
-                : refused(error) || errorWords(error));
+                : refused(error) || errorWords(error, { authored: true }));
         }
         try {
             await refresh();

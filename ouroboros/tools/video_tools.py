@@ -26,6 +26,7 @@ from ouroboros.artifacts import (
 from ouroboros.deadline_utils import deadline_clamped_timeout_sec
 from ouroboros.gateways import video_api
 from ouroboros.llm_attempt import CANDIDATE_CONTEXT_KEYS, PhysicalDispatchInterrupted, _candidate_before_dispatch
+from ouroboros.llm_route_options import unusable_owner_rule
 from ouroboros.model_concurrency import ModelSlotUnavailable, limit_physical_send
 from ouroboros.observability import persist_call
 from ouroboros.request_wire_contract import physical_candidate_bytes
@@ -661,9 +662,10 @@ def _generate_video(ctx: ToolContext, prompt: str, model: str, duration: int, re
                        "characters. Nothing was sent.")
     route = resolve_video_route(model, _root(ctx), ctx=ctx)
     if route is None:
+        rule = unusable_owner_rule() if str(model).startswith("openrouter") else ""
         return _result(ctx, "VIDEO_ROUTE_UNAVAILABLE", "VIDEO_ROUTE_UNAVAILABLE: this model has no usable connected video "
                        "route here, or its owner constraints cannot be met or read. Choose a qualified model from "
-                       "list_video_models(); nothing was sent.", model=model)
+                       f"list_video_models(); nothing was sent. {rule}".rstrip(), model=model)
     try:
         body = video_api.generation_body(route.target, route.wire_model, prompt, duration=duration, resolution=resolution,
                                          aspect_ratio=aspect_ratio, generate_audio=generate_audio,

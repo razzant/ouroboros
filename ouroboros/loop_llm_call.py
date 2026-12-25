@@ -496,6 +496,8 @@ _NON_RETRYABLE_PROVIDER_MARKERS = {
         "prefill", "unsupported", "invalid request", "400",
     ),
 }
+# Where the status speaks of the request itself, these may stand in a field's or a model's name (``extra_forbidden``).
+_BARE_WORDS = frozenset({"billing", "unauthorized", "forbidden"})
 from ouroboros.failure_classification import (
     RECEIVED_SERVER_CODES,
     RETRYABLE_PROVIDER_CODES as _RETRYABLE_PROVIDER_CODES,
@@ -642,7 +644,8 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         transient = kimi[0] == "provider_transient"
         return LlmErrorClassification(kimi[0], transient, status_code, provider_code, reset_at=reset_at, said=kimi[1:],
                                       retry_after_sec=retry_after if transient else None)
-    provider_kind = _provider_code_kind(provider_code)
+    bare = _BARE_WORDS if status_code in (400, 404, 422) else ()
+    provider_kind = _fc_provider_code_kind(provider_code, _NON_RETRYABLE_PROVIDER_MARKERS, bare)
     # Named codes and numeric auth/quota codes are typed authority. Only a
     # numeric code that maps to generic bad_request defers to the semantic body
     # classifiers below, which can distinguish output/context failures.
@@ -675,7 +678,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         for kind, markers in _NON_RETRYABLE_PROVIDER_MARKERS.items():
             # A known final status is the status: digits inside a sentence (a count like 4026546) never restate it.
             if any(not status_code and re.search(rf"\b{marker}\b", low) if marker.isdigit() else marker in low
-                   for marker in markers):
+                   for marker in markers if marker not in bare):
                 return LlmErrorClassification(kind, False, status_code, provider_code, untyped=untyped)
     if status_code in {400, 401, 402, 403, 422}:
         kind = {
@@ -1042,6 +1045,7 @@ def _record_round_cache_facts(
         "round": round_idx, "model": model, "provider": provider, "billing": (usage.get("cost_evidence") or {}).get("billing"),
         **{key: usage.get(key) for key in ("prompt_tokens", "cached_tokens", "cache_write_tokens", "cost", "cost_final")},
         **({"capacity_input_tokens": usage["capacity_input_tokens"]} if usage.get("capacity_input_tokens") is not None else {}),
+        **({"density_input_tokens": usage["_density_input_tokens"]} if "_density_input_tokens" in usage else {}),  # None: teaches none
         # The native load statement it was dispatched under, a pair (what it binds: context_anchor.record_input_anchor).
         **({"ollama_load_statement": list(pair)} if isinstance(pair := usage.get("ollama_load_statement"), (list, tuple)) and len(pair) == 2 else {}),
         "finished_at": time.time(), **served_account_fields(usage, earlier, provider, model),  # wall clock: survives a restart

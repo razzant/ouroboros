@@ -1,6 +1,5 @@
 """One sender, one usage row: a remote queue receipt says nothing final about answer or price."""
 
-import asyncio
 import os
 import threading
 import time
@@ -88,25 +87,19 @@ def test_pending_then_revision_checked_terminal_receipt(request_job, monkeypatch
         assert (view["accepted_calls"], view["failed_calls"], view["unresolved_calls"]) == (int(accepted), int(not accepted), 0)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("status", ["completed", "failed", "in_progress"])
-def test_job_response_is_explicit_and_unwrapped_for_async_senders(request_job, status, asynchronous):
+def test_job_response_is_explicit_and_unwrapped_for_its_caller(request_job, status):
     job = {"id": "two", "status": status}
     received, reservations = [], []
 
     def send():
         return ua.ProviderJob(job, status=status)
 
-    async def send_async():
-        return send()
-
     def extract(value):
         received.append(value)
         return {}, None, False
 
-    options = dict(before_dispatch=reservations.append, extractor=extract)
-    reply = (asyncio.run(ua.execute_physical_attempt_async(request_job, send_async, **options)) if asynchronous
-             else ua.execute_physical_attempt(request_job, send, **options))
+    reply = ua.execute_physical_attempt(request_job, send, before_dispatch=reservations.append, extractor=extract)
     assert reply is job and received == ([] if status == "in_progress" else [job])
     row = _row(reservations[0])
     assert row["provider_job_status"] == status

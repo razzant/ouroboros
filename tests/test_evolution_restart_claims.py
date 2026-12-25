@@ -557,6 +557,33 @@ def test_supervisor_rechecks_evolution_claim_immediately_before_restart(tmp_path
     assert "owner_stopped" in messages[0][1]
 
 
+@pytest.mark.parametrize("own, campaign_after", [(False, ("active", True, "")), (True, ("paused", False, "its restart was refused: Failed deps sync"))])
+def test_a_refused_restart_pauses_the_campaign_only_when_the_campaign_asked_for_it(tmp_path, monkeypatch, own, campaign_after):
+    import server
+    from supervisor import evolution_lifecycle, state
+
+    campaign, tx = _active_transaction(tmp_path)
+    live = state.load_state()
+    live["evolution_mode_enabled"] = True
+    state.save_state(live)
+    if own:  # its receipt, authority and checkout stand; only the switch itself is refused
+        sha = "1" * 40
+        claim = {"campaign_id": campaign["id"], "transaction_id": tx["transaction_id"], "task_id": tx["task_id"], "commit_sha": sha}
+        assert evolution_lifecycle.record_evolution_commit(campaign["id"], tx["transaction_id"], tx["task_id"], sha)["ok"] is True
+        (tmp_path / "state" / "pending_restart_verify.json").write_text(
+            json.dumps({"reason": "cycle", "expected_sha": sha, "evolution_claim": claim}), encoding="utf-8")
+        monkeypatch.setattr(server.subprocess, "run", lambda args, **_k: SimpleNamespace(
+            returncode=0, stdout=(sha + "\n").encode() if "rev-parse" in args else b"", stderr=b""))
+    monkeypatch.setattr(server, "_safe_restart_serialized", lambda fn, **_k: (False, "Failed deps sync\nGit: a long tail"))
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, REPO_DIR=tmp_path, load_state=state.load_state, safe_restart=None,
+                          send_with_budget=lambda *_a, **_k: None)
+
+    server._perform_supervisor_restart(ctx, restart_reason="cycle", evolution_restart=own)
+
+    after = evolution_lifecycle._read_evolution_campaign()
+    assert (after["status"], bool(state.load_state()["evolution_mode_enabled"]), after.get("pause_reason", "")) == campaign_after
+
+
 def test_supervisor_blocks_evolution_restart_if_marker_disappears_during_drain(tmp_path):
     import server
 

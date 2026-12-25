@@ -1,7 +1,6 @@
 """Targeted tests for Commit C3: wire differential mind layer shedding, observed_refusal, and honest preflight receipt."""
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from pathlib import Path
@@ -341,8 +340,7 @@ def test_shedding_guards_owner_words_single_send_inflight_402_output_and_pinned_
     assert sp.mind_layer_shed_kwargs(target_ss, {}, failure=_HttpError("midstream", status_code=400, model_output_received=True)) is None
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_shedding_rescues_a_call_under_pinned_settings(isolated_root, monkeypatch, asynchronous):
+def test_shedding_rescues_a_call_under_pinned_settings(isolated_root, monkeypatch):
     """Under a real OUROBOROS_SETTINGS_SHA256 pin the refused layer is left out of the same call and of the next one."""
     import hashlib
     from ouroboros import config as _cfg
@@ -367,11 +365,7 @@ def test_shedding_rescues_a_call_under_pinned_settings(isolated_root, monkeypatc
             raise _HttpError("No endpoints available", status_code=404)
         return _OkResponse("rescued")
 
-    async def create_async(**kwargs):
-        return create(**kwargs)
-
-    resp = (asyncio.run(client._create_chat_completion_with_retries_async(create_async, kwargs, target)) if asynchronous
-            else client._create_chat_completion_with_retries(create, kwargs, target))
+    resp = client._create_chat_completion_with_retries(create, kwargs, target)
     assert resp.model_dump()["choices"][0]["message"]["content"] == "rescued"
     # Pinned fallback cache now yields on next dispatch too!
     following = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
@@ -528,6 +522,34 @@ def test_a_request_whose_saved_preferences_were_not_read_does_not_leave(unread, 
     assert refused.value.presend_guidance == f"vendor/model was not asked. {sp.UNREADABLE_WORDS}"
     assert classify_llm_exception(refused.value).kind != HOST_DISPATCH_WITHHELD, "a fallback elsewhere may answer"
     unread.repair()
+    _chat("openrouter::vendor/model", "sync")
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("rule", ['{"data_collection": "deny"', "{'data_collection': 'deny'}", "resiliance"])
+def test_nothing_leaves_for_openrouter_under_an_owner_rule_nobody_can_use(isolated_root, monkeypatch, rule):
+    """A brace lost in a launch variable was no rule at all, and the words went to any host. This route alone waits."""
+    from ouroboros.llm_attempt import ROUTING_REFUSED, RoutingRefusal
+    from ouroboros.llm_openai_compatible import openrouter_web_search_server_tool
+    from tests._openrouter_wire import _chat, _keepalive_wire, _peer
+
+    sent = []
+    _keepalive_wire(monkeypatch, _peer(sent))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+    monkeypatch.setattr(LLMClient, "_get_supported_parameters", lambda *a, **k: None)
+    monkeypatch.setenv("OUROBOROS_OR_PROVIDER", rule)
+    for send in (lambda: _chat("openrouter::vendor/model", "sync"),
+                 lambda: openrouter_web_search_server_tool(api_key="fixture", model="vendor/model", query="words",
+                                                           search_context_size="low", _recovery=lambda *a, **k: sent.append(a))):
+        with pytest.raises(RoutingRefusal) as refused:
+            send()
+        assert not sent and refused.value.code == ROUTING_REFUSED and "OUROBOROS_OR_PROVIDER" in refused.value.presend_guidance
+    monkeypatch.setenv("OUROBOROS_OR_PROVIDER", '{"data_collection": "deny"}')
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps(  # a row edited by hand holds its own requests alone
+        [{"kind": "openrouter", "name": "byok", "api_key": "fixture", "provider_routing": rule}]))
+    with pytest.raises(RoutingRefusal, match="provider_routing of this connection"):
+        _chat("openrouter@byok::vendor/model", "sync")
+    assert not sent
     _chat("openrouter::vendor/model", "sync")
     assert len(sent) == 1
 
