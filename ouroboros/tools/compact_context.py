@@ -830,7 +830,7 @@ def max_return_refusal(plan, mode: str) -> str:
     if mode == "low":
         return ""
     return {"max": "this view already runs in Max",
-            "nano": "this view runs in Nano; only a Low the window took returns"}.get(
+            "nano": "this view runs in Nano, for the window; the host returns it to Low itself, and that Low can ask"}.get(
                 mode, "this view does not run in a temporary Low")
 
 

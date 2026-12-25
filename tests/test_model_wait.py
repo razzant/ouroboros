@@ -1,8 +1,7 @@
 """Model-wait ownership, controls and execution clocks preserve the live task."""
 
 import contextvars
-from concurrent.futures import Future, ThreadPoolExecutor
-import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
@@ -444,44 +443,6 @@ def test_a_callers_own_control_resolves_only_its_wait_and_keeps_shared_task(live
     assert not controller.closed and len(transport.accepted_operations) == 1
     assert all(row["state"] == "resolved" for row in load_task_result(root, "task-one")["model_waits"].values())
     assert client.chat(messages, MODEL, model_role="main")[0] == result()["message"]
-
-
-def test_async_cancellation_resolves_only_its_wait_and_keeps_shared_task(live_wait, monkeypatch):
-    root, transport, client, controller, events, _decide = live_wait
-    transport.results = [_refusal()]
-    transport.dispatch = ["not_started"]
-    entered, resolved = Future(), Future()
-
-    def catalog(*_, **_kw):
-        if not entered.done():
-            entered.set_result(None)
-        raise ClaudexorUnavailable("subscription_window_exhausted", "not ready")
-
-    original_put = events.put
-
-    def record(event):
-        original_put(event)
-        if event["state"] == "resolved" and not resolved.done():
-            resolved.set_result(event)
-
-    monkeypatch.setattr(client, "claudexor_model_catalog", catalog)
-    monkeypatch.setattr(events, "put", record)
-
-    async def run():
-        task = asyncio.create_task(client.chat_async([{"role": "user", "content": "hi"}], MODEL, model_role="main"))
-        try:
-            await asyncio.wrap_future(entered)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        finally:
-            task.cancel()
-        terminal = await asyncio.wrap_future(resolved)
-        assert terminal["resolution"] == "caller_cancelled"
-
-    asyncio.run(asyncio.wait_for(run(), timeout=30))
-    assert not controller.closed and len(transport.accepted_operations) == 1
-    assert all(row["state"] == "resolved" for row in load_task_result(root, "task-one")["model_waits"].values())
 
 
 def test_auth_wait_does_not_pause_execution_clock(live_wait, monkeypatch):
@@ -1319,9 +1280,8 @@ def test_a_waiting_row_names_the_processing_tier_its_call_pays(elapsed_quota_wai
     assert rows[0]["state"] == "waiting" and rows[0]["processing_preference"] == tier
 
 
-@pytest.mark.parametrize(("dispatch", "asynchronous"), [
-    ("not_started", False), ("response_received", False), ("response_received", True)])
-def test_confirmed_mixed_pool_waits_and_heals_on_the_same_live_call(elapsed_quota_wait, dispatch, asynchronous):
+@pytest.mark.parametrize("dispatch", ["not_started", "response_received"])
+def test_confirmed_mixed_pool_waits_and_heals_on_the_same_live_call(elapsed_quota_wait, dispatch):
     root, transport, client, controller, events, _decide = elapsed_quota_wait
     transport.results = [result(outcome="failed", problem={
         "code": "credential_pool_exhausted", "retryable": False,
@@ -1330,8 +1290,7 @@ def test_confirmed_mixed_pool_waits_and_heals_on_the_same_live_call(elapsed_quot
     }), result()]
     transport.dispatch = [dispatch, "response_received"]
     messages = [{"role": "user", "content": "Keep completed work"}]
-    answer, usage = (asyncio.run(client.chat_async(messages, MODEL, model_role="light")) if asynchronous
-                     else client.chat(messages, MODEL, model_role="light"))
+    answer, usage = client.chat(messages, MODEL, model_role="light")
     assert answer == result()["message"]
     assert transport.uploads[0][0]["messages"] == transport.uploads[1][0]["messages"]
     assert len(usage["ledger_attempt_ids"]) == 2
@@ -1400,13 +1359,8 @@ def test_mixed_pool_wait_keeps_calendar_deadline_and_existing_quota_union(live_w
     assert list(events.queue)[-1]["resolution"] == "deadline"
 
 
-@pytest.mark.parametrize(("code", "asynchronous"), [
-    ("auth_required", False),
-    ("subscription_window_exhausted", False),
-    ("subscription_window_exhausted", True),
-    ("credential_pool_exhausted", False),
-])
-def test_call_can_decline_resource_wait_without_losing_task_binding(live_wait, code, asynchronous):
+@pytest.mark.parametrize("code", ["auth_required", "subscription_window_exhausted", "credential_pool_exhausted"])
+def test_call_can_decline_resource_wait_without_losing_task_binding(live_wait, code):
     from ouroboros.llm_claudexor import ClaudexorModelError
 
     root, transport, client, controller, events, _decide = live_wait
@@ -1419,8 +1373,7 @@ def test_call_can_decline_resource_wait_without_losing_task_binding(live_wait, c
     messages = [{"role": "user", "content": "Return an unavailable advisory, retaining the owner"}]
 
     def call(**kwargs):
-        return (asyncio.run(client.chat_async(messages, MODEL, model_role="light", **kwargs)) if asynchronous
-                else client.chat(messages, MODEL, model_role="light", **kwargs))
+        return client.chat(messages, MODEL, model_role="light", **kwargs)
 
     with controller.defer_resource_wait("light") as deferred, pytest.raises(ClaudexorModelError) as caught:
         call(wait_for_resources=False)
@@ -1445,17 +1398,12 @@ def test_call_can_decline_resource_wait_without_losing_task_binding(live_wait, c
     assert controller.overrides["light"]["model_account_override"] == ""
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_declining_resource_wait_still_honors_owner_control(live_wait, monkeypatch, asynchronous):
+def test_declining_resource_wait_still_honors_owner_control(live_wait, monkeypatch):
     _root, transport, client, controller, events, _decide = live_wait
     monkeypatch.setattr(controller, "control_reason", lambda: "finalize_requested")
     with pytest.raises(model_wait.ModelWaitInterrupted) as caught:
         args = ([{"role": "user", "content": "Respect Stop"}], MODEL)
-        kwargs = {"model_role": "light", "wait_for_resources": False}
-        if asynchronous:
-            asyncio.run(client.chat_async(*args, **kwargs))
-        else:
-            client.chat(*args, **kwargs)
+        client.chat(*args, model_role="light", wait_for_resources=False)
     assert caught.value.control_reason == "finalize_requested"
     assert not transport.accepted_operations and not controller.waits and events.empty()
 

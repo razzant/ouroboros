@@ -92,11 +92,11 @@ D15 = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architectur
 D16 = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/USAGE_STORE.md", "docs/MODEL_SEND_OBSERVABILITY.md", "docs/PERSISTENCE.md"]
 D17 = ["docs/architecture/06-7-results-and-routing.md", "docs/architecture/06-5-planning-memory-and-skills.md", "docs/PERSISTENCE.md"]
 D18 = ["docs/architecture/01-high-level-architecture.md", "docs/architecture/02-startup-onboarding-flow.md", "docs/DEPLOYMENT.md"]
-D19 = ["docs/architecture/11-frozen-contracts-v1.md", "docs/CLIENT_CONTRACT.md"]
+D19 = ["docs/architecture/11-frozen-contracts-v1.md", "docs/architecture/11-1-what-is-frozen.md", "docs/CLIENT_CONTRACT.md"]
 D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/architecture/12-places-links-and-meetings.md"]
 # A folder's row speaks for a file that has no domain yet: a plan can name one before it is written.
 "supervisor/" = ["docs/architecture/05-supervisor-loop.md"]
-"ouroboros/contracts/" = ["docs/architecture/11-frozen-contracts-v1.md", "docs/CLIENT_CONTRACT.md"]
+"ouroboros/contracts/" = ["docs/architecture/11-frozen-contracts-v1.md", "docs/architecture/11-1-what-is-frozen.md", "docs/CLIENT_CONTRACT.md"]
 "ouroboros/gateway/" = ["docs/architecture/04-server-api-endpoints.md", "docs/CLIENT_CONTRACT.md"]
 "ouroboros/gateways/" = ["docs/architecture/06-3-delegation-and-subagents.md"]
 "web/" = ["docs/architecture/03-web-ui-pages-and-buttons.md", "docs/architecture/03-web-ui-rooms-and-chat.md", "docs/architecture/03-web-ui-settings-and-accounts.md", "docs/DESIGN.md", "docs/CLIENT_CONTRACT.md"]

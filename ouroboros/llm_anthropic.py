@@ -10,7 +10,6 @@ shape never leaks into the native wire format or back out of it.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
@@ -293,45 +292,6 @@ def anthropic_exposed_units(messages: list, wire: Sequence[Optional[str]]) -> tu
 
 class _AnthropicLaneMixin:
     """Native Anthropic request building, dispatch and response normalisation."""
-
-    async def _chat_anthropic_async(self, *args, **kwargs):
-        """Retain the requests worker and its capture through logical cancellation."""
-        from ouroboros.usage_accounting import adopt_physical_attempt_capture
-
-        pop_replay_omission()
-
-        def invoke():
-            adopt_physical_attempt_capture(None)
-            try:
-                result = self._chat_anthropic(*args, **kwargs)
-                return result, None, last_physical_attempt_capture(), pop_replay_omission()
-            except BaseException as exc:
-                capture = getattr(exc, "physical_attempt_capture", None) or last_physical_attempt_capture()
-                if capture is not None:
-                    exc.physical_attempt_capture = capture
-                return None, exc, capture, False
-
-        worker = asyncio.create_task(asyncio.to_thread(invoke))
-        cancellation = None
-        while not worker.done():
-            try:
-                await asyncio.shield(worker)
-            except asyncio.CancelledError as exc:
-                cancellation = exc
-        result, error, capture, omitted = worker.result()
-        adopt_physical_attempt_capture(capture)
-        if cancellation is not None:
-            cancellation.physical_attempt_capture = capture
-            if error is not None and hasattr(error, "stream_receipt"):
-                cancellation.stream_receipt = error.stream_receipt
-            elif result is not None and result[1].get("stream_receipt"):
-                cancellation.stream_receipt = result[1]["stream_receipt"]
-            raise cancellation from error
-        if error is not None:
-            raise error
-        # ContextVar writes in to_thread stay in its copy unless handed back explicitly.
-        note_replay_omission(omitted)
-        return result
 
     @staticmethod
     def _stringify_anthropic_content(value: Any) -> str:
@@ -755,7 +715,7 @@ class _AnthropicLaneMixin:
 
         from ouroboros.credential_refusal import require_key
 
-        require_key(target)  # no x-api-key, no request: the sync and the async send both start here
+        require_key(target)  # no x-api-key, no request
         pop_replay_omission()
         reasoning_omitted = False
         payload = self._build_remote_candidate(

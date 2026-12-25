@@ -447,8 +447,8 @@ def low_start_episode(root, plan, mode, task_id, send):
     def periods(bits):  # None leaves the file as it is
         opened = {} if "since" in bits else bits  # the single episode written before periods: none open
         if held:
-            kept = {name: bit for name, bit in opened.items()
-                    if not (bit.get("room") == place and int(bit.get("levels") or 1) == (levels or 1))}
+            kept = {name: bit for name, bit in opened.items() if name.startswith("nano:")  # ``window_learning.note_nano``'s own
+                    or not (bit.get("room") == place and int(bit.get("levels") or 1) == (levels or 1))}
             return kept if len(kept) < len(opened) else None
         if key in opened or not send(line, meta):
             return None

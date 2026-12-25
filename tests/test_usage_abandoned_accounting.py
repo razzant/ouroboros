@@ -96,7 +96,7 @@ def test_real_settlement_wins_race_with_administrative_close(root, monkeypatch):
 def test_late_never_started_proof_releases_without_a_physical_call(root):
     attempt = reserve(root)
     ua.terminalize_abandoned_attempt(attempt, reason="owner ended")
-    assert release_pre_dispatch_attempt(attempt, ProviderNotDispatched("engine proves not_started"))
+    assert release_pre_dispatch_attempt(attempt, ProviderNotDispatched("engine proves not_started")) == "released"
     projection = ua.usage_breakdown(root)
     assert projection["accounted_usd"] == 0 and projection["physical_calls"] == 0
     assert projection["cost_final"] is True

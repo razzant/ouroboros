@@ -281,7 +281,7 @@ When a task really ends, the host ends whatever still carries its mark or belong
 
 ### Process custody
 
-I keep hold of each process I start until its end is measured, because a forgotten one goes on writing, spending or keeping a folder in use. Before the host signals a process, it compares the measured birth and command with the record: the system gives numbers away again, so a number alone can hit somebody else's program. One older path lacks this proof (**Whose process is it?**). What a change to this code has to keep is in DEVELOPMENT "Process Custody Rule".
+I keep hold of each process I start until its end is measured, because a forgotten one goes on writing, spending or keeping a folder in use. Before the host signals a process, it compares the measured birth and command with the record: the system gives numbers away again, so a number alone can hit somebody else's program (**Whose process is it?**). What a change to this code has to keep is in DEVELOPMENT "Process Custody Rule".
 
 **The records.** `state/process_ledger.jsonl` lists what `spawn_supervised()` has started and what a manager records itself, such as the workers, each with its scope (§1 "Runtime topology"). A helper with its own data folder has such a ledger there. A command is in no ledger: it has a file in `state/workspace_executor_processes/` of its task's data folder, as has a service run through the executor of a workspace (§1). `state/owned_processes.json` is the index of all of them for the whole installation (`owned_shutdown.py`), so that an exit or a Panic finds its targets without walking through `data/state`.
 
@@ -289,13 +289,14 @@ An entry or a removal that cannot get the lock of the index waits as a file in `
 
 **When the next start tries the stops again** (**One stop for everything recorded**), it leaves alone a command that nobody had asked to stop because the server crashed: it may go on until its task ends or this server exits. An exit and such a start first drop, in one write, the entries whose record file is gone, because nothing is left to stop them by; entries of another installation and of services this server holds in memory stay. Until it is dropped, an entry without its file keeps a folder from being removed only as long as its process may still live. The entry of a command in Docker does so in any case, because only the lost file could prove the end.
 
-**Whose process is it?** A process is known by its birth (§1 "Platform substrate"). When another process is measured under the recorded number, the host logs `process_not_ours`, and the stop is settled; for a service only once nothing that the mark of its launch reaches is left. An ordinary command is known by its command line alone: one that has replaced itself by another program passes for a stranger and goes on unseen (`owned_shutdown.py`). The following proves nothing, and the stop stays open:
+**Whose process is it?** A process is known by its birth (§1 "Platform substrate"). When another process is measured under the recorded number, the host logs `process_not_ours`, and the stop is settled; for a service only once nothing that the mark of its launch reaches is left. So is an ordinary command, also one that has replaced itself by another program since; on a Linux that hides its boot identifier its date and command line prove it instead (`workspace_executor.py`). The following proves nothing, and the stop stays open:
 
 - a signal that the system forbids or that fails, or a process that cannot be told to be the recorded one or another;
 - a reused number that belonged to a process which did not lead its group, while that group still has living members;
-- for a folder that is to be removed, a different command alone, because a program can replace itself under the same number.
+- for a folder that is to be removed, a different command alone, because a program can replace itself under the same number;
+- the record of a command that an older version wrote, because it holds the hash of a command line at most.
 
-One path still signals without the proof (§10, invariant 6): the stop of a command whose command line could not be read when it was recorded (`workspace_executor.py`). A port, or a number read from a file, helps to find a process and never allows its stop (§12).
+A port, or a number read from a file, helps to find a process and never allows its stop (§12).
 
 The sweep counts an end it has asked for only once it sees it. The server's own sockets close with it.
 

@@ -60,7 +60,6 @@ def test_cold_grant_checks_saved_budget_before_ordinary_dispatch(tmp_path, monke
             "function": {"name": name, "arguments": json.dumps(args)}}]}, .2
 
     monkeypatch.setattr("ouroboros.llm.LLMClient.chat", refuse_network)
-    monkeypatch.setattr("ouroboros.llm.LLMClient.chat_async", refuse_network)
     monkeypatch.setattr(pricing, "_fetch_live_rows", lambda provider: {})
     monkeypatch.setattr(loop, "_dispatch_round_model", ordinary)
     monkeypatch.setattr(loop, "_call_forced_model_once", forced)
