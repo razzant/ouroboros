@@ -67,7 +67,7 @@ Beside the tests named above, `tests/test_acting_subagents.py` covers profiles a
 - Check the id again before the start is recorded, because a cleanup may have removed or replaced the registration since.
 - One lock on the registration orders the preparation of a start, its `START_REQUESTED` and the `START_FAILED` of the start that created it. One lock for each engine orders the use of the folder by another project. Never hold either while a start copies its inputs.
 - Record who created a registration, with the engine's store, id and folder as it confirmed them, apart from who only works in its folder. Use holds a registration, and only its creator may release it.
-- If the engine refuses a release with `project_has_threads` and no run there is unsettled, or if nothing proves that this host created the registration, record it as kept and do not ask again. After any other refusal a later pass tries again.
+- If the engine refuses a release with `project_has_threads` and no run there is unsettled, or if its store and folder were never confirmed or the engine offers no release bound to them, record it as kept and do not ask again. A registration that is not proven to be this host's own is never released. After any other refusal a later pass tries again.
 - A review's registration is held by its runs alone, not by a task that may be continued. A persistent one, the owner's own project, is never released.
 
 **Results are collected on threads of the server** (`ouroboros/delegate_collection.py`). A job stays on the list until its thread has really returned, but no shutdown and no Panic waits for it (`tests/test_server_capture_exit.py`).
