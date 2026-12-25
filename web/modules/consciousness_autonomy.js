@@ -5,7 +5,7 @@
 /** Consciousness autonomy: stored observe / act / full. */
 export const AUTONOMY_LEVELS = Object.freeze([
     { value: 'observe', label: 'Advises', note: 'On its own it studies, keeps its memory and tells you; it changes nothing outside.' },
-    { value: 'act', label: 'Acts', note: 'Also acts on its own: starts work, runs commands, speaks and acts in places. It does not change itself.' },
+    { value: 'act', label: 'Acts', note: 'Also acts on its own: starts work, runs commands, speaks and acts in places. Its tools do not change its own code or settings; a command it runs still can.' },
     { value: 'full', label: 'Changes itself', note: 'Also its own code, its settings and connecting new places.' },
 ]);
 

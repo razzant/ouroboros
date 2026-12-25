@@ -298,6 +298,7 @@ ouroboros/ — agent core and shared runtime (§6)
   force_remove.py, unindexed.py — permission-granting `force_rmtree`; `.noindex` names
   body_candidate.py, body_adoption.py, body_switch.py — own-body authoring and restart-bound adoption before body imports (§6 Own-body candidates; §2)
   artifacts.py, artifact_storage.py, artifact_directories.py — `artifact_store/`, clones, ZIPs, `.scratch_manifest.json` hashes, output audit (§6)
+  previous_versions.py — what a person's file held before a file tool changed it: kept in the task's store, named in the tool's answer (§6)
   chat_uploads.py, confined_files.py — owner uploads (`data/uploads`, byte-proven kind); confined handle walks/opens (§4; §12)
   retention.py — GC retention dates (§6)
   workspace_preflight.py, session_scratch.py, session_scratch_allocation.py, session_scratch_removal.py — session facts, locked prep, custody (§6)
@@ -370,7 +371,7 @@ ouroboros/ — agent core and shared runtime (§6)
   argv_budget.py — ARG_MAX byte admission (argv + env; checked by `skill_exec`)
   workspace_executor.py, workspace_executor_paths.py, docker_process_observer.py — executor backends/output paths; docker_process_observer.py needs `sh`, `cat`, `/proc` (§9)
   deliverables_paths.py — lexical/case-folded Deliverables views
-  tool_capabilities.py — SSOT for core, inert-read, untruncated, browser, Presence-memory tool sets
+  tool_capabilities.py — SSOT for core, child, inert-read and browser tool sets
   tool_access.py — ToolProfile × ResourceRoot × Operation matrix, closed-enum `required_capabilities`
   tool_access_types.py, tool_access_roots.py, tool_access_paths.py, tool_access_user_files.py, tool_access_reads.py — matrix types/roots; inherited reads, separate action authority (§6 Resource roots and physical file identity)
   tool_policy.py — round-one visibility, Nano standing set (others: tool_capabilities.py)
@@ -548,7 +549,7 @@ ouroboros/ — agent core and shared runtime (§6)
     registry_core.py, registry_guards.py, registry_guard_process.py, tool_context.py — load/dispatch, capability/resource/update/skill guards, process admission, `ToolContext`/`BrowserState` (contracts/tool_context.py) (§6 Safety and runtime mode)
     core.py — `read_file`, `list_files`, `write_file`, `edit_text`, `send_photo`, `send_video`, `send_file`, `send_links`, `show_card`, `search_code`, `escalate`, `forward_to_worker`
     cards.py — `show_card` (stored before `send_card`; §4)
-    core_file_tools.py, core_secret_paths.py, core_artifacts.py — file reads/lists (opt-in bounded tree), delegated action/runtime-secret helpers, human artifact delivery (§6 Credential mutation and diagnostic redaction)
+    core_file_tools.py, core_secret_paths.py, core_artifacts.py — file reads/lists (opt-in bounded tree), where a file tool may write and runtime-secret helpers, human artifact delivery (§6 Credential mutation and diagnostic redaction)
     core_task_mail.py — `forward_to_worker` mailbox delivery; `ended_work_facts` also serves `tell_task`
     secret_hitl.py — `showSecretHitl` (§11.1)
     shell.py — `run_command`/`run_script` (§9)
@@ -591,7 +592,7 @@ ouroboros/ — agent core and shared runtime (§6)
     owner_delivery.py — live/sticky `pending_events`, room and stored-file receipts
     recent_tasks.py — read-only context recovery
     query_code.py — `query_code` (Code navigation)
-    edit_ops.py — `apply_patch`/`edit_batch` syntax/diff backing `write_file`, diff pulse
+    edit_ops.py — `edit_text`/`edit_batch` counted replacements and `apply_patch`; landing and receipts shared with `write_file` in `git_repo_edit.py`
     verify.py — `verify_and_record`: guarded checks and verification receipts (§6 Tool capability and execution)
     services.py, kept_service_outputs.py — background services, outside-stop capture (§9)
     git_pr.py — five non-core PR tools

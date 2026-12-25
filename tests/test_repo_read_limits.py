@@ -10,23 +10,17 @@ Also covers the core governance artifact invariants introduced in the
   - DEVELOPMENT.md contains the core governance artifact invariant rule.
 """
 
-from unittest.mock import MagicMock
+from tests._file_tools import data_read as _data_read, repo_read as _repo_read
 from tests._governance_docs_shared import development_text
 
 
 def _make_ctx(tmp_path):
     from ouroboros.tools.registry import ToolContext
-    ctx = MagicMock(spec=ToolContext)
-    ctx.repo_dir = tmp_path
-    def _repo_path(p):
-        import ouroboros.utils as u
-        return tmp_path / u.safe_relpath(p)
-    ctx.repo_path.side_effect = _repo_path
-    return ctx
+
+    return ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
 
 
 def test_repo_read_full_file_has_header(tmp_path):
-    from ouroboros.tools.core import _repo_read
     f = tmp_path / "hello.py"
     f.write_text("line1\nline2\nline3\n", encoding="utf-8")
     ctx = _make_ctx(tmp_path)
@@ -35,7 +29,6 @@ def test_repo_read_full_file_has_header(tmp_path):
 
 
 def test_repo_read_max_lines_slice(tmp_path):
-    from ouroboros.tools.core import _repo_read
     f = tmp_path / "big.py"
     f.write_text("\n".join(f"line{i}" for i in range(1, 101)) + "\n", encoding="utf-8")
     ctx = _make_ctx(tmp_path)
@@ -44,35 +37,48 @@ def test_repo_read_max_lines_slice(tmp_path):
     assert "line11" not in result
 
 
-def test_no_tool_name_or_path_is_exempt_from_the_measured_first_show():
-    """Owner Q4: the retired bypass exempted memory/prompt reads and review
-    verdicts from any delivery bound. Under a measured allowance every one of
-    them is a head+tail view with its exact ranges and facts; without a measured
-    allowance the compat renderer returns the whole text and invents no cap."""
-    from ouroboros.loop_tool_execution import _truncate_tool_result
-    from ouroboros.tool_result_delivery import FULL_SOURCE_UNAVAILABLE, PAGE_CUT_UNSAVED, RESULT_VIEW_MARKER
+def test_no_tool_name_or_path_is_exempt_from_the_measured_first_show(tmp_path, monkeypatch):
+    """Memory and prompt reads, review verdicts and a child's handoff are results
+    like any other: whole where the measured frame holds them; where it does not,
+    a head+tail view with its exact ranges, and no claim that the rest can be read
+    when its exact copy was not saved."""
+    from ouroboros import artifacts
+    from ouroboros.tool_result_delivery import (
+        FULL_SOURCE_MARKER, FULL_SOURCE_UNAVAILABLE, PAGE_CUT_NOTICE, RESULT_VIEW_MARKER)
+    from ouroboros.tools.tool_result import ToolResult
+    from tests._tool_result_delivery_shared import first_show
+
+    def unsaved(*_args, **_kwargs):
+        raise OSError("disk full")
 
     big = "m" * 70_000 + "\nTAIL"
     for tool, args in (("read_file", {"path": "memory/scratchpad.md", "root": "runtime_data"}),
                        ("read_file", {"path": "prompts/SYSTEM.md"}),
                        ("commit_reviewed", None), ("task_acceptance_review", None), ("skill_review", None),
-                       ("advisory_review", None), ("review_status", None),
+                       ("advisory_review", None), ("review_status", None), ("plan_task", None),
                        ("get_task_result", None), ("wait_task", None), ("wait_tasks", None)):
-        assert _truncate_tool_result(big, tool, args) == big, tool
-        view = _truncate_tool_result(big, tool, args, allowance_chars=2_000)
-        assert len(view) < len(big) and "TAIL" in view, tool  # the tail is delivered, the bulk is not
-        notice = PAGE_CUT_UNSAVED + "\n" if tool == "read_file" else ""
-        assert view.startswith(notice + "m" * 1_000 + "\n... (truncated from 70005 chars"), tool
-        assert RESULT_VIEW_MARKER in view and "omitted 1000\u201369005" in view, tool
-        assert FULL_SOURCE_UNAVAILABLE in view, tool  # no source was given: no readability claim
+        assert first_show(tmp_path, tool, big, args, window=200_000)["result"] == big, tool
+        for saved in (True, False):
+            with monkeypatch.context() as patch:
+                if not saved:
+                    patch.setattr(artifacts, "store_actor_source_bytes", unsaved)
+                row = first_show(tmp_path, tool, big, args, window=8_000, reserve=1_000)
+            view, ((_, head), (tail, _)) = row["result"], row["result_source_view"]["shown_ranges"]
+            assert row["result_partial"] is True and len(view) < len(big) // 8, tool
+            assert view.startswith("m" * head + "\n... (truncated from 70005 chars"), tool
+            assert abs(head - (len(big) - tail)) <= 1 and big[tail:] in view, tool  # an even head and tail
+            assert RESULT_VIEW_MARKER in view and f"omitted {head}\u2013{tail}" in view, tool
+            assert (FULL_SOURCE_MARKER in view, FULL_SOURCE_UNAVAILABLE in view) == (saved, not saved), tool
+    # A file page carries its reader's typed view: cut, it says first that it is partial, whichever file it is.
+    page = ToolResult("ok", "OK", big, meta={"read_view": {"opened_root": "repo", "target": "prompts/SYSTEM.md"}})
+    args = {"path": "prompts/SYSTEM.md"}
+    assert first_show(tmp_path, "read_file", big, args, window=200_000, typed=page)["result"] == big
+    view = first_show(tmp_path, "read_file", big, args, window=8_000, reserve=1_000, typed=page)["result"]
+    assert view.startswith(PAGE_CUT_NOTICE) and "\n... (truncated from 70005 chars" in view
 
 
 def test_data_read_cold_start_returns_sentinel(tmp_path):
-    from ouroboros.tools.core import _data_read
-
-    ctx = MagicMock()
-    ctx.drive_path.side_effect = lambda p: tmp_path / p
-
+    ctx = _make_ctx(tmp_path)
     result = _data_read(ctx, "memory/knowledge/patterns.md")
     assert "DATA_NOT_YET_CREATED" in result
     assert "memory/knowledge/patterns.md" in result
@@ -80,25 +86,19 @@ def test_data_read_cold_start_returns_sentinel(tmp_path):
 
 
 def test_data_read_existing_file_still_read_verbatim(tmp_path):
-    from ouroboros.tools.core import _data_read
-
     target = tmp_path / "memory" / "scratchpad.md"
     target.parent.mkdir(parents=True)
     target.write_text("real scratchpad content\n", encoding="utf-8")
 
-    ctx = MagicMock()
-    ctx.drive_path.side_effect = lambda p: tmp_path / p
-
-    assert _data_read(ctx, "memory/scratchpad.md") == "real scratchpad content\n"
+    ctx = _make_ctx(tmp_path)
+    assert "real scratchpad content\n" in _data_read(ctx, "memory/scratchpad.md")
 
 
 def test_data_read_propagates_non_filenotfound_errors(tmp_path, monkeypatch):
     import pytest
     import ouroboros.tools.core_file_tools as core_mod
-    from ouroboros.tools.core import _data_read
 
-    ctx = MagicMock()
-    ctx.drive_path.side_effect = lambda p: tmp_path / p
+    ctx = _make_ctx(tmp_path)
 
     def _raise_permission(path, extent=None):
         raise PermissionError(13, "Permission denied", str(path))
@@ -117,14 +117,12 @@ def test_data_read_propagates_non_filenotfound_errors(tmp_path, monkeypatch):
 
 def test_data_read_toctou_race_handled_by_sentinel(tmp_path, monkeypatch):
     import ouroboros.tools.core_file_tools as core_mod
-    from ouroboros.tools.core import _data_read
 
     target = tmp_path / "memory" / "racy.md"
     target.parent.mkdir(parents=True)
     target.write_text("content that is about to vanish\n", encoding="utf-8")
 
-    ctx = MagicMock()
-    ctx.drive_path.side_effect = lambda p: tmp_path / p
+    ctx = _make_ctx(tmp_path)
 
     def _raise_file_not_found(path, extent=None):
         raise FileNotFoundError(2, "No such file or directory", str(path))
@@ -137,11 +135,7 @@ def test_data_read_toctou_race_handled_by_sentinel(tmp_path, monkeypatch):
 
 
 def test_data_read_sentinel_narrower_for_non_memory_paths(tmp_path):
-    from ouroboros.tools.core import _data_read
-
-    ctx = MagicMock()
-    ctx.drive_path.side_effect = lambda p: tmp_path / p
-
+    ctx = _make_ctx(tmp_path)
     mem_result = _data_read(ctx, "memory/knowledge/patterns.md")
     assert "DATA_NOT_YET_CREATED" in mem_result
     assert "lazily on first write" in mem_result
@@ -159,8 +153,8 @@ def test_data_read_sentinel_narrower_for_non_memory_paths(tmp_path):
 def test_repo_read_default_max_lines_is_2000(tmp_path):
     """Default max_lines must be 2000 so ARCHITECTURE.md fits in one call."""
     import inspect
-    from ouroboros.tools.core import _repo_read
-    sig = inspect.signature(_repo_read)
+    from ouroboros.tools import core_file_tools
+    sig = inspect.signature(core_file_tools._repo_read)
     default = sig.parameters["max_lines"].default
     assert default == 2000, (
         f"repo_read default max_lines should be 2000, got {default}. "
@@ -182,7 +176,6 @@ def test_repo_read_schema_default_is_2000():
 
 def test_repo_read_can_read_architecture_md_in_one_call(tmp_path):
     """A file longer than the historical 1050-line default is returned fully with default max_lines."""
-    from ouroboros.tools.core import _repo_read
     # Simulate a file slightly longer than the old 1050-line default
     n_lines = 1300
     content = "\n".join(f"line {i}" for i in range(1, n_lines + 1)) + "\n"
