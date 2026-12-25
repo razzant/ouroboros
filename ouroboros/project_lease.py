@@ -248,13 +248,13 @@ def folders_to_refresh(running: Iterable[Any], pending: Iterable[Any]) -> Iterab
     sleepers = _sleepers(pending)
     roots = _live_lane_roots(running, sleepers)
     for item in running:
-        if folder := _running_folder(item, roots):
+        if folder := _running_folder(item, roots) or moved_turn_room(item):
             yield _as_task(item), (folder,)
     for row in pending:
         if isinstance(row, dict) and not resumes_on_lane(row):
             held = sleepers.get(id(row), (None, "", False))[1]
             if held or _FILE_IDS in row:
-                folders = tuple(dict.fromkeys(filter(None, (*wait_folders(row), held))))
+                folders = tuple(dict.fromkeys(filter(None, (*wait_folders(row), moved_turn_room(row), held))))
                 yield row, folders
 
 
@@ -324,7 +324,7 @@ def _live_lane_roots(running: Iterable[Any], sleepers: dict) -> set[str]:
             | {_tree(task) for task, _, _ in sleepers.values()})
 
 
-def _moved_turn_room(task: Any) -> str:
+def moved_turn_room(task: Any) -> str:
     """The folder of a chat turn the mind took to the background (``continue_in_background``): its room's
     (``workspace_admission.room_lens_applies``), which only its admission names; ``""`` for any other row."""
     from ouroboros.project_admission import admitted_folder
@@ -361,7 +361,7 @@ def lane_holders(running: Iterable[Any], pending: Iterable[Any], *, reacquire: b
     caller holds the queue lock.
     Running roots and their in-place writers hold their actual folders. The separate ``"acting"`` key names
     running, claimed or chosen writers for arbitration between already held lanes, ``"moved"`` the trees at work of
-    chat turns taken to the background (``_moved_turn_room``). A queued root keeps its execution
+    chat turns taken to the background (``moved_turn_room``). A queued root keeps its execution
     folder for accepted cold custody or while asleep with a running or claimed member. A tree whose members are only queued
     takes its lanes back together or not at all, the first queued such tree first: only when no other tree holds any
     of them, so a tree that released its lanes takes them back only once all are free. Two sleeping trees whose
@@ -373,9 +373,9 @@ def lane_holders(running: Iterable[Any], pending: Iterable[Any], *, reacquire: b
     holders: Dict[tuple, Set[str]] = {}
     sleepers = _sleepers(pending)
     roots = _live_lane_roots(running, sleepers)
-    moved = {_tree(item) for item in (*running, *pending) if _moved_turn_room(item)}
+    moved = {_tree(item) for item in (*running, *pending) if moved_turn_room(item)}
     for item in running:
-        folder, room = _running_folder(item, roots), _moved_turn_room(item) if _at_work(item) else ""
+        folder, room = _running_folder(item, roots), moved_turn_room(item) if _at_work(item) else ""
         for lane in _lanes(item, folder):
             holders.setdefault(lane, set()).add(_tree(item))
             holders.setdefault(lane + ("acting",), set()).add(_tree(item))
@@ -416,7 +416,7 @@ def _folder_holders(candidate: Any, holders: Dict[tuple, Set[str]]) -> Set[str]:
         acting = set().union(*(holders.get(key + ("acting",), ()) for key in keys))
         others = held - {tree}
         blockers |= others & acting if tree in held else others
-    for key in _keys(candidate, room) if (room := _moved_turn_room(candidate)) else ():
+    for key in _keys(candidate, room) if (room := moved_turn_room(candidate)) else ():
         blockers |= holders.get(key + ("moved",), set()) - {tree}
     return blockers
 
@@ -432,7 +432,7 @@ def folder_projects(rows: Iterable[Any]) -> Dict[tuple, str]:
     projects: Dict[tuple, str] = {}
     for item in rows or ():
         row = _as_task(item)
-        folders = ((lane_folder(row), sleeping_folder(row), _moved_turn_room(row)) if _is_lane_occupant(row)
+        folders = ((lane_folder(row), sleeping_folder(row), moved_turn_room(row)) if _is_lane_occupant(row)
                    else (recorded_folder(row),) if isinstance(row, dict) and not _reads_only(row) else ())
         for folder in folders:
             for _kind, identity in _lanes(row, folder):
@@ -449,7 +449,7 @@ def lane_wait(candidate: Dict[str, Any], holders: Dict[tuple, Set[str]], project
     blockers = sorted(_folder_holders(candidate, holders))
     if not blockers:
         return {}
-    folder = lane_folder(candidate) or _moved_turn_room(candidate)  # its own string, whichever spelling the holder records
+    folder = lane_folder(candidate) or moved_turn_room(candidate)  # its own string, whichever spelling the holder records
     named = [(blockers[0], identity) for _, identity in _keys(candidate, folder) if (blockers[0], identity) in projects]
     return {"lane": "folder", "task_id": blockers[0], "project_id": projects[named[0]] if named else "",
             "folder": folder}

@@ -14,6 +14,7 @@ from ouroboros.contracts.chat_id_policy import (
     project_chat_id,
 )
 from ouroboros.project_lease import (
+    folders_to_refresh,
     candidate_is_leasable,
     folder_projects,
     lane_folder,
@@ -417,6 +418,8 @@ def test_two_chat_turns_taken_to_the_background_write_in_their_room_one_after_th
     assert behind([_meta(second)], who=first) == ("t2", "p", shared), "the first, back from its sleep"
     assert not behind([_meta(_in("p", "r1", shared))]), "a work that was there beside it in the chat"
     assert not behind([_meta(first)], who=turn("t3", "/work/other")) and not behind([_meta(first)], who=turn("t4", ""))
+    assert [folders for _row, folders in folders_to_refresh(
+        [_meta(first)], [{**second, "_folder_file_ids": {shared: (1, 2)}}])] == [(shared,), (shared,)]
 
 
 def test_one_recorded_folder_is_one_lane_whichever_room_starts_work_in_it():

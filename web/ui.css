@@ -2673,6 +2673,8 @@ body.keyboard-open .ui-modal { margin-block: 0 auto; }
     details.ui-disclosure > summary,
     .ui-popup [role^="menuitem"],
     .ui-control { min-height: var(--touch-target-min); }
+    /* A link inside that line stands above its reach: a finger on the link follows it, beside it opens the rest. */
+    details.ui-disclosure > summary a { position: relative; z-index: 1; }
 }
 
 .ui-chrome-group {

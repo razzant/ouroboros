@@ -175,7 +175,7 @@ function folderHtml(folder, line) {
     const shown = folder.relpaths.slice(0, FOLDER_LIST_PATHS).map((path) => fileRow(escapeHtml(artifactNameText(path))));
     const more = folder.relpaths.length - shown.length;
     if (more > 0) shown.push(`<span class="md-li">${escapeHtml(fmt('… {count} more', { count: number(more) }))}</span>`);
-    return `<details class="ui-disclosure md-li"><summary>${line}</summary><div>${shown.join('')}</div></details>`;
+    return `<details class="ui-disclosure md-li"><summary><span>${line}</span></summary><div>${shown.join('')}</div></details>`;
 }
 
 function earlierFilesHtml(files) {
