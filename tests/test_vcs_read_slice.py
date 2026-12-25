@@ -597,7 +597,7 @@ def test_registered_log_and_show_do_not_invoke_signature_verifier(world, tmp_pat
 @pytest.mark.parametrize("args, named", [
     ({"action": "status", "staged": True}, "staged=true applies only to diff; action=status takes no staged"),
     ({"action": "log", "stat": True}, "stat=true applies only to diff and show; action=log takes no stat"),
-    ({"action": "diff", "ref": "HEAD"}, "ref='HEAD' does not apply to action=diff; diff compares base with the worktree, or with head"),
+    ({"action": "diff", "ref": "HEAD"}, "ref='HEAD' does not apply to action=diff; diff compares base with the worktree, or with head; one commit's own change"),
     ({"action": "identity", "ref": "HEAD"}, "ref='HEAD' does not apply to action=identity; action=identity takes no revision"),
     ({"action": "status", "ref": 5}, "ref='5' does not apply to action=status; action=status takes no revision"),
     ({"action": "log", "base": "HEAD~1", "head": "HEAD"},

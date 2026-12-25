@@ -340,7 +340,8 @@ def _argument_problems(action: str, *, path: str, ref: object, base: object, hea
         if value and action not in actions:
             problems.append(f"{name}=true applies only to {' and '.join(sorted(actions))}; action={action} takes no {name}")
     if given(ref) and action in _NO_REF_ACTIONS:
-        repair = ("diff compares base with the worktree, or with head" if action == "diff" else
+        repair = ("diff compares base with the worktree, or with head; one commit's own change is action=show with ref"
+                  if action == "diff" else
                   "merge_base takes base and head" if action == "merge_base" else f"action={action} takes no revision")
         problems.append(f"ref={ref!r} does not apply to action={action}; {repair}")
     elif given(ref) and action == "refs" and (not isinstance(ref, str) or not ref.startswith("refs/")
