@@ -28,6 +28,7 @@ from ouroboros._usage_response import (
     _plain, processing_refusal_reason, provider_answer, provider_failure_payload, refusal_conflicts, typed_values,
 )
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS, size_refusal
+from ouroboros.hopscotch import is_hopscotch_target, zai_dialect
 from ouroboros.llm_helper_window import _helper_attempt_context, helper_context_for, priced_for, recipient_scope
 from ouroboros.loopback_http import is_loopback_base_url
 from ouroboros.opencode_go import is_go_chat_route
@@ -484,9 +485,10 @@ def gemini_family_route(target: Dict[str, Any]) -> bool:
 def _route_normalizes_cache_breakpoints(target: Dict[str, Any]) -> bool:
     """Whether the send-time finalizer may normalize cache breakpoints: direct Anthropic,
     OpenRouter ``anthropic/`` and the generic compatible lane, which sends this family's
-    markers and drops a refused one by request-wire recovery on that exact route."""
+    markers and drops a refused one by request-wire recovery on that exact route
+    (none to the Z.ai models of a Hopscotch key, ``ouroboros.hopscotch``)."""
     if str(target.get("provider") or "") in {"anthropic", "openai-compatible"}:
-        return True
+        return not zai_dialect(target)
     model = str(target.get("resolved_model") or "").strip().lstrip("~")
     return bool(
         target.get("supports_openrouter_extensions")
@@ -1556,6 +1558,10 @@ class _PayloadCachePolicyMixin:
                     holder["cache_control"]["ttl"] = "1h"
             from ouroboros.qwencloud import qwencloud_drops_cache_ttl
 
+            if is_hopscotch_target(target):
+                for holder in breakpoints:  # its platform keys refuse an hour (``ouroboros.hopscotch``)
+                    if holder["cache_control"].get("ttl") == "1h":
+                        holder["cache_control"]["ttl"] = "5m"
             if qwencloud_drops_cache_ttl(target):
                 for holder in breakpoints:  # QwenCloud lists ``ttl`` for a few models; the rest get its bare 5-minute marker
                     holder["cache_control"].pop("ttl", None)
