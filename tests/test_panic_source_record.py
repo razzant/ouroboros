@@ -11,13 +11,12 @@ class InlineThread:
         self.target()
 
 
-def test_ingress_record_never_trusts_client_owner(monkeypatch, tmp_path):
-    from ouroboros import config, platform_layer
-    monkeypatch.setattr(config, 'resolve_data_dir', lambda: tmp_path)
+def test_a_source_never_trusts_the_owner_a_client_names(monkeypatch, tmp_path):
+    from ouroboros import platform_layer
     monkeypatch.setattr(platform_layer, 'local_connection_peer', lambda _: {'pid': 123, 'executable': 'helper'})
     monkeypatch.setattr(panic_source.threading, 'Thread', InlineThread)
-    panic_source.ingress_record(Mock(client=('127.0.0.1', 12345)), 'web_ui_http',
-                                client_surface={'owner_surface': 'owner'})
+    panic_source.record_source(tmp_path, ingress='web_ui_http', peer={'address': ('127.0.0.1', 12345)},
+                               client_surface={'owner_surface': 'owner'})
     row = json.loads((tmp_path / 'state/panic_source.json').read_text())
     assert row['owner_surface'] == 'unknown'
     assert row['peer']['pid'] == 123

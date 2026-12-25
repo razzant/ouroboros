@@ -93,6 +93,20 @@ def request_drive_root(request: Request) -> pathlib.Path:
     return pathlib.Path(drive_root) if drive_root is not None else pathlib.Path(DATA_DIR)
 
 
+async def take_panic(request: Any, words: str, ingress: str, client_surface: Any = None) -> bool | None:
+    """A page's or a program's Panic: None where nobody here can stop, else whether the stop it started is saved.
+
+    Its door comes here before everything else it may load for a request: this needs only what came with the server."""
+    from ouroboros.server_control import loaded_bridge, panic_input_confirmed, request_panic
+
+    root = request_drive_root(request)  # the folder this door's publication is saved in
+    if not request_panic(loaded_bridge(), words, data_dir=root,
+                         startup_owner_command=getattr(request.app.state, "startup_owner_command", None),
+                         evidence={"ingress": ingress, "client_surface": client_surface, "peer": {"address": request.client}}):
+        return None
+    return await panic_input_confirmed(data_dir=root)
+
+
 def request_profile_scope(request: Request) -> str:
     """The serving generation's data-profile scope, frozen when it applied (``ServedUI.serving_profile_scope``, #3294);
     ``""`` on an app that applied none. Read from memory: no disk I/O on the request."""

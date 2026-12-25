@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.22
+version: 1.6.23
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -77,15 +77,17 @@ card, the first item (with its caption) answers, later items skip the download w
 notice once answered, and non-reply album updates or non-quiz media continue separately. A caption
 longer than Telegram takes beside its media goes first, whole, as its own message.
 
-A message Ouroboros could not take (it is starting or restarting, its store is busy, a rate limit) keeps its
-place: the bridge delivers the same one again, in order, and a wait longer than a quarter of a minute is said
-once. Only what Ouroboros may already have taken is never sent again.
+A message Ouroboros could not take (it is starting or restarting, its store is busy, a rate limit), or gave no
+answer about within a minute, keeps its place: the bridge delivers the same one again, in order, until there is
+an answer, and says a wait longer than a quarter of a minute once. Ouroboros knows a message by its number and
+takes it once, however often it comes. A failure it answers with, or a message a restart took with it, is said and
+not sent again, and a button press that got no answer is not sent again either.
 
 Owner `/panic` is available in every command mode, including strict. It goes ahead of everything received,
 and is heard within about a second while a file or another message is still on its way. What you sent before
 it and Ouroboros had not taken by then, a button press included, starts nothing: after the next start one line
 under that `/panic` says to send it again if you still want it. It is sent once: through the Host Service or,
-where that is closed (an ordinary restart) or silent, straight to the emergency door of the process the bridge
+where that is closed (an ordinary restart), silent or broken, straight to the emergency door of the process the bridge
 runs in, with the same owner check; a refusal of the service's own stands. Only while Ouroboros cannot say yet who its
 owner is does the phone hear that nothing is stopped; the same Panic is then asked again every second, before anything
 else goes on, and the phone hears when it is taken. A start answers what stood before it: a Panic dated before

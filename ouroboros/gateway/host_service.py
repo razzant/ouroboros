@@ -30,7 +30,7 @@ from ouroboros.event_bus import get_global_event_bus
 from ouroboros.config import WS_RELAY_BURST, WS_RELAY_REFILL_PER_SEC
 from ouroboros.gateway._helpers import run_sync_to_completion
 from ouroboros.owner_commands import read_command
-from ouroboros.server_control import dispatch_accepted_restart, pin_panic_root
+from ouroboros.server_control import dispatch_accepted_restart, loaded_bridge, pin_panic_root
 from ouroboros import chat_uploads, starlette_backport
 from ouroboros.chat_uploads import store_upload
 from ouroboros.presence_delivery import (
@@ -270,9 +270,7 @@ class HostServiceContext:
             log.debug("Failed to record host_service_ws_relay_dropped event", exc_info=True)
 
     def _default_bridge(self) -> Any:
-        from supervisor.message_bus import try_get_bridge
-
-        bridge = try_get_bridge()
+        bridge = loaded_bridge()
         if bridge is None:
             raise RuntimeError("message bridge is not initialized")
         return bridge
@@ -568,15 +566,14 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
     try:
         payload = await request.json()
         panic_text = str(payload.get("text") or payload.get("image_caption") or "")
-        is_panic = read_command(panic_text).name == "/panic"
-        from ouroboros.panic_source import source_evidence
-        from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
-        if is_panic:
+        if read_command(panic_text).name == "/panic":  # nothing is loaded for it, as at every door
+            from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
             ask = functools.partial(
                 request_panic, bridge, panic_text, source=f"skill:{skill_name}", data_dir=ctx.data_dir,
                 startup_owner_command=getattr(request.app.state, "startup_owner_command", None),
                 user_id=int(payload.get("user_id") or 0), chat_id=int(payload.get("chat_id") or 0),
-                evidence=source_evidence(request, "telegram" if skill_name == "telegram" else "host_service", skill_name=skill_name))
+                evidence={"ingress": "telegram" if skill_name == "telegram" else "host_service", "skill_name": skill_name,
+                          "peer": {"address": request.client}})
             stops = ask() if bridge is not None else await on_own_thread(ask)  # before the chat it reads the saved pair
             if not stops:
                 return (_not_accepted("the owner is not known yet") if stops is None else
