@@ -1042,6 +1042,7 @@ def _record_round_cache_facts(
         "round": round_idx, "model": model, "provider": provider, "billing": (usage.get("cost_evidence") or {}).get("billing"),
         **{key: usage.get(key) for key in ("prompt_tokens", "cached_tokens", "cache_write_tokens", "cost", "cost_final")},
         **({"capacity_input_tokens": usage["capacity_input_tokens"]} if usage.get("capacity_input_tokens") is not None else {}),
+        **({"density_input_tokens": usage["_density_input_tokens"]} if "_density_input_tokens" in usage else {}),  # None: teaches none
         # The native load statement it was dispatched under, a pair (what it binds: context_anchor.record_input_anchor).
         **({"ollama_load_statement": list(pair)} if isinstance(pair := usage.get("ollama_load_statement"), (list, tuple)) and len(pair) == 2 else {}),
         "finished_at": time.time(), **served_account_fields(usage, earlier, provider, model),  # wall clock: survives a restart

@@ -12,7 +12,7 @@ import { MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, fallbackBody, fallbackEntries, r
 import { FALLBACK_KEYS, fallbackEntryOnly, fallbackState } from '../modules/model_role_values.js';
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
-import { MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
+import { MODEL_PROCESSING_PREFERENCES_KEY, apiConnections } from '../modules/route_editor_primitives.js';
 import { STALE_DISCARD, forgetSettingRows, modelNeedsRead, modelWritePending, outcomeLine, readSettings, settingsReadSnapshot, settingsSnapshot } from '../modules/settings_controls.js';
 import { showToast } from '../modules/toast.js';
 import { launchGpuLayers, launchPort } from '../modules/settings_local_model.js';
@@ -1977,6 +1977,15 @@ test('a route is said in the owner\'s words', () => {
     assert.deepEqual(routeWords('claudexor::codex=gpt-x'), { name: 'gpt-x', mark: 'codex', label: 'Codex',
         source: 'Codex subscription · your accounts in turn' });
     assert.equal(routeWords('anthropic@work::claude-opus').source, 'Anthropic (work) · by API key');
+    // A saved Hopscotch key goes by its label; the manual and unavailable cases keep their previous wording.
+    const main = 'openai-compatible@hopscotch-ab12cd::z-ai/glm-5.3';
+    const source = (row) => routeWords(main, { connections: apiConnections({ OUROBOROS_CONNECTIONS: row ? [{ kind: 'openai-compatible', name: 'hopscotch-ab12cd', ...row }] : [] }) }).source;
+    assert.equal(source({ label: 'Hopscotch', profile: 'hopscotch' }), 'Hopscotch · by API key');
+    assert.equal(source({ label: 'Team', profile: 'hopscotch' }), 'Hopscotch · Team · by API key');
+    assert.equal(source({ label: 'Hopscotch · Team', profile: 'hopscotch' }), 'Hopscotch · Hopscotch · Team · by API key');
+    assert.match(source({ label: 'Team' }), /^OpenAI.* \(hopscotch-ab12cd\) · by API key$/, 'a key typed by hand retains the previous wording');
+    assert.equal(source(), source({ label: 'Team' }));
+    assert.equal(routeWords('anthropic@::claude-opus').source, 'Anthropic () · by API key');
     assert.equal(routeWords('google/gemini-pro').name, 'gemini-pro');
     assert.deepEqual(routeWords('', { follows: 'Light' }), { name: 'Light model', source: '', mark: '', label: '', follows: true });
     assert.equal(routeWords('openai::x', { local: true }).name, 'Local model');
@@ -2765,6 +2774,44 @@ test('a proposed Light window keeps its original guard, while an authored indepe
         assert.deepEqual(page.server.values[win], { light: 96000 }, origin);
         assert.equal(page.server.wire.length, origin === 'authored' ? 2 : 1, origin);
         assert.equal(page.server.values[main], origin === 'authored' ? 'claudexor::claude=next' : 'openai/gpt-main', origin);
+    }
+});
+
+test('a Light pick under Local Main protects windows on the saved network binding', async (t) => {
+    const main = 'OUROBOROS_MODEL', light = 'OUROBOROS_MODEL_LIGHT', safety = 'OUROBOROS_MODEL_SAFETY';
+    const vision = 'OUROBOROS_MODEL_VISION', win = MODEL_CONTEXT_KEY, route = 'openrouter::fixture/own-light';
+    for (const { role, independent, choose } of [{ role: 'light' }, { role: 'safety' },
+        { role: 'safety', independent: true }, { role: 'vision', independent: true, choose: true }]) {
+        const ownSafety = independent && role === 'safety';
+        const page = await mainPage(t, { USE_LOCAL_MAIN: true, LOCAL_MODEL_SOURCE: 'fixture/local',
+            [light]: 'openrouter::fixture/proposed-light', [safety]: ownSafety ? 'openai::fixture/checker' : '',
+            [vision]: 'openai::fixture/vision', [win]: { [role]: 64000 } }, { path: 'models/role/light',
+            meta: { role_models_authored: [main, vision, ...(ownSafety ? [safety] : [])] } });
+        await page.type(route);
+        if (choose) {
+            const window = page.container.querySelector('[data-model-role-context]');
+            window.value = '48000';
+            await window.fire('input', { target: window });
+        }
+        page.elsewhere(win, { [role]: 96000 });
+        await readSettings(); // The second tab's save is visible to the shared reader while this draft is still dirty.
+        await page.save();
+        assert.deepEqual(page.server.values[win], { [role]: 96000, ...(choose && { light: 48000 }) }, role);
+        if (!independent) {
+            assert.equal(page.server.wire.length, 0, role);
+            assert.match(page.result(), /manual window this source change would clear/);
+        } else {
+            assert.equal(page.server.wire.length, 1, role);
+            const sent = page.server.wire[0];
+            assert.equal(sent.if_unchanged[win], `${win}@1`);
+            assert.equal(sent.if_unchanged[main], `${main}@0`);
+            if (choose) {
+                assert.equal(sent.role_options, 'light');
+                assert.deepEqual(sent.settings[win], { light: 48000 });
+            }
+            assert.equal(page.server.values[light], route);
+            assert.match(page.result(), /^Saved/);
+        }
     }
 });
 

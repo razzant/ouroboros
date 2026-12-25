@@ -196,6 +196,7 @@ def test_the_final_census_withdraws_a_handoff_awake_where_it_holds_a_sleep(tmp_p
     assert "background handoff was not taken" in notice and "'service'" in notice and "'late'" in notice
     assert "process_exit_unconfirmed" in notice and "45678" in notice
     assert "process exit has not been confirmed" in notice and "stop" not in notice.lower()
+    assert notice.endswith(". You stay awake."), "what holds it is named; whether and when to try again is the mind's"
     ctx._model_sleep = {"sleep_id": "s1", "mode": "cold"}
     fault = {}  # the caller's own diagnostic dict: the census refuses before any save, so no stage is named
     with pytest.raises(budget_pause.ColdSleepWritersUnsettled, match="'late'"):

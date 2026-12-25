@@ -135,11 +135,14 @@ function repairableSource(skill) {
         && /^skills\/(external|clawhub|ouroboroshub)\//.test(payloadRoot);
 }
 
+// A port another program holds is freed outside the skill: no repair of its files, and the switch stays for the next try.
+const portRefused = (skill) => /^Port \d+ /.test(String(skill.load_error || ''));
+
 function repairReady(skill) {
     return repairableSource(skill)
         && (skill.review_status === 'blockers'
             || preflightFailed(skill)
-            || (Boolean(skill.load_error) && !missingGrantLoadError(skill) && !packagesInstallable(skill)));
+            || (Boolean(skill.load_error) && !missingGrantLoadError(skill) && !packagesInstallable(skill) && !portRefused(skill)));
 }
 
 function skillConflictReason(skill) {
@@ -523,6 +526,11 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
 
     for (const companion of Object.keys(skill.retained_companions || {})) {
         trays.push(trayHtml({ sentence: `Waiting for ${escapeHtml(companion)} to exit.` }));
+    }
+    const left = Object.entries(skill.left_running || {}).map(([pid, program]) => `${escapeHtml(program || 'a program')} (process ${escapeHtml(pid)})`);
+    if (left.length) {
+        trays.push(trayHtml({ sentence: `Left running: ${left.join(', ')}.`,
+            note: `This skill started ${left.length === 1 ? 'it' : 'them'} apart from itself. Close ${left.length === 1 ? 'it' : 'them'} yourself if you don’t need ${left.length === 1 ? 'it' : 'them'}.` }));
     }
     const secrets = secretConfigTray(skill);
     if (secrets.tray) trays.push(secrets.tray);

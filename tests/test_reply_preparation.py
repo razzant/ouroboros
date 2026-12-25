@@ -496,9 +496,10 @@ def panel(world, monkeypatch):
             with usage_scope(UsageScope(review_slot_id=slot_id)):
                 try:
                     waiter.wait(None, SimpleNamespace(code="subscription_window_exhausted"),
-                                {"model_role": "review", "model": "plain-model"}, caller_cancel=cancel)
+                                {"model_role": "review", "model": "plain-model",
+                                 "model_poll_control": lambda: "cancelled" if cancel.is_set() else None})
                 except ModelWaitInterrupted as exc:
-                    assert cancel.is_set() and exc.control_reason == "caller_cancelled"
+                    assert cancel.is_set() and exc.control_reason == "cancelled"
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
         state.threads[(waiter.owner_id, slot_id)] = thread

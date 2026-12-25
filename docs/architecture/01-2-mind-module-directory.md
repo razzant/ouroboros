@@ -2,7 +2,7 @@
 
 Files of my loop, models, context, memory, safety and outside chats.
 
-**Agent core and main loop.** The way in is `ouroboros/agent.py`: it takes a task from a worker, prepares the context and runs the loop or a live call. `ouroboros/loop.py` repeats the round: mail and limits, the model, the tools of the reply. A reply without tool calls goes to `ouroboros/loop_delivery.py`, and `ouroboros/agent_task_pipeline.py` ends the task. A running work is saved in `source_handles/working/` and comes back from there after a Pause, a sleep or a crash. A change of a round usually starts in `loop.py`.
+**Agent core and main loop.** The way in is `ouroboros/agent.py`: it takes a task from a worker, prepares the context and runs the loop or a live call. `ouroboros/loop.py` repeats the round: mail and limits, the model, the tools of the reply. A reply without tool calls goes to `ouroboros/loop_delivery.py`, and `ouroboros/agent_task_pipeline.py` ends the task. A running work is saved in `source_handles/working/` and comes back from there after a Restart or a crash; a Pause and a sleep save their own state in the task's `sources.sqlite`. A change of a round usually starts in `loop.py`.
 
 ```
 ouroboros/agent.py — takes one task from start to end; counts lost in a crash read `loop_evidence_unavailable`, not zero (§6.1 "Task lifecycle")
@@ -94,14 +94,14 @@ ouroboros/llm.py — gives the code one way to ask a model, `LLMClient`, and one
 ouroboros/llm_routing.py — answers where a call goes: provider, address, key and client of a model id (`resolve_target`, §7 "Direct-provider routes")
 ouroboros/provider_models.py — holds the table of connection kinds, the route grammar `kind@name::model` and the list of model settings in use, `ACTIVE_MODEL_SETTING_KEYS` (§7)
 ouroboros/provider_connections.py — reads the named API connections in `OUROBOROS_CONNECTIONS` and keeps their revisions (§7 "Direct-provider routes")
-ouroboros/compatible_profiles.py — binds a key for QwenCloud or either Kimi plan to the address its profile allows (§7 "Direct-provider routes")
+ouroboros/compatible_profiles.py — binds a key for QwenCloud, Hopscotch or either Kimi plan to the address its profile allows (§7 "Direct-provider routes")
 ouroboros/credential_refusal.py — refuses a call whose route needs a key when none can be read (§6.2 "Roles, accounts and context")
 ouroboros/llm_attempt.py — prepares one physical send: the exact copy, its cache marks and the record written before it leaves (MODEL_SEND_OBSERVABILITY)
 ouroboros/transport_custody.py — keeps whether a send left, was answered or was lost, so that none is paid twice (§6.2 "Streams and transport waits")
 ouroboros/llm_fallback.py — repeats a failed request in a changed form; chooses no other model (§6.6 "Context fitting, retry, and compaction")
-ouroboros/request_wire_recovery.py — repairs a request whose shape the provider refused, on the same model, with at most eight changes (§10 invariant 13)
+ouroboros/request_wire_recovery.py — repairs a request whose shape the provider refused, also by Z.ai's 1214, on the same model, with at most eight changes (§10 invariant 13)
 ouroboros/request_wire_contract.py — defines the repairs of a request and keeps proven ones 14 days in `state/request_wire_compatibility.json` (§10 invariant 13)
-ouroboros/request_wire_refusal.py — reads a refusal, also Z.ai's 1214, into facts: status, field, allowed values, refused value (§6.6 "Context fitting, retry, and compaction")
+ouroboros/request_wire_refusal.py — reads a refusal into facts: status, field, allowed values, refused value (§6.6 "Context fitting, retry, and compaction")
 ouroboros/request_wire_prework.py — tells whether a refused request had already done work; then it is not sent again (§10 invariant 13)
 ouroboros/request_wire_resolution.py — combines several learned repairs of one route in a fixed order (§10 invariant 13)
 ouroboros/request_wire_receipts.py — ties a repair to the exact request it went out with and the reply it got (§10 invariant 13)
@@ -143,6 +143,7 @@ ouroboros/opencode_go.py — knows OpenCode Go's Chat address and reads its mode
 ouroboros/qwencloud.py — knows QwenCloud's addresses and its rules for effort, reply limit, cache and errors (§7 "Direct-provider routes")
 ouroboros/kimi_code.py — holds both Kimi plans' rules for effort, temperature and reasoning, and Kimi Code's address (§7 "Direct-provider routes")
 ouroboros/kimi_payg.py — names the address and the models of Kimi's pay-as-you-go platform (§7 "Direct-provider routes")
+ouroboros/hopscotch.py — knows the gateway Hopscotch: its address, its five-minute cache marks and the effort steps of its GLM models (§7 "Direct-provider routes")
 ouroboros/pricing.py — estimates a call's cost from the catalog of its exact route and lists for Costs what spends money that no limit can count (§6.2)
 ouroboros/llm_pricing.py — reads OpenRouter's and Cloud.ru's price lists and adds up the usage of calls (§6.2 "Monetary authority and projections")
 ouroboros/pricing_catalog.py — reads LiteLLM's price list, `state/pricing/litellm.json`, for live calls and DeepSeek (§6.2 "Monetary authority and projections")
@@ -239,11 +240,11 @@ ouroboros/nano_budget_reference.py — holds the text and counts by which `memor
 ouroboros/local_index_form.py — reuses the exact count of an accepted Nano start on the built-in model (§6.6)
 ```
 
-**Memory, knowledge, consciousness and Evolution.** The way in is through my tools: `ouroboros/tools/knowledge.py` registers its own three and the three of `ouroboros/tools/chronicle.py`. What I write goes through `ouroboros/chronicle_rules.py` into `memory/chronicle/records.jsonl`; the chat rows stay in `state/dialog.sqlite`. The server loop offers `ouroboros/consciousness.py` a check on every pass; a due wake becomes a task. After a root `ouroboros/post_task_evolution.py` may save a request from which the supervisor starts an Evolution campaign.
+**Memory, knowledge, consciousness and Evolution.** The way in is through my tools: `ouroboros/tools/knowledge.py` registers its own three and the three of `ouroboros/tools/chronicle.py`. Pages and tellings go through `ouroboros/chronicle_rules.py` into `memory/chronicle/records.jsonl`, notes lie in `memory/knowledge/`; the chat rows stay in `state/dialog.sqlite`. The server loop offers `ouroboros/consciousness.py` a check on every pass; a due wake becomes a task. After a root `ouroboros/post_task_evolution.py` may save a request from which the supervisor starts an Evolution campaign.
 
 ```
 ouroboros/tools/chronicle.py — holds `chronicle_write`, `memory_read` and `memory_mark`, with which I write, read and mark my memory (§6.5)
-ouroboros/tools/chronicle_telling.py — writes a telling from rows its author was shown or read and no other record holds (§6.5)
+ouroboros/tools/chronicle_telling.py — writes a telling from rows and earlier records its author was shown or read and no other record holds (§6.5)
 ouroboros/tools/chronicle_coverage.py — works out which room and exact rows a chronicle call means, and checks quotes (§6.5)
 ouroboros/chronicle_store.py — keeps the chronicle, the memory I wrote, in `memory/chronicle/records.jsonl` and a rebuildable `index.sqlite3` (§6.5, PERSISTENCE)
 ouroboros/chronicle_rules.py — checks each chronicle record before it is saved, for instance that no other covers its rows (§6.5)
@@ -257,7 +258,7 @@ ouroboros/memory_nomination_receipts.py — reads the old memory writer's positi
 ouroboros/memory_inventory.py — decides for the memory view and all writers which rows of a room no page holds yet (§6.5)
 ouroboros/memory_sealing.py — links a work's last reply and closing row to the page or telling it wrote before them (§6.5)
 ouroboros/memory_members.py — answers `memory_read(members=true)`: what stands under a room or record, and what no record tells (§6.5)
-ouroboros/memory_fallback.py — lets the Light model write at most one page or part after a root ends while consciousness is off (§6.5 "Post-task work")
+ouroboros/memory_fallback.py — lets the Light model write at most one page or part after a root ends, unless consciousness is known to be on (§6.5 "Post-task work")
 ouroboros/consolidator.py — sends the prompt of `memory_fallback.py` to the Light model and returns the answer (§6.5)
 ouroboros/late_review_marks.py — keeps a review that settled after its author had ended as a mark in that work's room (§6.1 "Result review")
 ouroboros/mark_anchors.py — adds a mark I tied to a tool or path to the first matching result of a task (§6.5)
@@ -303,7 +304,7 @@ ouroboros/evolution_fingerprint.py — gives the same goal of Evolution the same
 ouroboros/plan_collection_job.py — runs `job:ended_plan_asks`: collects plan reviewers' answers that settled after the asking task ended (§5, §6.5)
 ```
 
-**Observability, usage accounting and cost.** For money the way in is `ouroboros/usage_accounting.py`: it reserves the amount of a paid call, marks the send and settles it in `state/usage.sqlite`; `ouroboros/usage_admission.py` answers whether new work may start. `ouroboros/observability.py` writes the private record of calls; what a task saves lies in its `sources.sqlite`. A new kind of paid call starts as an `AttemptRequest`, a new sum in `ouroboros/_usage_rows.py`.
+**Observability, usage accounting and cost.** For money the way in is `ouroboros/usage_accounting.py`: it reserves the amount of a paid call, marks the send and settles it in `state/usage.sqlite`; `ouroboros/usage_admission.py` answers whether new work may start. `ouroboros/observability.py` writes the private record of calls in `observability/`; what a task saves lies in its `sources.sqlite`. A new kind of paid call starts as an `AttemptRequest`, a new sum in `ouroboros/_usage_rows.py`.
 
 ```
 ouroboros/usage_accounting.py — carries one paid call from reserved to settled and checks the limits twice (`execute_physical_attempt`, §6.2 "Budget tracking")
@@ -405,7 +406,7 @@ ouroboros/capability_breakage.py — tells a work which MCP servers, skills and 
 ouroboros/protected_artifacts.py — enforces a contract's rules for protected files, such as a `black_box_reference` to run but not read (§6.1 "Safety and runtime mode")
 ```
 
-**Frozen contracts.** These files define what others rely on; none of them keeps state. A skill meets `ouroboros/contracts/plugin_api.py` first: the loader compares its manifest with this version before it loads the skill. `ouroboros/contracts/task_contract.py` is applied when a task is taken in and again when it enters the queue. A change starts in section 11.3 and in the test that pins the name (`tests/test_contracts.py`).
+**Frozen contracts.** These files define what others rely on; none of them keeps state. A skill meets `ouroboros/contracts/skill_manifest.py` first, by which its `SKILL.md` is read; an extension's manifest is also compared with `ouroboros/contracts/plugin_api.py` before it is loaded. `ouroboros/contracts/task_contract.py` is applied when a task is taken in and again when it enters the queue. A change starts in section 11.3 and in the test that pins the name (`tests/test_contracts.py`).
 
 ```
 ouroboros/contracts/plugin_api.py — defines what a skill's `plugin.py` may call (`PluginAPI`, `FORBIDDEN_SKILL_SETTINGS`, `VALID_EXTENSION_PERMISSIONS`, `VALID_EXTENSION_ROUTE_METHODS`, §11.1)

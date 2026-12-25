@@ -1422,7 +1422,7 @@ def test_a_chat_streams_terminal_error_frame_states_its_tier_like_any_other_fram
 
 
 class _Sse:
-    """A finished SSE reply as the SDK's raw stream hands it to the consumer, sync or async."""
+    """A finished SSE reply as the SDK's raw stream hands it to the consumer."""
 
     headers: dict = {}
 
@@ -1432,18 +1432,11 @@ class _Sse:
     def iter_bytes(self):
         yield self.data
 
-    async def aiter_bytes(self):
-        yield self.data
-
     def close(self):
         pass
 
-    async def aclose(self):
-        pass
 
-
-def _finished_chat(root, monkeypatch, asynchronous, tier, nested, later, bill, *, table, content="hi", finish="stop",
-                   **extensions):
+def _finished_chat(root, monkeypatch, tier, nested, later, bill, *, table, content="hi", finish="stop", **extensions):
     """One Chat stream through the real client, with the same frames whether or not a tariff applies. A stream that
     completes with an error finish reaches the caller as ``UnusableReplyError``, which carries the reply's usage."""
     from types import SimpleNamespace
@@ -1460,18 +1453,13 @@ def _finished_chat(root, monkeypatch, asynchronous, tier, nested, later, bill, *
                **({"total_cost_usd": bill} if bill is not None else {})}
     reply = _Sse(counted, {"id": "g", "model": "m", "choices": [], "service_tier": later})
 
-    async def create_async(**_kwargs):
-        return reply
-
-    create = create_async if asynchronous else lambda **_kwargs: reply
-    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **_kwargs: reply)))
     client = LLMClient()
     target = {"provider": "openai", "resolved_model": "m", "usage_model": "openai/m", "api_key": "fixture-key",
               "base_url": "https://provider.invalid/v1", "supports_openrouter_extensions": False,
               "supports_generation_cost": False}
     monkeypatch.setattr(client, "_resolve_remote_target", lambda model: target)
     monkeypatch.setattr(client, "_get_remote_client", lambda route: sdk)
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda route: sdk)
     monkeypatch.setattr(request_wire_contract, "canonical_wire_evidence_root", lambda: root)
     _owner_table(monkeypatch, table)
     sent = {"messages": [{"role": "user", "content": content}], "model": "openai::m", "max_tokens": 100, "stream": True}
@@ -1480,10 +1468,10 @@ def _finished_chat(root, monkeypatch, asynchronous, tier, nested, later, bill, *
     # has no billing lineage and is refused before dispatch (``root_lineage_missing``), which is the product's rule.
     with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="task", root_task_id="task", global_limit_usd=100.0)):
         if finish == "stop":
-            _message, usage = asyncio.run(client.chat_async(**sent)) if asynchronous else client.chat(**sent)
+            _message, usage = client.chat(**sent)
         else:
             with pytest.raises(UnusableReplyError) as failed:
-                asyncio.run(client.chat_async(**sent)) if asynchronous else client.chat(**sent)
+                client.chat(**sent)
             usage = failed.value.usage
 
     attempt_id, = usage["ledger_attempt_ids"]
@@ -1491,7 +1479,6 @@ def _finished_chat(root, monkeypatch, asynchronous, tier, nested, later, bill, *
         return usage, txn.attempt(attempt_id)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("tier,nested,later,bill,observed,cost,unpriced", [
     pytest.param("priority", "default", "default", 0.42, "mixed", 0.42, "processing_mode", id="priority-then-default"),
     pytest.param("default", "auto", "default", 0.0, "mixed", 0.0, "processing_mode", id="default-auto-free"),
@@ -1500,14 +1487,14 @@ def _finished_chat(root, monkeypatch, asynchronous, tier, nested, later, bill, *
     pytest.param("default", "default", "default", None, "standard", 0.003, None, id="ordinary-estimate"),
 ])
 def test_a_finished_streams_stated_tiers_reach_the_ledger_costs_and_receipt(
-        root, monkeypatch, asynchronous, tier, nested, later, bill, observed, cost, unpriced):
+        root, monkeypatch, tier, nested, later, bill, observed, cost, unpriced):
     """Under the owner's tariff it pinned, a completed Chat stream answers to every tier its frames stated, as an
     interrupted one does: disagreeing tiers (and a counted ``priority`` a later bare null cannot withdraw) leave a bill
     whole, zero included, and an unbilled send unknown. The reply's public ``service_tier`` stays the wire's last
     field; a same-named provider JSON fact (the ordinary control's) states nothing."""
     forged = {} if unpriced else {"service_tier_reports": ["priority", "default"]}
     rates = {key: PIN[key] for key in ("input", "cache_read", "cache_write", "output")}
-    usage, row = _finished_chat(root, monkeypatch, asynchronous, tier, nested, later, bill,
+    usage, row = _finished_chat(root, monkeypatch, tier, nested, later, bill,
                                 table={"openai::m": rates}, **forged)
     amount = None if cost is None else pytest.approx(cost)
     assert row["processing"] == usage["processing"]
@@ -1521,16 +1508,15 @@ def test_a_finished_streams_stated_tiers_reach_the_ledger_costs_and_receipt(
         {"uncached_input": 0.002, "cache_read": 0.0, "cache_write": 0.0, "output": 0.001}))
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("tier,nested,later,bill,observed", [
     pytest.param("priority", "default", "default", 0.42, "standard", id="priority-then-default"),
     pytest.param("priority", None, None, None, "unknown", id="null-after-the-counters"),
     pytest.param("default", "ultrafast", "default", None, "standard", id="nested-ultrafast"),
 ])
 def test_an_unpinned_finished_stream_keeps_the_tier_its_envelope_last_stated(
-        root, monkeypatch, asynchronous, tier, nested, later, bill, observed):
+        root, monkeypatch, tier, nested, later, bill, observed):
     """Without a matching rate, neither an earlier billed tier nor a nested one supersedes the envelope."""
-    usage, row = _finished_chat(root, monkeypatch, asynchronous, tier, nested, later, bill, table={})
+    usage, row = _finished_chat(root, monkeypatch, tier, nested, later, bill, table={})
     assert row.get("manual_tariff") is None and row["processing"] == usage["processing"]
     assert usage["processing"]["observed"] == observed
     assert (row.get("service_tier"), usage["service_tier"]) == (later, later)
@@ -1539,31 +1525,28 @@ def test_an_unpinned_finished_stream_keeps_the_tier_its_envelope_last_stated(
     assert "tariff_pricing" not in (row.get("cost_evidence") or {})
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_finished_stream_whose_pin_prices_nothing_keeps_the_tier_its_envelope_last_stated(
-        root, monkeypatch, asynchronous):
+def test_a_finished_stream_whose_pin_prices_nothing_keeps_the_tier_its_envelope_last_stated(root, monkeypatch):
     """A matching rate the call pinned ``unpriced`` (an image in its prompt) prices nothing, so the completed reply
     reads as an unpinned one: a ``priority`` on its billed frame does not outlast the envelope's last word."""
     rates = {key: PIN[key] for key in ("input", "cache_read", "cache_write", "output")}
     image = [{"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUFBQQ=="}}]
-    usage, row = _finished_chat(root, monkeypatch, asynchronous, "priority", "default", "default", 0.42,
+    usage, row = _finished_chat(root, monkeypatch, "priority", "default", "default", 0.42,
                                 table={"openai::m": rates}, content=image)
     assert row["manual_tariff"]["unpriced"] == row["cost_evidence"]["tariff_pricing"]["unpriced"] == "nontext"
     assert row["processing"] == usage["processing"] and usage["processing"]["observed"] == "standard"
     assert (row.get("service_tier"), usage["service_tier"]) == ("default", "default")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("later,observed,served", [
     pytest.param("default", "mixed", None, id="priority-then-default"),
     pytest.param(None, "fast", "priority", id="null-after-the-counters"),
 ])
 def test_an_unpinned_stream_returned_with_an_error_finish_keeps_every_frames_tier(
-        root, monkeypatch, asynchronous, later, observed, served):
+        root, monkeypatch, later, observed, served):
     """A stream completed with an error finish the accumulator lets through (``ERROR``) is a failed send
     (``failed_chat_completion``): without a tariff both receipts still read every frame's tier, as a raised stream's
     do, and a billed ``priority`` outlasts a later null. The reply's public ``service_tier`` stays the wire's last."""
-    usage, row = _finished_chat(root, monkeypatch, asynchronous, "priority", None, later, 0.42, table={}, finish="ERROR")
+    usage, row = _finished_chat(root, monkeypatch, "priority", None, later, 0.42, table={}, finish="ERROR")
     assert row.get("manual_tariff") is None and row["processing"] == usage["processing"]
     assert usage["processing"]["observed"] == observed
     assert (row.get("service_tier"), usage["service_tier"]) == (served, later)

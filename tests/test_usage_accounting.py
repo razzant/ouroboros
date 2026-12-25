@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import hashlib
 import json
@@ -269,22 +268,15 @@ def test_provider_failure_remains_unresolved(data_root):
     assert _ledger(data_root)[-1]["state"] == "unresolved"
 
 
-def test_generic_physical_attempt_releases_typed_connect_failure(data_root):
-    with pytest.raises(httpx.ConnectError):
+@pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_generic_physical_attempt_releases_typed_connect_failure(data_root, failure):
+    with pytest.raises(failure):
         ua.execute_physical_attempt(
             _request(data_root),
-            lambda: (_ for _ in ()).throw(httpx.ConnectError("connection refused")),
+            lambda: (_ for _ in ()).throw(failure("no connection")),
         )
-    assert (_ledger(data_root)[-1]["state"], _ledger(data_root)[-1]["reason"]) == ("released", "before_dispatch_failed:ConnectError")
-    assert ua.usage_projection(data_root)["unresolved_upper_bound_usd"] == 0.0
-
-
-def test_generic_async_physical_attempt_releases_typed_connect_timeout(data_root):
-    async def send():
-        raise httpx.ConnectTimeout("connection timed out")
-    with pytest.raises(httpx.ConnectTimeout):
-        asyncio.run(ua.execute_physical_attempt_async(_request(data_root), send))
-    assert (_ledger(data_root)[-1]["state"], _ledger(data_root)[-1]["reason"]) == ("released", "before_dispatch_failed:ConnectTimeout")
+    assert (_ledger(data_root)[-1]["state"], _ledger(data_root)[-1]["reason"]) == (
+        "released", f"before_dispatch_failed:{failure.__name__}")
     assert ua.usage_projection(data_root)["unresolved_upper_bound_usd"] == 0.0
 
 
@@ -371,17 +363,13 @@ class _Failed(RuntimeError):
 
 def _send(data_root, door):
     ask = _request(data_root, provider="openrouter", model="openai/gpt-x")
-    if door == "async reply":
-        async def send():
-            return _reply(2.0)
-        return asyncio.run(ua.execute_physical_attempt_async(ask, send))
     if door == "reply":
         return ua.execute_physical_attempt(ask, lambda: _reply(2.0))
     with pytest.raises(_Failed):
         ua.execute_physical_attempt(ask, lambda: (_ for _ in ()).throw(_Failed(2.0)))
 
 
-@pytest.mark.parametrize("door", ["reply", "async reply", "failed call with its bill"])
+@pytest.mark.parametrize("door", ["reply", "failed call with its bill"])
 def test_a_known_bill_counts_for_the_next_admission_when_its_first_write_fails(data_root, monkeypatch, door):
     monkeypatch.setenv("TOTAL_BUDGET", "2")
     left = _store_fails(monkeypatch, 1)
@@ -471,22 +459,6 @@ def test_paid_response_survives_usage_extractor_failure(data_root):
     assert ua.execute_physical_attempt(
         _request(data_root), lambda: response, extractor=broken_extractor,
     ) is response
-    assert _ledger(data_root)[-1]["state"] == "unresolved"
-
-
-def test_async_paid_response_survives_usage_extractor_failure(data_root):
-    response = object()
-
-    async def send():
-        return response
-
-    def broken_extractor(_response):
-        raise ValueError("malformed provider usage")
-
-    result = asyncio.run(ua.execute_physical_attempt_async(
-        _request(data_root), send, extractor=broken_extractor,
-    ))
-    assert result is response
     assert _ledger(data_root)[-1]["state"] == "unresolved"
 
 
@@ -964,9 +936,9 @@ def test_typed_pre_dispatch_release_closes_dispatched_attempt(data_root, monkeyp
     monkeypatch.setenv("TOTAL_BUDGET", "10")
     reservation = ua.reserve_attempt(_request(data_root, reservation_usd=1.0))
     ua.mark_dispatched(reservation)
-    assert release_pre_dispatch_attempt(reservation, ConnectionError("refused")) is False
+    assert release_pre_dispatch_attempt(reservation, ConnectionError("refused")) == ""
     import httpx
-    assert release_pre_dispatch_attempt(reservation, httpx.ConnectError("refused")) is True
+    assert release_pre_dispatch_attempt(reservation, httpx.ConnectError("refused")) == "released"
 
     row = _ledger(data_root)[-1]
     assert row["state"] == "released"

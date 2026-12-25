@@ -576,10 +576,16 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         from ouroboros.search_routes import resolve_web_search_route
         from ouroboros.config import get_allow_mutative_subagents
         from ouroboros.contracts.task_constraint import VALID_WRITE_SURFACES
+        from ouroboros.tool_access_roots import task_tool_profile
+        from ouroboros.tools.control_delegation import check_delegation_admission
         from ouroboros.workspace_copies import workspace_copy_source_is_system
 
         copy_source_is_system = workspace_copy_source_is_system(ctx or env, str(task.get("workspace_root") or ""))
-        refused = (VALID_WRITE_SURFACES if observes else  # by the wake's level, whatever the toggle says
+        # No writer is offered where this work's own frozen rights refuse every call for one: an Observe wake (whatever the
+        # toggle says), a read-only helper, no delegation right or depth left. The room's switch is live and said elsewhere.
+        starts_no_writer = (observes or task_tool_profile(task) == "local_readonly_subagent" or not check_delegation_admission(
+            dict(task.get("task_contract") or {}).get("delegation_budget")).ok)
+        refused = (VALID_WRITE_SURFACES if starts_no_writer else
                    {"self_worktree"} if copy_source_is_system and task_mode_capped_light(task.get("metadata")) else ())
         runtime_data["capabilities"] = {
             "allow_mutative_subagents": bool(get_allow_mutative_subagents()),
@@ -595,9 +601,9 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
                 "engine": runtime_setting("OUROBOROS_MAIN_WEB_SEARCH_ENGINE", "auto"),
             },
             "note": (
-                "mutative_subagent_surfaces lists acting write_surface values schedulable now "
-                "(resolved from allow_mutative_subagents and runtime_mode); check it before "
-                "declining acting subagents."
+                "mutative_subagent_surfaces lists acting write_surface values this work may schedule, "
+                "by its own rights and the settings; a start still checks target, limits and room. "
+                "Check it before declining acting subagents."
             ),
         }
         # B4-lite: honestly-labeled HISTORY, never live health. Own nested

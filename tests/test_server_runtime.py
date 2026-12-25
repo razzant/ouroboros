@@ -580,6 +580,7 @@ def test_a_start_goes_by_the_one_read_that_judged_it(tmp_path, monkeypatch):
     from functools import partial
 
     from ouroboros import config
+    from ouroboros.server_liveness import HELD_WORDS
     from ouroboros.server_runtime import start_settings
 
     path, left = tmp_path / "settings.json", [0]
@@ -604,4 +605,4 @@ def test_a_start_goes_by_the_one_read_that_judged_it(tmp_path, monkeypatch):
     assert (limits(settings), said, left) == ((5, "light"), "", [0])
     left[0] = 99
     settings, said = start_settings(reader)
-    assert limits(settings) == limits(defaults) and "settings.json (in use)" in said
+    assert limits(settings) == limits(defaults) and said == f"{HELD_WORDS['settings_unreadable']}\nin use"

@@ -2,7 +2,7 @@ import asyncio
 import pathlib
 
 
-def test_multi_model_review_async_uses_llm_client_chat_async(monkeypatch, tmp_path):
+def test_multi_model_review_uses_the_clients_chat(monkeypatch, tmp_path):
     from ouroboros.tools.registry import ToolContext
     from ouroboros.tools import review as review_module
 
@@ -12,7 +12,7 @@ def test_multi_model_review_async_uses_llm_client_chat_async(monkeypatch, tmp_pa
         def __init__(self, *args, **kwargs):
             pass
 
-        async def chat_async(self, **kwargs):
+        def chat(self, **kwargs):
             calls.append(kwargs)
             return (
                 {"content": '[{"item":"check","verdict":"PASS","severity":"advisory","reason":"ok"}]'},
@@ -58,7 +58,7 @@ def test_multi_model_review_async_uses_llm_client_chat_async(monkeypatch, tmp_pa
     assert usage_event["usage"]["prompt_cache_ttl"] == "default"
 
 
-def test_multi_model_review_async_works_without_openrouter_for_official_openai(monkeypatch, tmp_path):
+def test_multi_model_review_works_without_openrouter_for_official_openai(monkeypatch, tmp_path):
     from ouroboros.tools.registry import ToolContext
     from ouroboros.tools import review as review_module
 
@@ -68,7 +68,7 @@ def test_multi_model_review_async_works_without_openrouter_for_official_openai(m
         def __init__(self, *args, **kwargs):
             pass
 
-        async def chat_async(self, **kwargs):
+        def chat(self, **kwargs):
             calls.append(kwargs)
             return (
                 {"content": '[{"item":"check","verdict":"PASS","severity":"advisory","reason":"ok"}]'},

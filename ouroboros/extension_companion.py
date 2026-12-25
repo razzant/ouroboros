@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hmac
 import logging
 import os
@@ -17,26 +18,30 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from ouroboros.platform_layer import (
     IS_WINDOWS,
-    assign_pid_to_job,
-    close_job,
-    create_kill_on_close_job,
-    kill_process_on_port,
+    end_measured,
+    kill_pid_tree,
     kill_process_tree,
     merge_hidden_kwargs,
+    port_listeners,
+    process_group_id,
+    process_name,
     request_process_tree_kill,
+    set_apart,
+    still_running,
     subprocess_new_group_kwargs,
-    terminate_job,
     terminate_process_tree,
 )
 from ouroboros.platform_layer import direct_python_command as _interpreter_command
 from ouroboros.provider_models import MODEL_PROVIDER_CREDENTIAL_KEYS
+from ouroboros.tools.shell_process import _kill_process_group, _tree_remains, contained_popen, retire_tracked
 from ouroboros.usage_accounting import record_unmetered_external_dispatch
-from ouroboros.utils import atomic_write_json, utc_now_iso
+from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
 
 _SERVER_PROCESS_PID = int(os.environ.get("OUROBOROS_SERVER_PROCESS_PID") or "-1")
 _GLOBAL_SUPERVISOR: Optional["CompanionSupervisor"] = None
+_LINGER_LOOK_SEC = 30.0  # each look at a group lists the system's processes on a Mac
 # The login identity rides along: CLIs a companion may call (gh, claude, codex,
 # cursor-agent) key their keychain/credential lookups on it (parity with
 # workspace_executor.service_env()).
@@ -57,22 +62,6 @@ def _companion_base_env(descriptor_env=None) -> Dict[str, str]:
     return env
 
 
-def _drain_companion_pipe(pipe, cap: int, buf: bytearray, overflow_flag: Dict[str, bool], label: str) -> None:
-    """Keep draining forever; preserve only the first ``cap`` bytes."""
-    try:
-        while True:
-            chunk = pipe.read(4096)
-            if not chunk:
-                return
-            remaining = cap - len(buf)
-            if remaining > 0:
-                buf.extend(chunk[:remaining])
-            if len(chunk) > remaining:
-                overflow_flag[label] = True
-    except (OSError, ValueError):
-        return
-
-
 @dataclass
 class CompanionDescriptor:
     skill_name: str
@@ -84,8 +73,6 @@ class CompanionDescriptor:
     restart_policy: str = "on_failure"
     max_restarts: int = 5
     restart_window_sec: float = 300.0
-    stdout_cap: int = 2 * 1024 * 1024
-    stderr_cap: int = 2 * 1024 * 1024
     skill_dir: Optional[str] = None  # installed payload, independent of the staged cwd
     launch_scope: Optional[Callable[[], AbstractContextManager[Dict[str, str]]]] = field(default=None, repr=False)
     exited_cleanly: bool = field(default=False, init=False, repr=False, compare=False)  # this start only
@@ -97,28 +84,32 @@ class CompanionRuntime:
     descriptor: CompanionDescriptor
     process: subprocess.Popen
     started_at: float
-    stdout: bytearray = field(default_factory=bytearray)
-    stderr: bytearray = field(default_factory=bytearray)
-    overflow: Dict[str, bool] = field(default_factory=lambda: {"stdout": False, "stderr": False})
-    restart_times: List[float] = field(default_factory=list)
-    job_handle: Any = None
     # Non-empty once a failed start, or a stop or refresh while it still runs, retires this exact runtime:
     # it is never restarted or replaced, and stays owned until its death is observed.
     retiring: str = ""
     # Set by its monitor once that death is observed; its entry may stay until the failure it left is recorded.
     exited: bool = False
+    lingers: bool = False  # it exited cleanly and left its work to a child: it runs on while that child does
     stop_unconfirmed: bool = False  # a completed stop attempt already found this process still alive
+    serving: Dict[int, str] = field(default_factory=dict)  # its own server in a session of its own, by birth, once a stop saw it
 
     @property
     def started_utc(self) -> str:
         return self.descriptor.started_utc
 
     @property
+    def running(self) -> bool:
+        """Its root lives, or ended cleanly and left its work to a child: its monitor's word, or a look where it has none yet."""
+        code = self.process.poll()
+        return code is None or self.lingers or (code == 0 and not self.exited and not self.retiring
+                                                and bool(_tree_remains(self.process, wait=1.0)))
+
+    @property
     def death_known(self) -> bool:
         """Its monitor observed its death, or an earlier poll (a snapshot's, before any monitor ran) already cached
         the exit code: read, never polled. Such a runtime counts as missing, not as running or awaiting exit; a
         stand-in without ``returncode`` answers through its monitor alone."""
-        return self.exited or getattr(self.process, "returncode", None) is not None
+        return not self.lingers and (self.exited or getattr(self.process, "returncode", None) is not None)
 
 
 def init_server_process_pid(pid: Optional[int] = None) -> None:
@@ -131,23 +122,35 @@ def is_server_process() -> bool:
     return os.getpid() == _SERVER_PROCESS_PID
 
 
-def _await_exit(proc: subprocess.Popen, timeout_sec: float) -> bool:
-    deadline = time.monotonic() + timeout_sec
+def _await_exit(proc: subprocess.Popen, deadline: float) -> bool:
     while proc.poll() is None and time.monotonic() < deadline:
         time.sleep(0.05)
     return proc.poll() is not None
 
 
-def _port_is_available(port: int) -> bool:
-    if not port:
-        return True
+def _force_tree(proc: subprocess.Popen) -> None:
+    """End a helper's whole tree now: its group or Job, its root dead or alive, and what a live root started outside them
+    (on Windows only where no Job could hold it). The root is this server's own child, held unreaped, so none of these
+    can be a stranger's."""
+    if (not IS_WINDOWS or getattr(proc, "_ouroboros_job", None) is None) and proc.poll() is None:
+        kill_pid_tree(proc.pid, include_process_group=True)
+    kill_process_tree(proc, wait=1.0)
+
+
+def _port_error(port: int) -> Optional[OSError]:
+    """Why 127.0.0.1:``port`` can't be opened now; None when it can."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if not IS_WINDOWS:  # there the same option would share a port another program listens on
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            sock.bind(("127.0.0.1", int(port)))
-        except OSError:
-            return False
-    return True
+            sock.bind(("127.0.0.1", port))
+        except OSError as exc:
+            return exc
+    return None
+
+
+class CompanionPortRefused(RuntimeError):
+    """A companion cannot have a port it declared; the message is the whole sentence the skill's card shows."""
 
 
 def _setting_text(value: Any) -> bytes:
@@ -188,7 +191,9 @@ class CompanionSupervisor:
         # a running predecessor, or empty if refresh only found an absence.
         # A successful start or lifecycle stop clears the claim and its cause together.
         self._unreplaced: dict[str, str] = {}
+        self._left_apart: dict[str, dict[int, str]] = {}  # by skill, PID and birth: what an ordinary stop left running
         self._panic_requested = False
+        self.earlier: Optional[threading.Thread] = None  # at a server's start: ends what an earlier server's helpers left
 
     def _key(self, skill_name: str, name: str) -> str:
         return f"{skill_name}:{name}"
@@ -201,10 +206,16 @@ class CompanionSupervisor:
             return False
         if self._panic_requested:
             return False
-        if descriptor.launch_scope is not None:
-            with descriptor.launch_scope() as env:
-                return self._start(replace(descriptor, env=env), only_if)
-        return self._start(descriptor, only_if)
+        if self.earlier is not None:  # its port is free again, whatever skill that helper served
+            self.earlier.join()
+        try:
+            if descriptor.launch_scope is not None:
+                with descriptor.launch_scope() as env:
+                    return self._start(replace(descriptor, env=env), only_if)
+            return self._start(descriptor, only_if)
+        except CompanionPortRefused as refused:  # who holds it is asked outside the lock: every other helper's too
+            [port] = refused.args
+            raise CompanionPortRefused(self._port_refusal(port) or f"Port {port} was in use. Start this skill again.") from None
 
     def _start(self, descriptor: CompanionDescriptor, only_if: Optional[Callable[[], bool]]) -> bool:
         key = self._key(descriptor.skill_name, descriptor.name)
@@ -212,51 +223,41 @@ class CompanionSupervisor:
             if self._panic_requested or (only_if is not None and not only_if()):
                 return False
             existing = self._runtimes.get(key)
-            if existing is not None and existing.process.poll() is None:
+            if existing is not None and existing.running and (  # a child whose stop is under way gives way to the new start
+                    not existing.lingers or not existing.retiring and _tree_remains(existing.process, wait=1.0)):
                 if existing.retiring:
                     raise RuntimeError(f"companion {key} is retained until its death is observed "
                                        f"({existing.retiring}); replacement refused")
                 return True
             if existing is not None:
                 self._settle_runtime(key, existing)
-            for port in descriptor.ports:
-                if not _port_is_available(port):
-                    raise RuntimeError(f"port {port} is already in use")
-            from ouroboros.process_custody import lifeline_parent_env
+            from ouroboros.process_custody import lifeline_parent_env, record_process
+
+            for port in filter(None, descriptor.ports):
+                if _port_error(port):
+                    raise CompanionPortRefused(port)
 
             argv, launcher_env = _interpreter_command(list(descriptor.command))
             popen_kwargs: Dict[str, Any] = {
                 "cwd": str(descriptor.cwd),
                 "env": {**_companion_base_env(descriptor.env), **lifeline_parent_env(), **launcher_env},
                 "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.PIPE,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                **({} if IS_WINDOWS else subprocess_new_group_kwargs()),
             }
-            if not IS_WINDOWS:
-                popen_kwargs.update(subprocess_new_group_kwargs())
-            popen_kwargs = merge_hidden_kwargs(popen_kwargs)
-            proc = subprocess.Popen(argv, **popen_kwargs)  # noqa: S603
+            # Its group, or its own Job, stays this supervisor's until measured empty, its root's exit included; the Job
+            # is there under the launcher too, whose own reaches the whole generation and no single companion.
+            proc = contained_popen(subprocess.Popen, argv, kill_on_close=True, **merge_hidden_kwargs(popen_kwargs))
             # The existing runtime owner publishes the positive identity before
             # accounting, custody or snapshot writes can block this lock.
             runtime = CompanionRuntime(replace(descriptor), proc, time.monotonic())  # its own copy names this start
             runtime.descriptor.started_utc = utc_now_iso()
             self._runtimes[key] = runtime
-            job_handle = None
-            if IS_WINDOWS and os.environ.get("OUROBOROS_MANAGED_BY_LAUNCHER") != "1":
-                job_handle = create_kill_on_close_job()
-                if job_handle is None or not assign_pid_to_job(job_handle, proc.pid):
-                    if job_handle is not None:
-                        close_job(job_handle)  # never attached: an empty Job proves no kill
-                    self._retire_failed_start(key, runtime, "Windows Job assignment failed")
-                    raise RuntimeError("failed to assign companion process to Windows Job Object")
-            runtime.job_handle = job_handle
             if self._panic_requested:
-                request_process_tree_kill(proc, job_handle=job_handle)
+                request_process_tree_kill(proc)
                 return False
-            if any(
-                str(descriptor.env.get(key) or "").strip()
-                for key in MODEL_PROVIDER_CREDENTIAL_KEYS
-            ):
+            if any(str(descriptor.env.get(name) or "").strip() for name in MODEL_PROVIDER_CREDENTIAL_KEYS):
                 try:
                     system_task = f"extension:{descriptor.skill_name}"
                     record_unmetered_external_dispatch(
@@ -266,47 +267,46 @@ class CompanionSupervisor:
                         task_id=system_task,
                         root_task_id=system_task,
                         category="external_skill",
-                        source=(
-                            f"extension_companion:{descriptor.skill_name}:"
-                            f"{descriptor.name}"
-                        ),
+                        source=f"extension_companion:{descriptor.skill_name}:{descriptor.name}",
                         non_task_operation=True,  # a host companion: no task lineage to read
                     )
                 except Exception:
                     self._retire_failed_start(key, runtime, "cost disclosure failed")
                     raise
-            # Write-through into the custody ledger (daemon scope). Companions
-            # survive clean restarts (reconcile re-spawns them), but the reaper
-            # now reaps a companion entry when its owner skill is uninstalled OR
-            # the entry is from a foreign generation (see process_custody). The
-            # launcher-facing extension_companions.json contract stays untouched.
+            # The one record a later server or the launcher can prove this process by, once this server is gone.
             try:
-                from ouroboros.config import DATA_DIR as _data_dir
-                from ouroboros.process_custody import record_process
-
-                record_process(
-                    pathlib.Path(_data_dir),
-                    pid=proc.pid,
-                    cmd=list(descriptor.command),
-                    purpose=f"companion:{descriptor.skill_name}:{descriptor.name}",
-                    scope="daemon",
-                )
+                record_process(self.data_dir, pid=proc.pid, cmd=list(descriptor.command),
+                               purpose=f"companion:{descriptor.skill_name}:{descriptor.name}", scope="daemon")
             except Exception:
-                log.debug("companion custody record failed", exc_info=True)
-            self._start_drainers(runtime)
+                log.warning("Companion %s has no custody record", key, exc_info=True)
             # Now the companion's last start, named before its close: a late monitor of any earlier runtime (one a
             # failed start settled included) records nothing over it or over its later death.
             prior = self._last_descriptors.get(key)
             replacing = key in self._unreplaced or (prior is not None and not prior.exited_cleanly)
             self._last_descriptors[key] = runtime.descriptor
             self._unreplaced.pop(key, None)
-            self._write_runtime_snapshot()
         # Close the preceding failure as of this successful start, before its own monitor can publish a new one.
         # Waiting for the health writer must not hold the supervisor's lock.
         if not self._close_failure(runtime, "start") and replacing:
             self._notify_health_changed()
         self._start_monitor(key, runtime)
         return True
+
+    def _port_refusal(self, port: int, *, died: bool = False) -> str:
+        """Why a companion cannot have ``port`` now, or "". Whoever holds it is named and never stopped: what this
+        installation could prove to be its own is gone by now (``_start``). ``died``: the companion that declared it is
+        gone, so whoever listens there is the likely cause; a Mac lets one start beside a listener on every address."""
+        error = _port_error(port)
+        holders = port_listeners(port) if error or died else {}
+        if not holders and (error is None or error.errno != errno.EADDRINUSE):
+            return f"Port {port} can't be opened: {error.strerror or error}." if error else ""
+        groups = {process_group_id(pid) for pid in holders} | set(holders)  # a companion's root leads its group
+        for runtime in self._runtimes.copy().values():
+            if not runtime.death_known and (port in runtime.descriptor.ports or runtime.process.pid in groups):
+                return f"Port {port} is in use by the skill {runtime.descriptor.skill_name}. Turn one of the two off."
+        named = " and ".join(f"{name or 'a program'} (process {pid})" for pid, name in holders.items()) or "another program"
+        return (f"Port {port} is in use by {named}. Ouroboros can't tell whether it started that program, so it left it "
+                "running. Close it or ask Ouroboros in chat, then start this skill again.")
 
     def refresh_blocker(self, skill_name: str, name: str, expected: Optional[Mapping[str, Any]] = None) -> str:
         """The answer a refresh gives from what this supervisor holds, or "" when it must read settings.
@@ -327,7 +327,7 @@ class CompanionSupervisor:
             if expected is None:
                 return ""
             if runtime is not None:
-                alive = not runtime.retiring and runtime.process.poll() is None
+                alive = not runtime.retiring and runtime.running
                 return "unchanged" if alive and _carries(runtime.descriptor.env, expected) else ""
             if key in self._unreplaced:
                 return ""
@@ -411,7 +411,7 @@ class CompanionSupervisor:
             if owns_baseline:
                 if current is not None and current.retiring:
                     return "retained"
-                running = current is not None and current.process.poll() is None
+                running = current is not None and current.running
                 if (env is not None and (running or key not in self._unreplaced)
                         and [env.get(k) for k in keys] == [baseline.env.get(k) for k in keys]
                 ):
@@ -505,23 +505,18 @@ class CompanionSupervisor:
             return False
 
     def _start_monitor(self, key: str, runtime: CompanionRuntime) -> None:
-        threading.Thread(
-            target=self._monitor_runtime,
-            args=(key, runtime),
-            daemon=True,
-            name=f"companion-monitor-{runtime.descriptor.skill_name}-{runtime.descriptor.name}",
-        ).start()
+        threading.Thread(target=self._monitor_runtime, args=(key, runtime), daemon=True,
+                         name=f"companion-monitor-{runtime.descriptor.skill_name}-{runtime.descriptor.name}").start()
 
     def _retire_failed_start(self, key: str, runtime: CompanionRuntime, reason: str) -> None:
         """Kill a published runtime whose start failed; keep it owned until death.
 
         A process may outlive the kill request. Its exact runtime stays visible to
-        stop, Panic and the launcher snapshot, refuses replacement, and the monitor
-        settles it (Job included) once death is observed.
+        stop and Panic, refuses replacement, and the monitor settles it once death is observed.
         """
         runtime.retiring = reason
         try:
-            kill_process_tree(runtime.process)
+            _force_tree(runtime.process)
         except Exception:
             log.exception("Companion kill after failed start failed: %s", key)
         if not self._finish_stop(key, runtime):
@@ -533,7 +528,6 @@ class CompanionSupervisor:
     def _finish_stop(self, key: str, runtime: CompanionRuntime) -> bool:
         """Publish the stop outcome. A page with no pending exits needs a hint to discover its first."""
         settled = self._settle_runtime(key, runtime)
-        self._write_runtime_snapshot()
         if not settled and is_server_process():
             with self._lock:
                 if runtime.stop_unconfirmed or runtime.death_known or self._runtimes.get(key) is not runtime:
@@ -548,43 +542,30 @@ class CompanionSupervisor:
 
         _notify_health_changed()
 
-    def _release_job(self, runtime: CompanionRuntime) -> None:
-        """Close this runtime's Job exactly once; later readers observe None."""
-        with self._lock:
-            job, runtime.job_handle = runtime.job_handle, None
-        if job is not None and (problem := close_job(job)):
-            log.warning("Companion %s/%s Job close: %s", runtime.descriptor.skill_name,
-                        runtime.descriptor.name, problem)
+    @staticmethod
+    def _end_leftovers(runtime: CompanionRuntime) -> None:
+        """After the root's observed death: once its group or Job is measured empty its number is let go; what it left
+        there, and its own server elsewhere, is forced first and seen to end."""
+        proc, deadline = runtime.process, time.monotonic() + 1.0
+        end_measured(runtime.serving, force=True)
+        if not retire_tracked(proc, notify=False) and _tree_remains(proc, wait=1.0):
+            _kill_process_group(proc, deadline=deadline)
+            retire_tracked(proc, deadline=deadline, notify=False)
+        while (left := still_running(runtime.serving)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if left or _tree_remains(proc):
+            log.warning("Companion %s/%s: what its exited root left was asked to end and still runs",
+                        runtime.descriptor.skill_name, runtime.descriptor.name)
 
     def _settle_runtime(self, key: str, runtime: CompanionRuntime) -> bool:
-        """After observed death, release the exact runtime's Job, then its entry."""
+        """After its root's observed death, end what the exact runtime left, then drop its entry."""
         if runtime.process.poll() is None:
             return False
-        self._release_job(runtime)
+        self._end_leftovers(runtime)
         with self._lock:
             if self._runtimes.get(key) is runtime:
                 self._runtimes.pop(key, None)
         return True
-
-    def _start_drainers(self, runtime: CompanionRuntime) -> None:
-        for label, pipe, cap, buf in (
-            ("stdout", runtime.process.stdout, runtime.descriptor.stdout_cap, runtime.stdout),
-            ("stderr", runtime.process.stderr, runtime.descriptor.stderr_cap, runtime.stderr),
-        ):
-            if pipe is None:
-                continue
-            threading.Thread(
-                target=_drain_companion_pipe,
-                args=(
-                    pipe,
-                    cap,
-                    buf,
-                    runtime.overflow,
-                    label,
-                ),
-                daemon=True,
-                name=f"companion-{label}-{runtime.descriptor.skill_name}-{runtime.descriptor.name}",
-            ).start()
 
     def _monitor_runtime(self, key: str, runtime: CompanionRuntime) -> None:
         returncode = runtime.process.wait()
@@ -592,6 +573,12 @@ class CompanionSupervisor:
         # not turn an already observed crash into a clean or intentional exit.
         unexpected = returncode != 0 and not runtime.retiring and not self._panic_requested
         observed_at = utc_now_iso()
+        runtime.lingers = returncode == 0 and not runtime.retiring and _tree_remains(runtime.process, wait=1.0) is True
+        # A stop under way still gives what the root left its grace: it ends that itself and drops the entry after it,
+        # so the server's end or a Panic meanwhile finds the tree here.
+        stopping = bool(runtime.retiring) and not runtime.stop_unconfirmed
+        if not runtime.lingers and not stopping:
+            self._end_leftovers(runtime)  # a crash's leftovers would hold the port of the start that replaces it
         descriptor = runtime.descriptor
         restart_times = None
         terminal = False
@@ -609,15 +596,12 @@ class CompanionSupervisor:
                     if not exhausted and key not in self._unreplaced:
                         restart_times = [*history, now]
                 terminal = restart_times is None
-            if current is runtime and not terminal:
+            if current is runtime and not (terminal or runtime.lingers or stopping):
                 self._runtimes.pop(key)
         if terminal:
             if exhausted:
                 log.warning("companion %s exceeded restart limit", key)
             self._record_failure(key, runtime, returncode, observed_at, exhausted=exhausted)
-        # Death is observed: the dead runtime's Job closes before any replacement.
-        self._release_job(runtime)
-        self._write_runtime_snapshot()
         if runtime.stop_unconfirmed and key in self._unreplaced and self._last_descriptors.get(key) is descriptor:
             self._notify_health_changed()  # pending exit became pending replacement
         if restart_times is not None:
@@ -650,6 +634,10 @@ class CompanionSupervisor:
                                       observed_at=observed_at)
             except Exception:
                 log.debug("Failed to journal a companion exit", exc_info=True)
+        while runtime.lingers:  # once the work it left behind ends too, this was an ordinary clean exit
+            time.sleep(_LINGER_LOOK_SEC)
+            if self._runtimes.get(key) is not runtime or _tree_remains(runtime.process) is False:
+                runtime.lingers = not self._settle_runtime(key, runtime)
 
     def _record_failure(self, key: str, runtime: CompanionRuntime, returncode: int, observed_at: str,
                         *, exhausted: bool = False, restart_attempted_at: str = "") -> None:
@@ -669,6 +657,8 @@ class CompanionSupervisor:
                                        and self._last_descriptors.get(key) is descriptor),
             )
             args = (self.data_dir, descriptor.skill_name, descriptor.name)
+            taken = (self._port_refusal(port, died=True) for port in descriptor.ports if port)
+            facts["cause"] = next(filter(None, taken), "")
             if exhausted or restart_attempted_at:
                 record_companion_restart_exhausted(*args, **facts, restart_failed=bool(restart_attempted_at),
                                                    restart_attempted_at=restart_attempted_at)
@@ -691,7 +681,7 @@ class CompanionSupervisor:
             runtime = self._runtimes.get(key)
             if runtime is None:
                 return
-            if runtime.process.poll() is None:  # a stop intent; a death found here stays its monitor's to tell
+            if runtime.running:  # a stop intent; a death found here stays its monitor's to tell
                 runtime.retiring = runtime.retiring or "stop requested"
         try:
             self._terminate_runtime(runtime, timeout_sec=timeout_sec)
@@ -710,49 +700,62 @@ class CompanionSupervisor:
                 self.stop(skill_name, str(runtime.get("name") or ""), timeout_sec=timeout_sec)
 
     def stop_all(self, timeout_sec: float = 5.0) -> None:
+        """Every companion at once: the server's end waits for the slowest one's grace, never for their sum."""
         with self._lock:
             self._last_descriptors.clear()
             self._unreplaced.clear()
-        for runtime in list(self.snapshot().values()):
-            self.stop(str(runtime["skill_name"]), str(runtime["name"]), timeout_sec=timeout_sec)
+        stops = [threading.Thread(target=self.stop, args=(str(row["skill_name"]), str(row["name"]), timeout_sec), daemon=True)
+                 for row in self.snapshot().values()]
+        for stop in stops:
+            stop.start()
+        for stop in stops:
+            stop.join()
 
     def panic_kill_all(self, *, request_only: bool = False) -> list[dict[str, Any]] | None:
         self._panic_requested = True
         self._last_descriptors.clear()
         self._unreplaced.clear()
         if request_only:
-            return [request_process_tree_kill(runtime.process, job_handle=runtime.job_handle)
-                    for runtime in self._runtimes.copy().values()]
+            runtimes = self._runtimes.copy().values()
+            receipts = [request_process_tree_kill(runtime.process) for runtime in runtimes]
+            end_measured({pid: birth for runtime in runtimes for pid, birth in runtime.serving.items()}, force=True)
+            return receipts
         with self._lock:
             runtimes = list(self._runtimes.values())
             self._runtimes.clear()
         for runtime in runtimes:
-            try:
-                with self._lock:  # a settling monitor cannot close the Job mid-use
-                    if runtime.job_handle is not None:
-                        terminate_job(runtime.job_handle)
-                kill_process_tree(runtime.process)
-                for port in runtime.descriptor.ports:
-                    kill_process_on_port(port)
-            finally:
-                self._release_job(runtime)
-        self._write_runtime_snapshot()
+            _force_tree(runtime.process)
+            end_measured(runtime.serving, force=True)
 
     def _terminate_runtime(self, runtime: CompanionRuntime, *, timeout_sec: float) -> None:
-        """Request termination; the Job stays owned until stop observes death."""
-        proc = runtime.process
-        if proc.poll() is None:
-            with self._lock:  # a settling monitor cannot close the Job mid-use
-                job = runtime.job_handle
-                if job is not None:
-                    terminate_job(job)
-            if job is None:
-                terminate_process_tree(proc)
-            if not _await_exit(proc, max(0.1, timeout_sec)):
-                kill_process_tree(proc)
-                _await_exit(proc, 1.0)  # observe the forced death instead of assuming it
-        for port in runtime.descriptor.ports:
-            kill_process_on_port(port)
+        """Ask the root and all it started to end within one grace. A root that stays is forced with all under it; what
+        outlives it is forced as the runtime settles (``_end_leftovers``), so a child still finishing keeps that grace.
+        What it had set apart in a session of its own is left running, except what serves a port it declared: that is
+        the helper's own server, wherever it put it, and would keep the port from its next start."""
+        proc, apart = runtime.process, set_apart(runtime.process)
+        runtime.serving.update({pid: apart.pop(pid) for port in filter(None, runtime.descriptor.ports) if apart
+                                for pid in port_listeners(port, apart) if pid in apart})
+        deadline = time.monotonic() + max(0.1, timeout_sec)  # only now: naming a listener can take seconds of its own
+        (_force_tree if IS_WINDOWS else terminate_process_tree)(proc)  # a Windows Job has no gentler request
+        end_measured(runtime.serving)
+        if not _await_exit(proc, deadline):
+            _force_tree(proc)
+            _await_exit(proc, time.monotonic() + 1.0)  # observe the forced death instead of assuming it
+        while time.monotonic() < deadline and (_tree_remains(proc) or still_running(runtime.serving)):
+            time.sleep(0.25)
+        if left := still_running(apart):
+            self._left_apart.setdefault(runtime.descriptor.skill_name, {}).update(left)
+            log.warning("Companion %s/%s ended; processes it had set apart from itself were left running: %s",
+                        runtime.descriptor.skill_name, runtime.descriptor.name, self.left_running(runtime.descriptor.skill_name))
+
+    def left_running(self, skill_name: str) -> Dict[str, str]:
+        """PID and program of what the skill's helpers had set apart and a stop left running, while it still runs."""
+        left = self._left_apart.get(skill_name, {})
+        seen = left.copy()
+        live = still_running(seen)
+        for pid in seen.keys() - live.keys():
+            left.pop(pid, None)  # an ended one is not asked about again
+        return {str(pid): process_name(pid) for pid in live}
 
     def companion_ownership(self, skill_name: str, names: Iterable[str]) -> tuple[List[str], Dict[str, str]]:
         """Missing registrations and retained reasons, from this skill's entries without polling processes: one
@@ -836,10 +839,7 @@ class CompanionSupervisor:
 
     def snapshot(self) -> Dict[str, Dict[str, Any]]:
         with self._lock:
-            return {
-                key: self._runtime_snapshot(rt)
-                for key, rt in self._runtimes.items()
-            }
+            return {key: self._runtime_snapshot(rt) for key, rt in self._runtimes.items()}
 
     @staticmethod
     def _runtime_snapshot(rt: CompanionRuntime) -> Dict[str, Any]:
@@ -855,18 +855,23 @@ class CompanionSupervisor:
             "updated_at": utc_now_iso(),
         }
 
-    def _write_runtime_snapshot(self) -> None:
-        try:
-            atomic_write_json(self.data_dir / "state" / "extension_companions.json", self.snapshot())
-        except Exception:
-            log.debug("Failed to persist companion runtime snapshot", exc_info=True)
-
 
 def init_global_supervisor(data_dir: pathlib.Path) -> CompanionSupervisor:
     global _GLOBAL_SUPERVISOR
+    from ouroboros.process_custody import stop_recorded_companions
+
     init_server_process_pid()
-    _GLOBAL_SUPERVISOR = CompanionSupervisor(data_dir)
-    return _GLOBAL_SUPERVISOR
+    supervisor = _GLOBAL_SUPERVISOR = CompanionSupervisor(data_dir)
+    snapshot = supervisor.data_dir / "state" / "extension_companions.json"
+    try:  # an older launcher, in memory until the app itself restarts, still kills by the numbers and ports of this file
+        snapshot.unlink(missing_ok=True)
+    except OSError as exc:
+        log.warning("%s of an older release stays (%s): until the app itself restarts, closing it can end processes that "
+                    "took over the numbers and ports written there", snapshot, exc)
+    supervisor.earlier = threading.Thread(target=stop_recorded_companions, args=(supervisor.data_dir, log), daemon=True,
+                                          kwargs={"earlier": True}, name="companions-earlier")
+    supervisor.earlier.start()
+    return supervisor
 
 
 def get_global_supervisor() -> Optional[CompanionSupervisor]:
@@ -874,9 +879,7 @@ def get_global_supervisor() -> Optional[CompanionSupervisor]:
 
 
 def snapshot_processes() -> Dict[str, Dict[str, Any]]:
-    if _GLOBAL_SUPERVISOR is None:
-        return {}
-    return _GLOBAL_SUPERVISOR.snapshot()
+    return _GLOBAL_SUPERVISOR.snapshot() if _GLOBAL_SUPERVISOR is not None else {}
 
 
 def panic_kill_all(*, request_only: bool = False) -> list[dict[str, Any]] | None:
@@ -885,10 +888,8 @@ def panic_kill_all(*, request_only: bool = False) -> list[dict[str, Any]] | None
     return [] if request_only else None
 
 
-__all__ = [
-    "CompanionDescriptor", "CompanionSupervisor", "init_global_supervisor",
-    "init_server_process_pid", "is_server_process", "panic_kill_all", "snapshot_processes",
-]
+__all__ = ["CompanionDescriptor", "CompanionSupervisor", "init_global_supervisor", "init_server_process_pid",
+           "is_server_process", "panic_kill_all", "snapshot_processes"]
 
 
 def companion_launch_scope(api, bundle, build_env, repo_path):

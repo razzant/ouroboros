@@ -353,7 +353,7 @@ def _request_deep_self_review(ctx: ToolContext, reason: str, reviewer: str = "")
     else:
         unavailable, identity = deep_review_route()
     if unavailable:
-        return deep_review_unavailable_text(unavailable)
+        return publish_no_effect(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=deep_review_unavailable_text(unavailable)))
     # A consciousness turn names itself: the review root then goes through the ONE
     # admission door and its spend stays inside the consciousness allowance.
     ctx.pending_events.append({"type": "deep_self_review_request", "reason": reason, "reviewer": reviewer,
@@ -1037,7 +1037,7 @@ def _toggle_evolution(ctx: ToolContext, enabled: bool, objective: str = "") -> s
         except Exception:
             block = ""
         if block:
-            return block
+            return publish_no_effect(ctx, ToolResult(status="blocked", code="LIGHT_MODE_BLOCKED", text=block))
     from ouroboros.consciousness_authority import consciousness_origin_metadata
 
     ctx.pending_events.append({
@@ -1312,9 +1312,9 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         ctx.route_choice = route_choice.explicit("switch_model")  # the mind's own route: Settings no longer move it
         # On a server engine its sends carry the role this switch was judged in (``tactical_switch_refusal``: the
         # primary's), never a held fallback's: the next rebind takes it (``loop_routes``); no return is requested.
-        from ouroboros.provider_models import claudexor_engine
+        from ouroboros.provider_models import provider_for_model
         judged = str(route_rec.get("role") or "") if isinstance(route_rec, dict) else ""
-        ctx._switch_role = judged if judged and claudexor_engine(model, use_local=use_local) else None
+        ctx._switch_role = judged if judged and provider_for_model(model, use_local=use_local) == "claudexor" else None
         changes.append(f"model={local_lane_label(model, use_local)}")
     elif route_options is not None:
         ro_note, ro_err = commit_route_options(ctx, **ro_kw)

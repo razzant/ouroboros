@@ -18,10 +18,9 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import artifacts, mcp_result_images, mcp_task_session
-from tests.test_batch4_producer_custody import _registry
-from tests.test_invocation_ownership import claims, owner, run
+from tests._invocation_harness import _registry, claims, owner, run
+from tests._mcp_task_harness import _private_mcp, alive, rows, session_of, wire  # noqa: F401  (autouse fixture)
 from tests.test_mcp_result_images import PNG, Recorder, _batch, _items, _no_base64_text, _pixels
-from tests.test_mcp_task_session import _private_mcp, alive, rows, session_of, wire  # noqa: F401  (autouse fixture)
 
 
 MODEL = "openrouter::fixture/vision"

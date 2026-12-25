@@ -1137,7 +1137,7 @@ class ToolRegistry:
                 except (OwnerPauseRefused, ModelWaitInterrupted, UsageAccountingError):
                     raise
                 except TypeError as e:
-                    return f"⚠️ TOOL_ERROR ({name}): {e}", None
+                    return f"⚠️ TOOL_ERROR ({name}): {str(e) or type(e).__name__}", None
                 except Exception as e:
                     from ouroboros.body_candidate import CandidateRefused
                     from ouroboros.store import StoreError
@@ -1146,7 +1146,7 @@ class ToolRegistry:
                         raise  # the invocation owner retains its actual entry phase
                     if isinstance(e, CandidateRefused):  # e.g. a process inside the candidate without its isolation
                         return ToolResult(status="blocked", code=e.code, text=f"⚠️ {e.code}: {e.text}"), None
-                    return f"⚠️ TOOL_ERROR ({name}): {e}", None
+                    return f"⚠️ TOOL_ERROR ({name}): {str(e) or type(e).__name__}", None
         finally:
             if observed_skill is not None:
                 from ouroboros.skill_repair_admission import advance_repair_expected_hash
@@ -1325,7 +1325,8 @@ class ToolRegistry:
         # Act/Observe, В21=A) can only NARROW the install mode: every light gate below
         # (repo mutation, protected writes, start_service, the shell write block) reads
         # the stricter of the two through this one local; get_runtime_mode() is unchanged.
-        from ouroboros.consciousness_authority import effective_runtime_mode as _effective_runtime_mode
+        from ouroboros.consciousness_authority import (effective_runtime_mode as _effective_runtime_mode,
+                                                       task_mode_capped_light as _task_mode_capped_light)
         _runtime_mode = _effective_runtime_mode(_runtime_mode, getattr(self._ctx, "task_metadata", None))
         if is_mcp:  # the exact catalog lookup precedes the paid safety check; types wait for the tool the manager sends
             return self._mcp_name_miss(name) or extension_dispatch._dispatch_mcp_tool_result(
@@ -1378,7 +1379,9 @@ class ToolRegistry:
                     "for scratch. Skill payload edits remain allowed only through "
                     "root=skill_payload with bucket and skill_name "
                     "(data/skills/<bucket>/<skill>/) or skill_repair constraints. "
-                    "Switch to advanced/pro only for reviewed Ouroboros self-modification."
+                    + ("This work's level holds it to light in every installation mode; a change of Ouroboros itself "
+                       "is started from your human's conversation." if _task_mode_capped_light(getattr(self._ctx, "task_metadata", None))
+                       else "Switch to advanced/pro only for reviewed Ouroboros self-modification.")
                 ),
             )
         if name in tool_resolution._ROOT_ARG_REPO_WRITE_TOOLS:
@@ -1389,6 +1392,11 @@ class ToolRegistry:
                 _runtime_mode, acting=acting_subagent, grant=acting_protected_grant)
             if protected_matches and not allow_protected:
                 first = protected_matches[0]
+                if acting_subagent and protected_write_admitted(_runtime_mode, acting=False, grant=False):  # the grant is missing, not the mode
+                    return ToolResult(status="blocked", code="CORE_PROTECTION_BLOCKED", text=(
+                        f"⚠️ CORE_PROTECTION_BLOCKED: {first.path} is a protected path, and this helper has no grant for it. "
+                        "Its parent gives one at the start (schedule_subagent protected_paths_grant=true); the change can also "
+                        "go back as a proposal."))
                 return _protected_write_block_result(
                     path=first.path,
                     runtime_mode=_runtime_mode,

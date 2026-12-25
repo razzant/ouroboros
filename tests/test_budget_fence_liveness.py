@@ -1,7 +1,6 @@
 """Money admission rechecks the current dispatch file and keeps ordinary lock contention cancellable."""
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
 import pathlib
@@ -111,8 +110,8 @@ def reservation_race(tmp_path, monkeypatch, request):
     return held, acquisitions, request.param
 
 
-@pytest.mark.parametrize(("provider_fails", "asynchronous"), [(False, False), (True, True)])
-def test_reservation_race_keeps_one_physical_send(tmp_path, monkeypatch, reservation_race, asynchronous, provider_fails):
+@pytest.mark.parametrize("provider_fails", [False, True])
+def test_reservation_race_keeps_one_physical_send(tmp_path, monkeypatch, reservation_race, provider_fails):
     held, _, revoke_on = reservation_race
     waits, prepared, sent = [], [], []
 
@@ -130,17 +129,11 @@ def test_reservation_race_keeps_one_physical_send(tmp_path, monkeypatch, reserva
             raise TimeoutError("provider already received the call")
         return {"usage": {"cost": 0.02}}
 
-    async def send_async():
-        return send()
-
     monkeypatch.setattr(queue_observation, "_sleep", publish)
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id=CHILD, root_task_id=ROOT)), ua.physical_attempt_limit(1):
         request = ua.AttemptRequest(model="m", provider="p", task_id=CHILD)
         with pytest.raises(TimeoutError) if provider_fails else contextlib.nullcontext():
-            if asynchronous:
-                asyncio.run(ua.execute_physical_attempt_async(request, send_async, before_dispatch=lambda r: prepared.append(r.attempt_id)))
-            else:
-                ua.execute_physical_attempt(request, send, before_dispatch=lambda r: prepared.append(r.attempt_id))
+            ua.execute_physical_attempt(request, send, before_dispatch=lambda r: prepared.append(r.attempt_id))
         assert ua._PHYSICAL_LIMIT.get().used == 1
     rows = ua.read_usage_records(tmp_path)
     assert len(waits) == len(prepared) == len(sent) == len(rows) == 1
