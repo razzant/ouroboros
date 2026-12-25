@@ -1,10 +1,10 @@
 """Both emitted desktop APIs share one bounded browser handoff, never a save."""
 
-import ast
 import inspect
 
 import pytest
 
+from tests._desktop_bridge import native_file_api
 from tests.test_onboarding_host import _install_fake_webview
 
 
@@ -31,14 +31,9 @@ def test_setup_and_main_bridge_share_the_bounded_external_opener(monkeypatch, se
         {}, 1, open_external_url=launcher._open_external_url,
     )
     # Evaluate the actual main-window API class without launching a server/UI.
-    source = inspect.getsource(launcher.main)
-    node = next(node for node in ast.walk(ast.parse(source))
-                if isinstance(node, ast.ClassDef) and node.name == "MainApi")
-    namespace = {"_open_external_url": launcher._open_external_url, "DesktopApi": launcher.DesktopApi,
-                 "_shell_facts": launcher._shell_facts, "background": None}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), "MainApi", "exec"), namespace)
-    assert "open_external_url=_open_external_url" in source
-    for api in (created["js_api"], namespace["MainApi"]()):
+    main, _digest = native_file_api(1, _open_external_url=launcher._open_external_url)
+    assert "open_external_url=_open_external_url" in inspect.getsource(launcher.main)
+    for api in (created["js_api"], main):
         for url in ("https://example.test/signin", "http://example.test/", "mailto:owner@example.test"):
             answer = api.open_external_url(url)
             assert answer["ok"] is (settled is True or settled is None)
@@ -65,25 +60,13 @@ def test_external_opener_returns_thread_start_failure(monkeypatch):
     }
 
 
-def test_main_bridge_request_attention_delegates_to_the_background_policy(monkeypatch):
+def test_main_bridge_request_attention_delegates_to_the_background_policy():
     """The bridge only forwards: the window-or-banner choice belongs to launcher_background
     (a window hidden on purpose is never raised). `notify_owner` is the same method under the
     name newer pages feature-detect to send the alert text; older launchers lack it."""
-    import launcher
-
-    source = inspect.getsource(launcher.main)
-    node = next(node for node in ast.walk(ast.parse(source))
-                if isinstance(node, ast.ClassDef) and node.name == "MainApi")
     seen = []
-    namespace = {
-        "_open_external_url": launcher._open_external_url,
-        "DesktopApi": launcher.DesktopApi,  # the alert half lives in launcher_background
-        "_shell_facts": launcher._shell_facts,
-        "background": type("Background", (), {
-            "attention": lambda self, *args: seen.append(args) or {"ok": True}})(),
-    }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), "MainApi", "exec"), namespace)
-    api = namespace["MainApi"]()
+    api, _digest = native_file_api(1, background=type("Background", (), {
+        "attention": lambda self, *args: seen.append(args) or {"ok": True}})())
     assert api.request_attention(False) == {"ok": True}  # an older page: sound only
     assert api.notify_owner(1, "Task finished", None) == {"ok": True}
     assert api.notify_owner(True, "Task finished", "", False) == {"ok": True}  # a page with its own banner asks first

@@ -1,6 +1,6 @@
 # 3. Web UI Pages & Buttons
 
-I serve one page to the app, browsers, Telegram and phones; the server decides what is true.
+My human sees and steers me on one web page, in the desktop app, browsers, Docker, Telegram and on phones: Main, Projects, Circles, Files, Widgets, Extensions, Dashboard (logs, costs) and Settings. It has no build step. What it shows, the host decides: where a message belongs, how a work ended and whether it still runs.
 
 ```
 web/modules/ — the browser modules by what they do; my tool `query_code` gives the complete list (`module_map`). Chat: §3.1. Settings: §3.2. General words: §10.
@@ -69,7 +69,7 @@ First start (§2)
 Shared
   page_header.js, ui_interactions.js, scroll_fade.js, utils.js — headers and tabs, dialogs and menus, the fade at an edge, small helpers ("Navigation and shared UI contracts")
   i18n.js, i18n_keys.js, i18n_phrases.js, i18n_locale.js, settings_language.js — translating the interface and nothing else: no messages, logs, code or names
-  layout.js, layers.js, host_telegram.js, keyboard_viewport.js, drawer_drag.js — wide or narrow; what lies over a page and how Escape, Back or a close control dismisses it; Telegram's header, Back button and safe areas; a room above the on-screen keyboard; the drawer that follows a finger
+  layout.js, layers.js, host_telegram.js, telegram_reopen.js, keyboard_viewport.js, drawer_drag.js — wide or narrow; what lies over a page and how Escape, Back or a close control dismisses it; Telegram's header, Back button and safe areas; a Telegram window that a restart left without its address; a room above the on-screen keyboard; the drawer that follows a finger
   shell_motion.js, motion.js, room_retire.js, page_places.js — the motion between places; when a motion has ended and whether my human asked for less; a room that was left, kept whole but inactive; the scroll positions of what is hidden
   page_icons.js, fluent_glyphs.js, segment_fill.js, ui_hint.js, toast.js — icons as SVG on a field of 20×20 and their paths from the Iconify `fluent` set; the fill that slides to the chosen option of a row; floating hints; short notices
   api_client.js, ui_primitives.js, skill_card_renderer.js, skill_presentation.js, skill_sign_in.js — the calls to my server; safe form fields, escaping, tones and statuses; the cards of skills, their words, signing in to the services they declare

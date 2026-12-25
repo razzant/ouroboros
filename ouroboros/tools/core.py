@@ -614,19 +614,15 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("read_file", {
             "name": "read_file",
             "description": (
-                "Read a UTF-8 text file from a declared resource root (use max_lines/start_line for large files). "
+                "Read a UTF-8 text file from a declared resource root. "
                 "The result header shows root:path and 'lines X\u2013Y of Z'; each displayed source line has a cat -n style number and tab. "
-                "Line numbers are display guides, not file content: exclude them when copying edit context. "
-                "Prefer this over cat/head/sed-as-reader in run_command; to locate code first use query_code "
-                "(symbols/definitions/callers) or search_code (text/regex), then read_file the hit."
+                "Line numbers are display guides, not file content: exclude them when copying edit context."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_DESCRIPTION},
-                "max_lines": {"type": "integer", "default": 2000,
-                              "description": "Maximum number of lines to return (default 2000)."},
-                "start_line": {"type": "integer", "default": 1,
-                               "description": "1-indexed line to start reading from (default 1 = beginning)."},
+                "max_lines": {"type": "integer", "default": 2000, "description": "Default 2000."},
+                "start_line": {"type": "integer", "default": 1, "description": "1-indexed first line."},
                 "start_char": {"type": "integer", "default": 0,
                                "description": "Source-character cursor: skip this many characters (Unicode code points) "
                                               "of the selected source window before adding display line numbers. Use it "
@@ -635,8 +631,7 @@ def get_tools() -> List[ToolEntry]:
                 "max_chars": {"type": "integer", "minimum": 1,
                               "description": "Exact source-character budget for THIS view of the selected window, counted "
                                              "after start_char; display line numbers are not counted. Choose the piece instead "
-                                             "of having the result cut from outside; the header names the next start_char. "
-                                             "Omit for the whole window."},
+                                             "of having the result cut from outside. Omit for the whole window."},
                 "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
             }, "required": ["path"]},
@@ -650,7 +645,7 @@ def get_tools() -> List[ToolEntry]:
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_REF},
                 "max_entries": {"type": "integer", "default": 500},
                 "depth": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1, "description": "Tree levels; depth=1 with no include preserves the ordinary one-directory listing."},
-                "include": {"type": "string", "description": "Optional basename glob, including braces such as *.{py,js}; directories are traversed but not returned as matches."},
+                "include": {"type": "string", "description": "Basename glob, including braces such as *.{py,js}; directories are traversed but not returned as matches."},
                 "max_scan": {"type": "integer", "minimum": 1, "maximum": 20000, "default": 2000, "description": "Opt-in tree's examined-entry bound, not just match count; one additional lookahead detects a cut directory. Packed checkpoints are omitted with a direct listing recipe."},
                 "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
@@ -661,9 +656,8 @@ def get_tools() -> List[ToolEntry]:
             "description": (
                 "Create, overwrite or append UTF-8 files using path+content or files=[...]. "
                 "Canonical output uses root=artifact_store, created lazily. "
-                "On repo roots an overwrite returns a diff to check, and invalid Python/JSON needs force=true. "
-                "Use mode='append' for chunks. Before replacing a person's own bytes every file tool keeps them, unless Git has them; "
-                "the result names the copy."
+                "On repo roots an overwrite returns a diff to check. Before replacing a person's own bytes every file tool "
+                "keeps them, unless Git has them; the result names the copy."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -674,14 +668,8 @@ def get_tools() -> List[ToolEntry]:
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_REF},
                 "mode": {"type": "string", "enum": ["overwrite", "append"], "default": "overwrite"},
                 "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller) or, on repo roots, invalid Python/JSON."},
-                "bucket": {
-                    "type": "string",
-                    "description": "Skill payload bucket — set ONLY when root=skill_payload (skill authoring); leave empty for normal file edits.",
-                },
-                "skill_name": {
-                    "type": "string",
-                    "description": "Skill slug — set ONLY when root=skill_payload; leave empty otherwise.",
-                },
+                "bucket": {"type": "string", "description": "Set only for root=skill_payload."},
+                "skill_name": {"type": "string", "description": "Set only for root=skill_payload."},
             }, "required": []},
         }, _write_file, is_code_tool=True),
         ToolEntry("edit_text", {
@@ -700,8 +688,8 @@ def get_tools() -> List[ToolEntry]:
                           "properties": {k: dict(v) for k, v in _EDIT_BATCH_ITEM_PROPERTIES.items() if k != "path"},
                           "required": [k for k in _EDIT_BATCH_ITEM_REQUIRED if k != "path"]}},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_REF},
-                "bucket": {"type": "string", "description": "Skill payload bucket — set ONLY when root=skill_payload; leave empty otherwise."},
-                "skill_name": {"type": "string", "description": "Skill slug — set ONLY when root=skill_payload; leave empty otherwise."},
+                "bucket": {"type": "string", "description": "Set only for root=skill_payload."},
+                "skill_name": {"type": "string", "description": "Set only for root=skill_payload."},
                 "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller)."},
             }, "required": ["path"]},
         }, _edit_text, is_code_tool=True),
@@ -767,14 +755,14 @@ def get_tools() -> List[ToolEntry]:
             )
             ),
             "parameters": {"type": "object", "properties": {
-                "query": {"type": "string", "description": "Search pattern (literal or regex)"},
-                "path": {"type": "string", "default": ".", "description": "Subdirectory to search, relative to the selected root"},
+                "query": {"type": "string"},
+                "path": {"type": "string", "default": ".", "description": "Relative to root"},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_REF},
                 "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
-                "regex": {"type": "boolean", "default": False, "description": "Treat query as a regular expression"},
-                "max_results": {"type": "integer", "default": 200, "description": "Maximum number of matches to return (max 200)"},
-                "include": {"type": "string", "default": "", "description": "Basename glob, including brace alternatives (e.g. '*.py', '*.{js,css}'); applies on every backend"},
+                "regex": {"type": "boolean", "default": False},
+                "max_results": {"type": "integer", "default": 200, "description": "At most 200"},
+                "include": {"type": "string", "default": "", "description": "Basename glob, including brace alternatives (e.g. '*.py', '*.{js,css}')"},
             }, "required": ["query"]},
         }, _code_search),
         # A fresh copy per catalog, as the inline literals are.

@@ -125,6 +125,9 @@ def needs_local_model_autostart(settings: dict) -> bool:
         return False
 
 
+_SETTINGS_PATIENCE_SEC = 10.0  # a start holds for its owner only over a file the system does not open for this long
+
+
 def start_settings(reader) -> tuple[dict, str]:
     """The settings a start goes by, and why no work may begin on them (``""``: it may), from one read. What a person
     chose in a document that is there and cannot be read (access, budget, model, rules, sources of messages) is unknown,
@@ -134,7 +137,11 @@ def start_settings(reader) -> tuple[dict, str]:
     from ouroboros.server_liveness import HELD_WORDS
     from ouroboros.settings_integrity import SettingsDocumentUnknown, skill_settings
 
-    for _ in range(2):  # a passing refusal (a scanner, a full table of open files) is asked once more
+    until, cause, looks = time.monotonic() + _SETTINGS_PATIENCE_SEC, None, 0
+    while looks < 2 or isinstance(cause, OSError) and time.monotonic() < until:
+        if isinstance(cause, OSError):  # a passing refusal (a scanner, a volume that wakes) is asked again
+            time.sleep(0.2)
+        looks += 1
         try:
             return skill_settings(reader, strict=True), ""
         except SettingsDocumentUnknown as exc:

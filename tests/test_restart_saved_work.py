@@ -414,7 +414,7 @@ def test_named_running_result_read_gap_never_becomes_cancellation(tmp_path, monk
         if behavior != "once" or not failed_reads:
             assert not queue._queue_lock._is_owned()
             failed_reads.append(site)
-            raise failure_class("fixture: the named running result cannot be read")
+            raise failure_class(*((13, "Permission denied", str(tmp_path / "the-work")) if failure == "os-error" else ("fixture: unread",)))
 
     def read(root, task_id, **kwargs):
         if task_id == "named-running" and site.startswith("result-"):
@@ -461,8 +461,11 @@ def test_named_running_result_read_gap_never_becomes_cancellation(tmp_path, monk
 
     monkeypatch.setattr(rr, "recover_saved_running", recover_with_gap)
     if behavior == "persistent":
-        with pytest.raises(RuntimeError, match="saved task queue could not be restored"):
+        # The start stops, by #5136; its words name the one work and send nobody to put a backup in the whole queue's place.
+        with pytest.raises(RuntimeError, match="saved about one work .named-running. could not be read .*queue is whole") as ended:
             queue.restore_pending_from_snapshot(waiting=waiting, terminalized=terminalized)
+        cause = "Permission denied" if failure == "os-error" else failure_class.__name__  # and no path: /api/health shows these words to anybody
+        assert f"({cause})" in str(ended.value) and str(tmp_path) not in str(ended.value) and "backup" not in str(ended.value)
     else:
         assert queue.restore_pending_from_snapshot(waiting=waiting, terminalized=terminalized,
                                                   stop_requested=stopped) == (1 if behavior == "once" else None)
@@ -540,7 +543,7 @@ def test_named_running_survives_late_result_read_gap(tmp_path, monkeypatch, mode
 
     monkeypatch.setattr(qs, "_restore_retained", late_restore)
     if persistent:
-        with pytest.raises(RuntimeError, match="saved task queue could not be restored"):
+        with pytest.raises(RuntimeError, match=f"saved about one work .{tid}. could not be read"):
             queue.restore_pending_from_snapshot(waiting=lambda *_: True)
         assert faulted == [tid, tid] and path.read_bytes() == before and not workers.PENDING
         assert dr._read_restart_transaction(tmp_path, tx) == receipt and qs.saved_queue_undecided()
@@ -1227,7 +1230,7 @@ def test_a_named_schedule_born_continuation_returns_by_itself(tmp_path, monkeypa
             gap.setattr(schedule_occurrence, "_restore_reading", read_with_gap)
             if failures == 1:
                 return restore(waiting=waiting)
-            with pytest.raises(RuntimeError, match="saved task queue could not be restored"):
+            with pytest.raises(RuntimeError, match="saved about one work .digest. could not be read"):
                 restore(waiting=waiting)
         assert not workers.PENDING and not workers.RUNNING
         assert queue_snapshot.saved_queue_undecided() and queue.QUEUE_SNAPSHOT_PATH.read_bytes() == before

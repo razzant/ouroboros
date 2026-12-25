@@ -1574,7 +1574,7 @@ def _terminal_available() -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    argv = sys.argv[1:] if argv is None else argv
+    console, argv = argv is None, sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
     command = getattr(args, "func", _interactive_command if not argv and _terminal_available() else None)
     if command is None:
@@ -1588,12 +1588,13 @@ def main(argv: list[str] | None = None) -> int:
         if left := getattr(exc, "task_id", "") or (answer.get("status") == "unconfirmed" and answer.get("task_id")):
             print(f"The task may be running. Look before you send it again: ouroboros tasks show {left}\n"
                   f"To stop it: ouroboros tasks cancel {left}", file=sys.stderr)
+        if stopped and console:  # dies of the signal, all said above: a shell ends a loop of commands only then, not at 130
+            sys.excepthook = lambda *_: None
+            raise
         return 130 if stopped else 1 if isinstance(exc, (PatchCLIError, TaskTimeoutCLIError)) else 2
 
 
 if __name__ == "__main__":
-    # ``python -m ouroboros.cli`` (as the app's command runs it) makes this file ``__main__``, a second copy of each
-    # class here; the canonical module's ``main`` catches what its helpers raise (``cli_local_http``, ``cli_peer``).
-    from ouroboros.cli import main as canonical_main
+    from ouroboros.cli import main as canonical_main  # its classes are the ones its helpers raise; this file's are a copy
 
     sys.exit(canonical_main())

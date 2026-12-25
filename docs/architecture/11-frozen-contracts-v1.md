@@ -1,6 +1,6 @@
 # 11. Frozen Contracts v1 (`ouroboros/contracts/`)
 
-Others rely on the shapes I publish, so I only add to them, and a change that would break a reader needs a new version (§11.3). §11.1 lists the shapes and §11.4 the retired names.
+Others rely on the shapes I publish, so I only add to them, and a change that would break a reader needs a new version (§11.3). §11.1 lists the shapes and §11.4 the retired names. `gateway/schema.py` builds `GET /api/contract`; `web/modules/api_types.js` keeps the limits that the page shares.
 
 These contracts are my ABI: their readers do not change together with me, such as an installed skill or a page opened before an update. A renamed field or a new meaning would break them or, worse, let them read something false. So before every change I ask what a reader that does not know about it will do.
 

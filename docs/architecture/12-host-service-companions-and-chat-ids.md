@@ -1,6 +1,6 @@
 # 12. Host Service, Companion Processes, and Chat IDs
 
-Skills reach me through a local server, and every message goes to one chat.
+Skills' own processes (companions) reach me through the Host Service, a second server on this computer alone. A number names the one chat a message goes to: Main, a Project, an outside conversation, a chat between agents or the hidden one.
 
 "Chat-id delivery" below lists the chats and their numbers.
 

@@ -140,7 +140,7 @@ S30_WAKE_WATCH_SEC = 10.0
 #     REFRESHED_NOTICE_MARKER, followed by the refreshed ceiling.
 FORCED_WRAPUP_MARKER = "[BUDGET LIMIT]"
 RESUME_NOTICE_MARKER = "This task continued from its budget pause after"
-REFRESH_SOURCE_LITERAL = "'refreshed to $%.2f'"
+REFRESH_SOURCE_LITERAL = '"refreshed to $%.2f"'
 REFRESHED_NOTICE_MARKER = "planning threshold refreshed to $"
 LITERAL_SOURCES = {
     FORCED_WRAPUP_MARKER: "ouroboros/loop_budget.py",
@@ -187,7 +187,7 @@ def test_w8_literals_still_exist_in_the_tree():
     # Runtime scenarios keep the concrete budget notice; source selects the
     # owner/authority/budget wording through the existing mapping. Pin those choices too.
     source = (REPO_ROOT / "ouroboros/budget_pause.py").read_text(encoding="utf-8")
-    assert 'kind = "Pause" if row.get("reason") == REASON_OWNER else "budget pause"' in source
+    assert 'kind = {REASON_OWNER: "Pause", REASON_SLEEP: "sleep"}.get(row.get("reason"), "budget pause")' in source
     assert 'kind = f"technical pause ({detail})"' in source
     for literal, relpath in LITERAL_SOURCES.items():
         source = (REPO_ROOT / relpath).read_text(encoding="utf-8")

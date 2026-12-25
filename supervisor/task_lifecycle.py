@@ -273,7 +273,7 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
         _prune_cancellation_fences(protected={task_id})
         # Capture the root's task row NOW (for the one cascade summary message):
         # after the sweeps it has left both live maps.
-        root_task_row: Dict[str, Any] = {}
+        root_task_row, queued = {}, False
         running_meta = q.RUNNING.get(task_id)
         if isinstance(running_meta, dict) and isinstance(running_meta.get("task"), dict):
             root_task_row = dict(running_meta["task"])
@@ -283,6 +283,7 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
                  if isinstance(item, dict) and str(item.get("id") or "") == task_id),
                 {},
             )
+            queued = bool(root_task_row)
         if not root_task_row:
             # THE POLTERGEIST SHAPE: the root is already settled (budget hard
             # stop) while its children keep running, so it is in neither live map
@@ -396,7 +397,7 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
             summary_owed = graceful_completion_delivery(q, task_id, root_intent)
             if summary_owed is None:
                 summary_owed = deliver_cascade_summary(
-                    pathlib.Path(q.DRIVE_ROOT), task_id, root_task_row, all_outcomes, intent=root_intent,
+                    pathlib.Path(q.DRIVE_ROOT), task_id, root_task_row, all_outcomes, intent=root_intent, queued=queued,
                     **({"require_chatless_handoff": True} if outcome == SETTLED_NOT_FOUND else {}),
                 ) is not False
         except Exception:

@@ -1,6 +1,6 @@
 # 1.1 Module Directory
 
-What each of my files does. Here: server, app, Git, settings.
+What my files do and which section tells how they work. Here: server, app, Git, settings. The live list: `query_code` (`module_map`).
 
 ```
 web/ — my interface: plain JavaScript modules, no build step (§3)
@@ -177,7 +177,7 @@ ouroboros/server_restart.py — carries out a restart: mine waits for running ta
 ouroboros/recovery_turn_facts.py — writes the message of my one recovery turn after a server fault (§9 "Shutdown doors")
 ouroboros/server_runtime.py — decides whether a provider can serve and the models used by default; sends the socket heartbeat (§2 "Provider defaulting", §7 "The model of a role that nobody chose")
 ouroboros/server_web.py — chooses the interface served at `/`: the builtin one, the folder in `OUROBOROS_UI_DIR` or none (`ServedUI`, DEPLOYMENT)
-ouroboros/server_auth.py — asks everyone from another computer for `OUROBOROS_NETWORK_PASSWORD`, if one is set (`state/network_password.digest`), and linked installations for their key (§4)
+ouroboros/server_auth.py — asks everyone from another computer for `OUROBOROS_NETWORK_PASSWORD`, if one is set, and linked installations for their key (§4)
 ouroboros/browser_boundary.py — refuses requests that a page of another site makes through my human's browser (§4)
 ouroboros/peer_door.py — opens listeners for linked Ouroboros installations, which answer only letters and invitations (§12.1 "Linked Ouroboros")
 ouroboros/starlette_backport.py — gives Starlette 1.6.0, kept for Python 3.10, two security fixes of later versions (DEPLOYMENT)
@@ -462,7 +462,7 @@ ouroboros/remote_recipients.py — keeps my human's consent for what goes to an 
 ouroboros/safety_config.py — resolves how much Safety checks, by which model and which standing rules (§6.1 "Safety and runtime mode")
 ouroboros/search_routes.py — decides from the settings alone which source answers `web_search` (§6.14 "Web access mechanisms")
 ouroboros/search_sources.py — lets a reviewed skill answer `web_search` (`plugin:<skill>`) once my human confirmed it (§6.14 "Web access mechanisms")
-ouroboros/review_run_isolation.py — gives a contributor review its own data folder and money cap; it may use the running engine but not start one (§6.2, DEVELOPMENT)
+ouroboros/review_run_isolation.py — gives a contributor review its own data folder and money cap; it may use the running engine but not start one (§6.4 "Surfaces and money admission", DEVELOPMENT)
 ouroboros/onboarding_wizard.py — builds the setup page from `web/onboarding_template.html` (§2 "Onboarding wizard and completion")
 ouroboros/launcher_onboarding.py — opens the setup page `/onboarding` in the desktop window (§3.2 "Settings and onboarding")
 ouroboros/subscription_install_presets.py — proposes the first agents and reviewers for the accounts setup found, all or nothing (§2 "Install-time agent presets")
