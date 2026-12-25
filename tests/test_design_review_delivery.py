@@ -289,7 +289,7 @@ def test_final_packet_preserves_design_delivery_and_omission_facts(governance_re
     assert "Original interaction rule." not in prompt
     if layer == "body":
         assert "Interaction meaning" not in prompt[:stable_end]
-        assert "were NOT delivered" in prompt[stable_end:]
+        assert "NOT delivered as governance" in prompt[stable_end:]
 
 
 @pytest.mark.parametrize("delivery", ["packet", "retrieving"])
