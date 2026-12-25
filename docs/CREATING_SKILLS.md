@@ -834,6 +834,16 @@ Both lists use the same fields. Unknown keys or an ID repeated anywhere reject t
 - `title` names the server in Extensions (default `id`).
 - `task_session` and `browser_policy` control call lifetime (DEVELOPMENT §12).
   `browser_policy` requires `task_session: true`.
+- On the service host, a skill-declared `task_session` can check immediate
+  Stop before each independent effect. The host supplies the loopback
+  `OUROBOROS_MCP_STEP_STOP` address and `OUROBOROS_MCP_STEP_STOP_TOKEN`.
+  For each check open a connection, send one UTF-8 JSON line
+  `{"action":"step_stop","token":T,"call":C}` and read one line back.
+  `T` is the supplied token; `C` is the current `tools/call` request's
+  `_meta['ouroboros/stepStop']`. Only `{"block":""}` admits the effect.
+  Missing or unreadable authority refuses it. Never reuse another call's
+  answer. This channel is absent in managed work containers. Stop now
+  during a waiting call can close the session; no sent effect is undone.
 
 Once the current bytes are accepted, the skill is on, blocking grants are in place and packages are ready,
 **Connect tools** asks the owner to confirm the declared servers and any other enabled servers that MCP
