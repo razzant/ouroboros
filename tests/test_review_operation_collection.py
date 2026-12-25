@@ -25,11 +25,26 @@ import pytest
 
 from ouroboros import delegate_custody as custody
 from ouroboros import review_operation
+from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.review_execution import ReviewRouteKind
 from ouroboros.review_substrate import ReviewRequest, ReviewSlot, run_review_request
+from ouroboros.store import StoreBusy
 from ouroboros.task_results import write_task_result
 from ouroboros.triad_review import parse_review_findings
+from ouroboros.usage_ledger import UsageLockUnavailable
 from tests._cancel_intents_shared import DeliveryBus
+from tests._kept_session_final import (
+    GONE,
+    KEPT,
+    RUN,
+    STORE,
+    TOKEN,
+    ObservingGateway,
+    _dead_pid,
+    _engine,
+    exited_controller,
+    kept_session_final,
+)
 
 TASK = "collect-root"
 # A live array-contract surface: the collector is the same for every surface that
@@ -37,12 +52,6 @@ TASK = "collect-root"
 SURFACE = "scope_review"
 PASS = json.dumps([{"item": "the reviewed answer", "verdict": "PASS", "severity": "advisory",
                     "reason": "Independent review passes"}])
-
-
-def _dead_pid() -> int:
-    child = subprocess.Popen([sys.executable, "-c", "pass"])
-    child.wait()
-    return child.pid
 
 
 @pytest.fixture
@@ -66,14 +75,14 @@ def _ctx(root):
                            task_metadata={}, pending_events=[], event_queue=queue.Queue())
 
 
-def _collect(run, root, usage_ctx, controller=None):
+def _collect(run, root, usage_ctx, controller=None, **options):
     """Collect the run's one recorded seat purely, from its recorded request, roster row
     and frozen actor row: returns the actor row and its typed collection fact."""
     request = ReviewRequest(**copy.deepcopy(run["request"]))
     roster = copy.deepcopy(run["slot_roster"][0])
     slot = ReviewSlot(**{**roster, "route": ReviewRouteKind(roster["route"])})
     actor, fact = review_operation._collect_pending_row(
-        root, request, slot, copy.deepcopy(run["actors"][0]), usage_ctx, controller)
+        root, request, slot, copy.deepcopy(run["actors"][0]), usage_ctx, controller, **options)
     return dataclasses.asdict(actor), fact
 
 
@@ -92,29 +101,6 @@ def _session_run(slot_id="s", operation_id="op-session", controller=None):
         "actors": [{"slot_id": slot_id, "model": "codex", "status": "error", "operation_id": operation_id,
                     "operation_state": "pending_dispatch", "late_result_pending": True,
                     "usage": {"review_controller": controller or {"pid": _dead_pid(), "session": "gone"}}}]}))
-
-
-class ObservingGateway:
-    """The owned daemon as the collector may see it: reads only."""
-
-    engine_ref = None  # The owned engine carries no remote or work-engine binding.
-
-    def __init__(self, detail, calls):
-        self.detail, self.calls = detail, calls
-
-    def get_run(self, run_id, *, timeout_sec=None):
-        self.calls.append(("get_run", run_id))
-        return self.detail
-
-    def get_run_artifact(self, run_id, path):
-        self.calls.append(("artifact", path))
-        return b""
-
-    def close(self):
-        self.calls.append(("close",))
-
-    def __getattr__(self, name):
-        pytest.fail(f"pure collection called gateway.{name}")
 
 
 def _started(root, *, operation_id="op-session", slot_id="s", run_id="", wire_schema=None, requested_access="", **facts):
@@ -992,6 +978,446 @@ def test_cold_collection_compares_a_family_through_its_submitted_member(tmp_path
     assert usage['observed_attempt'].get('submitted_model', '') == member
     assert usage['resolved_model'] == attempt['observed_model'], 'the raw observation stays the resolved model'
     assert {delta['reason'] for delta in usage['capability_delta']} - {'session_ran_off_pinned_route'} == reasons
+
+
+# --- a Plan seat whose engine is silent: the final this host kept (``review_state_custody.retained_plan_final``) ------
+
+OTHER, EARLY = "/synthetic/other", "The first draft names no rollback step."
+NO_TRANSPORT = {"unknown": "no_transport", "retry": "transient"}
+THREADED = {"_use_thread": True, "_thread_id": "thread-1"}
+REMOTE = {"engine_ref": {"kind": "remote", "connection": "synthetic"}}
+
+
+def _kept_run(root, *, surface="plan_review", access="readonly", row=None, controller=GONE, **facts):
+    """A seat whose author died after this host saw its run finish whole: the frozen row (``row`` changes its facts)
+    beside ``kept_session_final``'s records. Returns the run for ``_collect``, its custody entry and that terminal."""
+    from ouroboros.review_dispatch import review_operation_binding
+
+    run = _session_run(controller=controller)
+    run["request"].update(surface=surface, reconciliation_identity={
+        "subject_hash": "subject", "review_contract": "contract", "roster_hash": "roster", "epoch": "wave-session",
+        "root_task_id": TASK})
+    run["slot_roster"][0]["session_access"] = access if access != "readonly" else ""
+    request, roster = ReviewRequest(**copy.deepcopy(run["request"])), run["slot_roster"][0]
+    slot = ReviewSlot(**{**roster, "route": ReviewRouteKind(roster["route"])})
+    run["actors"][0].update({"pending_invocation_id": TOKEN,
+                             "recovery_binding": review_operation_binding(request, slot, "op-session"), **(row or {})})
+    write_task_result(root, TASK, "running", root_task_id=TASK)
+    return run, *kept_session_final(root, request, slot, "op-session", **facts)
+
+
+def _checkpoint(root, run, entry, kept, earlier, *, final=KEPT):
+    """The pair an earlier read of this run kept: its ``final`` ("" where it could not be read whole) beside what its
+    look for the ``earlier`` answer found. Returns the digest a waiting pass pins."""
+    from ouroboros.review_seat_outcome import delivered_answer, read_session_answer_checkpoint
+    from ouroboros.review_session_custody import _checkpoint_session_answer
+    from tests._terminal_answer_pair import A_PATH, meta
+
+    binding, text = run["actors"][0]["recovery_binding"], earlier.get("text", "")
+    _checkpoint_session_answer(root, entry, binding, kept, final,
+                               delivered_answer(kept["primaryOutput"], final) if final else None, earlier=earlier,
+                               delivered_earlier=delivered_answer(meta(A_PATH, text), text) if text else None)
+    return read_session_answer_checkpoint(root, binding, manifest_only=True)["manifest_sha256"]
+
+
+@pytest.fixture
+def effects(forbid_effects, monkeypatch):
+    """What a pure collection did with a kept final: ``opened`` and ``booked`` name the runs whose retained terminal was
+    read and whose cost was recorded."""
+    from ouroboros import review_seat_outcome
+
+    exited_controller(monkeypatch)
+    seen, real = SimpleNamespace(opened=[], booked=[]), review_seat_outcome.retained_terminal_detail
+    monkeypatch.setattr(review_seat_outcome, "retained_terminal_detail",
+                        lambda *args, **options: (seen.opened.append(args[2]), real(*args, **options))[1])
+    monkeypatch.setattr("ouroboros.usage_accounting.record_subscription_session",
+                        lambda run_id, **_: seen.booked.append(run_id))
+    return seen
+
+
+def _told(caplog):
+    """The reason code of each warning about a run its engine did not give."""
+    return [record.getMessage().rsplit(": ", 1)[-1] for record in caplog.records
+            if record.name == "ouroboros.review_state_custody"]
+
+
+def _outcome(root, kind="response"):
+    """The seat's own durable receipt, as its next reader opens it."""
+    from ouroboros.observability import read_call_payload
+
+    return read_call_payload(root, task_id=TASK, call_id=f"op-session_{kind}")[1]["message"]
+
+
+def _nothing_recorded(root, before, effects):
+    for kind in ("response", "error"):
+        with pytest.raises(FileNotFoundError):
+            _outcome(root, kind)
+    assert custody.custody_rows(root) == before and effects.booked == []
+
+
+def _stays_pending(run, root, before, effects):
+    actor, fact = _collect(run, root, _ctx(root))
+    assert fact == "deferred" and actor["late_result_pending"] and not actor["raw_text"]
+    _nothing_recorded(root, before, effects)
+
+
+@pytest.mark.parametrize(("door", "billed", "early"), [
+    ("opening", True, ""), ("opening", False, EARLY), ("run_read", True, EARLY), ("run_read", False, "")])
+def test_a_silent_engine_gives_way_to_the_whole_final_this_host_kept(tmp_path, effects, monkeypatch, door, billed, early):
+    """The seat is collected from its run's retained terminal: the original words, beside them the earlier answer a
+    checkpoint kept or its named gap, the thread only as the prior one, and that run's one cost, booked here only where
+    no reader had booked it. The next pass reads the seat's own receipt."""
+    from ouroboros.delegate_collection import record_terminal_money
+
+    # One real exited-child witness reaches this reader; the other cases vary custody, not process lifetime.
+    controller = {"pid": _dead_pid(), "session": "exited-child"} if billed and door == "opening" else GONE
+    run, entry, kept = _kept_run(tmp_path, body=THREADED, controller=controller)
+    if billed:
+        assert record_terminal_money(tmp_path, entry, kept)["ledger_recorded"]
+    if early:
+        _checkpoint(tmp_path, run, entry, kept, {"text": early})
+    before, asked = custody.custody_rows(tmp_path), _engine(monkeypatch, door)
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    usage, message = actor["usage"], _outcome(tmp_path)
+    assert (fact, actor["status"], actor["operation_state"], actor["raw_text"]) == ("collected", "ok", "late_settled", KEPT)
+    assert message["session_transcript"] == KEPT
+    earlier = message["earlier_assistant_output"]
+    assert (earlier["text"] == early) if early else (earlier == NO_TRANSPORT)
+    assert usage["collection"] == "attach_only_observation" and "review_thread_id" not in usage
+    assert usage["review_thread_receipt"] == {"prior_thread_id": "thread-1", "run_id": RUN, "status": "unavailable",
+                                              "reason": "no_transport"}
+    added = [row["type"] for row in custody.custody_rows(tmp_path)[len(before):]]
+    assert added == ([] if billed else [custody.LEDGER_RECORDED, custody.SETTLED])
+    assert usage["cost"] == 0.25 and effects.booked == [RUN]
+    assert asked == [("handshake",), *([("get_run", RUN), ("close",)] if door == "run_read" else [])]
+    seen = len(asked)
+    again, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    assert (fact, again["raw_text"], again["usage"]["cost"]) == ("collected", KEPT, 0.25)
+    assert len(asked) == seen and effects.booked == [RUN]
+    assert len(custody.custody_rows(tmp_path)) == len(before) + len(added)
+
+
+@pytest.mark.parametrize("owed", ["earlier", "final"])
+def test_a_read_a_waiting_author_still_owes_does_not_hold_the_kept_final(tmp_path, effects, monkeypatch, owed):
+    """A waiting pass owes one read of a pinned checkpoint's pair and sees its START only as a projection. With the
+    engine silent nothing is asked: the START as it was sent proves the seat and names its thread, the kept final is
+    collected whole, and what the checkpoint recorded of the earlier answer stays, without the final's old gap."""
+    run, entry, kept = _kept_run(tmp_path, body=THREADED)
+    digest = (_checkpoint(tmp_path, run, entry, kept, NO_TRANSPORT) if owed == "earlier" else _checkpoint(
+        tmp_path, run, entry, kept, {"text": EARLY, "official_final_unavailable": "daemon_unreachable: no answer",
+                                     "official_final_retry": "transient"}, final=""))
+    asked = _engine(monkeypatch)
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path), wait={f"{owed}_owed": [digest, RUN, TOKEN]})
+    assert (fact, actor["raw_text"]) == ("collected", KEPT) and asked == [("handshake",)]
+    assert actor["usage"]["review_thread_receipt"]["prior_thread_id"] == "thread-1"
+    earlier = _outcome(tmp_path)["earlier_assistant_output"]
+    if owed == "earlier":
+        assert earlier == NO_TRANSPORT
+    else:
+        assert earlier["text"] == EARLY and not [key for key in earlier if key.startswith("official_final_")]
+
+
+def test_a_writable_seat_is_collected_through_the_one_checking_copy_its_records_name(tmp_path, effects, monkeypatch):
+    """A real Plan seat runs on a thread and its START still names that copy; its evidence is taken by the ordinary
+    terminal hook, under the seat's own lock."""
+    run, _entry, _kept = _kept_run(tmp_path, access="workspace_write", body=THREADED)
+    captured = []
+    monkeypatch.setattr("ouroboros.review_checking.terminal_seat_evidence", lambda _root, task_id, operation_id, detail, **_: (
+        captured.append((task_id, operation_id, detail["summary"]["runId"])), {"status": "retained"})[1])
+    _engine(monkeypatch)
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    assert (fact, actor["raw_text"], actor["usage"]["applied_access"]) == ("collected", KEPT, "workspace_write")
+    assert captured == [(TASK, "op-session", RUN)] and actor["usage"]["checking_evidence"] == {"status": "retained"}
+
+
+@pytest.mark.parametrize("recorded", ["absent", "unverifiable", "this_process"])
+def test_only_an_author_proven_dead_opens_the_kept_final(tmp_path, effects, monkeypatch, caplog, recorded):
+    """A row that names no controller, one nothing can verify and one of this very process may each have a worker still."""
+    monkeypatch.setattr("ouroboros.process_custody.current_custody_session_id", lambda: "own-session")
+    controller, state = {"absent": (None, "unknown"), "unverifiable": ({"session": "gone"}, "unknown"),
+                         "this_process": (review_operation.controller_identity(), "local")}[recorded]
+    assert review_operation.controller_state(controller) == state
+    run, _entry, _kept = _kept_run(tmp_path, row={"usage": {"review_controller": controller}})
+    _engine(monkeypatch)
+    _stays_pending(run, tmp_path, custody.custody_rows(tmp_path), effects)
+    assert _told(caplog) == ["controller_not_proven_dead"] and effects.opened == []
+
+
+@pytest.mark.parametrize(("recorded", "reason", "opened"), [
+    ({"row": {"recovery_binding": {}}}, "run_not_bound", False),
+    ({"row": {"pending_invocation_id": ""}}, "run_not_bound", False),
+    ({"row": {"delegated_run_id": "run-other"}}, "run_not_bound", False),
+    ({"started": {"review_slot_id": "t"}}, "run_not_bound", False),
+    ({"started": {"review_slot_id": ""}}, "run_not_bound", False),
+    ({"started": {"root_task_id": ""}}, "run_not_bound", False),
+    ({"start": REMOTE, "started": REMOTE}, "engine_not_local", False),
+    ({"started": {"source": "delegated_subagent"}}, "run_not_review_owned", False),
+    ({"store": ""}, "store_not_proven", False),
+    ({"start": {"handshake_store_id": "other-store"}}, "store_not_proven", False),
+    ({"shape": {"access": "full"}}, "access_not_proven", False),
+    ({"body": {"access": "full", "mode": "agent"}}, "access_not_proven", False),
+    ({"access": "workspace_write", "started": {"execution_root": OTHER}}, "checking_copy_not_proven", False),
+    ({"access": "workspace_write", "start": {"execution_root": OTHER}}, "checking_copy_not_proven", False),
+    ({"access": "workspace_write", "started": {"target_root": OTHER}}, "checking_copy_not_proven", False),
+    ({"access": "workspace_write", "start": {"target_root": OTHER}}, "checking_copy_not_proven", False),
+    ({"access": "workspace_write", "body": {"execution": {"isolation": "live", "delegated": True, "workspaceRoot": OTHER}}},
+     "checking_copy_not_proven", False),
+    ({"access": "workspace_write", "body": {"scope": {"kind": "project", "root": OTHER}}}, "checking_copy_not_proven", False),
+    ({"observed": False}, "run_unfinished", False),
+    ({"summary": {"state": "failed"}}, "run_failed", False),
+    ({"summary": {"runId": None}}, "terminal_source_foreign", True),
+    ({"summary": {"contentWithheld": "stop"}}, "final_withheld", True),
+    ({"summary": {"effectiveAccess": None}}, "access_not_proven", True),
+    ({"summary": {"effectiveAccess": "full"}}, "access_not_proven", True),
+    ({"primary": {"truncated": True}}, "final_not_whole", True),
+    ({"primary": {"truncated": None}}, "final_not_whole", True),
+    ({"primary": {"text": ""}}, "final_not_whole", True),
+])
+def test_a_kept_final_its_records_do_not_prove_leaves_the_seat_pending(tmp_path, effects, monkeypatch, caplog,
+                                                                       recorded, reason, opened):
+    """Every fact that admits a kept final is needed. Without one the seat stays pending, its warning names that fact,
+    nothing is booked or recorded, and the bytes were opened only where they are what fails."""
+    run, _entry, _kept = _kept_run(tmp_path, **recorded)
+    asked = _engine(monkeypatch)
+    _stays_pending(run, tmp_path, custody.custody_rows(tmp_path), effects)
+    assert _told(caplog) == [reason] and effects.opened == [RUN] * opened and asked == [("handshake",)]
+
+
+def test_a_damaged_kept_terminal_is_never_collected(tmp_path, effects, monkeypatch, caplog):
+    from ouroboros.artifacts import task_artifact_dir_path
+
+    run, entry, _kept = _kept_run(tmp_path)
+    source = task_artifact_dir_path(tmp_path, TASK) / entry.terminal_source["path"]
+    source.write_bytes(source.read_bytes()[::-1])
+    _engine(monkeypatch)
+    _stays_pending(run, tmp_path, custody.custody_rows(tmp_path), effects)
+    assert _told(caplog) == ["kept_evidence_unread:ValueError"]
+
+
+@pytest.mark.parametrize("door", ["opening", "run_read"])
+@pytest.mark.parametrize(("answer", "told"), [
+    (ClaudexorUnavailable("daemon_busy", "fixture", status_code=503, observation_timeout=True,
+                          observation_reason="daemon_busy"), ["not_engine_silence"]),
+    (ClaudexorUnavailable("http_404", "fixture", status_code=404), ["not_engine_silence"]),
+    (ClaudexorUnavailable("daemon_unreachable", "fixture", status_code=200, observation_timeout=True,
+                          observation_reason="daemon_unreachable"), ["not_engine_silence"]),
+    (ClaudexorUnavailable("daemon_descriptor_changed", "fixture"), ["not_engine_silence"]),
+    (OSError("disk"), []),
+], ids=["busy", "refused", "cut_short", "moved", "local_fault"])
+def test_an_engine_that_said_anything_or_a_local_fault_keeps_the_ordinary_read(tmp_path, effects, monkeypatch, caplog,
+                                                                              door, answer, told):
+    run, _entry, _kept = _kept_run(tmp_path)
+    _engine(monkeypatch, door, answer)
+    _stays_pending(run, tmp_path, custody.custody_rows(tmp_path), effects)
+    assert _told(caplog) == told and effects.opened == []
+
+
+@pytest.mark.parametrize(("stopped", "reason", "opened"), [
+    ("task", "stop_cancelled", False), ("restart", "stop_owner_restart", False),
+    ("restart_while_reading", "stop_owner_restart", True)])
+def test_a_recorded_stop_or_restart_leaves_the_kept_final_uncollected(tmp_path, effects, monkeypatch, caplog,
+                                                                      stopped, reason, opened):
+    """Asked before the kept bytes open, and again before anything is done with them."""
+    run, _entry, _kept = _kept_run(tmp_path)
+    if stopped == "task":
+        write_task_result(tmp_path, TASK, "cancelled", root_task_id=TASK)
+    else:
+        monkeypatch.setattr("ouroboros.delegate_recovery.owner_restart_in_progress",
+                            lambda *_a, **_k: bool(effects.opened) if opened else True)
+    _engine(monkeypatch)
+    _stays_pending(run, tmp_path, custody.custody_rows(tmp_path), effects)
+    assert _told(caplog) == [reason] and effects.opened == [RUN] * opened
+
+
+def test_a_stop_asked_of_a_final_collection_is_heard_before_the_kept_final_opens(tmp_path, effects, monkeypatch):
+    from ouroboros.review_pause import _StopAsked
+
+    run, _entry, _kept = _kept_run(tmp_path)
+    asked, before = _engine(monkeypatch), custody.custody_rows(tmp_path)
+    with pytest.raises(_StopAsked):
+        _collect(run, tmp_path, _ctx(tmp_path), stop=lambda: bool(asked))
+    assert effects.opened == []
+    _nothing_recorded(tmp_path, before, effects)
+
+
+@pytest.mark.parametrize("busy", ["ouroboros.review_seat_outcome.retained_terminal_detail",
+                                  "ouroboros.delegate_custody_current.run"])
+def test_a_store_busy_under_the_kept_final_is_retried_and_books_it_once(tmp_path, effects, monkeypatch, busy):
+    """Busy is no verdict on the final: the collector that types it gets it, and the next pass collects the same seat.
+    The run is read to prove the seat and, once its bytes opened, again for its money: the second case."""
+    from ouroboros import delegate_custody_current as current
+
+    read = current.run
+
+    def contended(*args, **options):
+        if busy.endswith(".run") and not effects.opened:
+            return read(*args, **options)
+        raise StoreBusy("fixture", reason="contention")
+
+    run, _entry, _kept = _kept_run(tmp_path)
+    before = custody.custody_rows(tmp_path)
+    _engine(monkeypatch)
+    with monkeypatch.context() as held:
+        held.setattr(busy, contended)
+        with pytest.raises(StoreBusy):
+            _collect(run, tmp_path, _ctx(tmp_path), raise_source_busy=True)
+        _nothing_recorded(tmp_path, before, effects)
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path), raise_source_busy=True)
+    assert (fact, actor["raw_text"], effects.booked) == ("collected", KEPT, [RUN])
+
+
+@pytest.mark.parametrize("busy", [StoreBusy, UsageLockUnavailable])
+def test_a_busy_ledger_leaves_a_kept_finals_bill_owed_until_the_orphan_pass_books_it_once(
+        tmp_path, forbid_effects, monkeypatch, busy):
+    """Only the one ledger writer is refused, once, by a busy store or by the money store's own type for it. The words
+    are collected, their cost is shown as disclosed and unbooked, and the retained bill is booked later with no engine."""
+    from ouroboros import delegate_custody_current as current
+    from ouroboros import usage_accounting, usage_store
+    from ouroboros.delegate_custody_usage import session_attempt_id
+
+    run_id, book, calls = f"run-owed-{busy.__name__}", usage_accounting.record_subscription_session, []
+
+    def write(session, **facts):
+        calls.append(session)
+        if len(calls) == 1:
+            raise busy("fixture", reason="contention")
+        return book(session, **facts)
+
+    def offline():
+        pytest.fail("a retained bill opens no engine")
+
+    run, _entry, _kept = _kept_run(tmp_path, run_id=run_id, summary={"spendUsd": 0.37})
+    monkeypatch.setattr(usage_accounting, "record_subscription_session", write)
+    before, asked = custody.custody_rows(tmp_path), _engine(monkeypatch)
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path), raise_source_busy=True)
+    usage = actor["usage"]
+    assert (fact, actor["raw_text"]) == ("collected", KEPT) and asked == [("handshake",)]
+    assert (usage["cost"], usage["cost_final"], usage["cost_partial"], usage["cost_disclosed_usd"]) == (None, False, True, 0.37)
+    assert [row["type"] for row in custody.custody_rows(tmp_path)[len(before):]] == [custody.SETTLE_FAILED]
+    held = current.run(tmp_path, run_id)
+    assert held.terminal_source and not held.settled and not held.ledger_recorded
+    assert _collect(run, tmp_path, _ctx(tmp_path))[1] == "collected" and calls == [run_id]  # its receipt, no second try
+    (outcome,) = custody.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=offline)
+    assert outcome["settled"] is True and outcome["ledger_recorded"] is True
+    assert custody.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=offline) == [] and calls == [run_id] * 2
+    with usage_store.read(tmp_path) as txn:
+        row = txn.attempt(session_attempt_id(run_id))
+        assert (row["cost_usd"], row["cost_final"]) == (0.37, True)
+
+
+@pytest.mark.parametrize("door", ["opening", "run_read"])
+def test_a_vote_is_never_read_from_the_kept_final(tmp_path, effects, monkeypatch, caplog, door):
+    """A verdict needs the earlier answer beside its final, which only the engine can tell: the voting seat waits."""
+    run, _entry, _kept = _kept_run(tmp_path, surface=SURFACE, primary={"text": PASS, "bytes": len(PASS)})
+    _engine(monkeypatch, door)
+    _stays_pending(run, tmp_path, custody.custody_rows(tmp_path), effects)
+    assert effects.opened == [] and _told(caplog) == []
+
+
+@pytest.mark.parametrize(("store", "fact"), [(STORE, "collected"), ("other-store", "deferred")])
+def test_the_runs_own_engine_comes_before_the_kept_final(tmp_path, effects, monkeypatch, store, fact):
+    """An engine that answers is read as before and its words win; another store's engine never stands in for silence."""
+    run, _entry, kept = _kept_run(tmp_path)
+    words = "The engine's own words."
+    answer = {**kept, "primaryOutput": {**kept["primaryOutput"], "text": words, "bytes": len(words)}}
+    asked = _engine(monkeypatch, "run_read", answer, store)
+    actor, told = _collect(run, tmp_path, _ctx(tmp_path))
+    assert (told, actor["raw_text"]) == (fact, words if fact == "collected" else "")
+    assert asked == [("handshake",), *([("get_run", RUN)] if fact == "collected" else []), ("close",)]
+    assert effects.opened == []
+
+
+@pytest.fixture
+def engine_process(tmp_path, monkeypatch):
+    """The owned engine's descriptor as a pass sees it: rewritten, it names that engine's next process."""
+    descriptor = tmp_path / "descriptor"
+    descriptor.write_text("one process", encoding="utf-8")
+    monkeypatch.setattr("ouroboros.claudexor_daemon.owned_descriptor_path", lambda: descriptor)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.attach_home", lambda: None)
+    return descriptor
+
+
+def test_one_silence_serves_its_pass_and_each_seat_answers_to_its_own_evidence(tmp_path, effects, monkeypatch, caplog,
+                                                                             engine_process):
+    """A pass waits once for one process of the engine, also behind a seat with no usable final: what that process would
+    say by now is not asked, and every later seat still needs its own final, dead author and no Stop. The next process
+    is asked by each seat: its refusal is no silence and is not remembered as one."""
+    silent = {}
+
+    def collect(seat, *, stopped=False, **recorded):
+        root = tmp_path / seat
+        root.mkdir()
+        run, _entry, _kept = _kept_run(root, **recorded)
+        if stopped:
+            write_task_result(root, TASK, "cancelled", root_task_id=TASK)
+        caplog.clear()
+        return _collect(run, root, _ctx(root), silent=silent)[1], _told(caplog)
+
+    asked = _engine(monkeypatch)
+    assert collect("unfinished", observed=False) == ("deferred", ["run_unfinished"]) and asked == [("handshake",)]
+    asked = _engine(monkeypatch, answer=ClaudexorUnavailable(
+        "daemon_busy", "fixture", status_code=503, observation_timeout=True, observation_reason="daemon_busy"))
+    assert collect("also-unfinished", observed=False) == ("deferred", ["run_unfinished"])
+    assert collect("author-unproven", controller={"session": "gone"}) == ("deferred", ["controller_not_proven_dead"])
+    assert collect("stopped", stopped=True) == ("deferred", ["stop_cancelled"]) and effects.opened == []
+    assert collect("whole")[0] == "collected" and asked == []
+    effects.opened.clear()
+    engine_process.write_text("the next process", encoding="utf-8")
+    assert [collect(seat) for seat in ("refused", "refused-again")] == [("deferred", ["not_engine_silence"])] * 2
+    assert asked == [("handshake",)] * 2 and effects.opened == [] and effects.booked == [RUN]
+
+
+@pytest.mark.parametrize("kind", ["claim", "lookup", "projected"])
+def test_plan_starts_that_never_named_a_run_share_one_silence(tmp_path, forbid_effects, monkeypatch, engine_process, kind):
+    """A start with no run yet is looked for by its claim or by its token, through the engine too. The pass waits for that
+    engine once: the second such seat asks nothing, and both stay owed to a later pass. The token's lookup says that
+    nothing answered, also when it only met that same silence again. The engine's next process answers: its opener made
+    the one handshake, and having no such lookup is told apart from silence. The same holds for a credit start whose
+    wait has already read it whole (``projected``): there the engine is opened before the envelope is read again."""
+    from ouroboros.delegate_invocation import MODE, QUEUED_WITHOUT_RUN_ID, read_review_invocation
+
+    class Answering(ObservingGateway):  # a call not named here fails the test, a second handshake among them
+        store_identity, stages_workspace = STORE, False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.close()
+
+        def operations(self):
+            return []
+
+    exited_controller(monkeypatch)
+    credit = {"creditApproval": {"client": "test-client", "revisions": ["grant"]}} if kind == "projected" else {}
+    silent, asked = {}, _engine(monkeypatch)
+    for seat in ("first", "second", "answered"):
+        answered = seat == "answered"
+        if answered:
+            engine_process.write_text("the next process", encoding="utf-8")
+            monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway",
+                                lambda *, timeout_sec: Answering(None, asked))
+        root = tmp_path / seat
+        root.mkdir()
+        write_task_result(root, TASK, "running", root_task_id=TASK)
+        run = _session_run(controller=GONE)
+        run["request"].update(surface="plan_review", session_root=str(root))
+        run["actors"][0].update(pending_invocation_id=TOKEN, failure_code=QUEUED_WITHOUT_RUN_ID)
+        assert custody.record_start_requested(
+            root, task_id=TASK, root_task_id=TASK, invocation_id=TOKEN, idempotency_key=TOKEN, surface="plan_review",
+            slot_id="s", operation_id="op-session", route="codex", **({MODE: True} if kind == "claim" else {}),
+            request={"prompt": "the question", "primaryHarness": "codex", "harnesses": ["codex"], "mode": "ask",
+                     "access": "readonly", "authPreference": "subscription", "scope": {"kind": "project", "root": str(root)},
+                     **credit})
+        wait = {} if credit else None
+        if credit:
+            read_review_invocation(root, "op-session", "s", TOKEN, wait)  # an earlier pass of the same wait
+            assert wait["credit_start"]
+        actor, fact = _collect(run, root, _ctx(root), silent=silent, wait=wait)
+        assert (fact, actor["operation_state"], actor["raw_text"]) == ("deferred", "in_flight", "")
+        assert actor["usage"].get("start_lookup") == (
+            None if kind == "claim" else "unsupported" if answered else "unavailable")
+        assert asked == [("handshake",), *([("close",)] if answered else [])]
 
 
 # --- the late path's collector: an ended author's wave collected unattended (``review_pause``, K04 late) -----------

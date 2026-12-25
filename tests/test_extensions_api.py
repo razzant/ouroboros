@@ -320,6 +320,16 @@ def test_api_extensions_index_lists_extension_skills(tmp_path, monkeypatch):
         _stop_patches(patches)
 
 
+def test_the_server_opens_to_extensions_the_methods_that_the_contract_names(tmp_path):
+    """A method named by the contract alone would register and then answer 405."""
+    from ouroboros.contracts.plugin_api import VALID_EXTENSION_ROUTE_METHODS
+    from ouroboros.gateway.router import collect_routes
+
+    (dispatch,) = [route for route in collect_routes(data_dir=tmp_path)
+                   if getattr(route, "path", "") == "/api/extensions/{skill}/{rest:path}"]
+    assert set(dispatch.methods) == VALID_EXTENSION_ROUTE_METHODS
+
+
 def test_retired_presence_runtime_is_absent_from_cards_and_routes(tmp_path, monkeypatch):
     skills_root = tmp_path / "skills"
     _write_ext(

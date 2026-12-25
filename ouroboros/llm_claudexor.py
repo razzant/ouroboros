@@ -31,7 +31,8 @@ from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.failure_classification import claudexor_no_model_work
 from ouroboros.reasoning_artifacts import ECHO_OWNER_KEY
 from ouroboros.gateways.claudexor import ClaudexorUnavailable, engine_at_least, _READ_TIMEOUT_SEC
-from ouroboros.gateways.claudexor_metadata import current_engine, model_gateway, remembered_engine
+from ouroboros.gateways import claudexor_metadata
+from ouroboros.gateways.claudexor_metadata import model_gateway, remembered_engine
 from ouroboros.llm_attempt import (
     _PhysicalSendNotStarted, _attempt_request, _candidate_before_dispatch, effort_request_facts, physical_attempt_headroom)
 from ouroboros.llm_capability_policy import (
@@ -97,21 +98,6 @@ def model_sources(*, processing_view: bool = False, engine: str = "") -> dict:
         gateway.close()
 
 
-def serving_build(connection: str = ""):
-    """The exact engine build a target's processing list belongs to: This Mac's (``current_engine``), or a remote
-    engine's as its tunnel last proved it (connection, address, home, store, version and build sha); ``None`` while
-    unproven. Keyed so, one engine's declaration never answers for another's: the source of a call's processing
-    parameters is the engine that serves it. No request is made."""
-    if not connection:
-        return current_engine()
-    from ouroboros import remote_engines
-
-    facts = remote_engines.published(connection) or {}
-    proven = tuple(str(facts.get(key) or "") for key in
-                   ("ssh_host", "engine_home", "store", "engine_version", "engine_build_sha"))
-    return ("remote", connection, *proven) if all(proven) else None
-
-
 def prepare_processing_target(target: dict) -> dict:
     """Capture the source's advertised transport preference before building bytes, and the cache options of a Claude Code
     call beside it (``with_cache_options``).
@@ -119,15 +105,16 @@ def prepare_processing_target(target: dict) -> dict:
     No model eligibility inference: this reads the existing model-source owner, only for explicit intent. A retained
     target is reused by every physical preparation of this logical call. The list is a static declaration of the
     engine build (``claudexor_run_events.declared_live_input`` keeps ``liveInput`` alike) that serves the target, This
-    Mac's or a remote one (``serving_build``): one a read found serves later calls on the build that answered it (the
-    same before and after the read); a failed read, a missing list, an unknown build or one replaced during the read
-    is asked again.
+    Mac's or a remote one (``claudexor_metadata.serving_build``): one a read found serves later calls on the build that
+    answered it (the same before and after the read); a failed read, a missing list, an unknown build or one replaced
+    during the read is asked again.
     """
     target = with_cache_options(target)
     if not target.get("processing_preference") or "processing_preferences" in target:
         return target
     connection = str(target.get("connection") or "")
-    known = _PROCESSING_PREFERENCES.get((engine := serving_build(connection), target.get("source")))  # unknown: none
+    engine = claudexor_metadata.serving_build(connection)
+    known = _PROCESSING_PREFERENCES.get((engine, target.get("source")))  # unknown: none
     if known is not None:
         return {**target, "processing_preferences": list(known)}
     prepared = {**target, "processing_preferences": []}
@@ -140,7 +127,7 @@ def prepare_processing_target(target: dict) -> dict:
     preferences = source.get("processingPreferences")
     if isinstance(preferences, list):
         prepared["processing_preferences"] = [value for value in preferences if isinstance(value, str)]
-        if engine and engine == serving_build(connection):  # the build that answered: unchanged across this read
+        if engine and engine == claudexor_metadata.serving_build(connection):  # unchanged across this read
             _PROCESSING_PREFERENCES[(engine, target.get("source"))] = tuple(prepared["processing_preferences"])
     return prepared
 

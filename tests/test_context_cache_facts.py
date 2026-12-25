@@ -269,7 +269,7 @@ def test_context_cache_facts(tmp_path, monkeypatch, kind, target, input_sources)
 
     other_task = {**task, "input_sources": "shared" if input_sources == "declared" else "declared"}
     other = _capture_context_core(env, Memory(drive_root=tmp_path), other_task, None, None)
-    markers = ("An Agent-session row", "Subagent measurements")
+    markers = ("schedule_subagent on an Agent-session row", "Subagent measurements")
     facts = lambda core: [line for line in core.dynamic_text.splitlines() if line.startswith(markers)]
     assert facts(after) == facts(other)
     assert len(facts(after)) == (2 if kind == "agent_session" else 1)

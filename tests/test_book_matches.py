@@ -1,4 +1,4 @@
-"""Which parts of the reference books a reader that cannot open them is sent for a set of files
+"""Which parts of the reference books a reader is sent for a set of files
 (``ouroboros/tools/book_matches.py``): the smallest section that names one, with what keeps so small a part from
 misleading its reader, and the rest of its chapter where nothing else needs the room. Each rule is held on two small
 books, through the governance a reviewer of a change gets."""
@@ -6,7 +6,7 @@ books, through the governance a reviewer of a change gets."""
 import pytest
 
 from ouroboros.tools.book_matches import mentions, touched_names
-from ouroboros.tools.governance_context import REST_OF_A_CHAPTER, governance_context, with_rest
+from ouroboros.tools.governance_context import REST_OF_A_CHAPTER, RETRIEVING_LEFT_OUT, governance_context, with_rest
 
 HANDBOOK = {  # file: (title, introduction, the rest of its text)
     "02-turns.md": ("Turns", "What it is for.", """## Ending
@@ -143,10 +143,19 @@ def test_the_rest_costs_neither_a_file_nor_a_seat_that_holds_the_packet(body):
     assert send(10**9, price - 1)[0] == len(REST)
 
 
-def test_a_reader_with_tools_gets_the_matched_chapters_whole(body):
-    context = body(delivery="retrieving")
-    assert set(_units(context)) == {"docs/development/05-review-and-commit-protocol.md", TURNS, NAMES, PLAIN, INTRODUCED, LONG}
-    assert "BESIDE RULE" in context.selected_inline and context.rest == []
+def test_a_reader_with_tools_gets_the_matched_sections_and_opens_the_rest(body):
+    """The handbook's sections of a packet, with an introduction that names the file, and none of the map's. The rest is not
+    offered: it is told that a rule naming no file may bind it, and which matched sections found no room. Whole chapters, for
+    one mention each, would make its brief a third larger."""
+    context, packet = body(delivery="retrieving"), body()
+    assert _units(context) == [path for path in _units(packet.fallback) if not path.startswith(CORE)]
+    assert f"{INTRODUCED}#opening block 1" in _units(context) and "BESIDE RULE" not in context.selected_inline
+    assert context.rest == [] and context.fallback is None and context.left_out == []
+    told = "A rule that names no file can bind this change all the same"
+    assert told in context.navigation and told not in packet.navigation and RETRIEVING_LEFT_OUT not in context.navigation
+    tight = body(window=5 * sum(cost for _path, cost in context.share_admitted) - 5, delivery="retrieving")
+    missing = tight.navigation.split(RETRIEVING_LEFT_OUT)[1].split(". Open each")[0]
+    assert tight.left_out and all(f"`{path}`" in missing for path, _cost in tight.left_out)
     untouched = next(row for row in context.manifest if row["path"].endswith("04-other.md"))
     assert (untouched["disposition"], untouched["reason"]) == ("navigation", "no touched file mentioned") and untouched["chars"] > 0
 

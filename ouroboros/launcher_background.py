@@ -44,6 +44,7 @@ from ouroboros.desktop_notifications import UNAVAILABLE, capability, native_noti
 from ouroboros.launcher_appearance import NativeAppearance
 from ouroboros.launcher_page_zoom import PageZoom
 from ouroboros.launcher_pre_main import PreMainClose
+from ouroboros.launcher_readiness import DESKTOP_HOST, read_health
 from ouroboros.launcher_server_reaper import request_captured_stops, yield_to_panic_exit
 from ouroboros.launcher_window_chrome import WindowChrome
 from ouroboros.loopback_http import open_url
@@ -84,6 +85,11 @@ def background_env(presentation: str) -> dict:
 
 
 TRAY_LINE_MAX = 63  # the Windows notify-icon tooltip limit (launcher_tray.py)
+
+
+def elsewhere_line(port: int, host: str) -> str:
+    """For a server the window cannot open: only its public health is read there; its state may need the password."""
+    return "Ouroboros: not responding" if read_health(port, host) is None else "Ouroboros: open it in your browser"
 
 
 def status_line(port: int) -> str:
@@ -427,7 +433,7 @@ class Background:
     """The desktop window's close policy, its indicator (None where there is none) and the way back."""
 
     def __init__(self, exit_launcher, read_port, shutdown_event, *, panic_child=lambda: (None, None),
-                 owner_exit=None, panic_exiting=None) -> None:
+                 owner_exit=None, panic_exiting=None, endpoint=None) -> None:
         cls = indicator_class()
         self._close = exit_launcher  # the launcher's close body: stop the agent, clean up, ``leave``
         self._closing = False  # that body runs now, on the one closer thread
@@ -445,6 +451,7 @@ class Background:
         except Exception:
             log.debug("Panic data folder unresolved at start", exc_info=True)
         self.read_port = read_port
+        self.endpoint = endpoint or (lambda: (DESKTOP_HOST, self.read_port()))  # the proven one; None between two (#5995)
         self.panic_child = panic_child  # snapshot of this launcher's Popen and optional Job, not a PID scan
         self.shutdown = shutdown_event
         self.quit = threading.Event()  # a quit request: never asked, never cancelled
@@ -862,7 +869,9 @@ class Background:
             if (not self.indicator.carries_notifications and keep_running_choice() != "true"
                     and self.indicator.stop_if_visible()):
                 return  # the owner turned background off: no icon while the window is visible
-            line = self.stopped or ("Ouroboros: starting" if self.window is None else status_line(self.read_port()))
+            at = self.endpoint()  # one reading: its address and port are the same generation's
+            line = self.stopped or ("Ouroboros: starting" if self.window is None or at is None else
+                                    status_line(at[1]) if at[0] == DESKTOP_HOST else elsewhere_line(at[1], at[0]))
             self.indicator.set_status(self.stopped or line)  # the fuse may have tripped during the status read
             if self.shutdown.wait(STATUS_POLL_SEC):
                 return

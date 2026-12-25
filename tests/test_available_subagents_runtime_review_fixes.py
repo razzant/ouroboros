@@ -78,14 +78,14 @@ def test_delegate_start_recipes_match_the_fresh_start_schema():
     tool_schema = next(
         entry.schema for entry in delegate.get_tools() if entry.name == "delegate_start"
     )
-    assert "the host attempts a start before the first round; read its receipt" in tool_schema["description"]
+    assert ("the host tried to start its run before my first round; the receipt is in my first request"
+            in tool_schema["description"])
     schema = tool_schema["parameters"]
     assert schema["required"] == []  # retry_of may omit prompt (#1614); recipes below still name it
     assert not ({"anyOf", "oneOf", "allOf"} & schema.keys())
-    assert "required for direct starts including continue_from" in schema["properties"]["subagent_id"]["description"]
-    assert "Omit subagent_id or receive a typed conflict" in (
-        schema["properties"]["retry_of"]["description"]
-    )
+    assert "A start needs it, with continue_from too" in schema["properties"]["subagent_id"]["description"]
+    assert "given alone: the rest comes from the record, and any other choice beside it is refused" in (
+        schema["properties"]["retry_of"]["description"])
 
     repo = pathlib.Path(__file__).parents[1]
     recipe_paths = (

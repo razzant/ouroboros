@@ -835,7 +835,7 @@ Acceptance proves neither task start nor model receipt.
 
 The Update indicator is a flat capsule (a shadow made it look lower than the adjacent version), trailing in the version row and centred on the Settings gear. Green means offered, amber local changes, error failed/refused/rolled back, neutral other states including restart. A short word names the control (`Update`, `Updating…`, `Restoring…`, `Restart`, `Unfinished`, `Failed`, `Unclear`); the tooltip explains it. A stopped resolution shows a bell with no close. Failed or unconfirmed attempts have a separate ×: dismissing hides only that attempt in this browser and reveals any waiting offer.
 
-Announce a new build, including Development, once per browser profile and address, when its toast and action are visible. It stays until dismissed or superseded. Without shared storage only the page remembers; a reload or another window can announce it again. Toast action and capsule open Dashboard › Updates; neither installs. The phone's drawer dot follows §10.
+Announce each build (Development too) once per browser profile and address: a visible toast with its action or an enabled Update in view on Updates. Opening Updates from either list dismisses the toast; so do × and supersession. Without shared storage only this page remembers. Toast and capsule open Dashboard › Updates; neither installs. Drawer dot: §10.
 
 What's new leads with the description or its state: missing and unread differ. A failed check gives its reason; saved words may still be shown as last known. Label earlier prose as partial in the panel; confirmation shows only its exact range. On both surfaces review history belongs only in Details, where it cannot be mistaken for the description: count and name the range's observed merges and locally recorded commits over FAIL or no verdict, even without prose. Don't count earlier PASS or absent receipts; name the number of unread older receipts, and never imply clean from silence.
 
@@ -1661,8 +1661,8 @@ coverage or unfinished catch-up still needs recovery. One that died within that 
 the last known chat until the watchdog closes it, as a room left on screen does; the dispatch
 mark of a saved send, which no frame tells, waits for the next page. The first answer, close or
 secret cancellation after return reads the current question before sending. An old
-routing choice checks its row in this profile. A late read never replays a press, yet
-a pending jump to a card still waits for the covering read and learns from it.
+routing choice checks its row in this profile. A late read sends only a Retry still in
+view (Quiz card); a pending jump to a card waits for the covering read and learns from it.
 History owns order, controls and read credit. A mirrored question, exact quote,
 search match or work row takes priority: its bounded page becomes the room's
 history, `Load more history` goes older, ↓ goes to the present.
@@ -2013,23 +2013,24 @@ Anatomy, top to bottom:
    wait — owner input or other mail woke the task, or the bound closed — reads
    `Unanswered · task continued`; an open question without any wait evidence
    reads `Unanswered`; `Unanswered · task finished` keeps the neutral dot and
-   answerability (a late answer arrives as the owner's message); `You answered` uses the recorded-answer word and mark
+   answerability; `You answered` uses the recorded-answer word and mark
    roles: owner blue in dark, the existing meta/ok treatment in light; unknown delivery retains its owner-action mark;
    `Replaced by a newer question` and `Question closed` use the disabled dot; an unreadable source
    reads `Status unavailable`. A complete Main copy keeps its form disabled while unverified. While the asking task is a paused member of its work
    (the browser's work projection), a waiting question or a saved answer says it is read after Resume; a queued or
-   held task keeps the plain words, and nothing resumes it for the owner. No answer-deadline
-   countdown: task completion closes its mailbox, not the question's answerability.
+   held task keeps the plain words, and nothing resumes it for the owner. No answer-deadline countdown.
    Pressing immediately shows `Sending…` and the brand-marked choice, keeping the
    full form and focus, the head's mark neutral until the answer is confirmed; inert controls are faded in light (in
    dark they keep full ink beside `Sending…`) and submitted fields become
    read-only, also while a press after the owner looked away first reads its question (History edges); unsent, the words
    return editable with a note. Its live announcement adds no line. No success before canonical confirmation. `Not confirmed` means unknown,
    not failed: only then, under the answer, show Forget unconfirmed local answer
-   (quiet, first), Check status and Retry same answer. Recovery first reads exact-quiz
-   truth; explicit retry sends identical
-   bytes. Forget cannot cancel or retract a server answer; answered-with-delivery-owed
-   remains recorded.
+   (quiet, first), Check status and Retry same answer, which alone sends: it waits in view
+   for a read of its question and room, however slow, then sends the identical bytes once if
+   the question is still answerable; meanwhile Cancel retry stands in Check's place, and past 15 s
+   Retry can start the read again. Cancel, Forget, switching away, a lost connection or another
+   window's word on this answer visibly ends the wait: nothing is sent later. Forget cannot
+   retract a server answer; answered-with-delivery-owed remains recorded.
    While the card takes an answer the head ends with one quiet × (`Close question
    without answering`): one tap closes it, no reason to type, and it waits while an
    answer is typed, so a mis-tap never discards the owner's words.
@@ -2047,26 +2048,25 @@ Anatomy, top to bottom:
 4. **Options** — zero to six real owner actions: elevated cards (the capsule surface
    on the rest shadow with the object radius; a choice, never a field), the label in
    `--text-primary` at 600; an optional per-option detail steps down to meta ink inside
-   the card. Hover and press change the card's colour. After settlement unchosen options lie flat and remain
+   the card. After settlement unchosen options lie flat and remain
    readable. The chosen answer uses the chosen-answer roles: sapphire/white with its rest lift in dark, the existing
    green/meta flat treatment in light. Its accessible name identifies it; dark also shows `Your choice`, a tab on its top edge moving no line.
    Recommendation is separate from the owner's answer. Options are capped by the shared Python↔JS constant
    (`MAX_QUIZ_OPTIONS`); with none, the free answer is the whole answer.
 5. **Free answer** — while the card is open, the always-visible `Your answer` field
    owns its hairline and focus idiom. The `Send my answer` crimson capsule is a
-   separate action row immediately below the field, aligned to its trailing edge,
-   enabled and standing only once something is typed. Keeping the action below the
-   field gives a multiline answer its full readable measure; the shared DOM wrapper
-   still owns drafts, feedback and settlement. It is a message field: its words grow to one cap, then scroll; Enter sends and
+   separate row right below the field, aligned to its trailing edge, so a multiline
+   answer keeps its full measure; it is enabled and standing only once something is
+   typed. It is a message field: its words grow to one cap, then scroll; Enter sends and
    Shift+Enter breaks the line (§3 "Controls and editable choices"). No option
    ever has to be the least wrong one: the text rides with an option click as
    the owner's remark, or goes alone as the owner's own answer. It uses the
    card's own ink and surface tokens (never the legacy chat input), takes text
    of any length, as the chat composer does, and disappears the moment the card
    settles.
-   Origin-local drafts and frozen attempts persist across closure only with a
-   persistent browser profile (older private WebViews erase them: Appearance above).
-   Restore reads, never resends; storage failure warns to keep/copy words.
+   Origin-local drafts and frozen attempts survive closure only in a persistent browser
+   profile (Appearance above). Restore reads, never resends; storage failure warns, and
+   the words stay with the window past their card.
    Emptying the field releases its draft and a refusal note about it, never a sent
    or unconfirmed answer; nothing else clears drafts. Canonical
    settlement clears the copy; winning bytes appear literally as `Owner's answer: …`
@@ -2081,10 +2081,10 @@ Anatomy, top to bottom:
    `--type-meta`, `--text-meta`, parted by space. While the card is
    open it names the default path. The optional assumption remains after settlement
    as the record of work continued meanwhile. Required waiting copy disappears
-   when the card settles; the status and recorded owner answer remain.
+   when the card settles.
 
-Inside a bubble the card adds no box: the bubble is its object. Its × is a quiet
-control, without a body until hover. The card uses tokens for every
+Inside a bubble the card adds no box: the bubble is its object. Its × has no body
+until hover. The card uses tokens for every
 type size and colour, including pill radius and option gap. Focus follows §3 Focus. Component min/max widths keep local literals, as elsewhere in chat.
 
 **Secret request.** A question asked with `showSecretHitl(pluginName, fields)` is the same card with the
@@ -4150,9 +4150,9 @@ Telegram, and nothing depends on a haptic (`web/modules/haptics.js`).
 
 A jump leaves a named page layer under overlays in `web/modules/layers.js`. Every move except a sidebar/drawer
 choice, section list row or tab is a jump. Jumps stack; sidebar/drawer choices clear returns; section choices keep
-them. Jumps land at their row or top, a key's on its Back; Back/sidebar restore place. Drawer, Project, section levels, Files'
-preview and a place's sheet (a question over it one layer more) share this stack. Escape, browser, system, mouse, Telegram and ⌘[ (Ctrl+[ elsewhere) use one Back: popup
-first, then top layer. Dialogs, menus and the work list keep their dismissal; Escape clears a filled search first.
+them. Jumps land at their row or top, a key's on its Back; Back/sidebar restore place. Drawer, Project, section levels,
+Files' preview and modal windows share this stack. Escape, browser, system, mouse, Telegram and ⌘[ (Ctrl+[ elsewhere)
+use one Back: top popup or layer only, a question before its sheet. Each keeps its own dismissal; Escape clears a filled search first.
 × and the scrim close their layer; a Project reached by a jump closes by ×, its scrim or Back to where the jump
 was pressed. A Project covering Main (phone card or finger's docked column) is modal, with
 the docked sidebar live and covered room inert once it arrives. Modal layers make the shell inert, never overlays;

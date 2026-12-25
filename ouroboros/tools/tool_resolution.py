@@ -376,6 +376,7 @@ def _normalize_dispatch_path_args(ctx: Any, name: str, args: Dict[str, Any]) -> 
 
 _TOOL_ARG_ALIASES: dict[str, dict[str, str]] = {
     "*": {"max_entries": "max_results", "timeout": "timeout_sec"},
+    "manage_schedules": {"id": "schedule_id"},  # its own list calls it ``id``
 }
 
 
@@ -612,7 +613,10 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, 
         selected = _one(repository)
         repo = selected.target_path
         if not repo.is_dir() or (args.get("repository") and not (repo / ".git").exists()):
-            raise ValueError("repository must name a Git worktree root inside the selected root")
+            seen = ("there is no such folder" if not repo.exists() else "that is not a folder" if not repo.is_dir() else
+                    "that folder holds no .git of its own; status, diff, log and show take such a folder as path")
+            raise ValueError(f"a repository was looked for at {repo}, and {seen}. repository names a Git worktree root "
+                             "inside one of vcs_read's two roots; without it that root itself is read. Nothing was read.")
         path = str(args.get("path") or "")
         if path:
             from ouroboros.tools.vcs_read import repository_entry
@@ -622,12 +626,13 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, 
             parts = pathlib.PurePosixPath(normalized_path).parts
             if (pathlib.PurePosixPath(normalized_path).is_absolute() or ".." in parts
                     or normalized_path.startswith(":") or not normalized_path.strip()):
-                raise ValueError("path must be a literal repository-relative path")
+                raise ValueError(f"path={path!r} is not a literal path inside {repo}: it is written from that folder, "
+                                 "neither blank nor with '..' or a leading ':'. Nothing was read.")
             # The target is the entry Git reads: matchers that resolve still see a symlink's
             # current referent, ancestry checks see the entry; confinement uses the referent.
             target = pathlib.Path(os.path.normpath(repo / normalized_path))
             if not target.resolve(strict=False).is_relative_to(repo):
-                raise ValueError("path escapes the selected repository")
+                raise ValueError(f"path={path!r} resolves outside {repo}. Nothing was read.")
         else:
             target = repo
         # Preserve the original resource root for Presence grants and relative

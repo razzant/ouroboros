@@ -247,7 +247,8 @@ def review_thread_receipt(
 
 
 def collected_plan_thread_facts(gateway, invocation, detail, run_id, observed, summary):
-    """Read continuity only for the collected run's recorded thread. A gap never discards its reply."""
+    """Read continuity only for the collected run's recorded thread. A gap (``no_transport`` without a ``gateway``) never
+    discards its reply and names the thread only as the prior one: an address is no receipt of its continuation."""
     from ouroboros.delegate_custody_usage import held_run_names
 
     body = invocation.get("request") or {}
@@ -256,13 +257,16 @@ def collected_plan_thread_facts(gateway, invocation, detail, run_id, observed, s
     facts = {"auth_route_receipt": auth} if isinstance(auth, dict) else {}
     if not thread_id:
         return facts  # an unthreaded invocation has no conversation to continue
+    gap = {"prior_thread_id": thread_id, "run_id": run_id, "status": "unavailable"}
+    if gateway is None:
+        return {**facts, "review_thread_receipt": {**gap, "reason": "no_transport"}}
     try:
         receipt = review_thread_receipt(gateway, thread_id, run_id, "", run_names=held_run_names(detail, run_id),
                                         expected_profile=str(body.get("credentialProfileId") or ""),
                                         applied_profile=observed.get("profile_id", ""))
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         log.debug("Plan thread receipt unavailable for %s", run_id, exc_info=True)
-        return {**facts, "review_thread_receipt": {"prior_thread_id": thread_id, "run_id": run_id,
-                "status": "unavailable", "reason": getattr(exc, "code", "") or "review_thread_unreadable"}}
+        return {**facts, "review_thread_receipt": {
+            **gap, "reason": getattr(exc, "code", "") or "review_thread_unreadable"}}
     return {**facts, "review_thread_id": receipt["thread_id"], "review_turn_id": receipt["turn_id"],
             "review_thread_receipt": receipt, "profile_continuity_receipt": receipt["profile_continuity"]}

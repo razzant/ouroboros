@@ -111,6 +111,21 @@ def current_engine():
     return engine if engine and all(engine) else None
 
 
+def serving_build(connection: str = ""):
+    """The exact build of the engine a target's ``connection`` names: This Mac's (``current_engine``), or a remote
+    engine's as its tunnel last proved it (connection, address, home, store, version and build sha); ``None`` while
+    unproven. What an engine declares (a source's processing list, its cache options) is kept under this key, so one
+    engine's declaration never answers for another's. No request is made."""
+    if not connection:
+        return current_engine()
+    from ouroboros import remote_engines
+
+    facts = remote_engines.published(connection) or {}
+    proven = tuple(str(facts.get(key) or "") for key in
+                   ("ssh_host", "engine_home", "store", "engine_version", "engine_build_sha"))
+    return ("remote", connection, *proven) if all(proven) else None
+
+
 def model_gateway(factory):
     """Use a proven generation, or let the existing owner ensure/probe it."""
     from ouroboros.claudexor_daemon import attach_home, attached_endpoint, get_owned_daemon, owned_config_dir

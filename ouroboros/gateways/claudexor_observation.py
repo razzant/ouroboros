@@ -589,6 +589,20 @@ def is_observation_hole(exc: BaseException) -> bool:
             or code == "daemon_stopping" or _retryable_refusal(exc))
 
 
+def unanswered_code(exc: BaseException) -> str:
+    """The typed code of a read the owned engine gave no answer at all: its transport failed before
+    any HTTP status arrived, or no descriptor names a running engine. ``""`` once an engine said
+    anything (a refusal, even one whose body broke; a busy 503; a success cut short) and for every
+    other failure, so this is narrower than ``is_observation_hole``."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    if not isinstance(exc, ClaudexorUnavailable) or exc.status_code:
+        return ""
+    if exc.observation_timeout:
+        return exc.observation_reason or exc.code
+    return exc.code if exc.code == "daemon_not_discovered" else ""
+
+
 def _retryable_refusal(exc: BaseException) -> bool:
     """A received 503 whose problem says ``retryable: true`` (``store_closed``,
     ``store_maintenance_failed``): the engine's own word that the read is to be asked again."""

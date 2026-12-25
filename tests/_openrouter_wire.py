@@ -73,10 +73,16 @@ def _keepalive_wire(monkeypatch, handler):
 
 
 def _socket_wire(monkeypatch, handler):
-    """Whatever client the SDK or httpx builds itself: only the connection layer records."""
+    """Whatever client the SDK or httpx builds itself, the asynchronous one of the lists of models included: only the
+    connection layer records, so none of them reaches the network."""
     import httpx
 
+    async def answer(_transport, request):
+        await request.aread()
+        return handler(request)
+
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda _transport, request: handler(request))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
 
 
 def _chat(model, no_proxy=False, client=None):

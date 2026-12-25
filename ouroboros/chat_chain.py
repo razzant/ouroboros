@@ -116,7 +116,8 @@ def address_text(address: Any) -> str:
 def parse_address(text: str) -> Dict[str, Any]:
     match = _TEXT_ADDRESS.fullmatch(str(text or "").strip())
     if match is None:
-        raise ValueError("a chat row address reads row:<chat_id>@<ts>#<first 12 hex of row_sha256>")
+        raise ValueError("a chat row address reads row:<chat_id>@<ts>#<first 12 hex of row_sha256>, copied whole as "
+                         "memory_read or owner_quote_handles prints it")
     return {"kind": "chat_row", "chat_id": int(match[1]), "ts": match[2], "row_sha256": match[3], "hint": {}}
 
 
@@ -1064,8 +1065,10 @@ def held_from(root: Any, room_id: Any, entries: Iterable[tuple], lower: int, *, 
 def _period_bounds(period: Any) -> Tuple[Optional[_dt.datetime], Optional[_dt.datetime]]:
     if period is None:
         return None, None
-    if not isinstance(period, dict):
-        raise ValueError("period is {'from': <ISO time>, 'to': <ISO time>}")
+    strange = sorted(str(key) for key in period if key not in ("from", "to")) if isinstance(period, dict) else []
+    if strange or not isinstance(period, dict):  # a key passed over would read the room from its first row unsaid
+        raise ValueError("period is {'from': <ISO time>, 'to': <ISO time>}"
+                         + (f"; it takes no {', '.join(strange)}" if strange else ""))
     bounds = []
     for key in ("from", "to"):
         value = period.get(key)

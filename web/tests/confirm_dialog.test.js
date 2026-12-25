@@ -3,10 +3,13 @@
 // its caller's content may rename the confirming button while the dialog is open, and nothing else of it.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { openConfirmDialog } from '../modules/confirm_dialog.js';
+import { captureQuestionPlace, captureQuestionTurn, openConfirmDialog } from '../modules/confirm_dialog.js';
 import { EXCLUDE_SELECTOR, SKIP_ROOTS, applyPayload, fmt, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { createLayerStack } from '../modules/layers.js';
-import { setup } from './dashboard_dom_fixture.js';
+import { openAddSourceDialog, openRenameSourceDialog } from '../modules/skill_dialogs.js';
+import { resumeTaskAction } from '../modules/task_control_menu.js';
+import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 const opened = () => document.body.querySelector('[role="dialog"]');
 const press = (dialog, selector) => dialog.parentElement.fire('click', { target: dialog.querySelector(selector) });
@@ -244,7 +247,7 @@ test('composed words stay as the caller said them; an authored value and the dia
 // A question that belongs to a sheet opened as a native modal (the place sheet's Disconnect, owner decision 27.11.2026,
 // #4373 item 2): mounted in the page's body it would lie under that modal, inert, so it mounts in its host. The rest of
 // the host is inert while it asks; the safe answer has the first focus; focus goes back to the control read at close;
-// the question ends with its owner; its title keeps a name someone gave out of what is translated. Without a host,
+// the question ends with its owner; its title keeps a name someone gave out of what is translated. Over the page alone
 // nothing of that applies: the body, the confirming button first.
 test('a question over a sheet mounts in its host, holds the rest of the host inert until answered, and ends with its owner', async (t) => {
     setup(t);
@@ -282,7 +285,7 @@ test('a question over a sheet mounts in its host, holds the rest of the host ine
     // page could make inert.
     const outside = document.body.children.filter((node) => node !== top.parentElement);
     assert.deepEqual([top.parentElement.parentElement, outside.length, outside.filter((node) => node.inert)], [document.body, 1, []],
-        'without a host: the body, and no child of it outside the question made inert');
+        'over the page alone: the body, and no child of it outside the question made inert');
     assert.equal(document.activeElement, top.querySelector('[data-confirm-ok]'), 'and the confirming button first, as every other caller has it');
     await press(top, '[data-confirm-cancel]');
     assert.equal(await plain, false);
@@ -306,10 +309,62 @@ test('a question asked while a sheet is open mounts in that sheet by itself, and
     assert.equal(await plain, false);
 });
 
-// Over a sheet the question is one layer more of the shell's stack, over its sheet's (layers.js), so Back takes it first
-// and Telegram keeps its Back while either is open (review A1); over the page it is no layer, as before: Back finds it as
-// the dialog on top.
-test('a question over a sheet is one layer more of the stack while it asks; over the page it is none', async (t) => {
+// A caller that names no host (Compare…, Skip review and the like, pressed in a skill's sheet) is asked in the native modal
+// open over the page all the same, and that window closing by itself (its page was left) ends the question as a cancel.
+test('a question that names no host is asked in the native modal open over the page, and ends when that closes', async (t) => {
+    const { document } = setup(t);
+    document.querySelectorAll = (selector) => document.body.querySelectorAll(selector);
+    const layers = createLayerStack({ win: null, doc: null });
+    t.after(() => layers.destroy());
+    const sheet = document.createElement('dialog');
+    const matches = sheet.matches.bind(sheet);
+    sheet.matches = (selector) => selector === ':modal' || matches(selector);  // opened by showModal()
+    sheet.setAttribute('open', '');
+    const action = document.createElement('button');
+    sheet.appendChild(action);
+    document.body.appendChild(sheet);
+    for (const end of [() => layers.back('host-back'), () => sheet.dispatchEvent({ type: 'close', target: sheet })]) {
+        action.focus();
+        const answer = openConfirmDialog({ title: 'Skip review?', layers });
+        sheet.dispatchEvent({ type: 'close', target: action });  // on its way to something inside: not the window's own
+        assert.deepEqual([opened()?.parentElement.parentElement === sheet, action.inert, layers.size()], [true, true, 1]);
+        end();
+        assert.deepEqual([await answer, opened(), action.inert, layers.size(), document.activeElement === action], [false, null, false, 0, true]);
+    }
+});
+
+// Such a question may come late: Resume is refused over a lost result while its owner, in an open file by then, is about to
+// press the file's Open. That key accepts nothing; the question's own button still does, and the keyboard goes back to Open.
+test('a late question in an open window takes no key meant for that window, and its own button still confirms', async (t) => {
+    const { document } = setup(t);
+    document.querySelectorAll = (selector) => document.body.querySelectorAll(selector);
+    const sent = [], lost = 'delegate_start:later/lost';
+    let refuse;
+    const resumed = resumeTaskAction('later', { toast() {}, resume: (_id, accepted) => {
+        sent.push(accepted?.accept_unknown);
+        return accepted ? Promise.resolve({ ok: true }) : new Promise((_resolve, reject) => { refuse = reject; });
+    } });
+    const file = document.body.appendChild(document.createElement('dialog'));
+    const matches = file.matches.bind(file);
+    file.matches = (selector) => selector === ':modal' || matches(selector);  // opened by showModal()
+    file.setAttribute('open', '');
+    const open = file.appendChild(document.createElement('button'));
+    open.focus();
+    refuse(Object.assign(new Error('held'), { status: 409, body: { acceptable_unknown: [lost],
+        blockers: [{ kind: 'delegated_run', task_id: 'later', invocation_id: 'lost', choice_id: lost }] } }));
+    await new Promise((resolve) => setImmediate(resolve));
+    const question = opened();
+    assert.equal(question.parentElement.parentElement === file, true);
+    await question.parentElement.fire('click', { target: document.activeElement });  // what Enter does to a button
+    assert.deepEqual([opened() === question, document.activeElement === question, sent], [true, true, [undefined]]);
+    await press(question, '[data-confirm-ok]');
+    await resumed;
+    assert.deepEqual([sent, opened(), document.activeElement === open], [[undefined, [lost]], null, true]);
+});
+
+// From any door the question is one layer of the shell's stack while it asks (layers.js bindDialogLayer), over its sheet's
+// if it has one, so Telegram keeps its Back and one press takes the question alone; however it ends, its layer ends too.
+test('a question is one layer while it asks, over its sheet\'s or over the page alone; Back cancels it, and no end leaves a layer', async (t) => {
     setup(t);
     const layers = createLayerStack({ win: null, doc: null });
     t.after(() => layers.destroy());
@@ -322,10 +377,21 @@ test('a question over a sheet is one layer more of the stack while it asks; over
     layers.back('host-back');
     assert.equal(await answer, false, 'Back takes the question as a cancel');
     assert.deepEqual([layers.ids(), opened()], [['sheet'], null], 'and leaves its sheet');
-    const plain = openConfirmDialog({ title: 'Delete the note?', layers });
-    assert.deepEqual(layers.ids(), ['sheet'], 'a question over the page is no layer');
-    await press(opened(), '[data-confirm-cancel]');
-    assert.equal(await plain, false);
+    layers.remove('sheet');
+    const owner = new AbortController();
+    const ends = [[() => layers.back('host-back'), false], [() => press(opened(), '[data-confirm-ok]'), true],
+        [() => press(opened(), '[data-confirm-cancel]'), false], [() => owner.abort(), false]];
+    for (const [end, said] of ends) {
+        const plain = openConfirmDialog({ title: 'Delete the note?', layers, signal: owner.signal });
+        assert.deepEqual([layers.size(), layers.get(layers.top())?.el === opened()], [1, true]);
+        await end();
+        assert.deepEqual([await plain, layers.size(), opened()], [said, 0, null]);
+    }
+    const [replaced, asked] = [1, 2].map((n) => openConfirmDialog({ title: `Question ${n}`, layers }));
+    assert.deepEqual([await replaced, layers.size(), layers.get(layers.top()).el.querySelector('h3').textContent], [false, 1, 'Question 2'],
+        'a question that takes another\'s place takes its layer\'s');
+    layers.back('host-back');
+    assert.deepEqual([await asked, layers.size()], [false, 0]);
 });
 
 // A question in a host keeps the host's own ways out to itself while it asks (review A2, N1): the host's `cancel` (the
@@ -359,7 +425,7 @@ test('a question in its host takes the host\'s cancel and Escape while it asks, 
     host.dispatchEvent(outside);
     assert.deepEqual([opened(), outside.prevented, outside.stopped], [null, true, true], 'an Escape at the host ends the question alone');
     assert.equal(await answer, false);
-    assert.deepEqual(['cancel', 'keydown', 'focusin'].map((type) => host.events.get(type)?.length || 0), [0, 0, 0],
+    assert.deepEqual(['close', 'cancel', 'keydown', 'focusin'].map((type) => host.events.get(type)?.length || 0), [0, 0, 0, 0],
         'released when the question ends: the host\'s own ways out again');
 });
 
@@ -402,4 +468,205 @@ test('a question whose owner has already gone answers no at once and touches not
     assert.equal(opened(), first);
     await press(first, '[data-confirm-cancel]');
     assert.equal(await open, false);
+});
+
+// A question asked after a read belongs to where it was pressed. A menu opened meanwhile lies over that place: a question
+// mounted now would stand under it and take the menu's Back. A closed menu, or the picture of one leaving, covers nothing,
+// and a menu already open at the press was never opened over it.
+test('a deferred question gives way to a menu opened after the press, only while that menu is open', (t) => {
+    const { document } = setup(t);
+    document.querySelectorAll = (selector) => document.body.querySelectorAll(selector);
+    const here = captureQuestionPlace(() => 1);
+    assert.equal(here(), true);
+    const menu = document.createElement('div');
+    menu.className = 'ui-popup';
+    document.body.appendChild(menu);
+    assert.deepEqual([here(), captureQuestionPlace(() => 1)()], [false, true]);
+    for (const [name, value] of [['hidden', ''], ['inert', ''], ['aria-hidden', 'true']]) {
+        menu.setAttribute(name, value);
+        assert.equal(here(), true, name);
+        menu.removeAttribute(name);
+    }
+    menu.getClientRects = () => [];  // `display: none`: a closed <dialog>, or a menu of a page not on screen
+    assert.equal(here(), true, 'not drawn');
+    delete menu.getClientRects;
+    assert.equal(here(), false);
+    menu.remove();
+    assert.equal(here(), true);
+});
+
+// A request that reads before it asks (Restart, an update, the switch of consciousness) takes its turn at the press. What was
+// opened since keeps the screen and the keyboard; once the keyboard has moved to another control, the question opens on Cancel.
+test('a late request is told how to ask by what has the keyboard, or the screen, since its press', async (t) => {
+    const { document } = setup(t);
+    document.querySelectorAll = (selector) => document.body.querySelectorAll(selector);
+    const add = (tag, attrs = {}, into = document.body) => {
+        const node = into.appendChild(document.createElement(tag));
+        Object.entries(attrs).forEach(([name, value]) => node.setAttribute(name, value));
+        return node;
+    };
+    const onCancel = { focusCancel: true };
+    for (const [since, begin, asks] of [
+        ['nothing', () => {}, {}],
+        ['the pressed control drawn again', () => { document.activeElement = document.body; }, {}],
+        ['a closed menu', () => add('div', { class: 'ui-popup', hidden: '' }), {}],
+        ['a menu', () => add('div', { class: 'ui-popup' }), null],
+        ['a task\'s menu', () => add('div', { class: 'task-control-menu' }), null],
+        ['a note typed in a window', () => add('textarea', {}, add('dialog')).focus(), null],
+        ['words edited in a window', () => Object.assign(add('div', {}, add('dialog')), { isContentEditable: true }).focus(), null],
+        ['a question already closed', async () => {
+            const other = openConfirmDialog({ title: 'Delete the note?' });
+            await press(opened(), '[data-confirm-cancel]');
+            await other;
+        }, null],
+        ['a window only read', () => add('button', {}, add('dialog')).focus(), onCancel],
+        ['another control of the page', () => add('button').focus(), onCancel],
+        ['a field of the page', () => add('textarea').focus(), onCancel],
+    ]) {
+        document.body.replaceChildren();
+        add('button').focus();  // the pressed control
+        add('div', { class: 'ui-popup' });  // open at the press: it was not opened over it
+        const newest = captureQuestionTurn();
+        await begin();
+        assert.deepEqual(newest(), asks, since);
+    }
+});
+
+// What an engine does with `inert`, which this DOM keeps as a plain property: an attribute, and no focus inside it.
+function engineInert(t) {
+    const proto = NodeStub.prototype, focus = proto.focus;
+    Object.defineProperty(proto, 'inert', { configurable: true,
+        get() { return this.hasAttribute('inert'); }, set(on) { this.toggleAttribute('inert', Boolean(on)); } });
+    proto.focus = function focusUnlessInert() { if (!this.closest('[inert]')) focus.call(this); };
+    t.after(() => { delete proto.inert; proto.focus = focus; });
+}
+
+// A question may come late, from a press its owner has left behind (a stale warning, a result nobody waited for), while a
+// form is being filled. The form stays whole under it: the real Add source here, each of its two requests held until a
+// question stands over it.
+test('a late question stands over the form being filled and takes neither its words, its requests nor its keys', async (t) => {
+    const layers = shellStack(t);
+    const { document } = setup(t);
+    engineInert(t);
+    const [door, elsewhere] = [1, 2].map(() => document.body.appendChild(document.createElement('button')));
+    const dialogs = () => document.body.querySelectorAll('[role="dialog"]');
+    const held = () => { let answer; const sent = new Promise((resolve) => { answer = resolve; }); return { sent, answer }; };
+    const [probe, add] = [held(), held()];
+    door.focus();
+    const added = openAddSourceDialog({ api: { probe: () => probe.sent, add: () => add.sent } });
+    const form = opened(), field = (name) => form.querySelector(`[data-source-${name}]`), revision = field('revision');
+    field('address').value = 'https://example.com/skills.git';
+    field('subfolder').value = 'skills/team';
+    revision.value = 'release/2.0';
+    revision.focus();
+
+    const warned = openConfirmDialog({ title: 'Nothing was sent', alert: true, returnFocus: elsewhere });
+    assert.deepEqual([dialogs().length, opened() === form, revision.value, layers.size()], [2, true, 'release/2.0', 2]);
+    assert.ok(document.activeElement === dialogs()[1], 'it opens on its own words, where no key confirms it');
+    layers.back('host-back');
+    assert.deepEqual([await warned, opened() === form, layers.size()], [false, true, 1], 'Back takes the question alone');
+    assert.ok(document.activeElement === revision, 'the keyboard is in the field again, whatever control the caller named');
+
+    const check = form.querySelector('[data-add-check]');
+    check.focus();
+    check.fire('click');
+    const asked = openConfirmDialog({ title: 'Resume without this result?', confirmLabel: 'Resume' });
+    const question = dialogs()[1];
+    probe.answer({ found: ['notes'], suggested_name: 'Team skills' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(field('name')?.getAttribute('value'), 'Team skills', 'what the form had sent settles in it: its second step is drawn');
+    assert.ok(document.activeElement === question, 'and takes no keyboard from the question over it');
+    await press(question, '[data-confirm-cancel]');
+    assert.deepEqual([await asked, document.activeElement === form], [false, true], 'the pressed button is gone: the form has the keyboard');
+
+    field('name').value = 'Team skills';
+    form.querySelector('[data-add-ok]').fire('click');
+    const told = openConfirmDialog({ title: 'Rename failed', alert: true });
+    add.answer({ source: { id: 'team' } });
+    assert.deepEqual([await added, dialogs().length, layers.size()], [{ id: 'team' }, 1, 1], 'the source is added; the question stays');
+    await press(opened(), '[data-confirm-ok]');
+    assert.deepEqual([await told, document.activeElement === door, layers.size()], [true, true, 0], 'the keyboard goes where the form would have given it');
+});
+
+// Renaming a source is a form of Skills on the shared dialog: a late alert leaves the name being typed whole, and an Escape
+// pressed where nothing has the keyboard takes the alert alone.
+test('a late alert stands over the new name being typed for a source and leaves it whole', async (t) => {
+    const { document } = setup(t);
+    engineInert(t);
+    const door = document.body.appendChild(document.createElement('button'));
+    const dialogs = () => document.body.querySelectorAll('[role="dialog"]');
+    door.focus();
+    const renamed = openRenameSourceDialog({ name: 'Team skills' });
+    const form = opened(), field = form.querySelector('[data-confirm-input]');
+    field.value = 'Garden skills';
+    const told = openConfirmDialog({ title: 'Nothing was sent', alert: true });
+    assert.deepEqual([dialogs().length, opened() === form, document.activeElement === dialogs()[1]], [2, true, true]);
+    document.dispatchEvent({ type: 'keydown', key: 'Escape', target: document.body, preventDefault() { this.defaultPrevented = true; } });
+    assert.deepEqual([dialogs().length, opened() === form, document.activeElement === field], [1, true, true]);
+    assert.equal(await told, false);
+    await press(form, '[data-confirm-ok]');
+    assert.deepEqual([await renamed, document.activeElement === door], [{ confirmed: true, value: 'Garden skills' }, true]);
+});
+
+// Both are in the page then, and a reference finds the first element with its id: the alert says its own title and words, the
+// form and its field theirs. The Enter that pressed the alert's OK may still be held when the field has the keyboard again:
+// its repeat sends nothing, a new press does.
+test('an alert over a form says its own words, and an Enter still held from its OK does not send the form', async (t) => {
+    const { document } = setup(t);
+    engineInert(t);
+    const door = document.body.appendChild(document.createElement('button'));
+    door.focus();
+    const renamed = openRenameSourceDialog({ name: 'Team skills' });
+    const form = opened(), field = form.querySelector('[data-confirm-input]');
+    field.value = 'Garden skills';
+    const told = openConfirmDialog({ title: 'Nothing was sent', body: 'The task still waits.', alert: true });
+    const warning = document.body.querySelectorAll('[role="dialog"]')[1];
+    const says = (node, reference) => document.getElementById(node.getAttribute(reference))?.textContent;
+    assert.deepEqual([warning, form].map((dialog) => [says(dialog, 'aria-labelledby'), says(dialog, 'aria-describedby')]),
+        [['Nothing was sent', 'The task still waits.'], ['Rename Team skills', 'The name is shown on its skills’ cards.']]);
+    assert.equal(says(field, 'aria-labelledby'), 'Rename Team skills');
+
+    const enter = (repeat) => document.dispatchEvent({ type: 'keydown', key: 'Enter', repeat, target: document.activeElement,
+        preventDefault() { this.defaultPrevented = true; } });
+    await press(warning, '[data-confirm-ok]');  // what Enter does to a button, and the key stays down
+    assert.deepEqual([await told, document.activeElement === field], [true, true]);
+    enter(true);
+    assert.deepEqual([opened() === form, field.value], [true, 'Garden skills'], 'the held key sends nothing');
+    enter(false);
+    assert.deepEqual([await renamed, document.activeElement === door], [{ confirmed: true, value: 'Garden skills' }, true], 'a new press sends the name');
+});
+
+// A question with a field (a Project's Rename) is a question like any other: a newer one takes its place and settles it in the
+// shape its mode promises. The next key was meant for the older one, its field or its button, so it confirms nothing.
+test('a question that takes the place of another opens on its own words', async (t) => {
+    const { document } = setup(t);
+    const door = document.body.appendChild(document.createElement('button'));
+    for (const [older, settled] of [[{ title: 'Rename project', input: true, initialValue: 'Garden' }, { confirmed: false, value: '' }],
+        [{ title: 'Delete the note?', confirmLabel: 'Delete', danger: true }, false]]) {
+        door.focus();
+        const replaced = openConfirmDialog(older);
+        const asked = openConfirmDialog({ title: 'Resume without this result?' });
+        assert.deepEqual([await replaced, document.body.querySelectorAll('[role="dialog"]').length], [settled, 1]);
+        assert.ok(document.activeElement === opened(), older.title);
+        await press(opened(), '[data-confirm-cancel]');
+        assert.deepEqual([await asked, document.activeElement === door], [false, true]);
+    }
+});
+
+// A window that is no question of this module (New project, a place to connect) may be the one being filled: the keyboard in
+// its field says so. From its button the question is as good as asked by that window, and opens as ever.
+test('a question gives the keyboard back to the field of a window it came over, not to the control its caller named', async (t) => {
+    const { document } = setup(t);
+    const sheet = document.body.appendChild(document.createElement('div'));
+    sheet.setAttribute('aria-modal', 'true');
+    const [field, button, named] = ['input', 'button', 'button'].map((tag) => document.createElement(tag));
+    sheet.append(field, button);
+    document.body.append(named);
+    for (const [at, first, back] of [[field, '[role="dialog"]', field], [button, '[data-confirm-ok]', named]]) {
+        at.focus();
+        const told = openConfirmDialog({ title: 'Rename failed', alert: true, returnFocus: named });
+        assert.ok(document.activeElement === document.body.querySelector(first), `asked from the window's ${at.tagName}`);
+        await press(opened(), '[data-confirm-ok]');
+        assert.deepEqual([await told, document.activeElement === back], [true, true], `back from it, asked from the ${at.tagName}`);
+    }
 });

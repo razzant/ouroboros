@@ -1166,7 +1166,7 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
         page.on("pageerror", lambda exc: errors.append(str(exc)))
         page.route(lambda url: urlsplit(url).path == "/api/state", lambda route: route.fulfill(
             response=(response := route.fetch()), json={**response.json(), **census}))
-        page.route("**/api/tasks/question-task", lambda route: route.fulfill(json={
+        page.route("**/api/tasks/question-task*", lambda route: route.fulfill(json={
             "task_id": "question-task", "project_id": "build",
             "question_rooms": {"waiting": {"state": "known", "chat_id": 12, "project_id": "build"}},
             "owner_quiz": {"waiting": {**question, "state": "open", "asked_at": question["ts"]}}}))
@@ -1473,7 +1473,7 @@ def test_waiting_pill_folds_both_halves_of_the_group_it_splits(direct_server_wit
         page.route(lambda url: urlsplit(url).path == "/api/state", lambda route: route.fulfill(
             response=(response := route.fetch()), json={**response.json(), "current_questions": [question],
                                                        "current_questions_complete": True}))
-        page.route("**/api/tasks/split-question", lambda route: route.fulfill(json={
+        page.route("**/api/tasks/split-question*", lambda route: route.fulfill(json={
             "task_id": "split-question", "project_id": "build",
             "question_rooms": {"split": {"state": "known", "chat_id": 12, "project_id": "build"}},
             "owner_quiz": {"split": {**question, "state": "open", "asked_at": question["ts"]}}}))

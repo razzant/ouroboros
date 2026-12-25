@@ -91,7 +91,7 @@ export async function closeExpiredAction(taskId, token, { close = closeExpiredTa
             : ack.reason_code === 'result_kept' ? tx('The saved result was kept.')
                 : tx('Closed.'), 'info');
     } catch (error) {
-        toast(error?.message || tx('Close was not confirmed.'), 'warn', { translate: error?.status === undefined });
+        toast(error?.message || tx('Close was not confirmed.'), 'warn', { translate: error?.status === undefined || 'server' });
     } finally {
         try { await settle?.(); } finally { release(); }
     }

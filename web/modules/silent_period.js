@@ -449,7 +449,7 @@ function outcomeOf(write) {
     const status = Number(error?.status);
     return status === 409 && body.code === 'settings_changed_elsewhere' ? 'changed'
         : status === 503 && body.code === 'settings_save_timeout' && body.saved === null ? 'timeout'
-        : body.saved === false || localWriteRefusal(error) ? { refused: errorWords(error, { authored: true }) } : 'unknown';
+        : body.saved === false || localWriteRefusal(error) ? { refused: errorWords(error, { authored: 'server' }) } : 'unknown';
 }
 
 /** If only the page is cut off, the Mac may still be renewing. */

@@ -526,15 +526,15 @@ def _bootstrap_supervisor_repo(settings: dict, git_ops_module=None):
             _managed_update_active = bool(active_update_tx())
         except Exception:
             _managed_update_active = False
-        block = _has_active_evolution_transaction() or _managed_update_active
-        policy = "rescue_and_block" if block else "rescue_and_reset"
+        evolving = _has_active_evolution_transaction()
+        policy = "rescue_and_block" if evolving or _managed_update_active else "rescue_and_reset"
         from ouroboros.server_restart import _noticed_bootstrap  # its failure, not a deferral, is told
         ok, msg = _safe_restart_serialized(
             _noticed_bootstrap(git_ops_module.safe_restart),
             reason="bootstrap",
             unsynced_policy=policy,
         )
-        if not ok and policy == "rescue_and_block":
+        if not ok and evolving:  # an unfinished update blocks this reset too, and says nothing of the campaign
             try:
                 from supervisor.evolution_lifecycle import disable_evolution_projection, pause_evolution_campaign
 

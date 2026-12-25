@@ -15,6 +15,7 @@ import {
 import { sayUnsavedCheck } from '../modules/update_announcement.js';
 import { unsavedRequestWords, updateOverReview } from '../modules/update_letter_view.js';
 import { hostLivePage, settingsShows } from '../modules/live_pages.js';
+import { openAddSourceDialog } from '../modules/skill_dialogs.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { overlayPage } from './helpers/overlay_page.js';
 
@@ -191,6 +192,60 @@ test('the panel says a refused stop once, and a refused Restore names its blocke
     t.mock.timers.tick(600000);
     assert.equal(toasts().length, 1, 'no timer takes it away');
 });
+
+// The panel's three questions each read first: the update's plan, or the effect on connected computers. A form opened during
+// that read holds what is being typed, and a question mounted now would close it: the older press asks and sends nothing.
+// A field of the page typed in meanwhile takes no turn: the question opens on Cancel, where the next key confirms nothing.
+const LATE_QUESTIONS = {
+    Update: ['/api/update/preflight', (mount) => mount.querySelector('#btn-update-primary')],
+    Replace: ['/api/update/preflight', (mount) => mount.querySelector('#btn-update-replace')],
+    Restore: [`/api/update/remote-impact?target=${'a'.repeat(40)}&engine=1`, (mount) => mount.querySelector('.updates-restore-row').querySelector('button')],
+};
+for (const [name, [read, button]] of Object.entries(LATE_QUESTIONS)) {
+    test(`a late ${name} leaves a form opened after its press as it is typed and sends nothing, and the panel is at rest again; over a field of the page it asks on Cancel`, async (t) => {
+        const { mount, ws, window, document, routes, calls, toasts } = setup(t);
+        const reply = (data) => ({ ok: true, status: 200, json: async () => structuredClone(data) });
+        const settle = async () => { for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+        routes.set('/api/settings', reply({ OUROBOROS_UPDATE_CHANNEL: 'stable' }));
+        routes.set('/api/update/status', reply({ managed: true, update_channel: 'stable', available: true, check_ok: true, safe_to_apply: true,
+            behind: 1, latest_version: '2.0', checked_at: '2026-12-07T00:00:00Z' }));
+        routes.set('/api/git/log', reply({ commits: [{ sha: 'a'.repeat(40), short_sha: 'aaaaaaaaaa', message: 'Earlier' }], tags: [] }));
+        let answer;
+        routes.set(read, () => new Promise((resolve) => { answer = resolve; }));
+        initUpdates({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'updates' } });
+        window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'updates' } }));
+        await settle();
+        const controls = () => ['#btn-update-primary', '#btn-update-replace'].map((id) => mount.querySelector(id)).map((node) => [node.textContent, node.disabled]);
+        const rest = [['Update to 2.0', false], ['Replace with the official version', false]];
+        assert.deepEqual(controls(), rest);
+        const pressed = button(mount).fire('click');
+        await settle();
+        assert.equal(typeof answer, 'function', 'the press reads before it asks');
+        const added = openAddSourceDialog({ api: {} });
+        const form = document.body.querySelector('[role="dialog"]'), revision = form.querySelector('[data-source-revision]');
+        revision.value = 'release/2.0';
+        revision.focus();
+        const facts = reply({ supported: true, merge_plan: { available: true, kind: 'clean', base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40), local_dirty_count: 0 } });
+        answer(facts);
+        await settle();
+        assert.deepEqual([document.body.querySelector('[role="dialog"]') === form, revision.value, document.activeElement === revision], [true, 'release/2.0', true]);
+        await pressed;
+        assert.deepEqual([controls(), toasts()], [rest, []]);
+        await form.parentElement.fire('click', { target: form.querySelector('[data-dialog-cancel]') });
+        assert.equal(await added, null);
+
+        button(mount).fire('click');
+        await settle();
+        document.body.appendChild(document.createElement('textarea')).focus();
+        answer(facts);
+        await settle();
+        const question = document.body.querySelector('[role="dialog"]'), cancel = question.querySelector('[data-confirm-cancel]');
+        assert.equal(document.activeElement === cancel, true);
+        await question.parentElement.fire('click', { target: cancel });
+        await settle();
+        assert.deepEqual(calls.filter((url) => ['/api/update/apply', '/api/git/rollback'].includes(url)), []);
+    });
+}
 
 test('a commit, a computer, a task and an error on Updates never reach the translator; the words around them do', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });

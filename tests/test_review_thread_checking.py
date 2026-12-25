@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -22,11 +23,14 @@ from ouroboros.review_execution import (
     review_session_route,
     run_delegated_review_session,
 )
+from tests._plan_harness import CLEAN, _record, _slots, harness  # noqa: F401
+from tests._plan_tool_calls import _call, _write
 from tests._review_session_route_shared import (  # noqa: F401
     FakeGateway,
     FakeLLM,
     _agent_request,
     _agent_slot,
+    _terminal_detail,
     fake_route,
 )
 from tests.test_review_checking import _author_state, _git, author  # noqa: F401
@@ -119,7 +123,7 @@ def thread_gateway(fake_route, monkeypatch):  # noqa: F811
     return gateway
 
 
-def _run(author, drive, source, *, operation="op-1", access="full", thread_id="", retry_state=None, **kwargs):  # noqa: F811
+def _run(author, drive, source, *, operation="op-1", access="full", thread_id=None, retry_state=None, **kwargs):  # noqa: F811
     fields = dict(
         task_id="task-1", surface="plan_review", slot_id="t1", timeout_sec=60,
         session_route=review_session_route(), retry_state=retry_state if retry_state is not None else {},
@@ -559,7 +563,9 @@ def test_saved_host_thread_id_resumes_when_caller_supplies_none(author, tmp_path
     assert _author_state(author) == before
 
 
-def test_mismatched_supplied_thread_id_refuses_before_refresh_or_send(author, tmp_path, thread_gateway):  # noqa: F811
+@pytest.mark.parametrize("supplied", ["different-thread", ""], ids=["another-thread", "explicitly-none"])
+def test_mismatched_supplied_thread_id_refuses_before_refresh_or_send(author, tmp_path, thread_gateway, supplied):  # noqa: F811
+    """Any supplied choice, an empty one too, must be the copy's own thread; only an omitted one follows its marker."""
     drive = tmp_path / "drive"
     source = rc.freeze_checking_source(author, data_root=drive, subject=rc.SUBJECT_INDEX)
     before = _author_state(author)
@@ -572,7 +578,7 @@ def test_mismatched_supplied_thread_id_refuses_before_refresh_or_send(author, tm
     marker_inode = area.stat().st_ino
     paid = []
     with pytest.raises(ReviewRouteUnavailable) as caught:
-        _run(author, drive, source, operation="op-2", thread_id="different-thread",
+        _run(author, drive, source, operation="op-2", thread_id=supplied,
              dispatch_stamp=lambda: paid.append(True))
     assert caught.value.code == "review_checking_copy_unavailable"
     assert not paid
@@ -845,3 +851,192 @@ def test_a_plan_thread_checks_its_creation_scope_when_the_subject_changes(
         assert (area / "f.txt").read_bytes() == b"B staged\n"  # the same copy, refreshed from the candidate
     assert gateway.trust == [(str(author), first_temporary), *reads]
     assert len(gateway.thread_requests) == 1 and gateway.thread_requests[0]["scope"]["root"] == str(author)
+
+
+class _PlanThreadGateway(FakeGateway):
+    """Record actual coordinator sends. A repeated thread-create key returns its original thread."""
+
+    def __init__(self):
+        super().__init__()
+        self.engine_version = "3.23.0"
+        self.created, self.bindings, self.turns = [], {}, []
+        self.thread_reads_unavailable = False
+
+    def create_thread(self, request, *, idempotency_key):
+        self.created.append(idempotency_key)
+        if idempotency_key not in self.bindings:
+            self.bindings[idempotency_key] = (f"thread-{len(self.bindings) + 1}", dict(request))
+        return {"id": self.bindings[idempotency_key][0]}
+
+    def start_thread_turn(self, thread_id, request, *, idempotency_key):
+        binding = next(row for thread, row in self.bindings.values() if thread == thread_id)
+        root = Path(binding.get("workspaceRoot") or binding["scope"]["root"])
+        subject = (root / "notes.md").read_bytes()
+        run = f"run-{len(self.turns) + 1}"
+        self.turns.append((thread_id, run, str(idempotency_key), dict(request), root, subject))
+        return {"runId": run, "turnId": f"turn-{run}"}
+
+    def get_run(self, run_id, **_kw):
+        assert any(turn[1] == run_id for turn in self.turns)
+        return {**_terminal_detail(CLEAN), "runId": run_id}
+
+    def get_thread(self, thread_id):
+        if self.thread_reads_unavailable:
+            raise OSError("Only the thread read lost its connection")
+        turns = [{"id": f"turn-{run}", "runId": run} for thread, run, *_ in self.turns if thread == thread_id]
+        return {"thread": {"id": thread_id, "headRunId": turns[-1]["runId"]}, "turns": turns}
+
+
+@pytest.mark.parametrize("first_access,next_access,recover,marker_read_fails", [
+    ("workspace_write", "workspace_write", False, False),
+    ("workspace_write", "workspace_write", True, False),
+    ("readonly", "workspace_write", False, False),
+    ("workspace_write", "readonly", False, False),
+    ("readonly", "readonly", True, False),
+    ("workspace_write", "workspace_write", False, True),
+    ("workspace_write", "readonly", False, True),
+], ids=["confirmed-copy", "recovered-copy", "reader-to-writer", "writer-to-reader", "unverified-reader",
+        "transient-marker-read", "writer-to-reader-transient-marker-read"])
+def test_plan_next_ask_sends_to_the_thread_its_record_names(
+    harness, fake_route, monkeypatch, first_access, next_access, recover, marker_read_fails,  # noqa: F811
+):
+    """Exercise both asks through Plan, the substrate, and the checking copy; assert the wire and the row together."""
+    from ouroboros import process_custody, review_custody, review_execution
+    from ouroboros.delegate_custody import invocation_record
+
+    gateway = _PlanThreadGateway()
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: gateway)
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: gateway)
+    # A Plan Git subject puts the exact snapshot in the checking copy; a plain
+    # folder is read in place and intentionally leaves that copy empty.
+    _git(harness.workspace, "init", "-q")
+    _git(harness.workspace, "add", "notes.md")
+    _git(harness.workspace, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "First subject")
+    slot, = _slots(("t1", "fake-review=fake-small", "session"))
+    slot = replace(slot, session_target="fake-review=fake-small", session_access=first_access)
+    harness.state["slots"] = [slot]
+    ctx = harness.make_ctx()
+    ctx._plan_wait_for_seats = True
+
+    def seat(i):
+        return _record(harness)["asks"][i]["participants"][0]
+
+    if recover:
+        class WorkerLost(BaseException):
+            pass
+
+        def lose_observation(*_args, **_kwargs):
+            raise WorkerLost
+
+        def lose_before_barrier(*, slots, run_slot, **_kwargs):
+            run_slot(slots[0], "first-plan-operation", {}, None, None)
+            pytest.fail("the worker did not stop")
+
+        with monkeypatch.context() as lost:
+            lost.setattr(review_custody, "run_custodied_review_slots", lose_before_barrier)
+            lost.setattr(review_execution, "_poll_session_terminal", lose_observation)
+            with pytest.raises(WorkerLost):
+                _write(ctx, ask=["t1"])
+        assert seat(0)["status"] == "pending" and seat(0)["pending_invocation_id"]
+        monkeypatch.setattr(process_custody, "current_custody_session_id", lambda: "restarted body")
+        gateway.thread_reads_unavailable = True
+        cold = harness.make_ctx()
+        cold.task_attempt = 2
+        _call(cold)  # free collection of the actual started run, with only its thread receipt unavailable
+        gateway.thread_reads_unavailable = False
+        ctx = cold
+        ctx._plan_wait_for_seats = True
+    else:
+        _write(ctx, ask=["t1"])
+    assert len(gateway.turns) == 1 and seat(0)["status"] == "answered", seat(0)
+    assert seat(0)["review_thread_id"] == ("" if recover else "thread-1")
+    if recover:
+        receipt = seat(0)["review_thread_receipt"]
+        assert (receipt["prior_thread_id"], receipt["status"]) == ("thread-1", "unavailable")
+
+    if marker_read_fails:
+        from ouroboros.delegate_custody import custody_root
+        from ouroboros.tools import plan_ask
+
+        marker = rc.seat_dir(custody_root(ctx), ctx.task_id, "thread:plan_review:t1") / "checking.json"
+        marker_before = marker.read_bytes()
+        assert json.loads(marker_before)["thread_id"] == "thread-1"
+        read_text, prepare_ask = Path.read_text, plan_ask.prepare_ask
+        failed_reads = []
+
+        def fail_first_marker_read(path, *args, **kw):
+            if path == marker and not failed_reads:
+                failed_reads.append(path)
+                raise OSError("Transient checking marker read failure")
+            return read_text(path, *args, **kw)
+
+        def prepare_with_marker_fault(*args, **kw):
+            with monkeypatch.context() as preparing:
+                preparing.setattr(Path, "read_text", fail_first_marker_read)
+                return prepare_ask(*args, **kw)
+
+        monkeypatch.setattr(plan_ask, "prepare_ask", prepare_with_marker_fault)
+
+    (harness.workspace / "notes.md").write_bytes(b"second subject\n")
+    harness.state["slots"] = [replace(slot, session_access=next_access)]
+    _call(ctx, ask=["t1"], message="Please reconsider the revised subject.")
+
+    again = seat(1)
+    if marker_read_fails:
+        assert failed_reads == [marker]
+    if marker_read_fails and next_access == "workspace_write":  # a reader's last row already names its writer
+        assert (again["continued"], again["continued_thread"]) == (False, "")
+        assert len(gateway.created) == len(gateway.turns) == 1 and not gateway.start_requests, again
+        assert (again["status"], again["failure_code"], again["dispatched"]) == (
+            "not_dispatched", "review_checking_copy_unavailable", False)
+        assert marker.read_bytes() == marker_before
+        area, first_subject = gateway.turns[0][4:]
+        assert (area / "notes.md").read_bytes() == first_subject == b"deck notes\n"
+        assert (harness.workspace / "notes.md").read_bytes() == b"second subject\n"
+        return
+    # A named continuation and a returned thread receipt are different. A readonly create
+    # with no verified prior thread can return the same id without the ask claiming it continued.
+    expected_thread = "thread-2" if first_access != next_access else "thread-1"
+    chosen = "thread-1" if first_access == next_access == "workspace_write" else ""
+    assert len(gateway.turns) == 2 and not gateway.start_requests, again
+    first_turn, second_turn = gateway.turns
+    thread, run, token, request, root, subject = second_turn
+    assert (thread, run, request["access"], subject) == (expected_thread, "run-2", next_access, b"second subject\n")
+    assert token != first_turn[2] and "reconsider the revised subject" in request["prompt"]
+    assert ("Looks sound to me." in request["prompt"]) == (not chosen)  # its last answer, told again unless its thread holds it
+    attempt = invocation_record(harness.drive, token)
+    assert attempt["run_id"] == run and attempt["request"]["_thread_id"] == thread
+    assert (again["status"], again["continued"], again["continued_thread"]) == ("answered", bool(chosen), chosen)
+    assert (again["review_thread_id"], again["review_turn_id"]) == (thread, f"turn-{run}")
+    if chosen:
+        assert len(gateway.created) == 1 and root == first_turn[4] and root != harness.workspace
+        assert not again.get("thread_gap")
+    else:
+        assert len(gateway.created) == 2
+        gap = again["thread_gap"]
+        assert (gap["prior_thread_id"], gap["status"]) == ("thread-1", "unavailable" if recover else "unsupported")
+        assert gap["reason"]
+        assert (gateway.created[0] == gateway.created[1]) is recover
+        assert (root == harness.workspace) is (next_access == "readonly")  # a reader reads the live project, not a copy
+    assert (harness.workspace / "notes.md").read_bytes() == b"second subject\n"
+
+
+@pytest.mark.parametrize("frozen,marker,continues", [
+    ({"session_access": "workspace_write"}, None, False),
+    ({"session_access": "full"}, '{"thread_id": "thread-2"}', False),
+    ({"session_access": "readonly"}, "{", True),
+    ({}, None, True),
+    ({}, '{"thread_id": "thread-1"}', False),
+], ids=["writer-no-marker", "writer-copy-rebound", "reader-damaged-marker", "unrecorded-no-marker", "unrecorded-bound"])
+def test_a_reader_never_enters_the_thread_its_last_answer_wrote_in(tmp_path, frozen, marker, continues):
+    """The access the last answer's row froze decides, whatever became of the copy's marker: a reader's own thread goes
+    on. A row recorded without that access leaves the question to the marker."""
+    home = rc.seat_dir(tmp_path, "task-1", "thread:plan_review:t1")
+    if marker is not None:
+        home.mkdir(parents=True)
+        (home / "checking.json").write_text(marker, encoding="utf-8")
+    reader = _agent_slot(slot_id="t1", session_access="readonly")
+    answered = {"review_thread_id": "thread-1", "slot": frozen}
+    left = {"prior_thread_id": "thread-1", "status": "unsupported", "reason": "thread_bound_to_checking_copy"}
+    assert rc.next_turn_thread(tmp_path, "task-1", "plan_review", reader, answered) == (
+        ("thread-1", {}) if continues else ("", left))

@@ -515,7 +515,8 @@ def read_versions(ctx: Any, address: Any, version: Any, start: Any, fingerprint:
     digest = sha256(listing.encode("utf-8")).hexdigest()[:16]
     if (start or fingerprint) and fingerprint != digest:
         return failed("TOOL_REPORTED_FAILURE", "⚠️ TOOL_ERROR: position_mismatch: " + (
-            "that page belongs to another list of versions (a write landed since): read it again from start=0." if start
+            "that page belongs to another list of versions (a write landed since): read it again from start=0, "
+            "without a fingerprint." if start
             else "the fingerprint names another list of versions (a write landed since): a first page takes none, so "
                  "read it without the fingerprint."))
     head = f"[{source.name}: versions newest first; {shown}; fingerprint='{digest}']{note}"

@@ -852,67 +852,49 @@ def run_read(ctx: ToolContext, method: str = "", repo: str = "", **args: Any) ->
 SCHEMA: Dict[str, Any] = {
     "name": "github_read",
     "description": (
-        (
-            'Read GitHub issues, PRs, discussions, comments, reviews, checks, notifications, releases and labels '
-            "in the active Project or named repo. Concise by default. detail='full' returns whole objects, "
-            'fields=[…] selects keys. Cuts name body_chars/omitted. Oversized results are saved whole as task '
-            'artifacts. Methods: whoami = the acting login, token kind and scopes; get = one object by kind and '
-            'target (issue/pr number, comment id, release tag, label name, discussion number) with optional '
-            'include facets (pr: comments, review_comments, reviews, threads, files, diff, commits; issue: '
-            "comments); list = a page of a kind with since + cursor + complete (kind='comment' is the "
-            'conversation thread of issues AND pull requests, repo-wide when target is omitted; '
-            "kind='review_comment' is inline code review comments, repo-wide when target is omitted; "
-            "kind='review' is review submissions of one PR; kind='discussion' lists discussions, or one "
-            "discussion's comments with replies when target is set); search = GitHub search syntax in query, "
-            'kind issue|pr|discussion, with total_count; checks = the recorded checks of one commit (target = PR '
-            'number or full SHA, optional wait_seconds); api = any REST GET route (query string allowed, '
-            '{owner}/{repo} placeholders follow repo) or a GraphQL query, never a mutation (that is '
-            "github_write(method='api')). get kind='run', target=run_id, include=['log'] reads a completed run's "
-            "log, or a completed job's plain-text log while its parent run is still queued/in progress (optional "
-            'job_id, attempt, failed_only, max_bytes, tail_lines); exact gh stdout bytes, size and sha256 are '
-            'retained as task artifacts before a bounded preview when the log fits max_bytes; past the cap, '
-            "max_bytes describes each run-log path's outcome. failed_only maps to gh --log-failed; a CLI failure "
-            "is a typed error and never silently falls back to REST. The stdout cap does not bound gh's internal "
-            "cache. list kind='artifact', target=run_id pages artifacts using limit/cursor; download "
-            "kind='artifact', target=artifact_id requires max_bytes and retains the exact zip without "
-            'extraction. Writes are github_write; merges are pr_merge.'
-        )
+        "Read GitHub: issues, PRs and discussions with their comments and reviews, checks, workflow runs, "
+        "notifications, releases, labels. Writes are github_write; merges are pr_merge. Methods: "
+        "whoami = the acting login, its token kind and scopes; get = one object by kind and target, and more of it by "
+        "include; list = one page of a kind: 'comment' is the conversation of issues and PRs and 'review_comment' the "
+        "inline code comments, both repo-wide without a target, 'review' the reviews of one PR, 'discussion' the "
+        "discussions or, with a target, one discussion's comments and replies, 'artifact' the artifacts of one run; "
+        "search = issues, PRs or discussions by query; checks = the recorded checks of a PR's head or of a commit; "
+        "download = one artifact as its zip; api = any other REST GET route or GraphQL query. A run's log exists once "
+        "the whole run has completed; before that a completed job's own log is read with job_id."
     ),
     "parameters": {"type": "object", "properties": {
-        "method": {"type": "string", "enum": list(METHODS),
-                   "description": "Operation (see tool description)."},
+        "method": {"type": "string", "enum": list(METHODS)},
         "kind": {"type": "string", "enum": list(KINDS),
-                 "description": "Object kind for get/list/search/download (see tool description)."},
+                 "description": "Required for get, list, search and download"},
         "target": {"type": ["integer", "string"], "default": "",
-                   "description": "issue/PR/discussion number; comment id (get kind=comment|review_comment); release tag; label name; "
-                                  "PR number or 40-hex commit SHA for checks; run id for get run/list artifact, artifact id for download"},
+                   "description": "issue/PR/discussion number; comment id (get); release tag; label name; "
+                                  "PR number or 40-hex SHA for checks; run id for get run/list artifact, artifact id for download"},
         "include": {"type": "array", "items": {"type": "string", "enum": list(FACETS)}, "default": [],
-                    "description": "get facets, first page each (threads includes review-thread ids for github_write resolve_thread); run: log"},
-        "job_id": {"type": "integer", "default": 0, "description": "Run log: job id belonging to the selected run/attempt; omitted reads all jobs"},
-        "attempt": {"type": "integer", "default": 0, "description": "Run: 0 selects latest; logs pin the observed attempt before capture"},
-        "failed_only": {"type": "boolean", "default": False, "description": "Run log: failed steps only; empty when none failed"},
+                    "description": "get: the first page of each. A PR has all but log, an issue has comments, a run has log; threads gives the ids for github_write resolve_thread"},
+        "job_id": {"type": "integer", "default": 0, "description": "Run log: a job of that run and attempt; omitted reads all jobs"},
+        "attempt": {"type": "integer", "default": 0, "description": "The run's attempt; 0 is the latest"},
+        "failed_only": {"type": "boolean", "default": False, "description": "Run log: failed steps only; empty if none"},
         "max_bytes": {"type": "integer",
                       "description": (
-                          'Run log: default 4 MiB, ceiling 32 MiB. Oversize completed run: retain a disclosed prefix of '
-                          'max_bytes. Oversize completed job while parent queued/in progress: refuse, discard partial bytes, '
-                          'retain nothing. Choose enough for its final log. Artifact download requires an explicit cap up to '
-                          '64 MiB.'
+                          "Run log: 4 MiB unless given, at most 32 MiB. A longer log of a completed run is kept up to this "
+                          "size and says so; a longer log of one job, read while its run goes on, is refused and none of it "
+                          "is kept. gh's own cache is not bounded by it. Artifact download: required, at most 64 MiB."
                       )},
-        "tail_lines": {"type": "integer", "default": 120, "description": "Run log preview: last 1–2000 lines, clipped to 400 chars each; read_file pages retained text"},
-        "since": {"type": "string", "default": "", "description": "ISO-8601 UTC instant for supported list/facet timestamps; labels have no since filter"},
+        "tail_lines": {"type": "integer", "default": 120, "description": "Run log: the last 1–2000 lines, 400 chars of each"},
+        "since": {"type": "string", "default": "", "description": "ISO-8601 UTC instant for list (not labels or artifacts), search and the facets comments and review_comments"},
         "cursor": {"type": "string", "default": "", "description": "next_cursor of the previous page (list, search, or get with one facet)"},
         "limit": {"type": "integer", "default": _LIMIT_DEFAULT, "minimum": 1, "maximum": _LIMIT_MAX, "description": "Page size, 1–100"},
         "detail": {"type": "string", "enum": ["concise", "full"], "default": "concise",
-                   "description": "concise = short rows and bounded bodies with the cut stated; full = GitHub's whole objects"},
+                   "description": "concise = short rows, long bodies cut and said so; full = GitHub's whole objects"},
         "query": {"type": "string", "default": "", "description": "search: GitHub search syntax (is:open, label:bug, author:x, updated:>=…)"},
         "fields": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Keep only these keys of each item"},
         "state": {"type": "string", "enum": ["open", "closed", "merged", "all"], "default": "open",
                   "description": "list issue|pr state (merged → search); notification: all = read ones too"},
-        "labels": {"type": "string", "default": "", "description": "list filter: comma-separated label names"},
-        "author": {"type": "string", "default": "", "description": "list filter: author login"},
+        "labels": {"type": "string", "default": "", "description": "list: comma-separated label names"},
+        "author": {"type": "string", "default": "", "description": "list: author login"},
         "wait_seconds": {"type": "integer", "default": 0,
-                         "description": "checks: poll until every registered run completes or this many seconds pass (max 240)"},
-        "route": {"type": "string", "default": "", "description": "api: REST GET route, e.g. repos/{owner}/{repo}/issues/7/timeline?per_page=100"},
+                         "description": "checks: wait for every registered run, at most these seconds (max 240)"},
+        "route": {"type": "string", "default": "", "description": "api: REST GET route, e.g. repos/{owner}/{repo}/issues/7/timeline?per_page=100; it does not replace repo"},
         "graphql": {"type": "string", "default": "", "description": "api: GraphQL query document ($owner/$name are filled from repo when declared)"},
         "variables": {"type": "object", "default": {}, "description": "api: GraphQL variables"},
     }, "required": ["method"]},

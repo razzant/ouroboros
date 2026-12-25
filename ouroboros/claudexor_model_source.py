@@ -157,7 +157,7 @@ def catalog_with_cache_options(connection: str, read: Callable[[], dict]) -> dic
     Capture the build before the transport read: a restart while it is answering cannot attach
     the old program's options to the new engine's build.
     """
-    from ouroboros.llm_claudexor import serving_build
+    from ouroboros.gateways.claudexor_metadata import serving_build
 
     build = serving_build(connection)
     catalog = read()
@@ -172,7 +172,7 @@ def remember_cache_options(connection: str, build: Any, catalog: Mapping[str, An
     A row's options come from that program version. For a typed name absent from the picker the common options
     of a complete list apply. Invalid or missing rows cannot turn a partial intersection into permission.
     """
-    from ouroboros.llm_claudexor import serving_build
+    from ouroboros.gateways.claudexor_metadata import serving_build
 
     if not build or build != serving_build(connection):
         return
@@ -198,15 +198,16 @@ def _offered_options(connection: str) -> Dict[str, set]:
     from ouroboros import llm_claudexor as transport
     from ouroboros.context_timing import timed
     from ouroboros.gateways.claudexor import ClaudexorUnavailable, account_catalog_supported
+    from ouroboros.gateways.claudexor_metadata import serving_build
     from ouroboros.llm_capability_policy import read_optional_operations
 
     build, asked, rows = _OFFERED.get(connection, (None, None, {}))
-    if asked is not None and build == transport.serving_build(connection) and time.monotonic() - asked < _ASK_AGAIN_SEC:
+    if asked is not None and build == serving_build(connection) and time.monotonic() - asked < _ASK_AGAIN_SEC:
         return rows
     try:
         gateway = transport.metadata_gateway(connection, timeout_sec=_ASK_TIMEOUT_SEC)
         try:
-            build = transport.serving_build(connection)
+            build = serving_build(connection)
             if not build:
                 return {}
             operations = read_optional_operations(gateway.operations)
@@ -219,7 +220,7 @@ def _offered_options(connection: str) -> Dict[str, set]:
         return {}
     remember_cache_options(connection, build, answer)
     held, _, rows = _OFFERED.get(connection, (None, None, {}))
-    return rows if held == build == transport.serving_build(connection) else {}
+    return rows if held == build == serving_build(connection) else {}
 
 
 def _closes_history(message: Mapping[str, Any]) -> bool:

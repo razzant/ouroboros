@@ -61,7 +61,7 @@ def test_the_kept_answer_chosen_after_new_words_is_the_current_answer(tmp_path, 
     assert registry._ctx._delivery_candidate is candidate and delivery_subject_hash(registry._ctx, trace) == subject
     assert result["forced_completion_request"]["status"] == "selected"
     assert registry._ctx._acceptance_ack_source_sha256 == owner_source_sha256(registry._ctx)
-    assert "STALE-EVIDENCE" not in str(usage.get("terminal_host_notice") or "")
+    assert "out of date" not in str(usage.get("terminal_host_notice") or "")
     assert registry._ctx._owner_directives[-1]["content"] == followup
 
 

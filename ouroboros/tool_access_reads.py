@@ -67,6 +67,18 @@ def capture_parent_workspace(ctx: Any) -> dict[str, str]:
             "mode": str(getattr(ctx, "workspace_mode", "") or ""), "source": source}
 
 
+def folder_from_parent(parent: dict, named: str, field: str) -> pathlib.Path:
+    """A folder a call names for its child: a relative name is read from the folder ``capture_parent_workspace`` gave."""
+    from ouroboros import work_domain
+
+    path = pathlib.Path(named).expanduser()
+    if path.is_absolute():
+        return path
+    if not parent["root"] or parent.get("availability") == "unavailable":
+        raise ValueError(f"relative {field} needs an available parent folder; name an absolute folder")
+    return work_domain.settle(pathlib.Path(parent["root"]) / path)
+
+
 def _value(record: dict, key: str):
     meta = record.get("metadata")
     return record.get(key) or (meta.get(key) if isinstance(meta, dict) else None)

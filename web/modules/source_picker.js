@@ -184,6 +184,11 @@ function bindSourcePicker(select) {
             if (match) highlight(match.value);
         }
     });
+    // The keyboard stays on the button, so this Escape is Back's, given to the popup on top (layers.js).
+    list.addEventListener('keydown', event => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault(); event.stopPropagation(); close();
+    });
     list.addEventListener('mousedown', event => event.preventDefault()); // keep keyboard/AT focus; touch scroll remains native
     list.addEventListener('wheel', () => { keyboardActive = false; }, { passive: true });
     list.addEventListener('pointerdown', () => { keyboardActive = false; });

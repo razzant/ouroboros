@@ -448,15 +448,15 @@ export async function fetchTaskDetail(taskId) {
 }
 
 /**
- * Strict task-detail read for consumers that must tell a genuinely absent
- * record (404 → null) apart from a failed read (rejects). The lenient
- * fetchTaskDetail above keeps its every-failure→null contract for reconcile
- * flows that treat all misses alike.
+ * Strict task-detail read: a genuinely absent record (404) is null and a failed read rejects, where the lenient
+ * fetchTaskDetail above answers every failure with null for the reconcile flows that treat all misses alike.
+ * `quizId` asks for that one question alone, with its room and wait.
  * @param {string} taskId
  * @returns {Promise<Object|null>} — Python contract: `ouroboros/gateway/contracts.py::TaskDetailResponse`.
  */
-export async function fetchTaskDetailStrict(taskId, { signal } = {}) {
-    const resp = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`, signal ? { signal } : {});
+export async function fetchTaskDetailStrict(taskId, { signal, quizId } = {}) {
+    const url = `/api/tasks/${encodeURIComponent(taskId)}`;
+    const resp = await apiFetch(quizId ? `${url}?quiz_id=${encodeURIComponent(quizId)}` : url, signal ? { signal } : {});
     if (resp && typeof resp.json === 'function') {
         if (resp.ok !== false) return resp.json();
         if (resp.status === 404) return null;
