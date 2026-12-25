@@ -480,7 +480,7 @@ def get_tools() -> List[ToolEntry]:
                     # No enum: '' is as good as none here, and Gemini refuses a whole catalogue over an empty enum member.
                     "model_scope": {"type": "string", "default": "", "description": (
                         "With model, for a room this start creates. '' (default): the room begins on it, though not as my human's "
-                        "choice, even when I cite them. 'work' and 'new_room': as this tool's description says. Where I may not set a room's "
+                        "choice, even when I cite them. 'work', 'new_room': as the description says. Where I may not set a room's "
                         "model, each keeps it to this work.")},
                     "model_as_typed": {"type": "boolean", "default": False, "description": "true: take the id as typed although the catalog has similar ones. This confirms my choice, not that the route exists."},
                     "owner_words": {"type": "string", "description": _OWNER_WORDS_PARAM, "default": ""},
