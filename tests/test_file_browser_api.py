@@ -371,7 +371,7 @@ _LEGACY = {"mkdir": "Path already exists: {}", "copy": "Path already exists: {}"
 
 
 def _snapshot(root: pathlib.Path) -> dict[str, bytes | None]:
-    return {str(p.relative_to(root)): (p.read_bytes() if p.is_file() else None) for p in sorted(root.rglob("*"))}
+    return {p.relative_to(root).as_posix(): (p.read_bytes() if p.is_file() else None) for p in sorted(root.rglob("*"))}
 
 
 def _collide(client: TestClient, root: pathlib.Path, action: str, name: str) -> tuple[object, dict[str, bytes | None], dict[str, bytes | None]]:
