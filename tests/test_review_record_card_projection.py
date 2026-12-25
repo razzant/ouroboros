@@ -19,6 +19,7 @@ import pytest
 from ouroboros import review_ledger as rl
 from ouroboros.agent_task_pipeline import _store_task_result
 from ouroboros.post_task_synthesis import _record_task_facts
+from ouroboros.review_projection import task_review_history
 from ouroboros.task_results import load_task_result
 from supervisor.events_task_done import _task_done_review_projection
 
@@ -174,6 +175,33 @@ def test_card_shows_only_this_tasks_records_and_says_when_older_ones_exist(tmp_p
     assert projection["review_records_omitted"] == "1+"
     (group,) = [g for g in _render("t-many", projection)["groups"] if g["surface"] == "review_record"]
     assert group["countIsAuthoritative"] is False and group["attemptCount"] == SHOWN
+
+
+def test_a_review_whose_index_row_went_to_the_archive_is_still_on_the_card(tmp_path, monkeypatch):
+    """The index rotated between a review and the end of its work: the finished card named no reviewer at all, while the
+    delivery of the same work found the review."""
+    record_id = rl.write_record(tmp_path, _gate_record("t-old"))["record_id"]
+    with monkeypatch.context() as full:
+        full.setattr(rl, "INDEX_MAX_BYTES", 1)
+        rl.write_record(tmp_path, _gate_record("t-other"))
+    assert record_id not in rl.index_path(tmp_path).read_text(encoding="utf-8")
+    projection = _terminal(tmp_path, "t-old")[0]["review_projection"]
+    assert [panel["record_id"] for panel in projection["panels"]] == [record_id]
+    assert projection["review_records_omitted"] == 0, "every part of the index was read"
+    (group,) = [g for g in _render("t-old", projection)["groups"] if g["surface"] == "review_record"]
+    assert group["verdict"] == "FAIL" and group["countIsAuthoritative"] is True
+    # A damaged line names nobody. A part that could not be read may hold more, and the card says so, alone too.
+    with rl.index_path(tmp_path).open("a", encoding="utf-8") as index:
+        index.write('{"record_id": "rl-torn", "task_\n')
+    newer = rl.write_record(tmp_path, _gate_record("t-old"))["record_id"]
+    assert _terminal(tmp_path, "t-old")[0]["review_projection"]["review_records_omitted"] == 0
+    monkeypatch.setattr(rl, "_index_segments", lambda _root, gaps=None: gaps.add("unlistable_archive") or [])
+    projection = _terminal(tmp_path, "t-old")[0]["review_projection"]
+    assert projection["panels"][-1]["record_id"] == newer and projection["review_records_omitted"] == "unknown"
+    alone = _terminal(tmp_path, "t-never-read")[0]["review_projection"]
+    assert alone["panels"] == [] and [gap["review_gap"] for gap in alone["gaps"]] == ["index_unavailable"]
+    with pytest.raises(OSError, match="read in part: unlistable_archive"):  # the history route answers 503, never an early end
+        task_review_history(tmp_path, "t-old", offset=0, limit=5)
 
 
 # What the strictness-keyed composer records (IMPL_SPEC §4.6, names as L1 writes them): the pool

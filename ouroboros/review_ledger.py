@@ -554,14 +554,6 @@ def _index_rows(drive_root: Any, *, task_id: str = "", surface: str = "", limit:
     return out
 
 
-def task_record_page(drive_root: Any, task_id: str, *, offset: int = 0, limit: int = 20,
-                     hot_only: bool = False) -> tuple:
-    """Exact-task index page and next offset; stop after one matching lookahead row."""
-    rows = _index_rows(drive_root, task_id=task_id, exact_task=True, limit=offset + limit + 1, hot_only=hot_only)
-    end = offset + limit
-    return rows[offset:end], end if len(rows) > end else None
-
-
 def recent_records(drive_root: Any, task_id: str = "", limit: int = 20, *, hot_only: bool = False, surface: str = "",
                    gap_reasons: set[str] | None = None) -> List[Dict[str, Any]]:
     """Newest-first index rows (junction for context assembly): the hot index, then archived segments newest-first,
@@ -1592,7 +1584,7 @@ __all__ = [
     "surface_records", "build_rows", "build_wave_record", "RecordUnchanged", "record_cost",
     "distinct_model_facts", "find_reusable", "index_path", "index_row", "ledger_dir", "ledger_root", "load_record",
     "mark_provenance_unknown", "new_record_id", "normalize_model_name", "note_author_decision",
-    "note_commit_landing", "panel_facts", "read_source", "read_selected_source", "task_record_page",
+    "note_commit_landing", "panel_facts", "read_source", "read_selected_source",
     "recent_records", "record_path", "record_sources_resolvable", "reduce_verdict", "retain_text_source", "reuse_key_digest",
     "counted_roster", "record_revision", "revise_record", "row_verdict", "rows_from_plan", "seat_findings", "seat_open", "open_additional_seats", "settle_from_collected",
     "seat_text_source", "settle_pending_payload", "single_question_part",
