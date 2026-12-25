@@ -276,6 +276,33 @@ def test_ollama_in_the_persons_tailnet_is_recognised_and_an_unnamed_server_there
     assert [post["truncate"] for post in ollama.posts] == [False] and facts()["checked"]["type"] == "ollama"
 
 
+def test_a_tailnet_server_keeps_its_redirect_and_a_seen_ollama_keeps_its_hold(install_http, world):
+    """What worked there goes on: a server that sends plain http on to its own certificate is followed (at a home
+    address a redirect is an error). What protected goes on too: where another connection read Ollama, a server that
+    does not name itself gets nothing."""
+    from ouroboros.llm_ollama_guard import UnidentifiedRouteWithheld
+    from ouroboros.provider_connections import connections_meta
+
+    plain, own = "http://gpu-box.tail1234.ts.net/v1", GatewayHTTP(NO_INFORMATION["404"])
+
+    def caddy(request):
+        if request.url.scheme == "http":
+            return httpx.Response(308, headers={"Location": str(request.url.copy_with(scheme="https"))})
+        return own(request)
+
+    world.settings["OPENAI_COMPATIBLE_BASE_URL"] = plain
+    install_http(caddy)
+    assert world()[0]["content"] == "from the gateway" and own.chats == ["/v1/chat/completions"]
+
+    _see_ollama(install_http, base_url=plain)
+    silent = install_http(GatewayHTTP(NO_INFORMATION["404"]))
+    with pytest.raises(UnidentifiedRouteWithheld) as held:
+        world()
+    assert held.value.code == "ollama_guard_held" and silent.chats == []
+    [builtin] = [row for row in connections_meta(world.settings, world.settings) if row["id"] == "openai-compatible"]
+    assert builtin["unidentified"]["ollama"]["type"] == "ollama", "Settings names what holds it"
+
+
 def test_a_route_from_before_the_update_keeps_v1_with_a_caution_until_it_changes(install_http, world, tmp_path):
     from ouroboros import capability_evidence as ce
     from ouroboros.llm_ollama_guard import PRIOR_ROUTES, UnidentifiedRouteWithheld, record_prior_routes

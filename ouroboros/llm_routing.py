@@ -397,12 +397,14 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
         # transport sends no credential (net_transport.openai_client_class).
         # OpenRouter's own endpoint hears the app identity, and a private server is admitted as its own address
         # (``llm_ollama.limit_compatible_send``): a redirect is then an error, never a carrier of either elsewhere.
-        from ouroboros.server_window import private_host
+        # A tailnet node's is followed: a server there often sends plain http on to its own ``.ts.net`` certificate.
+        from ouroboros.server_window import private_host, tailnet_host
         attributed = is_openrouter_endpoint(base_url)
         return {"api_key": api_key, "base_url": base_url, "keyless": keyless, **{k: v for k, v in chosen.items() if v},
                 "default_headers": dict(OPENROUTER_APP_HEADERS) if attributed else {},
                 **({"follow_redirects": False}
-                   if attributed or private_host(base_url) or opencode_go.is_go_chat_route(provider, base_url) else {}),
+                   if attributed or private_host(base_url) and not tailnet_host(base_url)
+                   or opencode_go.is_go_chat_route(provider, base_url) else {}),
                 **_DIRECT_LANE}
     return {
         "api_key": get("api_key", ""),
