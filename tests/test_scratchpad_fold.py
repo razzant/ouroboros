@@ -705,7 +705,7 @@ def test_a_projection_failure_after_the_canonical_fold_reports_the_applied_fold(
     assert _note(0) not in section and _note(2) in section
 
 
-@pytest.mark.parametrize("damage", ['{"notes": []}', '[{"content": "cut'])
+@pytest.mark.parametrize("damage", ['{"notes": []}', '[{"content": "cut', " \n"])
 def test_blocks_that_cannot_be_read_leave_their_last_copy_named_and_are_not_written_over(install, damage):
     env, memory, registry = install
     _tool(registry, content=_note(0))
@@ -717,8 +717,14 @@ def test_blocks_that_cannot_be_read_leave_their_last_copy_named_and_are_not_writ
     assert "which may be behind it" in section and "memory/scratchpad_journal.jsonl" in section
     result = _tool(registry, content=_note(1))
     assert result.status != "ok" and memory.scratchpad_blocks_path().read_text(encoding="utf-8") == damage
+    assert "write [] into it" in result.text
     [failed] = _journal(memory, "block_append_failed")
     assert failed["block"]["content"] == _note(1)  # the note is not lost
+    assert _tool(registry, content="FOLD over a damaged file.", replaces=["0" * 64]).status != "ok"
+    [failed] = _journal(memory, "block_fold_failed")
+    assert failed["fold_block"]["content"] == "FOLD over a damaged file."  # nor is a fold
+    memory.scratchpad_blocks_path().write_text("[]", encoding="utf-8")  # the way out it names
+    assert _tool(registry, content=_note(2)).status == "ok" and [b["content"] for b in _blocks(memory)] == [_note(2)]
 
 
 def test_a_projection_failure_on_append_does_not_hide_the_new_block(install, monkeypatch):

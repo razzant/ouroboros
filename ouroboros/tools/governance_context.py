@@ -279,10 +279,10 @@ def _omitted(text: str) -> bool:
     return text.startswith("[⚠️ OMISSION") or not text.strip()
 
 
-def _tier_one_row(path: str, text: str, reason: str) -> dict:
-    """A document every reviewer carries whole, unless it could not be loaded: the brief says so in its place."""
-    return (_row(path, 1, "navigation", 0, "it could not be loaded, as its place in the brief says") if _omitted(text)
-            else _row(path, 1, "inline", len(text), reason))
+def _whole_row(path: str, tier: int, text: str, reason: str) -> dict:
+    """A document the brief carries whole, unless it could not be loaded: the brief says so in its place."""
+    return (_row(path, tier, "navigation", 0, "it could not be loaded, as its place in the brief says") if _omitted(text)
+            else _row(path, tier, "inline", len(text), reason))
 
 
 def _render(title: str, text: str) -> str:
@@ -509,8 +509,8 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
                      "a rule of this repository's own code; a skill payload is not it"))
     bible = load_governance_doc(root, BIBLE_PATH, on_missing="explicit")
     tier1.append((BIBLE_PATH, bible))
-    inline_texts[BIBLE_PATH] = bible
-    rows.append(_tier_one_row(BIBLE_PATH, bible, "tier 1: every reviewer carries it"))
+    inline_texts.update({} if _omitted(bible) else {BIBLE_PATH: bible})
+    rows.append(_whole_row(BIBLE_PATH, 1, bible, "tier 1: every reviewer carries it"))
     rows.append(_row(CHECKLISTS_ARCHIVE_PATH, 1, NOT_APPLICABLE_DISPOSITION, 0,
                      "standing disclosures of the body's own changes; not a skill rule"))
     plugin_facts = sorted(declares & set(SKILL_PLUGIN_API_FACTS))
@@ -532,7 +532,7 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
         elif packet:
             selected.append((path, text))
             inline_texts[path] = text
-            rows.append(_row(path, 2, "inline", len(text), reason))
+            rows.append(_whole_row(path, 2, text, reason))
         else:
             rows.append(_row(path, 2, "required", len(text), f"{reason}; read it in full"))
     maps: list[str] = []
@@ -675,12 +675,12 @@ def governance_context(
     for path in (BIBLE_PATH, CHECKLISTS_ARCHIVE_PATH):
         if path in carried:
             already = load_governance_doc(root, path, on_missing="silent")
-            rows.append(_tier_one_row(path, already, carried[path]))
+            rows.append(_whole_row(path, 1, already, carried[path]))
             continue
         text = load_governance_doc(root, path, on_missing="explicit")
         tier1.append((path, text))
-        inline_texts[path] = text
-        rows.append(_tier_one_row(path, text, "tier 1: every reviewer carries it"))
+        inline_texts.update({} if _omitted(text) else {path: text})
+        rows.append(_whole_row(path, 1, text, "tier 1: every reviewer carries it"))
     packet = str(delivery or PACKET_DELIVERY) == PACKET_DELIVERY
     # Read alone, not through the book: a broken sibling chapter must not take the invariants with it. Exact
     # bytes, as book sources keep them, so a caller suppressing a duplicate compares like with like.

@@ -38,7 +38,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import chat_chain, memory_inventory, memory_view_events, memory_view_telling as tellings
-from ouroboros.chronicle_heads import HeadsUnproven
+from ouroboros.chronicle_heads import HeadsUnproven, defer_membership
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, LEGACY_ROOM_LABEL, legacy_frontier, row_lineage
 from ouroboros.chronicle_store import (CHILD_DRAFT_RIGHT, DELEGATED_FOCUS_ROLES, ChronicleStore, ChronicleViewReader,
                                        capture, draft_signer)
@@ -915,11 +915,8 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     if spec.other_conversations:  # running works and closure notices (``closed.delivery``) of my other conversations
         from ouroboros.projects_registry import list_projects
 
-        try:
+        with conversations.named_in(lost, "project_registry"):  # it makes no readable room history unavailable
             projects = list_projects(root, strict=True, oldest_first=True)
-        except (OSError, ValueError, StoreError) as exc:
-            lost["project_registry"] = type(exc).__name__  # it makes no readable room history unavailable: a named gap
-            log.warning("memory view: project census unavailable (%s)", lost["project_registry"])
         by_room = memory_inventory.open_rows_by_room(root, gaps=gaps, quiet=quiet, sealed=sealed, ordered_seals=ordered_seals,
                                                       sealed_rooms=memory_inventory.conversation_seal_rooms(notes, projects))
     elif spec.room_id is not None:  # the room's facts are counted from its open rows whatever the view prints of them
@@ -942,7 +939,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     if integrating:
         from ouroboros.memory_waiting import measure
 
-        waiting = measure(marks, notes, groups, store.waiting_drafts())
+        waiting = measure(marks, notes, None if "held" in lost else groups, store.waiting_drafts())
     return room, groups, _capture_marks(store, spec, label, marks), waiting, marks, lost
 
 
@@ -973,22 +970,19 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
     def read(candidate, label):
         store, pending, story, story_status, refusals = ChronicleViewReader(root), [], None, {}, []
         args = memory_inventory.view_capture_args(spec, heads=candidate and activate)
-        try:
-            with capture(root, **args) as derived, ExitStack() as proof:
-                frontier, sequence = legacy_frontier(store), store.newest_sequence()  # the marks below read this state
-                if args["view_plan"].heads and derived is not None and derived.get("membership_proof") is None:
-                    # Defer publication of answers without moving the first membership read ahead of its consumer.
-                    derived["membership_proof"] = proof
-                    proof.callback(derived.pop, "membership_proof")
-                    if membership := derived.get("membership"):  # a caller can already hold a membership snapshot
-                        proof.enter_context(membership.rooms.defer_answers())
-                seed_sealing = activate and (spec.room_id is not None or spec.other_conversations)
-                story, story_status, refusals = (capture_story(store, root, label, seed_sealing=seed_sealing, defer=pending.append)
-                                                 if spec.story else ([], {}, []))
-                live = (_capture_live(store, root, spec, label, story, grouped=proof.close) if activate
-                        else (None, [], _capture_marks(store, spec, label), {}, None, {}))  # passive: marks, no open dialogue
-        except StoreError as exc:
-            live, story = journal_alone(store, spec, label, story, _notes_by_room, exc), story or []
+        with capture(root, **args) as derived:
+            frontier, sequence = legacy_frontier(store), store.newest_sequence()  # the marks below read this state
+            try:
+                with ExitStack() as proof:
+                    if args["view_plan"].heads and derived is not None and derived.get("membership_proof") is None:
+                        defer_membership(derived, proof)
+                    seed_sealing = activate and (spec.room_id is not None or spec.other_conversations)
+                    story, story_status, refusals = (capture_story(store, root, label, seed_sealing=seed_sealing, defer=pending.append)
+                                                     if spec.story else ([], {}, []))
+                    live = (_capture_live(store, root, spec, label, story, grouped=proof.close) if activate
+                            else (None, [], _capture_marks(store, spec, label), {}, None, {}))  # passive: marks, no open dialogue
+            except StoreError as exc:  # my journal stands pinned here
+                live, story = journal_alone(store, spec, label, story, _notes_by_room, exc), story or []
         for remember in pending:
             remember()
         return (*live, frontier, sequence, story, story_status, refusals, memory_inventory.tail_filling(derived))
@@ -1023,7 +1017,7 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
     status = {**status, **({"tail_facts": "filling"} if filling else {}), **lost}  # filling: read live, the stored tail lacks rows
     return MemoryViewSnapshot(spec=spec, store_status=status,
                               frontier={"status": frontier.get("status"), "pos": frontier.get("pos")},
-                              story=tuple(story), room=bare if "held" in lost else room, conversations=tuple(groups), marks=tuple(marks), waiting=waiting,
+                              story=tuple(story), room=room or (bare if "held" in lost else None), conversations=tuple(groups), marks=tuple(marks), waiting=waiting,
                               legacy_blocks=story_status, fallback_refusals=tuple(refusals), owner_words=owner_words, owner_words_sources=word_sources,
                               chronicle_sequence=sequence)
 
@@ -1528,7 +1522,7 @@ def _room_parts(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]
     parts = [piece(("owner_words",), lambda: snapshot.owner_words)]
     spec = snapshot.spec  # a view drawing nothing of its room (a declared request's) prints no ``## This room``
     room = snapshot.room if spec.room_page or spec.room_lanes or spec.origin_words else None
-    if not snapshot.active and room:
+    if room and not snapshot.holds("room"):
         parts.append(piece(("inactive_room",), lambda: (
             f"{_room_heading(room)}\n\nOpen conversation unavailable {'now' if unread(snapshot) else 'until my memory is activated'} "
             f"({snapshot.store_status.get('reason')}); read it: chat_history(count=100) — every room, newest first.")))
@@ -1542,7 +1536,7 @@ def _room_parts(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]
         parts.append(piece(("late_reviews",), lambda: _late_reviews_text(late, snapshot.spec.role, part=part)))
     if ordinary:
         parts.append(piece(("marks",), lambda: _marks_text(ordinary, part=part)))
-    if room and snapshot.active:
+    if room and snapshot.holds("room"):
         parts.append(piece(("room", tuple((step, gone.get(step, ())) for step in _ROOM_STEPS)),
                            lambda: _room_text(room, gone, part=part, pages=pages)))
         if pages is not None:
@@ -1564,27 +1558,28 @@ def working_sources_line(spec: ViewSpec, snapshot: Optional[MemoryViewSnapshot] 
     """
     room = snapshot.room if snapshot is not None and isinstance(snapshot.room, dict) else {}
     where = str(room.get("label") or (f"chat {spec.room_id}" if spec.room_id is not None else ""))
-    story = "the top level of your story"
-    marks = "the memory marks of that room and global ones" if spec.marks == "room_and_global" else "all memory marks"
     loaded = [*(["the Constitution and system prompt"] if governed else []), "the body map", "your identity"]
     missing, memory = [] if governed else ["the Constitution or the system prompt, as its place above says"], []
-    (memory if spec.story else missing).append(story)
+    if spec.story:
+        memory.append(("story", "the top level of your story"))
+    else:
+        missing.append("the top level of your story")
     if spec.room_id is not None and spec.room_page:
-        memory.append(f"the page of your parent's room {where}")
+        memory.append(("room", f"the page of your parent's room {where}"))
     if spec.room_id is not None and spec.room_lanes:
-        memory.append(f"the open conversation of {where}")
+        memory.append(("room", f"the open conversation of {where}"))
     else:
         missing.append("raw conversations")
     if spec.room_id is not None and spec.origin_words and (snapshot is None or room.get("origins") != []):
-        memory.append("the words that started that work")
+        memory.append(("room", "the words that started that work"))
     if spec.marks != "none":
-        memory.append(marks)
+        memory.append(("marks", "the memory marks of that room and global ones" if spec.marks == "room_and_global" else "all memory marks"))
     if spec.other_conversations:
-        memory.append("my other conversations")
+        memory.append(("conversations", "my other conversations"))
     else:
         missing.append("other conversations")
-    loaded += [name for name in memory if snapshot is None or snapshot.holds({story: "story", marks: "marks"}.get(name, ""))]
-    if unheld := [name for name in memory if name not in loaded]:
+    loaded += [name for part, name in memory if snapshot is None or snapshot.holds(part)]
+    if unheld := [name for _part, name in memory if name not in loaded]:
         why = "it could not be read at this start" if unread(snapshot) else "my memory is not activated yet"
         missing.append(f"{', '.join(unheld)} ({why}: {snapshot.store_status.get('reason')})")
     loaded.append("knowledge (overview, index, project journal and workpad)" if spec.knowledge

@@ -101,23 +101,38 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summarie
 
 
 @contextlib.contextmanager
-def _named_in(lost: Optional[Dict[str, str]], what: str) -> Iterator[None]:
-    """A read of the task store beside my conversations: its failure is named in ``lost``, and they stay."""
+def named_in(lost: Optional[Dict[str, Any]], what: str) -> Iterator[None]:
+    """A read beside my conversations: its failure is named in ``lost`` by its error type, and they stay."""
     import sqlite3
 
     from ouroboros.store import StoreError
 
     try:
         yield
-    except (sqlite3.Error, OSError, ValueError, StoreError) as exc:
+    except (sqlite3.Error, OSError, ValueError, AttributeError, StoreError) as exc:
         if lost is None:
             raise
         lost[what] = type(exc).__name__
         logging.getLogger(__name__).warning("memory view: %s unavailable (%s)", what, lost[what])
 
 
+def capture(*args: Any, lost: Optional[Dict[str, Any]] = None, **facts: Any) -> List[Dict[str, Any]]:
+    """The other conversations, by key (``_capture``). A dialogue that fails under them leaves none and is named in ``lost``:
+    this room, my story and my marks were read before them. Without ``lost`` the failure is raised."""
+    from ouroboros.memory_view_marks import unread_dialogue
+    from ouroboros.store import StoreError
+
+    try:
+        return _capture(*args, lost=lost, **facts)
+    except StoreError as exc:
+        if lost is None:
+            raise
+        lost.update(unread_dialogue(exc, "marks", "story", "room"))
+        return []
+
+
 @timed_section("memory_view.conversations")
-def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room: Mapping[str, List[Entry]],
+def _capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room: Mapping[str, List[Entry]],
             notes: Mapping[str, List[Dict[str, Any]]], lineage: Mapping[str, Any], *, quiet: Mapping[str, List[Entry]],
             sealed: Mapping[str, List[Entry]], gaps: Mapping[str, set], projects: Any,
             summaries: Optional[Mapping[str, Any]] = None,
@@ -134,7 +149,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
     summaries = gists(by_room, chat_chain.format_address, quiet, sealed)[0] if summaries is None else summaries
     membership = memory_inventory.membership_facts(root)
     running: Dict[str, List[str]] = {}
-    with _named_in(lost, "running_works"):
+    with named_in(lost, "running_works"):
         running = running_by_room(root, by_room, notes, membership.bindings, projects or [])
     rooms = sorted(set(by_room) | set(notes) | {room for room, kinds in gaps.items() if kinds}
                    | {room for room, tasks in running.items() if tasks})
@@ -310,7 +325,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
                 tasks.setdefault(task, []).append((entry, cls))
         item["tasks"] = sorted((_task_line(task, rows, summaries) for task, rows in tasks.items()), key=lambda line: line["pos"])
     focus: Dict[str, str] = {}
-    with _named_in(lost, "running_works"):
+    with named_in(lost, "running_works"):
         focus = _running_focus(root, {task for group in groups.values() for task in group["running"]})
     for group in groups.values():
         group["running"] = [f"get_task_result(task_id='{task}')" + (f": {focus[task]}" if task in focus else "")

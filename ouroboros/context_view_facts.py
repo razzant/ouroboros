@@ -255,7 +255,8 @@ def registry_fact(snapshot):
     A fact of the capture, never a waiting class; "" when all of it was read or this view does not read it."""
     status, said = snapshot.store_status, ""
     if status.get("state") == "dialogue_unreadable":
-        said += (f"; my conversations could not be read at this start ({status.get('reason')}): what was said there and what "
+        which = "my other conversations" if "room" in status.get("held", ()) else "my conversations"
+        said += (f"; {which} could not be read at this start ({status.get('reason')}): what was said there and what "
                  "waits is unknown here, not absent; chat_history reads them")
     if error := status.get("project_registry"):
         said += (f"; my other conversations were read without the Project registry ({error}): a running work bound only "
@@ -302,7 +303,7 @@ def resident_fact(core, snapshot, receipt):
 
 def _resident_text(snapshot, level):
     if not snapshot.active:
-        return f"; resident parts not measured: my memory is not active ({snapshot.store_status.get('state')})"
+        return f"; resident parts not measured: this view of my memory is not whole ({snapshot.store_status.get('state')})"
     gone, spec, sizes = dict(level.addressed), snapshot.spec, []
     ordinary = [mark for mark in snapshot.marks if not mark.get("late_review")]
     if ordinary:  # the same piece the view's room price keeps (``memory_view._room_parts``)

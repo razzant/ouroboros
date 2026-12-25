@@ -546,7 +546,7 @@ def test_old_writes_before_a_torn_row_are_not_news_at_the_next_wake(tmp_path, mo
     from ouroboros import knowledge, knowledge_versions
 
     if block:
-        monkeypatch.setattr(knowledge_versions, "_BLOCK", block)
+        monkeypatch.setattr(knowledge_versions, "_TAIL_BLOCK", block)
     scope = "project:fixture-torn"
     target = knowledge.resolve_knowledge_address(tmp_path, "torn", scope)
     note, old = None, []

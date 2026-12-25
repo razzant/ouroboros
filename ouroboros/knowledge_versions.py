@@ -48,6 +48,7 @@ JOURNAL_NAME = "knowledge_history.jsonl"
 INDEX_SOURCE_TYPE = "knowledge_index_source"
 UNKNOWN = "unknown"  # knowledge.UNKNOWN_STAMP: a fact the row does not carry
 _BLOCK = 8 * 1024 * 1024  # one backward read of the journal; a longer line grows across reads
+_TAIL_BLOCK = 64 * 1024  # one backward look for the end of its last whole row
 WRITE_TAIL_BYTES = 8 * 1024 * 1024  # a write keeps both texts whole on a miss
 _FIRST_LINE_CHARS = 120
 _CLAIMS_PUBLICATION, _HEAD_REVIEW = "claims_published", "head_reviewed"  # commit rows beside a note's versions
@@ -173,9 +174,9 @@ def _journal_position(handle: Any, offset: int) -> dict:
 
 
 def _whole_rows_end(handle: Any, end: int) -> int:
-    """The offset after the last whole row before ``end``, read backwards from there."""
+    """The offset after the last whole row before ``end``, read backwards from there: as a rule it is ``end`` itself."""
     while end:
-        start = max(0, end - _BLOCK)
+        start = max(0, end - _TAIL_BLOCK)
         handle.seek(start)
         if cut := handle.read(end - start).rfind(b"\n") + 1:
             return start + cut
@@ -223,7 +224,7 @@ def knowledge_changes(root: Any, boundary: Any, gaps: set) -> tuple[list, Any]:
                     whole = _whole_rows_end(handle, end)
                     current[scope] = _journal_position(handle, whole)
                     if reset_gap:
-                        gaps.add(f"{reset_gap}; re-baselined at current end")
+                        gaps.add(f"{reset_gap}; re-baselined at {whole}")
                     if whole != end:
                         gaps.add(f"knowledge changes unreadable ({scope}): {source}, bytes {whole}..{end} "
                                  f"(end exclusive); incomplete row pending; position stops at {whole}")

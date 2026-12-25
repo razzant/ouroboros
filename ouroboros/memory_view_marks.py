@@ -97,18 +97,22 @@ def unread(snapshot: Any) -> bool:
     return str(snapshot.store_status.get("state")).endswith("_unreadable")
 
 
+def unread_dialogue(exc: Exception, *held: str) -> Dict[str, Any]:
+    """The ``store_status`` of a view whose conversations could not be read, with the parts that were."""
+    log.warning("memory view: the conversations could not be read", exc_info=True)
+    return {"state": "dialogue_unreadable", "reason": f"{type(exc).__name__}: {exc}", "held": list(held)}
+
+
 def journal_alone(store: ChronicleStore, spec: ViewSpec, label: Callable[..., str], story: Any, notes: Callable[..., Any],
                   exc: Exception) -> tuple:
     """``memory_view._capture_live``'s answer where the dialogue or task store failed after my journal answered: its marks
     and what waits in it, no conversations and no count of them. A journal that fails here too says so itself."""
     from ouroboros.memory_waiting import measure
 
-    log.warning("memory view: the open conversations could not be read", exc_info=True)
     acting = store.active_marks(None)
     waiting = ({} if spec.role in DELEGATED_FOCUS_ROLES else measure(acting, notes(store), None, store.waiting_drafts()))
-    return None, [], _capture_marks(store, spec, label, acting), waiting, acting, {
-        "state": "dialogue_unreadable", "reason": f"{type(exc).__name__}: {exc}",
-        "held": ["marks", *(["story"] if story is not None else [])]}
+    return None, [], _capture_marks(store, spec, label, acting), waiting, acting, unread_dialogue(
+        exc, "marks", *(["story"] if story is not None else []))
 
 
 def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., str], marks=None) -> List[Dict[str, Any]]:

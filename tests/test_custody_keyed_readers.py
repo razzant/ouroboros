@@ -465,9 +465,12 @@ def test_live_runs_that_cannot_be_read_are_said_and_take_no_other_line(tmp_path,
     assert _delegated_lines(tmp_path, task_id="own") == ([] if first else before)
 
 
-def test_a_patch_folder_that_cannot_be_resolved_costs_only_the_match_with_mine(tmp_path):
+def test_a_patch_folder_that_cannot_be_resolved_costs_only_the_match_with_mine(tmp_path, monkeypatch):
+    from ouroboros import config
+
     loop = tmp_path / "loop"
     loop.symlink_to(loop)
+    monkeypatch.setattr(config, "get_subagent_projects_root", lambda: loop)  # nor does this one hide a line
     patch = {**SETTLED, "task_id": "owner", "patch_captured": True}
     _put_many(tmp_path, [("run-a-loop", {**patch, "snapshot_id": "snap-1", "target_root": str(loop)}),
                         ("run-b-mine", {**patch, "snapshot_id": "snap-2", "target_root": "/tmp/mine"})])

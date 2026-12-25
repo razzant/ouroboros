@@ -293,11 +293,11 @@ def _busy(*_a, **_k):
     raise StoreBusy("another writer holds it")
 
 
-@pytest.mark.parametrize("where", ["a row's body", "the whole store"])
+@pytest.mark.parametrize("where", ["a row's body", "the whole store", "under my other rooms"])
 def test_a_dialogue_that_cannot_be_read_takes_the_conversations_and_nothing_my_journal_gave(tmp_path, monkeypatch, where):
     """A dialogue store that fails after my journal answered: my marks, the story if it was read, what waits in my journal
     and its position stay, each reader is told the gap, and the view is not ``active``: nothing follows from what it lacks."""
-    from ouroboros import dialogue_store
+    from ouroboros import dialogue_store, memory_sealing
     from ouroboros.context_view_facts import registry_fact
     from tests.test_mark_anchors import ctx_for, mark
 
@@ -311,22 +311,34 @@ def test_a_dialogue_that_cannot_be_read_takes_the_conversations_and_nothing_my_j
     if where == "a row's body":
         monkeypatch.setattr(chat_chain, "rows_by_address", _busy)
         monkeypatch.setattr(chat_chain, "read_by_address", _busy)
-    else:
+    elif where == "the whole store":
         monkeypatch.setattr(dialogue_store, "transaction", _busy)
+    else:
+        monkeypatch.setattr(memory_sealing, "linked_rows", _busy)
+    pinned, marks_of = [], ChronicleStore.active_marks
+    monkeypatch.setattr(ChronicleStore, "active_marks",
+                        lambda self, *args: pinned.append(self._pinned() is not None) or marks_of(self, *args))
     short = mv.capture_memory_view(tmp_path, MAIN_TASK, spec)
 
     assert not short.active and short.store_status["state"] == "dialogue_unreadable"
-    assert short.chronicle_sequence == whole.chronicle_sequence and short.marks == whole.marks
+    assert short.chronicle_sequence == whole.chronicle_sequence and short.marks == whole.marks and pinned and all(pinned)
     assert set(whole.waiting) - set(short.waiting) == {"conversations"}  # not counted: never a zero
     room, story = mv.render_room(short), mv.render_story(short)
     assert "KEEP_THIS" in room and "activated" not in room and "## Other conversations" not in room
-    assert "## This room (Main [chat_id=1])\n\nOpen conversation unavailable now (StoreBusy: another writer holds it)" in room
     assert "what waits is unknown here, not absent" in registry_fact(short)
-    if where == "a row's body":
-        assert short.story == whole.story and story == mv.render_story(whole)
-    else:  # the story's own first read met it
+    gap = "## This room (Main [chat_id=1])\n\nOpen conversation unavailable now (StoreBusy: another writer holds it)"
+    if where == "under my other rooms":  # this one was read before them
+        assert short.room == whole.room and gap not in room and room == mv.render_room(dataclasses.replace(whole, conversations=()))
+        assert "; my other conversations could not be read" in registry_fact(short)
+    else:
+        assert short.room == {"room_id": "1", "label": "Main"} and gap in room and "; my conversations could" in registry_fact(short)
+    if where == "the whole store":  # the story's own first read met it
         assert story.startswith("## My story — unavailable now (StoreBusy") and mv.LEGACY_FILE not in story
+    else:
+        assert short.story == whole.story and story == mv.render_story(whole)
     assert mv.snapshot_json(mv.snapshot_from_json(mv.snapshot_json(short))) == mv.snapshot_json(short)
+    if where == "under my other rooms":  # a helper reads none of them
+        return
     line = mv.working_sources_line(helper, mv.capture_memory_view(tmp_path, child, helper))
     loaded, missing = line.split("Not loaded: ")
     assert "the memory marks of that room" in loaded and "the page of your parent's room" not in loaded

@@ -476,9 +476,9 @@ class Memory:
         except Exception as error:
             # The atomic canonical write leaves the complete old file when it raises.
             failure = f"{type(error).__name__}: {error}"
-            if state.get("preserved"):
-                append_jsonl(self.journal_path(), {"ts": utc_now_iso(), "type": "block_fold_failed",
-                                                   "entry_id": state["entry_id"], "error": failure})
+            append_jsonl(self.journal_path(), {
+                "ts": utc_now_iso(), "type": "block_fold_failed", "error": failure,
+                **({"entry_id": state["entry_id"]} if state.get("preserved") else {"fold_block": fold})})
             raise ScratchpadFoldFailed("write_failed", failure) from error
         result = {"block": fold, **state}
         try:
@@ -528,11 +528,18 @@ class Memory:
             data = bp.read_text(encoding="utf-8")
         except FileNotFoundError:
             return []
-        blocks = json.loads(data) if data.strip() else []
-        if strict and (not isinstance(blocks, list) or any(not isinstance(block, dict) for block in blocks)):
-            raise ValueError("memory/scratchpad_blocks.json holds no list of blocks: it is left as it is until it is repaired "
-                             "(memory/scratchpad_journal.jsonl keeps each note)")
-        return blocks if isinstance(blocks, list) else []
+        if not strict:
+            blocks = json.loads(data) if data.strip() else []
+            return blocks if isinstance(blocks, list) else []
+        try:  # a file emptied by a crash is no empty list: that one says []
+            blocks = json.loads(data)
+            if isinstance(blocks, list) and all(isinstance(block, dict) for block in blocks):
+                return blocks
+            why = "another value"
+        except ValueError as exc:
+            why = str(exc)
+        raise ValueError(f"memory/scratchpad_blocks.json holds no list of blocks ({why}) and is left as it is. Repair it, or "
+                         "write [] into it to begin with none; memory/scratchpad_journal.jsonl keeps each note")
 
     def _write_scratchpad_markdown(self, blocks: List[Dict[str, Any]]) -> None:
         if not blocks:

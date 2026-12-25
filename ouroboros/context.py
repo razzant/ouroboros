@@ -787,8 +787,8 @@ def _scratchpad_for_context(memory: "Memory", ctx: Any = None, *, read_only: boo
         if read_only:
             raise
         log.warning("The scratchpad's blocks could not be read; its last rendering stands in", exc_info=True)
-        blocks, gap = [], (f"⚠️ memory/scratchpad_blocks.json could not be read at this start ({type(exc).__name__}): below is "
-                           "its last rendered copy, which may be behind it. The journal holds each note as it was written: "
+        blocks, gap = [], (f"⚠️ memory/scratchpad_blocks.json could not be read at this start ({type(exc).__name__}): below stands "
+                           "its rendered copy, which may be behind it or empty. The journal holds each note as it was written: "
                            f"{memory.scratchpad_journal_reader(ctx)}.\n\n")
     if not blocks:
         flat = read_text(memory.scratchpad_path()) if read_only else memory.load_scratchpad()
@@ -950,7 +950,8 @@ def _connections(tool_registry: Any, task: Dict[str, Any], voice: bool = False) 
 
 _BASE_PROMPT_PATH = "prompts/SYSTEM.md"
 _NOT_LOADED = {  # what stands in the place of a governing text that is missing, blank or not read
-    _BASE_PROMPT_PATH: "You are Ouroboros. Your base prompt could not be loaded.",
+    _BASE_PROMPT_PATH: "You are Ouroboros. Your base prompt could not be loaded. "
+                       "read_file(root='system_repo', path='prompts/SYSTEM.md') reads it where you have that tool.",
     "BIBLE.md": "I could not load BIBLE.md, my constitution, at this start: its rules hold, they are only not before me here. "
                 "read_file(root='system_repo', path='BIBLE.md') reads it where I have that tool."}
 
@@ -1164,7 +1165,8 @@ def _capture_context_core(
     # A shelf that could not be listed names no omission (its outline names the gap); it is never listed twice.
     omitted = held_notes.claimed_topics(canonical_root, names, global_knowledge.get("inventory", ())) if declared else ()
     dynamic_parts = [*world]  # WORLD rides the changing block after its declared head, never the local system message
-    dynamic_parts += ([declared_receipt_section(task, omitted)] if declared else
+    governed = bool(base_prompt_source and bible_source)
+    dynamic_parts += ([declared_receipt_section(task, omitted, governed=governed)] if declared else
                       [report_text(health_section, "health")] if health_section else [])
     if budget_capture is None:
         dynamic_parts.extend(report_text(text, "review_activity") for text in review_activity)
@@ -1244,7 +1246,7 @@ def _capture_context_core(
         if not declared:  # the role line lists what this child's view loaded; a declared request has its receipt
             from ouroboros.memory_view import working_sources_line
 
-            dynamic_parts.append(working_sources_line(view_spec, view, governed=bool(base_prompt_source and bible_source)))
+            dynamic_parts.append(working_sources_line(view_spec, view, governed=governed))
         # A child keeps its own process memory too (owner decision 2026-09-22):
         # its execution drive holds exactly its worker rows, progress is canonical.
         own_drive = memory if context_memory is not memory else None

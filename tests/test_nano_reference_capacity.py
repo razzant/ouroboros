@@ -268,8 +268,8 @@ def test_dump_writes_the_fresh_frame_the_ratchet_counts(tmp_path, monkeypatch):
 
     read, digest = context._read_governance_source, "ab" * 32
 
-    def with_digest(env, path, fallback=""):  # the Body Map's address carries such a digest on a real install
-        text, source = read(env, path, fallback)
+    def with_digest(env, path):  # the Body Map's address carries such a digest on a real install
+        text, source = read(env, path)
         return (f"{text}\n\nA governance digest: {digest}." if path == "BIBLE.md" else text), source
 
     monkeypatch.setattr(context, "_read_governance_source", with_digest)

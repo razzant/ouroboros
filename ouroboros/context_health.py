@@ -367,7 +367,7 @@ class _Slim(NamedTuple):
 
 
 def _cause(exc: Exception) -> str:
-    return f"{type(exc).__name__}: {str(exc)[:200]}"
+    return f"{type(exc).__name__}: {' '.join(str(exc).split())[:200]}"
 
 
 def _keep(kept: List[Any], run_id: str, select: Callable[[], List[Any]], gaps: List[str]) -> None:
@@ -656,9 +656,9 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
         from ouroboros.config import get_subagent_projects_root
         from ouroboros.launch_roots import WorkRootUnavailable
 
-        try:
-            projects_root = pathlib.Path(get_subagent_projects_root()).expanduser().resolve()
-        except WorkRootUnavailable:  # undecided: no folder is "yours" through it; every warning still shows
+        try:  # undecided or not to be resolved: no folder is "yours" through it; every warning still shows
+            projects_root = resolve_path_allow_missing(pathlib.Path(get_subagent_projects_root()).expanduser())
+        except (WorkRootUnavailable, RuntimeError):
             projects_root = None
         for run in patches:
             # C1: a settled mutating run's work lives in its private snapshot (and its
