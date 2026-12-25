@@ -3,7 +3,7 @@
    accessible data table every chart carries, the finite-value coercion, the
    table cell renderer with its number formatter and http(s)-only link guard,
    and the dotted-path reader (`getPath`) the whole declarative renderer in
-   widgets.js shares with them. Moved out of widgets.js unchanged (widgets
+   widget_render.js shares with them. Moved out of widgets.js unchanged (widgets
    lifecycle phase 3; the table cell helpers in the cycle-A fix round). */
 
 import { THEME_TRANSITION, seriesColours } from './theme_palette.js';
