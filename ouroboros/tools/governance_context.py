@@ -165,8 +165,8 @@ NAVIGATION_WORDS = {
         PACKET_DELIVERY: (
             "## Governance navigation (index of sources not inlined)",
             "This packet delivers the supplied rules and selected sections as governance evidence. A chapter may arrive in "
-            "parts, so a passage that a part calls above or below may be indexed only. This row has no "
-            "repository tools: indexed-only ranges were NOT delivered as governance. State any remaining uncertainty."),
+            "parts, so a passage that a part calls above or below may not be here. This row has no repository tools: "
+            "what is only named or indexed was NOT delivered as governance. State any remaining uncertainty."),
         RETRIEVING_DELIVERY: (
             "## Governance navigation (read on demand)",
             "The rules above are the ones this change activates. Available sources below remain complete on disk "
