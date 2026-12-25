@@ -71,7 +71,6 @@ def quiet_tick(tmp_path, monkeypatch):
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])
     monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))
     monkeypatch.setitem(subscription_census._PASS, "dispatched", time.time())  # its own cadence: not this fixture's
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     # Not this fixture's duty: the real child's own thread would outlive the test (it has its own tests).
     monkeypatch.setattr(sm, "_tick_maintenance_child", lambda: None)
     monkeypatch.setattr(queue, "RUNNING", {})
@@ -1053,7 +1052,6 @@ def test_startup_custody_still_runs_inline_and_starts_no_maintenance_thread(tmp_
 
     order: list = []
     monkeypatch.setattr(sm, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(pc, "reap_orphaned_processes",
                         lambda root, **kw: order.append(("reap", threading.current_thread().name)) or [])
     monkeypatch.setattr(sm, "_reconcile_delegated_runs",

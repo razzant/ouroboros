@@ -63,6 +63,7 @@ class InstalledSkill(TypedDict, total=False):
     live_loaded: bool
     live_reason: str
     retained_companions: Dict[str, str]  # registered names awaiting confirmed exit, with supervisor reasons
+    left_running: Dict[str, str]  # PID to program: what a companion had set apart from itself and its stop left running
     process: str  # "", server or worker
     server_reconcile: str
     health_regressed: bool
