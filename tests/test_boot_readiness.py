@@ -277,7 +277,7 @@ def test_interrupted_reset_serves_recovery_without_opening_the_old_profile(boot_
         assert not (root / "settings.json").exists(), "a held boot authored no replacement profile"
         assert client.get("/api/reset").json()["status"] == "interrupted"
         text, said = boot_notice(srv.app.app.state)
-        assert reason in text and "not saved" in text and said == {}
+        assert reason in text and "not saved" in text and said["notice"]["code"] == "boot_held_reset"
         # The held boot applies exactly one read-only UI choice, even a disabled or custom main interface.
         assert loads == [{}], "the held boot requests no settings migration"
         assert applied == [{"OUROBOROS_UI_DIR": selected}]
@@ -1187,22 +1187,26 @@ def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app
     monkeypatch.setattr(srv, "_run_supervisor", lambda *_a, **_kw: pytest.fail("work began on limits nobody chose"))
     with TestClient(srv.app) as client:
         boot = _health(client)["boot"]
-        cause = {"damaged": "Expecting property name", "emptied": "it is empty"}.get(
-            left, os.strerror(errno.EACCES if os.name == "nt" else errno.EISDIR))
-        assert boot["phase"] == "failed" and f"could not read settings.json ({cause}" in boot["error"]
-        assert ("delete the file" in boot["error"]) is (left == "emptied"), "only a file with nothing in it may be given up"
-        assert ("anybody can enter until a password is set" in boot["error"]) is (left == "emptied"), "what goes with it is said there"
+        kind, cause = {"damaged": ("settings_damaged", "Expecting property name"), "emptied": ("settings_empty", "")}.get(
+            left, ("settings_unreadable", os.strerror(errno.EACCES if os.name == "nt" else errno.EISDIR)))
+        words, _, why = boot["error"].partition("\n")
+        assert boot["phase"] == "failed" and words == server_liveness.HELD_WORDS[kind], "plain words first, the same for everybody"
+        assert cause in why and bool(cause) is bool(why), "the technical cause stands apart"
+        assert ("delete the file" in words) is (left == "emptied"), "only a file with nothing in it may be given up"
+        assert ("anybody can enter until a password is set" in words) is (left == "emptied"), "what goes with it is said there"
         assert str(tmp_path) not in boot["error"], "this answer is open to anybody: the path stays in the log"
         assert client.get("/api/state").json()["supervisor_ready"] is False
         assert client.get("/api/onboarding").status_code == 204
         assert client.get("/onboarding", follow_redirects=False).headers["location"] == "/"
         refused = client.get("/api/onboarding/bootstrap")
         assert (refused.status_code, refused.json()["reason_code"]) == (409, "settings_unreadable")
-        assert server_liveness.boot_notice(srv.app.app.state)[0] == f"⚠️ {boot['error']} This message was not saved."
+        text, said = server_liveness.boot_notice(srv.app.app.state)
+        assert text == f"⚠️ {words} This message was not saved."
+        assert (said["notice"]["code"], said["notice"].get("details", "")) == (f"boot_held_{kind}", why)
         command = client.post("/api/command", json={"cmd": "hello"})
         assert (command.status_code, command.json()["error"]) == (409, boot["error"]), "it named a setup nobody has to do"
     assert [row.getMessage() for row in caplog.records if "settings.json" in row.getMessage() and row.levelname == "ERROR"] == [
-        f"{boot['error']} ({config.SETTINGS_PATH})"], "one line of the log says it all"
+        f"{' '.join(filter(None, (words, why)))} ({config.SETTINGS_PATH})"], "one line of the log says it all"
     _wait(lambda: owed == [root])  # what every start owes the one before it
 
 
