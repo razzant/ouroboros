@@ -40,7 +40,7 @@ from ouroboros.config import (
     get_llm_transport_read_timeout_sec,
     get_task_abs_ceiling_sec,
 )
-from ouroboros.review_continuation import CONTINUE_SEATS_SCHEMA
+from ouroboros.review_continuation import CONTINUE_SEATS_SCHEMA, CONTINUED_SEAT
 from ouroboros.review_execution_projection import plan_reply_name
 from ouroboros.tools import plan_ask, plan_packet
 from ouroboros.tools.plan_review_runtime import REVIEWER_EFFORT_SCHEMA as _REVIEWER_EFFORT_SCHEMA
@@ -77,7 +77,7 @@ _DONE_WHEN_SCHEMA = {
         "type": "object", "additionalProperties": False,
         "properties": {
             "id": {"type": "string", "description": "Your stable name for this outcome (minted claim_N when absent); link verify_and_record receipts via criterion_id."},
-            "claim": {"type": "string", "description": "The observable outcome acceptance will judge — what is true when the work is done — or a method my human fixed for this work, never a method of my own choosing."},
+            "claim": {"type": "string", "description": "The observable outcome acceptance will judge — what is true when the work is done — or a method your human fixed for this work, never a method of your own choosing."},
             "support": {"type": "string", "description": "How it will be shown, in your words: a command and its expected output, a screenshot and what it must show, a judgment and by whom, the owner confirming."},
             "surface": {"type": "string", "description": "Optional: the interface or place where the claim is observed."},
         },
@@ -90,30 +90,19 @@ _DONE_WHEN_SCHEMA = {
 _SCHEMA = {
     "name": "plan_task",
     "description": (
-        (
-            'Record a plan or consult a council for code, research, deliverables, computer use or action in the '
-            'world. WRITE (free): goal, done_when, affected_paths and/or plan create a revision. Omitted fields '
-            'carry forward. Identical content changes nothing. First revision requires affected_paths ([] for no '
-            'changed files). A body path makes it a body plan and gives participants the constitutional pack. '
-            "ASK (the only paid act): ask='council' sends the current revision to the review pool (Main alone "
-            'when no reviewer is marked), ask=[ids] to exactly those participants — pool seats or any enabled '
-            "catalog row (unticked advisers are heard, not counted); a body plan's first ask outside Cyber Pro "
-            'requires a ticked reviewer and a reason when narrowed; Cyber Pro is free. Later asks use the named '
-            "rows. Asked before any revision, an ask is a reading: participants receive my human's words, the "
-            'objective with its author, the room and my message — no plan — and say how they read the request; '
-            'nothing they raise then holds, and the first reading of declared body work is seated like a body '
-            "plan's first ask. Participants answer in parallel the first time and see each other's answers on "
-            'later asks; each receives the plan or its delta, the council so far, its own open objections, your '
-            'message and your attachments. Each answer that arrives while this task runs reaches you at your '
-            'next step; a pending ask holds no ending, and a reply after the task ends is kept in its plan '
-            'record and shows as late feedback in this room when the room is known; the mailbox gets one frame '
-            'when every counted participant has settled, answered or not. READ (no arguments, free) shows the '
-            'current revision, every open objection with who raised it, who saw which revision, the latest '
-            'contributions and the pending asks. An objection stands until the participant who raised it '
-            'withdraws it (ask that participant again after you revise or argue); nobody votes and there is no '
-            'verdict. An open objection is disclosed in your final answer; nothing holds it. The old '
-            'spec/review_disposition form is refused at $0.'
-        )
+        'Record a plan or consult a council for code, research, deliverables, computer use or action in the world. '
+        'WRITE (free): goal, done_when, affected_paths and/or plan create a revision. Omitted fields carry forward. '
+        "Identical content changes nothing. A path in Ouroboros's own body makes it a body plan and gives participants "
+        "the constitutional pack. ASK (the only paid act): ask='council' sends the current revision to the review pool "
+        '(Main alone when no reviewer is marked), ask=[ids] to exactly those participants. Asked before any revision, '
+        "it is a reading: participants receive your human's words, the objective with its author, the room and your "
+        'message, no plan, and say how they read the request; nothing they raise then holds. Participants answer in '
+        "parallel the first time and see each other's answers on later asks; each receives the plan or its delta, the "
+        'council so far, its own open objections, your message and your attachments. You go on working while they '
+        'answer, and a pending ask holds no ending. READ (no arguments, free) shows the current revision, every open '
+        'objection with who raised it, who saw which revision, the latest contributions and the pending asks. An '
+        'objection stands until the participant who raised it withdraws it (ask that participant again after you revise '
+        'or argue); nobody votes and there is no verdict.'
     ),
     "parameters": {
         "type": "object",
@@ -130,10 +119,13 @@ _SCHEMA = {
                                                         "expensive-to-reverse decisions with their alternatives, risks.")},
             "ask": {
                 "anyOf": [{"type": "string", "enum": ["council"]}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
-                "description": ("Whom to ask now: 'council' = the review pool; or participant ids (pool seat ids, catalog row ids/handles). "
-                                "Named recipients only — nothing is sent unless you ask. Before any revision, they read the request."),
+                "description": ("Whom to ask now: 'council' = the review pool; or participant ids (pool seat ids, catalog row ids/handles; "
+                                "unticked rows are heard, not counted). Nothing is sent unless you ask."),
             },
-            "reason": {"type": "string", "description": "Why these reviewers: required outside Cyber Pro when a first ask about your own code names fewer than all ticked reviewers; later asks name any enabled rows. Advisers are heard, not counted."},
+            "reason": {"type": "string", "description": (
+                "Why these reviewers. Outside Cyber Pro the first ask about a body plan, and the first reading of declared body "
+                "work, names at least one ticked reviewer, with a reason when it names fewer than all; later asks go to any "
+                "enabled rows you name.")},
             "message": {"type": "string", "description": "What you want from the asked participants now (what changed, what you decided and why, what to look at)."},
             "attach": {"type": "array", "items": {"type": "string"},
                        "description": ("Evidence locators for the asked participants: a file path (relative to the subject "
@@ -147,7 +139,7 @@ _SCHEMA = {
             "reviewer_effort": {**_REVIEWER_EFFORT_SCHEMA, "description": "Optional panel strength for THIS ask (Auto rows, clamped into the owner's effort range)."},
             "continue_seats": {**CONTINUE_SEATS_SCHEMA, "description": (
                 "Alone: continue stopped session participants of an EARLIER ask, each named as the read's continuable "
-                "offer gives it; the same ask, revision and thread, never a new ask. " + CONTINUE_SEATS_SCHEMA["description"])},
+                "offer gives it; the same ask, revision and thread, never a new ask. " + CONTINUED_SEAT)},
         },
         "required": [],
     },
@@ -482,7 +474,8 @@ def _ask_summary(prepared: Any, record: Mapping[str, Any], record_id: str) -> st
         lines.append(f"Still working: {', '.join(running)}.")
     if awaiting or running:
         lines.append("Answers settle in the background and reach you at your next step while this task runs; plan_task() reads "
-                     "them; a pending ask holds no ending, and a reply after the task ends is kept in its plan record and "
+                     "them, and one mailbox message comes when every counted participant has settled, answered or not. A "
+                     "pending ask holds no ending, and a reply after the task ends is kept in its plan record and "
                      "shows as late feedback in this room when the room is known.")
     return "\n".join(lines)
 

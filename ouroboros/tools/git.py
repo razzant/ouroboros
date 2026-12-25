@@ -1439,13 +1439,12 @@ def get_tools() -> List[ToolEntry]:
     from ouroboros.review_doctrine import AUTHOR_DISPOSITION_SCHEMA
     from ouroboros.review_waiting import wake_on_schema
     reviewed_commit_contract = (  # one contract, two leads: the older name keeps it whole for callers that see only that name
-        "free deterministic checks, tests preflight, then both panel questions. Every outcome, including PASS or pending, "
-        "returns before commit/tag/push. Commit with review_reference + author_disposition. Test options apply per call. "
-        "Optional preflight_reviewer buys one named worktree look first (review_change surface=preflight). It informs, "
-        "never gates or answers the panel. Omitting it records not_performed, no bypass. Only the panel wave left: no "
-        "new look (reason recorded). Both share code_review_allowance, this work's paid count on outcomes and readbacks. "
-        "Omit reviewers for the whole pool. Outside Cyber Pro include a ticked reviewer and justify any narrowing. "
-        "Cyber Pro chooses freely. Unticked advisers never count."
+        "free deterministic checks, tests, then both panel questions. It takes two calls. The first returns every "
+        "outcome, a PASS or a still running review included, before any commit, tag or push. The second brings "
+        "review_reference and author_disposition, your decision on that outcome: it takes the reviewed paths as they "
+        "are now, or the ones you name, repeats the checks and the tests, asks no reviewer and commits. A new panel is "
+        "paid and counts in the one code-review allowance of this work (code_review_allowance), which review_change "
+        "and a preflight_reviewer share."
     )
     reviewed_commit_description = "Commit already-changed files of Ouroboros's own body (system_repo) through the unified reviewed commit workflow: " + reviewed_commit_contract
     legacy_commit_description = "Older name of commit_reviewed: commit changes to Ouroboros's own body through the same reviewed workflow. It runs " + reviewed_commit_contract
@@ -1458,7 +1457,7 @@ def get_tools() -> List[ToolEntry]:
         "stage_working_files": {"type": "boolean", "default": False, "description": "For this call, stage the working versions named by GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED, including deletions. A pending review keeps its staging for collection; a successful commit keeps the committed versions. A terminal handback without a commit restores prior entries only where safe. The working files remain. Repeat the flag with review_reference and author_disposition to stage today's files; later edits are not covered by the earlier review."},
         "skip_tests": {"type": "boolean", "default": False, "description": "Do not start the gate's own tests for this call, pre-commit or post-commit (a managed resolution and evolution still run theirs). Reviewers are told the gate did not run them and are shown your test_reason and the scripts/safe_test.py runs recorded in this task's or its copy owner's test evidence, unless an earlier run of this process already covers the candidate: then they are told its result and shown no recorded run."},
         "review_rebuttal": {"type": "string", "default": "", "description": "A NEW content-hashed counter-argument buys one paid re-review within capacity; every later code review of this task reads it, whichever copy or checkout it reviews."},
-        "preflight_reviewer": {"type": "string", "default": "", "description": "One ENABLED catalog row (id or handle; a review-pool member or not) for an early informational look at the worktree before the panel, a new look is bought only when the paid review allowance covers it beside a new panel wave; unknown or disabled, or named beside skip_advisory_review=True or an author continuation, is TOOL_ARG_ERROR before anything is staged."},
+        "preflight_reviewer": {"type": "string", "default": "", "description": "One ENABLED catalog row (id or handle; a review-pool member or not) for one early look at the worktree before the panel (review_change surface=preflight). It is paid and only informs: it never gates the commit or answers the panel. A new look is bought only when the allowance covers it beside a new panel wave, else it is left out with the reason recorded. Omitted: no look, recorded as not_performed. Unknown or disabled, or named beside skip_advisory_review=True or an author continuation, it is TOOL_ARG_ERROR before anything is staged."},
         "reviewers": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Enabled catalog ids/handles. Omitted means the whole pool; outside Cyber Pro name at least one ticked reviewer. Cyber Pro composes freely. Unticked advisers are heard, not counted; unknown or disabled is TOOL_ARG_ERROR."},
         "reason": {"type": "string", "default": "", "description": "Why these reviewers; required outside Cyber Pro when you name fewer than all. Missing reason refuses at $0 before staging."},
         "skip_advisory_review": {"type": "boolean", "default": False, "description": "Record that this commit deliberately goes without a preflight (preflight: skipped). The deterministic checks, the tests (see skip_tests) and the panel still run; the opposite of preflight_reviewer."},

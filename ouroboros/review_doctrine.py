@@ -65,9 +65,8 @@ AUTHOR_DISPOSITION_SCHEMA: Dict[str, Any] = {
     },
     "required": ["disposition", "rationale"],
     "description": (
-        "Explicitly accept the candidate this call stages (omitted paths: the paths the referenced review covered) "
-        "after reading the referenced outcome. Optional subagent_check is author evidence, "
-        "not a seat and not a PASS."
+        "Your explicit decision, after reading the referenced outcome, to commit the candidate this call stages "
+        "(omitted paths: the paths the referenced review covered)."
     ),
 }
 
