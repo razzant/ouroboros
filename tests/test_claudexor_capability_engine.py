@@ -122,7 +122,7 @@ def real_engine(request, tmp_path, monkeypatch):
 
 
 def call(fixture, **kwargs):
-    return fixture.client.chat(messages=[{"role": "user", "content": "hello"}], model=MODEL, **kwargs)
+    return fixture.client.chat(**{"messages": [{"role": "user", "content": "hello"}], "model": MODEL, **kwargs})
 
 
 def notices(fixture, monkeypatch):
