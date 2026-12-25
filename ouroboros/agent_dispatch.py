@@ -387,11 +387,12 @@ def _unstarted_terminal(text: str, reason: str, trace: Dict[str, Any]) -> Tuple[
 
 
 def _start_refusal_terminal(refusal: Any) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
-    """The named outcome of a known refusal that ends a start: a window that cannot hold it (``MinimumViewUnfit``),
-    or a server that cannot keep its history whole (``OllamaUpgradeRequired``), whose own sentence names the upgrade."""
+    """The named outcome of a known refusal that ends a start: a window that cannot hold it (``MinimumViewUnfit``), or
+    one whose own sentence says why (``OllamaUpgradeRequired`` names the upgrade, ``SavedWorkUnreadable`` the loss)."""
     from ouroboros.llm_ollama import OllamaUpgradeRequired
+    from ouroboros.working_checkpoint import SavedWorkUnreadable
 
-    if isinstance(refusal, OllamaUpgradeRequired):
+    if isinstance(refusal, (OllamaUpgradeRequired, SavedWorkUnreadable)):
         return _unstarted_terminal(str(refusal), refusal.code, {})
     return _context_capacity_terminal(refusal)
 

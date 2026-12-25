@@ -61,7 +61,7 @@ def _resumed_after_a_crash(drive, prior):
         llm_trace={"reasoning_notes": [], "tool_calls": [{"tool": "read_file", "args": {}, "result": "read"}]},
         accumulated_usage={"rounds": 3, "prompt_tokens": 1_200, "completion_tokens": 300, "cost": 0.42})
     assert working_checkpoint.save_round(work, "post_batch")
-    saved = working_checkpoint.read_working(drive, task_id, 2)[0]  # a recovery freezes the whole state
+    saved = working_checkpoint.checkpoint_path(drive, task_id, 2).read_bytes()  # a recovery freezes the file
     task = {**prior, "_attempt": 3}
     assert working_checkpoint.attach_recovery(drive, task, source_task_id=task_id, from_attempt=2, cause="worker_crash",
                                               prior_task=prior)
@@ -70,6 +70,27 @@ def _resumed_after_a_crash(drive, prior):
                       result="Worker process died mid-task (attempt 2). Retrying.")
     assert working_checkpoint.recovery_source_for_task(drive, task)["usage"]["rounds"] == 3
     return task, dict(task["_working_recovery"]), saved
+
+
+def test_a_start_that_cannot_read_a_part_of_its_saved_work_is_refused_unsent(tmp_path, monkeypatch):
+    """#4507: the file says the work was saved, so nothing starts over. The real agent refuses it at its first look,
+    before a view is built: no model, no paid after-work, the started run disclosed, both saved files kept."""
+    from ouroboros import agent as agent_module, working_checkpoint
+    from ouroboros.task_results import load_task_result
+    from tests.test_working_checkpoint_shared import _lose_part, _manifest
+
+    repo, drive, ran = _refusing_world(tmp_path, monkeypatch, CAUSES[0])
+    task, locator, saved = _resumed_after_a_crash(drive, _queued("resumed", _attempt=2, task_contract={KEY: True}))
+    _lose_part(drive, _manifest(drive, "resumed", 2)["shared_parts"][0]["sha256"], "resumed")
+    monkeypatch.setattr(agent_module, "build_llm_messages", lambda *_a, **_k: pytest.fail("a view was built"))
+    events = _real_agent(repo, drive)._handle_task_scoped(task)
+    stored = load_task_result(drive, "resumed")
+    done = next(row for row in events if row["type"] == "task_done")
+    assert ran == [] and stored["status"] == "failed" and done["reason_code"] == "authority_source_unavailable"
+    assert "It was not started over" in stored["result"]
+    assert done["delegated_runs_unreconciled"] == ["run-a1"]
+    assert working_checkpoint.checkpoint_path(drive, "resumed", 2).read_bytes() == saved
+    assert working_checkpoint.recovery_source_for_task(drive, {**task, "_working_recovery": locator})
 
 
 @pytest.mark.parametrize("cause", CAUSES)
@@ -100,7 +121,7 @@ def test_a_resumed_attempt_refused_at_its_start_states_no_tally_and_its_frozen_w
     frozen = working_checkpoint.load_recovery(reader, locator)
     assert frozen["usage"]["rounds"] == 3 and frozen["messages"][-1]["content"] == "read"
     # Neither refusal consumed the handoff. Attempt 3 can retire only its own working file.
-    assert working_checkpoint.read_working(drive, "resumed", 2)[0] == saved
+    assert working_checkpoint.checkpoint_path(drive, "resumed", 2).read_bytes() == saved
 
 
 # --- The owner's Continue of a refused start --------------------------------------------------------------------------

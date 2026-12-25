@@ -14,9 +14,9 @@ CAS parts shared with request views, and the task-qualified ``working_parts`` ma
 Its ``{"$shared": <sha256>}`` tokens name exact JSON bytes; other elements stay inline, and a state carrying
 a token-shaped dict is written whole. A matching legacy manifest only seeds the union.
 Parts are listed before the checkpoint names them; a crash before listing leaves an orphan observability blob.
-A frozen copy can be this file itself, as a later body is to write it (#4507): the queue checks its facts, the start its parts.
+A frozen copy is this file itself (#4507): the queue checks its facts, the start its parts. Bodies before #6337 refuse it.
 ``read_working`` expands verified parts in bounded groups. ``SharedValueMissing`` means no copy holds the part;
-a contended read is not loss. Frozen recovery and pauses completed from it hold the expanded whole.
+a contended read is not loss. A pause completed from it holds the expanded whole.
 One live file per attempt retires after a durable result, owed final or exact pause, or after the successor loads its frozen copy.
 Freeze alone is not durable ownership. Keep pins the current rolling bytes, or the first publication if none exist.
 The loop still rolls its canonical name without pinning each intermediate save.
@@ -386,12 +386,15 @@ def expand_working(root: Any, wrapper: Dict[str, Any], task_id: Optional[str] = 
 
 
 def read_working(root: Any, task_id: str, attempt: int, *, expected_sha256: str = "",
-                 retain_unavailable: bool = False) -> tuple:
+                 retain_unavailable: bool = False, whole: bool = True) -> tuple:
     """``(bytes, state)`` of one attempt's working checkpoint; ``(b"", {})`` when it has none.
 
-    Freeze the expanded whole. With retain_unavailable the caller also gets the raw file's digest,
-    including when a shared part cannot yet be read.
+    ``whole`` False: the file's own bytes and its unexpanded state, no part opened, once the task keeps its parts in
+    its call container; an older body's file (parts loose or packed) is still expanded. With retain_unavailable the
+    caller also gets the raw file's digest, including when a shared part cannot yet be read.
     """
+    from ouroboros.task_source_store import call_container_path
+
     try:
         data = checkpoint_path(root, task_id, attempt).read_bytes()
     except FileNotFoundError:
@@ -407,7 +410,7 @@ def read_working(root: Any, task_id: str, attempt: int, *, expected_sha256: str 
     if (not isinstance(state, dict) or state.get("task_id") != str(task_id)
             or int(state.get("task_attempt") or 0) != int(attempt) or not isinstance(state.get("working"), dict)):
         raise ValueError("working checkpoint identity mismatch")
-    if wrapped:
+    if wrapped and (whole or not call_container_path(root, str(task_id)).is_file()):
         try:
             state = expand_working(root, parsed, str(task_id))
         except OSError:  # an unreadable copy can still hold the exact bytes
@@ -587,6 +590,12 @@ class InvalidWorkingCheckpoint(ValueError):
     """The named rolling source was read and failed verification, or its expected bytes are gone."""
 
 
+class SavedWorkUnreadable(RuntimeError):
+    """A start holds its saved work's file and cannot read a part of it: it is refused, unsent, and nothing starts over."""
+
+    code = "authority_source_unavailable"
+
+
 def _recovery_bytes(root, task_id, attempt, **options):
     from ouroboros.store import acquisition_budget
     try:  # the reaper (``defer_packed_parts``) never waits on a busy index: its read defers to the archive duty
@@ -601,16 +610,19 @@ def _read_once(operation, /, *args, **kwargs):
 
 
 def prepare_recovery(root: Any, task_id: str, *, from_attempt: int, cause: str, retain_unavailable: bool = False,
-                     expected_sha256: str = "", read=_read_once) -> Dict[str, Any]:
-    """Freeze the dead attempt's exact working state (expanded, whole); ``{}`` when there is nothing to continue.
+                     expected_sha256: str = "", whole: bool = False, read=_read_once) -> Dict[str, Any]:
+    """Freeze the dead attempt's exact working file; ``{}`` when there is nothing to continue.
 
+    The copy is the file itself: it names its parts by sha256, and they stay in the task's call container, so nothing
+    is expanded or written twice here. ``whole`` proves every part and copies the expanded state: a caller whose decision
+    is that proof asks for it, and a digest that waited for its parts (``expected_sha256``) gets it.
     Raises when a checkpoint exists but cannot be read or frozen: the caller
     keeps its existing (original-prompt or terminal) path rather than guess.
     """
     from ouroboros.artifacts import store_actor_source_bytes
 
     data, state = read(_recovery_bytes, root, task_id, from_attempt, retain_unavailable=retain_unavailable,
-                       expected_sha256=expected_sha256)
+                       expected_sha256=expected_sha256, whole=whole or bool(expected_sha256))
     if (not state or read(final_answer_registered, root, task_id, strict=True)
             or read(live_park, root, task_id, from_attempt)):
         return {}
@@ -777,7 +789,14 @@ def load_recovery(ctx: Any, handoff: Optional[Dict[str, Any]] = None, *, whole: 
     kind = str(handoff.get("source_kind") or SOURCE_WORKING)
     state = json.loads(read_actor_source_bytes(_root(ctx), source_task, handoff["source_ref"]))
     if kind == SOURCE_WORKING and state.get("format") == WORKING_SHARED_FORMAT:  # the file itself, not its expansion
-        state = expand_working(_root(ctx), state, source_task) if whole else state["state"]
+        if whole:
+            try:
+                state = expand_working(_root(ctx), state, source_task)
+            except Exception as exc:
+                raise SavedWorkUnreadable(f"A part of the saved state of this work could not be read ({type(exc).__name__}). It was "
+                                          "not started over, because its earlier tool calls may have had their effects.") from exc
+        else:
+            state = state["state"]
     if (kind not in {SOURCE_WORKING, SOURCE_OWNER_WAIT} or state.get("task_id") != source_task
             or int(state.get("task_attempt") or 0) != int(handoff.get("from_attempt") or -1)):
         raise ValueError("working recovery identity mismatch")
@@ -800,6 +819,17 @@ def load_recovery(ctx: Any, handoff: Optional[Dict[str, Any]] = None, *, whole: 
         # The loop's next Pause must keep the same queue exclusion as agent start.
         state["model_wait"] = adopt_handoff_clock(state.get("model_wait") or {}, handoff)
     return {**state, "_working_handoff": dict(handoff)}
+
+
+def load_start(ctx: Any) -> Dict[str, Any]:
+    """The start's first look, before anything is built on it: a part it cannot read refuses the start; an unusable copy
+    is ``{}`` here, and the loop discloses that gap (``loop._load_working_recovery``), without fallback."""
+    try:
+        return load_recovery(ctx)
+    except SavedWorkUnreadable:
+        raise
+    except Exception:
+        return {}
 
 
 def recovery_source_for_task(root: Any, task: Dict[str, Any]) -> Dict[str, Any]:

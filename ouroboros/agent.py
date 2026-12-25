@@ -185,14 +185,10 @@ def _load_start_continuation(ctx: Any, task: Dict[str, Any]) -> dict:
     if carrier == "exact_pause":
         from ouroboros.budget_pause import load_budget_pause
         return load_budget_pause(ctx)
-    saved_wait = {}
     if carrier == "working":
-        from ouroboros.working_checkpoint import load_recovery
-        try:
-            saved_wait = load_recovery(ctx)
-        except Exception:
-            pass  # The loop discloses the selected source's gap, without fallback.
-    return saved_wait
+        from ouroboros.working_checkpoint import load_start
+        return load_start(ctx)
+    return {}
 
 
 def _restore_saved_clocks(ctx: Any, task: Dict[str, Any], saved_wait: Optional[dict] = None) -> None:
@@ -1119,6 +1115,7 @@ class OuroborosAgent:
 
     def _handle_task_scoped(self, task: Dict[str, Any]) -> List[Dict[str, Any]]:
         from ouroboros.context_fit import MinimumViewUnfit
+        from ouroboros.working_checkpoint import SavedWorkUnreadable
         from ouroboros.delegate_resume import finish_selected_answer
         from ouroboros.llm_ollama import OllamaUpgradeRequired
 
@@ -1254,7 +1251,7 @@ class OuroborosAgent:
                             initial_effort=initial_effort,
                             drive_root=self.env.drive_root,
                         )
-                except (BudgetExceeded, BudgetPauseRequested):
+                except (BudgetExceeded, BudgetPauseRequested, SavedWorkUnreadable):
                     raise
                 except Exception as e:
                     from ouroboros.model_wait import current_model_wait
@@ -1292,7 +1289,7 @@ class OuroborosAgent:
             _retire_working_checkpoint(self.tools._ctx, task)  # retire only after durable persistence readback
             return events
 
-        except (MinimumViewUnfit, OllamaUpgradeRequired) as refusal:
+        except (MinimumViewUnfit, OllamaUpgradeRequired, SavedWorkUnreadable) as refusal:
             if inline_execution(task) and (getattr(self, "_realtime_turn", None) is not None or execution_kind(task) == "presence"):
                 raise  # an inline call or Presence body reports its own refusal (``inline_carrier``, ``presence_runner``)
             # Any other start's known incompatibility is its outcome (#3206), never a crash. No model ran this

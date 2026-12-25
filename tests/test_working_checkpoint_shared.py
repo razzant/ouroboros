@@ -254,17 +254,20 @@ def test_restore_at_every_boundary_yields_the_same_continuation_state(tmp_path, 
     assert physical_candidate_bytes({"messages": state["messages"], "tools": state["tool_schemas"]}) == \
         physical_candidate_bytes({"messages": limit_ctx.messages, "tools": limit_ctx.tool_schemas})
     assert json.loads(data) == state and b'"$shared"' not in data, "the frozen bytes are whole: no token survives expansion"
-    # The recovery freezes the expanded state; the consumer loads it without the CAS.
+    # The recovery freezes the file itself; the start that continues the work reads the same state out of it as out of
+    # the expanded copy an older body froze.
     task: dict = {"id": "pause-task"}
     assert wc.attach_recovery(tmp_path, task, source_task_id="pause-task", from_attempt=1, cause="worker_crash")
-    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_bytes
 
-    frozen = read_actor_source_bytes(tmp_path, "pause-task", task["_working_recovery"]["source_ref"])
-    assert frozen == data and json.loads(frozen)["messages"] == limit_ctx.messages
-    for part in _manifest(tmp_path)["shared_parts"]:
-        _lose_part(tmp_path, part["sha256"])
+    handoff = task["_working_recovery"]
+    assert read_actor_source_bytes(tmp_path, "pause-task", handoff["source_ref"]) == _file(tmp_path).read_bytes()
+    older = store_actor_source_bytes(tmp_path, "pause-task", category="context_checkpoints", source_id="working-a1-s9",
+                                     data=data, extension="json")
     consumer = SimpleNamespace(task_id="pause-task", task_attempt=2, drive_root=tmp_path, budget_drive_root=tmp_path)
-    loaded = wc.load_recovery(consumer, task["_working_recovery"])
+    loaded, expanded = (wc.load_recovery(consumer, {**handoff, "source_ref": ref}) for ref in (handoff["source_ref"], older))
+    assert loaded.pop("_working_handoff") and expanded.pop("_working_handoff")
+    assert json.dumps(loaded, ensure_ascii=False) == json.dumps(expanded, ensure_ascii=False)
     assert loaded["messages"] == limit_ctx.messages and loaded["trace"] == limit_ctx.llm_trace
 
 
@@ -421,38 +424,6 @@ def test_a_manifest_write_that_failed_is_written_by_the_same_contexts_next_save(
     assert {sha for _kind, sha, _size in legacy._manifest_refs(tmp_path, "pause-task")} == listed, "the packer's walk sees every part"
 
 
-def freezes_the_file_itself(monkeypatch):
-    """The recovery writer of a later body (#4507): the frozen copy is the rolling file, its parts where they are."""
-    def the_file(root, task_id, attempt, **_options):
-        path = wc.checkpoint_path(root, task_id, attempt)
-        data = path.read_bytes() if path.exists() else b""
-        return data, json.loads(data)["state"] if data else {}
-
-    monkeypatch.setattr(wc, "_recovery_bytes", the_file)
-
-
-def test_a_later_bodys_copy_of_the_file_itself_continues_the_same_state(tmp_path, monkeypatch):
-    """#4507, what a rollback meets: the copy names the task's parts. The start reads the same state out of it as out of
-    this body's expanded copy, and the queue's check of it opens none of them."""
-    _ctx, limit_ctx = _state_fixture(tmp_path, rounds=8)
-    write_task_result(tmp_path, "pause-task", "running")
-    assert wc.save_round(limit_ctx, "post_batch") is True
-    expanded = {"id": "pause-task", "_attempt": 2}
-    assert wc.attach_recovery(tmp_path, expanded, source_task_id="pause-task", from_attempt=1, cause="restart")
-    freezes_the_file_itself(monkeypatch)
-    later = {"id": "pause-task", "_attempt": 2}
-    assert wc.attach_recovery(tmp_path, later, source_task_id="pause-task", from_attempt=1, cause="restart")
-    consumer = SimpleNamespace(task_id="pause-task", task_attempt=2, drive_root=tmp_path, budget_drive_root=tmp_path)
-    states = [wc.load_recovery(consumer, task["_working_recovery"]) for task in (expanded, later)]
-    refs = [state.pop("_working_handoff").pop("source_ref") for state in states]
-    assert refs[1]["size"] == _file(tmp_path).stat().st_size < refs[0]["size"]
-    assert json.dumps(states[1], ensure_ascii=False) == json.dumps(states[0], ensure_ascii=False)
-    assert states[1]["messages"] == limit_ctx.messages and states[1]["trace"] == limit_ctx.llm_trace
-    monkeypatch.setattr(wc, "expand_working", lambda *_a, **_k: pytest.fail("the queue opened a part"))
-    assert wc.recovery_source_for_task(tmp_path, later)["task_attempt"] == 1
-    assert not wc.recovery_source_for_task(tmp_path, {**later, "_attempt": 3})
-
-
 def test_an_older_body_refuses_the_shared_form_typed_and_a_missing_part_is_typed(tmp_path):
     ctx, limit_ctx = _state_fixture(tmp_path, rounds=2)
     write_task_result(tmp_path, "pause-task", "running")
@@ -468,12 +439,20 @@ def test_an_older_body_refuses_the_shared_form_typed_and_a_missing_part_is_typed
 
     with pytest.raises(ValueError, match="identity mismatch"):
         older_read_working(tmp_path, "pause-task", 1)
-    # This body: a part nothing holds is a typed refusal; recovery keeps the original-prompt path, the file stays.
+    # This body: a part nothing holds is a typed refusal. A start that meets it ends and begins nothing over; an older
+    # body's file, expanded where it is frozen, keeps the original-prompt path. The file stays.
     part = _manifest(tmp_path)["shared_parts"][0]
     _lose_part(tmp_path, part["sha256"])
     with pytest.raises(SharedValueMissing, match=part["sha256"]):
         wc.read_working(tmp_path, "pause-task", 1)
-    task: dict = {"id": "pause-task"}
+    task: dict = {"id": "pause-task", "_attempt": 2}
+    assert wc.attach_recovery(tmp_path, task, source_task_id="pause-task", from_attempt=1, cause="worker_crash")
+    assert wc.recovery_source_for_task(tmp_path, task), "the queue decides by the file, which opens no part"
+    with pytest.raises(wc.SavedWorkUnreadable) as ended:
+        wc.load_recovery(SimpleNamespace(task_id="pause-task", drive_root=tmp_path), task["_working_recovery"])
+    assert isinstance(ended.value.__cause__, SharedValueMissing)
+    legacy.as_an_earlier_body_wrote_it(tmp_path)
+    task = {"id": "pause-task"}
     assert not wc.attach_recovery(tmp_path, task, source_task_id="pause-task", from_attempt=1, cause="worker_crash")
     assert "_working_recovery" not in task and _file(tmp_path).read_bytes() == data
     # A plain state written by an older body still reads.
@@ -513,14 +492,14 @@ def test_a_part_that_cannot_be_located_now_is_never_missing_and_each_read_names_
 
 @pytest.mark.parametrize("reason", ["busy", "damaged"])
 def test_either_unavailable_reason_keeps_the_exact_digest_and_a_missing_part_does_not(tmp_path, monkeypatch, reason):
-    """#3814: ``busy`` (the index is held) and ``damaged`` (it awaits the packing pass's rebuild) both mean only that
-    no place can be learned now. A retaining recovery keeps the rolling file's exact digest and no source, never
+    """#3814, on a file whose parts an older body left loose or packed: ``busy`` (the index is held) and ``damaged`` (it
+    awaits the packing pass's rebuild) both mean only that no place can be learned now. A retaining recovery keeps the rolling file's exact digest and no source, never
     a fresh start or a lost part; a crash retry defers instead. A part nothing holds stays ``SharedValueMissing``."""
     _ctx, limit_ctx = _state_fixture(tmp_path, rounds=2)
     write_task_result(tmp_path, "pause-task", "running")
     assert wc.save_round(limit_ctx, "post_batch") is True
     data, part = _file(tmp_path).read_bytes(), _manifest(tmp_path)["shared_parts"][0]
-    _loose_part(tmp_path, part["sha256"])  # read alone, where the index is asked
+    legacy.as_an_earlier_body_wrote_it(tmp_path)
     real = packs.blob_bytes
 
     def unlocatable(root, ref, **kwargs):
@@ -539,7 +518,7 @@ def test_either_unavailable_reason_keeps_the_exact_digest_and_a_missing_part_doe
     handoff = retained["_working_recovery"]
     assert handoff["pending_rolling_sha256"] == hashlib.sha256(data).hexdigest() and "source_ref" not in handoff
     assert "_working_recovery" not in deferred and _file(tmp_path).read_bytes() == data
-    _lose_part(tmp_path, part["sha256"])  # now nothing holds it
+    (tmp_path / "observability" / "blobs" / f"{obs.call_body_name(part['sha256'], 'json')}.gz").unlink()  # none holds it
     with pytest.raises(SharedValueMissing, match=part["sha256"]):
         wc.read_working(tmp_path, "pause-task", 1, retain_unavailable=True)
 
@@ -550,7 +529,7 @@ def test_recovery_classifies_the_source_before_publishing(tmp_path, monkeypatch,
     _, limit = _state_fixture(tmp_path, rounds=1)
     write_task_result(tmp_path, "pause-task", "running")
     assert wc.save_round(limit, "post_batch")
-    _loose_part(tmp_path, _manifest(tmp_path)["shared_parts"][0]["sha256"])  # read alone: the failing reader's
+    legacy.as_an_earlier_body_wrote_it(tmp_path)  # the file a freeze still expands
     raw = _file(tmp_path).read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
 
@@ -734,9 +713,9 @@ def test_under_an_admission_every_part_is_read_alone_and_a_refusal_stands(tmp_pa
         wc._ARCHIVE_ADMISSION.reset(token)
 
 
-def test_a_boot_freezes_a_saved_attempt_opening_its_call_container_once_per_group(tmp_path, monkeypatch):
-    """#4507 on the real path: a stop that keeps saved work, then the next boot (``restore_pending_from_snapshot``),
-    freezes the exact state with one call-container open per 256 positions across stop and boot."""
+def test_a_boot_returns_saved_work_without_opening_a_part_and_its_start_reads_them_in_groups(tmp_path, monkeypatch):
+    """#4507 on the real path: a stop that keeps saved work and the next boot (``restore_pending_from_snapshot``) copy
+    the file and open its call container not once; the start expands it with one open per 256 positions."""
     from ouroboros import task_source_store as tss
     from tests._budget_pause_exact_helpers import _install_queue
     from tests._worker_recovery_helpers import _pool_events
@@ -753,11 +732,13 @@ def test_a_boot_freezes_a_saved_attempt_opening_its_call_container_once_per_grou
     assert order
     container, connect, opened = tss.call_container_path(tmp_path, "saved-root"), tss._connect, []
     monkeypatch.setattr(tss, "_connect", lambda *a, **k: opened.append(pathlib.Path(a[0])) or connect(*a, **k))
+    data = _file(tmp_path, "saved-root").read_bytes()
     _stop_and_boot(queue, workers)
     [row] = workers.PENDING
-    assert opened.count(container) == -(-len(order) // 256)
+    assert container not in opened and row["_working_recovery"]["source_ref"]["size"] == len(data)
     consumer, _limit = _loop_ctx(tmp_path, "saved-root", attempt=2)
     assert wc.load_recovery(consumer, row["_working_recovery"])["messages"] == limit.messages
+    assert opened.count(container) == -(-len(order) // 256)
 
 
 def test_a_pausing_seed_and_a_park_source_are_completed_from_the_expanded_state(tmp_path):

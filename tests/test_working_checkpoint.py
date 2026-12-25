@@ -226,12 +226,12 @@ def test_recovery_freezes_exact_bytes_but_a_live_park_or_an_owed_final_wins(tmp_
     ctx, limit_ctx = _loop_ctx(tmp_path)
     write_task_result(tmp_path, "pause-task", "running")
     wc.save_round(limit_ctx, "pre_effect")
-    exact, rolling = wc.read_working(tmp_path, "pause-task", 1)[0], _file(tmp_path).read_bytes()
+    saved, rolling = wc.read_working(tmp_path, "pause-task", 1)[1], _file(tmp_path).read_bytes()
     task: dict = {"id": "pause-task"}
     assert wc.attach_recovery(tmp_path, task, source_task_id="pause-task", from_attempt=1, cause="worker_crash")
     handoff = task["_working_recovery"]
     assert handoff["boundary"] == "pre_effect" and handoff["from_attempt"] == 1 and handoff["cause"] == "worker_crash"
-    assert read_actor_source_bytes(tmp_path, "pause-task", handoff["source_ref"]) == exact
+    assert read_actor_source_bytes(tmp_path, "pause-task", handoff["source_ref"]) == rolling
     # Parent 2026-10-08: the locator is in memory until the retry's own publication;
     # a crash before it finds the SAME file and freezes the same bytes again.
     assert _file(tmp_path).read_bytes() == rolling, "the rolling file stays until a consumer captured it"
@@ -240,6 +240,7 @@ def test_recovery_freezes_exact_bytes_but_a_live_park_or_an_owed_final_wins(tmp_
     assert again["_working_recovery"] == handoff and handoff["source_kind"] == wc.SOURCE_WORKING
     consumer = SimpleNamespace(task_id="pause-task", task_attempt=2, drive_root=tmp_path, budget_drive_root=tmp_path)
     loaded = wc.load_recovery(consumer, handoff)
+    assert loaded["messages"] == saved["messages"] == json.loads(json.dumps(limit_ctx.messages))
     wc.consume_recovery(consumer, loaded["_working_handoff"])
     assert not _file(tmp_path).exists(), "removed only after the consumer loaded the frozen copy"
     assert not wc.attach_recovery(tmp_path, {}, source_task_id="pause-task", from_attempt=1, cause="x")
@@ -265,7 +266,6 @@ def test_a_retained_wait_parks_only_while_the_pause_that_retained_it_is_live(tmp
     continues the SAME attempt, so once that pause is consumed the attempt's newer working
     state is the source: restart and retry recovery freeze it instead of refusing (19.10.2026,
     two updates in a row cancelled work the restart had promised to return)."""
-    from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.owner_wait import checkpoint_owner_wait, set_owner_wait
 
     ctx, limit_ctx = _loop_ctx(tmp_path)
@@ -286,7 +286,7 @@ def test_a_retained_wait_parks_only_while_the_pause_that_retained_it_is_live(tmp
     wc.save_round(limit_ctx, "ready")
     handoff = wc.prepare_recovery(tmp_path, "pause-task", from_attempt=1, cause="restart")
     assert handoff["source_kind"] == wc.SOURCE_WORKING
-    frozen = json.loads(read_actor_source_bytes(tmp_path, "pause-task", handoff["source_ref"]))
+    frozen = wc.load_recovery(SimpleNamespace(task_id="pause-task", drive_root=tmp_path), handoff)
     assert frozen["messages"][-1]["content"] == "[owner] work after the Resume"
 
     # A newer live pause that never retained this wait is the park; the old wait is history.
