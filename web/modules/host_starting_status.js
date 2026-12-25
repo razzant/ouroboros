@@ -103,10 +103,18 @@ export function startFailureCause({ badge, ready, latest }) {
     return view?.kind === 'failed' ? view.title : null;
 }
 
+/** Whether the start is held for its owner (an interrupted Reset, settings nobody could read; server_liveness.HELD_STEPS):
+ * its reason is a sentence that tells what to do before a Restart can help. Any other failed start is one it may help. */
+export function startHeld(boot) {
+    return boot?.phase === 'failed' && (Array.isArray(boot.steps) ? boot.steps : [])
+        .some((step) => ['reset', 'settings'].includes(step?.name) && step.state === 'failed');
+}
+
 /**
  * The first line of a room's Shade while its start failed (U001/U003): the capsule and the Shade read the same state
  * (the badge setStatus writes from startingStatus), so the Shade says the failure, never "starting", with Restart
- * beside it and the cause behind Details. `restart` runs the shared confirmation. `paint(cause)`: null hides it.
+ * beside it and the cause behind Details. `restart` runs the shared confirmation. `paint(cause, held)`: null hides it;
+ * a held start's cause is the line itself.
  */
 export function createStartFailure(doc, { restart }) {
     const make = (tag, className, text = '') => Object.assign(doc.createElement(tag), { className, textContent: text });
@@ -126,16 +134,16 @@ export function createStartFailure(doc, { restart }) {
     el.hidden = true;
     return {
         el,
-        paint(text) {
+        paint(text, held = false) {
             el.hidden = text === null;
             if (text !== null) {
-                for (const [node, words] of [[lead, tr('room_work.failed.lead', START_FAILED_LEAD)],
+                for (const [node, words] of [[lead, held ? text : tr('room_work.failed.lead', START_FAILED_LEAD)],
                     [button, tr('room_work.failed.restart', 'Restart')], [summary, tr('room_work.failed.details', 'Details')]]) {
                     if (node.textContent !== words) node.textContent = words;
                 }
             }
             if (cause.textContent !== (text || '')) cause.textContent = text || '';
-            details.hidden = !text;
+            details.hidden = !text || held;
         },
     };
 }

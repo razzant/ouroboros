@@ -188,7 +188,6 @@ class _PluginAPIConfig:
     companion_processes: Sequence[Dict[str, Any]] | None = None
     skill_dir: pathlib.Path | None = None
     runtime_skill_dir: pathlib.Path | None = None
-    dependency_site_dirs_enabled: bool = False
     # ABI-1: negotiated PluginAPI generation served to this extension
     # ("" -> the loader's negotiation default for grandfathered payloads).
     plugin_api_generation: str = ""

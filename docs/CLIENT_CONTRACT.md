@@ -112,7 +112,7 @@ Nobody tells an unmarked page to reload. A new choice reaches it when someone ne
 
 ## 3. Authentication
 
-**When the gate applies.** The network auth gate applies only when two things are true: the core has a network password (`OUROBOROS_NETWORK_PASSWORD`), and the core sees the request as coming from a non-loopback address. Loopback requests and cores without a password are not gated. Behind a reverse proxy, the core trusts `X-Forwarded-For` and `X-Forwarded-Proto` only from the addresses named in uvicorn's `FORWARDED_ALLOW_IPS` (default `127.0.0.1`):
+**When the gate applies.** The network auth gate applies only when two things are true: the core has a network password (`OUROBOROS_NETWORK_PASSWORD`), and the core sees the request as coming from a non-loopback address. Loopback requests and cores without a password are not gated. A core that cannot read its settings keeps the last password it knew, or the open door it had; one that knows of a password and not which closes sign-in from the network, answers `/auth/login` with 401 and says in `error` how to open it. Behind a reverse proxy, the core trusts `X-Forwarded-For` and `X-Forwarded-Proto` only from the addresses named in uvicorn's `FORWARDED_ALLOW_IPS` (default `127.0.0.1`):
 - **Same-machine proxy:** it must send `X-Forwarded-For`. Otherwise every remote visitor looks like loopback and passes without a password. Have the proxy overwrite the header with the real peer address, rather than trusting a visitor's claim to be loopback.
 - **Proxy on another machine:** it must be named in `FORWARDED_ALLOW_IPS` for TLS to be recognised.
 
@@ -761,7 +761,7 @@ All settings writers (Settings, setup, owner controls, language, desktop backgro
 | `true` | the settings were written; a later step (`post_commit_failed`) failed | retry that step; never save the same settings again |
 | `null` | unknown; the writer outlived the wait | read `GET /api/settings` again before deciding (setup: read the attempt back, §4); an unknown outcome is never a reason to retry |
 
-Only an absent settings document is new: one that exists but cannot be read as an object refuses every writer and the setup preview with `409 settings_unreadable` (`saved: false`, its bytes untouched) until it is repaired or moved aside.
+Only an absent settings document is new: one that exists but cannot be read as an object refuses every writer and the setup preview with `409 settings_unreadable` (`saved: false`, its bytes untouched) until it is repaired or moved aside. A start over it begins no work until a restart: `boot.phase` is `failed` with the reason. No setup opens over it: `GET /api/onboarding` answers `204`, `/onboarding` redirects to the main page, and `GET /api/onboarding/bootstrap` answers `409` with `reason_code: "settings_unreadable"`.
 
 At **publication**, `POST /api/settings`, setup completion and owner controls using that writer may return `saved: false`, `code: settings_publication_refused`. The computed change wrote nothing and ran no post-save step or audit; retry after correcting `reason_code`: `503 state_lock_unavailable` (profile lock held, expired or unavailable), `409 witness_unreadable` or `witness_invalid` (unproven profile initialization), or `409 room_tier_unrecorded` (Projects still need the old global tier; restore `state/migrations.json`). An unfinished owner Reset proved by setup gives `409 reset_interrupted` in both codes.
 
@@ -811,13 +811,14 @@ Room writers return saved `cognition` (`context_mode`, `effort_range`, `subagent
 - **Deleting:** `DELETE /api/chat/upload` with `{filename}` deletes only pending uploads (otherwise 409); a repeat answers 404.
 - **Downloading:** `GET /api/files/download?upload=<id>`.
 
-**The file browser** works inside one root: the configured file-browser folder. Without one, a loopback request browses the home folder and a remote one is refused (400). Every path is relative to that root:
+**The file browser** works inside one root: the configured file-browser folder. Without one, a loopback request browses the home folder and a remote one is refused (400). A configured folder that is not there (an unplugged disk) is refused for everyone, never replaced by another. Every path is relative to that root, spelled exactly as `list` gave it: a space at the end of a name or, outside Windows, a backslash belongs to the name.
 - **Reading:** `GET /api/files/list` (at most 500 entries: the folder's own before its hidden dot entries, directories first in each; `filter=` keeps the names that contain it, ignoring case, before that cap), `read` (text capped at 256 KiB or 120,000 characters), `content` and `download` with `?path=`.
-- **Writing:** `POST /api/files/upload` (multipart `file` and `path`; at most 100 MiB), `mkdir`, `write`, `delete` and `transfer`. Each answers `FileChangeResponse`.
-- **Repeating a write:** `write` overwrites. A repeated `delete` or `move` answers 404 once its source is gone.
+- **Editing a text:** offer it only when `read` answered `truncated: false`; then `content` is the file byte for byte. Otherwise show it without saving; `read_only` says why: `size`, or `encoding` where it holds a NUL or bytes that are not UTF-8 (shown as replacement signs). A `<textarea>` turns every line break into `\n`: put the file's own back before `write`, which saves what it is sent.
+- **Writing:** `POST /api/files/upload` (multipart `file` and `path`; `name` beside them is the name to give it, since a browser writes a quote in the part's own as `%22`; at most 100 MiB), `mkdir`, `write`, `delete` and `transfer`. Each answers `FileChangeResponse`. `delete` also takes what the list showed: the entry's `type`, or `symlink` for a link. A file or folder that is another kind by now answers 409; of a link only the link goes, whatever was sent.
+- **A new file:** `upload` creates only under a free name and never replaces a file (a volume with neither hard links nor an exclusive rename takes it under a name just seen free). `write` overwrites, also with `create: true`, so it can be repeated. A repeated `delete` or `move` answers 404 once its source is gone.
 
 Errors:
-- `..`, control characters or escaping links answer 400.
+- `..`, escaping links or a control character in a path (a tab and line breaks apart) answer 400. In a new name a control character becomes a space.
 - Owner-only files answer 403.
 - A destination collision on `mkdir`, `upload` or `transfer` answers 409 with the existing `error` text, `code: "path_already_exists"` and the destination leaf `name`. Translate the fixed message; insert `name` literally. Older or unknown responses retain their error text.
 

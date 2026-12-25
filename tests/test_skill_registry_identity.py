@@ -15,7 +15,7 @@ from ouroboros.skill_review_packs import frozen_payload_files, payload_pack
 from tests._cases import case_folders
 
 
-def _registry(tmp_path, monkeypatch, dependencies, files=None):
+def _registry(tmp_path, monkeypatch, dependencies, files=None, front_extra=None):
     from ouroboros.marketplace import install
     from ouroboros.marketplace.clawhub import ClawHubArchive, ClawHubSkillSummary
     drive = tmp_path / 'data'
@@ -33,6 +33,8 @@ def _registry(tmp_path, monkeypatch, dependencies, files=None):
         front = {'name': 'demo', 'description': 'Real adapted registry payload', 'version': version}
         if dependencies:
             front['metadata'] = {'openclaw': {'install': [{'kind': 'pip', 'package': 'requests'}]}}
+        if front_extra:
+            front['metadata'] = {'openclaw': front_extra}
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, 'w') as archive:
             archive.writestr('SKILL.md', '---\n' + json.dumps(front) + '\n---\nDemo.\n')
@@ -56,6 +58,25 @@ def test_real_registry_install_record_matches_landed_payload(tmp_path, monkeypat
     record = read_install_record(drive, 'demo')
     assert record['release']['digest'] == loaded.content_hash
     assert loaded.review.gate_for(loaded.content_hash)['executable_review']
+
+
+def test_a_registry_install_leaves_the_decision_about_a_key_to_the_owner(tmp_path, monkeypatch):
+    """Landing the files decides no grant: the key a ClawHub skill asks for is still open, so the accepted skill runs
+    without it and its card asks, as for a skill of any other source."""
+    from ouroboros.skill_loader import grant_status_for_skill
+
+    drive, storage, _ = _registry(tmp_path, monkeypatch, False, files={'scripts/run.py': 'print(1)\n'},
+                                  front_extra={'requires': {'env': ['WEATHER_TOKEN'], 'bins': ['python3']}})
+    monkeypatch.setattr('ouroboros.config.DATA_DIR', drive)
+    monkeypatch.setenv('OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS', 'false')
+    drive.mkdir(exist_ok=True)
+    (drive / 'settings.json').write_text(json.dumps({'WEATHER_TOKEN': 'synthetic'}), encoding='utf-8')
+    landed = storage.install_skill(drive, tmp_path, slug='demo', auto_review=False,
+        install_record={'source': {'id': 'clawhub', 'kind': 'registry'}, 'basis': 'trusted'})
+    assert landed.ok, landed.error
+    status = grant_status_for_skill(drive, find_skill(drive, 'demo'))
+    assert (status['granted_keys'], status['pending_keys']) == ([], ['WEATHER_TOKEN'])
+    assert status['usable'] is True and status['content_hash'] == ''
 
 
 @pytest.mark.parametrize('dependencies', [False, True], ids=['no-dependencies', 'declared-dependencies'])

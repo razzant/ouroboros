@@ -4,7 +4,8 @@ Used for Project registry commits when a concurrently returned original must win
 for ownership of the compatible POSIX writer name, for Reset's set-aside of projects,
 for publishing a cloned Project and for a task file placed under a name no entry has
 (``publish_exclusive``). A missing primitive is reported here (``UNAVAILABLE_ERRNOS``),
-never emulated; each caller owns what it may do instead on such a volume.
+never emulated; each caller owns what it may do instead on such a volume. A person's own
+file must land on any volume they chose: ``publish_new`` is that decision, once.
 """
 from __future__ import annotations
 
@@ -105,3 +106,21 @@ def publish_exclusive(temporary: pathlib.Path, target: pathlib.Path) -> str:
         if os.name == "nt" or exc.errno not in UNAVAILABLE_ERRNOS:
             raise
         return why
+
+
+def publish_new(staged: pathlib.Path, target: pathlib.Path) -> None:
+    """Give ``staged``'s bytes the name ``target`` when no entry has it (``FileExistsError`` otherwise), on any volume.
+    One that refuses hard links and an exclusive rename, each in its own words (a USB stick's exFAT on a Mac, network
+    mounts, shared storage), takes a plain rename over a name just seen free: only a writer in that very instant could
+    be replaced there, and what truly cannot be placed fails in that rename. The caller removes ``staged``, which a hard
+    link leaves behind."""
+    try:
+        if not publish_exclusive(staged, target):
+            return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass
+    if os.path.lexists(target):
+        raise FileExistsError(errno.EEXIST, "taken", str(target))
+    os.rename(staged, target)

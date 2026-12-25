@@ -1175,6 +1175,8 @@ def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: A
     A cold return passes the epoch times its wake became ready (the sleep-wake pass's observation), was granted and
     started the work (the grant's consumption), and its caller measures ``slept`` to readiness when that is known:
     the time spent waiting for a turn after it is said apart (``_wake_times``). A warm wake passes none."""
+    from ouroboros.pause_notices import FILES_MAY_DIFFER, TOOLS_ENDED
+
     native = isinstance(chosen.get("task_wait") or chosen.get("run_wait"), dict)  # its result: a host notice
     what = {
         "timeout": "the wake time you chose",
@@ -1183,20 +1185,20 @@ def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: A
         if outcome.startswith("task:"):
             _prefix, task_id, status = (outcome.split(":", 2) + ["", ""])[:3]
             what = (f"task {task_id} reaching {status}" + (" for the task wait you chose" if native else
-                    " — read its result") + "; settled is not success")
+                    "; get_task_result holds its result") + "; settled is not success")
         elif outcome.startswith("beacon:"):
             what = f"an attention beacon from task {outcome[7:]}"
         elif outcome.startswith("task_wait:unknown:"):
             what = (f"task {outcome[18:]} of the task wait you chose having no readable record or queue row; "
                     "its state is unknown, not success")
         elif outcome.startswith("run:"):
-            what = f"delegated run {outcome[4:]} reaching an engine terminal state — inspect its outcome; collection may remain owed"
+            what = f"delegated run {outcome[4:]} reaching an engine terminal state; its outcome may still wait to be collected"
         elif outcome.startswith("run_question:"):
-            what = f"delegated run {outcome[13:]} requesting input — inspect its retained question and decide how to answer"
+            what = f"delegated run {outcome[13:]} requesting input; it waits for the answer to its retained question"
         elif outcome.startswith("service:"):
             _prefix, name, state, code = (outcome.split(":", 3) + ["", "", ""])[:4]
             code = f"return code {code}" if code != "unknown" else "a return code this backend does not observe"
-            what = (f"service {name} exiting with {code} — read its logs; an exit is a fact, not a verdict"
+            what = (f"service {name} exiting with {code}; an exit is a fact, not a verdict"
                     if state == "exited" else
                     f"the selected start of service {name} becoming unobservable (stopped, replaced by a new start, "
                     "lost to a restart, or an inconclusive backend probe) — its outcome is unknown, not success")
@@ -1216,8 +1218,7 @@ def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: A
         + "Mail you did not select stayed unread and reaches you now with everything else pending. "
         + ("The wait's current result follows in a separate notice. " if native else "")
         + "The sleep did not count as execution time; an explicit deadline did not move."
-        + (" A cold sleep ended your previous process: its browser and task-local services are gone; "
-           "re-read files before building on them." if chosen.get("mode") == "cold" else ""))}
+        + (f" {TOOLS_ENDED} {FILES_MAY_DIFFER}" if chosen.get("mode") == "cold" else ""))}
 
 
 def enter_cold_sleep(limit_ctx: Any) -> None:

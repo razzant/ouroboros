@@ -163,7 +163,8 @@ def _plan_prompts(**kwargs):
     the packet participant's system prompt and the retrieving participant's session prompt."""
     from ouroboros.tools import plan_ask
 
-    return list(plan_ask.stable_prompts(system_root=REPO, **kwargs))
+    prompts = plan_ask.stable_prompts(system_root=REPO, **kwargs)
+    return [prompts.packet(), prompts.retrieving()]
 
 
 @pytest.mark.parametrize("body", [False, True], ids=["core", "body"])

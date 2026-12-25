@@ -622,6 +622,13 @@ def save_review_state(
     )
 
 
+def asked_keys(manifest: SkillManifest) -> List[str]:
+    """The keys the owner of a skill is asked for. Instructions alone receive no key, so one that the owner saves asks
+    nothing of them."""
+    receives = manifest.is_script() or manifest.is_extension()
+    return requested_core_setting_keys(list(manifest.env_from_settings or []), None if receives else {})
+
+
 def grant_status_for_skill(drive_root: pathlib.Path, skill: LoadedSkill) -> Dict[str, Any]:
     if bool(getattr(skill, "identity_collision", False)):
         # Collision placeholders deliberately carry no manifest/state payload.
@@ -642,7 +649,7 @@ def grant_status_for_skill(drive_root: pathlib.Path, skill: LoadedSkill) -> Dict
             "updated_at": "",
             "earlier_grant": None,
         }
-    requested = requested_core_setting_keys(list(skill.manifest.env_from_settings or []))
+    requested = asked_keys(skill.manifest)
     requested_permissions = requested_skill_permissions(
         list(skill.manifest.permissions or []),
         list(getattr(skill.manifest, "subscribe_events", []) or []),
@@ -684,7 +691,7 @@ class AutoGrantOutcome:
 
 def auto_grant_if_enabled(drive_root: pathlib.Path, skill: LoadedSkill) -> AutoGrantOutcome:
     """Grant requested keys/permissions after review when the owner toggle is on."""
-    requested_keys = requested_core_setting_keys(list(skill.manifest.env_from_settings or []))
+    requested_keys = asked_keys(skill.manifest)
     requested_permissions = requested_skill_permissions(
         list(skill.manifest.permissions or []),
         list(getattr(skill.manifest, "subscribe_events", []) or []),

@@ -406,7 +406,7 @@ def test_a_registration_child_holds_public_rows_without_any_saved_secret(root):
     folder = root / "skills" / "external" / "demo"
     payload(folder, keys=("OUROBOROS_UI_LANGUAGE", "MCP_SERVERS", "OUROBOROS_CONNECTIONS"), perms=("read_settings",))
     accept(root)
-    grant(root, keys=("OUROBOROS_CONNECTIONS",))
+    grant(root, keys=("MCP_SERVERS", "OUROBOROS_CONNECTIONS"))
     repo = pathlib.Path(__file__).resolve().parents[1]
     readable = _catalog_context(find_skill(root, "demo"), root, repo)[2]
     manifest = (folder / "SKILL.md").read_text(encoding="utf-8").replace("\n---\n", (
@@ -414,7 +414,7 @@ def test_a_registration_child_holds_public_rows_without_any_saved_secret(root):
         "  environment: []\n---\n"), 1)
     (folder / "SKILL.md").write_text(manifest, encoding="utf-8")
     accept(root)
-    grant(root, keys=("OUROBOROS_CONNECTIONS",))
+    grant(root, keys=("MCP_SERVERS", "OUROBOROS_CONNECTIONS"))
     declared = _catalog_context(find_skill(root, "demo"), root, repo)[2]
     for sent in (readable, declared):
         assert not any(secret[:8] in json.dumps(sent) for secret in secrets), "not even a prefix of a saved secret"

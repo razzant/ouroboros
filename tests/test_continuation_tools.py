@@ -39,6 +39,9 @@ class Registry:
     def override_handler(self, name, handler):
         self.handlers[name] = handler
 
+    def execute_result(self, name, args, *, check_types=False):
+        pytest.fail(f"unexpected tool dispatch: {name}")  # bound by discovery, never called here
+
     def policy_hidden_reason(self, name):
         return "not permitted"
 

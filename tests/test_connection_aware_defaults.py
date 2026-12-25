@@ -169,6 +169,21 @@ def test_a_local_main_lends_the_helpers_no_router_key_its_id_still_names():
     assert [remote[row_id] for row_id in ids] == [f"openrouter@byok::{model}" for model in models]
 
 
+@pytest.mark.parametrize(("rows", "connection"), [
+    ((WORK, HOME), "openai@home::"), ((BYOK, {**BYOK, "name": "home"}), "openrouter@home::"),
+], ids=["direct-keys", "router-keys"])
+def test_a_local_main_that_names_none_of_several_keys_keeps_light_beside_it(rows, connection):
+    """Beside a local Main under its own name nothing says which of several named keys pays: Light follows Main onto
+    this computer and no spare model is named, rather than ids on a built-in key the install does not hold. An id Main
+    still keeps on one of the keys names that key, and one key alone needs no naming."""
+    def roles(main, *rows):
+        proposals = provider_slot_proposals(_doc(*rows, OUROBOROS_MODEL=main, USE_LOCAL_MAIN=True, LOCAL_MODEL_SOURCE="/m.gguf"))
+        return [proposals[key] for key in MODEL_SLOTS[1:]]
+
+    assert roles("qwen", *rows) == ["", ""]
+    assert all(model.startswith(connection) for model in (*roles(f"{connection}fixture", *rows), *roles("qwen", rows[1])))
+
+
 def test_no_row_stands_in_for_a_network_main_that_a_row_would_run_on_this_computer():
     """An agent row has no local box, so its label is its lane. A network Main whose native id ends in that label gets
     no row (the factory's, or the migration's stand-in for Light) even with a local model set up; the same text with
@@ -743,10 +758,12 @@ def _router(name=""):
     (_doc(BYOK, LAB, OUROBOROS_MODEL=LAB_MAIN["OUROBOROS_MODEL"]), _router("byok")),
     (_doc({"kind": "deepseek", "name": "default", "enabled": False}, **TWO_DIRECT),
      (ANTHROPIC_DIRECT_DEFAULTS["light"], ANTHROPIC_DIRECT_DEFAULTS["fallback"])),
-    # One direct kind beside the legacy URL keeps the shipped ids it always had (``exclusive_direct_kind``).
-    ({"ANTHROPIC_API_KEY": "k-a", "OPENAI_BASE_URL": STRAY_URL}, _router()),
+    # The legacy address without its key is nobody's access: the one direct kind, named or not, proposes its own ids.
+    ({"ANTHROPIC_API_KEY": "k-a", "OPENAI_BASE_URL": STRAY_URL},
+     (ANTHROPIC_DIRECT_DEFAULTS["light"], ANTHROPIC_DIRECT_DEFAULTS["fallback"])),
+    (_doc(WORK, OPENAI_BASE_URL=STRAY_URL), ("openai@work::gpt-5.6-luna", "openai@work::gpt-5.6-sol")),
 ], ids=["router", "named-router", "compatible-beside-router", "named-compatible-beside-named-router",
-        "second-kind-off", "one-kind-beside-url"])
+        "second-kind-off", "one-kind-beside-url", "one-named-kind-beside-url"])
 def test_a_router_or_one_direct_kind_keeps_its_proposals(tmp_path, monkeypatch, document, expected):
     _clear_provider_and_slot_env(monkeypatch)
     body = settings_read(tmp_path, monkeypatch, document)

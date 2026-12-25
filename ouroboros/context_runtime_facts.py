@@ -117,7 +117,7 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
     Calendar time since this task's clock origin and execution time (the carried
     offset, quota waits, budget pauses and warm sleep excluded) are named apart; the
     execution limit names its basis; the calendar deadline stays its own axis; the
-    host's local finalization instant exists only for an explicit deadline or
+    host's conditional finalization reserve exists only for an explicit deadline or
     execution budget (``loop_round_limits._maybe_deadline_local_finalize``). A
     missing start is unknown, never zero; every value is as of the one sample
     instant, with the live wait owner's clock when it owns this task and otherwise
@@ -133,7 +133,7 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
     from ouroboros.context_budget import delta_segment, with_gloss
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.model_wait import budget_paused_seconds, current_model_wait, execution_elapsed_seconds
-    from ouroboros.task_pacing import effective_finalization_reserve_sec
+    from ouroboros.task_pacing import effective_finalization_reserve_sec, finalization_reserve_fact
 
     def stamp(epoch: float) -> str:
         return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -203,8 +203,10 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
         parts.append(f"deadline {stamp(deadline.timestamp())}, {(deadline.timestamp() - now) / 60:.1f} min left")
     if bounds:
         grace = effective_finalization_reserve_sec(ctx)
-        parts.append(f"host requests one tool-less final answer at ~{stamp(now + max(0.0, min(bounds) - grace))} "
-                     f"({grace / 60:.1f} min before the nearer explicit bound)")
+        nearest = min(bounds)
+        head, gloss = finalization_reserve_fact(
+            nearest, grace, at_iso=stamp(now + nearest - grace) if nearest > grace else None)
+        parts.append(with_gloss(carried, delta_state, "clock_finalize", head, gloss))
     parts.extend(filter(None, [_owner_wait_fact(ctx)]))
     return "; ".join(parts)
 

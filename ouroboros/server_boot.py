@@ -545,10 +545,16 @@ def hold_interrupted_reset(root: pathlib.Path, document: BootDocument) -> bool:
 
     if reset_status(root)["status"] != "interrupted":
         return False
-    reason = "Reset was interrupted. Open Settings → Host computer → About and confirm Reset all data again."
-    document.step_ended("reset", error=reason)
+    return hold_boot(root, document, "reset",
+                     "Reset was interrupted. Open Settings → Host computer → About and confirm Reset all data again.")
+
+
+def hold_boot(root: pathlib.Path, document: BootDocument, step: str, reason: str) -> bool:
+    """A start that opens no store and begins nothing, until a restart: its failed ``step`` says why, the pages stay,
+    and only the stops the generation before it still owes are retried."""
+    document.step_ended(step, error=reason)
     document.fail(reason)
-    threading.Thread(target=_retry_previous_stops, args=(root,), name="reset-hold-custody", daemon=True).start()
+    threading.Thread(target=_retry_previous_stops, args=(root,), name=f"{step}-hold-custody", daemon=True).start()
     return True
 
 
@@ -564,7 +570,7 @@ def _retry_previous_stops(root: pathlib.Path) -> None:
         finish_unconfirmed_stops(root)
         reap_orphaned_processes(root, running_task_ids=set(), retained_purposes={CUSTODY_PURPOSE})
     except Exception:
-        log.warning("The boot held for Reset could not retry the previous generation's stops", exc_info=True)
+        log.warning("The held boot could not retry the previous generation's stops", exc_info=True)
 
 
 def wait_init_outcome(done: Any, stopping: Callable[[], bool]) -> bool:
