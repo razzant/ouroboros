@@ -303,11 +303,16 @@ def grow_breadth(root: pathlib.Path, n: int) -> Dict[str, Any]:
 
 
 def grow_rows(root: pathlib.Path, n: int) -> Dict[str, Any]:
-    """n more open rows over the rooms already live; my human's newest words among Main's are what its next turn must
-    carry at every form: under a window this tight my own replies stand as one address range."""
+    """n more open rows over the rooms already live. Main's next turn must carry, at every form, my human's newest words of
+    them whole and the newest row, a reply of mine: under a window this tight my replies stand as one range of addresses,
+    which it ends."""
+    from ouroboros import chat_chain
+
     rooms = [1] + [3000 + i for i in range(BREADTH)]
     rows = [row for i, chat_id in enumerate(rooms)
             for row in _rows(chat_id, n // len(rooms) + (i < n % len(rooms)), "more")]
     append_rows(root, rows)
-    main = [row["text"] for row in rows if row["chat_id"] == 1 and row["direction"] == "in"]
-    return {"rows": len(rows), "rooms": len(rooms), "main_newest": main[-1]}
+    main = [row for row in rows if row["chat_id"] == 1]
+    newest = chat_chain.resolve_row(root, chat_chain.row_address(main[-1]))[1]["address"]
+    return {"rows": len(rows), "rooms": len(rooms), "main_newest": [
+        [row["text"] for row in main if row["direction"] == "in"][-1], chat_chain.short_address(newest)]}

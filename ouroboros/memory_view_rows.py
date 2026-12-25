@@ -115,5 +115,5 @@ def rows_legend(block):
     upto = block.get("rows_upto")
     return [] if upto is None else [
         f"Row times are UTC{f'; one without a year is the latest such date up to {upto}' if upto else ''}. r<number>#<hex> is "
-        "a row's short address: every tool takes it, and the host puts the full address in its place in what I write. "
+        "a row's short address: every built-in tool takes it, and the host writes the full one in its place in what I write. "
         "get_task_result(task_id=<task>) reads a task's result."]

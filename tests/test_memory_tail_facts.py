@@ -12,6 +12,7 @@ import copy
 import dataclasses
 import json
 import os
+import re
 import shutil
 import sqlite3
 
@@ -142,7 +143,8 @@ def test_a_tail_stored_without_the_door_and_first_row_facts_is_read_live_and_bot
         assert meta["version_of"] == {"address": first}
         assert memory_row_header(address, meta, author=row_author(meta)).endswith(f"; later version of {first}]")
         line = next(line for line in room_text(tmp_path).splitlines() if "Run it now." in line)
-        assert line.startswith("[User [source=web; sent through the API door, sender not recorded]; row:1@"), line
+        head = re.match(r"\[09-04 00:00; User \[source=web; sent through the API door, sender not recorded\]; (r\d+#\w{4})\] ", line)
+        assert head and cc.full_address(tmp_path, head[1]) == cc.format_address(facts["door"][0]), line
         said = next(line for line in room_text(tmp_path).splitlines() if "Send it before Friday." in line)
         assert f"later version of {first}] Send it before Friday." in said, said
         assert _fill(tmp_path)["state"] == "done"

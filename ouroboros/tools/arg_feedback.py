@@ -128,7 +128,7 @@ def repair_call_available(ctx: Any, tool: str) -> bool:
 # own turn here.
 _LITERAL_CALLS = frozenset({"browser_action", "call_tool", "skill_exec", "web_search"})
 _LITERAL = frozenset({"read", "list", "search", "write", "edit", "vcs", "shell", "service"})  # of a call with such a target
-_WORDS = frozenset({"owner_words", "quote", "quotes"})  # words somebody wrote, or the address of their row
+_AS_WRITTEN = frozenset({"anchor", "old_str", "query", "search", "words"})  # what a call looks for, wherever it looks
 
 
 def full_row_arguments(ctx: Any, name: str, args: dict[str, Any]) -> ToolResult | None:
@@ -144,12 +144,16 @@ def full_row_arguments(ctx: Any, name: str, args: dict[str, Any]) -> ToolResult 
     if name in _LITERAL_CALLS or name != "delegate_start" and _target_binding_operation(name, args) in _LITERAL:
         return None
 
-    def full(value: Any, words: bool = False) -> Any:
-        if isinstance(value, str) and (held := short_ids(value)) and (held == "all" or not words):
+    def full(value: Any, key: str = "") -> Any:
+        """``value`` as it stands under ``key``: a mark's ``quote`` is words, a relay's list of them names rows, and
+        ``owner_words`` are words unless they are an id."""
+        if key in _AS_WRITTEN or key == "quote" and isinstance(value, str):
+            return value
+        if isinstance(value, str) and (held := short_ids(value)) and (held == "all" or key != "owner_words"):
             return (full_address if held == "all" else full_addresses)(canonical_data_root(ctx), value)
         if isinstance(value, list):
-            return [full(item, words) for item in value]
-        return ({key: item if words and key == "text" else full(item, words or key in _WORDS) for key, item in value.items()}
+            return [full(item, key if key == "quotes" else "") for item in value]
+        return ({name: item if key == "quotes" and name == "text" else full(item, name) for name, item in value.items()}
                 if isinstance(value, dict) else value)
 
     def form() -> str:

@@ -488,9 +488,9 @@ def test_b10_each_turn_reaches_its_request_without_the_network(measured, tag):
 
 def test_b10_main_s_turn_carries_the_newest_open_row(measured):
     """L6. Counts alone pass a cache that drops data: the request of Main's turn after the rows step carries
-    my human's newest words of those that step wrote to Main."""
-    needle = measured[K_SMALL]["turn_shapes"]["rows"]["main_newest"]
-    assert at_request(measured, "T:main:rows", K_SMALL)["carries"] == [needle], needle
+    the newest row that step wrote to Main, by its words or its address, and my human's newest words whole."""
+    needles = measured[K_SMALL]["turn_shapes"]["rows"]["main_newest"]
+    assert at_request(measured, "T:main:rows", K_SMALL)["carries"] == needles, needles
 
 
 # ---- L7: one build does each piece of work once, and delivers what it did ------------------------

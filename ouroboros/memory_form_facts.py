@@ -828,7 +828,7 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                 unread = data["rooms"][remote["room_id"]]["unread"]
                 if not aggregate_unread:
                     if form and not remote.get("overheard") and unread:
-                        add("unread host facts", price(conv._unread_line(unread)), _rows_reader(remote["room_id"], unread))
+                        add("unread host facts", price(conv._unread_line(unread, chat=form == 4 or len(group["rooms"]) > 1)), _rows_reader(remote["room_id"], unread))
                     elif not form:
                         whole = [w for w in unread if w["id"] not in words]
                         folded = [w for w in unread if w["id"] in words]

@@ -27,11 +27,14 @@ def owner_pointer(word: Mapping[str, Any]) -> str:
 
 def _by_room(rooms, gone, emit, named=True):
     """``rooms``' own rows (``[(room, words)]``) one line each, whole or by the address of those ``gone`` names. The rooms
-    stand by their newest such row, the freshest last; ``named``: each under a line that names it once for them all."""
+    stand by their newest such row, the freshest last; ``named``: each under a line that names it once for them all, with
+    what its name does not say of the route they came by (a room of its own in a conversation: only for that)."""
     lines = []
     for room, words in sorted((pair for pair in rooms if pair[1]), key=lambda pair: max(word["pos"] for word in pair[1])):
-        if named:
-            lines += emit([f"#### {room_name(room)}"], "conversation_room", [{"room_id": room["room_id"]}], "facts", room["room_id"])
+        route = "; ".join(fact for fact in room.get("via", "").split("; ") if fact.partition("=")[2] not in room["label"])
+        if named or route:
+            lines += emit([f"#### {room_name(room)}" + (f" via [{route}]" if route else "")], "conversation_room",
+                          [{"room_id": room["room_id"]}], "facts", room["room_id"])
         for word in words:
             short = word["id"] in gone
             lines += emit([owner_pointer(word) if short else word["line"]], "conversation_row", [word], "address" if short else "whole",
@@ -291,9 +294,9 @@ def floor_steps(groups: Iterable[Mapping[str, Any]], *, index=None) -> Dict[str,
                      for word, kind in others]
                     + [("bare:" + w["id"], _row_opening(w, "words"), _row_pointer(w, "words"))
                        for w, kind in others if kind == "untold"],
-            # An address stands only where it is shorter than the message itself.
-            "F6g": lines, "F7": [(word["id"], word["line"], short) for word, _kind in owner
-                                 if len(short := owner_pointer(word)) < len(word["line"]) - len(word["head"])],
+            # An address stands only where it is shorter than the message itself, not than what the host says beside it.
+            "F6g": lines, "F7": [(word["id"], word["line"], short) for word, _kind in owner if len(short := owner_pointer(word))
+                                 < (word["chars"] or len(word["line"]) - len(word["head"]) - 1)],
             "F6a": counts
                     + ([("unread", "", "")] if any(kind == "unread" for _w, kind in others) else [])}
 
