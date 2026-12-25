@@ -244,6 +244,27 @@ def test_retried_physical_child_can_stop_holding_a_neighbour_but_its_own_row_sti
     assert _settle(root, drive)["status"] == ("removed" if verified else "retained")
 
 
+@pytest.mark.parametrize("owner", [TASK, "sibling"])
+def test_a_plan_reply_still_due_holds_the_drive_and_a_ledger_debt_alone_does_not(tmp_path, owner):
+    """A seat whose reply may still arrive keeps its ended task's drive and a relative's. Once settled it can owe only
+    the intention ledger a write that may never land: selected for the free repair, it keeps neither."""
+    from ouroboros import task_store
+    from tests.test_plan_record import _participant, _record
+
+    root = tmp_path / "data"
+    drive, _sibling, _other = _family(root)
+
+    def seat(**facts):
+        plan = _record([{**_participant("s1"), **facts}])
+        task_store.patch_document(root, owner, lambda row: {**row, "plan_record": plan})
+
+    seat()
+    assert _settle(root, drive)["reason"] == ("post_work_open" if owner == TASK else drive_use.RELATED_ACTIVE)
+    seat(status="answered", ledger_owed=True)
+    assert list(task_store.plan_collection_candidates(root)) == [owner]
+    assert _settle(root, drive)["status"] == "removed"
+
+
 def test_addressed_corrupt_unlinked_member_is_a_named_wait_not_a_move_race(tmp_path, monkeypatch):
     from ouroboros import drive_pruning, store
 

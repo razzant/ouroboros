@@ -598,7 +598,7 @@ def test_plan_ask_distinguishes_a_confirmed_live_session_from_a_dispatch_wait(ha
     sub = harness.install({"s2": {"status": "pending", "operation_state": "pending_dispatch", "late_result_pending": True,
                                   "usage": {"delegated_run_id": "run-s2"}}})
     text, result = _write(harness.make_ctx(), ask=["s2"])
-    assert result.meta["operation_outcome"] == "completed" and "Still working: s2" in text, text
+    assert result.meta["operation_outcome"] == "completed" and "Started, reply not collected yet: s2" in text, text
     assert "Awaiting dispatch confirmation" not in text and len(sub.calls) == 1
     assert _prior_tool_allows_quota_continue({"tool": "plan_task", **_typed_result_metadata("plan_task", text, False, result)})
 
@@ -617,10 +617,19 @@ def test_pending_seats_settle_from_the_custody_hook_and_wake_the_mailbox(harness
     assert result.meta["operation_outcome"] == "unknown" and "sent to s3" in text
     # A pending ask holds no ending; a reply after the task ends stays in its plan record and shows as late feedback
     # only where the room is known (``late_review_marks``): neither text promises an answer "before your final".
+    # The mail needs the process that sent the ask, so neither promises it for as long as the task runs.
     for words in (text, pr._SCHEMA["description"]):
-        for fact in ("a pending ask holds no ending", "kept in its plan record", "when the room is known"):
+        for fact in ("after a restart", "a pending ask holds no ending", "kept in its plan record",
+                     "when the room is known"):
             assert fact in words, fact
+        assert "while this task runs" not in words
         assert "before your final" not in words and "before an unhurried finish" not in words
+    from ouroboros.context_health import _plan_review_note
+
+    # A (re)started task's context is built with this line: it names the free read and promises no mail either.
+    standing = _plan_review_note(SimpleNamespace(drive_root=harness.drive), "task-1")
+    assert "PLAN ASK OPEN: a1" in standing and "(s1, s2)" in standing and "plan_task() collects" in standing
+    assert "mailbox" not in standing
     decision = plan_record.gate_projection(record, cyber_pro=False)
     assert decision["status"] == "awaiting" and decision["allow"] is True  # silence never holds
     from ouroboros.review_records import ReviewActorRecord

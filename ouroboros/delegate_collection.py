@@ -56,9 +56,19 @@ def peer_link_loss(exc, *, lost: str = "Observation stopped") -> dict:
             "link_error": code, "remote_work_state": "unknown_may_still_be_running"}
 
 
+def observation_loss(run) -> dict:
+    """The lost-observation episode standing on a held peer run, as a wake of that run names it (``observation_lost``):
+    the recorded fault row's own ``event_id``, when it began and what it proves; ``{}`` when none stands."""
+    fault = {} if getattr(run, "settled", False) else getattr(run, "containment_fault", None) or {}
+    if fault.get("reason") != "peer_observation_lost":
+        return {}
+    return {"episode": str(fault.get("event_id") or ""), "since": str(fault.get("ts") or ""),
+            **{key: fault[key] for key in ("link_error", "remote_work_state") if fault.get(key)}}
+
+
 def peer_observation_lost_wake(ctx, runs) -> str:
     """Wake reason when a selected held peer run stopped observation after its link became unusable here: once per
-    episode of that fault (``_fault_shown``), so a Pause that lasts costs one model round, not one per wait."""
+    episode of that fault (``_loss_shown``), so a Pause that lasts costs one model round, not one per wait."""
     selected = [str(rid) for rid in (runs or ())]
     if not selected:
         return ""
@@ -69,28 +79,26 @@ def peer_observation_lost_wake(ctx, runs) -> str:
         with acquisition_budget(0):
             owned = model_sleep._owned_runs(ctx, held_only=True)
         for rid in selected:
-            run = owned.get(rid)
-            fault = run.containment_fault if run is not None else {}
-            if (run is not None and not run.settled and fault.get("reason") == "peer_observation_lost"
-                    and not _fault_shown(ctx, rid, fault)):
+            lost = observation_loss(owned.get(rid))
+            if lost and not _loss_shown(ctx, rid, lost["episode"]):
                 return f"run_observation_lost:{rid}"
     except Exception:
         log.debug("Peer observation-loss check unavailable for %s", getattr(ctx, "task_id", ""), exc_info=True)
     return ""
 
 
-def _fault_shown(ctx, run_id: str, fault: dict) -> bool:
-    """Whether a wake of ``run_id`` was acknowledged after ``fault`` was recorded: that wake's read of the run
-    reported the lost observation (``tools.delegate._read_run``). Read only; unreadable is not shown, so it wakes."""
-    from ouroboros.deadline_utils import parse_deadline_ts
+def _loss_shown(ctx, run_id: str, episode: str) -> bool:
+    """Whether the run's last acknowledged wake named this ``episode``. Every wake of the run published while it
+    stands does (``delegate_supervision._publish``), so one published before the loss and read whole only after it
+    hides nothing. Read only; unreadable is not shown, so it wakes."""
     from ouroboros.delegate_supervision import _load_state
 
     try:
-        acknowledged = (_load_state(ctx, run_id).get("last_acknowledged_wake") or {}).get("acknowledged_at")
+        acknowledged = _load_state(ctx, run_id).get("last_acknowledged_wake") or {}
+        shown = (acknowledged.get("payload") or {}).get("observation_lost") or {}
     except Exception:  # noqa: BLE001 - an unreadable record of wakes is not proof that one was shown
         return False
-    at, since = parse_deadline_ts(acknowledged), parse_deadline_ts(fault.get("ts"))
-    return at is not None and since is not None and at >= since
+    return bool(episode) and shown.get("episode") == episode
 
 
 def _retain(root, entry, value, suffix):
