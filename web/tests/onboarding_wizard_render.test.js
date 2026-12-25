@@ -2544,7 +2544,7 @@ test('an unsupported subscription Main is named by its record, never by its raw 
 // setup saves the provider's image-capable Vision; an owner's edit and an existing
 // install's saved value, blank included, are what gets saved instead.
 async function finishFromAccounts(bootstrap, query, { inputs = {}, models = {}, revisit = false,
-    localMode = '', revisitInputs = {}, revisitLocalMode = '', shortcut = false, previews = [], prepare, onAccounts, tests = [], providerReply } = {}) {
+    localMode = '', revisitInputs = {}, revisitLocalMode = '', shortcut = false, previews = [], prepare, onAccounts, tests = [], providerReply, again } = {}) {
     const posted = [];
     const subscription = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
     let connected = false;
@@ -2553,6 +2553,7 @@ async function finishFromAccounts(bootstrap, query, { inputs = {}, models = {}, 
         if (String(url) === '/api/onboarding/complete') {
             posted.push(JSON.parse(init.body));
             body = { ok: true, runtime_mode: 'advanced', restart_required: false };
+            if (again && posted.length === 1) return { ok: false, status: 500, json: async () => ({ ok: false, saved: true, post_commit_failed: 'supervisor start', error: 'late' }) };
         } else if (String(url) === '/api/providers/test') {
             const request = JSON.parse(init.body);
             tests.push(request);
@@ -2613,9 +2614,14 @@ async function finishFromAccounts(bootstrap, query, { inputs = {}, models = {}, 
             if (shortcut) assert.match(doc.getElementById('root').innerHTML, /Start Ouroboros/, 'then Summary');
         }
         for (let step = 0; step < (shortcut ? 1 : bootstrap.stepOrder.length - 1); step += 1) await click('next-btn');   // … → Start Ouroboros.
+        if (again) {  // that Start was saved but answered an error: back to Accounts, these inputs, and Start once more
+            for (let step = 1; step < bootstrap.stepOrder.length; step += 1) await click('back-btn');
+            type(again);
+            for (let step = 0; step < bootstrap.stepOrder.length; step += 1) await click('next-btn');
+        }
     }, { fetch, location, prepare });
-    assert.equal(posted.length, 1, 'the walk reached the completion POST');
-    return posted[0];
+    assert.equal(posted.length, again ? 2 : 1, 'the walk reached the completion POST');
+    return again ? posted : posted[0];
 }
 
 const ZAI_KEY = 'zai-test-key-not-a-secret';
@@ -2648,16 +2654,12 @@ test('a reopened wizard saves an existing install\'s Vision as it was, blank or 
 });
 
 test('Start leaves out the blank fields of a provider this page did not change; one cleared, or typed for an earlier Start, goes', async () => {
-    const saved = BOOTSTRAP.secretPlaceholder, server = completionServer();  // the unknown answer keeps the page open
+    const saved = BOOTSTRAP.secretPlaceholder;
     // The API choice an OpenAI key left behind when it was removed says nothing about a key added since in another window.
     const initialState = { ...BOOTSTRAP.initialState, openrouterKey: saved, anthropicKey: saved, openaiApiSurface: 'responses', automaticModels: [] };
-    await withWizard({ ...BOOTSTRAP, freshInstall: false, stepOrder: ['accounts', 'summary'], initialState }, 'untouched-blanks', async ({ doc }) => {
-        for (const typed of [{ 'anthropic-key': '', 'zai-key': ZAI_KEY }, { 'zai-key': '' }]) {
-            for (const [id, value] of Object.entries(typed)) Object.assign(doc.getElementById(id), { value }).fire('input');
-            for (const id of ['next-btn', 'next-btn', 'back-btn']) { doc.getElementById(id).fire('click'); await settle(); }
-        }
-    }, { fetch: server.fetch, location: server.location });
-    const sent = server.bodies.map((body) => Object.fromEntries(BOOTSTRAP.contract.providerFields.map(({ settingKey }) => settingKey)
+    const bodies = await finishFromAccounts({ ...BOOTSTRAP, freshInstall: false, initialState }, 'untouched-blanks',
+        { inputs: { 'anthropic-key': '', 'zai-key': ZAI_KEY }, again: { 'zai-key': '' } });
+    const sent = bodies.map((body) => Object.fromEntries(BOOTSTRAP.contract.providerFields.map(({ settingKey }) => settingKey)
         .filter((key) => key in body).map((key) => [key, body[key]])));
     const first = { OPENROUTER_API_KEY: saved, OPENAI_API_SURFACE: 'responses', ANTHROPIC_API_KEY: '', ZAI_API_KEY: ZAI_KEY, ZAI_PLAN: '' };
     assert.deepEqual(sent, [first, { ...first, ZAI_API_KEY: '' }]);
