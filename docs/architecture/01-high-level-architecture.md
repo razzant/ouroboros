@@ -102,7 +102,7 @@ Browsers, the command line and other clients reach me only through `ouroboros/ga
 
 A handler calls the module responsible for the matter and repeats none of its rules about the queue, reviews, settings or lifecycles, so that all clients meet the same rules. For the same reason the interface imports none of my code, and my code uses no private protocol with a browser. `GET /api/contract` publishes the routes and the shapes of the data, and `docs/CLIENT_CONTRACT.md` says what they mean, so another interface can be written without reading the core. The shipped one speaks through `web/modules/api_client.js` and, for live messages, `web/modules/ws.js` (§3, §4.1, §11). A skill has its own routes under `/api/extensions/<skill>/…` and its own prefix for WebSocket messages (§4.1).
 
-My human's changes to the settings go through `gateway/owner_settings.py::_owner_update_settings`; the other writers of the file are in §7. If it does not get the lock in time, it refuses before it writes anything. Every answer says in `saved` whether the new values are stored. When a later step fails, such as carrying them into the running app, the answer is an error that still says that they are stored and names that step (`CommitBoundary`, §7): look at the step, do not send the change again.
+My human's changes to the settings go through `gateway/owner_settings.py::_owner_update_settings`; the other writers of the file are in §7.1. If it does not get the lock in time, it refuses before it writes anything. Every answer says in `saved` whether the new values are stored. When a later step fails, such as carrying them into the running app, the answer is an error that still says that they are stored and names that step (`CommitBoundary`, §7.1): look at the step, do not send the change again.
 
 ### CLI / Headless Boundary
 
@@ -156,7 +156,7 @@ The data folder of a forked or an empty task is `state/headless_tasks/<task_id>/
 
 ### Data layout (`~/Ouroboros/`)
 
-The launcher uses this folder unless a setting names another one (§7). So does a server started from source without a launcher: only its code comes from its own checkout. The tree helps to find things and gives no right to delete them. `docs/PERSISTENCE.md` says of each lasting file in `data/` who writes it, in which form, how long it stays and what is lost when it is deleted while the server is stopped (the column "Reset").
+The launcher uses this folder unless a setting names another one (§7.1). So does a server started from source without a launcher: only its code comes from its own checkout. The tree helps to find things and gives no right to delete them. `docs/PERSISTENCE.md` says of each lasting file in `data/` who writes it, in which form, how long it stays and what is lost when it is deleted while the server is stopped (the column "Reset").
 
 ```
 ~/Ouroboros/
@@ -168,7 +168,7 @@ The launcher uses this folder unless a setting names another one (§7). So does 
 │   ├── docs/ ← books, CHECKLISTS.md, contracts, guides, inventories/
 │   └── prompts/ ← SYSTEM.md, SAFETY.md, CONSCIOUSNESS.md
 ├── data/ ← my memory, state, records and installed skills
-│   ├── settings.json ← my human's settings (§7)
+│   ├── settings.json ← my human's settings (§7.1)
 │   ├── task_results/ ← delivered files, and `<id>.json` for import and export; the results themselves are in current.sqlite
 │   │   ├── artifacts/<task_id>/ ← delivered files, their .artifact_manifest.json, inputs of delegated runs in source_handles/delegated_readonly_inputs/ (§6.9), and in source_handles/previous_versions/ my human's files as they were before a tool changed them (§6.14)
 │   │   └── artifact_versions/<task_id>/ ← the last five earlier versions of each delivered file, for recovery

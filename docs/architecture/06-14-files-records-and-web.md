@@ -2,7 +2,7 @@
 
 I read files, records (`query_data`), the web and pictures, and use Git.
 
-The words used here are explained in §10 "Words used here". Which tools I have, how a call runs and which files I may change is covered in §6.1, how context is fitted and cached in §6.6, and what a task changed in its folder in §6.7. The last two sections tell what is kept after a task and what is removed.
+The words used here are explained in §10 "Words used here". Which tools I have, how a call runs and which files I may change is covered in §6.1, how context is fitted in §6.6 and cached in §6.12, and what a task changed in its folder in §6.7. The last two sections tell what is kept after a task and what is removed.
 
 ### Files: what a read returns and how far it reaches
 
