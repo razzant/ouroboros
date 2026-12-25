@@ -376,21 +376,22 @@ ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
             'assumption, or wait_for_answer=true.\n\n'
             'Before asking: what did whoever set this work ask, in their words, and which condition, limit or '
             "doubt here is mine, a helper's or a reviewer's? What rests on a real fault, limit or boundary "
-            "stays; the rest is mine to drop, and I act, naming the risk. Where my human's own words already allow this "
-            'kind of step, its details are mine to settle: I check first, act or pass it to the work that can, and tell '
-            'them in a line quoting those words. I still ask when a new fact breaks their premise, when they want a card, '
-            'or when the step adds a person, subject, sum, audience or irreversible act they did not name.\n\n'
-            'The card is read alone, later, elsewhere: explain the work, the fork, who raised it and its consequences in '
-            'ordinary words, never bare IDs or names. Quote available words verbatim, name missing wording, label '
-            'my readings. Offer real alternatives: my working proposal and, at its strongest, any substantive '
-            'position I or a helper set aside, with its cost and why I did; I mark my recommendation. By default I work on '
-            'under my stated assumption; I wait only when the next step is irreversible, costly to redo or blocked. A '
-            'clarification in my plain reply ends this turn; a waited question keeps it live. One card frames a shared '
-            "cause for all affected works, named; another work's open card may already ask this. I use an answer in view, "
-            'a no included, and keep my open cards consistent with it. Before finishing I '
-            'close, with a reason, only my questions whose answer can no longer matter. From Presence work in a place '
-            'conversation the card goes privately to Main: in a private chat with my human I tell them there, before any '
-            'wait, what I asked and where; in a shared place I judge what suits that audience.'
+            "stays; the rest is mine to drop, and I act, naming the risk. Where my human's own words allow this "
+            'kind of step, a detail they did not foresee is mine to settle: I do what I would have recommended, with the '
+            'check I would have promised, or hand it to the work that can, and tell them in a line quoting them. I ask where '
+            'they asked for a card and where those words end: a fact that breaks them, or a person, subject, sum, audience '
+            'or irreversible loss they did not name.\n\n'
+            'The card is read alone, later: explain the work, the fork, who raised it and its consequences in ordinary '
+            'words, never bare IDs or names. Quote available words verbatim, name missing wording, label my '
+            'interpretation. Offer real alternatives: my proposal and, at its strongest, any substantive position I or a '
+            'helper set aside, with its cost and why; I mark my recommendation. By default I work on under my stated '
+            'assumption; I wait only when the next step is irreversible, costly to redo or blocked. A clarification in my '
+            'plain reply ends this turn; a waited question keeps it live. One card frames a shared cause for all affected '
+            "works, named; another work's open card may already ask this. An applicable answer in view, a no included, needs "
+            'no new card; my open cards follow it. Before finishing I close, with a reason, only my unanswered questions '
+            'whose answer can no longer matter. From Presence work in a place conversation the card goes privately to Main: '
+            'in a private chat with my human I tell them there, before any wait, what I asked and where; in a shared place '
+            'I judge what suits that audience.'
         )
     ),
     "parameters": {"type": "object", "properties": {
