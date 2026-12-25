@@ -462,7 +462,7 @@ def unread_by_last_call(ctx: _RoundLimitContext, llm_trace: Dict[str, Any]) -> b
     if gone is None:
         return False
     marked, gone.overtaken = not gone.overtaken, True
-    _loop()._publish_delivery_candidate(ctx.tools, gone, llm_trace)
+    _publish_delivery_candidate(ctx.tools, gone, llm_trace)
     return marked
 
 
