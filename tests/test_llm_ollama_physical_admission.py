@@ -796,15 +796,15 @@ def test_a_stale_compatible_verdict_must_be_refreshed_inside_the_admission_deadl
 
 
 @pytest.mark.parametrize("phase, closed", [
-    ("stale-read", ""), ("queued-read", ""), ("busy-store", ""),
-    ("stale-read", "unresolved"), ("stale-read", "settled"),
+    ("stale-read", ""), ("queued-read", ""), ("stale-read", "unresolved"), ("stale-read", "settled"),
+    ("release", "unresolved"), ("release", "settled"), ("release", "released"),
 ])
 def test_a_stop_during_the_presend_read_releases_exactly_the_unsent_attempt(root, monkeypatch, caplog, phase, closed):
     """Stop meets a dispatched attempt whose own sender still reads its route, after an accounting wait or behind its
-    slot: nothing is sent, that attempt alone is released and its claim comes back, also where the store is too busy to
-    be read first. A row that another writer closed meanwhile, with a bill or without one, stays as that writer left
-    it, its claim spent, and so does another attempt's row."""
-    from ouroboros import _usage_wait, llm_ollama, model_concurrency, usage_store
+    slot: nothing is sent, that attempt alone is released and its claim comes back, also where another writer has just
+    released it. A row that another writer closed meanwhile, during the read or just before the release, with a bill or
+    without one, stays as that writer left it, its claim spent, and so does another attempt's row."""
+    from ouroboros import _usage_wait, llm_ollama, model_concurrency
     from ouroboros import usage_accounting as ua
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted, physical_attempt_headroom
     from ouroboros.model_wait import task_model_wait_scope
@@ -817,25 +817,30 @@ def test_a_stop_during_the_presend_read_releases_exactly_the_unsent_attempt(root
     request = ua.AttemptRequest(model="stub", provider="local", drive_root=root, reservation_usd=1.0)
     ua.mark_dispatched(ua.reserve_attempt(request))
     other_row, = attempt_rows_in_start_order(root)
-    stop, held, left, busy = [], [], [], []
-    plain_read = usage_store.read
+    stop, held, left = [], [], []
+    release = ua.release_pre_dispatch_attempt
 
-    def taken(*_args, **_options):  # once
-        monkeypatch.setattr(usage_store, "read", plain_read)
-        busy.append(True)
-        raise ua.UsageLockUnavailable("another writer holds the store", reason="contention")
-
-    def read(*_):
+    def close():  # the other writer
         if closed == "settled":
             ua.settle_attempt(held[0], {}, cost_usd=0.25, cost_final=True)
         elif closed == "unresolved":
             ua.mark_unresolved(held[0], "independent observation")
+        elif closed == "released":
+            ua.release_attempt(held[0], "independent proof", proven_unsent=True)
         left.append(attempt_rows_in_start_order(root)[-1])
-        if phase == "busy-store":
-            monkeypatch.setattr(usage_store, "read", taken)
+
+    def read(*_):
+        if phase != "release":
+            close()
         stop.append(True)
         return "fresh", "test"
 
+    def releasing(*args, **options):
+        if phase == "release":
+            close()
+        return release(*args, **options)
+
+    monkeypatch.setattr(ua, "release_pre_dispatch_attempt", releasing)
     monkeypatch.setattr(llm_ollama, "_read_verdict", read)
     target = {"ollama_checked": True}
     llm_ollama._set_verdict(target, ("prepared", "test"))
@@ -847,15 +852,17 @@ def test_a_stop_during_the_presend_read_releases_exactly_the_unsent_attempt(root
             owner_control=lambda: "cancelled" if stop else None):
         with pytest.raises(PhysicalDispatchInterrupted) as stopped:
             ua.execute_physical_attempt(request, dispatch, before_dispatch=held.append)
-        assert stopped.value.control_reason == "cancelled" and busy == [True] * (phase == "busy-store")
-        assert physical_attempt_headroom() == (0 if closed else 1)
+        assert stopped.value.control_reason == "cancelled"
+        assert physical_attempt_headroom() == (1 if closed in ("", "released") else 0)
     untouched, row = attempt_rows_in_start_order(root)
     assert untouched == other_row and row["attempt_id"] == held[0].attempt_id
     assert stopped.value.physical_attempt_capture.state == row["state"] == (closed or "released")
-    if closed:
-        assert [row] == left and row.get("cost_usd") == (0.25 if closed == "settled" else None)
+    assert row.get("cost_usd") == (0.25 if closed == "settled" else None)
+    if closed in ("unresolved", "settled"):
+        assert [row] == left
     else:
-        assert row["reason"] == "before_dispatch_failed:_PhysicalSendNotStarted" and row.get("cost_usd") is None
+        assert row["reason"] == ("independent proof" if closed else "before_dispatch_failed:_PhysicalSendNotStarted")
+        assert row["physical_failure"]["exception_type"] == "_PhysicalSendNotStarted"
     assert not [record for record in caplog.records if record.levelname == "ERROR"]
 
 

@@ -936,9 +936,9 @@ def test_typed_pre_dispatch_release_closes_dispatched_attempt(data_root, monkeyp
     monkeypatch.setenv("TOTAL_BUDGET", "10")
     reservation = ua.reserve_attempt(_request(data_root, reservation_usd=1.0))
     ua.mark_dispatched(reservation)
-    assert release_pre_dispatch_attempt(reservation, ConnectionError("refused")) is False
+    assert release_pre_dispatch_attempt(reservation, ConnectionError("refused")) == ""
     import httpx
-    assert release_pre_dispatch_attempt(reservation, httpx.ConnectError("refused")) is True
+    assert release_pre_dispatch_attempt(reservation, httpx.ConnectError("refused")) == "released"
 
     row = _ledger(data_root)[-1]
     assert row["state"] == "released"

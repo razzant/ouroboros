@@ -1,4 +1,4 @@
-"""Owned pre-send contention preserves stack, controls, claims and async custody.
+"""Owned pre-send contention preserves stack, controls and claims.
 
 The money acquisition primitive is the usage store's write hold
 (``usage_accounting._locked`` = ``usage_store.hold``): on the enforced tier

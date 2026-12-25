@@ -28,8 +28,7 @@ from ouroboros._usage_response import (
 )
 from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
 from ouroboros.transport_custody import (
-    ProcessingNotStarted, YieldedToOwnerTurn, is_pre_dispatch_transport_failure, release_pre_dispatch_attempt,
-    report_attempt_end, single_send_claim)
+    ProcessingNotStarted, YieldedToOwnerTurn, release_pre_dispatch_attempt, report_attempt_end, single_send_claim)
 from ouroboros.usage_ledger import (  # noqa: F401 — re-exported substrate
     HTTP_REFUSED, QUARANTINE_REL, BillingAuthorityUnavailable, ControlAuthorityUnavailable, UsageAccountingError,
     UsageLedgerCorrupt, UsageLockUnavailable, _drive_root, _number,
@@ -1295,16 +1294,14 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         from ouroboros.video_order_receipts import settle_raised_create
 
         return settle_raised_create(reservation, exc, _transition, _settlement_fields, _return_physical_claim)
-    if dispatch_seq is not None and is_pre_dispatch_transport_failure(exc):
-        with contextlib.suppress(UsageLockUnavailable), usage_store.read(reservation.drive_root) as view:
-            row = view.attempt(reservation.attempt_id)  # a busy store ends nothing: the release compares too
-            if row["seq"] != dispatch_seq:  # another writer closed it meanwhile: its state, money and evidence stand
-                return row["state"]
+    unsent = release_pre_dispatch_attempt(reservation, exc, expected_seq=dispatch_seq)
+    if unsent and unsent != "released":  # another writer closed it meanwhile: its state, money and evidence stand
+        return unsent
     payload = _retain_physical_failure(reservation, exc=exc, request=request)
     tier_conflict = getattr(exc, "processing_refusal_conflict", False)
-    if release_pre_dispatch_attempt(reservation, exc, expected_seq=dispatch_seq):
+    if unsent:
         _return_physical_claim(reservation.attempt_id)
-        return "released"
+        return unsent
     from ouroboros.route_health import observe_attempt_outcome
     observe_attempt_outcome(reservation, accepted=False, exc=exc, payload=payload, connection_profile=getattr(request, "connection_profile", ""))
     receipt = getattr(exc, "stream_receipt", None)
