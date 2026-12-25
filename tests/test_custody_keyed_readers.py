@@ -271,6 +271,10 @@ def _gap_lines(root, task_id):
     return [line for line in text.splitlines() if "CUSTODY UNAVAILABLE" in line or "DELEGATED" in line]
 
 
+def _unavailable(root, task_id):
+    return [line for line in _gap_lines(root, task_id) if "CUSTODY UNAVAILABLE" in line]
+
+
 def test_a_build_keeps_one_foreign_run_decoded_at_a_time(tmp_path, monkeypatch):
     """#4646: another task's decoded run is let go once its predicates answered. The every-row oracle
     keeps every decoded run alive at once; this build keeps the reader's own runs and the one run in
@@ -426,9 +430,9 @@ def test_a_failed_read_lets_its_rows_go_with_its_error(tmp_path, monkeypatch, ca
     assert freed == [True], "the failed read still holds the rows it selected"
 
 
-def test_a_patch_predicate_failing_for_one_run_empties_only_that_block(tmp_path):
-    """``undisposed_patches`` raises on a held run whose ``resource_ref`` is null: no patch line or
-    foreign patch id survives, while the unread and own-outcome lines stay, as over every row."""
+def test_a_patch_predicate_failing_for_one_run_leaves_out_and_names_only_that_run(tmp_path):
+    """``undisposed_patches`` raises on a held run whose ``resource_ref`` is null: that run alone leaves the patch lines
+    and is named as unread custody; the other patches, the unread and own-outcome lines stay, as over every row."""
     _seed_health(tmp_path)
     _put_raw(tmp_path, "run-copy-null", "owner", "held",
              json.dumps({"run_id": "run-copy-null", "task_id": "owner", **SETTLED, "resource_ref": None}))
@@ -437,9 +441,43 @@ def test_a_patch_predicate_failing_for_one_run_empties_only_that_block(tmp_path)
     for reader in ("own", "someone-else", ""):
         keyed = _delegated_lines(tmp_path, task_id=reader, active_root="/tmp/t1")
         assert keyed == _over_every_row(_delegated_lines, tmp_path, task_id=reader, active_root="/tmp/t1")
-        assert _named(keyed, "AWAITS DISPOSITION", tmp_path) == set(), keyed
+        assert _named(keyed, "AWAITS DISPOSITION", tmp_path) == {"run-snapshot", "run-copy"}, keyed
         assert _named(keyed, "NEVER READ", tmp_path) == {"run-nan-complete", "run-text-complete"}, keyed
         assert _named(keyed, "OWN DELEGATED RUN ENDED", tmp_path) == ({"run-own"} if reader == "own" else set())
+        [gap] = _unavailable(tmp_path, reader)
+        assert "(run run-copy-null: AttributeError: " in gap
+
+
+@pytest.mark.parametrize("first", [False, True], ids=["alone", "with the selected read"])
+def test_live_runs_that_cannot_be_read_are_said_and_take_no_other_line(tmp_path, monkeypatch, first):
+    """The runs that may still be live have their own read: its failure is the same one line, never silence."""
+    def busy(*_a, **_k):
+        raise store.StoreBusy("another writer holds it")
+
+    _seed_health(tmp_path)
+    before = _delegated_lines(tmp_path, task_id="own")
+    assert before and _unavailable(tmp_path, "own") == []
+    monkeypatch.setattr(custody, "open_containment_faults", busy)
+    if first:
+        monkeypatch.setattr(current, "_health_rows", busy)
+    [gap] = _unavailable(tmp_path, "own")
+    assert gap.count("StoreBusy: another writer holds it") == 1 and "nothing here proves their absence" in gap
+    assert _delegated_lines(tmp_path, task_id="own") == ([] if first else before)
+
+
+def test_a_patch_folder_that_cannot_be_resolved_costs_only_the_match_with_mine(tmp_path, monkeypatch):
+    from ouroboros import config
+
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    monkeypatch.setattr(config, "get_subagent_projects_root", lambda: loop)  # nor does this one hide a line
+    patch = {**SETTLED, "task_id": "owner", "patch_captured": True}
+    _put_many(tmp_path, [("run-a-loop", {**patch, "snapshot_id": "snap-1", "target_root": str(loop)}),
+                        ("run-b-mine", {**patch, "snapshot_id": "snap-2", "target_root": "/tmp/mine"})])
+    [line] = [row for row in _delegated_lines(tmp_path, task_id="reader", active_root="/tmp/mine")
+              if "OTHER TASKS' DELEGATED WORK" in row]
+    assert _foreign_source(tmp_path, line) == {"owner": {"unread": [], "patches": ["run-a-loop", "run-b-mine"],
+                                                         "yours": ["run-b-mine"]}}
 
 
 def test_one_foreign_run_in_both_blocks_keeps_its_id_and_target_in_both(tmp_path):
