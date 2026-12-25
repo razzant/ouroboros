@@ -1623,11 +1623,9 @@ def test_unrelated_role_with_disabled_connection_does_not_block_ollama_window(mo
 
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("no_proxy", [False, True])
 def test_ollama_replaced_by_llamacpp_on_same_address_retires_identity_and_answers_via_v1(
-        install_http, monkeypatch, asynchronous, no_proxy):
-    import asyncio
+        install_http, monkeypatch, no_proxy):
     import copy
     from ouroboros import capability_evidence as ce, llm_ollama
     from ouroboros.llm import LLMClient
@@ -1641,11 +1639,8 @@ def test_ollama_replaced_by_llamacpp_on_same_address_retires_identity_and_answer
     monkeypatch.setattr("ouroboros.llm.transport_no_proxy", lambda: False)
     client = LLMClient()
     monkeypatch.setattr(client, "_resolve_remote_target", lambda model: dict(target))
-    kwargs = dict(messages=copy.deepcopy(MESSAGES), model=TARGET["requested_model"], max_tokens=64, no_proxy=no_proxy)
-    if asynchronous:
-        message, usage = asyncio.run(client.chat_async(**kwargs))
-    else:
-        message, usage = client.chat(**kwargs)
+    message, usage = client.chat(messages=copy.deepcopy(MESSAGES), model=TARGET["requested_model"], max_tokens=64,
+                                 no_proxy=no_proxy)
     assert message["content"] == "from llama.cpp"
     assert "no longer answers as Ollama" in usage["route_notice"] and "11464" in usage["route_notice"]
     assert server.paths[:2] == [("GET", "/api/version"), ("GET", "/api/ps")]
@@ -1677,7 +1672,6 @@ def _sdk_account_env(monkeypatch, organization=None, project=None, custom=None):
 @pytest.fixture
 def sent_account(monkeypatch):
     """``send(sdk)``: the (organization, project) headers one real SDK request put on the wire (a local peer)."""
-    import asyncio
     import httpx
     from ouroboros import net_transport
 
@@ -1686,20 +1680,17 @@ def sent_account(monkeypatch):
         return httpx.Response(200, json={})
 
     def send(sdk):
-        answer = sdk.post("/chat/completions", cast_to=object, body={})
-        if asyncio.iscoroutine(answer):
-            asyncio.run(answer)
+        sdk.post("/chat/completions", cast_to=object, body={})
         return seen[-1]
 
     seen = []
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-key")
     monkeypatch.setattr(net_transport, "remote_httpx_transport", lambda *_a, **_kw: httpx.MockTransport(peer))
-    monkeypatch.setattr(net_transport, "keepalive_http_client", lambda async_client=False, **_kw: (
-        httpx.AsyncClient if async_client else httpx.Client)(transport=httpx.MockTransport(peer)))
+    monkeypatch.setattr(net_transport, "keepalive_http_client",
+                        lambda **_kw: httpx.Client(transport=httpx.MockTransport(peer)))
     return send
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("no_proxy", [False, True])
 @pytest.mark.parametrize("env,resolved", [
     (("org-a", "proj-a"), ("org-a", "proj-a")), (("org-a", None), ("org-a", None)), ((), (None, None)), (("", ""), ("", "")),
@@ -1707,8 +1698,7 @@ def sent_account(monkeypatch):
     (("org-a", "proj-a", "X-Trace: 1\nOPENAI-PROJECT: proj-c"), ("org-a", "proj-c")),
 ])
 @pytest.mark.parametrize("later", [("org-b", "proj-b", "openai-organization: org-d\nopenai-project: proj-d"), ()])
-def test_openai_sends_the_account_its_target_resolved(monkeypatch, sent_account, env, resolved, later, no_proxy,
-                                                      asynchronous):
+def test_openai_sends_the_account_its_target_resolved(monkeypatch, sent_account, env, resolved, later, no_proxy):
     """The SDK reads OPENAI_ORG_ID, OPENAI_PROJECT_ID and OPENAI_CUSTOM_HEADERS (whose lines, in any case, overlay
     the two) as it is built: a change since the target was resolved, a removal included, must not send to an account
     the recipient never named."""
@@ -1717,23 +1707,21 @@ def test_openai_sends_the_account_its_target_resolved(monkeypatch, sent_account,
     target = client._resolve_remote_target("openai::gpt-4.1")
     _sdk_account_env(monkeypatch, *later)
     if no_proxy:
-        sdk, _http = (client._make_no_proxy_async_client if asynchronous else client._make_no_proxy_client)(target)
+        sdk, _http = client._make_no_proxy_client(target)
     else:
-        sdk = (client._get_async_remote_client if asynchronous else client._get_remote_client)(target)
+        sdk = client._get_remote_client(target)
     assert sent_account(sdk) == resolved
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_openai_account_change_rotates_client_and_opaque_recipient_together(monkeypatch, sent_account, asynchronous):
+def test_openai_account_change_rotates_client_and_opaque_recipient_together(monkeypatch, sent_account):
     from ouroboros.llm_attempt import recipient_scope
 
     client = LLMClient()
-    lane = client._get_async_remote_client if asynchronous else client._get_remote_client
 
     def resolve(*account):
         _sdk_account_env(monkeypatch, *account)
         target = client._resolve_remote_target("openai::gpt-4.1")
-        return lane(target), recipient_scope(target)
+        return client._get_remote_client(target), recipient_scope(target)
 
     accounts = {(): (None, None), ("org-a", "proj-a"): ("org-a", "proj-a"), ("org-b", "proj-a"): ("org-b", "proj-a"),
                 ("org-a", "proj-b"): ("org-a", "proj-b"),

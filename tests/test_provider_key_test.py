@@ -145,7 +145,7 @@ def test_uncapped_test_still_checks_its_deadline_after_accounting(install, monke
     monkeypatch.setattr(client, '_new_remote_client', lambda target: peer)
     monkeypatch.setattr(slots, '_queue_root', lambda: tmp_path / 'slots')
 
-    def after_accounting(request, send):
+    def after_accounting(request, send, **_options):
         clock.sleep(0.25)
         return send()
 
@@ -166,7 +166,7 @@ def _bypass_accounting(monkeypatch):
 
     observed = []
 
-    def execute(request, send):
+    def execute(request, send, **_options):
         observed.append((request, current_usage_scope()))
         return send()
 
@@ -1449,7 +1449,7 @@ def test_aimlapi_settings_test_is_one_small_accounted_request_to_its_fixed_host(
 
 
 def test_the_aimlapi_client_confines_every_construction_to_its_own_key_and_authority(monkeypatch):
-    """Sync and async SDK clients, ``copy()`` and ``with_options()`` alike: the key of the selected route, the
+    """The SDK client, its ``copy()`` and ``with_options()`` alike: the key of the selected route, the
     route's own header (kept), no ambient organization, project, custom header or key, no redirect followed."""
     from ouroboros.net_transport import new_openai_client, sdk_environment_identity
 
@@ -1471,18 +1471,6 @@ def test_the_aimlapi_client_confines_every_construction_to_its_own_key_and_autho
     for request in seen:
         _assert_only_the_routes_own_credentials(request, {"x-route": "kept"})
     assert seen[3].headers["x-extra"] == "1"
-
-    async def run_async():
-        async_client = new_openai_client(
-            target, async_client=True, http_client=httpx.AsyncClient(transport=httpx.MockTransport(answer)), **kwargs)
-        for variant in (async_client, async_client.copy(), async_client.with_options(timeout=5)):
-            await variant.chat.completions.create(**payload)
-        await async_client.close()
-
-    asyncio.run(run_async())
-    assert len(seen) == 7
-    for request in seen[4:]:
-        _assert_only_the_routes_own_credentials(request, {"x-route": "kept"})
 
 
 def test_the_aimlapi_client_refuses_a_redirect_following_http_client_before_any_request(monkeypatch):

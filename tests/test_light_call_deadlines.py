@@ -966,13 +966,12 @@ def test_an_accepted_verdict_extraction_outlives_its_own_window(call_env, monkey
     collected_once(call_env, gateway)
 
 
-@pytest.mark.parametrize(("bound", "cancelled_at", "asynchronous"), [
-    pytest.param("caller_deadline_ts", [190], False, id='callers_own_deadline-sync'),
-    pytest.param("caller_dispatch_deadline_ts", [], False, id='helper_send_window-sync'),
-    pytest.param("caller_dispatch_deadline_ts", [], True, id='helper_send_window-async'),
+@pytest.mark.parametrize(("bound", "cancelled_at"), [
+    pytest.param("caller_deadline_ts", [190], id='callers_own_deadline'),
+    pytest.param("caller_dispatch_deadline_ts", [], id='helper_send_window'),
 ])
 def test_only_a_callers_own_deadline_ends_the_wait_for_an_accepted_operation(call_env, monkeypatch, bound,
-                                                                             cancelled_at, asynchronous):
+                                                                             cancelled_at):
     """The same managed chat, wait owner and running operation, both bounds at 180. Main's own deadline less its
     finalization reserve still ends its wait there and requests the cancellation; a helper's send window does not."""
     from tests.test_llm_claudexor import MODEL
@@ -982,8 +981,7 @@ def test_only_a_callers_own_deadline_ends_the_wait_for_an_accepted_operation(cal
         if cancelled_at:
             interrupted = stack.enter_context(pytest.raises(model_wait.ModelWaitInterrupted))
         arguments = {"messages": [{"role": "user", "content": "hi"}], "model": MODEL, bound: 180.0}
-        message, _usage = (asyncio.run(call_env.client.chat_async(**arguments)) if asynchronous
-                           else call_env.client.chat(**arguments))
+        message, _usage = call_env.client.chat(**arguments)
     assert gateway.cancelled_at == cancelled_at and len(gateway.creates) == 1
     if cancelled_at:
         assert interrupted.value.control_reason == "deadline" and gateway.acks == []

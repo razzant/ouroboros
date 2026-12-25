@@ -134,35 +134,28 @@ def test_keepalive_socket_options_darwin_without_interval_count_keeps_idle_only(
 def test_keepalive_socket_options_are_accepted_by_httpx_transports():
     options = platform_layer.tcp_keepalive_socket_options()
     httpx.HTTPTransport(socket_options=options)
-    httpx.AsyncHTTPTransport(socket_options=options)
 
 
 def test_transport_factory_forwards_limits_and_leaves_trust_to_httpx(monkeypatch):
-    """The factory forwards limits into the httpx transports (an explicit
+    """The factory forwards limits into the httpx transport (an explicit
     transport is used as-is, so Client-level settings never reach the pool) and
     asks for no isolation from the environment's certificate paths."""
-    sync_kwargs = []
-    async_kwargs = []
+    built = []
 
     class FakeTransport:
         def __init__(self, **kwargs):
-            sync_kwargs.append(kwargs)
-
-    class FakeAsyncTransport:
-        def __init__(self, **kwargs):
-            async_kwargs.append(kwargs)
+            built.append(kwargs)
 
     monkeypatch.setattr(httpx, "HTTPTransport", FakeTransport)
-    monkeypatch.setattr(httpx, "AsyncHTTPTransport", FakeAsyncTransport)
     limits = httpx.Limits(max_connections=7)
 
     net_transport.remote_httpx_transport()
-    net_transport.remote_httpx_transport(True, limits=limits)
+    net_transport.remote_httpx_transport(limits=limits)
 
-    assert "limits" not in sync_kwargs[0]
-    assert sync_kwargs[0]["socket_options"]
-    assert async_kwargs[0]["limits"] is limits
-    assert not any("trust_env" in kwargs for kwargs in (sync_kwargs[0], async_kwargs[0]))
+    assert "limits" not in built[0]
+    assert built[0]["socket_options"]
+    assert built[1]["limits"] is limits
+    assert not any("trust_env" in kwargs for kwargs in built)
 
 
 def test_a_direct_client_of_one_call_carries_the_keepalive_transport(monkeypatch):
@@ -182,46 +175,20 @@ def test_a_direct_client_of_one_call_carries_the_keepalive_transport(monkeypatch
     assert isinstance(captured.get("transport"), httpx.HTTPTransport)
 
 
-def test_a_direct_async_client_of_one_call_carries_the_keepalive_transport(monkeypatch):
-    _clear_proxy_env(monkeypatch)
-    captured = {}
-
-    class FakeAsyncClient:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-
-    with patch("openai.AsyncOpenAI"), patch("httpx.AsyncClient", FakeAsyncClient):
-        LLMClient._make_no_proxy_async_client(_target())
-
-    assert captured.get("trust_env") is False
-    assert captured.get("mounts") == {}
-    assert isinstance(captured.get("transport"), httpx.AsyncHTTPTransport)
-
-
 def test_direct_transports_of_one_call_keep_httpx_pool_defaults(monkeypatch):
     """A direct client of one call does not override the per-call httpx pool defaults."""
     _clear_proxy_env(monkeypatch)
-    sync_kwargs = []
-    async_kwargs = []
+    built = []
 
     class FakeTransport:
         def __init__(self, **kwargs):
-            sync_kwargs.append(kwargs)
-
-    class FakeAsyncTransport:
-        def __init__(self, **kwargs):
-            async_kwargs.append(kwargs)
+            built.append(kwargs)
 
     monkeypatch.setattr(httpx, "HTTPTransport", FakeTransport)
-    monkeypatch.setattr(httpx, "AsyncHTTPTransport", FakeAsyncTransport)
     with patch("openai.OpenAI"), patch("httpx.Client"):
         LLMClient._make_no_proxy_client(_target())
-    with patch("openai.AsyncOpenAI"), patch("httpx.AsyncClient"):
-        LLMClient._make_no_proxy_async_client(_target())
 
-    assert len(sync_kwargs) == 1 and len(async_kwargs) == 1
-    assert "limits" not in sync_kwargs[0]
-    assert "limits" not in async_kwargs[0]
+    assert len(built) == 1 and "limits" not in built[0]
 
 
 def test_cached_sync_client_carries_keepalive_transport(monkeypatch):
@@ -250,40 +217,7 @@ def test_cached_sync_client_carries_keepalive_transport(monkeypatch):
     assert isinstance(built_clients[0].get("transport"), httpx.HTTPTransport)
 
 
-def test_cached_async_client_carries_keepalive_transport(monkeypatch):
-    _clear_proxy_env(monkeypatch)
-    captured = {}
-    built_clients = []
-
-    class FakeAsyncOpenAI:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-
-    class FakeDefaultAsyncHttpxClient:
-        def __init__(self, **kwargs):
-            built_clients.append(kwargs)
-
-    monkeypatch.setitem(
-        sys.modules,
-        "openai",
-        types.SimpleNamespace(
-            AsyncOpenAI=FakeAsyncOpenAI,
-            DefaultAsyncHttpxClient=FakeDefaultAsyncHttpxClient,
-        ),
-    )
-    client = LLMClient(api_key="test-key")
-    client._get_async_remote_client(_target())
-
-    assert captured.get("max_retries") == 0
-    assert isinstance(captured.get("http_client"), FakeDefaultAsyncHttpxClient)
-    assert len(built_clients) == 1
-    assert isinstance(built_clients[0].get("transport"), httpx.AsyncHTTPTransport)
-
-
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_cached_sdk_keeps_redirect_policy_separate_for_one_send(monkeypatch, asynchronous):
-    import asyncio
-
+def test_cached_sdk_keeps_redirect_policy_separate_for_one_send(monkeypatch):
     from openai import APIStatusError
 
     from ouroboros.transport_custody import ProviderNotDispatched, single_physical_send
@@ -295,7 +229,6 @@ def test_cached_sdk_keeps_redirect_policy_separate_for_one_send(monkeypatch, asy
         raise AssertionError("only the inert test transport may receive a request")
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", no_network)
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", no_network)
 
     def receive(request):
         calls.append((request.method, request.url.path))
@@ -306,41 +239,34 @@ def test_cached_sdk_keeps_redirect_policy_separate_for_one_send(monkeypatch, asy
 
     monkeypatch.setattr(net_transport, "remote_httpx_transport", lambda *_a, **_k: httpx.MockTransport(receive))
     target = {"provider": "openai", "base_url": "https://model.invalid/v1", "api_key": "fixture-key"}
-    lane = "_get_async_remote_client" if asynchronous else "_get_remote_client"
-    client = LLMClient(api_key="fixture-key")
-    get = getattr(client, lane)
+    get = LLMClient(api_key="fixture-key")._get_remote_client
 
-    async def submit(sdk):
-        result = sdk.chat.completions.create(model="fixture", messages=[{"role": "user", "content": "hello"}])
-        return await result if asynchronous else result
+    def submit(sdk):
+        return sdk.chat.completions.create(model="fixture", messages=[{"role": "user", "content": "hello"}])
 
-    async def check():
-        ordinary = get(target)
-        strict = None
-        try:
-            assert (await submit(ordinary)).id == "fixture"
-            with single_physical_send(lambda _reservation: None):
-                strict = get(target)
-                assert strict is not ordinary and get(target) is strict
-                with pytest.raises(APIStatusError) as refused:
-                    await submit(strict)
-                assert refused.value.status_code == 307
+    ordinary = get(target)
+    strict = None
+    try:
+        assert submit(ordinary).id == "fixture"
+        with single_physical_send(lambda _reservation: None):
+            strict = get(target)
+            assert strict is not ordinary and get(target) is strict
+            with pytest.raises(APIStatusError) as refused:
+                submit(strict)
+            assert refused.value.status_code == 307
 
-                # No redirect-safe transport means no generation, even when
-                # the SDK could otherwise construct a default client.
-                with monkeypatch.context() as unavailable:
-                    unavailable.setattr(net_transport, "keepalive_http_client", lambda **_kwargs: None)
-                    with pytest.raises(ProviderNotDispatched):
-                        getattr(LLMClient(api_key="fixture-key"), lane)(target)
-            assert get(target) is ordinary and (await submit(ordinary)).id == "fixture"
-        finally:
-            for sdk in (ordinary, strict):
-                if sdk is not None:
-                    closed = sdk.close()
-                    if asynchronous:
-                        await closed
+            # No redirect-safe transport means no generation, even when
+            # the SDK could otherwise construct a default client.
+            with monkeypatch.context() as unavailable:
+                unavailable.setattr(net_transport, "keepalive_http_client", lambda **_kwargs: None)
+                with pytest.raises(ProviderNotDispatched):
+                    LLMClient(api_key="fixture-key")._get_remote_client(target)
+        assert get(target) is ordinary and submit(ordinary).id == "fixture"
+    finally:
+        for sdk in (ordinary, strict):
+            if sdk is not None:
+                sdk.close()
 
-    asyncio.run(check())
     first, redirected = ("POST", "/v1/chat/completions"), ("POST", "/v1/fixture")
     assert calls == [first, redirected, first, first, redirected]
 
@@ -417,44 +343,36 @@ def test_the_local_sdk_follows_an_ordinary_redirect_stops_one_strict_send_and_re
 
 def test_the_router_gives_an_own_compatible_server_a_client_whose_sends_can_be_cut(monkeypatch):
     """Review r6 (Fable Н3, mutation M10): the router's own SDK clients for a compatible connection to the person's own
-    server (llama.cpp, vLLM, LM Studio: ``LLMClient._get_remote_client`` and ``_get_async_remote_client`` through
+    server (llama.cpp, vLLM, LM Studio: ``LLMClient._get_remote_client`` through
     ``llm_routing._remote_http_client``) record every connection they open (``net_transport.local_http_client``), so a
     background send there can give the engine to a turn the owner awaits: at a loopback address always, and at a LAN
     or tailnet address while no proxy is configured. The disclosed limit: with a proxy configured, a LAN server gets
     the plain client, whose environment proxy mount reaches it, and its sends are not cut."""
-    import asyncio
-
     from ouroboros import llm_routing
 
     _clear_proxy_env(monkeypatch)
     monkeypatch.setattr(net_transport, "extra_ca_bundle", lambda: None)
 
-    def transports(base_url):  # what the router's sync and async SDK clients for this server send it through
+    def transport(base_url):  # what the router's SDK client for this server sends it through
         settings = {"OUROBOROS_MODEL": "openai-compatible::mock-model", "OPENAI_COMPATIBLE_BASE_URL": base_url,
                     "OPENAI_COMPATIBLE_API_KEY": "test-only"}
         route = llm_routing.resolve_target(settings["OUROBOROS_MODEL"], settings=settings)
-        router = LLMClient(api_key="fixture-key")
-        sync, asynchronous = router._get_remote_client(route), router._get_async_remote_client(route)
+        sdk = LLMClient(api_key="fixture-key")._get_remote_client(route)
         try:
-            return [sdk._client._transport_for_url(httpx.URL(base_url)) for sdk in (sync, asynchronous)]
+            return sdk._client._transport_for_url(httpx.URL(base_url))
         finally:
-            sync.close()
-            asyncio.run(asynchronous.close())
+            sdk.close()
 
-    def backends(base_url):
-        return [type(transport._pool._network_backend) for transport in transports(base_url)]
+    def records(base_url):
+        return isinstance(transport(base_url)._pool._network_backend, net_transport._RecordingBackend)
 
-    recording = [net_transport._RecordingBackend, net_transport._RecordingAsyncBackend]
     loopback, lan, tailnet = "http://127.0.0.1:8080/v1", "http://192.168.1.50:8080/v1", "http://100.64.0.7:8080/v1"
     for base_url in (loopback, lan, tailnet):
-        assert backends(base_url) == recording, base_url
+        assert records(base_url), base_url
     monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:9900")  # the proxy httpx mounts from the environment
     monkeypatch.setattr("urllib.request.getproxies", lambda: {"http": "http://proxy.invalid:9900"})
-    assert backends(loopback) == recording
-    proxied = transports(lan)
-    assert [type(transport._pool).__name__ for transport in proxied] == ["HTTPProxy", "AsyncHTTPProxy"]
-    assert not any(isinstance(transport._pool._network_backend, net_transport._RecordingBackend)
-                   for transport in proxied)
+    assert records(loopback)
+    assert type(transport(lan)._pool).__name__ == "HTTPProxy" and not records(lan)
 
 
 def test_cached_client_transports_carry_sdk_pool_limits(monkeypatch):
@@ -469,24 +387,13 @@ def test_cached_client_transports_carry_sdk_pool_limits(monkeypatch):
             transports.append(kwargs)
 
     monkeypatch.setattr(httpx, "HTTPTransport", FakeTransport)
-    monkeypatch.setattr(httpx, "AsyncHTTPTransport", FakeTransport)
-    monkeypatch.setitem(
-        sys.modules,
-        "openai",
-        types.SimpleNamespace(
-            DefaultHttpxClient=lambda **kw: kw,
-            DefaultAsyncHttpxClient=lambda **kw: kw,
-        ),
-    )
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(DefaultHttpxClient=lambda **kw: kw))
     net_transport.keepalive_http_client()
-    net_transport.keepalive_http_client(async_client=True)
 
-    assert len(transports) == 2
-    for kwargs in transports:
-        limits = kwargs["limits"]
-        assert limits.max_connections == 1000
-        assert limits.max_keepalive_connections == 100
-        assert limits.keepalive_expiry == 5.0
+    [limits] = [kwargs["limits"] for kwargs in transports]
+    assert limits.max_connections == 1000
+    assert limits.max_keepalive_connections == 100
+    assert limits.keepalive_expiry == 5.0
 
 
 def test_cached_clients_keep_env_proxy_mounts_on_proxied_installs(monkeypatch):
@@ -496,16 +403,11 @@ def test_cached_clients_keep_env_proxy_mounts_on_proxied_installs(monkeypatch):
     monkeypatch.setattr(
         "urllib.request.getproxies", lambda: {"https": "http://127.0.0.1:3128"}
     )
-    sync_captured = {}
-    async_captured = {}
+    captured = {}
 
     class FakeOpenAI:
         def __init__(self, **kwargs):
-            sync_captured.update(kwargs)
-
-    class FakeAsyncOpenAI:
-        def __init__(self, **kwargs):
-            async_captured.update(kwargs)
+            captured.update(kwargs)
 
     def _must_not_build(**_kwargs):
         raise AssertionError("proxied installs must keep SDK default construction")
@@ -513,20 +415,12 @@ def test_cached_clients_keep_env_proxy_mounts_on_proxied_installs(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "openai",
-        types.SimpleNamespace(
-            OpenAI=FakeOpenAI,
-            AsyncOpenAI=FakeAsyncOpenAI,
-            DefaultHttpxClient=_must_not_build,
-            DefaultAsyncHttpxClient=_must_not_build,
-        ),
+        types.SimpleNamespace(OpenAI=FakeOpenAI, DefaultHttpxClient=_must_not_build),
     )
     LLMClient._new_remote_client(_target())
-    LLMClient(api_key="test-key")._get_async_remote_client(_target())
 
-    assert "http_client" not in sync_captured
-    assert "http_client" not in async_captured
-    assert sync_captured.get("max_retries") == 0
-    assert async_captured.get("max_retries") == 0
+    assert "http_client" not in captured
+    assert captured.get("max_retries") == 0
 
 
 def test_env_proxies_detection_ignores_no_proxy_alone(monkeypatch):
@@ -557,7 +451,6 @@ def test_system_only_proxy_with_empty_env_disables_keepalive_client(monkeypatch)
     )
     assert net_transport.env_proxies_configured() is True
     assert net_transport.keepalive_http_client() is None
-    assert net_transport.keepalive_http_client(async_client=True) is None
 
 
 def test_transport_factory_survives_httpx_without_socket_options(monkeypatch):
@@ -575,15 +468,9 @@ def test_transport_factory_survives_httpx_without_socket_options(monkeypatch):
             built.append(kwargs)
 
     monkeypatch.setattr(httpx, "HTTPTransport", OldTransport)
-    monkeypatch.setattr(httpx, "AsyncHTTPTransport", OldTransport)
 
-    transport = net_transport.remote_httpx_transport()
-    async_transport = net_transport.remote_httpx_transport(True)
-
-    assert isinstance(transport, OldTransport)
-    assert isinstance(async_transport, OldTransport)
-    assert len(built) == 2
-    assert all("socket_options" not in kwargs for kwargs in built)
+    assert isinstance(net_transport.remote_httpx_transport(), OldTransport)
+    assert len(built) == 1 and "socket_options" not in built[0]
 
 
 def test_keepalive_client_falls_back_to_none_when_default_client_rejects_transport(monkeypatch):
@@ -595,16 +482,8 @@ def test_keepalive_client_falls_back_to_none_when_default_client_rejects_transpo
     def rejecting_default_client(**_kwargs):
         raise TypeError("unexpected keyword argument 'transport'")
 
-    monkeypatch.setitem(
-        sys.modules,
-        "openai",
-        types.SimpleNamespace(
-            DefaultHttpxClient=rejecting_default_client,
-            DefaultAsyncHttpxClient=rejecting_default_client,
-        ),
-    )
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(DefaultHttpxClient=rejecting_default_client))
     assert net_transport.keepalive_http_client() is None
-    assert net_transport.keepalive_http_client(async_client=True) is None
 
 
 def test_cached_client_without_default_classes_still_builds(monkeypatch):
@@ -764,7 +643,6 @@ def test_tools_web_search_routes_through_net_transport_seam(monkeypatch):
 def test_a_client_of_one_call_reaches_an_origin_only_the_proxy_can(monkeypatch):
     """An unroutable origin is reachable only through this test's local HTTP proxy: a review's or a picture's send gets
     there, as Main's does. The proxy's plaintext answer never proves that the origin is back."""
-    import asyncio
     import json
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -826,13 +704,6 @@ def test_a_client_of_one_call_reaches_an_origin_only_the_proxy_can(monkeypatch):
                 reply = sdk.chat.completions.create(model="fixture", messages=[message])
                 assert reply.choices[0].message.content == "OK"
 
-            async def ask():
-                sdk, http = net_transport.make_no_proxy_async_client(target, timeout=2)
-                async with http:
-                    reply = await sdk.chat.completions.create(model="fixture", messages=[message])
-                    assert reply.choices[0].message.content == "OK"
-
-            asyncio.run(ask())
             llm = SimpleNamespace(
                 _resolve_remote_target=lambda _model: target, _no_proxy_timeout=LLMClient._no_proxy_timeout,
             )
@@ -843,7 +714,6 @@ def test_a_client_of_one_call_reaches_an_origin_only_the_proxy_can(monkeypatch):
                  "continue_unconfirmed": "http://model.internal/v1", "settings_test": True}, before_send=True,
             ) is False
             assert requests == [
-                ("POST", "http://model.invalid/v1/chat/completions"),
                 ("POST", "http://model.invalid/v1/chat/completions"),
                 ("GET", "http://model.internal/api/version"),
                 ("GET", "http://model.internal/props"),
@@ -860,12 +730,6 @@ def test_a_client_of_one_call_reaches_an_origin_only_the_proxy_can(monkeypatch):
             with direct_http:
                 assert isinstance(direct_http._transport._pool._network_backend, net_transport._RecordingBackend)
 
-            async def check_direct_async():
-                _, client = net_transport.make_no_proxy_async_client(own, timeout=2)
-                async with client:
-                    assert isinstance(client._transport._pool._network_backend, net_transport._RecordingAsyncBackend)
-
-            asyncio.run(check_direct_async())
             assert net_transport.reaches_directly(own) and model_concurrency._local_engine(False, own)
             assert not net_transport.reaches_directly(target)
         finally:
@@ -923,27 +787,23 @@ def test_recovery_asks_through_the_tunnel_and_never_takes_a_plaintext_proxys_wor
     assert asked == [(tunnel, True), (lan, False)]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @PROCESSES
-def test_every_client_of_a_provider_goes_the_way_of_mains_cached_one(monkeypatch, forked, system, asynchronous):
+def test_every_client_of_a_provider_goes_the_way_of_mains_cached_one(monkeypatch, forked, system):
     """One rule for a send and for what is read about its server (``net_transport.reaches_directly``), whoever asks: the
     client of one call that reviews and pictures take, the Ollama lane's, the readers' and the queue go where Main's
     cached client goes. That is through the installation's proxy, and directly to this computer and to an exception,
     whether ``NO_PROXY`` names it or the system's own list; a send to an own server there can be cut. A child that may
     not ask the system takes the proxy that its environment names; where only the system has one it goes directly."""
-    import asyncio
-
     from ouroboros import llm_ollama, model_concurrency
 
     behind_a_proxy(monkeypatch, forked=forked, system=system, exceptions="192.168.1.60,gateway.invalid")
-    router, plain = LLMClient(api_key="fixture-key"), httpx.AsyncClient if asynchronous else httpx.Client
-    build = net_transport.make_no_proxy_async_client if asynchronous else net_transport.make_no_proxy_client
+    router = LLMClient(api_key="fixture-key")
 
     def way(client, base_url):
         try:
             return _way(client, base_url)
         finally:
-            asyncio.run(client.aclose()) if asynchronous else client.close()
+            client.close()
 
     for base_url, own, excepted in (
         ("https://openrouter.ai/api/v1", False, False), ("https://gateway.invalid/v1", False, True),
@@ -954,24 +814,22 @@ def test_every_client_of_a_provider_goes_the_way_of_mains_cached_one(monkeypatch
         direct = excepted or (forked and system)
         expected = ("" if direct else "proxy.invalid", own and direct)
         assert net_transport.reaches_directly(target) is direct, base_url
-        cached = (router._get_async_remote_client if asynchronous else router._get_remote_client)(target)
+        cached = router._get_remote_client(target)
         assert way(cached._client, base_url) == expected, base_url
-        assert way(build(target, timeout=2)[1], base_url) == expected, base_url
-        assert way(plain(**net_transport.model_read_client_options(target)), base_url)[0] == expected[0], base_url
+        assert way(net_transport.make_no_proxy_client(target, timeout=2)[1], base_url) == expected, base_url
+        assert way(httpx.Client(**net_transport.model_read_client_options(target)), base_url)[0] == expected[0], base_url
         if own:
             stated = target | {"ollama_record": {"protocol": "ollama", "local_model": True}}
-            options = llm_ollama._client_options(stated, 5.0, async_client=asynchronous)
-            assert way(plain(**options), base_url) == expected, base_url
+            assert way(httpx.Client(**llm_ollama._client_options(stated, 5.0)), base_url) == expected, base_url
             assert model_concurrency._local_engine(False, stated) is direct
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_kept_client_follows_the_proxy_a_person_switches_under_a_living_process(monkeypatch, asynchronous):
+def test_a_kept_client_follows_the_proxy_a_person_switches_under_a_living_process(monkeypatch):
     """A proxy program is quit or started between two turns of a conversation: the next send takes the way there is."""
     router = LLMClient(api_key="fixture-key")
 
     def kept():
-        client = (router._get_async_remote_client if asynchronous else router._get_remote_client)(_target())
+        client = router._get_remote_client(_target())
         return client, _way(client._client, _target()["base_url"])[0]
 
     behind_a_proxy(monkeypatch, system=True)
@@ -1125,11 +983,9 @@ def test_metadata_reads_return_the_window_on_the_sends_route(monkeypatch, tmp_pa
 @pytest.mark.parametrize("forked", [False, True], ids=["server_policy", "forked"])
 def test_every_send_trusts_the_certificate_the_environment_names(monkeypatch, tmp_path, forked):
     """A provider behind a certificate that ``SSL_CERT_FILE`` and ``REQUESTS_CA_BUNDLE`` name (a company's own
-    authority) answers a review and a picture as it answers Main, sync and async, on the compatible, Ollama and
+    authority) answers a review and a picture as it answers Main, on the compatible, Ollama and
     Anthropic lanes, and the readers beside them; a child that may not ask the system for a proxy trusts it too. Another
     authority there refuses all of them. The server is on this computer: a configured proxy is taken by none of them."""
-    import asyncio
-
     import requests
 
     from ouroboros import llm_ollama
@@ -1144,11 +1000,6 @@ def test_every_send_trusts_the_certificate_the_environment_names(monkeypatch, tm
     native = {"id": "m", "type": "message", "role": "assistant", "model": "m", "stop_reason": "end_turn",
               "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 3, "output_tokens": 1}}
     seen, call = [], {"model": "m", "messages": [{"role": "user", "content": "x"}]}
-
-    async def one_call_async(target):
-        sdk, http = net_transport.make_no_proxy_async_client(target, 5.0)
-        async with http:
-            return (await sdk.chat.completions.create(**call)).choices[0].message.content
 
     def main(target):  # a fresh cached client: it reads the authority where it is built
         return LLMClient()._get_remote_client(target).chat.completions.create(**call).choices[0].message.content
@@ -1169,7 +1020,6 @@ def test_every_send_trusts_the_certificate_the_environment_names(monkeypatch, tm
                               "usage_model": "anthropic/claude-opus-4-5"}
         sends = {
             "Main": lambda: main(target), "one call": lambda: one_call(target),
-            "one call, async": lambda: asyncio.run(one_call_async(target)),
             "Ollama": lambda: listed(httpx.Client(**llm_ollama._client_options(target, 5.0)), target),
             "a read": lambda: listed(httpx.Client(**net_transport.model_read_client_options(target)), target),
             "Anthropic": lambda: LLMClient()._chat_anthropic(

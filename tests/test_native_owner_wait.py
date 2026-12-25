@@ -363,7 +363,6 @@ def test_expired_wait_clock_precedes_post_tool_budget(tmp_path, monkeypatch, col
     def no_network(*_args, **_kwargs):
         pytest.fail("synthetic wait must never contact a provider")
     monkeypatch.setattr("ouroboros.llm.LLMClient.chat", no_network)
-    monkeypatch.setattr("ouroboros.llm.LLMClient.chat_async", no_network)
     monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", no_network)
     monkeypatch.setenv("OUROBOROS_TASK_ABS_CEILING_SEC", "21600")
     registry = cold_registry(tmp_path, monkeypatch, task_pacing.CostCeiling(state="active", ceiling_usd=9.0))

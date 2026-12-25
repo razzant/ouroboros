@@ -11,7 +11,7 @@ import pytest
 
 from ouroboros import usage_accounting as ua
 from ouroboros.llm import LLMClient
-from ouroboros.llm_stream import AssembledResponse, IncompleteProviderStream, consume_stream, consume_stream_async
+from ouroboros.llm_stream import AssembledResponse, IncompleteProviderStream, consume_stream
 from tests._usage_store_testing import ledger_rows
 
 
@@ -49,17 +49,10 @@ class Wire:
     def iter_content(self, **_kwargs):
         return self.iter_bytes()
 
-    async def aiter_bytes(self):
-        for chunk in self.iter_bytes():
-            yield chunk
-
     def close(self):
         self.close_calls += 1
         if self.close_error is not None:
             raise self.close_error
-
-    async def aclose(self):
-        self.close()
 
 
 @pytest.fixture
@@ -76,22 +69,17 @@ def isolated(tmp_path, monkeypatch):
         yield tmp_path
 
 
-def run_driver(wire, *, asynchronous=False, provider="openrouter"):
+def run_driver(wire, *, provider="openrouter"):
     client = LLMClient()
     kwargs = {"model": "vendor/fixture", "messages": [{"role": "user", "content": "hello"}],
               "max_tokens": 100, "stream": True}
-    if asynchronous:
-        async def create(**_kwargs):
-            return wire
-        return asyncio.run(client._create_chat_completion_with_retries_async(create, kwargs, target(provider)))
     return client._create_chat_completion_with_retries(lambda **kw: wire, kwargs, target(provider))
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("phase", ["read", "close", "cancel"])
 @pytest.mark.parametrize("cost", [0.0, 1.25])
 @pytest.mark.parametrize("envelope", [False, True], ids=["usage", "envelope"])
-def test_received_price_survives_stream_failure(isolated, asynchronous, phase, cost, envelope):
+def test_received_price_survives_stream_failure(isolated, phase, cost, envelope):
     failure = asyncio.CancelledError("owner stop") if phase == "cancel" else RuntimeError("wire failed")
     usage = {"prompt_tokens": 11, "completion_tokens": 3}
     if not envelope:
@@ -104,11 +92,9 @@ def test_received_price_survives_stream_failure(isolated, asynchronous, phase, c
     wire = Wire(chunks, read_error=failure if phase != "close" else None,
                 close_error=failure if phase == "close" else RuntimeError("cleanup failed too"))
     with pytest.raises(type(failure)) as caught:
-        run_driver(wire, asynchronous=asynchronous)
-    if not (asynchronous and phase == "cancel"):
-        assert caught.value is failure
-    # The async accounting custody wrapper re-emits cancellation; the original
-    # physical failure retains its usage and no caller receives a partial reply.
+        run_driver(wire)
+    assert caught.value is failure
+    # The physical failure retains its usage and no caller receives a partial reply.
     assert failure.stream_usage["total_cost_usd" if envelope else "cost"] == cost
     rows = ledger_rows(isolated)
     assert len(rows) == 1  # No repeated generation after partial response or Stop.
@@ -118,14 +104,13 @@ def test_received_price_survives_stream_failure(isolated, asynchronous, phase, c
     assert wire.close_calls >= 1
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("ending,upstream,state,amount", [
     pytest.param("socket", None, "unresolved", None, id="fee-alone-socket-loss"),
     pytest.param("eof", None, "unresolved", None, id="fee-alone-eof"),
     pytest.param("socket", 0.02, "settled", 0.03, id="whole-byok-amount-socket-loss"),
     pytest.param("close-after-terminal", None, "settled", None, id="fee-alone-after-terminal"),
 ])
-def test_a_byok_gateway_fee_alone_cannot_settle_a_lost_stream(isolated, asynchronous, ending, upstream, state, amount):
+def test_a_byok_gateway_fee_alone_cannot_settle_a_lost_stream(isolated, ending, upstream, state, amount):
     """Before terminal framing only the whole sourced amount (here the gateway fee plus the provider-billed share)
     settles a lost socket or an EOF; the fee alone leaves the original attempt unresolved, sent once."""
     usage = {"prompt_tokens": 11, "completion_tokens": 3, "cost": 0.01, "is_byok": True}
@@ -136,7 +121,7 @@ def test_a_byok_gateway_fee_alone_cannot_settle_a_lost_stream(isolated, asynchro
     failure = RuntimeError("socket lost")
     wire = Wire(chunks, read_error=failure if ending == "socket" else None, close_error=failure if terminal else None)
     with pytest.raises(RuntimeError) as caught:
-        run_driver(wire, asynchronous=asynchronous)
+        run_driver(wire)
     assert isinstance(caught.value, IncompleteProviderStream) if ending == "eof" else caught.value is failure
     row, = ledger_rows(isolated)  # one physical send: the lost stream is never replayed
     assert row["state"] == state
@@ -311,8 +296,8 @@ def test_chat_reconciles_two_terminal_prices(isolated, ending, later, amount):
     assert ua.usage_projection(isolated)["unresolved_upper_bound_usd"] == (2 if amount is None else 0)
 
 
-@pytest.mark.parametrize(("header", "asynchronous"), [("", False), ("gen-fixture", False), ("gen-fixture", True)])
-def test_generation_is_bound_before_stream_finishes_once(isolated, monkeypatch, asynchronous, header):
+@pytest.mark.parametrize("header", ["", "gen-fixture"])
+def test_generation_is_bound_before_stream_finishes_once(isolated, monkeypatch, header):
     observations = []
     bind = ua.bind_provider_generation
 
@@ -334,17 +319,17 @@ def test_generation_is_bound_before_stream_finishes_once(isolated, monkeypatch, 
 
     wire = Wire([frame(), frame(usage={"cost": 0.2}, finish="stop"), b"data: [DONE]\n\n"],
                 header=header, step=step)
-    assert run_driver(wire, asynchronous=asynchronous).model_dump()["choices"][0]["message"]["content"]
+    assert run_driver(wire).model_dump()["choices"][0]["message"]["content"]
     # Header/chunk repetitions and post-response accounting do not open another
     # generation-binding transaction once the first observation was retained.
     assert observations == ["gen-fixture"]
 
 
-@pytest.mark.parametrize(("header", "asynchronous"), [("gen-header", False), ("", False), ("", True)])
-def test_generation_conflict_remains_visible_without_losing_answer(isolated, asynchronous, header):
+@pytest.mark.parametrize("header", ["gen-header", ""])
+def test_generation_conflict_remains_visible_without_losing_answer(isolated, header):
     chunks = [frame(generation="gen-first"), frame(generation="gen-second", usage={"cost": 0.3}, finish="stop"),
               b"data: [DONE]\n\n"]
-    result = run_driver(Wire(chunks, header=header), asynchronous=asynchronous).model_dump()
+    result = run_driver(Wire(chunks, header=header)).model_dump()
     assert result["choices"][0]["message"]["content"] == "answeranswer"
     assert result["_stream_receipt"]["generation_conflict"] is True
     row = ledger_rows(isolated)[0]
@@ -352,8 +337,8 @@ def test_generation_conflict_remains_visible_without_losing_answer(isolated, asy
     assert row["cost_usd"] == 0.3
 
 
-@pytest.mark.parametrize(("header", "asynchronous"), [("gen-first", False), ("", False), ("", True)])
-def test_conflicting_error_frame_preserves_binding_conflict(isolated, asynchronous, header):
+@pytest.mark.parametrize("header", ["gen-first", ""])
+def test_conflicting_error_frame_preserves_binding_conflict(isolated, header):
     from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.openrouter_cost import generation_binding, fetch_generation_receipt
 
@@ -361,7 +346,7 @@ def test_conflicting_error_frame_preserves_binding_conflict(isolated, asynchrono
         "code": 400, "message": "synthetic conflicting generation"}, "usage": {"cost": 0.3}}) + "\n\n").encode()
     wire = Wire([frame(generation="gen-first"), error_frame], header=header)
     with pytest.raises(ProviderStreamError) as caught:
-        run_driver(wire, asynchronous=asynchronous)
+        run_driver(wire)
     rows = ledger_rows(isolated)
     assert len(rows) == 1
     assert rows[0]["provider_receipt_binding"]["conflict"] == {"observed_generation_id": "gen-second"}
@@ -371,8 +356,7 @@ def test_conflicting_error_frame_preserves_binding_conflict(isolated, asynchrono
     assert rows[0]["physical_failure"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_stream_error_frame_keeps_the_upstreams_own_sentence_for_the_one_reader(isolated, asynchronous):
+def test_a_stream_error_frame_keeps_the_upstreams_own_sentence_for_the_one_reader(isolated):
     """A streamed call meets an upstream's refusal as an SSE error frame: the gateway's wrapper, with the upstream's
     own error (itself an SSE line) inside ``metadata.raw``. The raised error keeps the whole frame, so the one reader
     gives every consumer the upstream's sentence with its speaker; an id is no sentence, and the wrapper alone
@@ -386,7 +370,7 @@ def test_a_stream_error_frame_keeps_the_upstreams_own_sentence_for_the_one_reade
     error_frame = ("data: " + json.dumps({"error": {"code": 400, "message": "Provider returned error", "metadata": {
         "provider_name": "Alibaba", "raw": raw}}}) + "\n\n").encode()
     with pytest.raises(ProviderStreamError) as caught:
-        run_driver(Wire([error_frame]), asynchronous=asynchronous)
+        run_driver(Wire([error_frame]))
     answer = provider_answer(caught.value)
     assert answer.innermost() == ("Alibaba", "Range of input length should be [1, 983616]")
     assert [text for _speaker, text, _history in answer.said] == ["Provider returned error", "Range of input length should be [1, 983616]"]
@@ -396,8 +380,7 @@ def test_a_stream_error_frame_keeps_the_upstreams_own_sentence_for_the_one_reade
     assert row["physical_failure"]["provider_status_code"] == 400
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_public_chat_without_price_never_fetches_generation(isolated, monkeypatch, asynchronous):
+def test_public_chat_without_price_never_fetches_generation(isolated, monkeypatch):
     import requests
 
     client = LLMClient()
@@ -412,16 +395,12 @@ def test_public_chat_without_price_never_fetches_generation(isolated, monkeypatc
                                                                  "finish_reason": "stop"}],
                                   "usage": {"prompt_tokens": 10, "completion_tokens": 2}})
 
-    async def async_create(**kwargs):
-        return create(**kwargs)
-
-    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=async_create if asynchronous else create)))
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     monkeypatch.setattr(requests, "get", unexpected_get)
     monkeypatch.setattr(client, "_resolve_remote_target", lambda model: target())
     monkeypatch.setattr(client, "_get_remote_client", lambda route: sdk)
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda route: sdk)
     kwargs = {"messages": [{"role": "user", "content": "hello"}], "model": "vendor/fixture", "max_tokens": 100}
-    message, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    message, usage = client.chat(**kwargs)
     assert message["content"] == "usable" and len(calls) == 1
     assert usage["cost"] is None and usage["cost_final"] is False
     row = ledger_rows(isolated)[0]
@@ -737,8 +716,7 @@ def test_native_receipt_belongs_to_its_own_attempt():
     assert AnthropicAccumulator().token_receipt.counts is None  # an older caller names no attempt and saw no usage
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_interrupted_openrouter_receipt_keeps_latest_counters_separate_from_price(isolated, asynchronous):
+def test_interrupted_openrouter_receipt_keeps_latest_counters_separate_from_price(isolated):
     from ouroboros.context_attempt_reader import read_attempt
 
     failure = RuntimeError("synthetic read interrupted")
@@ -746,7 +724,7 @@ def test_interrupted_openrouter_receipt_keeps_latest_counters_separate_from_pric
               frame(usage={"prompt_tokens": 7, "completion_tokens": 5}),
               frame(usage={"cached_tokens": 0})]
     with pytest.raises(RuntimeError) as caught:
-        run_driver(Wire(chunks, read_error=failure), asynchronous=asynchronous)
+        run_driver(Wire(chunks, read_error=failure))
     assert caught.value is failure
     row, = ledger_rows(isolated)
     assert row["state"] == "settled" and row["cost_usd"] == 0.25 and row["cost_final"] is True
@@ -756,9 +734,8 @@ def test_interrupted_openrouter_receipt_keeps_latest_counters_separate_from_pric
     assert row["provider_token_receipt"] == facts["provider_token_receipt"] == expected
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("close_fails", [False, True], ids=["completed", "close-failed"])
-def test_chat_receipt_resolves_aliases_per_frame_after_done(isolated, asynchronous, close_fails):
+def test_chat_receipt_resolves_aliases_per_frame_after_done(isolated, close_fails):
     from ouroboros.context_attempt_reader import read_attempt
 
     wire = Wire([
@@ -769,9 +746,9 @@ def test_chat_receipt_resolves_aliases_per_frame_after_done(isolated, asynchrono
     ], close_error=RuntimeError("synthetic close failure") if close_fails else None)
     if close_fails:
         with pytest.raises(RuntimeError, match="synthetic close failure"):
-            run_driver(wire, asynchronous=asynchronous)
+            run_driver(wire)
     else:
-        result = run_driver(wire, asynchronous=asynchronous)
+        result = run_driver(wire)
         assert "_chat_usage_receipt" not in result.model_dump()
     row, = ledger_rows(isolated)
     assert row["state"] == "settled" and row["cost_final"] is True and row["cost_usd"] == 0.25
@@ -781,8 +758,7 @@ def test_chat_receipt_resolves_aliases_per_frame_after_done(isolated, asynchrono
     assert row["provider_token_receipt"] == facts["provider_token_receipt"] == expected
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_chat_error_frame_receipt_orders_its_detail_before_the_frames_own_object(isolated, asynchronous):
+def test_chat_error_frame_receipt_orders_its_detail_before_the_frames_own_object(isolated):
     """The order the native error frame shares (``ChatUsageReceipt.observe_frame``): the error's own usage first,
     the frame's own object over it, and only the counters the frame leaves unsaid stay from the detail."""
     from ouroboros.context_attempt_reader import read_attempt
@@ -793,7 +769,7 @@ def test_chat_error_frame_receipt_orders_its_detail_before_the_frames_own_object
                                           "error": {"code": 400, "message": "synthetic refusal", "usage": detail}})
                    + "\n\n").encode()
     with pytest.raises(ProviderStreamError):
-        run_driver(Wire([error_frame]), asynchronous=asynchronous)
+        run_driver(Wire([error_frame]))
     row, = ledger_rows(isolated)
     assert row["state"] == "settled" and row["cost_usd"] == 0.25 and row["cost_final"] is True
     facts, _ = read_attempt(isolated, "money-task", row["attempt_id"], report_facts=True)
@@ -801,13 +777,12 @@ def test_chat_error_frame_receipt_orders_its_detail_before_the_frames_own_object
     assert row["provider_token_receipt"] == facts["provider_token_receipt"] == expected
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("witnessed", [False, True], ids=["absent-usage", "explicit-empty-usage"])
-def test_chat_price_only_envelope_never_synthesizes_a_usage_receipt(isolated, asynchronous, witnessed):
+def test_chat_price_only_envelope_never_synthesizes_a_usage_receipt(isolated, witnessed):
     wire = Wire([b'data: {"total_cost_usd": 0.25}\n\n', frame(usage={} if witnessed else None)],
                 read_error=RuntimeError("synthetic read interrupted"))
     with pytest.raises(RuntimeError, match="synthetic read interrupted"):
-        run_driver(wire, asynchronous=asynchronous)
+        run_driver(wire)
     row, = ledger_rows(isolated)
     assert row["state"] == "settled" and row["cost_final"] is True and row["cost_usd"] == 0.25
     assert ("provider_token_receipt" in row) is witnessed
@@ -815,15 +790,14 @@ def test_chat_price_only_envelope_never_synthesizes_a_usage_receipt(isolated, as
         assert row["provider_token_receipt"] == {}
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_unpriced_chat_interruption_reads_observed_counters_on_the_same_attempt(isolated, asynchronous):
+def test_unpriced_chat_interruption_reads_observed_counters_on_the_same_attempt(isolated):
     from ouroboros.context_attempt_reader import read_attempt
 
     error = RuntimeError("synthetic read interrupted before any price")
     wire = Wire([frame(usage={"prompt_tokens_details": {"cached_tokens": 1}}), frame(usage={"cached_tokens": 0})],
                 read_error=error)
     with pytest.raises(RuntimeError) as caught:
-        run_driver(wire, asynchronous=asynchronous)
+        run_driver(wire)
     assert caught.value is error and getattr(error, "stream_usage", None) is None
     row, = ledger_rows(isolated)
     assert row["attempt_id"] == error.stream_receipt["attempt_id"]
@@ -832,15 +806,13 @@ def test_unpriced_chat_interruption_reads_observed_counters_on_the_same_attempt(
     assert row["provider_token_receipt"] == facts["provider_token_receipt"] == {"cached_tokens": 0}
 
 
-@pytest.mark.parametrize(("usage", "asynchronous"), [
-    pytest.param({"prompt_tokens": 2}, False, id='usage0-False'),
-    pytest.param({"cost": 0.125, "prompt_tokens": 2}, False, id='usage1-False'),
-    pytest.param({"cost": 0.125, "prompt_tokens": 2}, True, id='usage1-True'),
+@pytest.mark.parametrize("usage", [
+    {"prompt_tokens": 2}, {"cost": 0.125, "prompt_tokens": 2},
 ])
-def test_other_provider_preserves_price_but_not_partial_counter_settlement(isolated, asynchronous, usage):
+def test_other_provider_preserves_price_but_not_partial_counter_settlement(isolated, usage):
     error = RuntimeError("socket read failed")
     with pytest.raises(RuntimeError) as caught:
-        run_driver(Wire([frame(usage=usage)], read_error=error), asynchronous=asynchronous, provider="example-provider")
+        run_driver(Wire([frame(usage=usage)], read_error=error), provider="example-provider")
     assert caught.value is error
     row = ledger_rows(isolated)[0]
     assert "provider_receipt_binding" not in row
@@ -863,11 +835,9 @@ def test_public_usage_projects_only_valid_received_money(isolated, monkeypatch, 
     assert bool(usage.get("cost_invalid")) is (expected is None)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("cost", [True, -1, float("nan"), float("inf"), "invalid"])
 @pytest.mark.parametrize("field", ["cost", "total_cost", "total_cost_usd"])
-def test_public_chat_invalid_price_stays_unknown_with_available_tariff(
-        isolated, monkeypatch, asynchronous, cost, field):
+def test_public_chat_invalid_price_stays_unknown_with_available_tariff(isolated, monkeypatch, cost, field):
     from ouroboros import loop_llm_call as main
     import requests
 
@@ -886,20 +856,16 @@ def test_public_chat_invalid_price_stays_unknown_with_available_tariff(
         sends.append(kwargs)
         return AssembledResponse(body)
 
-    async def async_create(**kwargs):
-        return create(**kwargs)
-
     client = LLMClient()
-    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=async_create if asynchronous else create)))
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     # These are the module-level tariff bindings the chat path reads.
     for owner in ("ouroboros.pricing", "ouroboros.usage_accounting"):
         monkeypatch.setattr(f"{owner}.estimate_cost_optional", tariff)
     monkeypatch.setattr(requests, "get", lambda *a, **kw: pytest.fail("chat made a metadata GET"))
     monkeypatch.setattr(client, "_resolve_remote_target", lambda model: target())
     monkeypatch.setattr(client, "_get_remote_client", lambda route: sdk)
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda route: sdk)
     kwargs = {"messages": [{"role": "user", "content": "hello"}], "model": "vendor/fixture", "max_tokens": 100}
-    message, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    message, usage = client.chat(**kwargs)
     assert message["content"] == "usable" and len(sends) == 1
     assert usage["cost"] is None and usage["cost_final"] is False and usage["cost_invalid"] is True
     assert main._normalize_usage_cost(usage, model="vendor/fixture", use_local=False)[0] is None
@@ -977,8 +943,7 @@ def test_generation_retention_failure_does_not_destroy_response(isolated, monkey
     assert ledger_rows(isolated)[0]["cost_usd"] == 0.25
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_stream_evidence_uses_explicit_attempt_root_before_ambient_scope(isolated, asynchronous):
+def test_stream_evidence_uses_explicit_attempt_root_before_ambient_scope(isolated):
     from ouroboros.observability import read_call_payload
     from ouroboros.openrouter_cost import binding_for_target
 
@@ -986,10 +951,7 @@ def test_stream_evidence_uses_explicit_attempt_root_before_ambient_scope(isolate
     request = ua.AttemptRequest(model="vendor/fixture", provider="openrouter", reservation_usd=2.0,
                                 drive_root=selected_root, provider_receipt_binding=binding_for_target(target()))
     wire = Wire([frame(usage={"cost": 0.125}, finish="stop"), b"data: [DONE]\n\n"])
-    if asynchronous:
-        response = asyncio.run(ua.execute_physical_attempt_async(request, lambda: consume_stream_async(wire)))
-    else:
-        response = ua.execute_physical_attempt(request, lambda: consume_stream(wire))
+    response = ua.execute_physical_attempt(request, lambda: consume_stream(wire))
     row = ledger_rows(selected_root)[0]
     assert row["provider_receipt_binding"]["generation_id"] == "gen-fixture"
     receipt = response.model_dump()["_stream_receipt"]
@@ -999,13 +961,10 @@ def test_stream_evidence_uses_explicit_attempt_root_before_ambient_scope(isolate
     assert ledger_rows(isolated) == []
 
 
-@pytest.mark.parametrize(("error_type", "phase", "cost", "asynchronous"), [
-    pytest.param(httpx.ReadError, "close", 0.0, False, id='ReadError-close-0.0-False'),
-    pytest.param(httpx.ReadError, "close", 0.0, True, id='ReadError-close-0.0-True'),
-    pytest.param(httpx.ReadTimeout, "read", 1.25, False, id='ReadTimeout-read-1.25-False'),
+@pytest.mark.parametrize(("error_type", "phase", "cost"), [
+    (httpx.ReadError, "close", 0.0), (httpx.ReadTimeout, "read", 1.25),
 ])
-def test_main_does_not_resend_incomplete_response_with_settled_price(
-        isolated, monkeypatch, asynchronous, cost, phase, error_type):
+def test_main_does_not_resend_incomplete_response_with_settled_price(isolated, monkeypatch, cost, phase, error_type):
     from ouroboros import loop_llm_call as main
 
     calls = []
@@ -1019,7 +978,7 @@ def test_main_does_not_resend_incomplete_response_with_settled_price(
     class Consumer:
         def chat(self, **kwargs):
             calls.append(kwargs)
-            return run_driver(wire, asynchronous=asynchronous)
+            return run_driver(wire)
 
     monkeypatch.setattr(main, "_prepare_main_messages", lambda messages, **kwargs: messages)
     monkeypatch.setattr(main, "_sleep_within_deadline", lambda *args, **kwargs: True)
@@ -1039,8 +998,7 @@ def test_main_does_not_resend_incomplete_response_with_settled_price(
     assert failure.physical_attempt_capture.state == "settled"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_failed_first_stream_binding_recovers_from_failure_receipt(isolated, monkeypatch, asynchronous):
+def test_failed_first_stream_binding_recovers_from_failure_receipt(isolated, monkeypatch):
     original, observed = ua.bind_provider_generation, []
 
     def fail_first(generation, **kwargs):
@@ -1052,7 +1010,7 @@ def test_failed_first_stream_binding_recovers_from_failure_receipt(isolated, mon
     monkeypatch.setattr(ua, "bind_provider_generation", fail_first)
     failure = RuntimeError("socket read failed")
     with pytest.raises(RuntimeError) as caught:
-        run_driver(Wire([frame()], read_error=failure), asynchronous=asynchronous)
+        run_driver(Wire([frame()], read_error=failure))
     assert caught.value is failure
     row = ledger_rows(isolated)[0]
     assert row["provider_receipt_binding"]["generation_id"] == "gen-fixture"
@@ -1061,8 +1019,7 @@ def test_failed_first_stream_binding_recovers_from_failure_receipt(isolated, mon
     assert row["state"] == "unresolved" and row["physical_failure"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_raised_json_error_binds_explicit_reservation_without_ambient_capture(isolated, asynchronous):
+def test_raised_json_error_binds_explicit_reservation_without_ambient_capture(isolated):
     from ouroboros.openrouter_cost import binding_for_target
 
     class BodyError(RuntimeError):
@@ -1073,82 +1030,8 @@ def test_raised_json_error_binds_explicit_reservation_without_ambient_capture(is
                                 drive_root=selected, provider_receipt_binding=binding_for_target(target()))
     def send():
         raise BodyError("provider rejected")
-    async def send_async():
-        send()
     with pytest.raises(BodyError):
-        if asynchronous:
-            asyncio.run(ua.execute_physical_attempt_async(request, send_async))
-        else:
-            ua.execute_physical_attempt(request, send)
+        ua.execute_physical_attempt(request, send)
     row = ledger_rows(selected)[0]
     assert row["provider_receipt_binding"]["generation_id"] == "gen-raised-json"
     assert row["physical_failure"] and ledger_rows(isolated) == []
-
-
-@pytest.mark.parametrize("cancel", [False, True])
-def test_async_first_binding_is_off_loop_joined_and_not_repeated(isolated, monkeypatch, cancel):
-    import threading
-
-    from ouroboros import _usage_wait, usage_store
-
-    usage_store.migrate_from_journal(isolated)  # the lifecycle job the server runs before any worker (#1933)
-    release, finished = threading.Event(), threading.Event()
-    original, observed, errors, order = ua.bind_provider_generation, [], [], []
-    run = SimpleNamespace()  # the controlling loop, its thread and the binding's entry future
-
-    def held_binding(generation, **kwargs):
-        observed.append(generation)
-        try:
-            # Identity first: an inline binding fails here instead of blocking the loop that releases it.
-            held = (threading.get_ident(), _usage_wait._CANCEL.get())
-            run.loop.call_soon_threadsafe(lambda: run.entry.done() or run.entry.set_result(held))
-            if held[0] == run.thread:
-                raise AssertionError("the binding ran on the event-loop thread")
-            if not release.wait(30):  # a hang guard: the controller always releases
-                raise AssertionError("the controller never released the binding")
-            original(generation, **kwargs)
-        except BaseException as exc:
-            errors.append(exc)  # the stream keeps only its type name
-            raise
-        finished.set()
-
-    class Recorded(Wire):
-        def close(self):
-            order.append(("closed", finished.is_set()))
-            super().close()
-
-    monkeypatch.setattr(ua, "bind_provider_generation", held_binding)
-
-    async def exercise():
-        from ouroboros.openrouter_cost import binding_for_target
-
-        run.loop, run.thread = asyncio.get_running_loop(), threading.get_ident()
-        run.entry = run.loop.create_future()
-        request = ua.AttemptRequest(model="vendor/fixture", provider="openrouter", reservation_usd=2,
-                                    drive_root=isolated, provider_receipt_binding=binding_for_target(target()))
-        wire = Recorded([frame(usage={"cost": 0.25}, finish="stop"), b"data: [DONE]\n\n"], header="gen-fixture")
-        task = asyncio.create_task(ua.execute_physical_attempt_async(request, lambda: consume_stream_async(wire)))
-        task.add_done_callback(lambda _task: order.append(("done", finished.is_set())))
-        try:
-            await asyncio.wait({task, run.entry}, timeout=30, return_when=asyncio.FIRST_COMPLETED)
-            assert run.entry.done(), f"the binding was not entered: {task!r}"
-            thread, cancelled = run.entry.result()
-            assert thread != run.thread and cancelled is not None, "off the loop, under its owner's cancellation"
-            if cancel:
-                task.cancel()
-                # Received while held: the owner's own cancellation event, set before it joins the binding.
-                assert await asyncio.to_thread(cancelled.wait, 2), "the cancellation never reached the binding's owner"
-                assert not task.done()  # The in-flight binding remains owned.
-        finally:
-            release.set()
-        if cancel:
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        else:
-            assert (await task).model_dump()["choices"][0]["message"]["content"] == "answer"
-        assert finished.is_set()
-
-    asyncio.run(exercise())
-    assert errors == [] and order == [("closed", True), ("done", True)], (errors, order)
-    assert observed == ["gen-fixture"]
-    assert ledger_rows(isolated)[0]["provider_receipt_binding"]["generation_id"] == "gen-fixture"

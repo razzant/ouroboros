@@ -239,29 +239,30 @@ class TestWireProjection:
         )
         assert client._pop_effort_clamp_disclosure() is None
 
-    def test_projection_note_is_isolated_per_asyncio_task(self, monkeypatch):
-        # chat_async builds the payload before its first await and reads the
-        # note after; two tasks on one loop must each see their own note.
-        import asyncio
+    def test_projection_note_is_isolated_from_a_call_in_another_thread(self, monkeypatch):
+        # Seats of one panel call one client at once: a whole call of another seat runs between
+        # the two halves of this one, and each reads its own note.
+        import threading
 
         client = LLMClient()
         target = self._target(monkeypatch)
-        seen = {}
+        other = []
 
-        async def call(name, effort):
+        def build(effort):
             client._build_remote_kwargs(
                 target, [{"role": "user", "content": "hi"}], effort, 256, "auto", None, None,
             )
-            await asyncio.sleep(0)
-            seen[name] = client._pop_effort_clamp_disclosure()
 
-        async def main():
-            await asyncio.gather(call("projected", "medium"), call("native", "high"))
+        def whole_call():
+            build("high")
+            other.append(client._pop_effort_clamp_disclosure())
 
-        asyncio.run(main())
-        assert seen["native"] is None
-        assert seen["projected"]["requested"] == "medium"
-        assert seen["projected"]["applied"] == "high"
+        build("medium")
+        thread = threading.Thread(target=whole_call)
+        thread.start()
+        thread.join(20)
+        own = client._pop_effort_clamp_disclosure()
+        assert other == [None] and (own["requested"], own["applied"]) == ("medium", "high")
 
     def test_provider_usage_cannot_spoof_the_effort_note(self, monkeypatch):
         client = LLMClient()

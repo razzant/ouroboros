@@ -21,9 +21,8 @@ CASES = [c for c in json.loads((ROOT / "manifest.json").read_text()) if "stand-o
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: Path(c["file"]).stem)
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
-def test_stand_refusal_uses_adapter_type_then_upstream_reader(case, asynchronous, stream, install_http, tmp_path):
+def test_stand_refusal_uses_adapter_type_then_upstream_reader(case, stream, install_http, tmp_path):
     from ouroboros import capability_evidence as ce, size_refusal
     from ouroboros.context_anchor import cited_limit_refusal
     from ouroboros.context_window import bound_target_scope, record_refusal
@@ -36,7 +35,7 @@ def test_stand_refusal_uses_adapter_type_then_upstream_reader(case, asynchronous
     install_http(OllamaHTTP(lambda _: httpx.Response(200 if stream else 400, content=raw + (b"\n" if stream else b""),
         headers={"content-type": "application/x-ndjson" if stream else "application/json"}), window=80_000))
     with pytest.raises(Exception) as caught:
-        chat(asynchronous=asynchronous, stream=stream, window=80_000)
+        chat(stream=stream, window=80_000)
     verdict = classify_llm_exception(caught.value)
     usage = {}
     size_refusal.stamp_failure(usage, caught.value, verdict)
