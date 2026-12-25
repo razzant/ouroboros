@@ -1156,7 +1156,6 @@ def custody_pass(open_generation, monkeypatch):
     monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda *a, **k: [])
     monkeypatch.setattr(process_scope, "settle_task_scopes", lambda *a, **k: None)
     monkeypatch.setattr(claudexor_exit_facts, "refresh_route_health", lambda: None)
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(sm, "_reconcile_delegated_runs", lambda *a, **k: None)
     monkeypatch.setattr(sm, "_cursor_refresh_settled_terminals", lambda *a, **k: None)
 

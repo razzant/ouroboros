@@ -194,14 +194,14 @@ def test_failed_replacement_catalog_rebinds_only_a_stale_restored_companion(inst
 
 
 @pytest.mark.parametrize("restored", [False, True], ids=["landed", "restored"])
-def test_owner_of_the_replacement_can_publish_its_companion(installed_companion, monkeypatch, restored):
+def test_owner_of_the_replacement_can_publish_its_companion(installed_companion, monkeypatch, tmp_path, restored):
     from ouroboros.platform_layer import IS_WINDOWS
     from ouroboros.skill_install_record import activation_journal_path, activation_setup
 
     drive, _payload, skill, supervisor, _starts, publish, _values = installed_companion
-    monkeypatch.setattr(extension_companion, "subprocess", subprocess)
+    heard = (tmp_path / "heard").open("w+b")  # stands for the null device: what the companion says goes nowhere else
+    monkeypatch.setattr(extension_companion, "subprocess", SimpleNamespace(Popen=subprocess.Popen, DEVNULL=heard))
     monkeypatch.setattr(extension_companion, "IS_WINDOWS", IS_WINDOWS)
-    monkeypatch.setattr(supervisor, "_start_drainers", lambda _: None)
     # Restore reconciles after retiring the journal. Landing reconciles from inside activation_setup.
     with live_skill_replacement_guard(drive, skill.name) as refusal:
         assert not refusal
@@ -213,9 +213,10 @@ def test_owner_of_the_replacement_can_publish_its_companion(installed_companion,
             publish()
     proc = supervisor._runtimes[f"{skill.name}:daemon"].process
     try:
-        out, err = proc.communicate(timeout=10)
-        assert proc.returncode == 0 and out.strip() == b"companion-ready", err
+        said = proc.wait(timeout=10), (tmp_path / "heard").read_bytes().strip()
+        assert said == (0, b"companion-ready")
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+        heard.close()

@@ -20,9 +20,10 @@ import time
 
 import pytest
 
-from tests.test_unix_computer_use_window_session import SKILL, _load, png_bytes
+from tests._unix_window_fakes import SKILL, _load, png_bytes
 
 SERVER_ID = "mac_window_session"
+TOOLS = ["begin", "frame", "act", "click", "release", "window_tree", "computer_execute"]
 
 
 @pytest.fixture(scope="module")
@@ -38,13 +39,16 @@ def stream():
 # --- the MCP server ----------------------------------------------------------------------------------------------
 
 
-def test_the_tools_are_three_and_listing_them_needs_nothing_native(server):
-    assert [tool["name"] for tool in server.TOOLS] == ["begin", "frame", "release"]
-    begin_schema = server.TOOLS[0]["inputSchema"]
-    assert begin_schema["required"] == ["app", "window"] and begin_schema["additionalProperties"] is False
-    assert begin_schema["properties"]["window"]["type"] == ["integer", "string"]
-    assert set(server.TOOLS[1]["inputSchema"]["properties"]) == {"after_seq", "wait_ms"}
-    assert server.TOOLS[2]["inputSchema"] == {"type": "object", "additionalProperties": False, "properties": {}}
+def test_the_tools_are_named_once_and_each_acting_one_requires_its_session(server):
+    assert [tool["name"] for tool in server.TOOLS] == TOOLS
+    schemas = {tool["name"]: tool["inputSchema"] for tool in server.TOOLS}
+    assert all(schema["additionalProperties"] is False for schema in schemas.values())
+    assert schemas["begin"]["required"] == ["app", "window"]
+    assert schemas["begin"]["properties"]["window"]["type"] == ["integer", "string"]
+    for name, known in (("frame", {"session_id", "after_seq", "wait_ms"}), ("release", {"session_id"})):
+        assert set(schemas[name]["properties"]) == known and "required" not in schemas[name]
+    for name in ("act", "click", "window_tree", "computer_execute"):
+        assert "session_id" in schemas[name]["required"]
 
 
 _IDLE = textwrap.dedent("""
@@ -74,7 +78,7 @@ def test_a_server_that_only_lists_idles_or_refuses_loads_nothing_native(tmp_path
 
 def test_dispatch_names_an_unknown_tool_and_contains_a_failure(server):
     class Broken:
-        def frame(self, raw):
+        def frame(self, raw, cancelled, *, step):
             raise RuntimeError("boom")
 
         def release(self, raw):
@@ -158,7 +162,7 @@ def test_a_result_is_one_json_object_and_an_image_only_when_the_facts_say_so(ser
                "release": ({"ok": False, "reason": "stop_unconfirmed", "error": "x", "image": True}, png)}
     seen = []
 
-    def call(name, arguments):
+    def call(name, arguments, cancelled, step):
         seen.append((name, arguments))
         return answers[name]
 
@@ -169,7 +173,7 @@ def test_a_result_is_one_json_object_and_an_image_only_when_the_facts_say_so(ser
                             (("frame", {"after_seq": 2}), ("begin", {"app": "Editor", "window": 7}), ("release", {}))]
 
     listed, (frame, begun, released) = anyio.run(talk)
-    assert [tool.name for tool in listed.tools] == ["begin", "frame", "release"]
+    assert [tool.name for tool in listed.tools] == TOOLS
     assert seen[0] == ("frame", {"after_seq": 2}) and seen[1] == ("begin", {"app": "Editor", "window": 7})
     assert frame.isError is False and [part.type for part in frame.content] == ["text", "image"]
     assert json.loads(frame.content[0].text) == answers["frame"][0] and frame.structuredContent is None
@@ -217,7 +221,7 @@ def test_the_server_process_lists_refuses_and_ends_with_its_stdin(tmp_path):
                                            "clientInfo": {"name": "test", "version": "0"}})
         assert hello["serverInfo"]["name"] == SERVER_ID and "capture-only" in hello["instructions"].lower()
         server.send("notifications/initialized", notify=True)
-        assert [tool["name"] for tool in server.send("tools/list")["tools"]] == ["begin", "frame", "release"]
+        assert [tool["name"] for tool in server.send("tools/list")["tools"]] == TOOLS
         result, facts = server.tool("frame", {"wait_ms": 5000})  # no session: answered at once, nothing waited for
         assert result["isError"] is True and facts["reason"] == "no_session" and len(result["content"]) == 1
         result, facts = server.tool("release", {})
@@ -253,7 +257,8 @@ _RAISING_STREAM = textwrap.dedent("""
 def test_a_shutdown_that_raises_still_exits_without_interpreter_teardown(tmp_path, error):
     """The server's own exit is chosen whatever its end raised: a framework callback must not meet a finalizing
     interpreter. The real server file runs beside a stand-in ``macos_stream.py`` whose shutdown raises."""
-    (tmp_path / "window_session_server.py").write_bytes((SKILL / "window_session_server.py").read_bytes())
+    for name in ("window_session_server.py", "window_program.py", "window_stop.py", "ax_semantics.py"):  # what it loads itself
+        (tmp_path / name).write_bytes((SKILL / name).read_bytes())
     (tmp_path / "macos_stream.py").write_text(_RAISING_STREAM.format(error=error), encoding="utf-8")
     done = subprocess.run([sys.executable, "-I", "-B", str(tmp_path / "window_session_server.py")], input="",
                           capture_output=True, text=True, timeout=60, cwd=str(tmp_path))
@@ -273,7 +278,7 @@ def test_the_manifest_declares_the_server_for_a_task_session():
     frontmatter = yaml.safe_load(source.split("---", 2)[1])
     assert [server["id"] for server in frontmatter["optional_mcp_servers"]] == [SERVER_ID]
     manifest = parse_skill_manifest_text(source)
-    assert manifest.mcp_servers == [{"id": SERVER_ID, "title": "Local Mac window capture (requires begin)",
+    assert manifest.mcp_servers == [{"id": SERVER_ID, "title": "Local Mac window capture and Accessibility actions (requires begin)",
                                      "runtime": "agent_python", "entry": "window_session_server.py",
                                      "task_session": True, "browser_policy": False}]
     assert entry_problem(SKILL, "window_session_server.py") == ""
@@ -287,29 +292,30 @@ _REAL_STREAM = textwrap.dedent("""
     import importlib.util, json, os, sys, threading
     spec = importlib.util.spec_from_file_location("stream", sys.argv[1])
     stream = importlib.util.module_from_spec(spec); spec.loader.exec_module(stream)
+    samples = stream.frames
     out = {"imports_before_load": sorted(name for name in ("objc", "Quartz", "Foundation") if name in sys.modules)}
     import objc, Quartz
     from Foundation import NSBundle, NSError, NSInvocation, NSNumber, NSOperationQueue
-    bridge = stream.StreamBridge()
+    bridge = samples.StreamBridge()
     out["load"] = bridge.load()
     if out["load"]:
         print(json.dumps(out)); sys.exit(0)
-    out["handlers"] = stream.capture.registered_handler_problem(bridge.classes, {**stream.capture.HANDLERS, **stream.STREAM_HANDLERS})
+    out["handlers"] = stream.capture.registered_handler_problem(bridge.classes, {**stream.capture.HANDLERS, **samples.STREAM_HANDLERS})
     out["applied"] = bridge.stream_configuration(640, 400)[1]
     make, mach = {}, {}
-    objc.loadBundleFunctions(NSBundle.bundleWithPath_(stream._CM_PATH), make, [
-        ("CMVideoFormatDescriptionCreateForImageBuffer", b"i^{__CFAllocator=}" + stream._PB + b"^@", "",
+    objc.loadBundleFunctions(NSBundle.bundleWithPath_(samples._CM_PATH), make, [
+        ("CMVideoFormatDescriptionCreateForImageBuffer", b"i^{__CFAllocator=}" + samples._PB + b"^@", "",
          {"arguments": {2: {"type_modifier": b"o", "already_cfretained": True}}}),
-        ("CMSampleBufferCreateReadyWithImageBuffer", b"i^{__CFAllocator=}" + stream._PB + b"@^{?=" + stream._CMTIME * 3 + b"}^" + stream._SB, "",
+        ("CMSampleBufferCreateReadyWithImageBuffer", b"i^{__CFAllocator=}" + samples._PB + b"@^{?=" + samples._CMTIME * 3 + b"}^" + samples._SB, "",
          {"arguments": {3: {"type_modifier": b"n"}, 4: {"type_modifier": b"o", "already_cfretained": True}}})])
     objc.loadBundleFunctions(None, mach, [("mach_absolute_time", b"Q")])
-    objc.loadBundleFunctions(NSBundle.bundleWithPath_(stream._CM_PATH), make, [("CMSampleBufferInvalidate", b"i" + stream._SB)])
+    objc.loadBundleFunctions(NSBundle.bundleWithPath_(samples._CM_PATH), make, [("CMSampleBufferInvalidate", b"i" + samples._SB)])
     cm, keys = bridge._cm, bridge._keys
     special = {}  # CoreMedia's own times that are no number, and its zero
     names = ("kCMTimeInvalid", "kCMTimeIndefinite", "kCMTimePositiveInfinity", "kCMTimeNegativeInfinity", "kCMTimeZero")
-    objc.loadBundleVariables(NSBundle.bundleWithPath_(stream._CM_PATH), special, [(name, stream._CMTIME) for name in names])
-    out["special_times"] = [stream._seconds(tuple(special[name])) for name in names]
-    out["host_times"] = [bridge.host_now() > 0, stream._seconds(tuple(cm["CMClockMakeHostTimeFromSystemUnits"](mach["mach_absolute_time"]()))) > 0]
+    objc.loadBundleVariables(NSBundle.bundleWithPath_(samples._CM_PATH), special, [(name, samples._CMTIME) for name in names])
+    out["special_times"] = [samples._seconds(tuple(special[name])) for name in names]
+    out["host_times"] = [bridge.host_now() > 0, samples._seconds(tuple(cm["CMClockMakeHostTimeFromSystemUnits"](mach["mach_absolute_time"]()))) > 0]
 
     def sample(width, height, rgb, status, fmt=Quartz.kCVPixelFormatType_32BGRA, display=True):
         err, pb = Quartz.CVPixelBufferCreate(None, width, height, fmt, {Quartz.kCVPixelBufferIOSurfacePropertiesKey: {}}, None)
@@ -329,8 +335,8 @@ _REAL_STREAM = textwrap.dedent("""
             row0[keys["SCStreamFrameInfoDisplayTime"]] = NSNumber.numberWithUnsignedLongLong_(mach["mach_absolute_time"]())
         return sb
 
-    store = stream.FrameStore(bridge.host_now)
-    sink = stream._sink_class(objc).alloc().initWithFeed_(stream._Feed(bridge, store))
+    store = samples.FrameStore(bridge.host_now)
+    sink = samples._sink_class(objc).alloc().initWithFeed_(samples._Feed(bridge, store))
     selector = b"stream:didOutputSampleBuffer:ofType:"
     signature = sink.methodSignatureForSelector_(selector)
 

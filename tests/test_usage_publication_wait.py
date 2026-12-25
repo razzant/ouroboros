@@ -51,8 +51,8 @@ def test_an_unowned_wait_keeps_its_own_elapsed_bound_during_storage_contention(m
     assert caught.value is error
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_released_money_store_admits_a_chat_turn_however_long_it_waited(tmp_path, monkeypatch, clock, mode):
+@pytest.mark.parametrize(("mode", "check"), [("sync", False), ("sync", True), ("async", True)])
+def test_released_money_store_admits_a_chat_turn_however_long_it_waited(tmp_path, monkeypatch, clock, mode, check):
     """Real SQLite contention on the first probe; the store is free an hour later. A chat turn once lost its work here
     after the silence window, though queued work waited on."""
     now, owner = clock
@@ -77,6 +77,6 @@ def test_released_money_store_admits_a_chat_turn_however_long_it_waited(tmp_path
             now[0] += 3600.0
 
         _sleep(monkeypatch, release)
-        assert _retry(mode, probe, check=mode == "async") is False
+        assert _retry(mode, probe, check=check) is False
         assert probes == [100.0, 3700.0]
         assert not holder.in_transaction and waits == [_usage_wait.ACQUISITION_SLICE_SEC]

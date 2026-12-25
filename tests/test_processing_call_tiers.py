@@ -105,7 +105,7 @@ def test_a_carrier_on_ultrafast_answers_for_the_roots_own_calls_and_says_so():
 # --- One call through a surface without a native Ultrafast carrier --------------------------------------------------
 
 
-@pytest.mark.parametrize(("provider", "asynchronous"), [("openai", True), ("anthropic", False)])
+@pytest.mark.parametrize(("provider", "asynchronous"), [("openai", False), ("openai", True), ("anthropic", False)])
 def test_an_api_call_on_ultrafast_sends_no_invented_native_field(transport, monkeypatch, provider, asynchronous):  # noqa: F811
     from tests._usage_store_testing import ledger_rows
 

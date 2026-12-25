@@ -311,7 +311,7 @@ def test_chat_reconciles_two_terminal_prices(isolated, ending, later, amount):
     assert ua.usage_projection(isolated)["unresolved_upper_bound_usd"] == (2 if amount is None else 0)
 
 
-@pytest.mark.parametrize(("header", "asynchronous"), [("", False), ("gen-fixture", True)])
+@pytest.mark.parametrize(("header", "asynchronous"), [("", False), ("gen-fixture", False), ("gen-fixture", True)])
 def test_generation_is_bound_before_stream_finishes_once(isolated, monkeypatch, asynchronous, header):
     observations = []
     bind = ua.bind_provider_generation
@@ -340,7 +340,7 @@ def test_generation_is_bound_before_stream_finishes_once(isolated, monkeypatch, 
     assert observations == ["gen-fixture"]
 
 
-@pytest.mark.parametrize(("header", "asynchronous"), [("gen-header", False), ("", True)])
+@pytest.mark.parametrize(("header", "asynchronous"), [("gen-header", False), ("", False), ("", True)])
 def test_generation_conflict_remains_visible_without_losing_answer(isolated, asynchronous, header):
     chunks = [frame(generation="gen-first"), frame(generation="gen-second", usage={"cost": 0.3}, finish="stop"),
               b"data: [DONE]\n\n"]
@@ -352,7 +352,7 @@ def test_generation_conflict_remains_visible_without_losing_answer(isolated, asy
     assert row["cost_usd"] == 0.3
 
 
-@pytest.mark.parametrize(("header", "asynchronous"), [("gen-first", False), ("", True)])
+@pytest.mark.parametrize(("header", "asynchronous"), [("gen-first", False), ("", False), ("", True)])
 def test_conflicting_error_frame_preserves_binding_conflict(isolated, asynchronous, header):
     from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.openrouter_cost import generation_binding, fetch_generation_receipt
@@ -834,6 +834,7 @@ def test_unpriced_chat_interruption_reads_observed_counters_on_the_same_attempt(
 
 @pytest.mark.parametrize(("usage", "asynchronous"), [
     pytest.param({"prompt_tokens": 2}, False, id='usage0-False'),
+    pytest.param({"cost": 0.125, "prompt_tokens": 2}, False, id='usage1-False'),
     pytest.param({"cost": 0.125, "prompt_tokens": 2}, True, id='usage1-True'),
 ])
 def test_other_provider_preserves_price_but_not_partial_counter_settlement(isolated, asynchronous, usage):
