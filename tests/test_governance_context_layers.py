@@ -13,6 +13,7 @@ the subject root is the reviewed repository.
 from __future__ import annotations
 
 import pathlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -484,11 +485,11 @@ def test_an_unknown_layer_is_refused(governance_root):
 SKILL_RULE_TEXT = {
     "docs/architecture/10-key-invariants.md": "Key invariant: skill gates do not collapse.",
     "docs/architecture/12-host-service-companions-and-chat-ids.md": "Companion processes are declared.",
-    "docs/architecture/12-places-links-and-meetings.md": "A connector reports and does not judge.",
     "docs/architecture/13-external-skills-layer.md": "The external skills layer binds the payload.",
-    "docs/architecture/13-live-calls-and-built-in-skills.md": "The speech model is only a voice.",
     "docs/development/03-module-size-and-complexity.md": "Modules target roughly 1000 lines.",
 }
+PLACES_CHAPTER, CALLS_CHAPTER = "docs/architecture/12-places-links-and-meetings.md", "docs/architecture/13-live-calls-and-built-in-skills.md"
+KIND_RULE_TEXT = {PLACES_CHAPTER: "A Silent place holds my words.", CALLS_CHAPTER: "`skills/phone_bridge/` has a voice."}
 PLUGIN_API_TEXT = "class PluginAPI:\n    def register_tool(self): ...\n"
 UI_VALIDATION_TEXT = "WIDGET_START_MODES = ('auto', 'manual', 'retain')\n"
 CREATING_SKILLS_TEXT = "# Creating skills\n\nIntro.\n\n## Manifest schema\n\nFields.\n\n## Lifecycle\n\nSteps.\n"
@@ -497,7 +498,7 @@ CREATING_SKILLS_TEXT = "# Creating skills\n\nIntro.\n\n## Manifest schema\n\nFie
 @pytest.fixture()
 def skill_governance_root(governance_root: pathlib.Path) -> pathlib.Path:
     root = governance_root
-    for rel, text in SKILL_RULE_TEXT.items():
+    for rel, text in {**SKILL_RULE_TEXT, **KIND_RULE_TEXT}.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"# {rel.rsplit('/', 1)[-1]}\n\n{text}\n", encoding="utf-8", newline="\n")
@@ -507,7 +508,8 @@ def skill_governance_root(governance_root: pathlib.Path) -> pathlib.Path:
     (root / "docs" / "CREATING_SKILLS.md").write_text(CREATING_SKILLS_TEXT, encoding="utf-8", newline="\n")
     (root / "docs" / "ARCHITECTURE.md").write_text(
         "# Architecture\n\nThe map.\n\n## Chapters\n\n- [01-core.md](architecture/01-core.md)\n"
-        "- [10-key-invariants.md](architecture/10-key-invariants.md)\n", encoding="utf-8", newline="\n")
+        "- [10-key-invariants.md](architecture/10-key-invariants.md)\n"
+        + "".join(f"- [{pathlib.PurePosixPath(rel).name}]({rel.removeprefix('docs/')})\n" for rel in KIND_RULE_TEXT), encoding="utf-8", newline="\n")
     return root
 
 
@@ -531,8 +533,9 @@ def test_the_skill_layer_tiers_the_rules_and_names_what_each_delivery_did_not_re
     tier2 = "inline" if delivery == "packet" else "required"
     for path in SKILL_RULE_TEXT:
         assert (by_path[path]["tier"], by_path[path]["disposition"]) == (2, tier2), path
-    # A script skill declaring nothing owes neither host contract: named, never dropped, never delivered.
-    for path in ("ouroboros/contracts/plugin_api.py", "ouroboros/extension_ui_validation.py"):
+    # A script skill declaring nothing owes neither host contract and no chapter about another kind of skill: named, never
+    # dropped, never delivered.
+    for path in ("ouroboros/contracts/plugin_api.py", "ouroboros/extension_ui_validation.py", *KIND_RULE_TEXT):
         assert (by_path[path]["tier"], by_path[path]["disposition"]) == (2, "navigation"), path
     for path in ("docs/ARCHITECTURE.md", "docs/DEVELOPMENT.md", "docs/CREATING_SKILLS.md", "docs/architecture/01-core.md"):
         assert (by_path[path]["tier"], by_path[path]["disposition"]) == (3, "navigation"), path
@@ -567,6 +570,37 @@ def test_host_contracts_follow_the_manifests_facts_in_both_directions(skill_gove
         assert ("by manifest facts" in by_path[path]["reason"]) and (by_path[path]["chars"] > 0)
         if not delivered:
             assert "declares no" in by_path[path]["reason"]
+
+
+@pytest.mark.parametrize("folder, permissions, owed", [
+    ("demo", ["presence", "net"], {PLACES_CHAPTER}), ("demo", ["live_conversation", "page_module"], {CALLS_CHAPTER}),
+    ("demo", ["realtime_provider"], {CALLS_CHAPTER}), ("demo", ["call_peer"], {PLACES_CHAPTER, CALLS_CHAPTER}),
+    ("demo", ["tool", "net", "inject_chat", "companion_process", "notify_owner", "project_notice"], set()),
+    ("phone_bridge", ["tool", "net"], {CALLS_CHAPTER}), ("bridge", ["tool", "net"], set()), ("", [], set()),
+])
+@pytest.mark.parametrize("delivery, given", [("packet", "inline"), ("retrieving", "required")])
+def test_a_chapter_about_one_kind_of_skill_is_owed_by_its_permission_or_its_folder_and_named_to_every_other(
+        skill_governance_root, delivery, given, folder, permissions, owed):
+    from ouroboros.tools.review_skill import manifest_facts
+
+    facts = {**manifest_facts(SimpleNamespace(type="extension", permissions=permissions)), "folder": folder}
+    context = _skill_context(skill_governance_root, delivery=delivery, facts=facts)
+    rows = {row["path"]: row for row in context.manifest}
+    for path, text in KIND_RULE_TEXT.items():
+        assert rows[path]["disposition"] == (given if path in owed else "navigation") and rows[path]["chars"] > 0
+        assert (text in context.selected_inline) is (path in owed and delivery == "packet")
+        assert path.rsplit("/", 1)[-1] in context.navigation
+    assert len(rows) == len(context.manifest), "each source has one row"
+    assert all(rows[path]["disposition"] == given for path in SKILL_RULE_TEXT), "what binds any skill is owed whatever it declares"
+
+
+def test_the_books_own_words_give_a_built_in_skill_the_chapter_that_describes_it():
+    """The folder rule reads the chapter itself: prose that stops naming ``skills/<folder>/`` would take the only text about
+    that skill from its reviewers without a sound."""
+    for folder, owed in {"telegram": {PLACES_CHAPTER, CALLS_CHAPTER}, "desktop_agents": {CALLS_CHAPTER}, "unix_computer_use": {CALLS_CHAPTER},
+                         "windows_computer_use": {CALLS_CHAPTER}, "consilium": set()}.items():
+        context = _skill_context(pathlib.Path(__file__).resolve().parents[1], delivery="retrieving", facts={"type": "extension", "folder": folder})
+        assert {row["path"] for row in context.manifest if row["disposition"] == "required" and row["path"] in KIND_RULE_TEXT} == owed, folder
 
 
 def test_triad_api_messages_core_head_carries_no_constitution():

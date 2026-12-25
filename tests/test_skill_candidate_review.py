@@ -599,6 +599,7 @@ def test_installed_comparison_uses_the_activated_record_and_exact_preserved_byte
     (h.installed / "meaning.txt").write_text("Later installed edit", encoding="utf-8")
     installed = find_skill(h.drive, "weather", repo_path="")
     subject = skill_subject(h.ctx, installed, installed.content_hash, drive_root=h.drive, governance_root=h.ctx.repo_dir)
+    assert subject.manifest_facts["folder"] == "weather" != installed.manifest.name, "a chapter that describes a skill names its folder"
     change = change_since(h.drive, installed, subject)
     assert change["record_id"] == ref["record_id"] and change["modified"] == ["meaning.txt"]
     assert "-Payload 2.0\n+Later installed edit" in change["diffs"]["meaning.txt"]

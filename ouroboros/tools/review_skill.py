@@ -112,7 +112,8 @@ def skill_contract_words() -> Tuple[list, list, list]:
     own = [SKILL_CHECKLIST_SECTION, *(text for brief in briefs for text in brief), *cuts, *origins, _CANDIDATE_ORIGIN,
            skill_review_packs.candidate_layout_section({"⟨script⟩": "executable", "⟨dir⟩": "directory"}),
            skill_review_packs.payload_layout_section({"owner_executable_files": [], "empty_directories": []}),
-           *governance.SKILL_REQUIRED_CHAPTERS, governance.SKILL_PLUGIN_API_PATH, *governance.SKILL_PLUGIN_API_FACTS,
+           *governance.SKILL_REQUIRED_CHAPTERS, *(word for path, names in governance.SKILL_CHAPTERS_BY_FACT for word in (path, *names)),
+           governance.SKILL_PLUGIN_API_PATH, *governance.SKILL_PLUGIN_API_FACTS,
            governance.SKILL_UI_VALIDATION_PATH, *governance.SKILL_UI_FACTS]
     packet = [SKILL_USER_TURN, triad_stable_head(SKILL_LAYER, ""), _packet_prompt("⟨stable⟩", "⟨body⟩", "⟨dynamic⟩"),
               _PAYLOAD_INLINE.format(content_hash="⟨hash⟩", address="the frozen copy"),
@@ -128,16 +129,15 @@ def skill_contract_words() -> Tuple[list, list, list]:
 
 
 def manifest_facts(manifest: Any) -> Dict[str, Any]:
-    """What the manifest declares, as the facts the skill governance layer selects its contracts by
-    (context assembly, never a gate)."""
+    """What the manifest declares, fields and permissions alike, as the facts the skill governance layer selects its
+    chapters and contracts by (context assembly, never a gate)."""
     declares = {name for name in ("env_from_settings", "permissions", "subscribe_events", "companion_processes",
                                   "scheduled_tasks", "contributes") if getattr(manifest, name, None)}
+    declares.update(str(item) for item in (getattr(manifest, "permissions", None) or []))
     if getattr(manifest, "ui_tab", None):
         declares.add("ui_tab")
     if getattr(manifest, "plugin_api", None):
         declares.add("plugin_api")
-    if "page_module" in {str(item) for item in (getattr(manifest, "permissions", None) or [])}:
-        declares.add("page_module")
     return {"type": str(getattr(manifest, "type", "") or ""), "declares": sorted(declares)}
 
 
@@ -258,7 +258,7 @@ def skill_subject(ctx, skill, content_hash, *, drive_root, governance_root, revi
         tree_sha=str(content_hash), parent_sha=base, checkout=str(source["view"]),
         name_status=tuple(("M", path) for path, _sha, _size in files),
         skill=str(skill.name), bucket=payload_bucket(root), files=files, manifest_json=manifest_json,
-        payload_text=payload_pack(entries), entries=tuple(entries), manifest_facts=manifest_facts(skill.manifest),
+        payload_text=payload_pack(entries), entries=tuple(entries), manifest_facts={**manifest_facts(skill.manifest), "folder": str(skill.name)},
         severity_policy=skill_severity_policy(skill.manifest.type, is_module_widget=is_module_widget(skill.manifest),
                                               review_profile=review_profile),
         lifecycle=lifecycle, ceiling_root=ceiling_root, loaded=skill, candidate=identity, layout_text=layout,

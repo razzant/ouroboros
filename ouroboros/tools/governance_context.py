@@ -61,12 +61,13 @@ tier 1 inline is the Skill Review Checklist section the surface supplies plus
 BIBLE whole; tier 2 is required of every skill reviewer — the architecture
 chapters that bind what a skill may touch and the module-size handbook chapter —
 plus, by the manifest's own facts (``manifest_facts``: ``type`` and what it
-declares), the PluginAPI contract and the extension UI validator; tier 3 is both
-books' navigation and the CREATING_SKILLS heading map. A packet seat receives
-tiers 1–2 inline and tier 3 as the index of what was NOT delivered; a retrieving
-seat receives tier 1 inline, tier 2 as required rows ("one read away") and tier
-3 as navigation. Selecting a contract by a manifest fact is context assembly,
-never a gate: nothing the reviewer decides depends on the match.
+declares), the chapters about one kind of skill, the PluginAPI contract and the
+extension UI validator; tier 3 is both books' navigation and the CREATING_SKILLS
+heading map. A packet seat receives tiers 1–2 inline and tier 3 as the index of
+what was NOT delivered; a retrieving seat receives tier 1 inline, tier 2 as
+required rows ("one read away") and tier 3 as navigation. Selecting a chapter or
+a contract by a manifest fact is context assembly, never a gate: nothing the
+reviewer decides depends on the match.
 
 Choosing which reference chapter to inline from an exact file-name mention is
 context ASSEMBLY, not behaviour selection: no verdict, routing decision or
@@ -127,10 +128,15 @@ GOVERNANCE_LAYERS = (CORE_LAYER, BODY_LAYER, SKILL_LAYER)
 SKILL_REQUIRED_CHAPTERS = (
     BODY_INVARIANTS_CHAPTER,
     "docs/architecture/12-host-service-companions-and-chat-ids.md",
-    "docs/architecture/12-places-links-and-meetings.md",
     "docs/architecture/13-external-skills-layer.md",
-    "docs/architecture/13-live-calls-and-built-in-skills.md",
     "docs/development/03-module-size-and-complexity.md",
+)
+# Chapters about one kind of skill, owed when the manifest declares a permission of that kind or the chapter itself
+# describes the skill's folder, and one read away for every other. A rule that binds any skill stands in the chapters
+# above, never only here.
+SKILL_CHAPTERS_BY_FACT = (
+    ("docs/architecture/12-places-links-and-meetings.md", ("presence", "call_peer")),
+    ("docs/architecture/13-live-calls-and-built-in-skills.md", ("live_conversation", "realtime_provider", "call_peer")),
 )
 SKILL_PLUGIN_API_PATH = "ouroboros/contracts/plugin_api.py"
 SKILL_UI_VALIDATION_PATH = "ouroboros/extension_ui_validation.py"
@@ -505,8 +511,14 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
                      "standing disclosures of the body's own changes; not a skill rule"))
     plugin_facts = sorted(declares & set(SKILL_PLUGIN_API_FACTS))
     ui_facts = sorted(declares & set(SKILL_UI_FACTS))
+    folder = f"skills/{facts.get('folder') or ''}/"
+    about = {path: ", ".join(sorted(declares & set(names))) or (folder if folder in _contract_text(root, path) else "")
+             for path, names in SKILL_CHAPTERS_BY_FACT}
     tier2 = [(path, True, "tier 2: binds what a skill may touch (the chapters the checklist names)", "")
              for path in SKILL_REQUIRED_CHAPTERS] + [
+        (path, bool(about[path]), f"tier 2 by manifest facts: the chapter about {about[path]}",
+         f"the manifest declares none of {', '.join(names)}, and the chapter does not describe this skill")
+        for path, names in SKILL_CHAPTERS_BY_FACT] + [
         (SKILL_PLUGIN_API_PATH, kind == "extension" or bool(plugin_facts), "tier 2 by manifest facts: the host contract of " + (
             "an extension" if kind == "extension" else f"a manifest declaring {', '.join(plugin_facts)}"),
          "not an extension and the manifest declares no host-mediated capability"),
@@ -532,7 +544,7 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
                          "book navigation; a chapter not required above is one read away" if _book_sources(book)
                          else problem or "no chaptered membership: navigation only"))
         for chapter in _book_sources(book):
-            if chapter.source_path not in SKILL_REQUIRED_CHAPTERS:
+            if all(chapter.source_path != path for path, *_ in tier2):
                 rows.append(_row(chapter.source_path, 3, "navigation", len(chapter.text), "the map is never inlined whole"))
         maps.append(_book_navigation(root, book_id, book, load_governance_doc, instructions=not packet,
                                      inline="\n".join(text for _title, text in tier1 + selected)))
