@@ -314,11 +314,11 @@ class StartIndexForms:
                   reasoning_effort="", model_role="main", local_lead=None):
         if (kept is None and provider == "local" and known_window and route_fp and preferred == "nano"
                 and instance and view_kind != "own_wake" and not core.development_required and core.held_note_resume is None):
-            from ouroboros.llm_local import carry_template_effort, work_of_the_mind
+            from ouroboros.llm_local import MAIN_WORK_ROLES, carry_template_effort
             from ouroboros.local_model_server import template_arguments
 
             payload = {}
-            carry_template_effort(payload, reasoning_effort, keeps_reasoning=work_of_the_mind(model_role))
+            carry_template_effort(payload, reasoning_effort, keeps_reasoning=model_role in MAIN_WORK_ROLES)
             return cls(core, route_fp, model, view_kind, instance, template_arguments(payload), local_lead=local_lead)
         return None
 

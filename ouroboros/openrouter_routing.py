@@ -352,7 +352,7 @@ def merge_owner_words_layers(
     """Compose standing and work-scoped verified ``owner_words`` layers on one route.
 
     Preserves non-conflicting standing owner restrictions (e.g. a new standing ``only`` reaches
-    a running task with work ``preferred_max_latency``), unions ``ignore``, joins ``max_price`` part by part, and lets explicit
+    a running task with work ``preferred_max_latency``), unions ``ignore``, and lets explicit
     work-scoped owner overrides win on same-key or ranking-axis conflicts.
     """
     if not work_owner_words:
@@ -374,8 +374,6 @@ def merge_owner_words_layers(
                 if isinstance(item, str) and item.strip():
                     seen.setdefault(item.strip().lower(), item.strip())
             merged["ignore"] = [seen[key] for key in sorted(seen)]
-        elif k == "max_price" and isinstance(merged.get(k), Mapping) and isinstance(v, Mapping):
-            merged[k] = {**merged[k], **v}  # each part stands on its own: a work's word replaces that part alone
         else:
             merged[k] = v
     return canonicalize_provider_routing(merged)

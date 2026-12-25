@@ -159,6 +159,10 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/continuation_tools.py" = ["docs/architecture/06-8-waits-pauses-and-saved-work.md", "docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-7-results-and-routing.md", "docs/architecture/06-6-context-fitting-and-caching.md"]
 "ouroboros/transport_custody.py" = ["docs/architecture/06-8-waits-pauses-and-saved-work.md", "docs/architecture/06-2-model-calls-and-budget.md", "docs/MODEL_SEND_OBSERVABILITY.md", "docs/IMAGE_GENERATION.md", "docs/VIDEO_GENERATION.md"]
 "ouroboros/llm_stream.py" = ["docs/architecture/06-8-waits-pauses-and-saved-work.md", "docs/architecture/06-2-model-calls-and-budget.md", "docs/MODEL_SEND_OBSERVABILITY.md", "docs/IMAGE_GENERATION.md", "docs/VIDEO_GENERATION.md"]
+"supervisor/events_coop_checkpoint.py" = ["docs/architecture/06-7-results-and-routing.md", "docs/architecture/05-supervisor-loop.md", "docs/architecture/05-1-holding-stopping-finishing.md"]
+"ouroboros/coop_checkpoint.py" = ["docs/architecture/06-7-results-and-routing.md", "docs/architecture/06-5-planning-memory-and-skills.md", "docs/PERSISTENCE.md"]
+"ouroboros/stay_awake.py" = ["docs/architecture/05-1-holding-stopping-finishing.md", "docs/architecture/01-high-level-architecture.md", "docs/architecture/02-startup-onboarding-flow.md", "docs/DEPLOYMENT.md"]
+"supervisor/unfinished_work.py" = ["docs/architecture/05-1-holding-stopping-finishing.md", "docs/architecture/05-supervisor-loop.md"]
 
 [modules]
 "ouroboros/_usage_settlement.py" = "D16"

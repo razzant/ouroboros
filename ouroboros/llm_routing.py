@@ -186,14 +186,31 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
 
 
 def local_server_route(target: Dict[str, Any]) -> bool:
-    """Local layout and queue candidates: the built-in model or a compatible route to the person's own address
-    (``server_window.private_host``). A compatible route needs engine evidence for local defaults.
+    """Local layout and queue candidates: the built-in model or a compatible route to a private or tailnet host.
+    A compatible route needs engine evidence for local defaults; discovery still uses ``server_window.private_host``.
     Native Ollama projects in its own lane."""
     from ouroboros.server_window import private_host
 
     provider = str(target.get("provider") or "").strip().lower()
     base_url = str(target.get("base_url") or "")
-    return provider == "local" or provider == "openai-compatible" and private_host(base_url)
+    return provider == "local" or provider == "openai-compatible" and (private_host(base_url) or _tailnet_host(base_url))
+
+
+def _tailnet_host(base_url: str) -> bool:
+    """A Tailscale or Headscale node: an address in RFC 6598's 100.64.0.0/10 or a MagicDNS name under ``ts.net``."""
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    from ouroboros.server_window import host_address
+
+    try:
+        host = (urlsplit(base_url.strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    address = host_address(host)
+    if address is not None:
+        return address.version == 4 and address in ipaddress.ip_network("100.64.0.0/10")
+    return host.endswith(".ts.net")
 
 
 def _queue_aliases(target, configured, rows):
@@ -397,14 +414,12 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
         # transport sends no credential (net_transport.openai_client_class).
         # OpenRouter's own endpoint hears the app identity, and a private server is admitted as its own address
         # (``llm_ollama.limit_compatible_send``): a redirect is then an error, never a carrier of either elsewhere.
-        # A tailnet node's is followed: a server there often sends plain http on to its own ``.ts.net`` certificate.
-        from ouroboros.server_window import private_host, tailnet_host
+        from ouroboros.server_window import private_host
         attributed = is_openrouter_endpoint(base_url)
         return {"api_key": api_key, "base_url": base_url, "keyless": keyless, **{k: v for k, v in chosen.items() if v},
                 "default_headers": dict(OPENROUTER_APP_HEADERS) if attributed else {},
                 **({"follow_redirects": False}
-                   if attributed or private_host(base_url) and not tailnet_host(base_url)
-                   or opencode_go.is_go_chat_route(provider, base_url) else {}),
+                   if attributed or private_host(base_url) or opencode_go.is_go_chat_route(provider, base_url) else {}),
                 **_DIRECT_LANE}
     return {
         "api_key": get("api_key", ""),

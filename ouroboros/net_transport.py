@@ -449,6 +449,10 @@ def local_http_client(*, follow_redirects: bool = True, extra_ca: bool = True):
         return None
 
 
+#: httpx ``mounts`` of a client that asks several servers: this computer's own past any proxy (``None``: directly).
+LOOPBACK_MOUNTS = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None}
+
+
 def reaches_directly(target: Mapping[str, Any]) -> bool:
     """Whether a send from this process, or a read about its server, reaches ``target`` through no proxy, whoever asks:
     at a loopback address; where no proxy is configured (``env_proxies_configured``) or none for the address's scheme;

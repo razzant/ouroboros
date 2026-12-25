@@ -795,8 +795,9 @@ def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, obs
     if fresh and captured is None:
         kind = str(getattr(evidence, "window_kind", "total") or "total")
         source = str(getattr(evidence, "source", None) or getattr(evidence, "evidence_source", "metadata"))
-        # A window typed for a role is the person's own limit, not a claim about the route: no accepted input raises it.
-        raiseable = facts.get("acceptance_can_raise", not facts) and source != ce.SOURCE_USER_SETTING
+        # On a native load the runner states its own buffer, so a role's window is that role's cap, not a claim
+        # about the server: no accepted input raises it, whatever the runner's own number is (the same one too).
+        raiseable = facts.get("acceptance_can_raise", not facts) and not (load is not None and source == ce.SOURCE_USER_SETTING)
         limits[kind] = WindowLimit(int(evidence.window_tokens), kind, source, str(getattr(evidence, "ts", "")), raiseable,
                                   read_id=str(getattr(evidence, "window_read_id", "")),
                                   sequence=int(getattr(evidence, "window_sequence", 0)),
