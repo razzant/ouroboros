@@ -83,7 +83,7 @@ function room(t, { phone = false, addressRow, checkPending, knownReceipt, retain
     const frames = new Map();
     const onWs = (type, handler) => frames.set(type, frame => handler(receipts?.complete(frame) ?? frame));
     const deliveries = media.wireDeliveries({ onWs, isMyThread: () => true,
-        hideTypingIndicatorOnly() {}, syncChatStatus() {}, seenMessageKeys: seen, rememberMessageKey: (key) => seen.add(key),
+        syncChatStatus() {}, seenMessageKeys: seen, rememberMessageKey: (key) => seen.add(key),
         chatMediaMessageKey, documentMessageKey, messagesRoot: () => feed });
     const started = [];
     const menu = createChatRowMenu({ feed, cardOf: () => null, readControls: () => ({}), actions,

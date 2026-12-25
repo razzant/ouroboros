@@ -34,7 +34,7 @@ class CostCustody(_CostCustodyRequired, total=False):
     ``closed_unrecorded_run_ids`` names those whose custody already closed (settled or
     closed absent): no collector writes for them, so their cost is unknown, not pending.
     ``closed_unpriced_invocation_ids`` names exact start closures with no run but
-    unknown diagnostic cost. Neither fact keeps accounting open.
+    an unknown cost. Neither fact keeps accounting open.
     """
 
     closed_unrecorded_run_ids: list[str]

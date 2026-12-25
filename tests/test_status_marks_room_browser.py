@@ -5,9 +5,9 @@ A room's status control draws one shared mark after its word (web/modules/status
 end of web/ui.css): the room's shape in the word's ink (three moving dots, the same dots still, the pause's two bars,
 a ring), in the owner's hue while something waits for the owner (moving dots stay moving, anything else is the amber
 dot), the green dot of ``Online`` at rest, a ring while the page reconnects and nothing while the host starts. A Shade
-row's known outcome is a dot in the outcome's hue beside its word. The transcript's typing bubble is the same moving
-mark, shown only while the room's work moves; reduced motion stops every bounce. Colours are compared with the tokens
-they resolve to, never with RGB literals.
+row's known outcome is a dot in the outcome's hue beside its word. The transcript's typing bubble draws the same dots:
+moving in a live chip's ink while the room's work moves, still and grey under the owner's message whose work waits;
+reduced motion stops every bounce. Colours are compared with the tokens they resolve to, never with RGB literals.
 """
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ MARK = """(selector) => {
         width: mark ? mark.getBoundingClientRect().width : 0,
         motion: parts.map((part) => getComputedStyle(part).animationName),
         color: mark ? color(mark) : '', ink: word ? color(word) : '', word: (word?.textContent || '').trim(),
-        tokens: Object.fromEntries(['--mark-owner', '--green', '--red', '--text-meta', '--text-secondary', '--accent-light',
+        tokens: Object.fromEntries(['--mark-owner', '--green', '--red', '--text-meta', '--text-secondary', '--accent-light', '--status-live-fg',
             '--status-ok-fg', '--status-warn-fg', '--status-error-fg', '--status-neutral-fg'].map((token) => [token, resolve(token)])),
     };
 }"""
@@ -182,21 +182,29 @@ def test_shade_outcomes_are_dots_in_their_own_hue_beside_their_words(room_ui):
 
 
 def test_typing_bubble_moves_only_while_the_room_works_and_reduced_motion_stops_every_bounce(room_ui):
-    transport = Transport(room_ui["page"], history={1: rw.reading(4)}, activities=[rw.activity("t-queued", "queued")])
+    history = {1: [*rw.reading(4), rw.owner("And the appendix?", "cm-last", 1)]}
+    transport = Transport(room_ui["page"], history=history, activities=[rw.activity("t-queued", "queued")])
     page = rw.open_app(room_ui, transport, theme="light", viewport={"width": 1280, "height": 800})
     typing = page.locator("#typing-indicator")
-    # A queued room holds still dots in its bar and no typing bubble in its transcript.
+    # A queued room holds still dots in its bar and, while its work names no message here, no typing bubble in its transcript.
     queued = wait_mark(page, BAR["main"], lambda m: m["word"] == "Queued", "the queued bar")
     assert queued["shape"] == "still" and not typing.is_visible(), queued
     page.wait_for_timeout(300)
     assert not typing.is_visible(), "a queued room never bounces"
-    # Work moves: the bubble shows the same moving mark, in the bubble's secondary ink.
-    transport.activities = [rw.activity("t-live")]
+    # The queued work that answers the owner's last message: the bubble stands under it, with the same still dots in grey.
+    transport.activities = [rw.activity("t-asked", "queued", client_message_id="cm-last")]
     transport.refresh()
     typing.wait_for(state="visible", timeout=10_000)
-    bubble = mark(page, "#typing-indicator .status-mark")
+    waits = mark(page, "#typing-indicator .status-mark")
+    assert (waits["shape"], waits["hue"], waits["sizes"], waits["motion"]) == ("still", "ink", DOTS, ["none"] * 3), waits
+    assert waits["color"] == waits["tokens"]["--text-meta"] != waits["tokens"]["--status-live-fg"], waits
+    # That work moves: the bubble shows the same moving mark, in a live chip's ink and at its full strength.
+    transport.set("t-asked", phase="working")
+    transport.refresh()
+    bubble = wait_mark(page, "#typing-indicator .status-mark", lambda m: m["shape"] == "moving", "the moving bubble")
+    assert typing.is_visible() and typing.evaluate("(el) => getComputedStyle(el).opacity") == "1", bubble
     assert (bubble["shape"], bubble["hue"], bubble["sizes"], bubble["count"]) == ("moving", "ink", DOTS, 1), bubble
-    assert bubble["color"] == bubble["tokens"]["--text-secondary"] and bubble["motion"] == ["status-mark-bounce"] * 3, bubble
+    assert bubble["color"] == bubble["tokens"]["--status-live-fg"] and bubble["motion"] == ["status-mark-bounce"] * 3, bubble
     assert page.locator("#typing-indicator .typing-dots").count() == 0
     rw.capture(page, "status-marks-typing-moving")
     # The owner's question elsewhere tints the bar's moving mark amber; the work still moves, and so does the bubble.

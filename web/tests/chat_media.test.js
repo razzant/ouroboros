@@ -229,7 +229,6 @@ test('live media and quiz-state writes use the injected content boundary', () =>
         fx.controller.wireDeliveries({
             onWs(type, handler) { handlers.set(type, handler); },
             isMyThread: () => true,
-            hideTypingIndicatorOnly() {},
             syncChatStatus() {},
             seenMessageKeys: seen,
             rememberMessageKey(key) { seen.add(key); },
@@ -697,7 +696,7 @@ test('live gallery items adopt separate history identities and older photos do n
     try {
         const seen = new Set();
         const delivery = fx.controller.wireDeliveries({
-            onWs() {}, isMyThread: () => true, hideTypingIndicatorOnly() {}, syncChatStatus() {},
+            onWs() {}, isMyThread: () => true, syncChatStatus() {},
             seenMessageKeys: seen,
             rememberMessageKey: (key) => seen.add(key),
             chatMediaMessageKey: (msg) => `photo:${msg.task_id}:${msg.ts}`,

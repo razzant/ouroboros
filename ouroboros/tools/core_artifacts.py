@@ -400,9 +400,9 @@ ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
         "question_task_id": {"type": "string", "description": "With action=close: the task that asked, if not this one. I may close a question of my own, of the work this one continues or retries, or of a task that has finished; not another live task's."},
         "reason": {"type": "string", "description": "With action=close, required: why it is closed. My human reads it beside the question."},
         "materials": {"type": "array", "items": {"type": "object", "properties": {
-            "task_id": {"type": "string", "description": "The task that has the artifact; this one if omitted. Also a helper's, or that of the work this one continues or retries."},
-            "name": {"type": "string", "description": "Exact artifact name as that task's result lists it, never a path."},
-        }, "required": ["name"], "additionalProperties": False}, "description": "Artifacts my human needs in order to answer. The question keeps a copy of each as it is now; no report is attached by itself."},
+            "task_id": {"type": "string", "description": "The task that has it: this one if omitted, a helper's, or that of the work this one continues or retries."},
+            "name": {"type": "string", "description": "Its exact name in that task's result, never a path."},
+        }, "required": ["name"], "additionalProperties": False}, "description": "Artifacts my human needs to answer, copied as they are now; no other is attached."},
         "question": {"type": "string", "description": "The decision, explained so that it can be read alone, in the reader's language. Markdown is rendered. Its length has no limit of its own."},
         "options": {"type": "array", "items": {"type": "object", "properties": {
             "label": {"type": "string", "description": "The choice in a few words, as its button shows it (at most 120 characters)."},
