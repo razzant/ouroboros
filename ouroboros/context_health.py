@@ -370,17 +370,12 @@ def _cause(exc: Exception) -> str:
     return f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
-def _kept(kept: Optional[List[Any]], select, gaps: List[str]) -> Optional[List[Any]]:
-    """``kept`` extended by ``select()``; None once a selection failed for any run, so its block names none and
-    ``gaps`` says why."""
-    if kept is None:
-        return None
+def _keep(kept: List[Any], run_id: str, select: Callable[[], List[Any]], gaps: List[str]) -> None:
+    """``kept`` extended by ``select()`` over one run; a run it fails for is left out alone and named in ``gaps``."""
     try:
         kept.extend(select())
     except Exception as exc:
-        gaps.append(_cause(exc))
-        return None
-    return kept
+        gaps.append(f"run {run_id}: {_cause(exc)}")
 
 
 def _slim(predicate: Callable[..., List[Any]], custody_root: Any, state: Mapping[str, Any],
@@ -587,25 +582,24 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
     # every settled run nor each block's own copy (I18); their predicates and order
     # decide. Both filters must remain independent per run: this pass asks them of each
     # run alone and keeps what the lines print: the
-    # reader's own and unattributed runs whole, another task's slimmed (#4646); a predicate
-    # that fails for any run empties its block. A read that fails is said as such, with
-    # the addressed reader, and those blocks are skipped: each would otherwise replay every
+    # reader's own and unattributed runs whole, another task's slimmed (#4646); a run a
+    # predicate fails for is left out of its block alone. A read that fails is said as such,
+    # with the addressed reader, and those blocks are skipped: each would otherwise replay every
     # row for itself, and an empty replay proves no absence of obligations. Containment
     # faults keep their own read. One line says all that failed.
     custody_root = getattr(env, "drive_root", None) or env.drive_path("state").parent
     custody_gap, gaps = "", []
     own: Dict[str, Any] = {}
-    unread: Optional[List[Any]] = []
-    patches: Optional[List[Any]] = []
+    unread: List[Any] = []
+    patches: List[Any] = []
 
     def keep(run_id: str, run: Any) -> None:
-        nonlocal unread, patches
         if task_id and run.task_id == task_id:
             own[run_id] = run
         state = {run_id: run}
-        unread = _kept(unread, lambda: _slim(settled_unread_outputs, custody_root, state, task_id), gaps)
-        patches = _kept(patches, lambda: _slim(undisposed_patches, custody_root, state, task_id,
-                                               "target_root", "patch_captured"), gaps)
+        _keep(unread, run_id, lambda: _slim(settled_unread_outputs, custody_root, state, task_id), gaps)
+        _keep(patches, run_id, lambda: _slim(undisposed_patches, custody_root, state, task_id,
+                                             "target_root", "patch_captured"), gaps)
 
     try:
         from ouroboros.delegate_custody import settled_unread_outputs, undisposed_patches
@@ -616,8 +610,8 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
         log.debug("Selected custody read failed", exc_info=True)
         custody_gap = _cause(exc)
         gaps[:] = [custody_gap]
-        own.clear()
-        unread = patches = None
+        for kept in (own, unread, patches):
+            kept.clear()
     faults: List[Dict[str, Any]] = []
     try:
         from ouroboros.delegate_custody import open_containment_faults
@@ -639,7 +633,7 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
         return foreign.setdefault(owner, {"unread": [], "patches": [], "yours": []})
 
     try:
-        for run in unread or ():
+        for run in unread:
             # Owner doctrine D7, made load-bearing: a delegated result that was paid for
             # and never read to EOF is the launched-never-collected class. Not CRITICAL —
             # nothing is live and nothing is mutating — but it stays visible until the
@@ -666,7 +660,7 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
             projects_root = pathlib.Path(get_subagent_projects_root()).expanduser().resolve()
         except WorkRootUnavailable:  # undecided: no folder is "yours" through it; every warning still shows
             projects_root = None
-        for run in patches or ():
+        for run in patches:
             # C1: a settled mutating run's work lives in its private snapshot (and its
             # captured patch, once one exists) until someone explicitly applies or
             # rejects it. The GC preserves the material, but preserved-and-invisible is

@@ -356,13 +356,11 @@ class Memory:
                     pass
 
     def _refuse_retired_flat_scratchpad(self) -> None:
-        """A flat ``scratchpad.md`` beside no blocks (``scratchpad_blocks.json`` absent, or emptied by a power loss) is never
-        written over: its notes stand there alone. One that cannot be read is no empty one: the failure is raised."""
+        """A flat pre-block ``scratchpad.md`` without ``scratchpad_blocks.json`` is never written over, nor is one that
+        could not be read: that failure is raised."""
         sp, bp = self.scratchpad_path(), self.scratchpad_blocks_path()
-        if not sp.exists() or bp.exists() and read_text(bp).strip():
-            return
-        text = read_text(sp).strip()
-        if not text or re.fullmatch(r"# Scratchpad\n\nUpdatedAt:[^\n]*\n\n\(empty[^\n]*\)", text):  # the untouched starter
+        text = "" if bp.exists() or not sp.exists() else read_text(sp).strip()
+        if not text or (text.startswith("# Scratchpad\n\nUpdatedAt:") and "(empty" in text):
             return
         append_jsonl(self.journal_path(), {
             "ts": utc_now_iso(), "type": "legacy_scratchpad_requires_manual_upgrade", "path": str(sp)})
@@ -376,12 +374,12 @@ class Memory:
         """Append one block. Nothing leaves the active list here: no count, size or age rotation
         (#918); a block leaves only through ``fold_scratchpad_blocks``."""
         self.scratchpad_blocks_path().parent.mkdir(parents=True, exist_ok=True)
-        self._refuse_retired_flat_scratchpad()
         new_block = {"ts": utc_now_iso(), "source": source, "content": content}
         if metadata:
             new_block["metadata"] = dict(metadata)
         stale: Optional[ScratchpadProjectionStale] = None
         try:
+            self._refuse_retired_flat_scratchpad()
             self.mutate_scratchpad_blocks(lambda blocks: [*blocks, new_block])
         except ScratchpadProjectionStale as error:
             stale = error  # the block is in the canonical list; only its projection is behind

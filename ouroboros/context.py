@@ -787,8 +787,9 @@ def _scratchpad_for_context(memory: "Memory", ctx: Any = None, *, read_only: boo
         if read_only:
             raise
         log.warning("The scratchpad's blocks could not be read; its last rendering stands in", exc_info=True)
-        blocks, gap = [], (f"⚠️ memory/scratchpad_blocks.json could not be read at this start ({type(exc).__name__}). Below is "
-                           "its last rendered copy, which may be behind it; memory/scratchpad_journal.jsonl keeps each note.\n\n")
+        blocks, gap = [], (f"⚠️ memory/scratchpad_blocks.json could not be read at this start ({type(exc).__name__}): below is "
+                           "its last rendered copy, which may be behind it. The journal holds each note as it was written: "
+                           f"{memory.scratchpad_journal_reader(ctx)}.\n\n")
     if not blocks:
         flat = read_text(memory.scratchpad_path()) if read_only else memory.load_scratchpad()
         return "memory/scratchpad.md", gap + flat

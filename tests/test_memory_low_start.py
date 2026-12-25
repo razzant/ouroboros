@@ -120,6 +120,18 @@ def test_the_line_goes_through_the_outbox_once_per_low_period(tmp_path, sent):
     assert [event["delivery_id"] for _root, event in sent] == ["low_start:rootA:1", "low_start:rootD:1"]
 
 
+def test_a_max_held_only_because_a_read_failed_closes_no_period(tmp_path, sent):
+    """A view whose conversations could not be read is short: it fits Max and proves no room for the next start."""
+    ctx = SimpleNamespace(task_metadata={"budget_drive_root": str(tmp_path)}, drive_root=tmp_path / "drive",
+                          task_attempt=None)
+    for task, room, active in (("rootA", _room(), True), ("rootB", _room("held"), False), ("rootC", _room(), True),
+                               ("rootD", _room("held"), True), ("rootE", _room(), True)):
+        plan = _plan(room)
+        plan.core = SimpleNamespace(memory_view=SimpleNamespace(active=active))
+        loop._note_low_start(ctx, plan, "max" if room["cause"] == "held" else "low", task, None)
+    assert [event["delivery_id"] for _root, event in sent] == ["low_start:rootA:1", "low_start:rootE:1"]
+
+
 def test_only_a_start_with_the_opening_work_room_that_holds_max_closes_the_period(tmp_path, sent):
     """Opus RV1 F2: a root keeps two eighths of its window for work, a chat turn or wake one. Memory in the band
     between lets a turn hold Max where a root cannot; that proves no room for the next root, so the period stays open

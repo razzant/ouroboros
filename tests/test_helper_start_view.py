@@ -173,6 +173,23 @@ def no_model_client(monkeypatch):
         LLMClient()
 
 
+@pytest.mark.parametrize("path", ["BIBLE.md", "prompts/SYSTEM.md"])
+@pytest.mark.parametrize("state", ["missing", "blank", "not text"])
+def test_a_governing_text_that_was_not_loaded_is_said_in_its_place_and_in_a_helpers_list(tmp_path, path, state):
+    env, memory, _rooms = world(tmp_path)
+    child = _schedule(_root(env, memory, "bound", 1, ASKED), "Count shelf one")
+    first, _b, third, _cap = _start(env, child)
+    said = {"BIBLE.md": "## BIBLE.md\n\nI could not load BIBLE.md, my constitution, at this start",
+            "prompts/SYSTEM.md": "Your base prompt could not be loaded."}[path]
+    assert said not in first and "Loaded above: the Constitution and system prompt, " in third
+    text = env.repo_path(path)
+    text.unlink() if state == "missing" else text.write_bytes(b" \n" if state == "blank" else b"\xff\xfe")
+    first, _b, third, _cap = _start(env, child)
+    assert said in first
+    assert "Not loaded: the Constitution or the system prompt, as its place above says" in third
+    assert "the Constitution and system prompt" not in third
+
+
 @pytest.mark.parametrize("failure,reason", [
     ({"kind": "import_pending", "reason": "legacy_memory_lock_busy"}, "legacy_memory_lock_busy"),
     ({"kind": "import_refused", "reason": "invalid"}, "invalid"),

@@ -19,6 +19,7 @@ import pytest
 from ouroboros import chat_chain
 from ouroboros import memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
+from ouroboros.store import StoreBusy
 from tests import _memory_inventory_shared as shared
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -286,6 +287,67 @@ def test_a_journal_that_fails_while_the_story_is_read_still_leaves_a_view(tmp_pa
     monkeypatch.undo()
     healthy = mv.capture_memory_view(tmp_path, MAIN_TASK, mv.ROLE_DEFAULTS["integrator"])
     assert healthy.active and mv.render_story(healthy).startswith("## My story\n")
+
+
+def _busy(*_a, **_k):
+    raise StoreBusy("another writer holds it")
+
+
+@pytest.mark.parametrize("where", ["a row's body", "the whole store"])
+def test_a_dialogue_that_cannot_be_read_takes_the_conversations_and_nothing_my_journal_gave(tmp_path, monkeypatch, where):
+    """A dialogue store that fails after my journal answered: my marks, the story if it was read, what waits in my journal
+    and its position stay, each reader is told the gap, and the view is not ``active``: nothing follows from what it lacks."""
+    from ouroboros import dialogue_store
+    from ouroboros.context_view_facts import registry_fact
+    from tests.test_mark_anchors import ctx_for, mark
+
+    shared.world(tmp_path)
+    assert mark(ctx_for(tmp_path), "KEEP_THIS: read the diff before editing.", {"tool": "edit_text"})["ok"]
+    child = {"id": "kid00001", "chat_id": 1, "delegation_role": "subagent", "parent_task_id": "turn0001"}
+    spec, helper = mv.view_spec_for_task(MAIN_TASK, tmp_path), mv.view_spec_for_task(child, tmp_path)
+    whole = mv.capture_memory_view(tmp_path, MAIN_TASK, spec)
+    assert whole.active and whole.story and whole.conversations and registry_fact(whole) == ""
+    assert "not be read at this start" not in mv.working_sources_line(helper, mv.capture_memory_view(tmp_path, child, helper))
+    if where == "a row's body":
+        monkeypatch.setattr(chat_chain, "rows_by_address", _busy)
+        monkeypatch.setattr(chat_chain, "read_by_address", _busy)
+    else:
+        monkeypatch.setattr(dialogue_store, "transaction", _busy)
+    short = mv.capture_memory_view(tmp_path, MAIN_TASK, spec)
+
+    assert not short.active and short.store_status["state"] == "dialogue_unreadable"
+    assert short.chronicle_sequence == whole.chronicle_sequence and short.marks == whole.marks
+    assert set(whole.waiting) - set(short.waiting) == {"conversations"}  # not counted: never a zero
+    room, story = mv.render_room(short), mv.render_story(short)
+    assert "KEEP_THIS" in room and "activated" not in room and "## Other conversations" not in room
+    assert "## This room (Main [chat_id=1])\n\nOpen conversation unavailable now (StoreBusy: another writer holds it)" in room
+    assert "what waits is unknown here, not absent" in registry_fact(short)
+    if where == "a row's body":
+        assert short.story == whole.story and story == mv.render_story(whole)
+    else:  # the story's own first read met it
+        assert story.startswith("## My story — unavailable now (StoreBusy") and mv.LEGACY_FILE not in story
+    assert mv.snapshot_from_json(mv.snapshot_json(short)) == short
+    line = mv.working_sources_line(helper, mv.capture_memory_view(tmp_path, child, helper))
+    loaded, missing = line.split("Not loaded: ")
+    assert "the memory marks of that room" in loaded and "the page of your parent's room" not in loaded
+    assert "(it could not be read at this start: StoreBusy: another writer holds it)" in missing
+
+
+@pytest.mark.parametrize("seam", ["the works", "their focus"])
+def test_works_that_cannot_be_listed_leave_my_conversations_and_are_named(tmp_path, monkeypatch, seam):
+    from ouroboros import memory_view_conversations, task_store
+    from ouroboros.context_view_facts import registry_fact
+
+    shared.world(tmp_path)
+    spec = mv.view_spec_for_task(MAIN_TASK, tmp_path)
+    whole = mv.capture_memory_view(tmp_path, MAIN_TASK, spec)
+    monkeypatch.setattr(*((task_store, "task_facts") if seam == "the works" else
+                          (memory_view_conversations, "_running_focus")), _busy)
+    short = mv.capture_memory_view(tmp_path, MAIN_TASK, spec)
+    assert short.active and short.store_status["running_works"] == "StoreBusy" and "running_works" not in whole.store_status
+    assert short.story == whole.story and [group["key"] for group in short.conversations] == [
+        group["key"] for group in whole.conversations]
+    assert "which works run now could not be read whole (StoreBusy)" in registry_fact(short)
 
 
 def test_the_answer_path_takes_no_model_client_and_runs_no_paid_memory_upkeep():

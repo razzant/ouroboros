@@ -126,12 +126,6 @@ def packet_head_material(layer: str) -> list:
     return [triad_stable_head(layer, "⟨BIBLE.md⟩"), triad_stable_head(layer, ""), TRIAD_USER_TURN]
 
 
-def _constitution() -> str:
-    """BIBLE.md as a body row carries it; "" when it could not be loaded or is blank."""
-    text = _rev().load_governance_doc(_rev()._REPO_ROOT, "BIBLE.md", on_missing="silent")
-    return text if text.strip() else ""
-
-
 def triad_api_messages(prompt: str, stable_prefix_len: int, content: str,
                        *, layer: str = "body") -> tuple:
     """The exact api-row message pair of a triad panel, and the BIBLE text it
@@ -146,7 +140,7 @@ def triad_api_messages(prompt: str, stable_prefix_len: int, content: str,
     """
     bible_text = ""
     if layer == "body":
-        bible_text = _constitution()
+        bible_text = _rev().load_governance_doc(_rev()._REPO_ROOT, "BIBLE.md", on_missing="silent")
         if not bible_text:
             log.warning("Proceeding without BIBLE.md — constitutional compliance cannot be guaranteed")
     stable_head = triad_stable_head(layer, bible_text)
@@ -423,7 +417,8 @@ async def _multi_model_review_async(content: str, prompt: str,
     else:
         messages = []
         # The core layer carries no constitution on any delivery (review_body_fact.layer_for).
-        bible_text = "" if layer != "body" else _constitution()
+        bible_text = "" if layer != "body" else _rev().load_governance_doc(
+            _rev()._REPO_ROOT, "BIBLE.md", on_missing="silent")
 
     # One round, one wave: each row sends its own request, so a fan-out without a paid-cycle
     # key names its round here (review_records.resolve_review_wave); attribution only.
