@@ -169,7 +169,7 @@ def record_process(
 
         measured = _fingerprint_birth(entry, at_spawn=True) if singleton else None
         entry["kernel_birth"] = measured or process_kernel_birth(pid) or ""
-    if not append_jsonl(ledger_path(drive_root), entry):
+    if not append_jsonl(ledger_path(drive_root), entry, ensure_record_boundary=True):
         raise OSError("process custody record could not be written")
     from ouroboros.owned_shutdown import record_ledgered_process
 

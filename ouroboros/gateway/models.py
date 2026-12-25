@@ -28,7 +28,7 @@ from ouroboros.gateway._helpers import json_error, json_exception, request_json_
 from ouroboros.observability import redact_projection
 from ouroboros.openrouter_attribution import is_public_openrouter_api, normalized_openrouter_api_base
 from ouroboros.provider_connections import (
-    connection_configured, connection_display, connection_routes, connection_rows, direct_provider_defaults, find_row,
+    compatible_addresses, connection_configured, connection_display, connection_routes, connection_rows, direct_provider_defaults, find_row,
     seed_new_api_surfaces,
 )
 from ouroboros.provider_models import (
@@ -1192,8 +1192,9 @@ def _run_provider_test_with_settings(provider_id: str, settings: dict, connectio
             }
         else:
             result = LLMClient().probe_provider_readiness(model, settings=settings)
-    except Exception as exc:
-        result = controlled_probe_error(exc)
+    except Exception as exc:  # before a send: its list of models did not open
+        address = dict(compatible_addresses(settings)).get(connection_id(provider_id, connection))
+        result = controlled_probe_error(exc, {"base_url": address})
     duration_ms = int((time.perf_counter() - started) * 1000)
     _provider_test_log(provider_id, model, result, duration_ms)
     public = {"ok": bool(result.get("ok"))}
