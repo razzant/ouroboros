@@ -145,9 +145,10 @@ def observe_run(root, entry, detail: dict) -> bool | None:
         source = _retain(root, fresh, detail, "terminal")
         if source.get("sha256") == fresh.terminal_source.get("sha256"):
             return False  # Retained revisions are immutable; changed source earns new bytes.
-        if fresh.review_owned and fresh.terminal_source and state == "succeeded":
-            # A final saved unstamped is proved only by the terminal it was read from: another completion never
-            # replaces that one (a source that does not read now raises), while a lost one still yields.
+        if (fresh.review_owned and fresh.terminal_source and state == "succeeded"
+                and fresh.request_event.get("surface") != "plan_review"):
+            # A Plan takes its engine's latest reply. A verdict's unstamped final needs the terminal it came from:
+            # another completion must not replace that witness. A temporarily unreadable source raises; a lost one yields.
             from ouroboros.delegate_output import kept_terminal_identity, terminal_answer_identity
             if kept_terminal_identity(root, fresh.run_id, "") not in ("", terminal_answer_identity(detail, fresh.run_id)):
                 return False
