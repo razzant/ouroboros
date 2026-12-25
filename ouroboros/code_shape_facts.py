@@ -474,14 +474,13 @@ def ownership_note(shown: Iterable[str], changed: Iterable[str], manifest: Optio
     return "\n".join([*head, *rows])
 
 
-MODULE_DIRECTORY = "docs/architecture/01-module-directory.md"  # its further parts: 01-module-directory-<part>.md
+MODULE_DIRECTORY = "docs/architecture/01-module-directory.md"  # the first of its files; every file's name ends as this one's
 RUNTIME_PACKAGES = ("ouroboros/", "supervisor/")
 
 
 def directory_parts(paths: Iterable[str]) -> list[str]:
-    """The files of the hand-kept module directory among ``paths``: chapter 1.1 is told in several files."""
-    stem = MODULE_DIRECTORY.removesuffix(".md")
-    return sorted(path for path in set(paths) if path == MODULE_DIRECTORY or path.startswith(f"{stem}-") and path.endswith(".md"))
+    """The files of the hand-kept module directory among ``paths``: it is told in several, one a group of domains."""
+    return sorted(path for path in set(paths) if path.startswith("docs/architecture/") and path.endswith("-module-directory.md"))
 
 
 def runtime_module(path: str) -> bool:

@@ -699,9 +699,9 @@ def test_a_change_that_adds_a_runtime_module_says_whether_the_module_directory_i
     _write(repo, directory, 1, "# 1.1 Module Directory\n\nRows.\n- fresh.py: a new row.\n")
     assert line.format("ouroboros/fresh.py, supervisor/also.py", "in this change") in diff_pulse(repo)
     # The directory is told in several files: a row in any of them is the directory in the change, named by its file.
-    mind = "docs/architecture/01-module-directory-mind.md"
+    mind = "docs/architecture/01-2-mind-module-directory.md"
     _git(repo, "checkout", "-q", "--", directory)
-    _write(repo, mind, 1, "# 1.1 Module Directory: Mind\n\nRows.\n- fresh.py: a new row.\n")
+    _write(repo, mind, 1, "# 1.2 Module Directory: Mind\n\nRows.\n- fresh.py: a new row.\n")
     _git(repo, "add", "-N", mind)
     assert line.format("ouroboros/fresh.py, supervisor/also.py", "in this change").replace(directory, mind) in diff_pulse(repo)
     _git(repo, "rm", "-q", "--cached", mind)
