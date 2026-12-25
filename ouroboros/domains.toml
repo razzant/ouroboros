@@ -805,6 +805,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/tool_call_log.py" = "D01"
 "ouroboros/late_tool_results.py" = "D01"
 "ouroboros/loop_transport.py" = "D01"
+"ouroboros/reply_wait.py" = "D01"  # what the chat that asked hears of a wait for the model, outage or access
 "ouroboros/main_context_authority.py" = "D03"
 "ouroboros/marketplace/__init__.py" = "D14"
 "ouroboros/marketplace/adapter.py" = "D14"
