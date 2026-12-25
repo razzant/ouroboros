@@ -797,9 +797,9 @@ def _directory_direct_artifacts(
 
     # A registration names a top-level store file and carries its own facts: a nested file (an earlier capture's
     # version, held copies or evidence) is never an output, so no capture is hashed or looked up again here. A list that
-    # cannot be read fails this capture: it does not say that the task registered nothing.
+    # cannot be read, or is damaged, fails this capture: it does not say that the task registered nothing.
     drive, task_id = Path(drive_root), str(task["id"])
-    listed = read_json_strict(task_artifact_dir_path(drive, task_id, create=False) / _ARTIFACT_MANIFEST, anew=True) or {}
+    listed = read_json_strict(task_artifact_dir_path(drive, task_id, create=False) / _ARTIFACT_MANIFEST) or {}
     registered = listed.get("artifacts") if isinstance(listed.get("artifacts"), dict) else {}
     records = merge_artifact_records(existing.get("artifacts") or [], [
         registered.get(item["name"]) or item

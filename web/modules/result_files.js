@@ -185,8 +185,8 @@ function earlierFilesHtml(files) {
 const LEFT_OUT_REASONS = new Map([
     ['dotenv secret', 'may hold passwords or keys'],
     ['private key material (PEM private-key header)', 'holds a private key'],
-    ['junk artifact', 'a temporary or system file'],
-    ['incidental lockfile: no matching changed manifest found', 'a lock file whose own project file did not change'],
+    ['junk artifact', 'named like a temporary or system file'],
+    ['incidental lockfile: no matching changed manifest found', 'a lock file, and no change of its project file was found'],
     ['a folder with a Git repository of its own: no patch carries it', 'a folder with a Git repository of its own'],
     ['a link to a folder: this patch does not carry it', 'a link to a folder'],
 ]);
