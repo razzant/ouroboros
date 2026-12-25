@@ -122,8 +122,7 @@ def units_since_note(messages: Sequence[Dict[str, Any]], observation: Any, *, us
 
 def _exchange_unit(messages, start, end):
     """The exchange from call row ``start`` to ``end`` as a unit (``context_units`` builds the same one when the mind
-    may fold it); an image without a textual descriptor or embedded image data keeps the address without a source
-    projection."""
+    may fold it); an image without a textual descriptor keeps the address without a source projection."""
     from ouroboros import context_compaction as compaction
     from ouroboros.context_budget import _AtomicUnit
 

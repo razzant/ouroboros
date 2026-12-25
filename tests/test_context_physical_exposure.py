@@ -24,7 +24,7 @@ def source(call_id="read", text="exact evidence " * 500):
 def test_complete_source_survives_real_transport_syntax(dialect):
     from ouroboros.llm import LLMClient
 
-    canonical = source()
+    canonical = source(text='<img src="data:image/png;base64,iVBORw0KGgo="> ' * 500)  # a page that embeds one is text
     client = LLMClient.__new__(LLMClient)
     if dialect == "custom":
         from ouroboros.openai_chat_custom import project_function_tools_to_openai_custom, project_messages_for_openai_custom
