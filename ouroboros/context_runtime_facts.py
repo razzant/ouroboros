@@ -301,7 +301,7 @@ def _context_clock_note(task: Dict[str, Any]) -> str:
         return ("context_captured_at is when this context was built; it does not advance "
                 "during this run.")
     return ("context_captured_at is when this context was built, not the current time. "
-            "Each of your model requests ends with a host clock line sampled for that request.")
+            "Each request ends with a host clock line.")
 
 
 def snapshot_labelled(section: str, captured_at: str) -> str:

@@ -189,6 +189,33 @@ def test_a_plain_skill_review_repeat_after_an_empty_answer_asks_the_reviewer_aga
         assert (outcome.total_tokens, outcome.total_usd) == (tokens, usd)
 
 
+def test_a_critical_finding_in_a_broken_list_is_asked_about_again_not_passed_over(skill, monkeypatch):
+    """Two reviewers found nothing; the third objected, but one bare quote broke its list. The skill used to come out
+    clean and runnable. Now no verdict forms, its author reads the objection, and the same call asks the panel again."""
+    from ouroboros.review_ledger import NOT_PERFORMED_PHRASES
+    from ouroboros.skill_review_output import render_skill_review_block
+
+    models = ("openai/gpt-5.6-sol", "anthropic/claude-opus-5", "google/gemini-3.6-flash")
+    set_review_pool(monkeypatch, pool_roster(*(pool_seat(f"t{n}", model, effort="high") for n, model in enumerate(models, 1))))
+    broken = ('[{"item": "no_repo_mutation", "verdict": "FAIL", "severity": "critical", "reason": "scripts/hello.py commits to the '
+              'repository"}, {"item": "bug_hunting", "verdict": "FAIL", "severity": "advisory", "reason": "the name "x" is reused"}]')
+    replies = {model: [CLEAN, CLEAN] for model in models} | {models[2]: [broken, CLEAN]}
+    lock = threading.Lock()
+
+    def answer(kwargs):
+        with lock:
+            return replies[kwargs["model"]].pop(0)
+
+    first = skill.review(answer)
+    assert (first.status, _aggregate(first.record_id, skill.drive)) == ("pending", "NOT_PERFORMED")
+    assert NOT_PERFORMED_PHRASES["critical_not_counted"] in first.error
+    [objection] = first.findings  # on the skill's page and before its author, said not to be counted
+    assert objection["severity"] == "advisory" and "critical FAIL said: scripts/hello.py commits to the repository" in objection["reason"]
+    assert "commits to the repository" in render_skill_review_block(first, ledger=skill.drive), "beside the reviewer's whole words"
+    again = skill.review()
+    assert again.status == "clean" and again.record_id != first.record_id and len(skill.reviewer.sends) == 6
+
+
 def test_skill_continuation_checks_its_custody_key_after_billing_ids_split(tmp_path, monkeypatch):
     from ouroboros import review_state_custody as custody
 

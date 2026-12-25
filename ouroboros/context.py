@@ -323,7 +323,7 @@ def _attachment_media_block(entry: Dict[str, Any], artifact_dir: pathlib.Path, t
         return {"type": "text", "text": f"[attachment: {label}] Original unavailable: {exc}. artifact_store/{relpath}."}
 
 
-def _scheduled_tasks_digest(env: Any, task: Optional[Dict[str, Any]] = None, *, limit: int = 8) -> Optional[Dict[str, Any]]:
+def _scheduled_tasks_digest(env: Any, task: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """The schedule digest; a Presence caller's (the tool's own caller rule) holds only its own follow-ups (#1589)."""
     from datetime import datetime, timezone
     from ouroboros.dialogue_provenance import presence_task_binding
@@ -334,7 +334,7 @@ def _scheduled_tasks_digest(env: Any, task: Optional[Dict[str, Any]] = None, *, 
         return data
     binding = presence_task_binding(task or {})
     return digest((data if binding is None else presence_promise_store(data, binding))["tasks"],
-                  datetime.now(timezone.utc), limit=limit)
+                  datetime.now(timezone.utc))
 
 
 _OWNER_CLIENT_NOTE = (
@@ -813,8 +813,7 @@ def build_memory_sections(memory: Memory, partition: str = "all", *, include_scr
     if include_volatile and include_scratchpad:
         source, scratchpad_body = _scratchpad_for_context(memory, ctx, read_only=read_only)
         _warn_if_over_budget("scratchpad", scratchpad_body)  # a log line only: the section is never cut
-        sections.append(HostSection("scratchpad", f"## Scratchpad (from `{source}` — already loaded; do not re-read via "
-                        "read_file(root='runtime_data', path='memory/scratchpad.md'))\n\n" + scratchpad_body))
+        sections.append(HostSection("scratchpad", f"## Scratchpad (from `{source}`, already loaded)\n\n" + scratchpad_body))
 
     if include_stable:
         identity_raw = memory.identity_path().read_bytes().decode("utf-8") if read_only else memory.load_identity()

@@ -295,9 +295,17 @@ def checked_start(root, task_id, iid, submit, *, first=False, claimed=False, his
     return CheckedSubmission(submit, partial(_admit_start, root, task_id, iid), defer_review_arm=defer_review_arm)
 
 
-def close_unsent_start(root, member, iid, reason):
-    """A fresh sender stopped before handoff must close its claim before retiring its resources."""
-    return _close_start(root, member, iid, "START_UNSENT", {"reason": reason, "definite": True})
+def close_unsent_start(root, member, iid, reason, proof=None):
+    """A fresh sender whose request never left (stopped before its handoff, or its connection never made: ``proof``,
+    ``unsent_proof``) must close its claim before retiring its resources."""
+    return _close_start(root, member, iid, "START_UNSENT", {"reason": reason, "definite": True, **(proof or {})})
+
+
+def unsent_proof(exc):
+    """The typed proof that this start's own create never left (``claudexor_observation.tag_unsent_create``), as the
+    fact its closing row keeps; ``{}`` when the failure carries none."""
+    proof = getattr(exc, "unsent_proof", None)
+    return {"unsent_proof": dict(proof)} if proof else {}
 
 
 def close_sent_refusal(root, member, iid, reason, history=None):

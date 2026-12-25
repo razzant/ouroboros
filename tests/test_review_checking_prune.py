@@ -1258,25 +1258,30 @@ def test_the_start_that_could_still_bind_a_run_is_recorded_under_the_copys_own_t
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
 
 
-@pytest.mark.parametrize("fate", ["accepted", "unknown", "task_lives", "review_runs_on"])
+@pytest.mark.parametrize("fate", ["accepted", "sealed", "unknown", "task_lives", "review_runs_on"])
 def test_an_ended_reviews_copy_follows_what_became_of_its_lost_start(tmp_path, monkeypatch, fate):
     """The server's pass over real custody (#5843). The engine is asked about a start that lost its answer once its task
     and every review operation of it are over. An accepted run is bound, the sweep settles it, and its copy goes, saved.
-    What the engine does not know keeps the copy whatever its age, counted apart with the oldest such start's date."""
+    What the engine does not know it is made to refuse, and the copy goes in that very pass, on the save an ended
+    task's copy gets. An engine that cannot (it keeps no claims) leaves the copy whatever its age, counted apart with the
+    oldest such start's date."""
     from ouroboros import delegate_custody as custody
     from ouroboros import delegate_custody_reconcile as reconcile
     from tests._delegated_transport_shared import Engine
     from tests.test_review_checkout_retirement import _alive_controller
 
+    from tests.test_delegate_engine_claims import ClaimEngine
+
     root, area, operation = _kept_copy(tmp_path)
-    engine, request = Engine(tmp_path), {"prompt": "review", "mode": "ask", "access": "readonly"}
+    engine = (ClaimEngine if fate == "sealed" else Engine)(tmp_path)
+    request = {"prompt": "review", "mode": "ask", "access": "readonly"}
     monkeypatch.setattr(reconcile, "attach_only_gateway", engine.gateway)
     for token, asked_by in (("inv-1", operation), ("inv-2", "op-another")):
         assert custody.record_start_requested(
             root, run_id="", task_id=TASK, invocation_id=token, idempotency_key=token, operation_id=asked_by,
             request=request, execution_root=str(area), surface="plan_review", slot_id="seat", route="some-route",
             source="review_substrate", handshake_store_id=engine.store, store_identity_unproven=True)
-        if fate != "unknown":
+        if fate not in ("sealed", "unknown"):
             engine.accept(token, request, state="succeeded")
     running = {"review_operations": {"op": {"state": "dispatched", "controller": _alive_controller()}}}
     seed_result(root, TASK, {"status": "completed", **(running if fate == "review_runs_on" else {})})
@@ -1286,6 +1291,11 @@ def test_an_ended_reviews_copy_follows_what_became_of_its_lost_start(tmp_path, m
         return rp.prune_in_turns(root, lambda: live, 600, now=time.time() + LATER)
 
     first, asked = server_pass(), len(engine.lookups)
+    if fate == "sealed":
+        assert (first["released"], first["errors"], first["holds"], engine.creates) == (1, [], [], []) and not area.exists()
+        receipt = rc._receipt(root, TASK, operation)
+        assert receipt["auto_captured"] is True and custody.pending_invocations(root) == []
+        return
     assert (first["released"], first["errors"], engine.creates) == (0, [], []) and (area / "note.txt").is_file()
     custody.reconcile_orphaned_runs(root, set(), gateway_factory=engine.gateway)  # the custody pass's part
     second = server_pass()

@@ -351,6 +351,21 @@ def tag_pre_admission_continuation_rejection(
     )
 
 
+def tag_unsent_create(gateway: Any, error: Any, invocation_id: str) -> None:
+    """Mark ``error`` as ``unsent``, with its typed proof, when the connection for this invocation's own create (a
+    run's, or a turn's in the thread made before it) was never made, so no byte of the request left this computer.
+
+    A status, a Problem, a failure after the connection or one that is not this request's direct cause leaves the
+    outcome unknown. A gateway that stages a workspace proves its own phases (``remote_deadline.note_unsent``)."""
+    from ouroboros.transport_custody import connect_phase_failure
+
+    if (not invocation_id or getattr(gateway, "stages_workspace", False)
+            or error.status_code or getattr(error, "problem", None) is not None
+            or not (failure := connect_phase_failure(error))):
+        return
+    error.unsent, error.unsent_proof = True, {"transport": failure}
+
+
 class ClaudexorObservationGateway:
     """The compact attention wait and the noncreating start lookup, as the owned HTTP client speaks them
     (mixed into the gateway)."""

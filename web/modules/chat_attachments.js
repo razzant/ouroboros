@@ -505,7 +505,7 @@ export function resayUnconfirmedSends(feed, retained) {
  * destroying it. Nothing here resends by itself or deletes an upload: those stay on the host.
  */
 export function createUnconfirmedSends({ send, root, onDomWrite, showToast, compose = null, storage = null, storageKey = '',
-    release = null, onGivenUp = () => {} }) {
+    release = null, onGivenUp = () => {}, onSentAgain = () => {} }) {
     const frames = new Map();  // id -> { frame, reply, views, ts, restored, queued, deliveryUnknown }
     const bubbleOf = id => {
         const frame = frames.get(id)?.frame;
@@ -612,6 +612,7 @@ export function createUnconfirmedSends({ send, root, onDomWrite, showToast, comp
         }
         // The doubt waits for the next fact; a pending saved row keeps its note, without actions.
         if (note) onDomWrite(() => (note.dataset.ingressUnconfirmed !== undefined ? note.remove() : clearActions(note, bubbleOf(id)), true));
+        onSentAgain(id);
     }
 
     // Without its actions a pending saved note is the quiet tick again (placeIngressNote).

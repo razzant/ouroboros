@@ -567,18 +567,17 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
         # the kind, its record and what a further call costs; a cause nobody recorded is not guessed here.
         counted = "Only a PASS/FAIL answer counts; a seat that failed left its error in the attempt"
         reason_map = {
+            **{code: f"Review NOT_PERFORMED: {said}. {counted}." for code, said in NOT_PERFORMED_PHRASES.items()},
             "no_advisory": "Held by the retired advisory gate (history); commits no longer wait for a preflight.",
             "pool_empty": ("Review NOT_PERFORMED (history): no row was marked Reviewer; an empty review pool "
                            "now reviews on the Main model alone."),
             "coupling_not_performed": (
                 f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['coupling_not_performed']}. {counted}. The question "
                 "goes only to a seat that reads the work itself, never to a packet row (Settings → Agents)."),
-            "change_unanswered": f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['change_unanswered']}. {counted}.",
             "no_counted_reviewers": f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['no_counted_reviewers']}.",
             "review_late_result_pending": (
                 f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['review_late_result_pending']}; no verdict is counted yet. "
                 "The pending result settles into the ledger when it lands."),
-            "result_unanswered": f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['result_unanswered']}. {counted}.",
             "skill_unanswered": (f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['skill_unanswered']}. {counted}. "
                                  "That review left the skill pending."),
             "critical_findings": ("Reviewers found critical issues: critical_findings counts them, include_raw=true adds each "

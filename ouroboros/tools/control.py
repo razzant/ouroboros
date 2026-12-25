@@ -120,11 +120,13 @@ _OWNER_WORDS_PARAM = (
     "a confirmed account). A verified order starts their work; a mere permission goes in call_tool's owner_evidence. "
     "Uncited, work from a place turn or a wake is my own; in Main it is my human's.")
 _START_TASK_DESCRIPTION = (
-    "Start separate independent work with its own task id, card, title and objective. This request's work already exists: "
+    "Start separate independent work with its own task id and card. This request's work already exists: "
     "move_to_project places it, with the same id. Memory of past work is not evidence that an artifact still exists; one "
     "cheap probe (list_skills, list_files) shows it. The work starts in this room, in the one that project_id names (from "
     "list_projects), or by project_name in the active room that was made under that name and still has it, else in a new one. "
     "A room that was renamed, converted or made otherwise needs its id: its title as project_name would make a second room. "
+    "A room this start creates begins on the model I name too, unless model_scope='work'; 'new_room' says the words I cite are "
+    "about that room, which keeps it as my human's choice. A room that exists keeps its own. "
     "From a Presence conversation or work acting for a place, destination is required; elsewhere it is omitted."
 )
 
@@ -147,8 +149,8 @@ _MESSAGE_DESTINATION_DESCRIPTION = (
 
 
 _ROOT_EFFORT_PARAM = {"type": "string", "enum": list(EFFORT_SCALE), "description": (
-    "Optional: the reasoning effort the NEW task starts on; applied in Cyber Pro only — otherwise the "
-    "task starts at my human's recommended level and the result says so. Omit for that level.")}
+    "Cyber Pro only: the effort the new task starts on. Elsewhere it gets my human's recommended level and the result says so; "
+    "omit for that level.")}
 _START_CHOICE_PARAMS = {
     "reasoning_effort": _ROOT_EFFORT_PARAM,
     "destination": {"type": "string", "enum": ["place", "owner"], "description": (
@@ -462,7 +464,7 @@ def get_tools() -> List[ToolEntry]:
                     "project_name": {"type": "string", "description": "The name of a new room, or the one an active room was made under.", "default": ""},
                     "expected_output": {"type": "string", "description": "What done looks like.", "default": ""},
                     "project_id": {"type": "string", "description": "Exact id from list_projects.", "default": ""},
-                    "claim_note": {"type": "object", "description": "Only for a room that project_name creates: one active global note this work starts with. The start records the room in that note's claims for me before the work begins.", "required": ["topic", "expected_revision"], "properties": {
+                    "claim_note": {"type": "object", "description": "Only for a room project_name creates: one active global note this work starts with, the room already in its claims for me.", "required": ["topic", "expected_revision"], "properties": {
                         "topic": {"type": "string"}, "expected_revision": {"type": "string", "description": "From knowledge_read."}}},
                     "workspace_root": {"type": "string", "description": "The work's folder by absolute path: an ordinary folder or, for work that uses Git, a worktree root, outside Ouroboros's own repo and data. Omitted: the room's folder or, in Main, Ouroboros's own repo.", "default": ""},
                     "workspace": {"type": "string", "description": "'none': the work goes without the room's folder. Otherwise empty.", "default": ""},
@@ -474,12 +476,12 @@ def get_tools() -> List[ToolEntry]:
                         "becomes the folder of the Project and of this work, even where No folder was recorded."
                     ), "default": ""},
                     **_START_CHOICE_PARAMS,
-                    "model": {"type": "string", "description": "A model for this work; a room that exists keeps its own. With my human's words or press cited in owner_words it is their choice for the work. Uncited it is mine, which only Cyber Pro allows, and never over a model or routing rules my human chose where the work starts. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
+                    "model": {"type": "string", "description": "A model for this work. With my human's words or press cited in owner_words it is their choice for the work. Uncited it is mine, which only Cyber Pro allows, and never over a model or routing rules my human chose where the work starts. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
                     # No enum: '' is as good as none here, and Gemini refuses a whole catalogue over an empty enum member.
                     "model_scope": {"type": "string", "default": "", "description": (
-                        "With model, for a room this start creates. '' (default): the room begins on it too, but not as my human's "
-                        "choice, even when I cite them. 'work': it stays with this work. 'new_room': the words I cite are about that "
-                        "room, which keeps it as their choice. Where I may not set a room's model, each keeps it to this work.")},
+                        "With model, for a room this start creates. '' (default): the room begins on it, though not as my human's "
+                        "choice, even when I cite them. 'work', 'new_room': as the description says. Where I may not set a room's "
+                        "model, each keeps it to this work.")},
                     "model_as_typed": {"type": "boolean", "default": False, "description": "true: take the id as typed although the catalog has similar ones. This confirms my choice, not that the route exists."},
                     "owner_words": {"type": "string", "description": _OWNER_WORDS_PARAM, "default": ""},
                     "owner_source": {"type": "string", "default": "", "description": (

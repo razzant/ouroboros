@@ -911,7 +911,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     notes = (_notes_by_room(store) if integrating or spec.other_conversations else
              _notes_by_room(store, spec.room_id) if spec.room_id is not None else {})
     gaps, quiet, sealed, ordered_seals = {}, {}, {}, set()  # gaps by room: ``room_appearances.GAP_DETAILS``
-    waiting, projects, lost = {}, [], {}
+    by_room, waiting, projects, lost = {}, {}, [], {}
     if spec.other_conversations:  # running works and closure notices (``closed.delivery``) of my other conversations
         from ouroboros.projects_registry import list_projects
 
@@ -921,14 +921,14 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                                                       sealed_rooms=memory_inventory.conversation_seal_rooms(notes, projects))
     elif spec.room_id is not None:  # the room's facts are counted from its open rows whatever the view prints of them
         by_room = {spec.room_id: memory_inventory.open_room_rows(root, spec.room_id, gaps=gaps.setdefault(spec.room_id, set()))}
-    else:
-        by_room = {}
     grouped()  # widening is complete; the remaining readers can reuse accepted room answers
     # The authors of rows written before the lineage epoch, read at once for every room (not one task at a time).
     for source in (by_room, quiet):
         warm_lineage(lineage, ((meta, pos) for entries in source.values() for _address, meta, pos in entries))
+    from ouroboros.memory_sealing import held_finishes
     from ouroboros.memory_view_work import bind, gists
-    summaries, proofs = gists(by_room, chat_chain.format_address, quiet, sealed)
+    held = held_finishes(root, by_room) if spec.room_lanes or spec.other_conversations else {}
+    summaries, proofs = gists(held, chat_chain.format_address, by_room, quiet, sealed)
     room = (_capture_room(store, root, spec, label, by_room.get(spec.room_id, []), notes, lineage, story, gaps, summaries=summaries)
             if spec.room_id is not None else None)
     marks = store.active_marks(None) if spec.marks != "none" or integrating else None

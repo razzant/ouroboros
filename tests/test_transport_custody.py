@@ -48,7 +48,8 @@ def test_implicit_fallback_context_cannot_release_a_read_timeout(data_root):
 
 
 def test_explicit_transport_cause_still_proves_pre_dispatch(data_root):
-    from ouroboros.transport_custody import is_pre_dispatch_transport_failure
+    """``connect_phase_failure`` names the error that kept one request from leaving: its direct cause alone."""
+    from ouroboros.transport_custody import connect_phase_failure, is_pre_dispatch_transport_failure
 
     try:
         raise httpx.ConnectError("socket refused")
@@ -57,6 +58,10 @@ def test_explicit_transport_cause_still_proves_pre_dispatch(data_root):
             raise RuntimeError("provider connection wrapper") from cause
         except RuntimeError as wrapper:
             assert is_pre_dispatch_transport_failure(wrapper)
+            assert connect_phase_failure(wrapper) == "ConnectError" and not connect_phase_failure(cause)
+            outer = RuntimeError("a later leg")
+            outer.__cause__ = wrapper
+            assert is_pre_dispatch_transport_failure(outer) and not connect_phase_failure(outer)
 
 
 def test_requests_new_connection_error_proves_pre_dispatch(data_root):
