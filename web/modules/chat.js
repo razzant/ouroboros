@@ -317,7 +317,7 @@ export function createChatInstance({
     const unconfirmed = createUnconfirmedSends({ send: (frame, options) => ws.send(frame, options),
         root: () => messagesDiv, onDomWrite: withStableViewport, showToast, compose: (...args) => composer?.prepareNewMessage(...args),
         onGivenUp: (id) => { composer?.releaseNewWork(id); if (pendingSubmissions.delete(id)) syncChatStatus(); },
-        onSentAgain: () => syncChatStatus(),  // its doubt is gone: a send still pending stands for his words again
+        onSentAgain: () => syncChatStatus(),
         // Remove expired copies and their keys so a later delivery can draw again.
         release: node => withStableViewport(() => (seenMessageKeys.delete(node.dataset.messageKey), releaseMessageNode(node), true),
             { excludeAnchorNode: node }),
@@ -3135,7 +3135,7 @@ export function createChatInstance({
 
         if (!own) return;
         if (routingSend(msg)) pendingSubmissions.delete(String(msg.client_message_id));
-        syncChatStatus();  // the receipt names the work that has his words, in a window that did not send them too
+        syncChatStatus();  // a receipt names the work that has his words
     });
 
     onWs('outbound_dropped', (msg) => {
