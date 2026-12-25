@@ -10,6 +10,7 @@ import contextlib
 import socket
 import sys
 import types
+import urllib.request
 from unittest.mock import patch
 
 import httpx
@@ -22,7 +23,7 @@ from ouroboros.config import (
     TCP_KEEPALIVE_PROBE_COUNT,
 )
 from ouroboros.llm import LLMClient
-from tests._proxies import PROCESSES, behind_a_proxy
+from tests._proxies import PROCESSES, behind_a_proxy, windows_settings
 
 
 def _target():
@@ -431,9 +432,39 @@ def test_env_proxies_detection_ignores_no_proxy_alone(monkeypatch):
         lambda: {"no": "localhost", "https": "http://127.0.0.1:3128"},
     )
     assert net_transport.env_proxies_configured() is True
-    # What Windows makes of a SOCKS-only setting: httpx cannot build a client for it, so nothing is asked through it.
-    monkeypatch.setattr("urllib.request.getproxies", lambda: {"http": "socks4://127.0.0.1:1080"})
-    assert net_transport.env_proxies_configured() is False
+
+
+@pytest.mark.parametrize(("server", "https", "http"), [
+    ("socks=127.0.0.1:1080", ("socks5h", 1080), ("socks5h", 1080)),
+    ("https=127.0.0.1:8080;socks=127.0.0.1:1080", ("http", 8080), ("socks5h", 1080)),
+    ("http=127.0.0.1:8080;https=127.0.0.1:8080;socks=127.0.0.1:1080", ("http", 8080), ("http", 8080)),
+    ("127.0.0.1:8080", ("http", 8080), ("http", 8080)),
+])
+def test_a_socks_proxy_of_windows_carries_every_client(monkeypatch, server, https, http):
+    """Python writes a SOCKS proxy of Windows' settings as ``socks4://``, which httpx cannot build a client for: with one
+    alone no list of models came, and beside a proxy for https alone every call to a model failed. Every client takes
+    it as SOCKS5 now: the SDK's, that of one call, a plain one such as the lists, GigaChat's library and MCP build."""
+    windows_settings(monkeypatch, server)
+    assert net_transport.configured_proxies() == {
+        scheme: "{}://127.0.0.1:{}".format(*way) for scheme, way in (("http", http), ("https", https))}
+    lists = httpx.AsyncClient(mounts=net_transport.LOOPBACK_MOUNTS)
+    main, (_sdk, one_call) = LLMClient._new_remote_client(_target()), net_transport.make_no_proxy_client(_target(), 5)
+    for client in (main._client, one_call, httpx.Client(), lists):
+        for url, way in (("https://openrouter.ai/api/v1", https), ("http://model.example/v1", http)):
+            proxy = client._transport_for_url(httpx.URL(url))._pool._proxy_url
+            assert (proxy.scheme.decode(), proxy.port) == way, (client, url)
+    here = lists._transport_for_url(httpx.URL("http://127.0.0.1:11434/v1"))._pool
+    assert getattr(here, "_proxy_url", None) is None  # a server on this computer is still asked directly
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Python reads this registry on Windows alone")
+def test_windows_own_reading_is_the_corrected_one(monkeypatch):
+    import winreg
+
+    settings = {"ProxyEnable": 1, "ProxyServer": "socks=127.0.0.1:1080"}
+    monkeypatch.setattr(winreg, "OpenKey", lambda *_: types.SimpleNamespace(Close=lambda: None))
+    monkeypatch.setattr(winreg, "QueryValueEx", lambda _key, name: (settings[name], 1))
+    assert urllib.request.getproxies_registry()["https"] == "socks5h://127.0.0.1:1080"
 
 
 def test_system_only_proxy_with_empty_env_disables_keepalive_client(monkeypatch):

@@ -34,11 +34,13 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import os
+import re
 import socket
 import stat
 import sys
 import threading
 import time
+import urllib.request
 from collections.abc import Mapping
 from typing import Any, Dict, Optional, Tuple
 
@@ -85,7 +87,6 @@ def load_extra_ca_file(extra, context=None, *, identity=None) -> bytes:
     ``cafile`` semantics. A bare revocation list loads but adds no certificate. Count in an unseeded context:
     a root already in the client's trust is also a valid file. This keeps ``TRUSTED CERTIFICATE`` auxiliary
     trust and permits comments and a UTF-8 BOM. The bytes come back as stored, a byte-order mark included."""
-    import re
     import ssl
 
     before = _ca_file_identity(extra) if identity is None else identity
@@ -466,8 +467,6 @@ def reaches_directly(target: Mapping[str, Any]) -> bool:
         return True
     if not url:
         return False
-    import urllib.request
-
     from httpx import URL
     from requests.utils import should_bypass_proxies
 
@@ -494,6 +493,19 @@ def sdk_http_client(target: Mapping[str, Any], *, follow_redirects: bool = True)
     return keepalive_http_client(follow_redirects=follow_redirects, target=target)
 
 
+def _read_socks_as_socks5(module: Any) -> None:
+    """A SOCKS proxy in Windows' settings is used as SOCKS5. The settings name no version, Python writes ``socks4://``
+    for it, and httpx, which asks Python for the proxies in every client it builds, ours and a library's, knows no
+    SOCKS4 and fails right there. The programs behind such a setting speak SOCKS5; the names are looked up by them."""
+    read = getattr(module, "getproxies_registry", None)  # Windows alone; asked anew for every client
+    if read is not None:
+        module.getproxies_registry = lambda: {
+            scheme: re.sub("^socks4a?://", "socks5h://", url) for scheme, url in read().items()}
+
+
+_read_socks_as_socks5(urllib.request)
+
+
 def configured_proxies() -> Dict[str, str]:
     """Every proxy httpx would honor, by scheme, as it is set now. A child forked on macOS reads the environment alone:
     asking the system kills it (``utils.transport_no_proxy``, the spawner's word).
@@ -507,14 +519,10 @@ def configured_proxies() -> Dict[str, str]:
     transport there would silently break the install's only working egress.
     A lone ``no``/NO_PROXY entry does not count.
     """
-    import urllib.request
-
     from ouroboros.utils import transport_no_proxy
 
     proxies = (urllib.request.getproxies_environment if transport_no_proxy() else urllib.request.getproxies)()
-    # Windows makes ``socks4://`` of a SOCKS-only setting; httpx knows no SOCKS4 and fails where a client is built.
-    return {scheme: url for scheme, url in proxies.items()
-            if scheme in ("http", "https", "all") and not str(url).lower().startswith("socks4")}
+    return {scheme: url for scheme, url in proxies.items() if scheme in ("http", "https", "all")}
 
 
 def env_proxies_configured() -> bool:
