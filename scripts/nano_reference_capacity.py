@@ -20,7 +20,7 @@ the knowledge index must yield to its outline; the same memory in an active mark
 BAND_MARGIN over its frame's M(W), inside the round's own lines that the start's exact count of its minimum view leaves
 out, whose send must move the work to its exact source (r12); and memory over M(W), a negative control refused for
 its size, by its numbers, or sent with its work moved to a source the lane reads back and its memory whole. Memory
-over a limit can make the Body Map yield; a control that then fits whole is priced again on the frame it ran with.
+over M(W) can make the Body Map yield to its short form; a control that then fits whole is priced again on that frame.
 A plan's counts are reported apart: a cold route's calibration (cold_count) and its refused minimum view's
 (rescue_count).
 It neither connects to a model nor qualifies any serving tokenizer or window; the report holds numbers and hashes,
@@ -979,11 +979,14 @@ def overflow_problems(row, problems):
     ``fit_problems``), or sent with its work moved to a source the lane read back, every memory part whole, (r13,
     Astra r12) its reply floor kept and (r15, Astra r14) its knowledge index on the wire as its view rendered it, whole
     or its outline, never cut; any other sent request is the lane's own failure, named (Astra, Grok, Opus, Neon r11).
-    ``fill_to_limit`` returns no control that fit whole beside a frame smaller than the one it was priced on."""
+    A control that fits whole because the frame yielded never comes here: ``fill_to_limit`` prices it again."""
     if row.get("refused") or (row.get("work_moved") and not row.get("memory_parts_missing") and not reply_problems(row)
                               and row.get("index_form") in ("whole", "outline")):
         return []
-    return [f"memory over M(W) {'was sent: ' + '; '.join(problems) if problems else 'fit'}; neither refused for its "
+    own = "not measured" if row.get("F") is None else row["M_measured"]
+    memory = row.get("memory_expected") if row.get("memory") is None else row["memory"]
+    return [f"the control's memory {memory} (target {row.get('target')}; M(W) of the frame it ran "
+            f"with {own}) {'was sent: ' + '; '.join(problems) if problems else 'fit whole'}; neither refused for its "
             f"size nor moved its work to a source with its memory whole, its index whole or outlined and its reply "
             f"floor kept, the lane cannot see an overflow"]
 
@@ -1085,16 +1088,23 @@ def second_problems(row):
     return errors + [f"the second start: {e}" for e in fit_problems(second)]
 
 
+def standing(row):
+    """What no pressure may shorten in a frame: SYSTEM.md and BIBLE.md, in tokens, and the tool schemas it carries."""
+    parts = row.get("governance_parts") or {}
+    return parts.get("system"), parts.get("bible"), row.get("tool_schemas")
+
+
 def fill_to_limit(counters, text, instruction, model, *, over=0, probe=None, probe_lines=60, sizes=mature_sizes,
                   part="identity"):
     """A profile at the limit: lines of ``part`` (identity, or the mark of ``marked_sizes``) whose outline-form
-    memory sits in MATURE_BAND under M_test = min(PROMISED_M, M(W) of the probe's frame: the Body Map yields under
-    pressure), or ``over`` above that M(W) for a negative control. One fitting probe prices the frame and the other
-    producers; ``part`` alone then grows by its own exact count; a probe that does not fit is the result.
+    memory sits in MATURE_BAND under M_test = min(PROMISED_M, M(W) of the probe's frame), or ``over`` above that M(W)
+    (the overflow and the band). One fitting probe prices the frame and the other producers; ``part`` alone then
+    grows by its own exact count; a probe that does not fit is the result.
 
-    A control's memory can make the Body Map yield, and beside that smaller frame M(W) is larger: the control may fit
-    whole, and nothing overflowed. It is then itself the probe of the next one, so the control returned stands over
-    the frame it ran with (11.12: both models beside a probe's whole Map; 25.12: Qwen beside its mature profile's)."""
+    Memory over M(W) can make a part of the frame yield, the Body Map to its short form or the optional DESIGN slice.
+    Beside that smaller frame M(W) is larger, and the profile may fit whole: it is over nothing. It then becomes the
+    probe of the next one (without this the lane went red on itself on 11.12 and 25.12). A frame that lost what may
+    never yield (``standing``) is a fault of the product: its profile is returned as it is, and judged."""
     from ouroboros.memory_view_legacy import indented
 
     _count, tokens = counters[model]
@@ -1121,7 +1131,8 @@ def fill_to_limit(counters, text, instruction, model, *, over=0, probe=None, pro
         measured = limit if row.get("F") is None else memory_limit(WINDOW, row["F"])
         row.update({f"{part}_lines": lines, "memory_expected": rest + grown(lines), "M_measured": measured,
                     "M_promised": PROMISED_M, "M_test": tested, "target": limit + over if over else tested})
-        if not over or measured <= limit or fit_problems(row):  # each further pass needs a larger M(W): it ends
+        # A further pass needs a larger M(W), and a frame has few parts that yield: this ends.
+        if not over or measured <= limit or fit_problems(row) or standing(row) != standing(probe):
             return row, lines, {"probe": facts, "probe_lines": probe_lines, "probe_M": limit, "row": probe}
         probe, probe_lines = row, lines
 
