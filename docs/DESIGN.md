@@ -1324,7 +1324,7 @@ the mind wrote earlier for a later moment (a note left with
 signature line, `Reminder · Ouroboros · written <when> · for <when>` (plus
 `· delivered <when>` when downtime held it back), and keeps the words verbatim,
 never rewritten, summarized or re-timed; the next turn reads the row as a host
-fact (`📋 [reminder]`), so Ouroboros knows what the owner was shown. A skill
+fact (type `reminder`), so Ouroboros knows what the owner was shown. A skill
 holding the owner's `notify_owner` grant speaks the same way in its own name: a
 `skill_notice` System row signed `Notice · <skill>`; under `project_notice`, a `project_notice` System row in the open Project it names; memory reads its words only as that skill's data. The Safety Supervisor does too, once
 per work, destination and level: when Ouroboros's identical re-issue goes ahead over a DANGEROUS

@@ -37,6 +37,35 @@ def test_only_fresh_call_projection_collapses_stamped_sources_and_never_changes_
     assert len(image_positions(rows_for_engine(unreadable, vision=True, fresh=True))) == 2
 
 
+@pytest.mark.parametrize('mode,high', [('nano', 4), ('low', 10), ('max', 25)])
+def test_repeated_frames_go_before_another_picture_wherever_the_floor_counts(mode, high):
+    """Pictures of their own beside frames of one screen, together past what the mode counts. A fresh call shows every
+    picture and the newest frame. The conversation kept after it loses only frames, down to the floor. Frames no reader
+    can open again go before any picture too."""
+    keep = {'nano': 2, 'low': 5, 'max': 10}[mode]
+    for pictures, frames in ((1, high), (high - 1, 2)):
+        rows = [*images(pictures, ''), *images(frames, 'screen')]
+        before, own = copy.deepcopy(rows), [(index, 0) for index in range(pictures)]
+        newest = [(index, 0) for index in range(pictures + frames - max(1, keep - pictures), pictures + frames)]
+        assert image_positions(rows_for_engine(rows, vision=True, fresh=True, owner_mode=mode)) == own + newest[-1:]
+        kept = copy.deepcopy(rows)
+        assert rows == before and evict_stale_image_blocks(kept, owner_mode=mode, readable_only=True)
+        assert image_positions(kept) == own + newest
+        for row in rows[pictures:]:
+            row['content'][0].pop('_source_path')
+        assert image_positions(rows_for_engine(rows, vision=True, fresh=True, owner_mode=mode)) == own + newest
+
+
+@pytest.mark.parametrize('mode,high,keep', [('nano', 4, 2), ('low', 10, 5), ('max', 25, 10)])
+def test_a_floor_for_readable_pictures_spends_no_cut_on_one_it_may_not_drop(mode, high, keep):
+    """Older pictures no reader can open stand before readable ones: they count, stay, and the readable ones go."""
+    rows = [*images(high, ''), *images(keep, '')]
+    for row in rows[:high]:
+        row['content'][0].pop('_source_path')
+    assert evict_stale_image_blocks(rows, owner_mode=mode, readable_only=True)
+    assert image_positions(rows) == [(index, 0) for index in range(high)]
+
+
 def test_auto_attach_stamps_producer_and_declared_target_never_the_filename(monkeypatch):
     import json
     from types import SimpleNamespace

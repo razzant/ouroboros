@@ -2186,8 +2186,9 @@ skill mirrors it (in `telegram_only` mode too, to the pinned Chat ID), a running
 client with notifications on rings it under "Messages Ouroboros sends you while it
 works, its reminders, and skill notices" (titled `Notice from <skill>`, the
 sentence only with message text on), and
-Ouroboros reads it on its next turn as `📋 [skill_notice]`, so it
-knows what you told the owner. No model turn starts.
+Ouroboros reads it on its next turn as a host row of type `skill_notice`,
+signature line included, so it knows what you told the owner. No model turn
+starts.
 
 `text` is required, plain, at most 400 characters. `200 {ok, ts, chat_id}`: the
 row is written. `400`: not one plain sentence. `403`: no live grant (a disabled
