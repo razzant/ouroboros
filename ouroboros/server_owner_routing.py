@@ -715,9 +715,9 @@ def _owner_evolution_stop(ctx: Any, chat_id: int, *, said: bool = False) -> str 
             complete_evolution_campaign("disabled via owner chat", status="stopped")
     except Exception:
         log.warning("Failed to update evolution campaign state", exc_info=True)
-    template = ("OFF (mode disabled) — but the stop is INCOMPLETE: see the still-live task(s) above. The campaign "
-                "stays open until they settle. Post-task auto-evolution stays paused until /evolve start"
-                if stop_incomplete else "OFF — post-task auto-evolution also paused until /evolve start") + persistence
+    template = ("OFF, but the stop is INCOMPLETE. The tasks named above were not stopped, and the campaign closes when "
+                "they end." if stop_incomplete else "stopped.") + (
+                " Ouroboros starts no new one by itself until you start a campaign.") + persistence
     if said:
         from ouroboros.server_control import command_line
 

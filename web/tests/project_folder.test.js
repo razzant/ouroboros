@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { openNewProjectDialog, openProjectRowMenu } from '../modules/project_create.js';
 import { folderEffects, mountFolderBrowser, openProjectFolderDialog } from '../modules/project_folder.js';
 import { installDomDouble } from './dom_double.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 // What the Working folder… dialog says before a change is saved (web/modules/project_folder.js): work already
 // running or waiting keeps its folder; only work moved into the project that has not restarted since takes the new
@@ -268,6 +269,70 @@ test("the New project dialog's confirmation carries the same one line, hidden un
     assert.equal(await answer, null);
 });
 
+test('the New project dialog is one layer over the page: Back cancels it', async (t) => {
+    const layers = shellStack(t);
+    const h = dialogHarness(t);
+    const answer = openNewProjectDialog({ apiClient: h.apiClient });
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === h.dialog()], [1, true]);
+    layers.back('host-back');
+    assert.deepEqual([await answer, h.dialog(), layers.size()], [null, null, 0]);
+});
+
+// A Project's Rename may fail late. What its owner opened meanwhile keeps the keyboard, through the words and after them;
+// with nothing opened it goes back to the Project's row.
+for (const moved of [false, true]) {
+    test(`a late failure of a Project's Rename leaves the keyboard ${moved ? 'in the form being filled' : 'on its row'}`, async (t) => {
+        const h = dialogHarness(t), save = deferred(), dialogs = () => h.doc.body.querySelectorAll('[role="dialog"]');
+        const row = h.el('button');
+        h.doc.body.append(row);
+        row.focus();
+        openProjectRowMenu({ id: 'room', name: 'Room' }, { apiClient: { projectUpdate: () => save.promise }, anchorEl: row });
+        h.doc.body.querySelector('[data-prm="rename"]').emit('click');
+        h.dialog().querySelector('[data-confirm-input]').value = 'Garden';
+        h.dialog().querySelector('[data-confirm-ok]').emit('click');
+        await turn();
+        const created = moved ? openNewProjectDialog({ apiClient: h.apiClient }) : null;
+        const name = moved ? h.dialog().querySelector('[data-np-name]') : null;
+        if (name) name.value = 'Winter garden';
+        save.reject(new Error('response lost'));
+        await turn();
+        const failure = dialogs().at(-1), ok = failure.querySelector('[data-confirm-ok]');
+        assert.ok(h.doc.activeElement === (moved ? failure : ok), 'over a form it opens on its own words, where no key confirms it');
+        ok.emit('click');
+        await turn();
+        assert.deepEqual([dialogs().length, h.doc.activeElement === (name || row)], [moved ? 1 : 0, true]);
+        if (!moved) return;
+        assert.equal(name.value, 'Winter garden');
+        h.dialog().querySelector('[data-np-cancel]').emit('click');
+        assert.equal(await created, null);
+    });
+}
+
+// The menu of another row may be open by then. It would be drawn over the alert, while Back takes the alert from under it: it
+// closes first, so one Back leaves nothing open and the keyboard on the row its owner had reached.
+test("a late failure of a Project's Rename closes the menu opened on another row", async (t) => {
+    const layers = shellStack(t), h = dialogHarness(t), save = deferred();
+    const [room, other] = [h.el('button'), h.el('button')];
+    h.doc.body.append(room, other);
+    const menu = () => h.doc.body.querySelector('.project-row-menu');
+    const openMenu = (row) => {
+        row.focus();
+        openProjectRowMenu({ id: 'room', name: 'Room' }, { apiClient: { projectUpdate: () => save.promise }, anchorEl: row });
+    };
+    openMenu(room);
+    menu().querySelector('[data-prm="rename"]').emit('click');
+    h.dialog().querySelector('[data-confirm-input]').value = 'Garden';
+    h.dialog().querySelector('[data-confirm-ok]').emit('click');
+    await turn();
+    openMenu(other);
+    save.reject(new Error('response lost'));
+    await turn();
+    assert.deepEqual([h.dialog().querySelector('h3').textContent, menu()], ['Rename failed', null]);
+    layers.back('host-back');
+    await turn();
+    assert.deepEqual([h.dialog(), h.doc.activeElement === other], [null, true]);
+});
+
 test('a protected folder explains how to get a safe copy before picking one', async (t) => {
     const h = dialogHarness(t);
     const unusable = { ...missing(), state: 'unusable', reason: 'Unavailable folder' };
@@ -291,9 +356,10 @@ test('a protected folder explains how to get a safe copy before picking one', as
     assert.equal(h.writes.length, 0);
 });
 
-for (const dismiss of ['button', 'escape', 'backdrop']) {
+for (const dismiss of ['button', 'escape', 'backdrop', 'back']) {
     for (const late of ['success', 'failure']) {
         test(`a stalled Save permits ${dismiss}; fresh read survives late ${late} with no replay`, async (t) => {
+            const layers = shellStack(t);
             const h = dialogHarness(t);
             const answer = h.open();
             await turn();
@@ -304,8 +370,10 @@ for (const dismiss of ['button', 'escape', 'backdrop']) {
             assert.equal(h.dialog().querySelector('[data-pf-save]').disabled, true);
             if (dismiss === 'escape') h.dialog().emit('keydown', { key: 'Escape' });
             else if (dismiss === 'backdrop') h.dialog().parentElement.emit('click');
+            else if (dismiss === 'back') layers.back('host-back');
             else h.dialog().querySelector('[data-pf-cancel]').emit('click');
             assert.equal(h.dialog(), null, 'closure does not wait for the POST');
+            assert.equal(layers.size(), 0, 'and leaves no layer');
             assert.equal(await answer, false);
             assert.match(h.doc.getElementById('toast-stack').textContent, /Save has not been confirmed/);
             const read = deferred();
@@ -381,7 +449,7 @@ test('the typed folder-check 503 leaves the choice unchanged without readback or
     assert.deepEqual(h.reads, ['room']);
     assert.deepEqual(h.writes, [['room', { action: 'clear', expected: 'before' }]]);
     assert.equal(h.dialog().querySelector('[data-pf-save]').disabled, false);
-    assert.equal(h.dialog().querySelector('[data-pf-error] [data-i18n-authored]').textContent, error);
+    assert.equal(h.dialog().querySelector('[data-pf-error] [data-i18n-server]').textContent, error);
     h.dialog().querySelector('[data-pf-cancel]').emit('click');
     assert.equal(await answer, false);
     assert.equal(h.doc.getElementById('toast-stack'), null);

@@ -115,4 +115,40 @@ def test_a_late_critic_reads_moved_out_prose_from_its_retained_source_or_is_told
         "never silent emptiness"
 
 
+def test_plan_read_addresses_a_latest_reply_evicted_by_an_ask_to_another_seat(harness):
+    from ouroboros import review_ledger
+
+    harness.monkeypatch.setattr(plan_record, "_PLAN_RECORD_MAX_BYTES", 10_000)
+    harness.state["slots"] = _slots(("s1", "m/a"), ("s2", "m/b"))
+    s1 = "Slide five carries the argument. " * 280 + "First conclusion."
+    s2 = "The schedule needs an owner. " * 280 + "Second conclusion."
+    sub = harness.install({"s1": _reply(s1), "s2": _reply(s2)})
+    ctx = harness.make_ctx()
+    _write(ctx, ask=["s1"])
+    _call(ctx, ask=["s2"], message="Now hear the other seat")
+    record = _record(harness)
+    [first] = record["asks"][0]["participants"]
+    [second] = record["asks"][1]["participants"]
+    source = first["reply_ref"]
+    assert first["reply"]["prose_inline"] is False and first["reply"]["prose"] == ""
+    assert second["reply"]["prose"] == s2
+
+    def unsolicited_read(*_args, **_kwargs):
+        raise AssertionError("A bare plan read must not read the evicted prose")
+
+    with harness.monkeypatch.context() as m:
+        m.setattr(review_ledger, "read_source", unsolicited_read)
+        m.setattr(plan_record, "read_reply_source", unsolicited_read)
+        text, result = _call(ctx)
+    assert result.status == "ok", text
+    address = source["ref"]["sha256"] if source["ref"]["sha256"] in text else source["ref"]["path"]
+    at = text.index(address)
+    label = text[max(0, at - 300):at + len(address) + 100]
+    assert "s1" in label and "a1" in label, label
+    assert s1 not in text and s2 in text
+    assert plan_record.read_reply_source(harness.drive, "task-1", "a1", "s1", role="response", part="",
+                                         sha256=source["ref"]["sha256"]).decode() == _reply(s1)
+    assert _record(harness) == record and len(sub.calls) == 2
+
+
 # ---------------------------------------------------------------- point 5: the hook settled the seat before the barrier rows were written

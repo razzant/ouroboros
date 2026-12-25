@@ -31,6 +31,7 @@ import {
     keptLocalFallback,
     mainSourceReason,
     onboardingSettingsDraft,
+    ownChanges,
     readCompletionAnswer,
     setupMainBinding,
     subscriptionDeclaration,
@@ -610,6 +611,13 @@ test('an untyped failure is not dressed up as a skippable preset problem', () =>
     assert.equal(notice.canSkip, false);
     assert.equal(notice.saved, false);
     assert.equal(notice.text, 'HTTP 500');
+});
+
+test('setup sends the access level and a limit only when this page changed them, for an earlier Start too', () => {
+    const opened = { OUROBOROS_RUNTIME_MODE: 'advanced', TOTAL_BUDGET: 200, OUROBOROS_PER_TASK_COST_USD: 50, OUROBOROS_SKILLS_REPO_PATH: '' };
+    assert.deepEqual(ownChanges({ ...opened }, opened, []), {});
+    assert.deepEqual(ownChanges({ ...opened, TOTAL_BUDGET: '' }, opened, []), { TOTAL_BUDGET: '' }, 'a limit cleared here asks for the default');
+    assert.deepEqual(ownChanges({ ...opened }, opened, [{ OUROBOROS_RUNTIME_MODE: 'pro' }]), { OUROBOROS_RUNTIME_MODE: 'advanced' });
 });
 
 test('a 503 settings_save_timeout is read as UNKNOWN, never as "nothing was saved"', () => {

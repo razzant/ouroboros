@@ -517,12 +517,12 @@ def test_a_request_whose_saved_preferences_were_not_read_does_not_leave(unread, 
     monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
     monkeypatch.setattr(LLMClient, "_get_supported_parameters", lambda *a, **k: None)
     with pytest.raises(RoutingRefusal) as refused:
-        _chat("openrouter::vendor/model", "sync")
+        _chat("openrouter::vendor/model")
     assert not sent and refused.value.code == ROUTING_REFUSED
     assert refused.value.presend_guidance == f"vendor/model was not asked. {sp.UNREADABLE_WORDS}"
     assert classify_llm_exception(refused.value).kind != HOST_DISPATCH_WITHHELD, "a fallback elsewhere may answer"
     unread.repair()
-    _chat("openrouter::vendor/model", "sync")
+    _chat("openrouter::vendor/model")
     assert len(sent) == 1
 
 
@@ -538,7 +538,7 @@ def test_nothing_leaves_for_openrouter_under_an_owner_rule_nobody_can_use(isolat
     monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
     monkeypatch.setattr(LLMClient, "_get_supported_parameters", lambda *a, **k: None)
     monkeypatch.setenv("OUROBOROS_OR_PROVIDER", rule)
-    for send in (lambda: _chat("openrouter::vendor/model", "sync"),
+    for send in (lambda: _chat("openrouter::vendor/model"),
                  lambda: openrouter_web_search_server_tool(api_key="fixture", model="vendor/model", query="words",
                                                            search_context_size="low", _recovery=lambda *a, **k: sent.append(a))):
         with pytest.raises(RoutingRefusal) as refused:
@@ -548,9 +548,9 @@ def test_nothing_leaves_for_openrouter_under_an_owner_rule_nobody_can_use(isolat
     monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps(  # a row edited by hand holds its own requests alone
         [{"kind": "openrouter", "name": "byok", "api_key": "fixture", "provider_routing": rule}]))
     with pytest.raises(RoutingRefusal, match="provider_routing of this connection"):
-        _chat("openrouter@byok::vendor/model", "sync")
+        _chat("openrouter@byok::vendor/model")
     assert not sent
-    _chat("openrouter::vendor/model", "sync")
+    _chat("openrouter::vendor/model")
     assert len(sent) == 1
 
 

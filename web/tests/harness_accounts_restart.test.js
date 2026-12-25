@@ -20,6 +20,8 @@ import {
     initHarnessAccounts,
     serviceBannerLine,
 } from '../modules/harness_accounts.js';
+import { openConfirmDialog } from '../modules/confirm_dialog.js';
+import { setup } from './dashboard_dom_fixture.js';
 
 const fakeResponse = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const STATUS_UP = {
@@ -272,6 +274,53 @@ test('a stale preview is refused and asked again with the fresh facts; nothing i
     } finally {
         none.store.dispose();
     }
+});
+
+// With the app's own dialog. The preview is read before the question: a newer question stays, and over a field of the page
+// typed in meanwhile it opens on Cancel. The owner's own yes, found stale, is no newer question: the fresh facts are asked,
+// or, once a form was opened since, the panel says that nothing was restarted.
+test('a late preview restarts nothing under a newer question; a stale one is asked again unless a form was opened since', async (t) => {
+    const { document } = setup(t);
+    const shown = () => document.body.querySelector('[role="dialog"]');
+    const press = (selector) => shown().parentElement.fire('click', { target: shown().querySelector(selector) });
+    const settle = async () => { for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const stale = fakeResponse(409, { error: 'What a restart would end has changed since it was shown.', code: 'restart_preview_stale',
+        preview: preview({ total: 4, ouroboros: 2, other: 2, token: 'token-b' }) });
+    const receipt = { stop: 'stopped', serving: true, error: null, runs: { status: 'known', total: 4, ouroboros: 2, other: 2 } };
+    let refuse;
+    const { store, posts } = restartStore([stale, fakeResponse(200, { status: STATUS_UP, restart: receipt }),
+        new Promise((resolve) => { refuse = resolve; })]);
+    t.after(() => store.dispose());
+    const start = () => restartClaudexor({ store, fetchImpl: async () => fakeResponse(200, preview()) });
+
+    const late = start();
+    const newer = openConfirmDialog({ title: 'Delete the note?' }), question = shown();
+    assert.deepEqual([await late, shown() === question, posts()], [null, true, []]);
+    await press('[data-confirm-cancel]');
+    assert.equal(await newer, false);
+
+    const restarted = start();
+    document.body.appendChild(document.createElement('textarea')).focus();
+    await settle();
+    assert.equal(document.activeElement === shown().querySelector('[data-confirm-cancel]'), true);
+    for (const total of [3, 4]) {
+        assert.match(shown().querySelector('[data-confirm-body]').textContent, new RegExp(`ends ${total} runs`));
+        await press('[data-confirm-ok]');
+        await settle();
+    }
+    assert.equal((await restarted).tone, 'ok');
+    assert.deepEqual(posts(), [{ token: 'token-a' }, { token: 'token-b' }]);
+
+    const refused = start();
+    await settle();
+    await press('[data-confirm-ok]');
+    await settle();
+    const form = openConfirmDialog({ title: 'Rename', input: true }), sheet = shown();
+    refuse(stale);
+    assert.deepEqual(await refused, { tone: 'error', text: 'Claudexor was not restarted: What a restart would end has changed since it was shown.' });
+    assert.deepEqual([shown() === sheet, posts().length], [true, 3]);
+    await press('[data-confirm-cancel]');
+    await form;
 });
 
 test('a typed refusal says nothing was restarted; a lost answer does not claim that', async () => {
@@ -636,7 +685,7 @@ test('a run\'s project and ids and the engine\'s errors are never asked of the t
     asks.runs.error = 'quill: socket closed';
     const { page, asked } = overlaid(() => {
         const copy = restartConfirmCopy(asks);
-        const notes = [{ stop: 'stopped', serving: false, error: 'quill: exit 1' }, { stop: 'none', serving: false }].map((receipt) => restartOutcomeNote(receipt).text);
+        const notes = [{ stop: 'stopped', serving: false, error: 'quill: exit 1' }, { stop: 'none', serving: false }].map((receipt) => restartOutcomeNote(receipt, { daemon: GONE }).text);
         return renderConfirmDialogDetails(copy.details) + [copy.body, ...notes].map((line) => `<p>${line}</p>`).join('');
     });
     assert.deepEqual(asked.filter((key) => /quill|bbbb/i.test(key)), []);

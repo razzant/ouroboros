@@ -23,12 +23,14 @@ from ouroboros.observability import persist_call
 from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
 from ouroboros.review_records import ReviewActorRecord
 from ouroboros.tools import plan_review as pr
+from tests._cases import chosen_rows
+from tests._kept_session_final import GONE, _engine, exited_controller, kept_session_final
 from tests._review_session_route_shared import (  # noqa: F401 - pytest fixtures (the offline delegated route)
     _owned_gateway_uses_each_test_transport,
     fake_route,
 )
-from tests.test_plan_task_tool import CLEAN, _call, _record, _reply, _slots, _write, harness as _harness
-from tests._cases import chosen_rows
+from tests.test_plan_task_tool import CLEAN, _call, _record, _reply, _slots, _write
+from tests.test_plan_task_tool import harness as _harness
 
 harness = _harness  # noqa: F811 - pytest fixture re-export
 
@@ -79,7 +81,8 @@ class _Barrier:
             _persist_prompt(drive_root, request, slot, operation)
             self.sent[slot.slot_id] = (request, slot, operation)
             if slot.slot_id in self.pending:
-                actors.append(_pending_row(slot, operation, **self.row_extra.get(slot.slot_id, {})))
+                extra = self.row_extra.get(slot.slot_id, {})
+                actors.append(_pending_row(slot, operation, **(extra(request, slot, operation) if callable(extra) else extra)))
             else:
                 actors.append(_settled_row(slot, operation, self.settled.get(slot.slot_id, CLEAN)))
         return SimpleNamespace(actors=actors)
@@ -129,6 +132,68 @@ def test_cold_read_keeps_an_unbound_producers_transport_failure_without_resendin
     assert barrier.calls == [["s1"]]
 
 
+@pytest.mark.parametrize(("silence", "door"), [
+    ("opening", "read"), ("run_read", "ask"), ("opening", "gate"), ("run_read", "after_end")])
+def test_every_final_this_host_kept_reaches_its_plan_while_the_engine_is_silent(harness, silence, door):
+    """Both paid seats finished whole and were billed, then their author's process died and the engine went silent. The
+    free read, the next ask, the gate and the after-end pass each settle both: every seat's own words, its address,
+    binding, model and standing as they were sent. One try of the engine a seat, nothing sent again, nothing billed; the
+    next pass does nothing. The ask tells its participant the other's words and continues no thread by a kept address."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import late_review_marks
+    from ouroboros.delegate_collection import record_terminal_money
+    from ouroboros.task_results import write_task_result
+
+    money = []
+    harness.monkeypatch.setattr("ouroboros.usage_accounting.record_subscription_session",
+                                lambda run_id, **_: money.append(run_id))
+    exited_controller(harness.monkeypatch)
+    controller = GONE
+    said = {"s1": ("No rollback step.", "Say how it is undone."), "s2": ("Nobody owns the export.", "Name its owner.")}
+
+    def released(request, slot, operation):
+        token = f"inv-{slot.slot_id}"
+        return {"pending_invocation_id": token, "usage": {"review_controller": controller},
+                "recovery_binding": {**review_operation_binding(request, slot, operation), "pending_invocation_id": token}}
+
+    def as_sent():
+        return {seat: {key: row.get(key) for key in ("operation_id", "recovery_binding", "route", "model", "owner_marked", "slot")}
+                for seat, row in _rows(harness).items()}
+
+    harness.state["slots"] = _slots(("s1", "m/a", "session"), ("s2", "m/b", "session"))
+    barrier = _install(harness, _Barrier(harness.drive, pending=said, row_extra=dict.fromkeys(said, released)))
+    _write(harness.make_ctx(), ask="council")
+    for seat, (prose, objection) in said.items():
+        entry, kept = kept_session_final(harness.drive, *barrier.sent[seat], run_id=f"run-{seat}", token=f"inv-{seat}",
+                                         text=_reply(prose, objections=[("o1", objection)]),
+                                         body={"_use_thread": True, "_thread_id": f"thread-{seat}"})
+        assert record_terminal_money(harness.drive, entry, kept)["ledger_recorded"]
+    barrier.pending.clear()  # whoever is asked next answers at once
+    if door == "after_end":
+        write_task_result(harness.drive, "task-1", "completed", chat_id=1, result="The author ended.")
+    cold = harness.make_ctx()
+    cold.task_attempt = 2
+    sent, booked, asked = as_sent(), custody.custody_rows(harness.drive), _engine(harness.monkeypatch, silence)
+    for owed in (2, 0):
+        if door == "gate":
+            assert oh.plan_gate_decision(cold, {})["pending_asks"] == []
+        elif door == "after_end":
+            assert late_review_marks._collect_ended_plan_asks(harness.drive, None, candidates=["task-1"]) == owed
+        elif door == "ask" and owed:
+            text, _result = _call(cold, ask=["s2"], message="And now?")
+            question = barrier.sent["s2"][0]
+            assert all(f"{seat} in ask a1 (answered)" in text for seat in said)
+            assert said["s1"][0] in question.slot_session_tasks["s2"] and question.session_threads == {}
+        else:
+            text, _result = _call(cold)
+            assert all(words in text for words in (*said["s1"], said["s2"][1]))
+        assert {seat: (row["status"], row["reply"]["prose"], row["reply"]["objections"], row["review_thread_receipt"]["prior_thread_id"])
+                for seat, row in _rows(harness).items()} == {
+            seat: ("answered", prose, [{"id": "o1", "text": objection}], f"thread-{seat}") for seat, (prose, objection) in said.items()}
+        assert as_sent() == sent and barrier.calls == [["s1", "s2"], *([["s2"]] if door == "ask" else [])]
+        assert asked.count(("handshake",)) == len(money) == 2 and custody.custody_rows(harness.drive) == booked
+
+
 def test_cold_collection_reads_a_delegated_seat_attach_only_and_names_a_dead_api_seat_unknown(harness):
     """03 D6 (probe P3 inverted): after a process loss a paid delegated seat whose answer
     exists in the engine reaches the author attach-only; a dead API seat is unresolved —
@@ -139,8 +204,8 @@ def test_cold_collection_reads_a_delegated_seat_attach_only_and_names_a_dead_api
 
     def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None,
                 prompt_ref=None, raise_source_busy=False, delivery_status=None, decide_claim=False, unattended=False,
-                wait=None, held_refusal=None, stop=None):
-        assert held_refusal is None
+                wait=None, held_refusal=None, stop=None, producer=None, silent=None):
+        assert held_refusal is None and producer is None
         assert not unattended  # The author is reading this plan.
         assert prompt_ref and raise_source_busy  # the Plan collector must propagate source-read contention
         observed.append((operation_id, controller_known))
@@ -230,8 +295,8 @@ def test_a_v2_wave_still_owed_at_upgrade_reaches_the_author_as_history_without_w
 
     def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None,
                 prompt_ref=None, raise_source_busy=False, delivery_status=None, decide_claim=False, unattended=False,
-                wait=None, held_refusal=None, stop=None):
-        assert held_refusal is None
+                wait=None, held_refusal=None, stop=None, producer=None, silent=None):
+        assert held_refusal is None and producer is None
         assert not unattended  # The live author is reading the old wave.
         assert prompt_ref
         if not finished["text"]:
@@ -426,6 +491,141 @@ def test_a_missing_original_assignment_keeps_that_seat_unknown_and_the_other_ans
     assert decision["status"] == "awaiting" and decision["allow"] is True and decision["unknown_outcome"] == ["a1"]
     assert decision["asks_dispatched"] > 0, "the ask was handed off; an unknown outcome is never 'nobody reached'"
     assert barrier.calls == [["s1", "s2", "s3"], ["s1", "s2", "s3"]]
+
+
+@pytest.mark.parametrize("door", ["ask", "read"])
+def test_a_reply_that_cannot_be_linked_now_is_named_and_hides_no_other(harness, caplog, door):
+    """Four replies finished after their sender was gone. One saved call cannot be read, one reply's own source cannot
+    be kept and one link meets a busy store. In one pass over the owed seats the next ask and the free read alike link
+    the fourth, name each other seat with its ask and the kind of its failure (the details are the log's), count the
+    two that returned and send nothing for the three; a later read links them."""
+    from ouroboros import artifacts, store
+    from ouroboros.tools import plan_ask
+
+    harness.state["slots"] = _slots(("s1", "m/a"), ("s2", "m/b"), ("s3", "m/c"), ("s4", "m/d"))
+    barrier = _install(harness, _Barrier(harness.drive, pending={"s1", "s2", "s3", "s4"}))
+    _write(harness.make_ctx(), ask="council")
+    for seat in ("s1", "s2", "s3", "s4"):
+        _complete_producer(harness.drive, *barrier.sent[seat], _reply(f"{seat} answered."))
+    barrier.pending.clear()  # whoever is asked next answers at once
+    cold = harness.make_ctx()
+    cold.task_attempt = 2
+    passes, collect_pending, keep = [], plan_ask.collect_pending, artifacts.store_actor_source_bytes
+    collect, update = plan_ask.collect_plan_participant, plan_record.update_participant
+
+    def one_pass(*args, **kw):
+        passes.append(kw["decide_claim"])
+        return collect_pending(*args, **kw)
+
+    def unreadable(root, task_id, ask, participant, **kw):
+        if participant["seat_id"] == "s2":
+            raise RuntimeError("the saved call did not read")
+        return collect(root, task_id, ask, participant, **kw)
+
+    def unwritable(root, task_id, **kw):
+        if "-s3-response" in kw["source_id"]:
+            raise OSError("the disk did not take the reply")
+        return keep(root, task_id, **kw)
+
+    def busy(root, task_id, *, seat_id, **kw):
+        if seat_id == "s1":
+            raise store.StoreBusy("the plan row is busy", reason="contention")
+        return update(root, task_id, seat_id=seat_id, **kw)
+
+    with harness.monkeypatch.context() as faults:
+        faults.setattr(plan_ask, "collect_pending", one_pass)
+        faults.setattr(plan_ask, "collect_plan_participant", unreadable)
+        faults.setattr(artifacts, "store_actor_source_bytes", unwritable)
+        faults.setattr(plan_record, "update_participant", busy)
+        text, result = _call(cold, **({"ask": ["s4"], "message": "And now?"} if door == "ask" else {}))
+    assert passes == [door == "read"]  # one pass for all the owed seats; an ask only observes
+    assert [_rows(harness)[seat]["status"] for seat in ("s1", "s2", "s3", "s4")] == ["pending"] * 3 + ["answered"]
+    kinds = {"s1": "StoreBusy", "s2": "RuntimeError", "s3": "PlanReplySourceUnavailable"}
+    assert all(f"{seat} in ask a1 ({kind})" in text for seat, kind in kinds.items())
+    for detail in ("the plan row is busy", "the saved call did not read", "the disk did not take the reply"):
+        assert detail not in text and detail in caplog.text
+    assert ("s4 in ask a1 (answered)" in text) is (door == "ask")  # the free read shows the reply itself
+    assert result.meta["plan_settlement_deferred"] == 2  # s1 and s3 replied, only their links are owed
+    sent = [["s1", "s2", "s3", "s4"], *([["s4"]] if door == "ask" else [])]
+    assert barrier.calls == sent
+    _call(cold)
+    assert {row["status"] for row in _rows(harness).values()} == {"answered"} and barrier.calls == sent
+
+
+@pytest.mark.parametrize("ledger_gap", ["missing", "torn"])
+def test_a_reply_its_ledger_refused_is_read_at_once_and_recorded_when_the_ledger_takes_it(harness, ledger_gap):
+    """The paid reply is kept, but its ask's ledger record is missing or unreadable. The free read gives the whole answer and
+    owes the ledger its revision, however often it is refused, and says so from the first read. That debt is the free
+    collector's alone: no reply is pending. Once the record reads again, the next free read takes
+    the same operation, source and price to it, and the one after changes nothing. Nobody is asked again."""
+    from ouroboros import review_ledger
+
+    harness.state["slots"] = _slots(("s1", "m/a"), ("s2", "m/b"))
+    barrier = _install(harness, _Barrier(harness.drive, pending={"s1"}))
+    _write(harness.make_ctx(), ask="council")
+    reply, operation = _reply("Undo is missing.", objections=[("o1", "no way back")]), barrier.sent["s1"][2]
+    _complete_producer(harness.drive, *barrier.sent["s1"], reply)
+    path = review_ledger.record_path(harness.drive, _record(harness)["asks"][0]["record_id"])
+    whole = path.read_bytes()
+    if ledger_gap == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(whole[:len(whole) // 2])
+    cold = harness.make_ctx()
+    cold.task_attempt = 2
+    for _ in range(2):
+        text, result = _call(cold)
+        assert "Undo is missing." in text and "no way back" in text and result.meta["plan_open_objections"] == 1
+        row = _rows(harness)["s1"]
+        assert (row["status"], row["operation_id"], row["ledger_owed"]) == ("answered", operation, True)
+        # The answer arrived; only the ledger write remains.
+        assert "Still owed to the review ledger: s1 in ask a1" in text and "Still pending" not in text, text
+    assert "s1 in ask a1 (LedgerRevisionRefused)" in text, text  # the second read's own refused repair
+    assert plan_record.collection_pending(_record(harness)) and not plan_record.reply_pending(_record(harness))
+
+    path.write_bytes(whole)
+    _call(cold)
+    record = review_ledger.load_record(harness.drive, path.stem)
+    seat = next(seat for seat in record["rows"] if seat["seat_id"] == "s1")
+    assert (seat["status"], seat["operation_id"], seat["usd"], seat["intention"]["objections"]) == ("responded", operation, 0.01, ["o1"])
+    [source] = [ref for ref in seat["source_refs"] if ref["role"] == "response"]
+    assert source == row["reply_ref"] and review_ledger.read_source(harness.drive, "task-1", source).decode() == reply
+    assert record["state"] == review_ledger.STATE_SETTLED and not plan_record.collection_pending(_record(harness))
+    assert _rows(harness)["s1"] == {**row, "ledger_owed": False}
+    _call(cold)
+    assert review_ledger.load_record(harness.drive, path.stem) == record and barrier.calls == [["s1", "s2"]]
+
+
+@pytest.mark.parametrize(("refusal", "code", "step"), [
+    ("PLAN_ASK_SKIPPED_BUDGET", "CAPABILITY_UNAVAILABLE", "ouroboros.tools.review_helpers.review_wave_budget_gate"),
+    ("PLAN_ASK_FAILED", "TOOL_ERROR", "ouroboros.tools.plan_ask.prepare_ask"),
+    ("PLAN_RECORD_WRITE_FAILED", "TOOL_ERROR", "ouroboros.plan_record.append_revision"),
+], ids=["budget", "preparation", "revision-write"])
+def test_an_ask_refused_after_collecting_keeps_and_names_the_replies_it_linked(harness, refusal, code, step):
+    """The budget rail, a failed preparation or a revision that cannot be written ends the new ask once the earlier
+    ask's finished replies are linked. The refusal names them and never says that nothing was written; they stay in the
+    record, while the revision and the ask it refused leave no trace."""
+    barrier = _install(harness, _Barrier(harness.drive, pending={"s1", "s2", "s3"}))
+    _write(harness.make_ctx(), ask="council")
+    for seat in ("s1", "s2", "s3"):
+        _complete_producer(harness.drive, *barrier.sent[seat], CLEAN)
+
+    def stopped(*_args, **_kw):
+        if refusal != "PLAN_ASK_SKIPPED_BUDGET":
+            raise OSError("fixture")
+        return {"binding_axis": "global", "remaining_usd": 0.0, "estimated_wave_usd": 1.0, "global_limit_usd": 5.0,
+                "global_known_usd": 5.0}
+
+    harness.monkeypatch.setattr(step, stopped)
+    cold = harness.make_ctx()
+    cold.task_attempt = 2
+    text, result = _write(cold, plan="Outline first, then a closing slide.", ask="council")
+    assert refusal in text and result.code == code
+    assert all(f"{seat} in ask a1 (answered)" in text for seat in ("s1", "s2", "s3"))
+    assert "nobody was called" in text and "Nothing was written" not in text
+    assert {row["status"] for row in _rows(harness).values()} == {"answered"}
+    record = _record(harness)
+    assert (len(record["revisions"]), len(record["asks"]), barrier.calls) == (1, 1, [["s1", "s2", "s3"]])
 
 
 # ---------------------------------------------------------------- the last settlement's frame counts every seat custody settled

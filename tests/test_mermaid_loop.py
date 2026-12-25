@@ -827,7 +827,7 @@ def test_a_new_execution_of_a_lost_worker_shows_what_the_repair_row_of_the_task_
     task: dict = {"id": "successor-task"}
     assert wc.attach_recovery(turn.root, task, source_task_id="author-task", from_attempt=1, cause="worker_crash")
     successor = runner(turn.root, monkeypatch, task_id="successor-task")
-    successor.registry._ctx.task_id, successor.registry._ctx.task_attempt = "successor-task", 1
+    successor.registry._ctx.task_id, successor.registry._ctx.task_attempt = "successor-task", 2
     successor.registry._ctx.working_recovery = task["_working_recovery"]
     # the scripted loop cannot rebuild the context core a route rebind needs (as ``_resume_cold``)
     monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))

@@ -184,7 +184,7 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
 
     const dictation = makeDictation({
         readDraft,
-        notice: (text, error) => notice(text, 'warn', { translate: !(error?.authored || error?.status) }),  // the engine's or the server's words stay theirs
+        notice: (text, error) => notice(text, 'warn', { translate: error?.authored ? false : !error?.status || 'server' }),  // an engine's words stay as they came
         onState({ state, startedAt: at = 0, stream = null }) {
             face = state;
             startedAt = at || startedAt;

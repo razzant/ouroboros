@@ -59,6 +59,18 @@ function shortStatusLabel(status, fallback = 'off') {
 const capital = (text) => (text ? text[0].toUpperCase() + text.slice(1) : '');
 const count = (n, one) => fmt(Number(n) === 1 ? `{n} ${one}` : `{n} ${one}s`, { n });
 
+// Why the program paused a campaign, by the code its record keeps (evolution_lifecycle.pause_evolution_campaign). What a
+// refusal itself said stands as it came, and so does the sentence that an older version kept in the code's place.
+const PAUSED_BY = {
+    access_light: 'Paused because Access was Light.',
+    consciousness_task_limit: 'Paused because “Own tasks at once” left no room for its next cycle.',
+    consciousness_allowance_exhausted: 'Paused because “Consciousness per 24 hours” left no money for its next cycle.',
+    consciousness_allowance_unknown: 'Paused because the spending for “Consciousness per 24 hours” could not be read.',
+    restart_refused: 'Paused because its restart was refused: {detail}',
+    startup_refused: 'Paused at startup: {detail}',
+};
+const NEEDS_ACCESS = 'Campaigns need Access above Light. Choose a higher level in Settings › Permissions and checks and restart Ouroboros.';
+
 /** What the campaign object says about one `/api/state` answer (pure; `null` before the first answer). */
 export function campaignView(runtime, now = new Date()) {
     if (!runtime) return null;
@@ -91,10 +103,10 @@ export function campaignView(runtime, now = new Date()) {
     return {
         status, enabled, lightMode, paused,
         chip: { text: capital(shortStatusLabel(off && paused ? 'paused' : status, 'off')), tone: runtimeTone(status) },
-        note: off ? (lightMode ? 'Campaigns need runtime mode Advanced or Pro; this install runs Light.'
+        note: off ? (lightMode ? NEEDS_ACCESS
             : paused ? 'The campaign is paused. Start campaign continues it.' : 'Improvement cycles run only during a campaign.') : String(evolution.detail || ''),
         authored: Boolean(evolution.detail) && evolution.detail === campaign.active_transaction?.restart_guidance,  // it names a task and a commit
-        lines: [paused && campaign.pause_reason ? fmt('Paused: {reason}', { reason: campaign.pause_reason }) : '',
+        lines: [paused && campaign.pause_reason ? fmt(PAUSED_BY[campaign.pause_reason] || 'Paused: {reason}', { reason: campaign.pause_reason, detail: campaign.pause_detail }) : '',
             campaign.objective ? fmt(last ? 'Last objective: {text}' : 'Objective: {text}', { text: campaign.objective }) : '',
             campaign.progress_notes ? fmt(last ? 'Last progress: {text}' : 'Progress: {text}', { text: campaign.progress_notes }) : '', facts.join(' · ')].filter(Boolean),
         // One pointer to the Consciousness tab, which says the rest (its detail and allowance are that tab's facts):
@@ -678,7 +690,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
         // A paid start waits for a current answer: not while the state is loading or its latest read failed.
         startBtn.disabled = lightMode || commandPending || !facts || runtimeError;
         stopBtn.disabled = commandPending || !stoppable;
-        startBtn.title = lightMode ? "Evolution campaigns need runtime mode 'advanced' or 'pro' (currently 'light')." : '';
+        startBtn.title = lightMode ? NEEDS_ACCESS : '';
     }
 
     // One state answer, or null for a failed read: an earlier answer stays on screen, marked with its age, until a

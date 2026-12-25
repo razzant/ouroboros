@@ -7,6 +7,7 @@ The active continuation custody is owned here and imported from here: who still 
 the owed duty a Continue's explicit selection records before its choice, the unsent choices closed once their holder
 ended, and the loan that keeps another task's retained source drive from retirement (``source_lending_hold``; one read
 for a planning pass over many drives: ``source_loan_probe``), which also holds a drive a private copy's source lies in.
+Attach-only collection reads a bound run here too: from its own engine, or a Plan seat's kept final (``observe_bound_run``).
 """
 
 from __future__ import annotations
@@ -1118,7 +1119,7 @@ def open_review_checkout_gap(ctx, root, attempt, invocation):
 
 def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: Dict[str, Any], token: str,
                                        *, subject_error: str = "", attach_only: bool = False,
-                                       decision_attempt: Any = None, usage_ctx: Any = None,
+                                       decision_attempt: Any = None, usage_ctx: Any = None, silent: Any = None,
                                        decide_plan_claim: bool = False, known: Any = None) -> tuple[str, Any]:
     """Reconcile the exact recorded invocation without handing off a start.
 
@@ -1127,23 +1128,34 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
     Other reads only observe. Source delivery comes from the verified invocation. ``known``: this exact
     invocation as the caller's pass already read it, so the same pass reads no second copy; one that carries
     only its credit gate (``PENDING_PROJECTION``) attaches first, and its envelope is read only once the engine answers.
+    ``silent``: the pass's memory of an engine that did not open (``_open_in_pass``). An opening nothing answered, or
+    one told only "not now", reads ``start_lookup`` ``unavailable``, asked again later; what an engine refused is not.
     """
     from ouroboros import delegate_custody as custody
-    from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.delegate_accepted import NO_REPLAY
     from ouroboros.delegate_engine_claims import opted_in, resolution, review_cost_gap, settle_saved, words
     from ouroboros.delegate_invocation import CLAIM_FAILURE, PENDING_PROJECTION, RECEIPT
-    from ouroboros.execution_domain import run_gateway, seat_gateway
+    from ouroboros.execution_domain import seat_gateway
+    from ouroboros.gateways.claudexor_observation import is_observation_hole, unanswered_code
     from ouroboros.review_continuation import PREFIX
     from ouroboros.review_dispatch import invocation_mismatch, recorded_invocation_tokens
     from ouroboros.review_execution import ReviewRouteUnavailable
-    from ouroboros.review_session_custody import (
-        REVIEW_START_LOOKUP_ONLY, _can_decide_review_claim, _recover_recorded_review_start,
-        claim_closure_actor, recover_review_start, review_recovery_facts, with_transport_status,
-    )
     from ouroboros.review_live_join import recorded_live_review_attempt
     from ouroboros.review_operation import START_UNBOUND, _row_actor
-    from ouroboros.review_session_usage import claim_failure_details, join_pending_source_delivery, recorded_source_delivery
+    from ouroboros.review_session_custody import (
+        REVIEW_START_LOOKUP_ONLY,
+        _can_decide_review_claim,
+        _recover_recorded_review_start,
+        claim_closure_actor,
+        recover_review_start,
+        review_recovery_facts,
+        with_transport_status,
+    )
+    from ouroboros.review_session_usage import (
+        claim_failure_details,
+        join_pending_source_delivery,
+        recorded_source_delivery,
+    )
 
     operation_id = str(row.get("operation_id") or "")
     attach_only = attach_only or bool(subject_error)
@@ -1163,8 +1175,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
         if current and current.get(PENDING_PROJECTION):  # a credit gate an earlier pass of its wait read whole
             if attach_only and tokens == {token} and not invocation_mismatch(current, expected, set()):
                 state = "in_flight"  # attach first: an engine that cannot answer costs this pass no envelope read
-                gateway = run_gateway(current, read_owned_gateway, attach=False)
-                gateway.handshake()
+                gateway = _attach_in_pass(current, silent)
             current = custody.invocation_record(root, token)  # nothing projected reaches recovery or replay
         if not current or tokens != {token} or invocation_mismatch(current, expected, set()):
             raise ReviewRouteUnavailable("the original start does not belong to this review operation",
@@ -1188,10 +1199,8 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
                 claimant_slot_id=str(slot.slot_id or ""), claimant_operation_id=operation_id)
             owned = recorded_source_delivery(record)  # only now proven this seat's: what it recorded is said below
             if gateway is None:  # a projected gate attached above
-                gateway = (run_gateway(record, read_owned_gateway, attach=False) if attach_only else
+                gateway = (_attach_in_pass(record, silent) if attach_only else
                            seat_gateway(record, str(request.session_root or ""), custody_root=root)[1])
-                if attach_only:
-                    gateway.handshake()
             if "creditApproval" in run_request:
                 state = "in_flight"
                 if not attach_only:
@@ -1231,8 +1240,9 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
             actor = claim_closure_actor(slot, operation_id, row, str(exc), getattr(exc, "claim_resolution", None),
                                         code=exc.code, reset_at=getattr(exc, "reset_at", ""))
             return "", actor
-    except Exception:
-        pass
+    except Exception as exc:
+        if is_observation_hole(exc) or unanswered_code(exc):
+            lookup = "unavailable"
     finally:
         if gateway is not None:
             try:
@@ -1271,24 +1281,41 @@ def observe_recorded_review_start(root, request, slot, row, *, usage_ctx, subjec
 
 
 def pending_claim_observation(root, request, slot, row, operation_id, record, *, decide, usage_ctx, prompt_ref=None,
-                              raise_source_busy=False, delivery_status=None, wait=None, stop=None):
+                              raise_source_busy=False, delivery_status=None, wait=None, stop=None, silent=None):
     """A verified seat joins its claim. Only an admitted recovery can ask for a decision. An unresolved
     start retains the transport status its producer recorded; it says nothing about execution or spend.
     The claim settles from the store's own START (``settle_saved``), never a pass's projection of it. A run it binds is
     read only against the schema it was asked for: its ``wait``'s verified wire, else its START read strictly; a START
-    that cannot be read now defers that read to a later pass, never an answer read without it."""
-    from ouroboros.claudexor_daemon import read_owned_gateway
-    from ouroboros.delegate_engine_claims import closed_result, opted_in, resolution, review_cost_gap, settle_saved, words
+    that cannot be read now defers that read to a later pass, never an answer read without it. ``silent``: the pass's
+    memory of an engine that did not open (``_open_in_pass``)."""
+    from ouroboros.delegate_engine_claims import (
+        closed_result,
+        opted_in,
+        resolution,
+        review_cost_gap,
+        settle_saved,
+        words,
+    )
     from ouroboros.delegate_invocation import CLAIM, CLAIM_FAILURE, PENDING_PROJECTION, RECEIPT, read_review_invocation
-    from ouroboros.execution_domain import run_gateway
     from ouroboros.review_custody import _frozen_actor
     from ouroboros.review_operation import (
-        COLLECTED, DEFERRED, NEVER_DISPATCHED, START_UNBOUND, UNAVAILABLE, _OBSERVE_TIMEOUT_SEC,
-        _attach_only_run, _row_actor)
-    from ouroboros.review_session_custody import _can_decide_review_claim, claim_closure_actor, with_transport_status
+        COLLECTED,
+        DEFERRED,
+        NEVER_DISPATCHED,
+        START_UNBOUND,
+        UNAVAILABLE,
+        _attach_only_run,
+        _row_actor,
+    )
     from ouroboros.review_seat_outcome import raise_review_read_contention
-    from ouroboros.review_session_usage import (bound_run_pending, claim_failure_details, join_pending_source_delivery,
-                                                prompt_page_delivery, recorded_source_delivery)
+    from ouroboros.review_session_custody import _can_decide_review_claim, claim_closure_actor, with_transport_status
+    from ouroboros.review_session_usage import (
+        bound_run_pending,
+        claim_failure_details,
+        join_pending_source_delivery,
+        prompt_page_delivery,
+        recorded_source_delivery,
+    )
 
     if not opted_in(record) or record.get("state") == "started":
         return None
@@ -1306,9 +1333,7 @@ def pending_claim_observation(root, request, slot, row, operation_id, record, *,
         held, bound = None, {}
         addressed = {k: v for k, v in record.items() if k not in ("request", PENDING_PROJECTION)}  # no projected START
         try:
-            with run_gateway(record, lambda: read_owned_gateway(timeout_sec=_OBSERVE_TIMEOUT_SEC),
-                             timeout_sec=_OBSERVE_TIMEOUT_SEC, attach=False) as gateway:
-                gateway.handshake()
+            with _attach_in_pass(record, silent) as gateway:
                 held, read = settle_saved(root, gateway, addressed, raise_source_busy=raise_source_busy,
                                          decide=decide and _can_decide_review_claim(root, record, usage_ctx))
             if held is not None and held.run_id and held.invocation_id == token:
@@ -1346,3 +1371,224 @@ def pending_claim_observation(root, request, slot, row, operation_id, record, *,
     if accepted:
         actor.failure_code = "accepted_start_unbound"
     return join_pending_source_delivery(actor, gap), UNAVAILABLE if accepted and not credit else DEFERRED
+
+
+def _owned_engine_stamp(invocation):
+    """The owned engine's present process as its descriptor names it, rewritten at every start. ``None`` for a run of
+    another engine, an attach-only home or an engine with no descriptor: a wait for those is never shared."""
+    from ouroboros.claudexor_daemon import attach_home, owned_descriptor_path
+    from ouroboros.execution_domain import is_bound_ref, recorded_ref
+    from ouroboros.gateways.claudexor_metadata import descriptor_stamp
+
+    if is_bound_ref(recorded_ref(invocation)) or attach_home() is not None:
+        return None
+    return descriptor_stamp(owned_descriptor_path())
+
+
+def _open_in_pass(record, default, silent, **options):
+    """``run_gateway`` for one seat of a collecting pass. ``silent`` is that pass's memory of openings nothing answered
+    (engine -> failure): one process of the owned engine is waited for once, and a later seat meets that same failure
+    without opening it again, to be judged on its own evidence. Whatever an engine did say is never remembered."""
+    from ouroboros.execution_domain import run_gateway
+    from ouroboros.gateways.claudexor_observation import unanswered_code
+
+    engine = _owned_engine_stamp(record) if silent is not None else None
+    if engine is not None and engine in silent:
+        raise silent[engine]
+    try:
+        return run_gateway(record, default, **options)
+    except Exception as exc:
+        if engine is not None and unanswered_code(exc):
+            silent[engine] = exc
+        raise
+
+
+def _attach_in_pass(record, silent):
+    """``_open_in_pass`` for a start that names no run yet: attach-only, its opening bounded like a bound run's read.
+    Each opener makes the handshake its engine needs inside that bound; the caller makes no second one."""
+    from ouroboros.claudexor_daemon import read_owned_gateway
+    from ouroboros.review_operation import _OBSERVE_TIMEOUT_SEC as bound
+
+    return _open_in_pass(record, lambda: read_owned_gateway(timeout_sec=bound), silent, timeout_sec=bound, attach=False)
+
+
+def review_run_store_matches(root, gateway, invocation, run_id):
+    return review_run_store(root, gateway, invocation, run_id) is not None
+
+
+def review_run_store(root, gateway, invocation, run_id):
+    """The verified admitting store (empty for legacy); None when custody and transport do not agree."""
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.execution_domain import run_store_matches
+
+    bound = run(root, run_id)
+    if bound is not None:
+        if (bound.task_id, bound.invocation_id) != (invocation["task_id"], invocation["invocation_id"]):
+            return None
+        if bound.daemon_store_id:
+            return bound.daemon_store_id if run_store_matches(gateway, bound) else None
+    if opted_in(invocation):
+        return None
+    if (store := invocation.get("daemon_store_id")) and "creditApproval" in (invocation.get("request") or {}):
+        return store if store == getattr(gateway, "store_identity", "") else None
+    return ""  # legacy starts retain their earlier compatibility without a store witness
+
+
+def observe_bound_run(root, request, slot, row, invocation, run_id, timeout_sec, *, stop=None, silent=None):
+    """``(gateway, detail, start, store)``: one read of the run a review seat is bound to. Its own engine comes first: open
+    it (the handshake bounded like the reads), verify the run's admitting store (``review_run_store``), GET the run; the
+    caller reads on from that gateway, judging each later answer by that same ``store`` ("" for a legacy start that named
+    none), and closes it (``close_observer``). Where that engine gave no answer at all, a Plan seat's ``row`` admits the
+    final this host kept (``retained_plan_final``): no gateway and no store, beside the exact START that proves it.
+    Without a detail nothing can be read now: another store, or an engine that did not open. A failed GET is the
+    caller's to type. ``silent``: the pass's memory of an engine that did not open (``_open_in_pass``)."""
+    from ouroboros.claudexor_daemon import read_owned_gateway
+
+    gateway = reader = None
+    try:
+        gateway = _open_in_pass(invocation, lambda: read_owned_gateway(timeout_sec=timeout_sec), silent, timeout_sec=timeout_sec)
+        if (store := review_run_store(root, gateway, invocation, run_id)) is None:
+            return None, None, invocation, None
+        detail = gateway.get_run(run_id, timeout_sec=timeout_sec)
+        reader = gateway
+        return reader, detail, invocation, store
+    except Exception as exc:
+        kept = retained_plan_final(root, request, slot, row, run_id, exc, stop=stop)
+        if kept is not None:
+            return None, *kept, None
+        if gateway is not None:
+            raise
+        log.debug("attach-only review observation: daemon unavailable", exc_info=True)
+        return None, None, invocation, None
+    finally:
+        if reader is None:
+            close_observer(gateway)
+
+
+def close_observer(gateway):
+    """Close the engine an attach-only read opened; one that never opened, or a kept final, has none."""
+    if gateway is None:
+        return
+    try:
+        gateway.close()
+    except Exception:
+        log.debug("attach-only gateway close failed", exc_info=True)
+
+
+def retained_plan_final(root, request, slot, row, run_id, failure, *, stop=None):
+    """``(detail, start)`` to collect a Plan seat from while its run's engine is silent: the observation this host kept
+    of the run's whole final, beside the exact START that proves it (``_whole_kept_final``). None leaves the seat
+    pending. Only a read that received nothing opens it (``unanswered_code``): whatever an engine did say stands. A vote
+    is never read so: it needs the earlier answer beside its final, which only the engine can tell. The failed read is
+    one warning by its typed code, with the reason code of a final that cannot stand in; a busy store raises."""
+    from ouroboros.evidence_packs import evidence_read_contended
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.gateways.claudexor_observation import unanswered_code
+    from ouroboros.review_pause import _StopAsked
+    from ouroboros.triad_review import request_output_shape
+
+    if (row is None or not isinstance(failure, ClaudexorUnavailable) or request.surface != "plan_review"
+            or request_output_shape(request) != "plan_reply"):
+        return None
+    kept, reason, silence = None, "not_engine_silence", unanswered_code(failure)
+    if silence:
+        try:
+            kept, reason = _whole_kept_final(root, request, slot, row, run_id, stop)
+        except _StopAsked:
+            raise
+        except Exception as exc:
+            if evidence_read_contended(exc):
+                raise
+            reason = f"kept_evidence_unread:{type(exc).__name__}"
+    log.warning("Plan seat %s: its engine did not give run %s (%s, HTTP %s); %s", slot.slot_id, run_id,
+                silence or failure.code, failure.status_code or "none",
+                f"its kept final cannot stand in: {reason}" if kept is None else "the whole final this host kept is collected")
+    return kept
+
+
+def _whole_kept_final(root, request, slot, row, run_id, stop):
+    """``((detail, start), "")`` where this host's own records prove a seat's whole final, else ``(None, reason code)``.
+
+    The seat's author process is gone, and no Stop or Restart stands: asked before the kept bytes open and again before
+    anything is done with them. The binding its row saved, or its original prompt was proven to carry, names the exact
+    question, revision, wave, seat and frozen rights; the row's one token names the START as it was sent (never a waited
+    pass's projection of it) and the run bound to it, on the owned engine, in review custody that names the admitting
+    store. The rights asked, granted and enforced agree. A writable seat's records name one checking copy of one reviewed
+    root; who holds that copy now is asked under its own lock when its evidence is taken. The run succeeded, and its
+    retained terminal observation names it and carries the complete text: a preview, a withheld content and the engine's
+    own summary are not that final."""
+    from ouroboros.delegate_containment import _widened_access, granted_shape
+    from ouroboros.delegate_custody_current import run as custody_run
+    from ouroboros.delegate_custody_usage import summary_of
+    from ouroboros.delegate_invocation import read_review_invocation
+    from ouroboros.execution_domain import is_bound_ref, recorded_ref
+    from ouroboros.review_dispatch import (
+        invocation_mismatch,
+        recorded_binding_conflicts,
+        recorded_invocation_tokens,
+        review_operation_binding,
+    )
+    from ouroboros.review_operation import controller_state, operation_stop_state
+    from ouroboros.review_pause import _ask_stop
+    from ouroboros.review_seat_outcome import complete_session_primary_text, retained_terminal_detail
+    from ouroboros.review_session_custody import recorded_review_shape
+
+    usage, operation_id = row.get("usage") or {}, str(row["operation_id"])
+    root_task = str((request.reconciliation_identity or {}).get("root_task_id") or request.task_id)
+
+    def stopped():
+        _ask_stop(stop)
+        states = (operation_stop_state(root, task, propagate_busy=True) for task in {request.task_id, root_task})
+        return next((f"stop_{state}" for state in states if state), "")
+
+    if controller_state(usage.get("review_controller")) != "dead":
+        return None, "controller_not_proven_dead"
+    if reason := stopped():
+        return None, reason
+    tokens = recorded_invocation_tokens(row)
+    start = (read_review_invocation(root, operation_id, slot.slot_id, next(iter(tokens)), None, strict=True)
+             if len(tokens) == 1 else None)
+    run = custody_run(root, run_id)
+    identity = {"task_id": request.task_id, "surface": request.surface, "slot_id": slot.slot_id,
+                "operation_id": operation_id, "root_task_id": root_task}
+    if (start is None or run is None or not row.get("recovery_binding")
+            or recorded_binding_conflicts(row["recovery_binding"], review_operation_binding(request, slot, operation_id))
+            or invocation_mismatch(start, identity, tokens) or (start.get("state"), start.get("run_id")) != ("started", run_id)
+            or {row.get("delegated_run_id"), usage.get("delegated_run_id")} - {None, "", run_id}
+            or (run.run_id, run.invocation_id, run.task_id, run.root_task_id, run.review_slot_id)
+            != (run_id, start["invocation_id"], request.task_id, root_task, slot.slot_id)):
+        return None, "run_not_bound"
+    if is_bound_ref(recorded_ref(start)) or is_bound_ref(recorded_ref(run)):
+        return None, "engine_not_local"
+    if not run.review_owned:
+        return None, "run_not_review_owned"
+    if not run.daemon_store_id or {start.get("daemon_store_id"), start.get("handshake_store_id")} - {
+            None, "", run.daemon_store_id}:
+        return None, "store_not_proven"
+    body, granted = start.get("request") or {}, granted_shape(run)
+    if granted != recorded_review_shape(body) or granted.access != (slot.session_access or "readonly"):
+        return None, "access_not_proven"
+    copy = (run.authority_source, run.execution_root, run.target_root)
+    if granted.investigation and (not all(copy) or copy != (
+            start.get("authority_source"), start.get("execution_root"), start.get("target_root")) or copy[1:] != (
+            (body.get("execution") or {}).get("workspaceRoot"), (body.get("scope") or {}).get("root"))):
+        return None, "checking_copy_not_proven"
+    if run.terminal_state != "succeeded":
+        return None, f"run_{run.terminal_state or 'unfinished'}"
+    source = run.terminal_source
+    if not source.get("sha256"):
+        return None, "terminal_source_absent"
+    detail = (retained_terminal_detail(root, request.task_id, run_id, "succeeded", source, require_name=True)
+              if source.get("task_id") in (None, "", request.task_id) else None)
+    if detail is None:
+        return None, "terminal_source_foreign"
+    summary, primary = summary_of(detail), detail.get("primaryOutput")
+    if summary.get("contentWithheld"):
+        return None, "final_withheld"
+    if not summary.get("effectiveAccess") or _widened_access(detail, granted.access):
+        return None, "access_not_proven"
+    if not (isinstance(primary, dict) and primary.get("truncated") is False and complete_session_primary_text(primary)):
+        return None, "final_not_whole"
+    reason = stopped()
+    return (None, reason) if reason else ((detail, start), "")

@@ -691,23 +691,21 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("run_command", {
             "name": "run_command",
             "description": (
-                "Run a bounded foreground command in an allowed cwd; returns stdout+stderr and resolved cwd. "
-                "A builtin as cmd[0] (cd, export, ...) is refused: use cwd= or [\"sh\", \"-c\", \"cd x && a | b\"] (also pipes/chaining). "
-                "A background child (&, nohup) is no service: holding stdout/stderr it stalls the call until "
-                "timeout_sec; it ends with this task (local POSIX runs only; start_service keep_alive=true "
-                "outlives the task; so does one of a completed service_teardown=keep task). A stop by pid reaches exactly that process (your own $!, start_service's pid); "
+                "Run a foreground command in an allowed cwd; returns stdout+stderr and resolved cwd. "
+                "A background child (&, nohup) is no service: on local macOS/Linux it ends with this task, unless the task "
+                "has service_teardown=keep and completes; while it holds stdout/stderr it keeps the call waiting until "
+                "timeout_sec. start_service with keep_alive=true outlives the task. A stop by pid reaches exactly that process (your own $!, start_service's pid); "
                 "a name or command-line pattern (pkill -f, killall) also reaches other tasks', the owner's and this installation's processes. "
-                "Prefer read_file, search_code/query_code, write_file/edit_text to cat/head/sed, grep/find, redirects."
+                "read_file, search_code/query_code and write_file/edit_text do the work of cat/head/sed, grep/find and redirects "
+                "with source addresses and, for a person's file, a kept original."
             ),
             "parameters": {"type": "object", "properties": {
                 "cmd": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Argv as a JSON array of strings. Example: "
-                        "[\"git\", \"log\", \"--oneline\", \"-10\"]. NEVER "
-                        "pass a single string like \"git log\" or a "
-                        "stringified array like '[\"git\", \"log\"]'."
+                        "Argv as an array, one word per element: [\"git\", \"log\", \"-10\"]. No shell reads it: a pipe, &&, "
+                        "a glob, $VAR or a builtin (cd, export) needs [\"sh\", \"-c\", \"cd x && a | b\"]."
                     ),
                 },
 	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. task_drive, artifact_store, user_files and authorized absolute cwd forms are accepted, including Docker backend aliases inside active_workspace."},
@@ -719,7 +717,7 @@ def get_tools() -> List[ToolEntry]:
 	                    "type": "array",
 	                    "items": {"type": "string"},
 	                    "default": [],
-	                    "description": "Capture outputs=['report.txt'] in the task artifact_store. Success captures eligible paths even unchanged. Failure captures only files the run created or changed. Outside Cyber Pro system_repo files require uncommitted changes. What a file outside the run's Git project held before is kept. Do not move files to an assumed store path. A refused location prevents launch. Only outputs accept relative '../', resolved like absolute paths. cwd and file-tool rules still apply.",
+	                    "description": "Files to capture as results, e.g. ['report.txt']: each stays where it is and a copy goes to the task's artifact_store. Success captures unchanged ones too, failure only those the run created or changed; a system_repo file outside Cyber Pro needs uncommitted changes. What a file outside the run's Git project held before is kept. The rules of cwd and the file tools hold for each path; only here may a relative one use '../', taken from cwd and checked like an absolute path. One refused path stops the launch.",
 	                },
 	                "scratch": {
 	                    "type": "array",
@@ -727,17 +725,18 @@ def get_tools() -> List[ToolEntry]:
 	                    "default": [],
 	                    "description": (
 	                        (
-    'Throwaway verification files only, confined to cwd: new untracked files or untracked files this '
-    'task created earlier (adopted by sha, safe to redeclare). Tracked files and directories refuse. '
-    'Exempt from deliverable-output guards, never artifacts, excluded from the workspace patch.'
+    'Throwaway files for a check, inside a cwd that is in a Git worktree: new untracked ones, or untracked ones '
+    'this task made earlier. No artifact, not in the workspace patch, no note about undeclared files. A tracked file '
+    'or a directory is refused.'
 )
 	                    ),
 	                },
 	                "timeout_sec": {
 	                    "type": "integer",
 	                    "description": (
-	                        "Per-call timeout in seconds for long builds/tests (alias: timeout). Narrowed only by "
-	                        "the task's deadline or budget; one this platform cannot wait on is refused. Omit for the default."
+	                        "Seconds this call may take (alias: timeout). Omitted: the limit in Settings, "
+	                        f"{SETTINGS_DEFAULTS['OUROBOROS_TOOL_TIMEOUT_SEC']} unless changed. Only the task's deadline or "
+	                        "budget shortens it; one this platform cannot wait on is refused."
 	                    ),
 	                },
 	                **RESULT_VIEW_PARAMS,

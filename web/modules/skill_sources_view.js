@@ -12,6 +12,7 @@ import { isBuiltIn } from './skill_card_renderer.js';
 import {
     openAddSourceDialog, openFirstStartDialog, openRemoveSourceDialog, openRenameSourceDialog, openTrustDialog, sourceProblemsHtml,
 } from './skill_dialogs.js';
+import { captureQuestionPlace } from './confirm_dialog.js';
 import {
     authored, buttonHtml, chipHtml, isOwnSource, officialMarkHtml, plural, relativeAge, sourceAboutText, sourceAddressText,
     sourceWords, statusHtml, trayHtml, trustValueText,
@@ -104,7 +105,7 @@ const unusableRowHtml = (source) => `<div class="skills-source-row" data-source-
  *   catalog({refresh}), installedSkills(): rows|null, reloadAll(): Promise, toast(msg, tone, options), showMadeHere(),
  *   openSettings(path, options) }.
  */
-export function createSkillSources({ pane, host, api = skillSourcesApi }) {
+export function createSkillSources({ pane, host, api = skillSourcesApi, readView }) {
     let catalog = null;
     let destroyed = false;
     let generation = 0;
@@ -150,7 +151,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
             </div>`;
         const card = pane.querySelector('.skills-sources-card');
         const active = document.activeElement;
-        const focused = card.contains(active) ? active?.closest('[data-source-action], [data-source-menu]') : null;
+        const focused = card.contains(active) ? active?.closest('[data-source-action], [data-source-menu], [data-official-mark]') : null;
         const items = itemsBySource();
         const health = healthById();
         const installed = builtInInstalled();
@@ -169,8 +170,8 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
                     health: health.get(source.id), installed })).join('')}${unusable.map(unusableRowHtml).join('')}</div>`;
         // A row drawn again keeps focus on its current control, not an old one.
         if (focused) {
-            const target = [...pane.querySelectorAll('[data-source-action], [data-source-menu]')].find((node) =>
-                ['sourceAction', 'sourceId', 'sourceMenu'].every((key) => node.dataset[key] === focused.dataset[key]));
+            const target = [...pane.querySelectorAll('[data-source-action], [data-source-menu], [data-official-mark]')].find((node) =>
+                ['sourceAction', 'sourceId', 'sourceMenu', 'officialSource'].every((key) => node.dataset[key] === focused.dataset[key]));
             (target || pane.querySelector('[data-source-action="add"]'))?.focus({ preventScroll: true });
         }
     }
@@ -208,7 +209,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         if (message) host.toast(message, 'ok');
     }
 
-    async function confirmFirstStart(canOpen = () => true) {
+    async function confirmFirstStart(canOpen = captureQuestionPlace(readView)) {
         if (!catalog) await readCatalog();
         const rows = unconfirmedHubRows(sourceRows());
         if (!rows.length || destroyed || !canOpen()) return;
@@ -293,7 +294,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
             else if (action === 'skill_sources') host.openSettings('skill-sources', { opener: target });
             else if (source) await run(action, source);
         } catch (err) {
-            host.toast(err?.message || String(err), 'danger', { translate: false });  // the host's own words
+            host.toast(err?.message || String(err), 'danger', { translate: 'server' });
         }
     };
     pane.addEventListener('click', onClick);

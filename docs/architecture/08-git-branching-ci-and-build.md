@@ -56,7 +56,7 @@ After a check that passed, the recovery point moves to the clean commit that was
 
 ### CI topology
 
-**No workflow runs on every pull request**, and none of these holds up a merge; DEVELOPMENT §14 tells what is checked before one.
+**No workflow runs on every pull request**, and none of these holds up a merge; DEVELOPMENT §14 tells what is checked before one. The files lie in `.github/workflows/`.
 
 | Event | What runs |
 |---|---|
@@ -137,7 +137,7 @@ Its paid part, `live`, uses API keys and the script of the made-up task to let a
 - `context-gate.yml` checks whether my context still fits the windows of models: `scripts/context_gate.py` runs its tests without keys, and `scripts/nano_reference_capacity.py` measures the smallest mode with inputs fixed by their hashes.
 - `desktop-window.yml` checks on Windows whether the window fits (§3) and whether the separate window with the requests of a turn opens, compares two requests and switches rooms.
 - `dependency-graph.yml` reports the engine named in `ouroboros/claudexor_runtime_pin.json` as something I need at run time, not as a package of Python or Node, and may write only contents.
-- `scorecard.yml` has its actions pinned by commit and may only read, publish security events and prove its identity.
+- `.github/workflows/scorecard.yml` has its actions pinned by commit and may only read, publish security events and prove its identity.
 
 Facts about the project for others are in `CODE_OF_CONDUCT.md`, `CITATION.cff`, `site/paper/index.html` and `docs/benchmarks/evidence.json`; the README decides what is claimed about benchmarks.
 

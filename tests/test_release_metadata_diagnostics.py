@@ -657,7 +657,9 @@ def test_missing_required_readme_is_unavailable_while_optional_older_carriers_ar
     ("ouroboros/new.py", "value = 1\n", "no module docstring"),
     ("tests/conftest.py", "def test_misplaced(): pass\n", "contains test functions"),
 ])
-def test_author_formatter_also_preserves_non_release_staged_checks(candidate, path, content, expected):
+def test_author_formatter_also_preserves_non_release_staged_checks(candidate, monkeypatch, path, content, expected):
+    """The second call refuses for these, and the first one before a panel is paid; a review without a commit goes on."""
+    from ouroboros.tools import git
     from ouroboros.tools.commit_gate import bind_author_commit_candidate
 
     candidate._author_commit_source = SimpleNamespace(block_reason="critical_findings", status="reviewed")
@@ -669,6 +671,11 @@ def test_author_formatter_also_preserves_non_release_staged_checks(candidate, pa
     _git(candidate.repo_dir, "add", ".")
     result = bind_author_commit_candidate(candidate, "candidate", {"fingerprint": "current"})
     assert expected in result
+    monkeypatch.setattr("ouroboros.tools.review_helpers.check_worktree_readiness", lambda *a, **kw: [])
+    candidate._author_commit_source = None
+    first, look = (git._preflight_and_tests_gate(candidate, "candidate", 0, classification_paths=[path], skip_tests=True,
+                                                 review_only=review_only) for review_only in (False, True))
+    assert first["message"] == result and first["block_reason"] == "preflight" and look is None
 
 
 @pytest.mark.parametrize("message,reason", [

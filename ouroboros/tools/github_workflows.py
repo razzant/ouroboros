@@ -209,7 +209,8 @@ def get_run(read) -> str:
     status = str(run.get("status") or "unknown")
     if not job_id and status != "completed":
         return _refuse(ctx, f"⚠️ TOOL_ERROR: run {run_id} attempt {attempt_read} in {owner}/{name} is {status}; GitHub "
-                            "serves the log of a completed run only, so no log was requested.", "TOOL_ERROR")
+                            "serves the log of a completed run only, so no log was requested. A completed job's own log "
+                            "can be read now with job_id; detail='full' without include lists the jobs.", "TOOL_ERROR")
 
     # Pinned to the attempt the metadata read observed: a re-run between the two reads cannot swap the bytes.
     # A queued or in-progress run has no CLI run log yet, so a completed job's own log is read from the
@@ -380,7 +381,8 @@ def download(read) -> str:
         return read.refuse("⚠️ TOOL_ARG_ERROR: download requires kind=artifact.")
     artifact_id, cap = _whole(read.args.get("target")), _whole(read.args.get("max_bytes"))
     if artifact_id is None or cap is None:
-        return _refuse(ctx, "⚠️ TOOL_ARG_ERROR: target and max_bytes are whole numbers.", no_effect=True)
+        return _refuse(ctx, "⚠️ TOOL_ARG_ERROR: target and max_bytes are whole numbers; max_bytes, the byte cap of this "
+                            f"download, is required: 1..{ARTIFACT_MAX_BYTES_CEILING}.", no_effect=True)
     if artifact_id <= 0:
         return _refuse(ctx, "⚠️ TOOL_ARG_ERROR: target is the id github_read(method='list', kind='artifact', target=run_id) shows.", no_effect=True)
     if not 1 <= cap <= ARTIFACT_MAX_BYTES_CEILING:

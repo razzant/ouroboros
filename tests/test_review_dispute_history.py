@@ -1707,7 +1707,7 @@ def test_a_history_cut_kept_for_a_seat_is_undone_when_the_settlement_fills_past_
         assemble.shorten_history = shorten
     monkeypatch.setattr(governance_context, "settled_by_fit", lambda governance, tokens, limit, measure: (
         left_out if tokens + left_out <= limit else 0))
-    assemble.shorten_history, assemble.reset, assemble.governance = shorten, reset, (lambda: "governance")
+    assemble.shorten_history, assemble.reset, assemble.governance = shorten, reset, (lambda: state["extra"])
     assemble.settle = lambda extra: state.update(extra=extra)
     ctx = SimpleNamespace(_review_degraded_reasons=[])
     prompt, _stable, error = fit_triad_prompt(models, assemble, "files", "diff", "changed", ".", ctx=ctx, slots=[

@@ -14,6 +14,7 @@ import { introFailure, introView, openCodeCheck, openIntroduction, ruleSuggestio
 import { confirmLink, connectSsh, normalizeChannel, normalizeLink, readLink, readRemoteCode, reconnectLink, revokeLink } from '../modules/peer_links_api.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { overlayPage } from './helpers/overlay_page.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 const strip = (html) => html.replace(/<[^>]+>/g, ' ').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
 const settled = async (rounds = 6) => { for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
@@ -122,6 +123,22 @@ test('reopening an SSH-made link\'s check reads the other computer\'s code again
     assert.ok(!view.control('[data-intro-match]').disabled);
     await view.press('[data-intro-match]');
     assert.deepEqual(calls.at(-1), ['confirm', 'lnk-velm', { confirmRemote: true }]);
+});
+
+test('the sheet is one layer over the page: Back waits with it while a confirmation is out, then closes it', async (t) => {
+    const layers = shellStack(t);
+    const view = sheetPage(t);
+    let refuse;
+    const sheet = openCodeCheck(pending(), { api: { confirmLink: () => new Promise((_done, fail) => { refuse = fail; }) } });
+    await settled();
+    await view.press('[data-intro-match]');
+    assert.equal(view.control('[role="dialog"]').getAttribute('aria-busy'), 'true');
+    layers.back('host-back');
+    assert.deepEqual([sheet.closed, layers.size()], [false, 1], 'a held sheet keeps its layer, so Telegram keeps its Back');
+    refuse(refusal(409, 'remote_code_mismatch'));
+    await settled();
+    layers.back('host-back');
+    assert.deepEqual([sheet.closed, layers.size()], [true, 0]);
 });
 
 test('two codes that differ: They match stays off and the sheet says not to confirm', async (t) => {
@@ -323,7 +340,7 @@ test('Reconnect refused: Panic, an unreadable switch, a removed link and one the
     const page = blockPage(t, () => [broken], { reconnectLink: async () => { throw refusal(502, 'other', { error: 'Quill 7 did not answer' }); } });
     await page.press('[data-own-act="reconnect"]');
     const [said] = page.said('p-velm:channel').children;
-    assert.deepEqual([said.textContent, said.dataset.i18nAuthored], ['Quill 7 did not answer.', '']);
+    assert.deepEqual([said.textContent, said.dataset.i18nServer], ['Quill 7 did not answer.', '']);
 });
 
 test('the translator is asked for a linked row\'s and the introduction\'s words, never for a name, an SSH name or an answer', (t) => {

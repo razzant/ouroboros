@@ -157,16 +157,16 @@ def index_path(drive_root: Any) -> pathlib.Path:
 
 @contextlib.contextmanager
 def _ledger_lock(drive_root: Any) -> Iterator[None]:
-    """Exclusive lock around compare-revision-then-write; failure permits no mutation."""
+    """Exclusive lock around compare-revision-then-write; failure permits no mutation and names its ``reason``."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 
-    lock_path = pathlib.Path(drive_root) / "locks" / LEDGER_LOCK_NAME
-    try:
-        fd = acquire_exclusive_file_lock(lock_path, timeout_sec=4.0, stale_sec=90.0, owner_aware_stale=True)
-    except Exception:
-        fd = None
+    lock_path, held, fd = pathlib.Path(drive_root) / "locks" / LEDGER_LOCK_NAME, {}, None
+    with contextlib.suppress(Exception):
+        fd = acquire_exclusive_file_lock(lock_path, timeout_sec=4.0, stale_sec=90.0, owner_aware_stale=True, outcome=held)
     if fd is None:
-        raise OSError(f"review ledger lock unavailable at {lock_path}")
+        error = OSError(f"review ledger lock unavailable at {lock_path}")
+        error.reason = held.get("reason", "unknown")  # ``maintenance_jobs.contention`` needs a reported lock conflict
+        raise error
     try:
         yield
     finally:

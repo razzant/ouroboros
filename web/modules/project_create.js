@@ -14,6 +14,7 @@ import { revealPastFade } from './scroll_fade.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { errorWords, setResult } from './ui_primitives.js';
 import { bindDialogFocus, bindMenu } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 
 // Mirrored from the frozen backend PROJECT_NAME_MAX contract.
 const PROJECT_NAME_MAX = 80;
@@ -28,11 +29,11 @@ const SOURCES = [
 const failureWords = (e) => (e?.body?.error_code === 'auth_required'
     ? { text: 'Set up Git access where Ouroboros runs the clone. For a managed work container, ask the operator.', tone: 'danger',
         details: errorWords(e).details }
-    : errorWords(e, { authored: true }));
-// A refused write as its dialog says it: the server's sentence and the raw error stay as written.
+    : errorWords(e, { authored: 'server' }));
+// A refused write as its dialog says it: the server's sentence, and the raw error as written.
 const failureCopy = (e) => {
-    const { text, details, authored } = errorWords(e, { authored: true });
-    return { ...(authored ? { body: '{reason}', bodyParams: { reason: text } } : { body: text }),
+    const { text, details, authored } = errorWords(e, { authored: 'server' });
+    return { ...(authored ? { body: '{reason}', bodyParams: { reason: { own: text, said: authored } } } : { body: text }),
         details: { summary: 'Details', rows: [{ label: 'Error', value: details, authored: true }] } };
 };
 
@@ -87,7 +88,7 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
         `;
         const q = (sel) => backdrop.querySelector(sel);
         let settled = false;
-        let disposeFocus = () => {};
+        let disposeFocus = () => {}, disposeLayer = () => {};
 
         const resultNode = q('[data-np-error]');
         const setError = (result) => setResult(resultNode, typeof result === 'string' ? { text: result, tone: 'danger' } : result || {});
@@ -132,6 +133,7 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
             if (settled) return;
             settled = true;
             browser.dispose();
+            disposeLayer();
             disposeFocus();
             backdrop.remove();
             resolve(value);
@@ -182,6 +184,7 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
             initialFocus: q('[data-np-name]'),
             onEscape: () => finish(null),
         });
+        disposeLayer = bindDialogLayer(q('[role="dialog"]'), () => finish(null));
     });
 }
 
@@ -192,6 +195,17 @@ let repositionOpenProjectRowMenu = null;
  *  by the anchor, closing once the anchor is gone or hidden or a pin's save it showed ended, and its head's words. */
 export function repositionProjectRowMenu() {
     repositionOpenProjectRowMenu?.();
+}
+
+/** Say that a change of a row failed. A row menu opened since it was sent closes first, the keyboard back on its row: the
+ *  menu would be drawn over the alert, while Back would take the alert from under it. */
+function sayFailure(title, err) {
+    closeOpenProjectRowMenu?.({ restoreFocus: true });
+    return openConfirmDialog({
+        title,
+        ...failureCopy(err),
+        alert: true,
+    });
 }
 
 const shown = (node) => Boolean(node?.isConnected && node.getClientRects().length);
@@ -305,8 +319,12 @@ export function openProjectRowMenu(project, {
         <span id="${MENU_NAME}" hidden data-i18n-skip></span>
     `;
     paintHead(menu, nameOf(), { status, when });
-    // After a dialog the keyboard returns to the row, or to the fallback when the row has gone or hidden meanwhile.
-    const focusBack = () => (shown(anchorEl) ? anchorEl : fallbackFocus)?.focus();
+    // After a dialog the keyboard returns to the row, or to the fallback when the row has gone or hidden meanwhile. Once
+    // the owner has moved it elsewhere (a form opened while the change was sent), it stays there.
+    const focusBack = () => {
+        const at = document.activeElement;
+        if (at === document.body || !shown(at)) (shown(anchorEl) ? anchorEl : fallbackFocus)?.focus();
+    };
     let binding;
     const close = (options) => binding?.close(options);
     menu.addEventListener('click', async (event) => {
@@ -333,13 +351,7 @@ export function openProjectRowMenu(project, {
                 });
             } else if (newName && (newName !== named || nameIsFallback)) {
                 try { await apiClient.projectUpdate(project.id, newName); onChanged?.(); }
-                catch (e) {
-                    await openConfirmDialog({
-                        title: 'Rename failed',
-                        ...failureCopy(e),
-                        alert: true,
-                    });
-                }
+                catch (e) { await sayFailure('Rename failed', e); }
             }
             focusBack();
         } else if (action === 'folder') {
@@ -358,13 +370,7 @@ export function openProjectRowMenu(project, {
                 // Its answer is the registry's own word: the Project was fenced `deleting` before the reply came.
                 let fenced = false;
                 try { await apiClient.projectDelete(project.id); fenced = true; }
-                catch (e) {
-                    await openConfirmDialog({
-                        title: 'Delete did not finish',
-                        ...failureCopy(e),
-                        alert: true,
-                    });
-                }
+                catch (e) { await sayFailure('Delete did not finish', e); }
                 finally { onChanged?.({ authoritative: true, ...(fenced && { projectId: project.id, lifecycle: 'deleting' }) }); }
             }
             focusBack();

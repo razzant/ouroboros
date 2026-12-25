@@ -8,11 +8,12 @@ from typing import Any, Callable, Dict, Optional
 
 from ouroboros.review_seat_outcome import (
     SESSION_ANSWER_CHECKPOINT, complete_session_primary_text, delivered_answer, owe_session_read, owed_session_read,
-    checkpoint_verdict_input, read_session_answer_checkpoint, session_earlier_evidence,
+    checkpoint_verdict_input, read_session_answer_checkpoint, session_earlier_evidence, terminal_primary,
 )
 from ouroboros.review_session_preparation import require_review_start_current, require_replay_author
 from ouroboros.review_state_custody import (  # noqa: F401 — session collection API
-    lookup_recorded_continuation_start, observe_recorded_review_start, open_review_checkout_gap, pending_claim_observation,
+    close_observer, lookup_recorded_continuation_start, observe_recorded_review_start, open_review_checkout_gap,
+    pending_claim_observation, review_run_store,
 )
 
 log = logging.getLogger(__name__)
@@ -612,29 +613,6 @@ def _can_decide_review_claim(root, record, author):
         return False
 
 
-def review_run_store_matches(root, gateway, invocation, run_id):
-    return review_run_store(root, gateway, invocation, run_id) is not None
-
-
-def review_run_store(root, gateway, invocation, run_id):
-    """The verified admitting store (empty for legacy); None when custody and transport do not agree."""
-    from ouroboros.delegate_custody_current import run
-    from ouroboros.delegate_engine_claims import opted_in
-    from ouroboros.execution_domain import run_store_matches
-
-    bound = run(root, run_id)
-    if bound is not None:
-        if (bound.task_id, bound.invocation_id) != (invocation["task_id"], invocation["invocation_id"]):
-            return None
-        if bound.daemon_store_id:
-            return bound.daemon_store_id if run_store_matches(gateway, bound) else None
-    if opted_in(invocation):
-        return None
-    if (store := invocation.get("daemon_store_id")) and "creditApproval" in (invocation.get("request") or {}):
-        return store if store == getattr(gateway, "store_identity", "") else None
-    return ""  # legacy starts retain their earlier compatibility without a store witness
-
-
 def review_start_submission(invocation, end, root, launch_source, submit, *, request, start=None, token="", claimed=False,
                             first=False, replay_source=None, submit_first=None, sender=None, fresh_credit=False, gateway=None):
     """Legacy continuations restore before executor admission; claims restore within their single sender's lease."""
@@ -1225,7 +1203,7 @@ def full_session_answer(gateway: Any, run_id: str, detail: Dict[str, Any], *, ch
     supplied. While one half may still arrive, ``checkpoint_owed`` preserves the other across both explicit and
     background collection; completed collections need no such checkpoint.
     ``halt`` is asked after each read: once it raises, nothing more is read or kept."""
-    from ouroboros.delegate_output import _resolve_full_primary_output, _without_earlier_output, resolve_terminal_primary
+    from ouroboros.delegate_output import _resolve_full_primary_output, resolve_terminal_primary
     from ouroboros.delegate_progress import poll_bound
     from ouroboros.review_verdict_extraction import pairs_with_final
 
@@ -1235,9 +1213,8 @@ def full_session_answer(gateway: Any, run_id: str, detail: Dict[str, Any], *, ch
             gateway, run_id, detail, expected_store=store, timeout_sec=None if timeout_sec is None else poll_bound(timeout_sec), halt=halt)
         earlier = session_earlier_evidence(primary)
     else:
-        observed = detail.get("primaryOutput")
         primary, full_ok, disclosure = final_read or _resolve_full_primary_output(
-            gateway, run_id, _without_earlier_output(observed) if isinstance(observed, dict) else observed, check="prefix", expected_store=store)
+            gateway, run_id, terminal_primary(detail), check="prefix", expected_store=store)
         earlier = {key: value for key, value in earlier_on_record.items() if not key.startswith("official_final_")}
     halt()
     answer = complete_session_primary_text(primary)
@@ -1262,11 +1239,9 @@ def full_session_answer(gateway: Any, run_id: str, detail: Dict[str, Any], *, ch
         refusal.final_retry = final_retry
         refusal.final_gap = earlier
         raise refusal
-    if paired and (not full_ok or not answer):
-        return "", earlier
-    text = answer if paired else (
-        str(primary.get("text") or "") if isinstance(primary, dict) else "" if primary is None else str(primary)
-    )
+    if paired:
+        return answer if full_ok else "", earlier
+    text = str(primary.get("text") or "") if isinstance(primary, dict) else "" if primary is None else str(primary)
     if not text.strip() and not earlier:
         final_summary = detail.get("finalSummary")
         text = final_summary if isinstance(final_summary, str) else ""
@@ -1274,20 +1249,23 @@ def full_session_answer(gateway: Any, run_id: str, detail: Dict[str, Any], *, ch
 
 
 def collected_session_answer(root, gateway, request, slot, operation_id, run_id, invocation, detail, wait, timeout_sec, store="", halt=lambda: None):
-    """Return both texts, framing and pin, or None while the wait's sole read is owed. Check halt between reads."""
+    """Return the final, earlier evidence, framing and checkpoint digest, or None while a pinned read is owed.
+    Keep the verified half and retry only the other against the same terminal; ask halt between reads.
+    A Plan final kept by this host needs no gateway. Its checkpoint's earlier evidence stands, including {} for
+    confirmed absence. Without a recorded lookup, name the transport gap instead of claiming absence."""
     from types import SimpleNamespace
 
-    from ouroboros.delegate_output import _resolve_full_primary_output, _without_earlier_output, earlier_output_read, terminal_answer_identity
+    from ouroboros.delegate_output import _resolve_full_primary_output, earlier_output_read, terminal_answer_identity
     from ouroboros.review_verdict_extraction import successful_ask_answer
 
     binding, digest, owed, witness = owed_session_read(root, request, slot, operation_id, run_id, invocation, wait)
     if witness and witness != terminal_answer_identity(detail, run_id):
         return None
-    observed = detail.get("primaryOutput")
+    owed = "" if gateway is None else owed
     look = dict(timeout_sec=timeout_sec, expected_store=store, halt=halt)
     retried = session_earlier_evidence(earlier_output_read(gateway, run_id, detail, **look, owed=True)) if owed == "earlier" else None
-    final = (_resolve_full_primary_output(gateway, run_id, _without_earlier_output(observed) if isinstance(observed, dict)
-                                          else observed, check="prefix", expected_store=store) if owed == "final" else None)
+    final = (_resolve_full_primary_output(gateway, run_id, terminal_primary(detail), check="prefix", expected_store=store)
+             if owed == "final" else None)
     if (retried or {}).get("retry") == "transient" or (final and not final[1] and (final[2] or {}).get("retry") == "transient"):
         return None
     checkpoint = read_session_answer_checkpoint(root, binding, manifest_sha256=digest)
@@ -1296,6 +1274,10 @@ def collected_session_answer(root, gateway, request, slot, operation_id, run_id,
     if not witness and checkpoint and (stamp := checkpoint["terminal_answer_identity"]) and stamp != terminal_answer_identity(detail, run_id):
         return None  # an explicit read has no pinned wait; do not pair an earlier report with another completion
     recorded = (checkpoint or {}).get("earlier_assistant_output")
+    if gateway is None:
+        earlier = ({key: value for key, value in recorded.items() if not key.startswith("official_final_")}
+                   if isinstance(recorded, dict) else {"unknown": "no_transport", "retry": "transient"})
+        return complete_session_primary_text(terminal_primary(detail)), earlier, bool(successful_ask_answer(detail, run_id)), digest
     recorded = recorded if isinstance(recorded, dict) and recorded.get("retry") != "transient" else retried
     if checkpoint is not None and checkpoint["text"]:
         earlier = recorded if recorded is not None else session_earlier_evidence(
@@ -1463,10 +1445,7 @@ def _engine_stopped_output(root: Any, outcome: Dict[str, Any], *, wait: Optional
     except Exception as exc:
         raise OSError(f"run {run_id}: its stopped output does not read now ({type(exc).__name__})") from exc
     finally:
-        try:
-            gateway.close()
-        except Exception:
-            log.debug("stopped output reread: gateway close failed", exc_info=True)
+        close_observer(gateway)
     if getattr(stopped, "review_partial_output_retry", "") == "transient":
         raise OSError(f"run {run_id}: its stopped output still does not read whole now")
     return told(getattr(stopped, "review_partial_output", ""), getattr(stopped, "review_partial_output_gap", ""))

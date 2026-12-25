@@ -6,7 +6,9 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { initDashboard } from '../modules/dashboard.js';
+import { hostLivePage, settingsShows } from '../modules/live_pages.js';
 import { forgetSettingRows } from '../modules/settings_controls.js';
+import { showToast } from '../modules/toast.js';
 import { initUpdateStatus, updateReadTicket } from '../modules/update_status.js';
 import { initUpdates } from '../modules/updates.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
@@ -43,10 +45,12 @@ const OLD_REPLY = new RegExp(`${OLD_WORDS.source}|v7\\.13\\.9-old`);
 
 /** The app's three readers over one socket and one server. Every status read waits in `asked` (in the order the
  *  page sent them) until the test answers it; `cue()` is the socket's progress notice, which both readers follow. */
-function start(t, { channel = 'qa', first = null, settings = true } = {}) {
+function start(t, { channel = 'qa', first = null, settings = true, visualViewport } = {}) {
     forgetSettingRows();
     const env = setup(t);
     const { mount, routes, window, document } = env;
+    window.visualViewport = visualViewport;
+    document.documentElement = Object.assign(new NodeStub('html'), { clientWidth: 1280, clientHeight: 800 });
     const handlers = new Map();
     let connected = true;
     const ws = { send() {}, isConnected: () => connected,
@@ -69,6 +73,8 @@ function start(t, { channel = 'qa', first = null, settings = true } = {}) {
     const asked = [];
     routes.set('/api/update/status', () => (first ? Promise.resolve(response(first)) : new Promise((resolve) => asked.push(resolve))));
     const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const drawerScrim = Object.assign(new NodeStub(), { id: 'nav-drawer-backdrop', hidden: true });
+    mount.append(drawerScrim);
     const foot = new NodeStub(); foot.className = 'sidebar-foot-meta'; mount.append(foot);
     const version = new NodeStub('span'); version.id = 'nav-version'; version.textContent = '7.13.3'; foot.append(version);
     const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
@@ -88,6 +94,9 @@ function start(t, { channel = 'qa', first = null, settings = true } = {}) {
     });
     const tab = dashboard.page.querySelector('[data-dashboard-tab="updates"]');
     const primary = panel.querySelector('#btn-update-primary');
+    const updates = panel.querySelector('#page-updates');
+    primary.getBoundingClientRect = () => ({ left: 30, right: 180, top: 100, bottom: 140, width: 150, height: 40 });
+    updates.getBoundingClientRect = () => ({ left: 0, right: 1280, top: 0, bottom: 800 });
     // A wide window: the list beside the open page, which has a box while the Dashboard is the page shown. `narrow`
     // makes it one column, whose list shows no page until a row opens one as a level.
     let wide = true;
@@ -95,7 +104,7 @@ function start(t, { channel = 'qa', first = null, settings = true } = {}) {
     dashboard.page.getBoundingClientRect = () => ({ width: wide ? 1280 : 320 });
     dashboard.page.querySelector('.dashboard-panels').getClientRects = paneBox;
     panel.getClientRects = () => (panel.hidden ? [] : paneBox());
-    const app = { ...env, ws, asked, dashboard, header, panel, primary, headerRead: () => headerRead,
+    const app = { ...env, state, ws, asked, dashboard, header, panel, primary, drawerScrim, headerRead: () => headerRead,
         row: () => tab.querySelector('[data-dashboard-answer]').textContent,
         summary: () => panel.querySelector('#updates-summary').textContent,
         action: () => (primary.hidden ? '' : `${primary.dataset.action}${primary.disabled ? ' (held)' : ''}`),
@@ -2109,5 +2118,579 @@ for (const [channel, words] of [['stable', []], ['qa', [`${FOUND_C} Could not re
             body: { error: REFUSAL, reason: 'request_not_recorded', check_saved: false, update_channel: channel,
                 available: true, latest_version: '7.15.0', latest_short_sha: 'cccccccc' } });
         assert.deepEqual([pressWords(app), app.posts('/api/update/description')], [words, 1]);
+    });
+}
+
+// ---- The version row's arrival toast and the page that shows its build (#5441) ---------------------------------------
+// The toast stands until it is dismissed, and its one action opens Updates. The page on screen under either list ends it
+// and lets none mount; the build whose Update was seen there is announced, any other is still due once the page is left.
+
+// The arrival is the one notice here with an action; its words are the translation overlay's to change.
+const arrivals = (app) => app.document.body.querySelectorAll('.toast-action').length;
+const build = (sha, facts = {}) => offer('qa', { ...BASE, latest_sha: sha, checked_target_sha: sha, ...facts });
+const answerAll = async (app, seen) => { while (app.asked.length) await app.answer(app.asked.shift(), seen); };
+const toMain = async (app, seen) => { await app.go('chat'); await answerAll(app, seen); };
+// settings.js: the place is shown, then it says its level, opened now or returned to.
+const toSettings = async (app, how) => {
+    hostLivePage('updates', app.mount.appendChild(new NodeStub()));
+    Object.assign(app.state, { activePage: 'settings', settingsPath: 'updates' });
+    app.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'settings' } }));
+    settingsShows('updates', how);
+    await settle();
+};
+
+for (const [entry, enter] of [
+    ['a door to the Dashboard\'s page', (app) => app.go('dashboard', 'updates')],
+    ['the Dashboard returned to with that page open', (app) => app.go('dashboard')],
+    ['its row in Settings', (app) => toSettings(app, 'opened')],
+]) {
+    test(`Updates entered by ${entry} ends the arrival toast at once and nothing else: another notice, the capsule, the menu's mark and Update stay`, async (t) => {
+        const app = start(t);
+        const html = app.document.documentElement;
+        await toMain(app, build(C_SHA.b));
+        const other = showToast('Saved.', 'ok', { ttl: 0, haptic: false });
+        assert.deepEqual([arrivals(app), app.pill(), html.dataset.updateMark], [1, 'Update', 'ok']);
+        await enter(app);
+        assert.deepEqual([arrivals(app), app.asked.length], [0, 1], 'before the page has read anything');
+        await answerAll(app, build(C_SHA.b));
+        assert.deepEqual([app.toasts(), app.pill(), html.dataset.updateMark, app.action()], [[other.textContent], 'Update', 'ok', 'update']);
+        await toMain(app, build(C_SHA.b));
+        assert.equal(arrivals(app), 0, 'nor does it come back over Main');
+        await app.answer(await app.askRow(), build(C_SHA.c));
+        assert.equal(arrivals(app), 1, 'a newer build has its own');
+    });
+}
+
+test('one column: the Dashboard\'s list shows no page, so the arrival toast stands over it until its row opens Updates', async (t) => {
+    const app = start(t);
+    app.narrow();
+    await toMain(app, build(C_SHA.b));
+    await app.go('dashboard');
+    assert.equal(arrivals(app), 1);
+    await app.openRow();
+    assert.equal(arrivals(app), 0);
+});
+
+test('a door past Updates to another page of the Dashboard leaves the arrival toast', async (t) => {
+    const app = start(t);
+    await toMain(app, build(C_SHA.b));
+    await app.go('dashboard', 'costs');
+    assert.equal(arrivals(app), 1, 'Updates, the page left open there, was never on screen');
+});
+
+const FAILED_BEFORE = { update_progress: { operation_id: 'op-old', active: false, result: 'failed', outcome: 'failed', target_sha: 'e'.repeat(40),
+    current_generation: true, outcome_at: '2026-12-06T11:00:00Z' } };
+const seeAgain = async (app) => { app.document.hidden = false; app.document.dispatchEvent({ type: 'visibilitychange' }); await settle(); };
+for (const [what, happens, due] of [
+    ['showed with its Update', (app) => answerAll(app, build(C_SHA.b)), 0],
+    ['showed with its Update beside an older failed attempt', (app) => answerAll(app, build(C_SHA.b, FAILED_BEFORE)), 0],
+    ['painted in a hidden tab and showed once the tab was seen', async (app) => {
+        app.document.hidden = true;
+        await answerAll(app, build(C_SHA.b));
+        await seeAgain(app);
+    }, 0],
+    ['painted only while its tab was hidden', async (app) => { app.document.hidden = true; await answerAll(app, build(C_SHA.b)); }, 1],
+    ['had not read yet', async (app) => {
+        app.asked.shift();
+        await app.answer(await app.askRow(), build(C_SHA.b));
+    }, 1],
+    ['could not read, under one list and then the other', async (app) => {
+        const page = app.asked.shift();
+        await app.answer(await app.askRow(), build(C_SHA.b));
+        await app.answer(page, { error: 'starting' }, 503);
+        assert.equal(app.summary(), 'Could not refresh update status.');
+        await toSettings(app, 'returned');
+    }, 1],
+]) {
+    test(`a build the open page ${what} is ${due ? 'announced once the page is left' : 'not announced again in Main'}; none stands over the page`, async (t) => {
+        const app = start(t);
+        await toMain(app, current('qa', BASE));
+        await app.go('dashboard', 'updates');
+        await happens(app);
+        assert.equal(arrivals(app), 0);
+        await app.go('chat');
+        await seeAgain(app);
+        assert.equal(arrivals(app), due, 'before anything is read again');
+        await answerAll(app, build(C_SHA.b));
+        assert.equal(arrivals(app), due);
+    });
+}
+
+// A build counts from the first frame that draws its Update. Updates left and returned to while Check again is out queues a
+// read behind it: the check's answer and that read's Loading… are painted in one turn, so no one has seen the build yet.
+for (const [when, happens, due] of [
+    ['while the queued read is out', async () => {}, 1],
+    ['before a frame draws the queued read\'s answer', (app) => answerAll(app, build(C_SHA.c)), 1],
+    ['after a frame drew the queued read\'s answer', async (app, draw) => { await answerAll(app, build(C_SHA.c)); await draw(); }, 0],
+]) {
+    test(`a build that Check again found while its page was left and returned to, the page left again ${when}, is ${due ? 'announced then' : 'not announced again in Main'}`, async (t) => {
+        const app = start(t), frames = [];
+        const draw = async () => { for (const fn of frames.splice(0)) fn(); await settle(); };
+        let reply;
+        app.routes.set('/api/update/check', () => new Promise((resolve) => { reply = resolve; }));
+        await toMain(app, build(C_SHA.b));
+        assert.equal(arrivals(app), 1);
+        globalThis.requestAnimationFrame = (fn) => { frames.push(fn); };  // drawn when asked; the fixture puts its own back
+        await app.go('dashboard', 'updates');
+        assert.equal(arrivals(app), 0, 'the toast of the build before ends as the page opens, before any frame');
+        await answerAll(app, build(C_SHA.b));
+        const pressed = app.press(app.panel.querySelector('#btn-update-check'));
+        await settle();
+        app.close();
+        await app.open();
+        await draw();
+        assert.deepEqual([app.action(), app.asked.length], ['update', 0], 'the read of the return waits for the check');
+        await app.answer(reply, build(C_SHA.c, { check_ok: true }));
+        await draw();
+        assert.deepEqual([app.summary(), app.action(), app.asked.length], ['Loading update status…', '', 1]);
+        await happens(app, draw);
+        await app.go('chat');
+        assert.equal(arrivals(app), due, 'before anything is read again');
+        await answerAll(app, build(C_SHA.c));
+        await draw();
+        await pressed;
+        assert.equal(arrivals(app), due);
+    });
+}
+
+// A question over the page (a confirmation, any modal). An engine tells toast.js's own watch what left <body> in a
+// microtask of that change.
+function ask(t, app) {
+    const { body } = app.document, watches = new Set();
+    app.document.documentElement ??= new NodeStub('html');
+    app.document.querySelectorAll = (selector) => body.querySelectorAll(selector);
+    globalThis.MutationObserver = class {
+        constructor(fn) { this.fn = fn; }
+        observe() { watches.add(this); }
+        disconnect() { watches.delete(this); }
+    };
+    t.after(() => { delete globalThis.MutationObserver; });
+    const question = body.appendChild(new NodeStub());
+    question.setAttribute('aria-modal', 'true');
+    return () => {
+        question.remove();
+        queueMicrotask(() => [...watches].forEach((watch) => watch.fn([{ type: 'childList', addedNodes: [], removedNodes: [question] }])));
+    };
+}
+
+test('a new build announces after the last notice was disposed under a question, with nothing waiting for its end', async (t) => {
+    const app = start(t);
+    await toMain(app, current('qa', BASE));
+    const end = ask(t, app);
+    const notice = showToast('Saved.', 'ok', { ttl: 0, haptic: false });
+    const column = notice.parentElement;
+    notice.dispose();
+    assert.equal(column.children.length, 0);
+    assert.equal(column.hasAttribute('data-held'), true);
+    assert.equal(showToast('Still covered.', 'info', { onlyIfVisible: true }), null);
+    end();
+    await settle();
+    assert.equal(column.hasAttribute('data-held'), true, 'with no notice or waiter, the watch does not clear the old marker');
+    await app.answer(await app.askRow(), build(C_SHA.b));
+    assert.equal(arrivals(app), 1);
+});
+
+for (const [when, happens, due] of [
+    ['while the page still offers it', async (app, end) => { end(); await settle(); }, 0],
+    ['once the page is left', async (app, end) => { await app.go('chat'); end(); await settle(); }, 1],
+    ['as the page is left, in one turn', (app, end) => { end(); return app.go('chat'); }, 1],
+    ['in a hidden tab', async (app, end) => { app.document.hidden = true; end(); await settle(); }, 1],
+    ['once the page can no longer read it', async (app, end) => {
+        const { page, row } = await app.cue();
+        await app.answer(row, build(C_SHA.c));
+        await app.answer(page, { error: 'starting' }, 503);
+        assert.equal(app.summary(), 'Could not refresh update status.');
+        end();
+        await settle();
+    }, 1],
+]) {
+    test(`a build painted under a question over the open page, which ends ${when}, is ${due ? 'announced once the page is left' : 'not announced again in Main'}`, async (t) => {
+        const app = start(t);
+        await toMain(app, build(C_SHA.b));
+        assert.equal(arrivals(app), 1);
+        const end = ask(t, app);
+        await app.go('dashboard', 'updates');
+        assert.equal(arrivals(app), 0, 'the toast of the build before ends as the page opens, covered or not');
+        let hits = 0;
+        app.document.elementFromPoint = () => { hits += 1; return app.primary; };
+        await answerAll(app, build(C_SHA.c));
+        assert.equal(app.action(), 'update');
+        assert.equal(hits, 0, 'a known modal blocks Update without sampling hit points');
+        delete app.document.elementFromPoint;  // The page's button does not cover a toast in Main.
+        await happens(app, end);
+        await app.go('chat');
+        await seeAgain(app);
+        assert.equal(arrivals(app), due);
+    });
+}
+
+// Where Update stands on a phone 390 px wide: its box follows the page's scroll, and an open menu that pushed the page
+// aside, at once. An engine tells its observer after a frame of its own, here when asked, and only that half of it came
+// into the window or left it.
+function updateWindow(t, width = 390) {
+    let observer, told;
+    globalThis.IntersectionObserver = class {
+        constructor(fn) { this.fn = fn; observer = this; }
+        observe(target) { this.target = target; }
+        disconnect() { this.target = null; told = undefined; }
+    };
+    t.after(() => { delete globalThis.IntersectionObserver; });
+    return (app) => {
+        const target = app.primary, page = target.closest('#page-updates');
+        app.document.documentElement.clientWidth = width;
+        const drawn = () => !target.hidden && page.parentElement.getClientRects().length > 0;
+        const shift = () => page.pushedAside || 0;
+        page.getBoundingClientRect = () => ({ top: 0, bottom: 600, left: shift() + (page.clipLeft || 0), right: shift() + width });
+        target.getBoundingClientRect = () => {
+            const top = 100 - page.scrollTop, left = 30 + shift(), size = drawn() ? 1 : 0;
+            return { top, bottom: top + size * 40, height: size * 40, left, right: left + size * 150, width: size * 150 };
+        };
+        return {
+            watching: () => observer?.target === target,
+            async report() {
+                if (observer?.target === target) {
+                    const box = target.getBoundingClientRect(), view = page.getBoundingClientRect();
+                    const visibleWidth = Math.max(0, Math.min(box.right, view.right, width) - Math.max(box.left, view.left));
+                    const visibleHeight = Math.max(0, Math.min(box.bottom, view.bottom) - Math.max(box.top, view.top));
+                    const intersectionRatio = drawn() ? visibleWidth * visibleHeight / (box.width * box.height) : 0;
+                    if (told !== (intersectionRatio >= 0.5)) observer.fn([{ target, intersectionRatio }]);
+                    told = intersectionRatio >= 0.5;
+                }
+                await settle();
+            },
+        };
+    };
+}
+
+for (const [what, happens, due] of [
+    ['stays above the window', async () => {}, 1],
+    ['comes into the window', (app, toTop) => toTop(), 0],
+    ['is a newer build\'s by the time it comes into the window', async (app, toTop) => {
+        await app.answer(await app.askRow(), build(C_SHA.c));
+        await toTop();
+    }, 0],
+]) {
+    test(`returned to where it was read, the page paints a build whose Update ${what}: ${due ? 'announced once the page is left' : 'not announced again in Main'}`, async (t) => {
+        const windowFor = updateWindow(t), app = start(t), { report } = windowFor(app);
+        const page = app.panel.querySelector('#page-updates');
+        await toMain(app, current('qa', BASE));
+        await app.go('dashboard', 'updates');
+        await answerAll(app, current('qa', BASE));
+        page.scrollTop = 900;
+        page.dispatchEvent(new Event('scroll'));
+        await report();
+        await app.go('chat');
+        page.scrollTop = 0;  // an engine forgets the scroll of a box put away; live_pages.js puts it back
+        await app.go('dashboard');
+        await answerAll(app, build(C_SHA.b));
+        await report();
+        assert.deepEqual([page.scrollTop, app.action(), arrivals(app)], [900, 'update', 0]);
+        await happens(app, async () => { page.scrollTop = 0; await report(); });
+        await app.go('chat');
+        assert.equal(arrivals(app), due);
+    });
+}
+
+// The observer's last word is as old as its frame: what counts is where Update stands as the build is painted, or as a
+// question over the page ends.
+for (const [what, paint] of [
+    ['a newer build painted', async (app, move) => { move(); await app.answer(await app.askRow(), build(C_SHA.c)); }],
+    ['a newer build painted under a question which ends', async (app, move, t) => {
+        const end = ask(t, app);
+        await app.answer(await app.askRow(), build(C_SHA.c));
+        move();
+        end();
+        await settle();
+    }],
+]) {
+    for (const [moved, to, due] of [
+        ['a scroll leaves most of Update in the window', { scrollTop: 115 }, 0],
+        ['a scroll leaves less than half of Update there', { scrollTop: 130 }, 1],
+        ['the view clips most of Update sideways within the viewport', { clipLeft: 110 }, 1],
+        ['a phone\'s menu pushes most of Update out sideways', { pushedAside: 290 }, 1],
+    ]) {
+        test(`${what} just after ${moved}, before its observer is told, is ${due ? 'announced once the page is left' : 'not announced again in Main'}`, async (t) => {
+            const windowFor = updateWindow(t), app = start(t), { report } = windowFor(app);
+            const page = app.panel.querySelector('#page-updates');
+            await toMain(app, build(C_SHA.b));
+            await app.go('dashboard', 'updates');
+            await answerAll(app, build(C_SHA.b));
+            await report();
+            await paint(app, () => { Object.assign(page, to); }, t);
+            await report();
+            assert.deepEqual([app.action(), arrivals(app)], ['update', 0]);
+            await app.go('chat');
+            assert.equal(arrivals(app), due);
+        });
+    }
+}
+
+// Which elements are watched for a change of their own. An engine tells such a change to that element's watches alone.
+function mutationWatches(t) {
+    const watches = new Map();
+    globalThis.MutationObserver = class {
+        constructor(fn) { this.fn = fn; }
+        observe(target) { watches.set(this, (watches.get(this) || new Set()).add(target)); }
+        disconnect() { watches.delete(this); }
+    };
+    t.after(() => { delete globalThis.MutationObserver; });
+    return {
+        on: (target) => [...watches.values()].filter((targets) => targets.has(target)).length,
+        async tell(target, change) {
+            for (const [watch, targets] of [...watches]) if (targets.has(target)) watch.fn([{ target, addedNodes: [], removedNodes: [], ...change }]);
+            await settle();
+        },
+    };
+}
+
+test('only an unshown Update in a visible tab watches its geometry, once per movement frame', async (t) => {
+    const visualViewport = Object.assign(new NodeStub(), { width: 390, height: 600 });
+    const windowFor = updateWindow(t), watches = mutationWatches(t), app = start(t, { visualViewport });
+    const { report, watching } = windowFor(app), page = app.primary.closest('#page-updates');
+    const cover = app.document.body.appendChild(new NodeStub());
+    let covered = true, hits = 0;
+    app.document.elementFromPoint = () => { hits += 1; return covered ? cover : app.primary; };
+    const listeners = () => ['scroll', 'resize'].map((type) => visualViewport.events.get(type)?.length || 0);
+    const baselineScroll = page.events.get('scroll').length;
+    await toMain(app, current('qa', BASE));
+    await app.go('dashboard', 'updates');
+    assert.deepEqual([watching(), listeners(), hits], [false, [0, 0], 0]);
+    app.document.hidden = true;
+    await answerAll(app, build(C_SHA.b));
+    await report();
+    assert.deepEqual([watching(), listeners(), watches.on(cover), hits], [false, [0, 0], 0, 0]);
+    await seeAgain(app);
+    await report();
+    assert.deepEqual([watching(), listeners(), watches.on(cover), hits], [true, [1, 1], 1, 15]);
+
+    const { requestAnimationFrame, cancelAnimationFrame } = globalThis;
+    const pending = new Map();
+    let id = 0;
+    globalThis.requestAnimationFrame = (fn) => { pending.set(++id, fn); return id; };
+    globalThis.cancelAnimationFrame = (handle) => pending.delete(handle);
+    const move = () => {
+        page.dispatchEvent(new Event('scroll'));
+        visualViewport.dispatchEvent(new Event('scroll'));
+        visualViewport.dispatchEvent(new Event('resize'));
+    };
+    const flush = () => { for (const [key, fn] of [...pending]) if (pending.delete(key)) fn(); };
+    try {
+        move();
+        move();
+        assert.equal(pending.size, 1);
+        flush();
+        assert.equal(hits, 30, 'one batch of hit points, despite six movement events');
+        const oldScroll = visualViewport.events.get('scroll')[0];
+        move();
+        const [lateFrame] = pending.values();
+        app.document.hidden = true;
+        app.document.dispatchEvent({ type: 'visibilitychange' });
+        assert.deepEqual([pending.size, watching(), listeners(), watches.on(cover)], [0, false, [0, 0], 0]);
+        await seeAgain(app);
+        assert.equal(hits, 45);
+        lateFrame();
+        oldScroll();
+        assert.deepEqual([pending.size, hits], [0, 45], 'callbacks from the old watch cannot sample the reopened page');
+        covered = false;
+        await watches.tell(cover, { type: 'attributes', attributeName: 'class' });
+        flush();
+        assert.deepEqual([hits, watching(), listeners(), watches.on(cover)], [60, false, [0, 0], 0]);
+        assert.equal(page.events.get('scroll').length, baselineScroll);
+    } finally {
+        Object.assign(globalThis, { requestAnimationFrame, cancelAnimationFrame });
+    }
+    await app.answer(await app.askRow(), build(C_SHA.b));
+    await app.go('chat');
+    assert.deepEqual([hits, arrivals(app), watching(), listeners()], [60, 0, false, [0, 0]]);
+});
+
+// The shell hides the drawer's scrim once its closing motion settles, and ends the page's `inert` only when a Project on its
+// way out has settled too (app.js). Update stands inside the window all the while, so no crossing says that it is bared.
+for (const [left, due] of [['before the drawer settles', 1], ['while a Project is still leaving', 1], ['once both have settled', 0]]) {
+    test(`at 600px a build painted under the phone's drawer, its page left ${left}, is ${due ? 'announced then' : 'not announced again in Main'}`, async (t) => {
+        const windowFor = updateWindow(t, 600), watches = mutationWatches(t), app = start(t), { report, watching } = windowFor(app);
+        const page = app.primary.closest('#page-updates'), content = app.document.getElementById('content'), { drawerScrim } = app;
+        await toMain(app, current('qa', BASE));
+        await app.go('dashboard', 'updates');
+        // The drawer shifts the page 360px. An ordinary status reply delivers the offer while the page is covered.
+        page.pushedAside = 360;
+        drawerScrim.hidden = false;
+        content.setAttribute('inert', '');
+        await answerAll(app, build(C_SHA.b));
+        await report();
+        assert.ok(app.primary.getBoundingClientRect().right < 600);
+        assert.deepEqual([app.action(), arrivals(app), watching()], ['update', 0, true]);
+        let reads = app.asked.length;
+        const reached = async (moment) => { if (moment === left) { await app.go('chat'); reads = app.asked.length; } };
+        await reached('before the drawer settles');  // the navigation commits before the shell settles (app.js)
+        page.pushedAside = 0;
+        await report();
+        drawerScrim.hidden = true;
+        await watches.tell(drawerScrim, { type: 'attributes', attributeName: 'hidden' });
+        await reached('while a Project is still leaving');
+        content.removeAttribute('inert');
+        await watches.tell(content, { type: 'attributes', attributeName: 'inert' });
+        assert.deepEqual([app.asked.length, watching(), watches.on(drawerScrim), watches.on(content)], [reads, false, 0, 0],
+            'no server read, and nothing is watched once the build is counted or the page is left');
+        await reached('once both have settled');
+        assert.equal(arrivals(app), due);
+    });
+}
+
+// A phone 390 px wide, of which a pinch shows `part`. The stub lays nothing out: the arrival toast's words and its Update stand
+// where style.css puts them there, or `lower()` px under that where the column gives it another place, and a pinch does not
+// move them.
+function pinch(t, part, lower = () => 0) {
+    const visualViewport = Object.assign(new NodeStub(), part);
+    const boxes = { ':scope > .toast-words': [110, 84, 316, 132], ':scope > .toast-action': [110, 148, 180, 176] };
+    const { querySelector } = NodeStub.prototype;
+    NodeStub.prototype.querySelector = function laidOut(selector) {
+        if (!boxes[selector]) return querySelector.call(this, selector);
+        const [left, top, right, bottom] = boxes[selector], node = querySelector.call(this, selector.slice(':scope > '.length));
+        return node && Object.assign(node, { getBoundingClientRect: () => ({ left, top: top + lower(), right, bottom: bottom + lower(),
+            width: right - left, height: bottom - top }) });
+    };
+    t.after(() => { NodeStub.prototype.querySelector = querySelector; });
+    return {
+        visualViewport,
+        async move(to, type = 'scroll') { Object.assign(visualViewport, to); visualViewport.dispatchEvent(new Event(type)); await settle(); },
+        // Who hears it scroll and resize. An engine keeps one listener however often it is given; the stub keeps each.
+        heard: () => ['scroll', 'resize'].map((type) => new Set(visualViewport.events.get(type)).size),
+    };
+}
+
+// A pinched phone shows a part of its window, which keeps its size, and Update its place in it: the observer measures against
+// the whole window and says that Update is inside. The arrival toast keeps its place as well: it is shown, and its build
+// counted, only once the pinch shows its words and its Update whole.
+for (const [what, type, to, due] of [
+    ['never shows Update', '', {}, 1],
+    ['moves over less than half of Update', 'scroll', { offsetLeft: 110, offsetTop: 60 }, 1],
+    ['moves over Update', 'scroll', { offsetLeft: 0, offsetTop: 60 }, 0],
+    ['ends with Update in the window', 'resize', { offsetLeft: 0, offsetTop: 0, width: 390, height: 600 }, 0],
+]) {
+    test(`a build painted outside a pinch that ${what} is ${due ? 'announced after the page is left, once the pinch shows its whole toast' : 'not announced again in Main'}`, async (t) => {
+        const { visualViewport, move, heard } = pinch(t, { offsetLeft: 195, offsetTop: 300, width: 195, height: 300 });
+        const windowFor = updateWindow(t), app = start(t, { visualViewport }), { report, watching } = windowFor(app);
+        await toMain(app, current('qa', BASE));
+        await app.go('dashboard', 'updates');
+        await answerAll(app, build(C_SHA.b));
+        await report();
+        assert.deepEqual([app.action(), arrivals(app), watching()], ['update', 0, true]);
+        let reads = app.asked.length, offers = 0;
+        if (type) await move(to, type);
+        assert.deepEqual([watching(), app.asked.length], [Boolean(due), reads], 'counted as it is shown, by no server read');
+        await app.go('chat');
+        assert.deepEqual([arrivals(app), watching(), heard()], [0, false, [due, due]]);
+        if (!due) return;
+        reads = app.asked.length;
+        app.window.addEventListener('ouro:toast-held', () => { offers += 1; });
+        for (const [cut, part] of [
+            ['its Update below', { offsetLeft: 100, offsetTop: 60, width: 260, height: 100 }],
+            ['its words above', { offsetTop: 100, height: 400 }],
+            ['both at the side', { offsetLeft: 120, offsetTop: 60 }],
+        ]) {
+            await move(part);
+            assert.deepEqual([arrivals(app), offers, heard()], [0, 0, [1, 1]], `the pinch cuts ${cut}`);
+        }
+        await move({ offsetLeft: 100 });
+        assert.deepEqual([arrivals(app), offers, heard(), app.asked.length], [1, 1, [0, 0], reads], 'whole: offered once, by no server read');
+    });
+}
+
+// Where an arrival would stand hangs on its column: on the notice above it and on where the column itself stands. Another
+// place is measured once, by no server read; a column reported again as it was (its scroll, its resize) asks for no try.
+for (const [what, low, part, shown] of [
+    ['the notice above it leaves', 0, { offsetTop: 60, height: 130 }, 1],
+    ['the notice above it leaves, its new place out of sight as well', 0, { offsetTop: 100, height: 130 }, 0],
+    ['the search that held the column lower closes', 58, { offsetTop: 100, height: 140 }, 1],
+]) {
+    test(`an arrival that a pinch does not show is measured once more as ${what}: ${shown ? 'shown there' : 'it waits for that place'}`, async (t) => {
+        let notice = null, lowered = low, tries = 0;
+        const { visualViewport, move, heard } = pinch(t, { offsetLeft: 100, width: 260, ...part }, () => lowered + (notice?.parentElement ? 58 : 0));
+        const app = start(t, { visualViewport });
+        await toMain(app, current('qa', BASE));
+        notice = Object.assign(showToast('Saved.', 'ok', { ttl: 0, haptic: false }), { offsetTop: 0, offsetHeight: 48 });
+        const column = Object.assign(notice.parentElement, { clientHeight: 500, getBoundingClientRect: () => ({ top: 76 + lowered }) });
+        const { appendChild } = column, reported = async () => { column.dispatchEvent(new Event('scroll')); await settle(); };
+        column.appendChild = (node) => { tries += 1; return appendChild.call(column, node); };
+        await app.answer(await app.askRow(), build(C_SHA.b));
+        await reported();
+        assert.deepEqual([arrivals(app), tries, heard()], [0, 1, [1, 1]], 'tried once, and its own try is no change of the column');
+        const reads = app.asked.length;
+        if (low) lowered = 0; else notice.dispose();
+        await reported();
+        await reported();
+        assert.deepEqual([arrivals(app), tries, heard(), app.asked.length], [shown, 2, [1 - shown, 1 - shown], reads]);
+        if (shown) return;
+        await move({ offsetTop: 60 });
+        assert.deepEqual([arrivals(app), tries, heard()], [1, 3, [0, 0]], 'the place it was last measured in comes into sight');
+    });
+}
+
+test('a newer build waits while a pinch shows another part of the window: the older toast keeps its place and focus', async (t) => {
+    const whole = { offsetLeft: 0, offsetTop: 0, width: 390, height: 600 }, elsewhere = { offsetLeft: 195, offsetTop: 300, width: 195, height: 300 };
+    const { visualViewport, move, heard } = pinch(t, whole), app = start(t, { visualViewport }), { document } = app;
+    const action = () => document.body.querySelector('.toast-action');
+    await toMain(app, build(C_SHA.b));
+    const older = action();
+    older.focus();
+    await move(elsewhere);
+    const saved = showToast('Saved.', 'ok', { ttl: 0, haptic: false });
+    assert.ok(saved, 'any other notice stands as it did');
+    saved.offsetHeight = 48;
+    await app.answer(await app.askRow(), build(C_SHA.c));
+    assert.deepEqual([arrivals(app), action() === older, document.activeElement === older, heard()], [1, true, true, [1, 1]]);
+    let offers = 0;
+    app.window.addEventListener('ouro:toast-held', () => { offers += 1; });
+    saved.dispose();
+    await settle();
+    assert.deepEqual([offers, arrivals(app), action() === older, document.activeElement === older, heard()], [1, 1, true, true, [1, 1]],
+        'the notice under it left: measured once more, still out of sight');
+    await move(whole, 'resize');
+    assert.deepEqual([arrivals(app), action() === older, document.activeElement === action(), heard()], [1, false, true, [0, 0]]);
+    await move(elsewhere);
+    await app.answer(await app.askRow(), build('d'.repeat(40)));
+    assert.deepEqual([arrivals(app), heard()], [1, [1, 1]]);
+    await app.answer(await app.askRow(), current('qa', BASE));
+    assert.deepEqual([arrivals(app), heard()], [0, [0, 0]], 'a build no longer offered ends its wait');
+    await move(whole, 'resize');
+    assert.equal(arrivals(app), 0);
+});
+
+// A notice that waits for its close stands over what the page has under it: here over Update, x 30-180 and y 100-140, which
+// is inside the window all the while.
+for (const [what, { scrolled = 0, ...edges }, uncover, due] of [
+    ['over Update', {}, null, 1],
+    ['over most of Update', { left: 90 }, null, 1],
+    ['over less than half of Update', { left: 120 }, null, 0],
+    ['over Update until it is dismissed', {}, async ({ notice, column, watches }) => {
+        notice.dispose();
+        await watches.tell(column, { type: 'childList', removedNodes: [notice] });
+    }, 0],
+    ['over Update until the page is scrolled', { bottom: 90, scrolled: 60 }, async ({ page }) => {
+        page.scrollTop = 0;
+        page.dispatchEvent(new Event('scroll'));
+        await settle();
+    }, 0],
+]) {
+    test(`at 1044px a build painted under a notice that stays ${what} is ${due ? 'announced once the page is left' : 'not announced again in Main'}`, async (t) => {
+        const windowFor = updateWindow(t, 1044), watches = mutationWatches(t), app = start(t), { report, watching } = windowFor(app);
+        const { document, primary } = app, page = primary.closest('#page-updates');
+        await toMain(app, current('qa', BASE));
+        const notice = showToast('Could not save.', 'error', { ttl: 0, haptic: false }), column = notice.parentElement;
+        const place = { left: 0, right: 420, top: 20, bottom: 200, ...edges };
+        const holds = (box, x, y) => x > box.left && x < box.right && y > box.top && y < box.bottom;
+        document.elementFromPoint = (x, y) => (notice.parentElement && holds(place, x, y) ? notice.firstElementChild
+            : holds(primary.getBoundingClientRect(), x, y) ? primary : page);
+        await app.go('dashboard', 'updates');
+        page.scrollTop = scrolled;
+        await answerAll(app, build(C_SHA.b));
+        await report();
+        const covered = Boolean(due || uncover), reads = app.asked.length;
+        assert.deepEqual([app.action(), arrivals(app), watching(), watches.on(column)], ['update', 0, covered, Number(covered)]);
+        await uncover?.({ notice, column, page, watches });
+        assert.deepEqual([watching(), watches.on(column), app.asked.length], [Boolean(due), due, reads], 'counted as it is bared, by no server read');
+        await app.go('chat');
+        assert.deepEqual([arrivals(app), watching(), watches.on(column)], [due, false, 0]);
     });
 }

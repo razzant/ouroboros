@@ -270,8 +270,8 @@ def flush_content_acks(ctx: Any) -> None:
         try:
             ack()
         except Exception:
-            log.warning("Owner mail ACK unwritten for %s; it will be delivered again", getattr(ctx, "task_id", ""),
-                        exc_info=True)
+            log.warning("Deferred content ACK failed for %s; what it left unsaved is delivered again",
+                        getattr(ctx, "task_id", ""), exc_info=True)
 
 
 def save_ready(limit_ctx: Any) -> None:

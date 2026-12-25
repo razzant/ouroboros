@@ -13,6 +13,7 @@
 
 import { fmt, fmtInto, tr } from './i18n.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { getMessageActions } from './message_actions.js';
@@ -835,6 +836,7 @@ export function registerMessageShare({ registry = getMessageActions(), win = glo
         if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', '');
         current.disposeFocus = bindDialogFocus(dialog, { initialFocus: current.body, returnFocus, onEscape: () => close(),
             preventScroll: true });
+        current.disposers.push(bindDialogLayer(dialog, close));
         return true;
     }
 

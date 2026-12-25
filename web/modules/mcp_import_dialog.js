@@ -2,6 +2,7 @@
 import { previewMcpImport } from './api_client.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { fmt } from './i18n.js';
 import { authored } from './skill_presentation.js';
@@ -128,7 +129,7 @@ export function openMcpImportDialog({ draftServers, draftFreshness, draftUrl, on
         let selected = new Set();
         let request = 0;
         let settled = false;
-        let disposeFocus = () => {};
+        let disposeFocus = () => {}, disposeLayer = () => {};
         let controller = null;
         const pageChanged = (event) => { if (event.detail?.page !== 'skills') finish(null); };
         const pageHidden = () => finish(null);
@@ -158,6 +159,7 @@ export function openMcpImportDialog({ draftServers, draftFreshness, draftUrl, on
             settled = true;
             request += 1;
             controller?.abort();
+            disposeLayer();
             disposeFocus();
             window.removeEventListener('ouro:page-shown', pageChanged);
             window.removeEventListener('pagehide', pageHidden);
@@ -223,5 +225,6 @@ export function openMcpImportDialog({ draftServers, draftFreshness, draftUrl, on
         window.addEventListener('pagehide', pageHidden);
         document.body.appendChild(backdrop);
         disposeFocus = bindDialogFocus(q('[role="dialog"]'), { initialFocus: text, onEscape: () => finish(null) });
+        disposeLayer = bindDialogLayer(q('[role="dialog"]'), () => finish(null));
     });
 }

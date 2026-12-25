@@ -1325,7 +1325,8 @@ def collect_system_review_source(root, entry, *, read_only=False, may_read=lambd
     from ouroboros.observability import persist_call
     from ouroboros.remote_stops import owed
     from ouroboros.review_pause import _ask_stop
-    from ouroboros.review_session_custody import collect_session_output, review_run_store_matches
+    from ouroboros.review_session_custody import collect_session_output
+    from ouroboros.review_state_custody import review_run_store_matches
 
     start = entry.request_event or {}
     if (entry.source != "deep_self_review" or not entry.terminal_state or entry.closed_absent_store_id
@@ -1418,7 +1419,7 @@ def owed_earlier_source(root, run, invocation, binding, earlier, *, local=False,
     from ouroboros.execution_domain import same_engine
     from ouroboros.observability import call_manifest_path, persist_call
     from ouroboros.review_operation import _OBSERVE_TIMEOUT_SEC, _engine_read
-    from ouroboros.review_session_custody import review_run_store_matches
+    from ouroboros.review_state_custody import review_run_store_matches
     from ouroboros.utils import json_update_lock
 
     task_id, operation = run.task_id or "review", binding["operation_id"]

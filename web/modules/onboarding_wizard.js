@@ -12,7 +12,7 @@ import {
     createAgentsStep,
     followKeptFallback, heldModelPreview, keptLocalFallback, onboardingSettingsDraft,
     postCompletion, setupMainBinding,
-    readCompletionAttempt, withoutUntouchedBlanks,
+    ownChanges, readCompletionAttempt,
 } from './onboarding_agents_step.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindLanguageSettings, saveLanguageChoice } from './settings_language.js';
@@ -125,10 +125,10 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     const tierBase = tierMapKey(state.modelProcessingPreferences);
     const keptTier = () => state.retainedTier && { ...state.retainedTier,
         chosen: [...(state.retainedTier.chosen || []), ...state.tierChoices] };
-    const sentTiers = (draft) => setupTiers(withoutUntouchedBlanks(draft, savedSettings, starts), MODEL_SLOTS, localSlot, { token: state.role_tiers_if_unchanged,
+    const sentTiers = (draft) => setupTiers(ownChanges(draft, savedSettings, starts), MODEL_SLOTS, localSlot, { token: state.role_tiers_if_unchanged,
         base: tierBase, retained: state.retainedTier, chosen: state.tierChoices });
     let localStatusPollStarted = false;
-    const savedSettings = { ...onboardingSettingsDraft({ state: INITIAL_STATE, providerFields: PROVIDER_FIELDS, trim }), LOCAL_MODEL_PORT: INITIAL_STATE.localPort };
+    const savedSettings = { ...onboardingSettingsDraft({ state: INITIAL_STATE, providerFields: PROVIDER_FIELDS, budgetFields: BUDGET_FIELDS, trim }), LOCAL_MODEL_PORT: INITIAL_STATE.localPort };
     const starts = [];  // what each Start of this page sent: a key typed for one and taken out before the next is still cleared
     let localHold = localCapabilityHold(), localChanges = 0;
     let localStatusSequence = 0;  // a Start's or Stop's generation: a read begun before either, or answered after the reply of one it began in, never shows
@@ -385,7 +385,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (error) {
             const said = state.error || (['accounts', 'models'].includes(state.currentStep) ? validateCurrentStep() : ''), text = said.raw ?? said;
             if (error.firstElementChild.textContent !== text) error.firstElementChild.textContent = text;
-            error.firstElementChild.toggleAttribute('data-i18n-authored', Boolean(said.raw));
+            error.firstElementChild.toggleAttribute('data-i18n-server', Boolean(said.raw));
             error.toggleAttribute('data-empty', !text);
         }
         const access = accessRowState({ connected: state.agentsConnected, models: state.modelsConnected, sources: sourceRead.model_sources || [],
@@ -1085,7 +1085,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                     ${renderStepContent()}
                     ${state.completedRestartMode ? '' : `
                     <div class="wizard-footer">
-                        <div class="wizard-error scroll-fade-y"${state.error ? '' : ' data-empty'}><div role="status"${state.error?.raw ? ' data-i18n-authored' : ''}>${escapeHtml(state.error?.raw ?? state.error)}</div></div>
+                        <div class="wizard-error scroll-fade-y"${state.error ? '' : ' data-empty'}><div role="status"${state.error?.raw ? ' data-i18n-server' : ''}>${escapeHtml(state.error?.raw ?? state.error)}</div></div>
                         <div class="footer-copy${saveUnknown ? ' footer-warning' : ''}">${escapeHtml(saveUnknown ? 'The last save did not return a confirmed result.' : meta.footer)}</div>
                         <div class="footer-actions">
                             <button class="btn btn-default" id="back-btn" type="button" ${index === 0 || state.saving || state.preparingRecovery ? 'disabled' : ''}>Back</button>
