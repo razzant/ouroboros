@@ -491,7 +491,7 @@ test('wizard renders and submits the edited owner draft on Finish', { timeout: 3
             OUROBOROS_MODEL_FALLBACKS: 'test/owner-fallback',
             TOTAL_BUDGET: 15.5,
             OUROBOROS_PER_TASK_COST_USD: 5.25,
-            OUROBOROS_RUNTIME_MODE: 'advanced',
+            OUROBOROS_RUNTIME_MODE: undefined,  // shown and not changed here: the server keeps what is saved
             subscriptionsConnected: false,
             skipSubscriptionPresets: false,
             consciousness: true,  // the step's position rides the one completion request (owner decision 2026-11-20)
@@ -2693,6 +2693,8 @@ test('Start leaves out the blank fields of a provider this page did not change; 
         .filter((key) => key in body).map((key) => [key, body[key]])));
     const first = { OPENROUTER_API_KEY: saved, OPENAI_API_SURFACE: 'responses', ANTHROPIC_API_KEY: '', ZAI_API_KEY: ZAI_KEY, ZAI_PLAN: '' };
     assert.deepEqual(sent, [first, { ...first, ZAI_API_KEY: '' }]);
+    const others = ['OUROBOROS_RUNTIME_MODE', 'TOTAL_BUDGET', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_SKILLS_REPO_PATH'];
+    assert.deepEqual(bodies.map((body) => others.filter((key) => key in body)), [[], []], 'nor the access and the limits it only showed');
 });
 
 test('the Z.ai Vision default stays inside a Z.ai-only setup', async () => {
