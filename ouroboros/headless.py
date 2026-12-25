@@ -1309,8 +1309,7 @@ def reopen_capture_at_entry(root, task_id) -> None:
     """The execution's entry (#3248): after its start consumed the continuation and passed every start check, before
     its first model or tool effect (``loop._resume_continuation``). An unfinished row whose capture says done (a withdrawn
     closure's) owes this execution's tree: that capture becomes history beside its bytes and the row's capture is
-    ``pending``, so the finish, a running task's Stop or a closure publishes a version. A Stop of the row queued again
-    (re-parked) captures nothing: it settles ``missing`` (``cancel_publication``), that capture only history. A start
+    ``pending``, so the finish, any Stop or a closure publishes a version. A start
     that never got here ran nothing, so its row keeps that capture. ``root`` is the canonical row's store
     (``preflight_receipts.canonical_data_root``: a split task's budget root, as terminal preparation reads it). Other
     publishers are waited out, attempt after attempt; a first read that fails leaves the decision to the row read under
@@ -1418,24 +1417,11 @@ def _native_capture_blockers(root, row):
 
 
 def _in_place_capture_inputs(root, task):
-    """Record every covered in-place writer, including those terminal before finalization."""
-    from ouroboros.delegate_custody_current import task_snapshot
-    from ouroboros.delegate_directory import is_in_place_run
-    tid = str(task.get("id") or task.get("task_id") or "")
-    if not tid or not native_capture_owner(root, tid, _workspace_root_from_task(task)):
-        return
-    snapshot = task_snapshot(root, tid)
-    pending = dict(task.get("native_capture_pending") or {})
-    for entry in snapshot["runs"].values():
-        if is_in_place_run(entry) and native_capture_owner(root, tid, entry.target_root):
-            pending[entry.run_id] = {"run_id": entry.run_id, "invocation_id": entry.invocation_id,
-                                     "target_root": entry.target_root, "effect": "in_place"}
-    for request in snapshot["pending"]:
-        if is_in_place_run(request) and native_capture_owner(root, tid, request.get("target_root")):
-            iid = request["invocation_id"]
-            pending["invocation:" + iid] = {"invocation_id": iid, "target_root": request["target_root"], "effect": "in_place"}
+    from ouroboros.delegate_directory import in_place_writers
+    pending = in_place_writers(root, task)
     if pending != (task.get("native_capture_pending") or {}):
-        _native_capture_gap(root, tid, pending, "Native capture awaits the recorded in-place writers' terminal observations.")
+        _native_capture_gap(root, str(task.get("id") or task.get("task_id") or ""), pending,
+                            "Native capture awaits the recorded in-place writers' terminal observations.")
 
 
 def refresh_native_capture(root, task_id, *, locked=False, read_refusal=None):
