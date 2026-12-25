@@ -1382,9 +1382,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                     substitution.redos = substitution.used  # the correlated operation is the last send
                 if not _processing_failure(result):
                     if not _typed_denial(invocation, result) and (asks_again := substitution.admit(invocation, result)):
-                        # Every later request in this round leaves account selection to the engine.
-                        retry_preparation, parameters = None, {**parameters, "_no_account_preference": True}
-                        payload = _request(target, payload["messages"], payload["tools"], {**(prepared or parameters), "_no_account_preference": True})
+                        retry_preparation, parameters, payload = rotation.reask(parameters, payload)
                         continue
                     adopt_turn_state((prepared or parameters).get("model_turn_state"), invocation.payload, result)
                 out = capability.disclose(rotation.disclose(substitution.disclose(invocation.finish(result))))

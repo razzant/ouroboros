@@ -131,9 +131,9 @@ def test_second_request_drops_the_substituting_account_preference(setup):
     client.chat(history, MODEL, None, "high")
     first, second = (payload for payload, _ in gateway.uploads)
     # The first request prefers the account the conversation ran on; the redo
-    # names none, so the engine alone decides where it lands.
+    # names none, so the engine alone decides where it lands. Nothing else changes.
     assert first["account"] == {"mode": "auto", "preferredProfileId": "account-a"}
-    assert second["account"] == {"mode": "auto"}
+    assert second == {**first, "account": {"mode": "auto"}}
 
 
 def test_exhausted_redos_refuse_instead_of_returning_the_other_model(setup, monkeypatch):
