@@ -236,6 +236,8 @@ def test_acting_protected_write_follows_the_one_rule(tmp_path, monkeypatch, mode
     out = reg.execute("write_file", {"root": "active_workspace", "path": "ouroboros/safety.py", "content": "x\n"})
     assert ("CORE_PROTECTION_BLOCKED" in out) is not written, out
     assert (worktree / "ouroboros" / "safety.py").exists() is written, out
+    if not written:  # the mode admits the path; what is missing is the grant its parent gives
+        assert "this helper has no grant for it" in out and "protected_paths_grant=true" in out and "Switch to" not in out, out
 
 
 def test_protected_write_guard_covers_redundant_root_prefix(tmp_path, monkeypatch):
