@@ -723,7 +723,7 @@ def test_a_stopped_parked_helpers_session_ends_before_its_folder_is_saved(world,
         assert "the session's last edit" in patch
     else:
         assert sum(slept) <= 10 and stored["artifact_status"] == "missing" and not patch, stored
-        assert "not confirmed" in stored["artifact_error"]
+        assert "a session could still be writing" in stored["artifact_error"]
 
 
 @pytest.mark.parametrize("case", [

@@ -713,8 +713,8 @@ def get_tools() -> List[ToolEntry]:
 	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. task_drive, artifact_store, user_files and authorized absolute cwd forms are accepted, including Docker backend aliases inside active_workspace."},
 	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Requires Settings access. Env var → key; diagnostics mask secrets."},
 	                SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
-	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Physical skill location for cwd=skill_payload[/subdir]."},
-	                "skill_name": {"type": "string", "description": "Exact skill identity for cwd=skill_payload[/subdir]."},
+	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "With cwd=skill_payload."},
+	                "skill_name": {"type": "string", "description": "With cwd=skill_payload."},
 	                "outputs": {
 	                    "type": "array",
 	                    "items": {"type": "string"},
@@ -729,15 +729,14 @@ def get_tools() -> List[ToolEntry]:
 	                        (
     'Throwaway verification files only, confined to cwd: new untracked files or untracked files this '
     'task created earlier (adopted by sha, safe to redeclare). Tracked files and directories refuse. '
-    'Exempt from deliverable-output guards, never artifacts, excluded from the workspace patch. Use '
-    'outputs for deliverables.'
+    'Exempt from deliverable-output guards, never artifacts, excluded from the workspace patch.'
 )
 	                    ),
 	                },
 	                "timeout_sec": {
 	                    "type": "integer",
 	                    "description": (
-	                        "Optional per-call timeout in seconds for long builds/tests (alias: timeout). Narrowed only by "
+	                        "Per-call timeout in seconds for long builds/tests (alias: timeout). Narrowed only by "
 	                        "the task's deadline or budget; one this platform cannot wait on is refused. Omit for the default."
 	                    ),
 	                },

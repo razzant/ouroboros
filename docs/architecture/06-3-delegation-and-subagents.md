@@ -1,6 +1,6 @@
 # 6.3 Agent Core — Delegated Subagents & Vendor Maintenance
 
-I give work to a helper with `schedule_subagent`. I read first, then take over: `get_task_result`, then `integrate_subagent_patch`; for a run `delegate_wait`, then `integrate_delegated_patch`.
+I give work to a helper with `schedule_subagent`. I read first, then take over: `get_task_result`, then `integrate_subagent_patch`; for a run `delegate_wait`, then `integrate_delegated_patch`. My human's Stop and later words reach helpers but give them no new right. A cancel is a request until the host confirms the end.
 
 ### Delegated subagents (Claudexor transport + the nanny)
 
@@ -27,7 +27,7 @@ For a new assignment the host tries to start the run before it first calls the n
 
 **Who may control whom.** With `peek_task`, `cancel_task` and `discard_child_result` a helper reaches only the helpers it started itself, whether it may write or not. Only one that may write can also compare their patches (`compare_subagent_patches`) and apply them (`integrate_subagent_patch`). A root may also look into and cancel any other task, even of another work; but a wake that may only look (level Observe, §6.13) cancels only its own helpers, and an outside chat only its own work. A message (`forward_to_worker`) reaches any task of the tree that is running or queued and has no cancel pending, and any other work in the host's list of running ones. Words from above in the tree are marked as such. Those of any other task of the tree arrive as `peer_task`, those of another work as `independent_task`; the receiver only weighs them, because a common root makes the sender neither its parent nor my human (`ouroboros/owner_mailbox.py`).
 
-**What comes down from above.** My human's Stop reaches every helper of the work, asks their runs to stop (§6.9 "Ending a run") and admits no new helper. My own `cancel_task` stops one helper, and the helpers below it that already run keep working. To stop those and their runs too, I call it again once the helper has ended; only then does the call reach them. Its answer reports a saved request, not an end, or says that there was nothing to cancel. The helper shows `cancel_state=pending` until the host confirms the end, and keeps its result if it finished first.
+**What comes down from above.** My human's Stop reaches every helper of the work, asks their runs to stop (§6.9 "Ending a run") and admits no new helper. My own `cancel_task` does the same for the helper it names and everything below it, also when that helper has ended and only the work below it goes on. Its answer reports a saved request, not an end, or says that there was nothing to cancel. The helper shows `cancel_state=pending` until the host confirms the end, and keeps its result if it finished first.
 
 **No message and none of these tools widens a helper.** It keeps the files, depth and time it had; its money grows only with the limits of the whole work (`set_task_cost_cap`, §6.2). No helper commits my own code; the root does that, after review. The exception is Cyber Pro, the runtime mode with the fewest limits: there a helper that may write is not kept to a list of tools and can commit, within its contract and each tool's own checks.
 

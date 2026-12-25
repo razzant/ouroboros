@@ -1,6 +1,6 @@
 # 6.10 Agent Core — How a Review Runs
 
-I pay for a review in rounds and read its answers again for free. Here: what a reviewer gets to read and what a late or lost answer means.
+I pay for a review in rounds, at most `OUROBOROS_REVIEW_MAX_CYCLES`, and read its answers again for free. Here: what a reviewer gets to read and what a late or lost answer means.
 
 ### Review delivery
 

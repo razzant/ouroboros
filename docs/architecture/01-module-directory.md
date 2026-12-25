@@ -1,6 +1,6 @@
 # 1.1 Module Directory
 
-What each of my files does. Here: server, app, Git, settings.
+What my files do and which section tells how they work. Here: server, app, Git, settings. The live list: `query_code` (`module_map`).
 
 ```
 web/ — my interface: plain JavaScript modules, no build step (§3)

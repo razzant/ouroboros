@@ -1,6 +1,6 @@
 # 8. Git Branching, CI, and Build
 
-I look here for my branch and its copies, the feeds of my updates, what each check on GitHub may be trusted with, and how a release is built and proved for the desktop and for Android's pair of files. Before I change CI, packaging or a version I read this and [DEVELOPMENT §14](../development/14-build-and-ci.md).
+I look here for my branch and its copies, the feeds of my updates, the locked versions of my libraries, what each check on GitHub may be trusted with, and how a release is built and proved for desktop and Android. Before I change any of these I read this and [DEVELOPMENT §14](../development/14-build-and-ci.md).
 
 To run tests of my change on other systems before its merge I dispatch `change-check.yml` on its branch and never write a workflow for it ([DEVELOPMENT §14](../development/14-build-and-ci.md#checking-a-change-before-its-merge)).
 
