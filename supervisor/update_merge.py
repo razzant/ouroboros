@@ -52,7 +52,7 @@ from supervisor.update_merge_plan import (  # noqa: F401
 from supervisor.update_recovery import (
     ABANDON_INTENT_CLEANUP as _ABANDON_INTENT_CLEANUP, boot_outcome_notice as boot_outcome_notice,
     cleanup_observed as _cleanup_observed, observed as _observed, rollback_incomplete as _rollback_incomplete,
-    ProjectionInventoryUnavailable, assisted_owner_control, observe_assisted_checkout as _observe_assisted_checkout,
+    ProjectionInventoryUnavailable, assisted_owner_control, assisted_start_count, observe_assisted_checkout as _observe_assisted_checkout,
     assisted_boot_merge_head as _assisted_boot_merge_head, assisted_head_state,
     assisted_authority_fingerprint as assisted_authority_fingerprint, assisted_hold_identity as _assisted_hold_identity,
     ASSISTED_AWAITS_DISPATCH, AssistedAdmission, assisted_boot, resolver_slot_ready,
@@ -1087,7 +1087,7 @@ def _recover_assisted_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dic
             {"type": "managed_update_assisted_abandoned_diverged"},
         )
     if state == "in_progress":
-        attempts = int(tx.get("resolution_attempts") or 0) + 1
+        attempts = assisted_start_count(_g.DRIVE_ROOT, tx, worktree_snapshot_tree("HEAD")[0])
         if owner != "pause" and attempts > _ASSISTED_BOOT_ATTEMPT_CAP:
             ok, msg = rollback_managed_update_on_boot("assisted_resolution_expired")
             _log_supervisor({"type": "managed_update_assisted_expired", "ok": ok, "msg": msg})

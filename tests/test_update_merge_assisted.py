@@ -1750,6 +1750,31 @@ def test_boot_cap_rollback_rescues_before_reset(tmp_path, monkeypatch):
     assert rolled[-1]["reason"] == "assisted_resolution_expired"
 
 
+def test_boot_counts_only_the_starts_that_brought_a_merge_nothing(tmp_path, monkeypatch):
+    """My human closes the app every evening while I merge an update with their own changes. A start that finds the merge
+    further along, or paused for money, is the first again; the fourth start used to roll it back, paid work and all.
+    A merge that stands still is still given up after three."""
+    from ouroboros import budget_pause
+
+    repo, _head, plan, _tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    monkeypatch.setattr(update_merge, "enqueue_assisted_resolution_task", lambda current: "resolver")
+    _stub_worker_gates(monkeypatch)
+
+    def starts(times):
+        return [update_merge.finalize_managed_update_on_boot().get("resolution_attempts") for _ in range(times)]
+
+    for evening in range(5):
+        (repo / "a.txt").write_text(f"resolved as far as step {evening}\n", encoding="utf-8")
+        assert starts(1) == [1]
+    assert starts(2) == [2, 3]
+    with monkeypatch.context() as money:
+        money.setattr(budget_pause, "budget_pause_row", lambda _root, task_id: {"state": "paused"} if task_id == "resolver" else {})
+        assert starts(4) == [1, 1, 1, 1]
+    assert starts(2) == [2, 3]
+    assert update_merge.finalize_managed_update_on_boot()["rolled_back"] is True
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == plan["base_sha"]
+
+
 def test_boot_keeps_an_assisted_merge_resolved_to_ours(tmp_path, monkeypatch):
     repo, _head, plan, tx = _materialized_conflict_tx(tmp_path, monkeypatch)
     (repo / "a.txt").write_text(_git(repo, "show", "HEAD:a.txt").stdout, encoding="utf-8")

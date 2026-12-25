@@ -452,6 +452,17 @@ def assisted_owner_control(drive_root, task_id: str) -> str:
     return "pause" if fence_closed(read_fence(drive_root, task_id)) else ""
 
 
+def assisted_start_count(drive_root, tx: Dict[str, Any], tree: str) -> int:
+    """How many starts in a row have brought this merge nothing. A start that finds it further along than the last one
+    left it, or its resolver paused for money, is the first again."""
+    from ouroboros.budget_pause import LIVE_PAUSE_STATES, budget_pause_row
+
+    moved = tree and tree != tx.get("resolution_tree", tree)
+    tx["resolution_tree"] = tree
+    paused = budget_pause_row(drive_root, str(tx.get("task_id") or "")).get("state") in LIVE_PAUSE_STATES
+    return 1 if moved or paused else int(tx.get("resolution_attempts") or 0) + 1
+
+
 @local_git_objects()
 def assisted_head_state(tx: Dict[str, Any]) -> str:
     """Classify HEAD: known merge, original base, other descendant, or unknown."""
