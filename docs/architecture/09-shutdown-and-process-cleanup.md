@@ -30,7 +30,7 @@ In this table "the entry" is `state/shutdown_entry.json`, which names the first 
 | **Panic** | everything I own, at once | ends | `state/panic_stop.flag`, which the next start answers with `panic_ingress_receipt` |
 | **Fault**: the event bus died (`bus_lost`) or the supervisor's loop failed three times in a row (`loop_failed`) | as on Close, and the delegated runs of the work that is kept | goes on | the entry and the row with the fault as their cause, and a `supervisor_failure` message in Main |
 
-**What becomes of the work.** The table speaks of one task whose records are sound; a Stop, an earlier hold, a deadline or a spent limit still counts. "Waits" means that it is held until my human or I resume it (§3.1, §6.2); what a Panic holds only my human can resume, unless they let me choose (**Release after a Panic**). "If named" means that the receipt names it, and the host names only what it can prove in time.
+**What becomes of the work.** The table speaks of one task whose records are sound (when they do not open: §5.1 "The saved queue"); a Stop, an earlier hold, a deadline or a spent limit still counts. "Waits" means that it is held until my human or I resume it (§3.1, §6.8); what a Panic holds only my human can resume, unless they let me choose (**Release after a Panic**). "If named" means that the receipt names it, and the host names only what it can prove in time.
 
 | The work | Close, Quit, signal, lost launcher, fault, or a server that was killed | Planned restart | Manual Restart | Panic |
 |---|---|---|---|---|
