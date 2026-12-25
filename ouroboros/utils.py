@@ -1097,6 +1097,12 @@ def truncate_for_log(s: str, max_chars: int = 4000) -> str:
     return s[: max_chars // 2] + "\n...\n" + s[-max_chars // 2:]
 
 
+def error_fields(exc: Any, tb: str, max_chars: int = 2000) -> Dict[str, str]:
+    """``error`` and ``traceback`` of a log row about ``exc``: masked as the text logs mask it, before the cut."""
+    return {"error": sanitize_tool_result_for_log(repr(exc)),
+            "traceback": truncate_for_log(sanitize_tool_result_for_log(tb), max_chars)}
+
+
 def short(s: Any, n: int = 120) -> str:
     t = str(s or "")
     return t[:n] + "..." if len(t) > n else t
@@ -1463,16 +1469,13 @@ def sanitize_tool_result_for_log(result: str, *, walk=None, strict: bool = False
 
     ``strict`` is the durable diagnostic caller's own choice, not a mode of the rules: a projection that errors or does
     not answer with a text raises ``secret_masking.MaskingFailed`` (which carries a fixed sentence, never the text or
-    its cause) instead of returning what the last completed step produced, and the short-text cutoff below does not
-    apply — a mask that cannot complete withholds rather than passes anything on. With no ``walk`` and no failure this
-    is the same rule sequence, byte for byte."""
+    its cause) instead of returning what the last completed step produced — a mask that cannot complete withholds
+    rather than passes anything on. With no ``walk`` and no failure this is the same rule sequence, byte for byte."""
     if not isinstance(result, str):
         if strict:
             from ouroboros.secret_masking import MaskingFailed
 
             raise MaskingFailed("the conventional redactor was handed a non-text")
-        return result
-    if not strict and len(result) < 20:
         return result
     from ouroboros.secret_masking import MaskingFailed, redact_pem_private_keys
 
