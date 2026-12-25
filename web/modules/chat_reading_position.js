@@ -327,6 +327,11 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         else feed.style.removeProperty('--feed-owed');
         viewportMoved();
     };
+    // What moved a row by `by` is drawn on top of what is drawn already, and written once the feed rests.
+    const drawBack = (by) => {
+        const more = drawable(by);
+        if (more) { draw(owedShift + more); watch(); }
+    };
     // While the owner keeps the place, every box whose size can move the line read is heard (one ResizeObserver: each
     // child of each of the line's ancestors inside its row, whatever lays them out, and the feed's rows, a column, up to
     // the line's: a row after it moves nothing before it) after layout and before paint, and a box put in or taken out
@@ -594,18 +599,19 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         }
         // A passage taken out or hidden (a widget's part patched in place) has no geometry to take back. At rest the
         // bookmark's rows still shown keep what was read, as an engine whose anchor is gone keeps nothing of it, and the
-        // place is read again there, its live rows heard. A scroll since that is not the end's pull (read with this, or
-        // still to be read), or an animation or a rubber band still moving the feed, is the reader's: its place is read
-        // as any, where it is.
+        // place is read again there, its live rows heard; under a gesture that has not moved the feed since, drawn as any
+        // take-back. A scroll since that is not the end's pull (read with this, or still to be read), or a rubber band
+        // still moving the feed, is the reader's: its place is read as any, where it is.
         if (!kept) {
             lastPlace = null;
             const before = reached(), clampedIn = before < was.top && before >= end() - 1;
             if (scrollNoted) return false;
-            if ((Math.abs(before - was.top) > 0.5 && !clampedIn) || travels()) {
+            if ((Math.abs(before - was.top) > 0.5 && !clampedIn) || pulled()) {
                 state.remember(true);
                 return false;
             }
-            restore(viewportAnchor);
+            if (travels()) drawBack(unappliedShift(viewportAnchor));
+            else restore(viewportAnchor);
             carry(reached() - was.top);
             state.remember(true);
             listen();
@@ -1085,8 +1091,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     } else if (travels()) {
                         // Under an animation or a rubber band the write's shift is drawn, as geometry's (settle), and
                         // written once the feed rests; Home, landing on the feed's start, keeps nothing on its way.
-                        const shift = flight() ? 0 : drawable(Number.isFinite(moved) ? moved : unappliedShift(anchor));
-                        if (shift) { draw(owedShift + shift); watch(); }
+                        if (!flight()) drawBack(Number.isFinite(moved) ? moved : unappliedShift(anchor));
                     } else if (keepShown || !Number.isFinite(moved)) restore(keepShown ? shown : anchor);
                     // As a bookmark's row is put back (chat_render_batch.js restoreNode).
                     else if (Math.abs(moved) > 0.5) put(feed.scrollTop + moved);
@@ -1336,8 +1341,9 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                         state.stick = true; keepEdge();
                     }
                     // A key, wheel or swipe the engine animates may still be moving the feed: like a released drag, its own
-                    // later scrolls decide until the feed rests.
-                    if (owes(direction)) {
+                    // later scrolls decide until the feed rests; one that has rested by now owes nothing (its rest may have
+                    // written the room above the top this very gesture turned against).
+                    if (moving && owes(direction)) {
                         if (dragging !== 'owed') { dragging = 'owed'; owedBy = by; owedDir = direction; }
                         if (direction > 0 && !unplaced && feedBox() === settledBox) owedLimit = end();
                     } else if (dragging === 'owed') dragging = '';

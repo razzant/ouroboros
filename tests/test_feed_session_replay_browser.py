@@ -136,21 +136,23 @@ KEY_DONE = """() => {
         scrolls: run.scrolls.map(since), writes: run.writes.map(since), grownAt: since(run.grownAt),
         grown: run.above.getBoundingClientRect().height - run.aboveHeight};
 }"""
-# The app's own writes of the feed's scroll while a wheel turns: how many frames before each the wheel or the feed last
-# moved. A write between a trackpad's steps leaves WebKit's page and screen at different places (bug 262287).
+# The app's own writes of the feed's scroll while a wheel turns: by what, and how many frames before it the wheel or the
+# feed last moved. A write between a trackpad's steps leaves WebKit's page and screen at different places (bug 262287).
 WHEEL_WRITES = """sel => {
-    const feed = document.querySelector(sel), run = window.__wheelWrites = {feed, still: Infinity, writes: []};
-    for (const type of ['wheel', 'scroll']) feed.addEventListener(type, () => { run.still = 0; }, {passive: true});
+    const feed = document.querySelector(sel), run = window.__wheelWrites = {feed, still: 0, writes: []};
+    run.moved = () => { run.still = 0; };
+    for (const type of ['wheel', 'scroll']) feed.addEventListener(type, run.moved, {passive: true, capture: true});
     const frame = () => { run.still++; if (!run.done) requestAnimationFrame(frame); };
     requestAnimationFrame(frame);
     const slot = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
-    const noted = write => function (...rest) { run.writes.push(run.still); return write.apply(this, rest); };
-    for (const name of ['scrollBy', 'scrollTo', 'scroll']) feed[name] = noted(Element.prototype[name]);
-    Object.defineProperty(feed, 'scrollTop', {configurable: true, get: slot.get, set: noted(slot.set)});
+    const noted = (name, write) => function (...rest) { run.writes.push([name, run.still]); return write.apply(this, rest); };
+    for (const name of ['scrollBy', 'scrollTo', 'scroll']) feed[name] = noted(name, Element.prototype[name]);
+    Object.defineProperty(feed, 'scrollTop', {configurable: true, get: slot.get, set: noted('scrollTop', slot.set)});
 }"""
 WHEEL_WRITES_DONE = """() => {
     const run = window.__wheelWrites;
     run.done = true;
+    for (const type of ['wheel', 'scroll']) run.feed.removeEventListener(type, run.moved, {capture: true});
     for (const name of ['scrollBy', 'scrollTo', 'scroll', 'scrollTop']) delete run.feed[name];
     return run.writes;
 }"""

@@ -905,9 +905,9 @@ class Reader:
                               f'the row read travelled {travelled:+.1f}px for a wheel of {delta}')
                     # Held while the wheel turns, the take-back is written once the feed rests (twelve still frames).
                     writes = (extra or {}).get('writes') or []
-                    self.note('wheel: the app writes the feed\'s scroll only once the wheel rests, by one write',
-                              len(writes) == 1 and writes[0] >= WHEEL_REST_FRAMES, after,
-                              f'frames the feed had stood still before each write: {writes}')
+                    self.note('wheel: the app writes the feed\'s scroll only once the wheel rests, by one write, to a place',
+                              len(writes) == 1 and writes[0][0] != 'scrollBy' and writes[0][1] >= WHEEL_REST_FRAMES, after,
+                              f'each write and the frames the feed had stood still before it: {writes}')
             elif kind == 'wheel' and 'image' in event:
                 self.note('wheel: a picture arriving above moves the text by the wheel, exactly', False, after,
                           f'no row read to follow ({place and place["id"]} is now {now})')
