@@ -34,7 +34,7 @@ The host reads from `git fetch -h` what the installed Git can do. Without `--std
 
 When Git refuses to remove a worktree, the host decides by Git's exact list of worktrees (`-z`) whether the folder may go; only when Git is too old for that list does it read Git's own folder of worktrees. A worktree whose entry cannot be read is kept (§6.4).
 
-**An Update** my human asks for fetches, checks, saves unsaved edits, applies and, if something fails, goes back, all by itself. It checks the approved commits again before it applies them, and may join them with mine in a new merge. Its official target must have a `BIBLE.md`, my constitution, with content. **Promotion and Restore** each name one exact commit. Restore keeps the old HEAD on a branch (`rollback-keep-<time>-<id>`), saves a copy of unsaved edits, with a stash ref when Git can make one, and never pushes. The personal copy therefore stays at the newer state and refuses the next ordinary push; that protects its newer commits, so nobody should force it.
+**An Update** fetches, checks, saves local edits and rechecks the approved commits before applying or merging them with mine. The target needs a nonempty `BIBLE.md`. On failure it rolls back and offers `git stash apply` only if a fresh check shows no edits came back. **Promotion and Restore** each name one exact commit. Restore keeps the old HEAD on a branch (`rollback-keep-<time>-<id>`), saves a copy of unsaved edits, with a stash ref when Git can make one, and never pushes. The personal copy therefore stays at the newer state and refuses the next ordinary push; that protects its newer commits, so nobody should force it.
 
 ### Colab
 

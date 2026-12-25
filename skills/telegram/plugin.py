@@ -12,7 +12,7 @@ from typing import Any, Dict
 
 import httpx
 
-from ouroboros.host_notice import notice_line, with_instruction
+from ouroboros.host_notice import notice_line
 from ouroboros.net_transport import env_proxies_configured
 from ouroboros.owner_commands import read_command
 from ouroboros.project_facts import project_display_name
@@ -48,7 +48,7 @@ from .lib import telegram_i18n, telegram_inbound, telegram_mind, telegram_pairin
 from .lib.telegram_origin import origin_label
 from .lib.telegram_health import _collect_health, _build_menu_tasks
 from .lib.telegram_notifier import _make_notifier, _notify_enabled, _completion_text, _relay_text, _routing_notice_text
-from .lib.telegram_outbox import outbox_for
+from .lib.telegram_outbox import _instruction_chat, _kept_for_restart, _notice_text, outbox_for
 from .lib import telegram_group_wiring as group_wiring
 from .lib.telegram_share import make_prepare_share
 from .lib.telegram_typing import TypingCue, host_reply_preparation
@@ -1030,11 +1030,11 @@ def _make_outbound(api, cue: TypingCue | None = None):
                 return
 
             # Card-internal host rows: the web shows them inside a task card, and
-            # this transport has none. A child's row stays out while its root is
-            # unfinished (the lifecycle bubble above keeps its ending's word, the
+            # this transport has none. A child's row stays out until its root is known to
+            # have finished (the lifecycle bubble above keeps its ending's word, the
             # root accounts for its children). A root's own placed row is an
             # ordinary progress note here and follows the progress toggle below.
-            if _child_row_held_for_root(api, event):
+            if await _child_row_held_for_root(api, event):
                 return
 
             # A child's own final report speaks to its parent: the web keeps it inside the child's
@@ -1042,8 +1042,8 @@ def _make_outbound(api, cue: TypingCue | None = None):
             if _child_final_report(event):
                 return
 
-            # Progress telemetry and a root's own card rows → dropped by default (a child's row waits above,
-            # then goes as before); the typing indicator already signals "working". Opt in via the toggle.
+            # Progress telemetry and a root's own card rows → dropped by default (a child's row that passed
+            # above goes as before); the typing indicator already signals "working". Opt in via the toggle.
             # A row the host types as a terminal receipt (Wrap up's saved work) is no progress: it goes; so do the two
             # lines of a reply that waits for its model.
             if (event.get("is_progress") or (event.get("card_row") and event.get("delegation_role") != "subagent"
@@ -1066,10 +1066,11 @@ def _make_outbound(api, cue: TypingCue | None = None):
 
             # The host's one line (a notice's phrase and step, the technical pause), each part translated first: the
             # frame's own line when the host assembled one, so the phone says what the window and Copy say. The phone
-            # has no Details: a notice's typed one-line instruction (a Git command) comes under that line.
+            # has no Details: a notice's typed one-line instruction (a Git command) comes under that line, a rolled-back
+            # update's only in the private chat these settings mirror everything to (``telegram_outbox._notice_text``).
             line = event["notice"].get("line") if isinstance(event.get("notice"), dict) else None
             text = line if isinstance(line, str) and line else notice_line(event, lang, drive_root=telegram_i18n.drive_root())
-            text = with_instruction(event, text)
+            text = _notice_text(event, text, chat_id == _instruction_chat(_target_chat, local_settings))
             # A relay quotes the owner's own words above Ouroboros's note; they are sent verbatim, as plain text.
             relayed = event.get("system_type") == "relay_entry" and isinstance(event.get("relay"), dict)
             if relayed:
@@ -1444,7 +1445,8 @@ def register(api):
 
     def routed(event):  # each content handler's first filter: no target chat, nothing to save
         return bool(_target_chat(_load_settings(api), _bridged(event)))
-    api.subscribe_event("chat.outbound", outbox.subscriber("outbound", _make_outbound(api, cue), decide=True, routed=routed))
+    api.subscribe_event("chat.outbound", outbox.subscriber("outbound", _make_outbound(api, cue), decide=True, routed=routed,
+                                                           kept=partial(_kept_for_restart, api, _target_chat)))
     api.subscribe_event("chat.typing", _make_typing(cue))
     api.subscribe_event("chat.photo", outbox.subscriber("photo", _make_photo(api), routed=routed))
     api.subscribe_event("chat.video", outbox.subscriber("video", _make_video(api), routed=routed))
