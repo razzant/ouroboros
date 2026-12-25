@@ -533,13 +533,54 @@ def apply_context_role_window(evidence, route: dict, settings: dict):
                                use_local=bool(route.get("use_local")), window=window, account_pin=route.get("account_pin"))[0]
 
 
+# What a request to Claude Code is prepared within while nothing states its window: no owner's size, no catalog number, no
+# refusal's. Claude Code documents the line's default: "Fable models, Sonnet 5 and later, Haiku 5.5, and Opus 4.7 and later
+# run with the 1M window by default, with no [1m] suffix needed" (https://code.claude.com/docs/en/model-config#extended-context,
+# read 25 Dec 2026), and the provider names no larger one ("up to 1M tokens, depending on the model",
+# https://platform.claude.com/docs/en/build-with-claude/context-windows). This is a preparation bound, never the
+# login's capacity. It refuses nothing, is reported separately and gives way to any stated size. Some logins have
+# 200K: a typed size refusal then costs a smaller attempt. Recheck when the documented maximum changes.
+CLAUDE_CODE_MAXIMUM = 1_000_000
+
+
+def preparation_limit(model, use_local=None) -> int:
+    """The bound of a start on ``model`` while its route states no window; 0 where no maximum is on record."""
+    return CLAUDE_CODE_MAXIMUM if claude_code_route(model, use_local) else 0
+
+
+def claude_code_route(model, use_local=None) -> bool:
+    """Whether Claude Code answers ``model``, on any engine: a source that states no window before its first reply."""
+    from ouroboros.claudexor_model_source import SOURCE_ID
+    from ouroboros.provider_models import parse_model_route
+
+    route = parse_model_route(model, use_local=use_local)
+    return route.valid and route.kind == "claudexor" and route.model.partition("=")[0].strip() == SOURCE_ID
+
+
+def _mains_window_for_lead(model, *, use_local, settings) -> int:
+    """Main's saved size for a model chosen apart from Main that is Main's own Claude Code route (engine and requested
+    model), Main on Auto; else 0. A blank Main cannot identify the same selector."""
+    from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, _configured_option_route,
+                                      _same_physical_route, model_role_option)
+
+    if (not claude_code_route(model, use_local) or not _configured_option_route("main", settings)[0]
+            or not _same_physical_route("main", model, use_local, settings)):
+        return 0
+    mains = dict(settings=settings, model=model, use_local=use_local)
+    return 0 if model_role_option(MODEL_ACCOUNTS_KEY, "main", **mains) else int(
+        model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "main", **mains) or 0)
+
+
 def role_window_declaration(model, role, *, use_local, settings):
     """The saved size, its authoring role and that role's pin, before any account evidence."""
     from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY,
                                       model_role_option, model_role_option_with_owner)
+    from ouroboros.route_choice import LEAD_ROLE
 
     window, owner = model_role_option_with_owner(MODEL_CONTEXT_WINDOWS_KEY, role, settings=settings,
                                                  model=model, use_local=use_local)
+    if role == LEAD_ROLE and (mains := _mains_window_for_lead(model, use_local=use_local, settings=settings)):
+        return mains, "main", ""  # its size alone, both on Auto: no account, tier or policy of Main's comes with it
     pin = model_role_option(MODEL_ACCOUNTS_KEY, owner, settings=settings, model=model, use_local=use_local) if (
         window and owner != role) else ""
     return int(window or 0), owner, pin
@@ -553,6 +594,7 @@ def resolve_role_window(evidence, *, model, role, use_local, settings=None,
     """
     from ouroboros import capability_evidence as ce
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, ROLE_FOLLOWS, model_role_option
+    from ouroboros.route_choice import LEAD_ROLE
 
     if window is None:
         window, owner, window_account = role_window_declaration(model, role, use_local=use_local, settings=settings)
@@ -564,6 +606,9 @@ def resolve_role_window(evidence, *, model, role, use_local, settings=None,
         window = int(window or 0)
     if not window or owner == role:
         return ce.with_role_window(evidence, window), None
+    if role == LEAD_ROLE and (account_pin or (ce.is_known(evidence, require_fresh=True)
+                                              and evidence.window_tokens < window)):
+        return evidence, None  # Main's size is no fact of an account this work chose; a smaller stated window stands
 
     limited = False
     if (evidence.provider == "claudexor" and evidence.account_fingerprint and evidence.source_id

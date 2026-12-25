@@ -59,8 +59,8 @@
 // while it has subscribers, the page is visible, and either some subscriber
 // says its surface is on screen or a caller holds it open (a live login job).
 // A tick (DEFAULT_POLL_MS, 5 s) reads the passive roster/quota view; full status
-// follows every `discoveryMs` (120 s), on each tick of a held login, and once
-// when the two disagree on whether the engine serves (a start, stop or crash).
+// follows every `discoveryMs` (120 s), on each tick of a held login, and once when
+// the two disagree on whether the engine serves (a start, its recovery's end, a stop or crash).
 // Everything acquired — the timer and the visibilitychange listener — is
 // released by `dispose()` (DEVELOPMENT.md «UI resources carry a disposer»).
 //
@@ -68,7 +68,7 @@
 
 import { apiFetch, createAccountReset, getAccountReset, refreshAccountResources, withinRequestLifetime } from './api_client.js';
 import { harnessPresentation } from './harness_presentation.js';
-import { createObservationReads, resourceCapabilitiesRead } from './claudexor_observation_reads.js';
+import { createObservationReads, lifecycleVerdict, resourceCapabilitiesRead } from './claudexor_observation_reads.js';
 
 export const STATUS_ENDPOINT = '/api/claudexor/status';
 export const WAKE_ENDPOINT = '/api/claudexor/wake';
@@ -278,6 +278,15 @@ const WIRE_READ_STATES = new Set([READ_OK, READ_NOT_READ, READ_FAILED]);
 // «this answer did not complete» — see the header.
 export const DAEMON_STATES_STOPPED = ['stale', 'not_provisioned', 'foreign_daemon'];
 const STOPPED = new Set(DAEMON_STATES_STOPPED);
+
+/** The engine's phase by a status's typed facts alone, for a surface that waits for a start: it 'serves', it 'recovers'
+ *  (answers, takes no new work yet), it is 'silent' (the process this Ouroboros started is alive and does not answer) or
+ *  'stopped'; '' where the status does not say. */
+export function enginePhase(status) {
+    const verdict = lifecycleVerdict(status), daemon = status?.daemon;
+    if (verdict !== 'down') return verdict;
+    return daemon?.self_started ? 'silent' : STOPPED.has(String(daemon?.state || '')) ? 'stopped' : '';
+}
 
 // The typed refusals of a preview the engine did not answer (`ouroboros/gateway/onboarding.py`
 // resolve_install_preset), read here beside the daemon states so no consumer spells that vocabulary itself.

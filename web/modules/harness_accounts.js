@@ -526,6 +526,8 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         return { tone: 'muted', explainsUnread: true, text: standing || 'No accounts connected yet. Connect installs Claudexor and starts Ouroboros’s own agent daemon automatically.' };
     }
     if (status === 'stale') {
+        // The process this Ouroboros started is alive: still starting, or too busy to answer in time.
+        if (daemon.self_started) return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is installed; the agent daemon is running but not answering yet. ${standing || 'Ouroboros checks again by itself.'}` };
         // An idle owned home and an observed crash share this liveness state.
         // daemonStatusLine appends any saved exit fact without changing tone;
         // the next explicit wake or delegated run still owns restart policy.
@@ -899,6 +901,11 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
     // directly printed "could not be read" and dropped it.
     const states = new Set(bad.map((facet) => reads[facet]));
     if (bad.length === 3 && states.size === 1) {
+        if (!store.error && payload.daemon?.state === 'running' && !payload.daemon.ownership_problem
+                && payload.daemon.servingMode === 'recovery_only'
+                && bad.every(key => reads[key] === 'failed' && payload.facets?.[key]?.error === 'daemon_recovery_only')) {
+            return withEngineFacts(service, payload, { tone: 'warn', text: 'Agents, accounts and limits await recovery.' });
+        }
         return withEngineFacts(service, payload,
             store.unavailableNote(bad[0], { subject: 'agents, accounts and limits' }));
     }
