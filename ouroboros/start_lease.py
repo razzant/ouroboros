@@ -54,7 +54,7 @@ BIND, TELL, CARRY = "bind", "tell", "carry"
 _KINDS = {**dict.fromkeys((
     "identity", "world", "registry", "scratchpad", "shared_understanding", "knowledge_index", "knowledge_outline",
     "project_knowledge_index", "project_knowledge_outline", "project_journal", "project_workpad", "return_facts",
-    "return_facts_words", "own_time_offer", "recent_progress", "recent_tools", "recent_events"), CARRY),
+    "return_facts_words", "own_time_offer", "unclaimed_room", "recent_progress", "recent_tools", "recent_events"), CARRY),
     **dict.fromkeys(("health", "review_activity", "review_records", "review_continuity", "helper_facts"), TELL)}
 #: What the record saves of the sent start, computed for it, which the kept start returns as saved (``_as_sent``): the
 #: identity of its capture, its receipt and measures, its witnesses, the handbook's place, the reports it shows, how far
