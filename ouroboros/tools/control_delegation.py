@@ -270,12 +270,8 @@ def depth_provenance_for_schedule(
             max(0, int(new_depth) - 1) + max(0, remaining),
         )
     inherited_permitted = _bounded_permitted_depth(inherited.get("permitted_depth"))
-    if inherited_permitted is None:
-        permitted = current_permitted
-    else:
-        # A persisted admission fact survives ordinary Settings changes, but
-        # never exceeds the immutable host ceiling.
-        permitted = inherited_permitted
+    # A persisted admission fact has its own rule: it survives ordinary Settings changes, not the global zero.
+    permitted = current_permitted if inherited_permitted is None else admitted_depth_cap(budget, max_depth)
     try:
         attempted = max(0, int(new_depth))
     except (TypeError, ValueError):
