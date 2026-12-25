@@ -174,7 +174,7 @@ def record_last_delegation(*, route: str, requested_model: str, applied_model: s
     """Keep the latest fact per actor plus the old top-level receipt interface.
 
     Occurrence and observation differ when recovery collects an old run. Replays
-    neither refresh its date nor displace a newer fact. Task, invocation and
+    neither refresh its date nor displace another run's newer fact. Task, invocation and
     attempt ids are kept as trace references when present, and ``identity``
     carries the originally requested effort. ``first_call`` is one measured sample of what the
     row's first call cost (``_first_call_cost``), kept beside the receipts (``_kept_first_calls``).
@@ -221,12 +221,15 @@ def record_last_delegation(*, route: str, requested_model: str, applied_model: s
                                ("task_id", task_id), ("invocation_id", invocation_id), ("attempt_id", attempt_id)):
                 if value:
                     row[key] = str(value)
-            if selected_subagent_id and (not old_actor or (occurred_at and
-                    _timestamp_key(row["ts"]) >= _timestamp_key(old_actor.get("ts")))):
+            def supersedes(kept):  # its own earlier reading whatever its date, another run's only by date
+                return occurred_at and (run_id and kept.get("run_id") == run_id
+                                        or _timestamp_key(row["ts"]) >= _timestamp_key(kept.get("ts")))
+
+            if selected_subagent_id and (not old_actor or supersedes(old_actor)):
                 rows[selected_subagent_id] = row
             rows = dict(sorted(rows.items(), key=lambda item: _timestamp_key(item[1].get("ts")),
                                reverse=True)[:MAX_CONFIGURED_SUBAGENTS])
-            latest = row if not old or (occurred_at and _timestamp_key(row["ts"]) >= _timestamp_key(old.get("ts"))) else old
+            latest = row if not old or supersedes(old) else old
             costs = _kept_first_calls(stored.get(FIRST_CALLS_KEY), rows, selected_subagent_id, first_call and {
                 "task_id": task_id, "ts": row["ts"], **first_call}, _price_class(identity))
             write_text_atomic(path, json.dumps({**latest, "latest_by_subagent": rows, **({FIRST_CALLS_KEY: costs} if costs else {})},
@@ -364,20 +367,26 @@ def record_session_execution(drive_root, custody, detail: Mapping[str, Any], obs
 
 
 def record_session_start_failure(drive_root, event: Mapping[str, Any]) -> None:
+    """A start's failure, dated by its own row unless that row, written by a later pass, names when it occurred. Such a
+    pass knows only the level its leaf was given; the configured one stays as this start's earlier reading had it."""
     actor = str(event.get("selected_subagent_id") or "")
     if not actor:
         return
     route, model = str(event.get("route") or ""), str(event.get("model") or "")
-    pin = str(event.get("profile_id") or "")
+    pin, key = str(event.get("profile_id") or ""), str(event.get("invocation_id") or "")
+    earlier = (_projection(drive_root).get("latest_by_subagent") or {}).get(actor) or {}
+    kept = (earlier.get("identity") or {}) if key and earlier.get("invocation_id") == key else {}
+    effort = next((level for level in (event.get("row_effort"), kept.get("effort"), event.get("effort"))
+                   if isinstance(level, str)), None)
     record_last_delegation(
-        route=route, requested_model=model, applied_model="", run_id=str(event.get("invocation_id") or ""),
+        route=route, requested_model=model, applied_model="", run_id=key,
         selected_subagent_id=actor, requested_profile=pin, drive_root=drive_root,
-        task_id=str(event.get("task_id") or ""), invocation_id=str(event.get("invocation_id") or ""),
-        occurred_at=str(event.get("ts") or ""), outcome="not_started" if event.get("definite") else "unknown",
+        task_id=str(event.get("task_id") or ""), invocation_id=key,
+        occurred_at=str(event.get("occurred_at") or event.get("ts") or ""),
+        outcome="not_started" if event.get("definite") else "unknown",
         failure_code=str(event.get("reason") or ""), identity={
             "kind": "agent_session", "target_id": route + ("=" + model if model else ""),
             "access": str(event.get("access") or ""), "credential_profile_id": pin,
-            **({"effort": event["row_effort"]} if isinstance(event.get("row_effort"), str)
-               else {"effort": event["effort"]} if "effort" in event else {}),
+            **({"effort": effort} if effort is not None else {}),
             **({"processing_preference": event["row_processing"]} if isinstance(event.get("row_processing"), str)
                else {"processing_preference": event["processing_preference"]} if "processing_preference" in event else {})})

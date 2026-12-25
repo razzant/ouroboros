@@ -1,0 +1,287 @@
+"""Old local starts whose own answer shows that their create never left this computer.
+
+A create whose connection is never made closes itself (``claudexor_observation.tag_unsent_create``). A start recorded
+before that kept only its pending request: the failure's words went to its sender alone, and the start held its tree's
+Continue like a writer nobody can find. The periodic orphan pass settles it here from the answer its ended sender was
+shown, as the task's result retains that author input (``context_input_selection``). A missing run proves nothing and
+only opens this reading. A missing, foreign or contradictory fact, and every failure after the connection, leave the
+start pending with nothing written.
+"""
+from __future__ import annotations
+
+import functools
+import itertools
+import json
+import logging
+import re
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
+
+from ouroboros.tool_capabilities import load_tool_call_arguments, unique_tool_fields
+from ouroboros.transport_custody import CONNECT_PHASE
+
+log = logging.getLogger(__name__)
+
+STARTUP, TOOL = "startup_receipt", "tool_result"
+_RECEIPT_HEAD = "[CONFIGURED SESSION STARTUP / WAKE RECEIPT]\n"
+# The answer to a create whose transport failed (``tools/delegate._settle_failed_start``), as those starts retained it.
+_ANSWER = {"status": "refused", "ok": False, "tool": "delegate_start", "executor": "blocked",
+           "reason": "daemon_unreachable", "host_code": "TOOL_REPORTED_FAILURE"}
+_POST_FAILED = re.compile(
+    r"Claudexor control POST /v2/runs failed after \d+\.\d{3}s: (" + "|".join(CONNECT_PHASE) + ")")
+# Any handle or command named beside a pending start is work that may exist.
+_WORK = ("run_id", "job_id", "run_dir", "start_admitted", "start_reported", "bound_elsewhere")
+_OTHER_WORK = (*_WORK, "invocation_id", "pending_invocation_ids")
+
+
+class _Answer(NamedTuple):
+    """What the host told the sender of one fresh start."""
+
+    basis: str
+    attempt: Any  # the task attempt that asked: the one recorded with the call, else the one its input names
+    ordered: bool  # its call gave no prompt: the host sent the task's own work order
+    access: Any  # what its call asked that session's access to be lowered to
+    start: str  # the pending start it names
+    config: str
+    session: str
+    transport: str  # the error that kept its create from connecting, or ""
+
+
+def _object(text: str, at: int = 0) -> Tuple[Dict[str, Any], int]:
+    """The JSON object standing at ``at``, each name given once, and where it ends; host notes may follow it."""
+    try:
+        value, end = json.JSONDecoder(object_pairs_hook=unique_tool_fields).raw_decode(text, at)
+    except ValueError:
+        return {}, at
+    return (value, end) if isinstance(value, dict) else ({}, at)
+
+
+def _asked_afresh(function: Any) -> Optional[Dict[str, Any]]:
+    """The arguments of a call that asked ``delegate_start`` for a new start, itself or through ``call_tool``, read as
+    dispatch reads them. None for any other call: one naming an earlier start is answered about that start's lookup,
+    never about its first send, and missing or unreadable arguments cannot tell which it was."""
+    from ouroboros.tools.tool_discovery import unwrap_tool_call_function
+
+    name, _inner, raw = unwrap_tool_call_function(function)
+    try:
+        arguments = load_tool_call_arguments(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    earlier = arguments.get("retry_of") or arguments.get("continue_from")
+    return arguments if name == "delegate_start" and raw and not earlier else None
+
+
+def _refused_call(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The call the host's own record on this result row names ({} where it kept none), or None unless that record binds
+    these very bytes to it and says that ``delegate_start`` reported a failure."""
+    from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, read_tool_result_record
+
+    if TOOL_RESULT_RECORD_KEY not in row:
+        return {}
+    record = read_tool_result_record(row)
+    bound = (record["state"] == "recorded" and record.get("tool", _ANSWER["tool"]) == _ANSWER["tool"]
+             and record["facts"]["is_error"] is not False and record["facts"]["code"] in (None, _ANSWER["host_code"]))
+    return record["invocation"] if bound else None
+
+
+def _results(messages: List[Dict[str, Any]]) -> Iterator[Tuple[Any, Dict[str, Any]]]:
+    """Each model call beside the one row that answers it; an id naming two calls or two results pairs nothing."""
+    turn: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
+    for row in (*messages, {"role": "assistant"}):  # the last turn ends with the messages
+        if row.get("role") == "assistant":
+            ids = [call["id"] for call, _rows in turn]
+            yield from ((call["function"], rows[0]) for call, rows in turn if len(rows) == ids.count(call["id"]) == 1)
+            turn = [(call, []) for call in row.get("tool_calls") or ()]
+        elif row.get("role") == "tool":
+            for call, rows in turn:
+                if call["id"] == row.get("tool_call_id"):
+                    rows.append(row)
+
+
+def _answers(messages: List[Dict[str, Any]]) -> Iterator[Tuple[str, Dict[str, Any], Dict[str, Any], Dict[str, Any]]]:
+    """``(how it was shown, the arguments, the recorded call, the answer)`` of each fresh start answered here. The host
+    alone writes both rows: its startup receipt, before the model's first turn, and a call's result."""
+    from ouroboros.tool_result_record import logical_tool_result_text
+
+    for row in itertools.takewhile(lambda row: row.get("role") != "assistant", messages):
+        text = logical_tool_result_text(row.get("content")) or ""
+        if row.get("role") == "user" and text.startswith(_RECEIPT_HEAD):
+            receipt, end = _object(text, len(_RECEIPT_HEAD))
+            fault = receipt.get("status") == "configured_session_startup_fault" and text[end:end + 1] == "\n"
+            yield STARTUP, {}, {}, receipt["startup"] if fault else {}
+    for function, row in _results(messages):
+        if (asked := _asked_afresh(function)) is not None:
+            text, call = logical_tool_result_text(row.get("content")) or "", _refused_call(row)
+            yield TOOL, asked, call or {}, {} if call is None else _object(text)[0]
+
+
+def _never_connected(answer: Dict[str, Any]) -> str:
+    """The error type that kept this answer's own create from connecting, or ''."""
+    if any(answer.get(key) != value for key, value in _ANSWER.items()) or any(answer.get(key) for key in _OTHER_WORK):
+        return ""
+    told = _POST_FAILED.fullmatch(str(answer.get("detail") or ""))
+    return told[1] if told else ""
+
+
+@functools.lru_cache(maxsize=64)
+def _shown(root: str, task_id: str, ref: str) -> Tuple[Any, Tuple[_Answer, ...]]:
+    """One retained author input: the attempt it names and its answers. The input of a later attempt, which went on from
+    restored messages, names that attempt alone: a call's own record, where one is kept, says which attempt made it.
+    Those bytes never change, so a start they do not settle costs one read a process, not one a pass; a failed read is
+    not remembered."""
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    source = json.loads(read_actor_source_bytes(root, task_id, json.loads(ref)))
+    if source["kind"] != "historical_author_input" or source["task_id"] != task_id:
+        raise ValueError("the retained input is not this task's")
+    attempt = source.get("task_attempt")
+    return attempt, tuple(
+        _Answer(basis, call.get("task_attempt", attempt), not asked.get("prompt"), asked.get("access"),
+                *(str(answer.get(name) or "") for name in (
+                    "pending_invocation_id", "config_fingerprint", "selected_subagent_id")), _never_connected(answer))
+        for basis, asked, call, answer in _answers(source["selected_messages"]))
+
+
+def _original(txn: Any, key: str) -> Optional[Tuple[Dict[str, Any], int]]:
+    """``(request event, its ordinal)`` of an ordinary local start still open as its first sender left it, else None.
+
+    Such a row names the store its handshake saw and no admitting store: the builds that record the first never send
+    that start again, by a retry or a sweep (``delegate_pending.replay_store_unproven``). A second request on record
+    (``delegate_invocation.REPLAYED``) ends that certainty: its run may be at work whatever the first create met."""
+    from ouroboros.delegate_continuation import open_pending_request
+    from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.delegate_invocation import REPLAYED
+    from ouroboros.delegate_resume import address
+    from ouroboros.execution_domain import recorded_ref
+
+    if (pair := open_pending_request(txn, key, check_free=True)) is None:
+        return None
+    record, request = pair
+    facts, ordinal = txn.get_row("custody_open", f"invocation:{key}"), record.get("request_ordinal")
+    if (record.get(REPLAYED) or opted_in(record) or opted_in(request) or not address(request) or recorded_ref(request)
+            or any(request.get(name) for name in ("continuation_of", "capture_id", "thread_id", "daemon_store_id"))
+            or any(facts.get(name) for name in ("containment_fault", "remote_start_phase"))
+            or request.get("store_identity_unproven") is not True
+            or not all((ordinal, *(request.get(name) for name in ("event_id", "request_ref", "handshake_store_id"))))):
+        return None
+    return request, ordinal
+
+
+def unsent_admits(txn: Any, event: Dict[str, Any]) -> bool:
+    """Publication's own recheck, in its transaction, of a row that closes its start as never sent.
+
+    A proof read from the ended sender's answer closes only the very open request it names. A sender speaks for its own
+    create alone: once a replay of that start was requested (``delegate_invocation.REPLAYED``), its run may be at work
+    whatever the first create met, so the start stays pending. A claim's slot and a continuation's recorded handoff
+    speak for every send of theirs, and are read by their own rules."""
+    from ouroboros.delegate_invocation import CLAIM, INVOCATIONS, REPLAYED
+
+    key, proof = str(event.get("invocation_id") or ""), event.get("unsent_proof") or {}
+    if proof.get("request_event_id"):
+        found = _original(txn, key)
+        return (found is not None and event.get("definite") is True and not event.get("run_id")
+                and found[0]["task_id"] == event.get("task_id")
+                and (found[0]["event_id"], found[1]) == (proof["request_event_id"], proof.get("request_ordinal")))
+    if event.get("definite") is not True or event.get("start_sent") or event.get("pre_admission_rejected"):
+        return True
+    record = txn.get_row(INVOCATIONS, key) or {}
+    return not (record.get(REPLAYED) and record.get("state") == "pending" and not {CLAIM, "handoff"} & record.keys())
+
+
+def _sender_ended(drive_root: Any, request: Dict[str, Any], row: Dict[str, Any]) -> bool:
+    """The request's own task ended itself, and no process it launched outlived it (no scope at all: it launched none)."""
+    from ouroboros.process_scope import task_scope_path, task_scope_terminal_evidence
+    from ouroboros.terminal_time import terminal_time_fact
+
+    task_id, scope = request["task_id"], row.get("process_scope")
+    return (row.get("task_id") == task_id
+            and (row.get("root_task_id") or task_id) == (request.get("root_task_id") or task_id)
+            and task_scope_terminal_evidence(row) and terminal_time_fact(row)["source"] == "executor_terminal"
+            and (scope.get("settled") is True and not scope.get("survivors") if isinstance(scope, dict)
+                 else scope is None and not task_scope_path(drive_root, task_id).exists()))
+
+
+def _proof(drive_root: Any, request: Dict[str, Any], ordinal: int) -> Optional[Dict[str, Any]]:
+    """The typed proof that this request's own create never connected, or None. The work order's first start is answered
+    by the startup receipt in the task's first retained input, any start its model made by the call's result in the last
+    one. Exactly one answer may speak of it, given in the attempt that ended. A start of the work order must be the
+    session frozen on the task's row, which its answer names at the access its call asked for; any other start must have
+    brought its own prompt."""
+    from ouroboros.delegate_bootstrap_identity import assigned, read_identity
+    from ouroboros.subagent_history import snapshot_handle
+    from ouroboros.subagent_runtime import validate_subagent_snapshot
+    from ouroboros.task_results import load_task_result
+
+    task_id, key = request["task_id"], request["invocation_id"]
+    row = load_task_result(drive_root, task_id, strict=True) or {}
+    attempt = row.get("task_attempt")
+    if type(attempt) is not int or not _sender_ended(drive_root, request, row):
+        return None
+    identity, frozen = read_identity(drive_root, task_id), None
+    first = identity.get("invocation_id") == key
+    if identity and assigned(identity, task_id, request):
+        frozen = row["configured_subagent"]
+        if any(frozen.get(name) != request.get(name) for name in ("selected_subagent_id", "config_fingerprint")):
+            return None
+    elif first:
+        return None
+    inputs = row["review_evidence"]["historical_author_inputs"]
+    if inputs.get("task_id") != task_id:
+        return None
+    for position, basis in (("first", STARTUP), ("latest", TOOL))[0 if first else 1:]:
+        kept = [anchor["source_ref"] for anchor in inputs["anchors"]
+                if anchor.get("status") == "captured" and anchor.get("position") == position]
+        if len(kept) != 1:
+            continue
+        sent, shown = _shown(str(drive_root), task_id, json.dumps(kept[0], sort_keys=True))
+        shown = [answer for answer in shown if answer.basis == basis]
+        if not (own := [answer for answer in shown if answer.start == key]):
+            continue
+        told = own[0]
+        if (len(shown if basis == STARTUP else own) != 1
+                or any(type(named) is not int or named != attempt for named in (sent, told.attempt))
+                or not told.transport or not told.config or told.config != request.get("config_fingerprint")
+                or (told.ordered if frozen is None else told.session != snapshot_handle(
+                    validate_subagent_snapshot(frozen, access=told.access)))):
+            return None
+        return {"transport": told.transport, "basis": basis, "source_ref": kept[0],
+                "request_event_id": request["event_id"], "request_ordinal": ordinal}
+    return None
+
+
+def settle_answered_start(drive_root: Any, gateway: Any, record: Dict[str, Any],
+                          looked: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Close a pending start whose ended sender was told that its create never connected; None leaves it as it was.
+
+    ``record`` carries the start's resolved body, ``looked`` this pass's read of the store its handshake saw: a found
+    command, another store or no read is a veto, and a miss is no proof. The proof is read outside every custody
+    lock, and its one closing row lands only while ``unsent_admits`` still finds that very request."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import store
+    from ouroboros.delegate_engine_claims import closing_facts
+
+    key, body = record["invocation_id"], record["request"]
+    if (looked.get("lookup") != "not_found" or any(looked.get(name) for name in _WORK) or not looked.get("store_id")
+            or looked["store_id"] != record.get("handshake_store_id")
+            or any(body.get(name) for name in ("_thread_id", "_use_thread", "continueFrom"))):
+        return None
+    try:
+        with store.open_store(drive_root, write=False) as txn:
+            found = _original(txn, key)
+        if (found is None or found[0]["request_ref"] != record.get("request_ref")
+                or (proof := _proof(drive_root, *found)) is None):
+            return None
+        task_id = found[0]["task_id"]
+        with custody.actor_decision_lock(drive_root, task_id):
+            facts = custody.invocation_record(drive_root, key) or {}
+            if not custody.emit(drive_root, custody.START_FAILED, {
+                    **closing_facts(gateway, key, _ANSWER["reason"], facts),
+                    "occurred_at": facts.get("requested_at"), "unsent_proof": proof}):
+                return None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        log.debug("The pending start %s keeps its unknown outcome: its answer could not be read", key, exc_info=True)
+        return None
+    return {"invocation_id": key, "task_id": task_id, "action": "invocation_closed", "reason": _ANSWER["reason"],
+            "lookup": looked["lookup"], "store_id": looked["store_id"], "unsent_proof": proof}
+
+
+__all__ = ["settle_answered_start", "unsent_admits"]

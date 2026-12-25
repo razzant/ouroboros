@@ -482,6 +482,7 @@ class Engine:
         self.creates, self.lookups, self.paths, self.cancels = [], [], [], []
         self.lose, self.queue_runs, self.health, self.answer = 0, False, "ok", None
         self.replace_at_post, self.on_accept = "", None  # the store a POST lands in; a reader inside the POST
+        self.unreached = None  # the httpx error that ends the next creating POST before this engine receives anything
         self.create_refusal = None  # a ControlProblem every creating POST answers with, as the engine's own validation
 
     def accept(self, key, request, *, run=True, state="running", spend=0.25, failure=None, problem=None):
@@ -547,6 +548,9 @@ class Engine:
 
     def __call__(self, request):
         path, method = request.url.path, request.method
+        if self.unreached is not None and (method, path) == ("POST", "/v2/runs"):
+            failure, self.unreached = self.unreached, None
+            raise failure
         self.paths.append((method, path))
         if path == "/v2/handshake":
             return httpx.Response(200, json={"protocolMajor": CLAUDEXOR_PROTOCOL_MAJOR, "compatible": True,
@@ -575,7 +579,7 @@ class Engine:
                 hook(job)
             if self.lose:
                 self.lose -= 1
-                raise httpx.ConnectError("the reply was lost after the POST was accepted")
+                raise httpx.ReadTimeout("the reply was lost after the POST was accepted")
             return httpx.Response(200, json={"jobId": job, "runId": self.commands[job]["run"], "runDir": "/tmp/run",
                                              **self._named(request)})
         name = path.split("/")[3]
@@ -595,6 +599,16 @@ class Engine:
                                        headers=dict(gateway._client.headers))
         gateway.handshake()  # the serving store, as every owned gateway proves it
         return gateway
+
+
+def never_connected():
+    """The gateway's own error for a first create whose connection was never made."""
+    from ouroboros.gateways.claudexor_observation import tag_unsent_create
+
+    error = cx.ClaudexorUnavailable("daemon_unreachable", "no connection")
+    error.__cause__ = httpx.ConnectTimeout("no connection")
+    tag_unsent_create(None, error, "the start's own key")
+    return error
 
 
 def _delegating(tmp_path, monkeypatch, **engine):
@@ -697,7 +711,7 @@ class StoreEngine:
             self.runs[run_id] = (self.store, key)  # accepted: only its reply below may be lost
             if self.lose:
                 self.lose -= 1
-                raise httpx.ConnectError("the reply was lost after the POST")
+                raise httpx.ReadTimeout("the reply was lost after the POST")
             return httpx.Response(200, json={"runId": run_id, "runDir": "/tmp/run", **self._named(request)})
         run_id = path.split("/")[3]
         held = run_id in self.runs and self.runs[run_id][0] == self.store

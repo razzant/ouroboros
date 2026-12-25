@@ -20,6 +20,7 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from ouroboros.delegate_engine_claims import ordinary_sender, start_claim_policy
 from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+from ouroboros.delegate_resume import unsent_proof
 from ouroboros.owner_pause import OwnerPauseRefused, run_operation
 
 from ouroboros.config import runtime_setting
@@ -891,15 +892,15 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
         if fate in {"refused", "unsent"} or (gateway is not None and not run_id and (project_id or invocation_id)):
             owned = project_id if not existing_project and getattr(exc, "code", "") != "registration_replaced" else ""
             staged_stop = isinstance(exc, ReviewRouteUnavailable) and getattr(exc, "unsent", False) is True
-            remote_unrun = remote_unrun or staged_stop
-            prove_unsent = staged_stop or (not start_attempted and (fresh_credit or _fresh_stop(exc, recovering)))
+            proof, remote_unrun = unsent_proof(exc) if remote_unrun else {}, remote_unrun or staged_stop
+            prove_unsent = bool(proof or staged_stop or not start_attempted and (fresh_credit or _fresh_stop(exc, recovering)))
             closed = settle_unbound_review_start(  # a sent refusal says so; its token and copy follow its own fate
                 custody, custody_drive, state, invocation_id, definite=remote_unrun or not (recovering or start_attempted),
                 remote_unrun=remote_unrun, verify_closure=prove_unsent, claim_fate=fate,
                 retire=lambda **k: _retire_orphaned_review_registration(custody, gateway, custody_drive, owned, **k),
                 reason=str(getattr(exc, "code", type(exc).__name__)), resolution=registration_resolution, surface=surface,
                 slot_id=slot_id, task_id=task_id, root_task_id=root_task_id, parent_task_id=parent_task_id,
-                **({"start_sent": True} if remote_unrun and getattr(exc, "unsent", None) is not True else {}))
+                **({"start_sent": True} if remote_unrun and getattr(exc, "unsent", None) is not True else proof))
             remote_unrun = closed and (remote_unrun or fate in {"refused", "unsent"})
             if prove_unsent and not fate:
                 exc = fresh_unsent_close_error(exc, closed=closed)
@@ -1191,7 +1192,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
             # collected transcript; it never launches a second session.
             return self._verdict_result(force_extraction=True)
         if self._settled_failure is not None:
-            # Pre-start transients retain a pending invocation and do not land here.
+            # A pre-start transient of unknown outcome retains its pending invocation and does not land here.
             raise self._settled_failure
         try:
             self._run_session()

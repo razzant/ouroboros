@@ -1302,7 +1302,7 @@ def _make_continuation_engine(
                     hook(job)
                 if self.lose:
                     self.lose -= 1
-                    raise httpx.ConnectError("the reply was lost after the POST was accepted")
+                    raise httpx.ReadTimeout("the reply was lost after the POST was accepted")
                 return httpx.Response(200, json={"jobId": job, "runId": self.commands[job]["run"], "runDir": "/tmp/run",
                                                  **self._named(request)})
             return super().__call__(request)

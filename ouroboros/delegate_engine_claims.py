@@ -527,14 +527,15 @@ def _transport_failure(error):
             **({"reset_at": reset} if (reset := getattr(error, "reset_at", "")) else {})}
 
 
-def _closing(gateway, key, reason, facts, receipt, history):
-    from ouroboros.delegate_registration_policy import engine_facts, registration_proof, review_owned_source
+def closing_facts(gateway, key, reason, facts, history=None):
+    """The definite end of one start that never ran, from its own saved facts: who it was, and the registration it owes."""
+    from ouroboros.delegate_registration_policy import engine_facts, record_persistent, registration_proof, review_owned_source
     from ouroboros.execution_domain import is_remote_ref, recorded_ref
     from ouroboros.remote_workspace import run_folder
     from ouroboros.subagent_history import session_request_facts
 
     resolution = facts.get("project_resolution") or {}
-    owed = (facts.get("project_id") and facts.get("project_owned") and facts.get("project_persistent") is not True
+    owed = (facts.get("project_id") and facts.get("project_owned") and not record_persistent(facts)
             and "creator_invocation" not in resolution)
     if history is None and not review_owned_source(facts.get("source")):
         history = session_request_facts(facts.get("request") or {}, selected_subagent_id=facts.get("selected_subagent_id", ""),
@@ -547,9 +548,7 @@ def _closing(gateway, key, reason, facts, receipt, history):
             "project_id": facts.get("project_id", ""), "project_retired": False, "reason": reason, "definite": True,
             **({"project_retention_reason": "retirement_owed", "registration_owed": {
                 **engine_facts(resolution or gateway or facts), **registration_proof(resolution)}} if owed else {}),
-            **({"remote_folder": folder} if folder else {}),
-            # A settlement does not say that the create crossed the transport.
-            **({RECEIPT: receipt} if receipt is not None else {"basis": "the intact claim slot was never filled"})}
+            **({"remote_folder": folder} if folder else {})}
 
 
 def _close_local_unsent(root, key, raw, error, history):
@@ -577,7 +576,9 @@ def _close(root, gateway, key, raw, reason, receipt=None, history=None, *, failu
                                            and not current.get("resume_decisions") and not current.get("containment_fault")
                                            and (not sender_returned or current.get("remote_start_phase") != "posting"))
             written = ours and safe and custody.emit(root, custody.START_UNSENT if receipt is None else custody.START_FAILED, {
-                **_closing(gateway, key, reason, facts, receipt, history),
+                **closing_facts(gateway, key, reason, facts, history),
+                # A settlement does not say that the create crossed the transport.
+                **({RECEIPT: receipt} if receipt is not None else {"basis": "the intact claim slot was never filled"}),
                 **({CLAIM_RETURNED: True} if sender_returned or reset or current.get(CLAIM_RETURNED) is True else {}),
                 **({CLAIM_FAILURE: failure} if failure else {})})
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
