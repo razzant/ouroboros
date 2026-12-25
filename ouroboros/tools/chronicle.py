@@ -111,8 +111,11 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
             facts = {**facts, "rows": len(rows), "notes": len(covers["note_ids"]), "left_open": left,
                      **({"rooms": len(covers["rooms"])} if covers.get("rooms") else {}),
                      "by_author": dict(sorted(Counter(row_author(r, pos=p, **lineage)["kind"] for _a, r, p in rows).items()))}
-        told = told_out(root, {} if covers.get("rooms") or not rows else {room: max(pos for _a, _r, pos in rows)})
-        facts = {**facts, "mark_ids": marks_on(store, covers["rows"], covers["note_ids"], covers["task_ids"], told)}
+        room_of = {str(sha): str(each) for each, shas in (covers.get("rooms") or {}).items() for sha in shas}
+        last = {room_of.get(address["row_sha256"], room): pos for address, _row, pos in sorted(rows, key=lambda entry: entry[2])}
+        ends = {each: chat_chain.last_room_position(root, each) for each in {room, *last} if each != LEGACY_ROOM_ID}
+        facts = {**facts, "mark_ids": marks_on(store, author, covers["rows"], covers["note_ids"], covers["task_ids"],
+                                               told_out(root, last, ends))}
         stamp = host_stamp(root, covers["task_ids"], rows=rows)
         resolver = _quote_resolver(root, lineage, {address["row_sha256"]: pos for address, _r, pos in rows})
         label = page_room_label(root, room, rows)
@@ -123,11 +126,10 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
             place = conversation_of(room, rows, [], memory_inventory.membership_facts(root).project_chat_ids)[1]
             label = (conversation_label(room_labeler(root), place, [row for _a, row, _p in rows]) if place else label) + (
                 f" (whole conversation, {len(covers['rooms'])} rooms)")
-        terminal_after_pos = -1 if room == LEGACY_ROOM_ID else chat_chain.last_room_position(root, room)
     result = store.publish_page(room_id=room, text=text, covers=covers, author=author, quotes=quotes or (), host_stamp=stamp,
                                 metadata={"coverage_facts": facts, "room_label": label,
                                           **({"lead_rule": lead_rule} if lead_rule is not None else {}),
-                                          "terminal_after_pos": terminal_after_pos,
+                                          "terminal_after_pos": ends.get(room, -1),
                                           **({"told": spoken} if reader is not None else {}),
                                           **({"closes_project": closes_project, "closure_delivery": closure_delivery}
                                              if closes_project else {})},

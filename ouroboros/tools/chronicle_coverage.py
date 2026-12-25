@@ -20,7 +20,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.chronicle_quotes import QuoteResolver, QuoteSource
-from ouroboros.chronicle_store import (ChronicleStore, ChronicleWriteUnconfirmed, PublishResult, is_late_review_mark,
+from ouroboros.chronicle_store import (DELEGATED_FOCUS_ROLES, ChronicleStore, ChronicleWriteUnconfirmed, PublishResult, is_late_review_mark,
                                        source_time_span, verify_quotes)
 from ouroboros.chronicle_task_coverage import task_rows
 from ouroboros.dialogue_provenance import quote_parts, row_author
@@ -355,25 +355,26 @@ def _unconfirmed_write(ctx: Any, operation: str, exc: ChronicleWriteUnconfirmed,
                   meta={"operation_outcome": "unknown"})
 
 
-def told_out(root: Path, last: Mapping[str, int]) -> List[str]:
-    """The Projects' rooms among ``last`` (a room: the position of the last row taken there) told to their very last row:
-    a Project is one matter, and this is how it most often ends in my memory. Main and the outside places go on."""
-    projects = memory_inventory.membership_facts(root).project_chat_ids if last else ()
-    return [room for room, pos in last.items() if room.isdecimal() and int(room) in projects
-            and pos >= chat_chain.last_room_position(root, room)]
+def told_out(root: Path, last: Mapping[str, int], ends: Mapping[str, int]) -> List[str]:
+    """The Projects' rooms among ``last`` (a room: the position of the last row taken there) told to their very last row
+    (``ends``): a Project is one matter, and this is how it most often ends in my memory. Main and places go on."""
+    ended = [room for room, pos in last.items() if room.isdecimal() and room in ends and pos >= ends[room]]
+    projects = memory_inventory.membership_facts(root).project_chat_ids if ended else ()
+    return [room for room in ended if int(room) in projects]
 
 
-def marks_on(store: ChronicleStore, rows: Iterable[Any], records: Iterable[Any], tasks: Iterable[Any],
+def marks_on(store: ChronicleStore, author: Mapping[str, Any], rows: Iterable[Any], records: Iterable[Any], tasks: Iterable[Any],
              rooms: Iterable[str] = ()) -> List[str]:
     """The acting marks a page or a telling meets, by id: those whose target it takes (a row, a record or note, a work
-    it tells) and those of ``rooms`` it told out (``told_out``). Kept in the record's coverage facts, so that its receipt
-    names them (``memory_fold_receipt.standing_marks``). The host's late reviews are no marks of mine."""
-    rooms = set(rooms)
+    it tells) and those of ``rooms`` it told out (``told_out``); a helper's, those of its own room and the global ones.
+    Kept in the record's coverage facts, so that its receipt names them (``memory_fold_receipt.standing_marks``). The
+    host's late reviews are no marks of mine."""
+    rooms, focus = set(rooms), author.get("focus") if isinstance(author.get("focus"), dict) else {}
     taken = {("chat_row", str(row)) for row in rows} | {("chronicle", str(ident)) for ident in records} | {
         ("task", str(task)) for task in tasks}
     key = {"chat_row": "row_sha256", "chronicle": "id", "task": "task_id"}
     found = []
-    for mark in store.active_marks(None):
+    for mark in store.active_marks(focus.get("room_id") if focus.get("role") in DELEGATED_FOCUS_ROLES else None):
         target = mark.get("target_ref") if isinstance(mark.get("target_ref"), dict) else {}
         kind = str(target.get("kind") or "")
         met = kind in key and (kind, str(target.get(key[kind]) or "")) in taken or (

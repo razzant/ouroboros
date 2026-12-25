@@ -424,15 +424,14 @@ def test_a_mark_made_while_works_run_reaches_each_running_focus_of_its_scope_onc
     beta = _marked(writer, address=beta_address, room_id=beta_room, text="LIVE BETA: lock the orchard gate at night.")
     lines = {
         "global": [f"- #{glob['sequence']} mark {glob['mark_id']}: marked by main, task contract-main, in Main at "
-                   f"{_at(world, glob['sequence'])}; [global; Main]; on node {world.page}",
-                   "  said there: «eastern support»", "  Mine: LIVE GLOBAL: measure the bridge again before any route."],
+                   f"{_at(world, glob['sequence'])}; [global; Main]; on node {world.page}: \"eastern support\"",
+                   "  Mine: LIVE GLOBAL: measure the bridge again before any route."],
         "alpha": [f"- #{alpha['sequence']} mark {alpha['mark_id']}: marked by main, task contract-main, in Main at "
                   f"{_at(world, alpha['sequence'])}; [room; Project Contract Alpha [chat_id={alpha_room}]]; "
-                  f"on [My human; {alpha_address}]", f"  said there: «{world.rows['assignment']['text']}»", "  Mine: LIVE ALPHA: read the compass twice."],
+                  f"on [My human; {alpha_address}]", "  LIVE ALPHA: read the compass twice."],
         "beta": [f"- #{beta['sequence']} mark {beta['mark_id']}: marked by main, task contract-main, in Main at "
                  f"{_at(world, beta['sequence'])}; [room; Project Contract Beta [chat_id={beta_room}]]; "
-                 f"on [My human; {beta_address}]", "  said there: «Keep the violet orchard open until I return.»",
-                 "  Mine: LIVE BETA: lock the orchard gate at night."],
+                 f"on [My human; {beta_address}]", "  LIVE BETA: lock the orchard gate at night."],
     }
     reach = {"root": ("global", "alpha"), "child": ("global", "alpha"), "nanny": ("global", "alpha"),
              "beta": ("global", "beta"), "main": ()}
@@ -461,8 +460,8 @@ def test_my_own_mark_is_not_echoed_and_another_works_view_change_and_release_of_
     child_messages = _round(world, child, child_messages, 2)  # my helper is another work
     assert _changes(child_messages) == ["\n".join([
         HEADER, f"- #{own['sequence']} mark {own['mark_id']}: marked by root, task contract-root, in {alpha} at "
-                f"{_at(world, own['sequence'])}; [room; {alpha}]; on node {world.page}",
-        "  said there: «eastern support»", "  Mine: ROOT OWN: compare every bearing twice."])]
+                f"{_at(world, own['sequence'])}; [room; {alpha}]; on node {world.page}: \"eastern support\"",
+        "  Mine: ROOT OWN: compare every bearing twice."])]
     assert json.loads(_memory_mark(writer, mark_id=own["mark_id"], visibility="meaning",
                                    reason="Its meaning is enough."))["ok"]
     view = ChronicleStore(world.memory.drive_root).records(kinds=["mark_view"])[-1]
@@ -504,7 +503,7 @@ def test_another_rooms_words_reach_a_running_work_only_inside_a_mark_never_as_my
     assert messages[:len(sent)] == sent
     [mark] = [row["content"] for row in tail if row.get("_host_context_kind") == CHANGES]
     assert "LIVE GLOBAL ON BETA WORDS: the gate decision is for every room." in mark
-    assert "\n  said there: «close the orchard gate»" in mark
+    assert "]: \"close the orchard gate\" (" in mark
     shown = json.dumps(tail, ensure_ascii=False)
     assert words not in shown and "[Message from my human]" not in shown  # never whole, never as my human's words
     assert OWNER_WORDS_KIND not in {row.get("_host_context_kind") for row in messages}
@@ -826,7 +825,7 @@ def test_a_change_row_that_joins_the_fold_round_is_foldable_and_the_folds_own_ro
     [row] = _changes(again)
     assert f"- #{release['sequence']} " in row  # the release is what stands
     assert f"- #{glob['sequence']} " not in row and f"- #{view['sequence']} " not in row
-    assert "said there" not in row  # the stale quote of the folded row is gone
+    assert "eastern support" not in row  # the stale quote of the folded row is gone
     assert _changes(_round(world, ctx, again, 6)) == [row]  # the last change is not repeated
 
 

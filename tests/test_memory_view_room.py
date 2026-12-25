@@ -1396,7 +1396,7 @@ def test_the_release_call_is_stated_once_and_every_mark_fact_is_recoverable():
                                + f"marked by {mark['by']} on {mark['date']}; ")
         anchor = mark.get("anchor")
         assert (f"tied to {anchor}; " in line) is bool(anchor)
-        assert (lines[at - 1] == f"{lead}{on}: «{mark['quote']}»") is bool(mark["quote"])
+        assert (lines[at - 1] == f"{lead}{on}: \"{mark['quote']}\"") is bool(mark["quote"])
     same = [line for line in lines if "Check the release notes first." in line]
     assert len(same) == 2 and same[0] != same[1] and "### " not in section
 

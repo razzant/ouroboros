@@ -814,8 +814,8 @@ def get_tools() -> List[ToolEntry]:
             {
                 "name": "workpad_write",
                 "description": (
-                    "Write the current project's workpad, a working page: first what the matter is for, in my human's "
-                    "words where they gave them, then plans, links and state (durable facts "
+                    "Write the current project's workpad: first what the matter is for, in my human's words where "
+                    "given, then plans, links and state (durable facts "
                     "belong in knowledge_write, history in journal_write). Change parts with mode='edit': "
                     "edits=[{old_str, new_str}, ...] (or one old_str with content), each old_str exact text found "
                     "once in the revision I read, all or none; mode='overwrite' (default) replaces the whole page "

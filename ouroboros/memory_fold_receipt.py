@@ -241,10 +241,16 @@ def standing_marks(store: Any, record: Mapping[str, Any]) -> List[str]:
     whether a mark on it still holds; the line says only that they stand."""
     from ouroboros.memory_view_marks import named_marks
 
-    ids = set(((record.get("metadata") or {}).get("coverage_facts") or {}).get("mark_ids") or ())
-    marks = [mark for mark in store.active_marks(None) if str(mark["id"]) in ids] if ids else []
-    return ["marks that stand on what this took, or in a project's room it told to its last row (unchanged; each stays until I release it):",
-            *named_marks(store.data_root, marks, "chronicle_write")] if marks else []
+    facts = (record.get("metadata") or {}).get("coverage_facts") or {}
+    if "mark_ids" not in facts:  # a record from before its marks were named kept their number alone
+        return [f"marks that stood on what this took when it was written: {facts['marks']}"] if facts.get("marks") else []
+    try:
+        ids = set(facts["mark_ids"])
+        marks = [mark for mark in store.active_marks(None) if str(mark["id"]) in ids] if ids else []
+        return ["marks that stand on what this took, or in a project's room it told to its last row (unchanged; each stays until "
+                "I release it):", *named_marks(store.data_root, marks, "chronicle_write")] if marks else []
+    except Exception as exc:  # the write is saved and the rest of its receipt stands
+        return [f"the marks that stand on what this took could not be read here ({type(exc).__name__}): {', '.join(facts['mark_ids'])}"]
 
 
 def left_with_a_room(root: Any, room: str) -> List[str]:

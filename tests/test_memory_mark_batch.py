@@ -229,10 +229,10 @@ def test_a_marked_row_of_my_human_travels_to_the_work_readers_and_my_own_view_sh
     assert carried("work0002") == [("marked", ts, "Keep the old cookie name")]  # mine stays out
     assert carried("work0003") == []  # a Main mark is no Project work's
     shown = my_marks()
-    assert f"[My human; {rows['cm-1']}]: «old cookie» (10 of 24 characters)\n  Mine: Their standing ask — marked by " in shown
+    assert f"[My human; {rows['cm-1']}]: \"old cookie\" (10 of 24 characters)\n  Mine: Their standing ask — marked by " in shown
     assert "Keep the old cookie name" not in shown  # the row's words travel to the others, not into my mark
     assert json.loads(_memory_mark(ctx, mark_id=theirs["mark_id"], visibility="meaning", reason="meaning only"))["ok"]
-    assert f"Their standing ask — on [My human; {rows['cm-1']}]; marked by " in my_marks() and "«old cookie»" not in my_marks()
+    assert f"Their standing ask — on [My human; {rows['cm-1']}]; marked by " in my_marks() and "old cookie" not in my_marks()
     twin = json.loads(_memory_mark(ctx, address=rows["cm-1"], text="The same ask, read again"))
     assert json.loads(_memory_mark(ctx, release_ids=[theirs["mark_id"]], reason="scope it wider"))["ok"]
     assert carried("work0002") == [("marked", ts, "Keep the old cookie name")]  # another mark still carries the row

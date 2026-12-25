@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from ouroboros import memory_view as mv
+from ouroboros import chat_chain, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.dialogue_provenance import recorded_author
 from ouroboros.memory_view_marks import mark_entry, mark_lines, mark_sources
@@ -32,41 +32,57 @@ def _drawn(root):
 
 def test_a_mark_names_who_spoke_in_the_row_and_never_takes_it_from_the_quote(tmp_path):
     """My human's typed words, an option they pressed, a program's note and my own promise get four signatures, read
-    from the row as it stands; the words come first under their speaker's name and my reading after them."""
-    typed = _row(1, "Ask me before a public reply.\nNot for drafts.")
-    pressed = _row(2, "", "system", type="quiz_answer", source="owner_quiz_answer", task_id="asker001",
-                   quiz={"state": "answered", "options": ["Send it", "Wait"], "answered_index": 1, "question": "Send?"})
-    beside = _row(6, "", "system", type="quiz_answer", source="owner_quiz_answer", task_id="asker001",
-                  quiz={"state": "answered", "options": ["Send it", "Wait"], "answered_index": 0, "comment": "but not today"})
+    from the row as it stands; what I quoted comes first under its speaker's name and my reading after it."""
+    typed = _row(1, "Ask me before a public reply.\nNot for drafts.", source="web")
+    quiz = {"state": "answered", "options": ["Send it", "Wait"], "question": "Send?"}
+    card = {"type": "quiz_answer", "source": "owner_quiz_answer", "task_id": "asker001"}
+    pressed = _row(2, "", "system", **card, quiz={**quiz, "answered_index": 1})
+    beside = _row(6, "", "system", **card, quiz={**quiz, "answered_index": 0, "comment": "but not today"})
+    closed = _row(7, "", "system", type="quiz_closed", task_id="asker001", quiz={"state": "closed", "closed_actor": "owner", "question": "Send?"})
     program = _row(3, "Please do not clone live databases.", agent_note_text="Please do not clone live databases.",
                    declared_author=recorded_author("Claude Code"))
     mine = _row(4, "I will rename the cookie", "out", task_id="root0001", root_task_id="root0001", delegation_role="root")
-    chat(tmp_path, [typed, pressed, program, mine, beside])
+    chat(tmp_path, [typed, pressed, program, mine, beside, closed])
     ctx = ctx_for(tmp_path)
     _mark(ctx, address=addr(typed), text="quoted", quote="Ask me before a public reply.")
     _mark(ctx, address=addr(typed), text="unquoted")
     _mark(ctx, address=addr(pressed), text="press")
     _mark(ctx, address=addr(beside), text="beside")
+    _mark(ctx, address=addr(beside), text="comment", quote="but not today")
+    _mark(ctx, address=addr(closed), text="closed")
     _mark(ctx, address=addr(program), text="program", quote="do not clone live databases")
     _mark(ctx, address=addr(mine), text="promise")
     _mark(ctx, task_id="task0001", text="lesson")
     drawn = _drawn(tmp_path)
-    assert drawn["quoted"].startswith(f"- [room; Main] [My human; {addr(typed)}]: «Ask me before a public reply.» (29 of 45 "
-                                      "characters)\n  Mine: quoted — marked by ")
-    # Nothing quoted: their message whole, its second line indented under the entry.
-    assert f"[My human; {addr(typed)}]: «Ask me before a public reply.\n  Not for drafts.»\n  Mine: unquoted — " in drawn["unquoted"]
-    # A pressed option is the card's text and never stands as their words; what they typed beside it does.
-    assert f"[My human; {addr(pressed)}] pressed «Wait» (the option is the card's text)\n  Mine: press — " in drawn["press"]
-    assert f"[My human; {addr(beside)}] pressed «Send it» (the option is the card's text) and wrote: «but not today»" in drawn["beside"]
-    assert "Claude Code" in drawn["program"].split("]: «")[0] and "[My human" not in drawn["program"]
+    assert drawn["quoted"].startswith(f'- [room; Main] [My human [source=web]; {addr(typed)}]: "Ask me before a public reply." '
+                                      "(29 of 45 characters)\n  Mine: quoted — marked by ")
+    # Nothing quoted: who spoke and where, never words of theirs that I did not choose to bring.
+    assert drawn["unquoted"].startswith(f"- [room; Main] unquoted — on [My human [source=web]; {addr(typed)}]; marked by ")
+    assert "Not for drafts" not in "".join(drawn.values())
+    # A pressed option is the card's text and never stands as their words; what they typed beside it is not lost.
+    assert f'[My human; {addr(pressed)}] pressed "Wait" (the option is the card\'s text)\n  Mine: press — ' in drawn["press"]
+    assert 'pressed "Send it" (the option is the card\'s text) and wrote words beside it, not quoted\n' in drawn["beside"]
+    assert 'pressed "Send it" (the option is the card\'s text) and wrote: "but not today"\n' in drawn["comment"]
+    assert f"closed — on [My human, closing a question; {addr(closed)}]; " in drawn["closed"]
+    assert "Claude Code" in drawn["program"].split(']: "')[0] and "[My human" not in drawn["program"]
     assert drawn["promise"].startswith("- [room; Main] promise — on [Ouroboros") and "Mine:" not in drawn["promise"]
     assert drawn["lesson"].startswith("- [room; Main] lesson — on task task0001; marked by ")
+    assert "«" not in "".join(drawn.values()), "a finished work's summary is drawn so, and a copy counts as that work read"
     # The marks on their words stand first, under their own heading, whatever room or order they were placed in.
     block = mv._marks_text(mv._capture_marks(ChronicleStore(tmp_path), mv.ROLE_DEFAULTS["integrator"], mv.room_labeler(tmp_path)))
     theirs, others = block.split("### On my human's words\n")[1].split("\n### On other words and on my own work\n")
-    assert [name for name in ("quoted", "unquoted", "press", "beside", "program", "promise", "lesson") if f"{name} — " in theirs] == [
-        "quoted", "unquoted", "press", "beside"]
+    assert all(f"{name} — " in theirs for name in ("quoted", "unquoted", "press", "beside", "comment", "closed"))
     assert all(f"{name} — " in others for name in ("program", "promise", "lesson"))
+
+
+def test_words_recorded_with_a_row_are_not_its_speakers(tmp_path, monkeypatch):
+    """A quote checked against the thread saved with my human's message can be another person's: the row does not speak it."""
+    row = _row(1, "What do you think?")
+    chat(tmp_path, [row])
+    mark = {"id": "m1", "text": "his view", "ts": ts(2), "quote": "Another person's words",
+            "target_ref": {"kind": "chat_row", **chat_chain.row_address(row)}}
+    entry = mark_entry(mark, str, mark_sources(tmp_path, [mark]))
+    assert entry["on"] == f"[recorded with {addr(row)}, speaker not named]" and not entry["human"]
 
 
 def test_a_row_that_cannot_be_read_leaves_its_mark_standing_and_says_so(tmp_path, monkeypatch):
@@ -76,7 +92,7 @@ def test_a_row_that_cannot_be_read_leaves_its_mark_standing_and_says_so(tmp_path
     _mark(ctx, address=addr(row), text="keep")
     monkeypatch.setattr("ouroboros.memory_view_marks.mark_sources", lambda *a, **k: (_ for _ in ()).throw(OSError("busy")))
     [entry] = mv._capture_marks(ChronicleStore(tmp_path), mv.ROLE_DEFAULTS["integrator"], mv.room_labeler(tmp_path))
-    assert entry["on"] == f"[speaker not read; {addr(row)}]" and entry["said"] == ""
+    assert entry["on"] == f"[speaker not read; {addr(row)}]" and not entry["human"]
 
 
 def test_placing_a_mark_shows_the_message_whole_and_the_marks_beside_it(tmp_path):
@@ -94,7 +110,7 @@ def test_placing_a_mark_shows_the_message_whole_and_the_marks_beside_it(tmp_path
     new = _mark(ctx, address=addr(later), text="May reset (quota/daily-watch).", quote="You may reset it yourself now.")
     assert "my_human_said_there" not in new, "quoted whole"
     [words, reading] = new["also_standing"]["marks"]
-    assert "«Only with my consent»" in words and old["mark_id"] in reading
+    assert '"Only with my consent"' in words and old["mark_id"] in reading
     assert _mark(ctx, address=addr(first), text="again")["also_standing"]["marks"][0].count("Only with my consent") == 1
     assert isinstance(_mark(ctx, address=addr(other), text="About #7 in the same room")["also_standing"], str)
     tied = {"tool": "run_command", "text": "deploy"}
@@ -155,7 +171,38 @@ def test_a_mark_tied_to_an_act_brings_my_humans_words_to_that_act(tmp_path):
     _mark(ctx, address=addr(row), text="No card for a small probe.", quote="Small paid probes need no question.",
           anchor={"tool": "escalate"})
     note = anchored_note(ctx, "escalate", {"question": "May I?"})
-    assert note.index(f"[My human; {addr(row)}]: «Small paid probes need no question.»") < note.index("Mine: No card for a small probe.")
+    assert note.index(f'[My human; {addr(row)}]: "Small paid probes need no question."') < note.index("Mine: No card for a small probe.")
+
+
+def test_a_telling_names_the_marks_on_a_note_it_takes_and_its_receipt_survives_a_failed_read(tmp_path, monkeypatch):
+    ctx = ctx_for(tmp_path)
+    row = _row(1, "Shipped", "out", task_id="root0001")
+    chat(tmp_path, [row])
+    note = write(ctx, kind="note", text="A note of this work")
+    made = _mark(ctx, node_id=note["node_id"], text="ON THE NOTE")
+    span = {"room_id": "1", "from": addr(row), "to": addr(row)}
+    told = write(ctx, kind="telling", text="Told with its note.", over=[span, {"room_id": "1", "note_ids": [note["node_id"]]}])
+    assert told["ok"] and "ON THE NOTE" in told["effect"], told
+    from ouroboros import memory_fold_receipt as receipts
+
+    store = ChronicleStore(tmp_path)
+    record = store.get(told["node_id"])
+    monkeypatch.setattr("ouroboros.memory_view_marks.named_marks", lambda *a: (_ for _ in ()).throw(OSError("busy")))
+    [line] = receipts.standing_marks(store, record)
+    assert "could not be read here (OSError)" in line and made["mark_id"] in line  # one line, never the whole receipt
+    old = {**record, "metadata": {"coverage_facts": {"marks": 3}}}  # written before the marks were named
+    assert receipts.standing_marks(store, old) == ["marks that stood on what this took when it was written: 3"]
+
+
+def test_a_helper_is_named_the_marks_of_its_own_room_and_the_global_ones(tmp_path):
+    from ouroboros.tools.chronicle_coverage import marks_on
+
+    ctx = ctx_for(tmp_path)
+    foreign, here, everywhere = (_mark(ctx, task_id="t1", text=text, **where)["mark_id"] for text, where in (
+        ("FOREIGN", {"room_id": "77"}), ("HERE", {}), ("ALL", {"scope": "global"})))
+    store, focus = ChronicleStore(tmp_path), {"room_id": "1"}
+    assert set(marks_on(store, {"focus": {**focus, "role": "child"}}, (), (), ["t1"])) == {here, everywhere}
+    assert set(marks_on(store, {"focus": {**focus, "role": "main"}}, (), (), ["t1"])) == {foreign, here, everywhere}
 
 
 def test_a_mark_shown_with_its_words_reads_nothing_for_me(tmp_path):

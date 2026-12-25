@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros import chat_chain
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES, ChronicleStore, ChronicleWriteUnconfirmed, is_late_review_mark
-from ouroboros.dialogue_provenance import quote_parts, quote_words, wordless_reaction
+from ouroboros.dialogue_provenance import quote_parts, quote_words, render_row_text, wordless_reaction
 from ouroboros.knowledge import focus_signature
 from ouroboros.mark_anchors import anchor_problem
 from ouroboros.memory_view_marks import named_marks, sources_read
@@ -173,19 +173,26 @@ def _beside(root: Path, store: ChronicleStore, record: Dict[str, Any]) -> Dict[s
     mark quotes only a part of it or nothing, and the marks that already stand on the same thing. The mark is saved:
     what cannot be read here is named, never an error."""
     try:
-        helper = str((record["author"].get("focus") or {}).get("role")) in DELEGATED_FOCUS_ROLES
-        others = _also_standing(root, record, store.active_marks(record["room_id"] if helper else None))
-        said = str(sources_read(root, [record]).get(str(record["target_ref"].get("row_sha256") or ""), {}).get("said") or "")
-        quoted = "".join(str(record.get("quote") or "").split()) == "".join(said.split())
-        return {**({"my_human_said_there": said} if said and not quoted else {}),
+        focus, target = record["author"].get("focus") or {}, record["target_ref"]
+        others = _also_standing(root, record, store.active_marks(  # a helper names those of its own room and the global ones
+            focus.get("room_id") if focus.get("role") in DELEGATED_FOCUS_ROLES else None))
+        source = sources_read(root, [record]).get(str(target.get("row_sha256") or ""), {}) if target.get("kind") == "chat_row" else {}
+        whole = ""
+        if source.get("human") and (row := chat_chain.resolve_row(root, target)[0]) is not None:
+            squeezed = ["".join(part.split()) for part in source["parts"]]
+            if source["pressed"] or ["".join(str(record.get("quote") or "").split())] != squeezed:
+                whole = render_row_text(row, root=root, addressed=True)
+        return {**({"my_human_said_there": whole} if whole else {}),
                 "also_standing": {"what": ALSO, "marks": named_marks(root, others, "memory_mark")} if others else NONE_BESIDE}
     except (OSError, TimeoutError, ValueError, KeyError, TypeError, StoreError) as exc:
         return {"also_standing": f"the marks beside it could not be read ({type(exc).__name__})"}
 
 
-def _words(text: Any) -> set:
-    """The words of a mark's text as an address would be written: a full stop or a comma after one is not its part."""
-    return {word.strip(".,;:!?()[]{}«»\"'`").removeprefix("global/") for word in str(text or "").split()} - {""}
+def _addresses(text: Any) -> set:
+    """The words of a mark's text that are written as a note's address is, with a folder or a hyphen in it: a note named
+    by one plain word ("overview") is no address in prose. A full stop or a comma after one is not its part."""
+    words = {word.strip(".,;:!?()[]{}«»\"'`").removeprefix("global/") for word in str(text or "").split()}
+    return {word for word in words if "/" in word or "-" in word}
 
 
 def _also_standing(root: Path, placed: Dict[str, Any], marks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -205,12 +212,12 @@ def _also_standing(root: Path, placed: Dict[str, Any], marks: List[Dict[str, Any
         except (ValueError, OSError):
             return False
 
-    mine, spoken, notes = key(placed), _words(placed.get("text")), {}
+    mine, spoken, notes = key(placed), _addresses(placed.get("text")), {}
     found = []
     for mark in marks:
         if mark.get("id") == placed.get("id") or is_late_review_mark(mark):
             continue
-        shared = spoken & _words(mark.get("text"))
+        shared = spoken & _addresses(mark.get("text"))
         for word in shared - notes.keys():
             notes[word] = is_note(word)
         if ((mine and key(mark) == mine) or (placed.get("anchor") and mark.get("anchor") == placed["anchor"])
@@ -248,5 +255,5 @@ def mark_tool(room: Dict[str, Any], address: Dict[str, Any], source: Dict[str, A
     }
     return ToolEntry("memory_mark", {
         "name": "memory_mark",
-        "description": "Mark one target in my own words: chronicle node_id, chat address, task_id or retained source_ref. A quote must match an exact target substring. An optional anchor ties the mark to an action (see anchor). A room mark (the default scope) is in view of every integrating focus and of that room's helpers and session starts, a global one of every focus, helper and session start: each view, mine included, gets who spoke in the marked row, their quoted words, then the mark text as mine; a mark adds nothing to my human's chat. A mark on a chat row of my human's own words also carries that row, verbatim and dated, among my human's words for the work to every helper, session, plan council and reviewer (never to a Safety check) of each work in the mark's room (a Main mark: each work outside the Projects; a global mark: every work). A mark, a change of its visible detail and its release also reach the works already running in its room (a global one: in every room) at their next round of the loop: roots, Main turns, wakes, Presence turns, helpers and nannies; the work that made one has it in its own result. A work parked in a wait reads it when it resumes; a mark wakes nobody. An external session a nanny supervises and the realtime live conversation do not receive them. Change a mark's visible detail (mark_id, visibility full/meaning, reason) or release marks (release_ids, one reason) when they no longer hold. If I release a mark on my human's row, it stops bringing the row when the host next gathers their words for a work; other sources may still carry it, and I can read the row and the mark by address. Only a chat-row target carries one of my human's rows, a source addressed by a row included; a mark on a task or a record carries none. A later word of my human's changes an earlier one only where it actually does; what still holds, where and why, is my judgment.",
+        "description": "Mark one target in my own words: chronicle node_id, chat address, task_id or retained source_ref. A quote must match an exact target substring. An optional anchor ties the mark to an action (see anchor). A room mark (the default scope) is in view of every integrating focus and of that room's helpers and session starts, a global one of every focus, helper and session start: each view shows who spoke in the marked row, the words I quoted, then my text; a mark adds nothing to my human's chat. A mark on a chat row of my human's own words also carries that row, verbatim and dated, among my human's words for the work to every helper, session, plan council and reviewer (never to a Safety check) of each work in the mark's room (a Main mark: each work outside the Projects; a global mark: every work). A mark, a change of its visible detail and its release also reach the works already running in its room (a global one: in every room) at their next round of the loop: roots, Main turns, wakes, Presence turns, helpers and nannies; the work that made one has it in its own result. A parked work reads it when it resumes; a mark wakes nobody. An external session a nanny supervises and the realtime live conversation do not receive them. Change a mark's visible detail (mark_id, visibility full/meaning, reason) or release marks (release_ids, one reason) when they no longer hold. If I release a mark on my human's row, it stops bringing the row when the host next gathers their words for a work; other sources may still carry it, and I can read the row and the mark by address. Only a chat-row target carries one of my human's rows, a source addressed by a row included; a mark on a task or a record carries none. A later word of my human's changes an earlier one only where it actually does; what still holds, where and why, is my judgment.",
         "parameters": {"type": "object", "properties": mark, "required": [], "additionalProperties": False}}, _memory_mark)
