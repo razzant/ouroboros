@@ -94,7 +94,7 @@ from ouroboros.delegate_interactions import (  # noqa: F401 - the interactive-qu
 from ouroboros.deadline_utils import deadline_expired
 from ouroboros.delegate_directory import (
     blocked_geometry_refusal, directory_execution_refusal, git_start_geometry_refusal, in_place_refusal,
-    in_place_start, is_in_place_run, prepare_directory_execution, run_folder_parameters, snapshot_checkout, started_receipt)
+    in_place_start, is_in_place_run, placed_workspace, prepare_directory_execution, run_folder_parameters, snapshot_checkout, started_receipt)
 from ouroboros.delegate_accepted import APART, apart_note, custody_lead, ended_note, held_apart, recorded_end
 from ouroboros.delegate_engine_claims import claim_error_facts, ordinary_sender, start_claim_policy
 from ouroboros.delegate_registration_policy import confirm_registration, minted_root, resolve_for_start, retire_unstarted
@@ -519,7 +519,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             if preparation.access in SESSION_ACCESS_PROFILES or continuation.snapshot:
                 target_root = record_auth["target_root"]
                 authority_source = record_auth["source"]
-                if workspace == "in_place":
+                if placed_workspace(workspace, drive, str(ctx.task_id or ""), gateway, authority, target_root, directory_strategy, scope_paths, continuation_token) == "in_place":
                     snapshot, snap_error, resource_ref, run_binding, service = in_place_start(continuation.snapshot, target_root, in_place_scratch(ctx, gateway, route, authority, invocation_id, target_root))
                 elif continuation.snapshot:
                     snapshot = continuation.snapshot
@@ -1228,8 +1228,8 @@ def get_tools() -> List[ToolEntry]:
                 "lost. continue_from goes on with a run that has ended. If I am the nanny of an assignment, the host tried to "
                 "start its run before my first round; the receipt is in my first request. "
                 "In a Git project a run that writes works in a private copy: nothing reaches the files until I apply its changes "
-                "with integrate_delegated_patch, or I reject them there. With workspace='in_place', and in a folder without Git "
-                "unless directory_strategy='copy', it edits the files themselves, and no call takes that back whole. "
+                "with integrate_delegated_patch, or I reject them there. With workspace='in_place' (the default if my folder is a "
+                "private copy already), or without Git unless directory_strategy='copy', it edits the files themselves, and no call takes that back whole. "
                 "A run that has ended is neither checked nor reviewed: what it says of its tests is its own word, and only a "
                 "check of mine makes a receipt. It may have a home of its own and then neither sees nor reaches the chats that my "
                 "human has open in that agent's app."

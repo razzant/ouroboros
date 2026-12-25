@@ -1,7 +1,9 @@
 """A Git writer its starter puts directly in its own write root: ``delegate_start(workspace='in_place')``.
 
 Owner decision 25.10 (Q2-A): a delegated Git writer gets a private copy by default; its starter
-may instead let it work in place, in the task's own write root. Its edits land there as it makes
+may instead let it work in place, in the task's own write root. Owner decision 26.12: where that root
+already is the starting task's own private copy, a start that names no place works there, one copy
+instead of two (``delegate_directory.placed_workspace``). Its edits land there as it makes
 them: no copy, no capture, nothing to apply or reject (undo is through Git), and the start receipt
 and the custody record say so. Every other shape refuses the choice typed and unrun ($0): a skill
 payload, an investigation, a read-only or ask/plan run, folder options, a non-Git write root and a
@@ -27,6 +29,7 @@ from tests._delegated_transport_shared import (  # noqa: F401 -- autouse transpo
     _owned_gateway_uses_each_test_transport,
 )
 from tests.test_delegate_continuation import _settle, _start
+from tests.test_delegate_plan_promotion import _configured_start, plan_setup  # noqa: F401 -- a fixture
 from tests._private_scratch import _synthetic_temp_parent, qualifying_home  # noqa: F401 -- autouse fixture
 
 IN_PLACE = {"workspace_kind": "git", "strategy": "in_place"}
@@ -45,6 +48,16 @@ def _records(tmp_path):
 
 def _target(ctx) -> pathlib.Path:
     return pathlib.Path(ctx.workspace_root).resolve()
+
+
+def _helper(surface="self_worktree"):
+    """``_start(prepare=...)``: the starter's stored row, as admission writes it. ``self_worktree`` is a helper in its
+    own private copy; ``external_workspace`` writes a folder it shares; ``genesis`` a new project, no copy of anything."""
+    from ouroboros.task_results import write_task_result
+
+    return lambda ctx: write_task_result(ctx.drive_root, ctx.task_id, "running", workspace_root=str(ctx.workspace_root),
+                                         task_constraint={"mode": "acting_subagent", "surface": surface,
+                                                          "write_root": str(ctx.workspace_root)})
 
 
 # --------------------------------------------------------------------------- the shape rule
@@ -86,6 +99,40 @@ def test_one_predicate_reads_custody_requests_and_invocations():
     for other in ({}, {"resource_ref": {"workspace_kind": "directory", "strategy": "direct"}},
                   {"resource_ref": {"workspace_kind": "git", "strategy": "copy"}}, {"resource_ref": "in_place"}):
         assert not is_in_place_run(other)
+
+
+@pytest.mark.parametrize("case, facts, placed", [
+    ("own copy", {}, "in_place"),
+    ("asked for a copy", {"workspace": "copy"}, "copy"),
+    ("plan or ask", {"access": "readonly"}, "copy"),
+    ("investigation", {"investigation": True}, "copy"),
+    ("folder options", {"strategy": "copy", "scope_paths": ["."]}, "copy"),
+    ("remote engine", {"remote": True}, "copy"),
+    ("no Git", {"git": False}, "copy"),
+    ("another folder", {"elsewhere": True}, "copy"),
+    ("a store that cannot answer", {"unreadable": True}, "copy"),
+], ids=lambda value: value if isinstance(value, str) else "")
+def test_an_omitted_place_is_the_task_own_private_copy_and_never_a_refusal(tmp_path, monkeypatch, case, facts, placed):
+    from ouroboros import task_results
+    from ouroboros.delegate_directory import placed_workspace
+
+    folder, other = tmp_path / "copy", tmp_path / "other"
+    for root in (folder, other):
+        (root / ".git").mkdir(parents=True)
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="helper", workspace_root=folder)
+    _helper()(ctx)
+    if not facts.get("git", True):
+        (folder / ".git").rmdir()
+    if facts.get("unreadable"):
+        monkeypatch.setattr("ouroboros.headless.load_task_result",
+                            lambda *_a, **_k: (_ for _ in ()).throw(OSError("store unavailable")))
+    assert task_results.load_task_result(tmp_path, "helper")["task_constraint"]["surface"] == "self_worktree"
+    authority = SimpleNamespace(investigation=facts.get("investigation", False), mode="agent",
+                                access=facts.get("access", "workspace_write"))
+    assert placed_workspace(facts.get("workspace"), tmp_path, "helper",
+                            SimpleNamespace(stages_workspace=facts.get("remote", False)), authority,
+                            str(other if facts.get("elsewhere") else folder), facts.get("strategy"),
+                            facts.get("scope_paths"), "") == placed, case
 
 
 SOURCED = {"observation_seq": 1, "source_ref": {"sha256": "a" * 64}}
@@ -151,6 +198,42 @@ def test_an_in_place_start_works_in_the_write_root_and_records_the_choice(tmp_pa
     assert pathlib.Path(entry.execution_root).resolve() == pathlib.Path(entry.target_root).resolve() == target
 
 
+@pytest.mark.parametrize("surface, workspace, placed", [
+    ("self_worktree", None, "in_place"),  # one copy: the helper's own
+    ("self_worktree", "copy", "copy"),  # the second one, on its word
+    ("external_workspace", None, "copy"),  # a shared folder keeps the 25.10 default
+    ("genesis", None, "copy"),
+])
+def test_a_start_that_names_no_place_makes_no_second_copy_of_a_private_one(tmp_path, monkeypatch, surface, workspace, placed):
+    options = {} if workspace is None else {"workspace": workspace}
+    request, payload, ctx, calls = _start(tmp_path, monkeypatch, acting=True, run_id="run-own", start_kwargs=options,
+                                          prepare=_helper(surface))
+    assert payload["status"] == "started" and payload["workspace"] == placed and len(calls) == 1, payload
+    entry = custody.replay(tmp_path)["run-own"]
+    assert is_in_place_run(entry) is (placed == "in_place") and len(_records(tmp_path)) == (placed == "copy")
+    root = pathlib.Path(request["execution"]["workspaceRoot"]).resolve()
+    assert (root == _target(ctx)) is (placed == "in_place")
+    if placed == "in_place":
+        assert "DIRECTLY in your write root" in payload["note"] and "your host task's own folder" in request["instructions"]
+        assert not any(word in payload["note"] + request["instructions"] for word in ("as you chose", "as it chose"))
+
+
+def test_an_omitted_place_never_puts_a_second_writer_beside_a_live_one(tmp_path, monkeypatch):
+    def start(run_id, **kwargs):
+        return _start(tmp_path, monkeypatch, acting=True, run_id=run_id, **kwargs)[1]
+
+    assert start("run-first", prepare=_helper())["workspace"] == "in_place"
+    assert start("run-beside")["workspace"] == "copy"  # run-first may still be writing there
+    assert start("run-chosen", start_kwargs={"workspace": "in_place"})["workspace"] == "in_place"  # a word of its own
+    for run_id in ("run-first", "run-chosen"):
+        _settle(tmp_path, run_id, "t-nanny-write")
+    assert start("run-after")["workspace"] == "in_place"  # a run in a copy (run-beside, still live) writes elsewhere
+    _settle(tmp_path, "run-after", "t-nanny-write")
+    lost = ClaudexorUnavailable("daemon_unreachable", "connection reset", status_code=503)
+    assert start("run-lost", start_error=lost)["pending_invocation_id"]
+    assert start("run-last")["workspace"] == "copy"  # the lost start may have reached the engine
+
+
 @pytest.mark.parametrize("case,acting,kwargs", [
     ("ask", True, {"start_kwargs": {"workspace": "in_place", "mode": "ask"}}),
     ("folder", True, {"start_kwargs": {"workspace": "in_place", "directory_strategy": "copy", "scope_paths": ["."]}}),
@@ -205,7 +288,8 @@ def test_on_a_remote_engine_only_the_in_place_choice_is_refused(tmp_path, monkey
 
     monkeypatch.setattr(execution_domain, "start_engine", remote)
     options = {} if workspace is None else {"workspace": workspace}
-    request, payload, ctx, calls = _start(tmp_path, monkeypatch, acting=True, run_id="run-remote", start_kwargs=options)
+    request, payload, ctx, calls = _start(tmp_path, monkeypatch, acting=True, run_id="run-remote", start_kwargs=options,
+                                          prepare=_helper())  # its own private copy, which a remote engine cannot reach
     if workspace == "in_place":
         assert request is None and calls == [], payload
         assert payload["reason"] == "remote_in_place_unsupported" and payload["definitely_unrun"] is True, payload
@@ -242,6 +326,53 @@ def test_a_continuation_of_an_in_place_run_is_told_its_edits_are_already_there(t
     assert payload["continuation"]["prior_patch_disposition"] == "not_applicable"
     assert "It wrote DIRECTLY into the target" in request["prompt"]
     assert pathlib.Path(request["execution"]["workspaceRoot"]).resolve() == _target(ctx) and _records(tmp_path) == []
+
+
+@pytest.mark.parametrize("first, disposed, placed", [
+    (None, False, "in_place"), ("copy", False, "same_snapshot"), ("copy", True, "copy")])
+def test_an_omitted_place_never_moves_a_continued_run(tmp_path, monkeypatch, first, disposed, placed):
+    """In the helper's own private copy: a run that worked there goes on there; one that had a copy goes on in it, and
+    once that copy is decided on, in a fresh one. A refusal of the omitted word is nowhere on the way."""
+    from ouroboros.tools.subagent_integration import _integrate_delegated_patch
+
+    _request, payload, ctx, _calls = _start(tmp_path, monkeypatch, acting=True, run_id="run-1", prepare=_helper(),
+                                            start_kwargs={"workspace": first} if first else {})
+    copy = pathlib.Path(payload["execution_root"]).resolve()
+    (copy / "work.txt").write_text("the first run's work\n", encoding="utf-8")
+    _settle(tmp_path, "run-1", ctx.task_id)
+    if disposed:
+        assert "Rejected" in _integrate_delegated_patch(ctx, "run-1", "reject", "not wanted")
+    request, payload, _ctx, calls = _start(tmp_path, monkeypatch, acting=True, run_id="run-2",
+                                           start_kwargs={"continue_from": "run-1"})
+    assert payload["status"] == "started" and len(calls) == 1, payload
+    root = pathlib.Path(request["execution"]["workspaceRoot"]).resolve()
+    assert payload["workspace"] == ("in_place" if placed == "in_place" else "copy")
+    assert (root == _target(ctx)) is (placed == "in_place") and (root == copy) is (placed != "copy")
+
+
+def test_a_plan_in_the_helper_own_copy_is_carried_out_in_the_snapshot_it_was_made_in(plan_setup):  # noqa: F811
+    """A plan writes nothing yet keeps a snapshot for its implementation; an omitted place moves neither turn."""
+    p = plan_setup
+    _helper()(p.ctx)
+    p.engine.questions = {"parse": "found", "questions": []}
+    plan = p.start(mode="plan")
+    assert (plan["status"], plan["workspace"]) == ("started", "copy"), plan
+    prior, _output = p.finish(plan["run_id"])
+    carried = p.start("Implement it", continue_from=prior.run_id, mode="agent")
+    assert (carried["status"], carried["workspace"]) == ("started", "copy"), carried
+    assert carried["execution_root"] == plan["execution_root"] != str(_target(p.ctx))
+
+
+def test_a_copy_the_parent_named_fills_an_omitted_place_and_forbids_none(plan_setup):  # noqa: F811
+    """``schedule_subagent(workspace="copy")`` is recorded now that omission may mean in_place. As before, it binds the
+    nanny's starts that name no place, never one that asks for in_place."""
+    p = plan_setup
+    _helper()(p.ctx)
+    start = _configured_start(p, workspace="copy")
+    first = start("Do the work.")
+    assert (first["status"], first["workspace"]) == ("started", "copy"), first
+    chosen = start("Do the rest.", workspace="in_place")
+    assert (chosen["status"], chosen["workspace"]) == ("started", "in_place"), chosen
 
 
 # --------------------------------------------------------------------------- its disposable scratch
@@ -526,13 +657,64 @@ def test_schedule_accepts_in_place_only_for_an_acting_git_surface(surface):
                                                 "directory_strategy": "direct", "scope_paths": []})
     assert not error and fields["workspace"] == "in_place"  # naming the default geometry is no folder request
     fields, error = _validated_schedule_fields({**base, "write_surface": surface, "workspace": "copy"})
-    assert not error and "workspace" not in fields  # the default is not a recorded choice
+    assert not error and fields["workspace"] == "copy"  # a named copy is recorded: omitted may mean in_place
+    fields, error = _validated_schedule_fields({**base, "write_surface": surface})
+    assert not error and "workspace" not in fields  # the default is not a recorded choice: the start decides
     for refused in ({"write_surface": "read_only", "workspace": "in_place"}, {"workspace": "in_place"},
                     {"write_surface": surface, "workspace": "in_place", "directory_strategy": "copy",
                      "scope_paths": ["."]},
                     {"write_surface": surface, "workspace": "elsewhere"}):
         fields, error = _validated_schedule_fields({**base, **refused})
         assert not fields and "TOOL_ARG_ERROR (schedule_subagent)" in error and "workspace" in error, refused
+
+
+@pytest.mark.parametrize("named, placed", [(None, "in_place"), ("copy", "copy")])
+def test_a_scheduled_helper_session_makes_one_copy_and_its_parent_gets_the_whole_result(tmp_path, monkeypatch, named, placed):
+    """The other road, whole: schedule_subagent's own fields, a really admitted private copy and the host's first start of
+    the helper's session. In that copy the run owes no patch and nothing waits for one: the helper's capture holds its own
+    edit and the run's, and the parent applies both. The copy its parent named keeps the run's work apart, as before."""
+    from ouroboros import headless
+    from ouroboros.delegate_collection import collect_terminal
+    from ouroboros.gateways import claudexor as gw
+    from ouroboros.subagent_bootstrap import bootstrap_before_context
+    from ouroboros.subagents import get_subagent_harness
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.tools.control_subagent_spec import _validated_schedule_fields
+    from ouroboros.tools.subagent_integration import _integrate_subagent_patch
+    from tests import _isolated_copy_shared as copies
+    from tests._delegated_transport_shared import _transport_snapshot
+    from tests.test_continuation_fresh_snapshot_binding import _Engine
+    from tests.test_delegate_body_collection import terminal
+
+    case, calls = copies.case.__wrapped__(tmp_path, monkeypatch), []
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", "some-route=weak-model:low")
+    monkeypatch.setattr(gw, "ClaudexorGateway", lambda *_a, **_k: _Engine("run-helper", calls, {}, None))
+    folder, task = copies.admit(case, "helper", "parent")
+    fields, error = _validated_schedule_fields({"objective": "Edit", "expected_output": "Files",
+                                                "write_surface": "self_worktree", **({"workspace": named} if named else {})})
+    assert not error, error
+    lineage = {"root_task_id": "parent", "parent_task_id": "parent"}
+    task.update(lineage, configured_subagent=_transport_snapshot(get_subagent_harness()), task_contract={"objective": "Edit"},
+                metadata={**task["metadata"], **lineage}, **{key: fields[key] for key in ("workspace",) if key in fields})
+    write_task_result(case[2], "parent", "running", root_task_id="parent")
+    write_task_result(case[2], "helper", "running", **{key: value for key, value in task.items() if key != "id"})
+    child = copies.parent_context(case, task_id="helper", source=folder, task=task)
+    wake = json.loads(bootstrap_before_context(child, task, SimpleNamespace(blocked=False)))
+    assert wake["status"] == "configured_session_started" and wake["startup"]["workspace"] == placed, wake
+    root, own = pathlib.Path(calls[0]["execution"]["workspaceRoot"]).resolve(), folder.resolve()
+    assert (root == own) is (placed == "in_place")
+    (folder / "own.txt").write_text("the helper's edit\n", encoding="utf-8")
+    (root / "run.txt").write_text("the run's edit\n", encoding="utf-8")
+    collect_terminal(case[2], "run-helper", detail=terminal("run-helper"))
+    owed = [entry.run_id for entry in custody.undisposed_patches(case[2])]
+    assert owed == ([] if placed == "in_place" else ["run-helper"])
+    write_task_result(case[2], "helper", "completed", result="done")
+    headless.finalize_task_artifacts(case[2], task)
+    row = load_task_result(case[2], "helper")
+    assert row["artifact_status"] == "ready_with_changes" and not row.get("native_capture_pending"), row
+    out = _integrate_subagent_patch(copies.parent_context(case), task_id="helper")
+    assert "✅ Integrated" in out and (case[1] / "own.txt").is_file(), out
+    assert (case[1] / "run.txt").is_file() is (placed == "in_place")
 
 
 def test_a_native_child_cannot_be_put_in_place_and_nothing_is_created(tmp_path, monkeypatch):
@@ -543,7 +725,8 @@ def test_a_native_child_cannot_be_put_in_place_and_nothing_is_created(tmp_path, 
     assert events.empty() and not list((ctx.drive_root / "task_results").glob("*.json"))
 
 
-def test_the_choice_survives_schedule_dispatch_and_reaches_the_first_start(tmp_path, monkeypatch):
+@pytest.mark.parametrize("place", ["in_place", "copy"])
+def test_the_choice_survives_schedule_dispatch_and_reaches_the_first_start(tmp_path, monkeypatch, place):
     from ouroboros import subagent_runtime
     from ouroboros.delegate_shared import delegate_result
     from ouroboros.subagent_bootstrap import bootstrap_before_context
@@ -552,15 +735,15 @@ def test_the_choice_survives_schedule_dispatch_and_reaches_the_first_start(tmp_p
     from tests.test_nested_rights_depth import _fake_ctx
 
     parent, event_queue, response = _schedule(tmp_path, monkeypatch, kind="agent_session",
-                                              options={"workspace": "in_place"})
+                                              options={"workspace": place})
     event = event_queue.get_nowait()
-    assert event["workspace"] == "in_place", response
+    assert event["workspace"] == place, response
     enqueued = []
     supervisor = _fake_ctx(parent.drive_root, enqueued)
     supervisor.REPO_DIR = parent.repo_dir
     events._handle_schedule_task(event, supervisor)
     task, = enqueued
-    assert task.get("workspace") == "in_place", sorted(task)
+    assert task.get("workspace") == place, sorted(task)
     starts = []
 
     def exact_start(ctx, prompt, spec):
@@ -574,5 +757,5 @@ def test_the_choice_survives_schedule_dispatch_and_reaches_the_first_start(tmp_p
         workspace_mode=task["workspace_mode"])
     wake = bootstrap_before_context(child, task, SimpleNamespace(blocked=False))
     assert json.loads(wake)["status"] == "configured_session_started"
-    assert len(starts) == 1 and starts[0]["workspace"] == "in_place"
-    assert child._configured_actor_bootstrap["workspace"] == "in_place"
+    assert len(starts) == 1 and starts[0]["workspace"] == place
+    assert child._configured_actor_bootstrap["workspace"] == place

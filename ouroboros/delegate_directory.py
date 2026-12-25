@@ -2,10 +2,11 @@
 
 The host retains complete immutable artifact bytes and ordinary run custody. It
 does not make a second execution copy, invent a Git baseline, or apply files itself.
-An explicit ``workspace="in_place"`` Git writer, which works in its starter's own
-folder and so has nothing to capture, is recognized and projected here too (with a run
-that worked in a declared remote workspace: ``worked_in_place_block``), as is whether a
-task's direct writers of a folder may still be live. Applying or discarding a copy's
+An in-place Git writer (``workspace="in_place"``, or no ``workspace`` in the starter's own
+private copy: ``placed_workspace``), which works in its starter's folder and so has nothing
+to capture, is recognized and projected here too (with a run that worked in a declared
+remote workspace: ``worked_in_place_block``), as is whether a task's direct writers of a
+folder may still be live. Applying or discarding a copy's
 captured result is ``delegate_folder_delivery``'s.
 """
 from __future__ import annotations
@@ -44,7 +45,7 @@ def is_directory_run(entry) -> bool:
                 and entry.resource_ref.get("workspace_kind") == "directory")
 
 
-IN_PLACE = "in_place"  # a Git writer its starter put directly in its own write root (owner 25.10, Q2-A)
+IN_PLACE = "in_place"  # a Git writer working directly in its starter's own write root (owner 25.10 Q2-A, 26.12)
 
 
 def in_place_ref():
@@ -52,7 +53,7 @@ def in_place_ref():
 
 
 def is_in_place_run(record) -> bool:
-    """A custody entry, request row or invocation record of an explicitly in-place Git writer."""
+    """A custody entry, request row or invocation record of an in-place Git writer."""
     ref = record.get("resource_ref") if isinstance(record, dict) else getattr(record, "resource_ref", None)
     return isinstance(ref, dict) and ref.get("workspace_kind") == "git" and ref.get("strategy") == IN_PLACE
 
@@ -110,9 +111,11 @@ def run_folder_parameters(whose: str, waits: str, without_right: str = "") -> di
     ``without_right`` what a task that may not write gets."""
     return {
         "workspace": {"type": "string", "enum": ["copy", IN_PLACE], "description": (
-            f"{whose} that writes in Git. copy (default): it works in a private copy, and what it brings waits {waits}. in_place: "
+            f"{whose} that writes in Git. copy: it works in a private copy, and what it brings waits {waits}. in_place: "
             "it edits the folder its task may write; nothing waits, only Git takes the edits back, and they mix with those of "
-            "anyone else who writes there. The folder of a self_worktree helper is a private copy already.")},
+            "anyone else who writes there. Omitted: copy, except in the folder of a self_worktree helper, a private copy already: "
+            "there in_place, unless another run may still be writing in it or the continued run had a copy. A copy there lets "
+            "this one run be rejected whole, and two runs write side by side.")},
         "directory_strategy": {"type": "string", "enum": ["direct", "copy"], "description": (
             f"{whose} that writes in a folder without Git. direct (default): it edits the files themselves, and nothing takes "
             "that back whole. copy: it works on copies of the scope_paths, and what it brings waits to be applied." + without_right)},
@@ -123,20 +126,49 @@ def run_folder_parameters(whose: str, waits: str, without_right: str = "") -> di
     }
 
 
+def _never_in_place(authority, selector_root, mode, strategy, scope_paths) -> str:
+    """The shape rule for ``in_place``: why this start is no Git writer's, else ""."""
+    return ("a skill payload is always edited in its private snapshot" if selector_root else
+            "an evidence-only investigation or a read-only run never writes your folder"
+            if authority.investigation or authority.access == "readonly" or mode in ("ask", "plan") else
+            "directory options apply to ordinary folders; use directory_strategy='direct' there"
+            if not default_shaped_directory_options(strategy, scope_paths) else "")
+
+
 def in_place_refusal(authority, selector_root, workspace, mode, strategy, scope_paths):
-    """The shape rule for ``workspace``: only a Git writer may work in place."""
+    """Only a Git writer may be put in place: the refusal of an explicit ``workspace`` this start cannot have."""
     from ouroboros.delegate_shared import _fail
 
     if workspace in (None, "", "copy"):
         return None
     reason = ("workspace must be 'copy' or 'in_place'" if workspace != IN_PLACE else
-              "a skill payload is always edited in its private snapshot" if selector_root else
-              "an evidence-only investigation or a read-only run never writes your folder"
-              if authority.investigation or authority.access == "readonly" or mode in ("ask", "plan") else
-              "directory options apply to ordinary folders; use directory_strategy='direct' there"
-              if not default_shaped_directory_options(strategy, scope_paths) else "")
+              _never_in_place(authority, selector_root, mode, strategy, scope_paths))
     return _fail("delegate_start", "workspace_in_place_unavailable",
                  f"workspace='in_place' was refused: {reason}. Nothing was started.", definitely_unrun=True) if reason else None
+
+
+def placed_workspace(workspace, root, task_id, gateway, authority, target_root, strategy, scope_paths, continues) -> str:
+    """Where a start's writer works: the ``workspace`` it names, else ``in_place`` where TARGET_ROOT already is the
+    private copy of the starting task itself (``headless.native_capture_owner``: that folder is captured whole as the
+    task's result, which its parent accepts or rejects) and ``copy`` everywhere else (owner 26.12). The default refuses
+    nothing, mixes no two writers and moves no continued run: the copy stays beside a direct writer that may still be
+    live there, after a run that worked in a copy (``continues``), on an engine that cannot reach this folder, and
+    where a fact cannot be read."""
+    from ouroboros import work_domain
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.headless import native_capture_owner
+
+    if workspace:
+        return workspace
+    try:
+        own = (not _never_in_place(authority, "", authority.mode, strategy, scope_paths)
+               and not getattr(gateway, "stages_workspace", False) and work_domain.exists(Path(target_root) / ".git")
+               and native_capture_owner(root, task_id, target_root)
+               and (not continues or is_in_place_run(run(root, continues)))
+               and not live_direct_writers(root, task_id, target_root))
+    except Exception:
+        own = False
+    return IN_PLACE if own else "copy"
 
 
 def in_place_start(adopted_copy, target_root, service=None):
@@ -164,7 +196,7 @@ def in_place_block(entry):
     target = str(entry.target_root or entry.execution_root or "")
     return {"status": IN_PLACE, "capture_kind": IN_PLACE, "disposition": IN_PLACE, "execution_root": target,
             "authority_target_root": target, "patch_artifact": None, "manifest_artifact": None,
-            "note": (f"This run worked directly in {target} by its starter's choice (workspace='in_place'): its edits "
+            "note": (f"This run worked directly in {target} (workspace='in_place'): its edits "
                      "are already there. There is nothing to apply or reject; inspect them with vcs_read diff and undo "
                      "through git, which also reverts any uncommitted edit of your own there.")}
 
@@ -198,13 +230,14 @@ def started_receipt(payload, resource_ref, target_root, *, durable, investigatio
     asked = "bound_elsewhere" in payload  # the folder this request chose; the binding custody holds may be another's
     if is_in_place_run({"resource_ref": resource_ref}):
         payload.update(workspace=IN_PLACE, authority_target_root=target_root, execution_root=target_root)
-        where = (f"This request chose to work DIRECTLY in your write root {target_root} (workspace='in_place'), where "
-                 "a writer's edits land as it makes them" if asked else f"This run works DIRECTLY in your write root "
-                 f"{target_root}, as you chose (workspace='in_place'): its edits land there as it makes them")
+        where = (f"This request places its writer DIRECTLY in your write root {target_root} (workspace='in_place'), "
+                 "where its edits land as it makes them" if asked else f"This run works DIRECTLY in your write root "
+                 f"{target_root} (workspace='in_place'): its edits land there as it makes them")
         payload["note"] = (lead + where + ". Nothing is captured for apply or reject (integrate_delegated_patch refuses); "
                            "undo through git. Do not edit the same files meanwhile and do not start a second in-place "
-                           "writer in this folder: their edits would mix. When this folder is the Ouroboros body, its "
-                           "protected paths are not checked for this writer (the commit gate still checks them)."
+                           "writer in this folder: their edits would mix. When this folder is the Ouroboros body or a copy "
+                           "of it, its protected paths are not checked for this writer: only whoever applies or commits the "
+                           "work is checked."
                            + ("" if asked else " Use delegate_wait for its result.") + "\n" + receipt)
         return
     direct = resource_ref.get("strategy") == "direct"
@@ -383,7 +416,10 @@ def _plain(path):
 
 
 def conflicts_with_assigned_placement(field, requested, assigned) -> bool:
-    """Compare the specified writer choices by the names that reach the engine, not their spelling."""
+    """Compare the specified writer choices by the names that reach the engine, not their spelling. An assigned
+    ``workspace="copy"`` only fills an omitted one (``placed_workspace``): its writer may still choose in_place."""
+    if (field, assigned) == ("workspace", "copy"):
+        return False
     if field == "scope_paths" and isinstance(requested, list) and all(isinstance(path, str) for path in requested):
         return [engine_scope_path(path) for path in requested] != [engine_scope_path(path) for path in assigned]
     return requested != assigned

@@ -380,7 +380,8 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
             return {}, ("⚠️ TOOL_ARG_ERROR (schedule_subagent): workspace='in_place' needs an acting Git write_surface "
                         f"and no directory options; in the way: {', '.join(in_the_way)}. Omitting workspace removes "
                         "this conflict.")
-        directory_options["workspace"] = "in_place"
+    if workspace:  # a named place is recorded, copy too: omitted, the start decides (``placed_workspace``)
+        directory_options["workspace"] = workspace
 
     # Folder geometry is a WRITE-side request: a read-only child reads the selected
     # folder as it is, and the host's pre-start refuses geometry it can never serve —

@@ -170,7 +170,7 @@ def _retry_binding_refusal(record: Dict[str, Any], retry_token: str) -> Optional
         return None
     from ouroboros.delegate_directory import is_in_place_run
     if is_in_place_run(record) and record.get("target_root") and str(record.get("execution_root") or "") == str(record["target_root"]):
-        return None  # recorded in place by its starter's choice: the replay works there again
+        return None  # recorded in place: the replay works there again
     snapshot_id, baseline_sha, target_root = (
         str(record.get(key) or "") for key in ("snapshot_id", "baseline_sha", "target_root"))
     if snapshot_id and str(record.get("execution_root") or "") and baseline_sha and target_root:
