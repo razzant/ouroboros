@@ -421,8 +421,9 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
     (``stop_tree_runs``), and none may stay open. A pending start is held work until its own custody settles it:
     the custody owner's per-engine read binds what that start's own engine and store accepted for it
     (``reconcile_orphaned_runs`` with reads admitted: nothing is sent, replayed or replaced), which makes it an
-    open run to stop. A start that stays pending blocks, whatever engine answers: a miss, another store's answer
-    or a review panel's own start proves no absence of work (``delegate_accepted``).
+    open run to stop. A review's own start its store is first asked to decide (``observe_review_pending_starts``). One
+    that stays pending blocks, whatever engine answers: a miss or another store's answer proves no absence of work
+    (``delegate_accepted``).
 
     ``cleared``: an earlier pass of this same Reset began clearing ``state/``, so the store inside it is no
     authority at all; what still decides is the retained chain (``_retained_chain_blockers``), and its
@@ -472,10 +473,11 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
             # have accepted, whose START_REQUESTED row outlived its worker. An owner Reset stops this
             # generation first, so no recovering seat ever rejoins it (rejoin_recorded_review is a live
             # seat's first step); unread, it would hold this Reset as delegated_starts_unknown forever.
-            # The custody owner reads that recorded start itself — the same read-only, per-engine bind
-            # the sweep's watched lane uses, never a send — so a positively bound run joins ``held`` for
-            # the normal Stop below. A miss, an unreachable engine or a foreign store leaves the start
-            # pending and this Reset interrupted: no answer about a review start reads as absence of work.
+            # The custody owner reads that recorded start itself, per engine and never as a send, so a
+            # positively bound run joins ``held`` for the normal Stop below. A start its own store does not
+            # know, that store is made to refuse (``delegate_accepted.decide_unclaimed``). An unreachable
+            # engine, a foreign store or any other gap leaves the start pending and this Reset interrupted:
+            # no answer about a review start reads as absence of work.
             runs.observe_review_pending_starts(drive_root)
             held = runs.open_runs(drive_root)
         for tree in sorted({runs.run_tree_id(run) for run in held}):

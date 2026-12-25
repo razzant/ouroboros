@@ -811,8 +811,7 @@ def build_memory_sections(memory: Memory, partition: str = "all", *, include_scr
     if include_volatile and include_scratchpad:
         source, scratchpad_body = _scratchpad_for_context(memory, ctx, read_only=read_only)
         _warn_if_over_budget("scratchpad", scratchpad_body)  # a log line only: the section is never cut
-        sections.append(HostSection("scratchpad", f"## Scratchpad (from `{source}` — already loaded; do not re-read via "
-                        "read_file(root='runtime_data', path='memory/scratchpad.md'))\n\n" + scratchpad_body))
+        sections.append(HostSection("scratchpad", f"## Scratchpad (from `{source}`, already loaded)\n\n" + scratchpad_body))
 
     if include_stable:
         identity_raw = memory.identity_path().read_bytes().decode("utf-8") if read_only else memory.load_identity()

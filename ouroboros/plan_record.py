@@ -199,16 +199,17 @@ _LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
 _REPLY_START = re.compile(r'\{\s*"(?:prose|objections|withdrawn)"\s*:')
 _OBJECTIONS = re.compile(r'"objections"\s*:')
 _FENCE_AND_BLANKS = "` \r\n\t"  # what may follow the reply object
+_UNSAID = re.compile(r"\A\s*# Answer\s|```\w*")  # around the reply object and no words of its author: the engine's heading, a fence
 
 
-def _reply_object(text: str) -> tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
-    """The reply object in a participant's text, and the different ones that stand before it: scanning
-    every ``{``, the last JSON object that carries at least one of ``prose`` / ``objections`` / ``withdrawn``
-    (the contract: nothing after it). A quoted ``done_when`` row, a fenced example or any other object is not a
-    reply; nesting deeper than the decoder can follow is no object either, never a crash. Once a reply object has
-    broken, only one that ends the text is the reply: any other may be a quote inside it."""
+def _reply_object(text: str) -> tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], bool]:
+    """The reply object in a participant's text, the different ones that stand before it, and whether the participant
+    wrote any words around: scanning every ``{``, the last JSON object that carries at least one of ``prose`` /
+    ``objections`` / ``withdrawn`` (the contract: nothing after it). A quoted ``done_when`` row, a fenced example or
+    any other object is not a reply; nesting deeper than the decoder can follow is no object either, never a crash.
+    Once a reply object has broken, only one that ends the text is the reply: any other may be a quote inside it."""
     raw, decoder = str(text or ""), json.JSONDecoder()
-    start, broken, found, tail = raw.find("{"), False, [], ""
+    start, broken, found, around, read_to = raw.find("{"), False, [], "", 0
     while start >= 0:
         try:
             value, end = decoder.raw_decode(raw, start)
@@ -216,12 +217,12 @@ def _reply_object(text: str) -> tuple[Optional[Dict[str, Any]], List[Dict[str, A
             value, end, broken = None, start, broken or bool(_REPLY_START.match(raw, start))
         if isinstance(value, dict) and any(key in value for key in _REPLY_KEYS):
             found.append(value)
-            tail = raw[end:]
+            around, read_to = around + raw[read_to:start], end
             start = end - 1  # an object inside a reply is a part of it
         start = raw.find("{", start + 1)
-    if not found or (broken and tail.strip(_FENCE_AND_BLANKS)):
-        return None, []
-    return found[-1], [value for value in found if value != found[-1]]
+    if not found or (broken and raw[read_to:].strip(_FENCE_AND_BLANKS)):
+        return None, [], False
+    return found[-1], [value for value in found if value != found[-1]], bool(_UNSAID.sub("", around + raw[read_to:]).strip())
 
 
 def _own_id(value: Any) -> str:
@@ -234,15 +235,24 @@ def parse_reply(text: str) -> tuple[Optional[Dict[str, Any]], str]:
     """A participant's reply → ``({prose, objections[{id,text}], withdrawn[{id,why}]}, "")``
     or ``(None, error)``: no reply object at all. One it began and broke is still read (``_damaged_reply``). Of
     several different ones the host cannot tell the reply from a quote or a draft: everybody reads the whole text,
-    every objection in it stands (of one id the last wording) and nothing in it withdraws one."""
+    every objection in it stands (of one id the last wording) and nothing in it withdraws one. Words around the one
+    object reach everybody too, in the text as written; without any prose of its own it may be a quoted sample there,
+    and it withdraws nothing."""
     raw = str(text or "")
-    payload, others = _reply_object(raw)
+    payload, others, words = _reply_object(raw)
     if others:  # before the last one is checked: a list it mistyped costs no objection that stands beside it
         listed = [item for value in (*others, payload) if isinstance(value.get("objections"), list) for item in value["objections"]]
         return _told_whole(raw, listed, ["withdrawn"], "the text holds several reply objects; read it")
     reply, error = _read_reply(payload) if payload is not None else (
         None, "no reply object found (no JSON object carrying prose, objections or withdrawn)")
-    return (reply, "") if reply is not None else _damaged_reply(raw, error)
+    if reply is None:
+        return _damaged_reply(raw, error)
+    if words:
+        if reply["withdrawn"] and not reply["prose"].strip():
+            reply.update(withdrawn=[], ignored=[*reply.get("ignored", []), {"key": "withdrawn", "index": "all", "id": "", "reason": (
+                "the object stands among other words and has none of its own; read them")}])
+        reply["prose"] = raw.encode("utf-8", "replace").decode("utf-8")
+    return reply, ""
 
 
 def _told_whole(raw: str, listed: Any, lost: List[str], reason: str) -> tuple[Dict[str, Any], str]:
