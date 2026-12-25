@@ -675,7 +675,7 @@ def test_memory_shows_my_humans_part_of_an_answer_and_keeps_the_card_behind_its_
     snapshot, text = _view(tmp_path, MAIN_TASK)
     drawn = {item["address"]: item for item in snapshot.room["lane1"]}
     shown = {name: drawn[_addr(row)] for name, row in rows.items()}
-    asked = "my question «How should the archive hall be counted?»"
+    asked = "my question «How should the archive hall be counted? …»"
     assert {name: item["line"].removeprefix(item["head"] + " ") for name, item in shown.items()} == {
         "pressed": f"[answer to {asked}] chose (1) Publish it",
         "worded": f'[answer to {asked}] chose (1) Publish it — "{COMMENT}"',

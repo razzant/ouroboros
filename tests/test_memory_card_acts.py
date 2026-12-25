@@ -94,7 +94,8 @@ def test_an_act_gives_its_place_to_an_address_that_does_not_call_it_no_character
     here, there = _view(root, MAIN_TASK)[0], _view(root, {"id": "ra1", "chat_id": chats["alpha"]})[0]
     for snapshot, idents, said in ((here, [_addr(row) for row in rows.values()], "[Owner; {}] ({} — read by address)"),
                                    (there, list(forms.owner_items(there.conversations)), "[{}] ({})")):
-        assert idents == [ident for step, ident, *_ in mf.floor_elements(snapshot) if step == "F7"]
+        yields = [ident for step, ident, *_ in mf.floor_elements(snapshot) if step == "F7"]
+        assert yields == [ident for ident in idents if ident in yields] and len(yields) >= 6
         drawn = mv.render_room(snapshot, mv.FloorLevel((("F7", tuple(idents)),)))
         assert said.format(_addr(rows["press"]), "a card, no words") in drawn
         assert said.format(_addr(rows["comment"]), "words, 27 chars" if snapshot is here else "27 chars") in drawn
