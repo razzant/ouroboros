@@ -933,7 +933,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
         else:
             refs = {address, _chat_ref(row) if row.get("client_message_id") else "", earlier_ref}
             sources = [stamps[ref] for ref in refs - {""} if ref in stamps]
-            seen, from_context = bool(sources), any(part.startswith("room_message") for part in sources)
+            seen, from_context = bool(sources), any(part.startswith(("room_message", "marked_message")) for part in sources)
         cited = (addressed_here and (not seen or from_context)  # the row its Reply answers, before its words or fact
                  and reply_source.append_carried_reply(messages, ctx, row, entry))
         after_cut = not limited_attachments or (  # None: its first occurrence is unreadable behind a held writer
@@ -1003,7 +1003,7 @@ def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", ind
     rows, absent = task_governing_words(record, addressed=addressed, unconfirmed={found[0] for found in judged if not found[2]})
     if drive_root is not None:
         room = _room_of(drive_root, task_id, record.get("parent_task_id") or meta.get("parent_task_id"), root_id)
-        live, gaps = _live_words(drive_root, room, accounts, marks, addressed=addressed)
+        live, gaps = _live_words(drive_root, room, accounts, marks, addressed=addressed, brief=True)
         base = [*(row for context in (False, True) for row in _held_words(
             held, drive_root, task_id, context=context, accounts=accounts, read=True, addressed=addressed)), *live]
         # A displaced source row that is also a held, room, origin or marked row here keeps that category's files,

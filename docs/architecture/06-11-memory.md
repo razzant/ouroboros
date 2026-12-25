@@ -98,13 +98,13 @@ A late review appears in the room that is proved to be its own. If it is proved 
 
 An open Project does not wait by being open: closing it is a choice, and words of my human or new work open it again. Failed tasks of a Project are facts for a wake and do not wait. If my other conversations were read without the registry of Projects, the line of facts says so (`context_view_facts.registry_fact`).
 
-**A finished focus and its replies.** When space is short, the gist of a finished focus (`wake_summary`, PERSISTENCE) may stand for its replies: whole in this room, by its first sentence elsewhere (`ouroboros/memory_view_work.py`). Where this line is not shorter than the replies it would replace, taken together, they yield like any other reply of mine. Every reply uses the newest gist of its focus, whoever wrote it, with two exceptions: a relay that has a summary of its own keeps it, and a relay that quotes my human uses none, because no words of mine may stand for theirs.
+**A finished focus and its replies.** When space is short, the gist of a finished focus (`wake_summary`, PERSISTENCE) may stand for its replies: whole in this room, by its first sentence elsewhere (`ouroboros/memory_view_work.py`). Where this line is not shorter than the replies it would replace, taken together, they yield like any other reply of mine. Every reply uses the newest gist of its focus, whoever wrote it, with two exceptions: a relay that has a summary of its own keeps it, and a relay that quotes my human uses none, because no words of mine may stand for theirs. A gist serves the open replies of its focus even when a page or a telling holds the row it was read from (`memory_sealing.held_finishes`). So a record that takes a finish and leaves the replies does not make them stand whole again. Only a relay without a summary of its own does then, once its sender has no other open reply: what is stored of it names its receiver.
 
 At each reply the host notes whether the gist is `established` for this reply, that is, whether it is proved that the gist tells it. The view looks the same either way, but writing depends on it: only then may a page or a telling take the reply through the gist that its author was shown whole. If several focuses left the same gist, the request must have shown it whole for each of them. A reply without this proof must be read first, unless the author's own task sent it. The proof is a chain of three records:
 
 1. The reply, read together with its words, names its attempt (`reply_attempt`, PERSISTENCE).
 2. The newest gist records the finish of that attempt (`finish_attempt`).
-3. The final row of that attempt, written after the reply, says that the attempt itself wrote the sentence (`wake_summary_own`). A copy of that row in Main proves nothing.
+3. The final row of that attempt, open or held by a record and written after the reply, says that the attempt itself wrote the sentence (`wake_summary_own`). A copy of that row in Main proves nothing.
 
 Whatever is not proved, a relay included, is not established.
 
