@@ -1129,17 +1129,35 @@ def handle_tool_calls(
     results, control = (execute_tool_batch(tool_calls, tools, drive_logs, task_id, stateful_executor, llm_trace)
                         if ended_by is None else  # nothing was entered: each call's own settlement
                         ([_left_by_control(tools, tc, ended_by, started=False, skipped=True) for tc in tool_calls], ended_by))
-    if (ended_by is None and (control := typed_model_control(control)) is not None and not pause_control_kind(control)
+    # A Stop, a passed deadline and any other failure leave here, before the results. A pause, a spent limit, a request to
+    # finish (its last answer reads the batch) and a refusal before its call's effect leave below, after them.
+    control = typed_model_control(control) if ended_by is None else control
+    finish = ended_by is None and isinstance(control, ModelWaitInterrupted) and control.control_reason == "finalize_requested"
+    if (ended_by is None and control is not None and not finish and not pause_control_kind(control)
             and not isinstance(control, BudgetExceeded)
             and (isinstance(control, ModelWaitInterrupted) or not getattr(control, "effect_not_started", False))):
-        raise control  # a raw one leaves typed; a spent limit, or a refusal before its call's effect, leaves below, after the results
-    errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
-                                  fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
-    from ouroboros.loop_nudges import observe_handover_work
-    batch = llm_trace.get("tool_calls", [])[initial_count:]
-    observe_handover_work(tools._ctx, llm_trace, batch)
-    if substantive_tool_calls(batch):
-        tools._ctx._skill_finalization_injected = False
+        raise control
+    try:
+        errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
+                                      fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
+        from ouroboros.loop_nudges import observe_handover_work
+        batch = llm_trace.get("tool_calls", [])[initial_count:]
+        observe_handover_work(tools._ctx, llm_trace, batch)
+        if substantive_tool_calls(batch):
+            tools._ctx._skill_finalization_injected = False
+    except Exception:
+        if control is None:
+            raise
+        from ouroboros.working_checkpoint import close_unanswered_calls
+
+        log.warning("A batch was not fully recorded; the control that ended it goes on", exc_info=True)
+        close_unanswered_calls(messages, "interruption")
+    if finish:
+        # What a tool itself had sent is for its own row to tell. As after a diagram's repair, its attempts stay named; they
+        # are never read as a lost answer of the author, which would forbid the last answer.
+        own, capture = getattr(control, "ledger_attempt_ids", None) or (), getattr(control, "physical_attempt_capture", None)
+        control = ModelWaitInterrupted("finalize_requested", role=control.model_role)
+        control.ledger_attempt_ids = [*own, *([capture.attempt_id] if capture is not None else [])]
     if control is not None:  # Either Pause rail now saves the closed batch in its own continuation.
         raise control
     return errors
