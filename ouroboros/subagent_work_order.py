@@ -202,7 +202,7 @@ def assignment_instructions(ctx: Any, *, start_rows: dict | None = None, prompt_
     older = declared and not declared_inputs_carry_owner_words(meta if isinstance(meta, Mapping) else {})
     words = ""
     if not older:
-        rows, absent, gaps = work_words(ctx)
+        rows, absent, gaps = work_words(ctx, brief=True)
         gaps = [line for line in gaps if line not in (prompt_rows or {}).get("gaps", ())]
         rows = with_bound_replies(ctx, rows, _data_root(ctx))  # read live, unlike a compiled order's captured card
         metadata = meta if isinstance(meta, Mapping) else {}
@@ -962,7 +962,7 @@ def with_bound_replies(ctx: Any, rows: list, root: Any, *, prepared: Any = None)
 def _words_tail(ctx, fact, keys, frames, evidence, above):
     from ouroboros.owner_words import _data_root, _earlier_refs, render_owner_words, work_words
 
-    every, _marker, gaps = work_words(ctx)
+    every, _marker, gaps = work_words(ctx, brief=True)
     gaps = [line for line in gaps if line not in above.get("gaps", ())]
     if evidence is not None:
         evidence["gaps"] = gaps

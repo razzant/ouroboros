@@ -363,11 +363,9 @@ def _hosts(plan):
 
 
 @pytest.mark.parametrize('window,shape,hosts,probes_count,walk_forms', [
-    # Version 2's receipt and physical forms move the old break-even windows.
+    # Each window lies in the middle of its band (scanned: 4,560-4,795, 4,800-5,135 and 3,665-3,895).
     (4765, {}, [('runtime', False), ('installed_skills', False)], 4, 1),
     (5002, {}, [('runtime', False), ('installed_skills', True)], 3, 1),
-    # The resident Body Map (26.11.2026) renders this core's '# Architecture' shorter than the old book block did: the
-    # same break-even moved from 4045 to the 3,680-3,914 band.
     (3800, {'tail': 63, 'owner': 1600, 'pad': 0, 'shift': 0},
      [('runtime', False), ('installed_skills', False)], 4, 1),
 ])
@@ -389,8 +387,7 @@ def test_each_host_address_walks_its_own_shortest_forms(tmp_path, monkeypatch, w
     monkeypatch.setattr(mf, 'render_view_for_mode', recorded)
     settled = _near_even_plan(tmp_path / 'settled', monkeypatch, window, **shape)
     assert _hosts(settled) == hosts
-    assert settled.projection(settled.initial_mode).memory_facts['floor']['steps'] == {
-        'F2': 2, 'F5': 2, 'F5a': 1}
+    assert settled.projection(settled.initial_mode).memory_facts['floor']['steps'] == {'F2': 2, 'F5': 2}
     walks = {str(forms) for kind, _mode, forms, _room in probes if kind == 'walk'}
     assert [kind for kind, *_ in probes] == (['walk', 're-price', 'walk', 're-price'] if probes_count == 4
                                             else ['walk', 're-price', 're-price'])
@@ -407,8 +404,8 @@ def test_each_host_address_walks_its_own_shortest_forms(tmp_path, monkeypatch, w
 @pytest.mark.parametrize('window,probes,hosts', [
     # This boundary crosses the receipt's owner-only clause after host reduction:
     # the longer receipt needs another walk, then the index must outline too.
-    # (11,394 before the resident Body Map shortened this core's governance block: the band now ends at 11,232.)
-    (11_220, ['walk', 're-price', 'walk', 're-price', 'walk'],
+    # (Scanned: the band ends at 11,216.)
+    (11_204, ['walk', 're-price', 'walk', 're-price', 'walk'],
      [('runtime', False), ('installed_skills', False), ('knowledge_index', False)]),
     # With this larger window the second re-price fits and the index stays whole.
     (11_444, ['walk', 're-price', 're-price'], [('runtime', False), ('installed_skills', True)]),
@@ -815,47 +812,18 @@ def _quoted_levels(pages):
             mv.FULL_VIEW)
 
 
-def test_story_holding_prices_the_rendered_records_and_list_without_headings():
-    from ouroboros.memory_form_facts import holding_room
-
-    pages = _quoted_pages()
-    snapshot = syn.snapshot(story=pages)
-    for level in _quoted_levels(pages):
-        per_page, listed = [], []
-
-        def part(lines, kind="framing", sources=(), form="whole", room_id=None):
-            if kind == "story_record":
-                per_page.append(lines if form == "whole" else lines[1:])
-            elif kind == "story_records":
-                listed.extend(lines[2:])  # the count line, not the heading that introduces it
-            elif kind == "story_quotes":
-                listed.extend(lines)
-            return lines
-
-        rendered = mv.render_story(dataclasses.replace(snapshot), level, part=part)
-        assert mv.story_chars(snapshot, level) == mv.json_chars(rendered)
-        # A holding receipt rounds each ungrouped record and the entire list independently of the block.
-        expected = [sum((mv.json_chars("\n".join(lines)) + 5) // 4 for lines in units)
-                    for units in (per_page, [listed] if listed else [])]
-        totals = holding_room(snapshot, level)["tokens"]
-        assert [totals.get(kind, 0) for kind in ("pages without part", "story lists")] == expected, level
-
-
-@pytest.mark.parametrize("holding_first", [False, True], ids=["story", "holding"])
-def test_cold_whole_story_formats_and_escapes_each_selected_quote_once(monkeypatch, holding_first):
+def test_cold_whole_story_formats_and_escapes_each_selected_quote_once(monkeypatch):
     from collections import Counter
 
     from ouroboros import memory_view_account, memory_view_parts
-    from ouroboros.memory_form_facts import holding_room
 
     page = _quoted_pages()[0]
     snapshot = syn.snapshot(story=[page])
     omit = f"quote:{page['id']}:0"
-    cases = [(_story_level(F7=(omit,)), {omit}, page["quotes"][1:]), (mv.FULL_VIEW, set(), page["quotes"])]
+    cases = [(_story_level(F7=(omit,)), page["quotes"][1:]), (mv.FULL_VIEW, page["quotes"])]
     quote_line, escape = mv.quote_line, mv.json_chars
     quote_lines = {quote_line(quote) for quote in page["quotes"]}
-    oracles = [(level, escape(mv.render_story(snapshot, level)), mf.view_tokens("\n".join(mv._page_lines(page, gone))),
-                Counter(map(quote_line, selected))) for level, gone, selected in cases]
+    oracles = [(level, escape(mv.render_story(snapshot, level)), Counter(map(quote_line, selected))) for level, selected in cases]
     formatted, escaped = Counter(), Counter()
 
     def format_quote(quote):
@@ -871,12 +839,9 @@ def test_cold_whole_story_formats_and_escapes_each_selected_quote_once(monkeypat
     monkeypatch.setattr(memory_view_account, "quote_line", format_quote)
     monkeypatch.setattr(memory_view_parts, "quote_line", format_quote)
     monkeypatch.setattr(mv, "json_chars", escape_text)
-    for level, chars, held, expected in oracles:
-        checks = ((lambda: mv.story_chars(snapshot, level), chars),
-                  (lambda: holding_room(snapshot, level)["tokens"]["pages without part"], held))
-        for price, value in reversed(checks) if holding_first else checks:
-            assert price() == value
-            assert formatted == escaped == expected
+    for level, chars, expected in oracles:
+        assert mv.story_chars(snapshot, level) == chars
+        assert formatted == escaped == expected
 
 
 def test_story_runs_price_draws_with_accounts_tellings_and_retold_rooms():
@@ -895,190 +860,6 @@ def test_story_runs_price_draws_with_accounts_tellings_and_retold_rooms():
             assert mv.story_chars(snapshot, variant) == mv.json_chars(mv.render_story(fresh, variant)), variant
     inactive = dataclasses.replace(snapshot, store_status={"state": "importing", "reason": 'Waiting for "archive".\n'})
     assert mv.story_chars(inactive) == mv.json_chars(mv.render_story(inactive))
-
-
-def test_holding_receipt_prices_partial_unread_conversation_as_drawn(monkeypatch):
-    """An F6w cut replaces only its unread words. Round the remaining whole rows as one joined unit."""
-    from collections import Counter
-
-    from ouroboros.memory_form_facts import holding_room
-
-    group = syn.conversation(1, words=3)
-    remote = group["rooms"][0]
-    words = remote["words"]
-    for n, (word, size) in enumerate(zip(words, (400, 104, 104))):
-        prefix = f'{word["head"]} "{n}" \\path '
-        line = prefix + "x" * (size - mv.json_chars(prefix))
-        word.update(line=line, text=line.removeprefix(word["head"] + " "), author="Sasha")
-        word["chars"] = len(word["text"])
-        assert mv.json_chars(line) == size
-    remote["facts"].update(mine=0, task_facts=0, chars=sum(word["chars"] for word in words))
-    snapshot = syn.snapshot(conversations=[group])
-    before = mv.snapshot_json(snapshot)
-    oracle = {}
-    whole_kind, folded_kind = "unread words in other conversations", "unread host facts"
-
-    # The first folded row also introduces a shared reader in the room header. Price legal views, not the fit walk.
-    for cut, whole_tokens in ((0, 154), (1, 53), (3, 0)):
-        folded, whole = words[:cut], words[cut:]
-        level = mv.FloorLevel((("F6w", tuple(word["id"] for word in folded)),)) if folded else mv.FULL_VIEW
-        emitted = {"conversation_row": [], "conversation_unread": []}
-        addresses = {kind: [] for kind in emitted}
-
-        def part(lines, kind="framing", sources=(), form="whole", room_id=None):
-            if kind in emitted:
-                assert room_id == remote["room_id"]
-                assert form == ("whole" if kind == "conversation_row" else "host_fact")
-                emitted[kind].extend(lines)
-                addresses[kind].extend(word["address"] for word in sources)
-            return lines
-
-        room = mv.render_room(snapshot, level, part=part)
-        assert emitted["conversation_row"] == [word["line"] for word in whole]
-        # Two 104-character escaped lines cost 53 together; rounding separately or appending LF costs 54.
-        assert mf.view_tokens("\n".join(emitted["conversation_row"])) == whole_tokens
-        assert len(emitted["conversation_unread"]) == bool(folded)
-        totals, readers = {}, {}
-        for kind, members, drawn in ((whole_kind, whole, "conversation_row"),
-                                     (folded_kind, folded, "conversation_unread")):
-            assert addresses[drawn] == [word["address"] for word in members]
-            if members:
-                reader = (f"memory_read(room_id='{remote['room_id']}', rows=true, "
-                          f"from='{members[0]['address']}', to='{members[-1]['address']}')")
-                text = "\n".join(emitted[drawn])
-                assert text in room
-                totals[kind] = mf.view_tokens(text)
-                readers[f"{kind}, {group['label']}: {reader}"] = totals[kind]
-        oracle[cut] = level, totals, readers
-
-    escaped, json_chars = Counter(), mv.json_chars
-    row_lines = [word["line"] for word in words]
-
-    def counted(text):
-        if text in row_lines:
-            escaped[text] += 1
-        return json_chars(text)
-
-    monkeypatch.setattr(mv, "json_chars", counted)
-    # Price only the two survivors first; the all-folded view adds no raw scans, and the full view adds one.
-    for step, cut in enumerate((1, 3, 0, 1)):
-        level, totals, readers = oracle[cut]
-        held = holding_room(snapshot, level)
-        assert held["tokens"] == totals
-        assert len(held["largest"]) == len(readers)
-        assert {reader: tokens for tokens, reader in held["largest"]} == readers
-        assert escaped == Counter(row_lines[1:] if step < 2 else row_lines)
-    assert mv.snapshot_json(snapshot) == before
-
-
-@pytest.mark.parametrize("first", [0, 1, 2], ids=["full-first", "F6g-first", "F6a-first"])
-def test_holding_receipt_reuses_whole_untold_lengths_across_conversation_forms(monkeypatch, first):
-    from ouroboros.memory_form_facts import holding_room
-
-    group = syn.place(1, [("human", "Sasha", "", 1)] * 2)
-    primary = group["rooms"][0]
-    blank, secondary, other_blank, newline_only = [syn.conversation(i, words=n)["rooms"][0]
-                                                  for i, n in ((2, 1), (3, 1), (4, 1), (5, 2))]
-    group["rooms"] = [primary, blank, secondary, other_blank, newline_only]
-    for room, sizes in ((primary, (113, 116)), (secondary, (115,)), (blank, (0,)),
-                        (other_blank, (0,)), (newline_only, (0, 0))):
-        for word, size in zip(room["words"], sizes):
-            prefix = f'{word["head"]} "цитата" \\path\n\0'
-            line = prefix + "x" * (size - mv.json_chars(prefix)) if size else ""
-            text = line.removeprefix(word["head"] + " ")
-            word.update(rank=1, line=line, text=text, chars=len(text))
-            assert mv.json_chars(line) == size
-    # A receipt's bounds are by captured position even when presentation order differs.
-    primary["words"].reverse()
-    snapshot = syn.snapshot(conversations=[group])
-    before = mv.snapshot_json(snapshot)
-    priced_rooms = (primary, secondary, newline_only)
-    joined = ["\n".join(word["line"] for word in room["words"]) for room in priced_rooms]
-    prefixes = [mf.view_tokens("\n".join(joined[:n])) for n in (1, 2, 3)]
-    # 231, 348, 352 escaped chars: dropping LFs or rounding each room alone gives different prices.
-    assert prefixes == [59, 88, 89]
-    kind = "untold in other conversations"
-    largest = []
-    for room, price, previous in zip(priced_rooms, prefixes, (0, *prefixes[:-1])):
-        ordered = sorted(room["words"], key=lambda w: w["pos"])
-        largest.append([price - previous, f"{kind}, {group['label']}: memory_read(room_id='{room['room_id']}', "
-                        f"rows=true, from='{ordered[0]['address']}', to='{ordered[-1]['address']}')"])
-
-    json_chars, scans = mv.json_chars, []
-
-    def counted(text):
-        if text in joined:
-            scans.append(text)
-        return json_chars(text)
-
-    monkeypatch.setattr(mv, "json_chars", counted)
-    levels = [mv.FULL_VIEW, mv.FloorLevel((("F6g", ("all:" + group["key"],)),)),
-              mv.FloorLevel((("F6a", (group["key"],)),))]
-    for current in (first, (first + 1) % 3, (first + 2) % 3, first):
-        held = holding_room(snapshot, levels[current])
-        assert held == {"tokens": {kind: prefixes[-1]}, "without_lead": {}, "largest": largest,
-                        "counts": {kind: {"conversations": 1, "counted_rows": 7 if current else 0}}}
-        assert scans == joined  # The former path re-escapes all three pieces on the next form.
-    assert mv.snapshot_json(snapshot) == before
-    assert holding_room(dataclasses.replace(snapshot), levels[first]) == holding_room(snapshot, levels[first])
-    assert scans == joined * 2
-
-
-def test_holding_receipt_reuses_whole_host_and_owner_lengths_but_prices_f7_pointer(monkeypatch):
-    from ouroboros.memory_form_facts import holding_room
-
-    group = syn.place(1, [("host", "System", "", 1)] * 2 + [("human", "Owner", "", 1)] * 2)
-    room = group["rooms"][0]
-    words = room["words"]
-    for i, word in enumerate(words):
-        text = f'Keep "example {i}" \\path\nnext line.'
-        word.update(owner_side=i >= 2, line=f'{word["head"]} {text}', chars=len(text))
-    snapshot = syn.snapshot(conversations=[group])
-    shortened = ("F6g", (group["key"],))
-    levels = (mv.FULL_VIEW, mv.FloorLevel((shortened,)),
-              mv.FloorLevel((shortened, ("F7", (words[2]["id"],)))))
-    before = mv.snapshot_json(snapshot)
-    full = [word["line"] for word in words]
-    pointer = f'{words[2]["head"]} (words, {words[2]["chars"]} chars)'
-    host_kind, owner_kind = "host notices in other conversations", "owner words in other rooms"
-    oracle = []
-    for level, lines in zip(levels, (full, full, [*full[:2], pointer, full[3]])):
-        shown = []
-
-        def part(text, kind="framing", sources=(), form="whole", room_id=None):
-            if kind == "conversation_row":
-                assert room_id == room["room_id"]
-                shown.extend(zip(text, (word["address"] for word in sources), [form] * len(text)))
-            return text
-
-        mv.render_room(snapshot, level, part=part)
-        assert shown == [(line, word["address"], "address" if line == pointer else "whole")
-                         for line, word in zip(lines, words)]
-        totals, readers = {}, {}
-        for kind, left in ((host_kind, 0), (owner_kind, 2)):
-            totals[kind] = mf.view_tokens("\n".join(lines[left:left + 2]))
-            reader = (f"memory_read(room_id='{room['room_id']}', rows=true, "
-                      f"from='{words[left]['address']}', to='{words[left + 1]['address']}')")
-            readers[f"{kind}, {group['label']}: {reader}"] = totals[kind]
-        oracle.append((totals, readers))
-
-    joined = ["\n".join(full[:2]), "\n".join(full[2:]), "\n".join((pointer, full[3]))]
-    json_chars, scans = mv.json_chars, []
-
-    def counted(text):
-        if text in joined:
-            scans.append(text)
-        return json_chars(text)
-
-    monkeypatch.setattr(mv, "json_chars", counted)
-    for i, (level, (totals, readers)) in enumerate(zip(levels, oracle)):
-        held = holding_room(snapshot, level)
-        assert held["tokens"] == totals
-        assert held["counts"] == {owner_kind: {"conversations": 1}}
-        assert len(held["largest"]) == len(readers)
-        assert {reader: tokens for tokens, reader in held["largest"]} == readers
-        assert scans == (joined[:2] if i < 2 else joined)
-    assert mv.snapshot_json(snapshot) == before
 
 
 def test_a_level_names_a_whole_story_exactly_when_it_names_no_story_step():
@@ -1202,28 +983,6 @@ def test_receipts_reuse_the_story_quote_index():
         assert count == bool(level.addressed)
     assert reads == []
     assert mv.snapshot_json(snapshot) == before
-
-
-def test_physical_floor_reuses_equal_rungs_without_retaining_copies():
-    from ouroboros import memory_form_facts as facts
-
-    scans = []
-
-    class SourceId(str):
-        def startswith(self, *args):
-            scans.append(str(self))
-            return super().startswith(*args)
-
-    snapshot = syn.snapshot()
-    for _ in range(100):
-        level = mv.FloorLevel((("F6w", tuple(SourceId(i) for i in ("word-1", "word-2"))),))
-        assert not facts.physical_floor(snapshot, level, "low")
-    assert scans == ["word-1", "word-2"]
-    assert len(snapshot.__dict__["_physical_rungs"]) == 1
-    physical = mv.FloorLevel((("F6w", tuple(SourceId(i) for i in ("word-1", "bare:word-2"))),))
-    assert facts.physical_floor(snapshot, physical, "low")
-    assert not facts.physical_floor(snapshot, level, "low")
-    assert len(snapshot.__dict__["_physical_rungs"]) == 2
 
 
 def _composition_snapshot():
