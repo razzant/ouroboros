@@ -325,8 +325,10 @@ def write_workspace_patch_artifacts(
             diffstat = _git_stdout(["git", "diff", "--stat", *scope], root, errors=errors, env=env)
             total_size += _append_git_output(["git", "diff", "--binary", *scope], root, fh, allow_rc={0},
                                              errors=errors, diagnostics=diagnostics, env=env)
-            total_size = _append_untracked_patches(root, included_untracked, fh, total_size, errors=errors,
-                                                   diagnostics=diagnostics)
+            total_size, unprinted = _append_untracked_patches(root, included_untracked, fh, total_size, errors=errors,
+                                                              diagnostics=diagnostics)
+            excluded.extend({"path": rel, "reason": _unprinted_reason(root, rel)} for rel in unprinted)
+            included_untracked = [rel for rel in included_untracked if rel not in unprinted]
     head_errors: List[Dict[str, Any]] = []
     current_head = _git_stdout(["git", "rev-parse", "--verify", "HEAD"], root, allow_rc={0}, errors=head_errors).strip()
     # Only isolated copies keep HEAD fixed to their provisioned baseline.
@@ -743,15 +745,27 @@ def _write_patch_separator(fh: BinaryIO) -> int:
 _NEW_FILE_DIFF = ("--binary", "--no-ext-diff", "--no-textconv", "--no-color")
 
 
+def _unprinted_reason(root: pathlib.Path, rel: str) -> str:
+    """Why a new entry that no rule keeps out is not in the patch all the same."""
+    try:
+        what = work_domain.kind(root / rel)
+    except OSError:
+        what = ""
+    return {"dir": "a folder with a Git repository of its own: no patch carries it",
+            "link": "a link to a folder: this patch does not carry it"}.get(what, "gone or unreadable when the patch was made")
+
+
 def _append_untracked_patches(root: pathlib.Path, rels: Sequence[str], fh: BinaryIO, total: int, *,
-                              errors: List[Dict[str, Any]], diagnostics: List[Dict[str, Any]]) -> int:
+                              errors: List[Dict[str, Any]], diagnostics: List[Dict[str, Any]]) -> Tuple[int, List[str]]:
     """Append each untracked path's new-file diff in ``rels`` order, a separator before each once anything precedes
     it: the bytes ``git diff --no-index -- <null> <path>`` prints path by path. One index diff prints the regular
     files where it can (``_new_file_spans``); a path it did not print as a new file (a link, a folder such as an
     untracked nested repository, a path gone since the listing, or every path where the batch cannot run) keeps that
     per-path command, whose meaning there an index diff does not share: it follows a link to a folder and compares
     ``<folder>/null``, and prints nothing for a path it cannot open. The batch's bytes wait beside the patch, on its
-    volume. Returns the running total; after a recorded error nothing more is written (the capture publishes none)."""
+    volume. Returns the running total and the paths nothing was printed for, which the patch does not hold; after a
+    recorded error nothing more is written (the capture publishes none)."""
+    unprinted: List[str] = []
     regular = [rel for rel in rels if _regular_file(root / rel)]
     name = getattr(fh, "name", None)
     with tempfile.TemporaryFile(dir=os.path.dirname(name) if isinstance(name, str) and os.path.isabs(name) else None) as batch:
@@ -764,9 +778,12 @@ def _append_untracked_patches(root: pathlib.Path, rels: Sequence[str], fh: Binar
             if rel in spans:
                 total += _copy_span(batch, fh, *spans[rel])
             else:
-                total += _append_git_output(["git", "diff", "--no-index", *_NEW_FILE_DIFF, "--", os.devnull, rel], root,
-                                            fh, allow_rc={0, 1}, errors=errors, diagnostics=diagnostics)
-    return total
+                printed = _append_git_output(["git", "diff", "--no-index", *_NEW_FILE_DIFF, "--", os.devnull, rel], root,
+                                             fh, allow_rc={0, 1}, errors=errors, diagnostics=diagnostics)
+                total += printed
+                if not printed:
+                    unprinted.append(rel)
+    return total, unprinted
 
 
 def _regular_file(path: pathlib.Path) -> bool:
@@ -1094,7 +1111,7 @@ def untracked_capture_veto_reason(root: pathlib.Path, rel: str, *, file_outputs:
     copy's Git does not ignore (``subagent_worktrees.snapshot_commit``).
     Returns the human-readable patch exclusion reason, or "" for a Git input.
     ``file_outputs`` receives eligible binary/large files which use file
-    artifacts rather than Git blobs; credential/junk exclusions never enter it.
+    artifacts rather than Git blobs; an excluded file never enters it.
     ``binary_verdicts`` comes from one :func:`untracked_binary_verdicts` batch over
     the whole inventory (``None`` = per-file git verdict, see the blob check), and
     ``environments`` from one ``standing_environments`` over it.
