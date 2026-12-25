@@ -9,10 +9,12 @@ import { formatBytes, number } from './storage_format.js';
 const RESULT_FILE_ROWS = 8;
 const FOLDER_TOOLTIP_PATHS = 20;
 const EARLIER_CAPTURE_GAP = 'The earlier capture could not be linked to this run. The shared folder was not captured again. Earlier files may be incomplete.';
-const RETIRED_CAPTURE_GAP = 'The workspace capture is unavailable.';
-const CAPTURE_GAPS = new Set([EARLIER_CAPTURE_GAP, RETIRED_CAPTURE_GAP,
+const TYPED_CAPTURE_GAPS = { retired_source: 'The workspace capture is unavailable.',
+    not_saved_at_stop: 'The changes in the task\'s folder could not be saved when it was stopped.' };
+const CAPTURE_GAPS = new Set([EARLIER_CAPTURE_GAP, ...Object.values(TYPED_CAPTURE_GAPS),
     'The task\'s execution files are no longer available. The shared folder was not captured again.',
-    'The shared folder was not captured again.']);
+    'The shared folder was not captured again.',
+    'The task was stopped while a session could still be writing in its folder, so the changes are not in the result. They are still in the folder.']);
 const FILE_NOTES = new Set(['ready', 'missing', 'failed', 'unavailable', 'download unavailable', 'released', 'checked on download', 'unverified']);
 
 // Display the original bytes as \xNN, not the renderer's replacement glyph.
@@ -118,15 +120,16 @@ export function syncResultFilesItem(record, detail) {
     if (!record || !isTerminalTaskDetail(detail)) return false;
     const records = Array.isArray(detail.artifacts) ? detail.artifacts : null;
     const captureStatus = detail.workspace_capture?.status || detail.artifact_status;
-    const retired = detail.workspace_capture_gap === 'retired_source';
-    const gap = captureStatus === 'missing' && !detail.workspace_capture?.manifest
-        && (retired || records?.some((row) => row?.kind === 'workspace_capture_history'));
+    const typedGap = TYPED_CAPTURE_GAPS[detail.workspace_capture_gap];
+    const gap = detail.workspace_capture_gap === 'not_saved_at_stop'
+        || (captureStatus === 'missing' && !detail.workspace_capture?.manifest
+            && (typedGap || records?.some((row) => row?.kind === 'workspace_capture_history')));
     if (!records && !detail.wrap_up_document && !gap) return false;
     let view = projectResultArtifacts(record.groupId, records, detail.artifact_archives, detail.wrap_up_document);
     if (gap) {
         view ??= { files: [], folders: [], fileCount: 0 };
         view.captureGap = (typeof detail.artifact_error === 'string' && detail.artifact_error.trim())
-            || (retired ? RETIRED_CAPTURE_GAP : EARLIER_CAPTURE_GAP);
+            || typedGap || EARLIER_CAPTURE_GAP;
     }
     const manifest = view && records?.find((row) => row?.kind === 'workspace_patch_manifest');
     if (Array.isArray(manifest?.left_out) && manifest.left_out.length) {
@@ -178,15 +181,27 @@ function earlierFilesHtml(files) {
         + `<div>${files.map((file) => fileRow(fileHtml(file))).join('')}</div></details>`;
 }
 
-// Files of this task that the host left out of its result by its rules.
+// The capture's own names of its kinds, in a person's words; any other reason is shown as the host wrote it.
+const LEFT_OUT_REASONS = new Map([
+    ['dotenv secret', 'may hold passwords or keys'],
+    ['private key material (PEM private-key header)', 'holds a private key'],
+    ['junk artifact', 'named like a temporary or system file'],
+    ['incidental lockfile: no matching changed manifest found', 'a lock file, and no change of its project file was found'],
+    ['a folder with a Git repository of its own: no patch carries it', 'a folder with a Git repository of its own'],
+    ['a link to a folder: this patch does not carry it', 'a link to a folder'],
+]);
+
+// Files of this task that the host left out of its result by its rules; a tap opens the reasons, on a phone too.
 function leftOutHtml({ rows, total }) {
     const name = (row) => artifactNameText(String(row.path)) + (row.files ? ` (${fileCountText(row.files)})` : '');
     const names = rows.slice(0, RESULT_FILE_ROWS).map(name);
     const more = total - names.length;
     if (more > 0) names.push(fmt('… {count} more', { count: number(more) }));
-    const reasons = rows.map((row) => `${name(row)}: ${row.reason}`).join('\n');
-    return `<span class="md-li" title="${escapeHtmlAttr(reasons)}">${escapeHtml(
-        fmt('Not included in the result: {names}', { names: names.join(', ') }))}</span>`;
+    const why = (reason) => (LEFT_OUT_REASONS.has(reason) ? tx(LEFT_OUT_REASONS.get(reason)) : reason);
+    const reasons = rows.map((row) => fileRow(escapeHtml(`${name(row)}: ${why(row.reason)}`)));
+    return `<details class="ui-disclosure md-li"><summary>${escapeHtml(
+        fmt('Not included in the result: {names}', { names: names.join(', ') }))}</summary><div>${reasons.join('')}`
+        + `<span class="md-li">${escapeHtml(tx('Leaving a file out of the result does not delete it from the folder.'))}</span></div></details>`;
 }
 
 // Saved work and earlier captures that explain a gap stay reachable ahead of the ordinary file preview.

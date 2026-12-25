@@ -546,8 +546,8 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
     # An ordinary switch to a server engine sends in the role it was judged in (``control_runtime``), never a held
     # fallback's, a route handed over by a call (``unheld_account``) on its card's account too; neither requests a return.
     switched, ctx._switch_role = (None if role else getattr(ctx, "_switch_role", None)), None
-    card = (getattr(current_model_wait(), "overrides", None) or {}).get(switched) or {}
-    pin = card.get("model_account_override") if card.get("model") == model else None
+    card = (getattr(current_model_wait(), "overrides", None) or {}).get(role or switched) or {}
+    pin = card.get("model_account_override") if (card.get("model"), bool(card.get("use_local"))) == (model, use_local) else None
     if role and getattr(ctx, "primary_route", None) and not getattr(ctx, "_owner_model_primary_changed", False):
         from ouroboros.primary_route_observation import record_primary_return_request
         record_primary_return_request(ctx, model, use_local, role)
@@ -560,7 +560,8 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
         context_fit_plan, active_context_mode = _loop()._rebind_context_fit_plan(
             context_fit_plan, tools, messages, model=model, use_local=use_local, preferred_mode=preferred_mode,
             start_mode=active_context_mode, tool_schemas=tool_schemas, reasoning_effort=effort,
-            **({"model_role": role, "model_route": {}} if role else {"model_role": switched, "credential_profile_id": pin} if switched else {}))
+            **({"model_role": role, "model_route": {}, "credential_profile_id": pin} if role
+               else {"model_role": switched, "credential_profile_id": pin} if switched else {}))
     if request_id := getattr(ctx, "_owner_model_request_id", None):
         note_owner_choice(getattr(tools._ctx, "_accumulated_usage", None) or {}, model, use_local,
                           ts=getattr(ctx, "_owner_model_decided_at", None))
@@ -1300,7 +1301,7 @@ def _short(room: Any) -> str:
 
     cause, need = lowered_need(room)
     return (f"by the host's estimate it needs {need:,} with the body map whole, the work's room and the whole reply "
-            f"reserve (cause: {cause}), and the window holds {room['window']:,}")
+            f"reserve (cause: {cause}), and the {room.get('bound', 'window')} holds {room['window']:,}")
 
 
 def _max_frame(ctx: Any, disposition: Any, *, priced_rows: Optional[list] = None) -> Tuple[Any, str]:
