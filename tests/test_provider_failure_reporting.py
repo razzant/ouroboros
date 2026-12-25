@@ -647,6 +647,32 @@ def test_a_servers_own_failure_is_known_by_its_status_before_any_word(status, wo
     assert (found.kind, found.retry_same_request) == (kind, kind == "provider_transient")
 
 
+@pytest.mark.parametrize(("status", "body", "kind"), [
+    (422, {"detail": [{"type": "extra_forbidden", "loc": ["body", "seed"], "msg": "Extra inputs are not permitted"}]},
+     "bad_request"),
+    (400, {"error": {"code": "invalid_function_parameters", "message": "Invalid schema for 'billing_meter_create'."}},
+     "bad_request"),
+    (404, {"error": {"code": "model_not_found", "message": "The model 'acme/billing-assistant-v2' does not exist."}},
+     "provider_error"),
+    # What does name the key or its money still does: the status, a whole code, a phrase.
+    (403, {"error": {"message": "Forbidden"}}, "auth_error"),
+    (400, {"error": {"code": "unauthorized", "message": "The key was refused."}}, "auth_error"),
+    (400, {"error": {"code": "billing_hard_limit_reached", "message": "Billing hard limit has been reached."}},
+     "quota_exhausted"),
+    (400, {"error": {"type": "invalid_request_error", "message": "Your credit balance is too low to access the API."}},
+     "quota_exhausted"),
+])
+def test_a_refused_field_or_an_unknown_name_is_no_refused_key(status, body, kind):
+    """``extra_forbidden``, a tool's or a model's name with "billing" in it: the mind was told that the key or the money
+    was refused and that asking again would not help, while the cause was a field of the request."""
+    words = json.dumps(body)
+    error = _ProviderError(words, status_code=status)
+    error.body = body
+    error.physical_attempt_capture = SimpleNamespace(state="unresolved", provider="openai-compatible", route_is_loopback=False,
+                                                     provider_status_code=status)
+    assert classify_llm_exception(error).kind == kind
+
+
 @pytest.mark.parametrize("failure", [402, 4031, 14005, 429, 4121, "a body cut off", "a proxy that refused the tunnel"])
 def test_what_a_broken_connection_prints_is_no_answer_of_the_provider(failure):
     """The outcome stays unknown, so a possible bill stays open, whatever digits or words the printout carries."""
