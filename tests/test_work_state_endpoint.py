@@ -72,6 +72,17 @@ def test_queue_work_names_the_owner_message_it_answers_and_its_census_row_stays_
     assert {row["client_message_id"] for row in data["active_chat_activities"]} == {""}
 
 
+def test_what_a_turn_still_runs_after_its_answer_names_the_same_owner_message(gateway, monkeypatch):  # noqa: F811
+    from ouroboros import post_task_checkpoint as post_task
+
+    origin = {"chat_id": 1, "client_message_id": "cm-ask", "ts": "2026-12-16T08:19:00Z"}
+    write_task_result(gateway.root, "turn", "completed", root_task_id="turn", chat_id=1, _is_direct_chat=True, origin_message_ref=origin)
+    monkeypatch.setattr(post_task, "POST_TASK_SYNTHESIS_INFLIGHT", {(str(gateway.root.resolve()), "turn"): None})
+    [work] = gateway.client.get("/api/state").json()["works"]
+    assert (work["work_id"], work["activity"], work["mark"]) == ("turn", "working", "moving")
+    assert work["client_message_id"] == "cm-ask", "or the page shows its dots under the finished answer"
+
+
 def test_an_empty_install_emits_every_work_field(gateway):  # noqa: F811
     data = gateway.client.get("/api/state").json()
     assert data["works"] == [] and data["rooms"] == {} and data["works_complete"] is True and data["works_gaps"] == []

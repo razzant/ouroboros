@@ -823,8 +823,8 @@ const ASKED = { role: 'user', source: 'web', text: 'Check the restart', history_
 const words = (task, extra = {}) => ({ role: 'assistant', task_id: task, text: `Words of ${task}`, history_id: `chat:${task}`,
     ts: '2026-12-16T08:19:30Z', ...extra });
 const note = (task, ts) => words(task, { is_progress: true, history_id: `progress:${task}`, ts });
-const question = (task) => words(task, { text: 'Which server?', msg_type: 'quiz', history_id: `chat:q-${task}`, row_address: 'row:1@a#9',
-    quiz: { quiz_id: `q-${task}`, state: 'open', options: [{ label: 'The test one' }, { label: 'Both' }] } });
+const question = (task, state = 'open') => words(task, { text: 'Which server?', msg_type: 'quiz', history_id: `chat:q-${task}`, row_address: 'row:1@a#9',
+    quiz: { quiz_id: `q-${task}`, state, answered_index: state === 'answered' ? 0 : null, options: [{ label: 'The test one' }, { label: 'Both' }] } });
 const askedFor = (kind) => ({ turn: [{ kind, task_id: 'mine', quiz_id: 'q-mine' }] });
 const receipt = (action, status, target) => ({ ...ASKED, chat_annotation: { action, status, target } });
 const atRest = (activity) => ({ activity, live: false });
@@ -840,6 +840,7 @@ for (const [chatId, asPanel] of [[1, false], [7, true]]) {
         ['its work has a card under it', '', {}, ASKED, [note('mine', '2026-12-16T08:19:30Z')]],
         ['its turn asks him', '', { ...atRest('waiting'), ...askedFor('question') }, ASKED, [question('mine')]],
         ['its turn asked him and goes on', '', askedFor('open_question'), ASKED, [question('mine')]],
+        ['his answer sent its turn on', 'moving', {}, ASKED, [question('mine', 'answered')]],
         ['another work asked him under it', 'moving', {}, ASKED, [question('other')]],
         ['its work still waits for the answer to an earlier question', 'still', { ...atRest('waiting'), ...askedFor('question') }],
         ['a program wrote under it', 'moving', {}, ASKED, [{ ...ASKED, text: 'Night report', history_id: 'chat:3', client_message_id: 'cm-note',
@@ -933,6 +934,26 @@ for (const [chatId, asPanel] of [[1, false], [7, true]]) {
         });
     }
 
+    for (const [choice, shape, status] of [['retry', 'moving', 'Sending'], ['discard', '', 'Online']]) {
+        test(`a send in doubt, then ${choice}: ${shape || 'no'} dots, and the bar says ${status} (chat ${chatId})`, async () => {
+            const fx = makeInstance({ chatId, asPanel });
+            try {
+                fx.census([], true, Infinity, room('idle'));
+                globalThis.document.byId.get('chat-input').value = 'Check the restart';
+                globalThis.document.byId.get('chat-send').listeners.get('click')[0]();
+                await fx.settle();
+                fx.close();
+                fx.open();
+                fx.census([], true, Infinity, room('idle'));
+                const mine = globalThis.document.byId.get('chat-messages').children.find((node) => node.dataset.clientMessageId === 'cm-send');
+                mine.querySelector(`[data-unconfirmed-action="${choice}"]`).click();
+                assert.deepEqual([dots(), fx.status()], [shape, status]);
+                fx.census([], true, Infinity, room('idle'));
+                assert.deepEqual([dots(), fx.status()], [shape, status], 'and the next read says the same');
+            } finally { fx.instance.destroy(); restoreDom(fx.prior); }
+        });
+    }
+
     test(`a receipt or a question that arrives alone repaints the dots at once, in a window that sent nothing too (chat ${chatId})`, async () => {
         const fx = makeInstance({ chatId, asPanel });
         const said = (row) => fx.handlers.get('chat')({ ...row, content: row.text, chat_id: chatId });
@@ -948,6 +969,8 @@ for (const [chatId, asPanel] of [[1, false], [7, true]]) {
             assert.equal(dots(), 'moving');
             fx.handlers.get('quiz')({ ...question('other'), type: 'quiz', content: 'Which server?', chat_id: chatId });
             assert.equal(dots(), '', 'its question takes the place of the dots');
+            fx.handlers.get('quiz_state')({ type: 'quiz_state', task_id: 'other', quiz_id: 'q-other', state: 'answered', answered_index: 0 });
+            assert.equal(dots(), 'moving', 'answered, it gives the place back');
             said(later);
             receive(later, 'delivered');
             assert.equal(dots(), 'moving', 'an earlier question answers no later message');

@@ -4,6 +4,7 @@ import { isForegroundLiveCard } from './chat_activity.js';
 import { TEXT_TYPES } from './chat_reply_excerpt.js';
 import { patchChromeAttribute, patchChromeText, refreshScopedChrome } from './i18n.js';
 import { measure } from './layout_batch.js';
+import { ANSWERABLE_QUIZ_STATES } from './question_presentation.js';
 import { paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { ownStopPress, roomStatusView } from './work_status.js';
 
@@ -102,14 +103,15 @@ export function createChatStatus({ statusBadge, ws, hostStart, workState, liveCa
         const receipt = message?.querySelector('.msg-routing-annotation')?.dataset;
         const reader = receipt?.annotationAction === 'mailbox_delivery'
             && ['delivered', 'read'].includes(receipt.annotationStatus) && receipt.annotationTask;
-        // The row offers to send his words again (chat_attachments.js): nobody is known to have them.
-        const doubted = message?.querySelector('[data-unconfirmed-action], [data-ingress-saved="unconfirmed"]');
+        // The row itself doubts that his words arrived (chat_attachments.js): nobody is known to have them.
+        const doubted = message?.querySelector('[data-ingress-unconfirmed], [data-unconfirmed-action], [data-ingress-saved="unconfirmed"]');
         const works = workState().works || [];
         const own = works.filter((work) => work.episode?.live
             && (id && work.client_message_id === id || reader && work.episode.task_id === reader));
         const moves = (work) => work.mark === 'moving';
-        // A question's card names its work inside the row.
-        const speaker = (row) => row.dataset.taskId || row.querySelector('.chat-quiz-card')?.dataset.taskId;
+        // A question's card names its work inside the row, and speaks for it while it still takes his answer.
+        const asks = (card) => (ANSWERABLE_QUIZ_STATES.includes(card?.dataset.state) ? card.dataset.taskId : '');
+        const speaker = (row) => row.dataset.taskId || asks(row.querySelector('.chat-quiz-card'));
         const answers = (row) => TEXT_TYPES.has(row.dataset.systemType || '')
             && own.some((work) => work.episode.task_id === speaker(row))
             || address && row.querySelector('.chat-quote[data-derived="1"]')?.dataset.address === address;

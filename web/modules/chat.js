@@ -316,7 +316,8 @@ export function createChatInstance({
     // Attachment retry keeps its send ID across a tab reload.
     const unconfirmed = createUnconfirmedSends({ send: (frame, options) => ws.send(frame, options),
         root: () => messagesDiv, onDomWrite: withStableViewport, showToast, compose: (...args) => composer?.prepareNewMessage(...args),
-        onGivenUp: (id) => composer?.releaseNewWork(id),
+        onGivenUp: (id) => { composer?.releaseNewWork(id); if (pendingSubmissions.delete(id)) syncChatStatus(); },
+        onSentAgain: (id) => { catchUp.trackSend(id); syncChatStatus(); },
         // Remove expired copies and their keys so a later delivery can draw again.
         release: node => withStableViewport(() => (seenMessageKeys.delete(node.dataset.messageKey), releaseMessageNode(node), true),
             { excludeAnchorNode: node }),

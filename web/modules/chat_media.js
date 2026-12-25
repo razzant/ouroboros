@@ -1472,6 +1472,7 @@ export function createChatMedia({
             // thread routing, no unread bump, never a new bubble.
             onWs('quiz_state', (msg) => {
                 deliverContentMutation(() => applyQuizStateFrame(messagesRoot(), msg));
+                syncChatStatus();  // an answered question gives its place back to the dots
                 onQuestionFrame(msg);
             });
         }
