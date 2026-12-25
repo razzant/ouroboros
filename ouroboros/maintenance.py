@@ -916,8 +916,8 @@ child = MaintenanceChildren()
 # ---- the child half --------------------------------------------------------------------------
 
 def _lower_priority() -> None:
-    """Background priority: POSIX nice, the Windows below-normal class; best effort. The disk tier stays
-    each job's own (``record_compression`` lowers its thread's around its run)."""
+    """Background priority: POSIX nice (no smaller share on macOS), the Windows below-normal class; best effort.
+    The disk tier stays each job's own (``record_compression`` lowers its thread's around its run)."""
     try:
         if os.name == "nt":
             import ctypes

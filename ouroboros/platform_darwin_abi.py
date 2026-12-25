@@ -1,5 +1,5 @@
-"""Private Darwin ABI: a process's kernel birth record, a folder's kept spelling, and the power requests
-``stay_awake.py`` makes, all without a subprocess.
+"""Private Darwin ABI: a process's kernel birth record, a folder's kept spelling, the power requests
+``stay_awake.py`` makes, and the server's place before ordinary processes, all without a subprocess.
 
 ``sysctl({CTL_KERN, KERN_PROC, KERN_PROC_PID, pid})`` fills one LP64
 ``struct kinfo_proc`` (648 bytes on arm64 and x86_64). ``kp_proc.p_starttime``
@@ -74,6 +74,33 @@ def start_token(pid: int) -> str:
     """The kernel start of ``pid`` as the birth token ``process_identity`` validates; ``""`` where ``kernel_birth`` is None."""
     birth = kernel_birth(pid)
     return f"darwin-start:{birth[0]}.{birth[1]:06d}" if birth else ""
+
+
+_TASK_CATEGORY_POLICY, _TASK_DEFAULT_APPLICATION = 1, 7  # <mach/task_policy.h>
+_QOS_CLASS_USER_INITIATED = 0x19  # <sys/qos.h>: before ordinary work, behind the windows of applications
+
+
+def rise_before_ordinary_work():
+    """Put this process and the calling thread before ordinary processes: what every further thread calls once for
+    itself, or None off macOS and where the system refused.
+
+    XNU holds all threads of a process without an application's role to the ordinary class, whatever class they ask
+    for; the role, which a process may take for itself, lifts that ceiling. The thread asks first, so that no window's
+    class it already had is let through. A child has neither the role nor the class.
+    """
+    if not IS_DARWIN:
+        return None
+    import ctypes
+
+    try:
+        library = ctypes.CDLL(None)
+        rise = functools.partial(library.pthread_set_qos_class_self_np, _QOS_CLASS_USER_INITIATED, 0)
+        role = ctypes.c_int(_TASK_DEFAULT_APPLICATION)
+        task = ctypes.c_uint.in_dll(library, "mach_task_self_")
+        refused = rise() or library.task_policy_set(task, _TASK_CATEGORY_POLICY, ctypes.byref(role), 1)
+    except (AttributeError, ValueError):  # a system without one of these names
+        return None
+    return None if refused else rise
 
 
 def local_boot_witness(nonce: str, *paths) -> tuple[str, str] | None:
