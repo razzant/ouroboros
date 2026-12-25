@@ -400,7 +400,7 @@ def test_architecture_module_tree_lists_all_live_extension_http_endpoints():
     architecture = architecture_text(REPO)
 
     # Module map entry for ``gateway/extensions.py``.
-    assert re.search(r"^\s*extensions\.py — ", architecture, re.MULTILINE)
+    assert re.search(r"^ouroboros/gateway/extensions\.py — ", architecture, re.MULTILINE)
     for route in ("toggle", "delete", "review"):
         assert f"| POST | `/api/skills/{{skill}}/{route}` |" in architecture
 
