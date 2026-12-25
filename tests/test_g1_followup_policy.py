@@ -405,7 +405,7 @@ def test_context_and_continue_expose_held_obligations_without_auto_release(world
     assert not view['one_shots'] and view['attention'][0]['id'] == registered['id']
     assert view['attention'][0]['status'] == 'consumed' and view['attention'][0]['hold_persisted']
     text = work_order_text(ORIGIN, 'owner_restart', {}, deadline_at=DEADLINE)
-    assert 'manage_schedules' in text and 'does not release their holds' in text and DEADLINE in text
+    assert 'manage_schedules' in text and 'cancels none and releases no hold' in text and DEADLINE in text
 
 
 def _assignment_world(world, monkeypatch, count=1):
