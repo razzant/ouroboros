@@ -105,9 +105,9 @@ def folds(room):
     return room.get("folds") or ([room["folded"]] if isinstance(room.get("folded"), dict) and room["folded"] else [])
 
 
-def fold_drawn(room):
-    """``[(line, reader bounds)]``: the newest fold's line, then one count line for the earlier folds with their reader
-    (each fold still tells exactly the rows its work read; only the drawing joins them)."""
+def _fold_lines(room):
+    """The newest fold's line, then one count line for the earlier folds with their reader (each fold still tells
+    exactly the rows its work read; only the drawing joins them)."""
     from ouroboros.memory_view_work import row_range
     held = folds(room)
     if not held:
@@ -120,19 +120,15 @@ def fold_drawn(room):
     if display != (first, last) or any(
             address.partition("@")[0] != "row:" + str(room["room_id"]) for address in (first, last)):
         span = f"memory_read(room_id='{room['room_id']}', rows=true, from='{first}', to='{last}')"
-    drawn = [(f"[{span}] «{newest['sentence']}»: {newest['count']} words read and folded", (first, last))]
+    drawn = [f"[{span}] «{newest['sentence']}»: {newest['count']} words read and folded"]
     if earlier:
         span = [fold.get("stored_rank") or fold.get("stream_span") or (n, n) for n, fold in enumerate(earlier)]
         low = earlier[min(range(len(earlier)), key=lambda n: span[n][0])]
         high = earlier[max(range(len(earlier)), key=lambda n: span[n][1])]
         lo, hi = (low.get("stored_bounds") or (low["from"],))[0], (high.get("stored_bounds") or (None, high["to"]))[1]
-        drawn.append((f"{len(earlier)} earlier folds of {sum(int(f['count']) for f in earlier)} words read and folded; "
-                      f"memory_read(room_id='{room['room_id']}', rows=true, from='{lo}', to='{hi}')", (lo, hi)))
+        drawn.append(f"{len(earlier)} earlier folds of {sum(int(f['count']) for f in earlier)} words read and folded; "
+                     f"memory_read(room_id='{room['room_id']}', rows=true, from='{lo}', to='{hi}')")
     return drawn
-
-
-def _fold_lines(room):
-    return [line for line, _bounds in fold_drawn(room)]
 
 
 def _fold_line(room):
@@ -200,7 +196,7 @@ def _kind(word):
 def _sources(group):
     from ouroboros.memory_view_work import row_range, word_reader_rank
     words, kinds, rooms, owners, ids = [], {}, {}, [], set()
-    replies, held = {}, {}  # a work's reply bounds per chat they were written in, and per room showing them
+    replies = {}  # a work's reply bounds per chat they were written in
     untold = 0
     overheard_rooms, overheard_words = 0, []
     for room in group["rooms"]:
@@ -214,12 +210,10 @@ def _sources(group):
             ids.add(ident)
             key = word.get("work_id") or word.get("task_id")
             if word.get("kind") == "ouroboros" and key and word.get("gist"):
-                chat = word["address"].partition("@")[0]  # a range per written chat, as the gist line shows it
-                rank = word_reader_rank(word)
-                for spans, span in ((replies, (key, chat)), (held, (key, chat, room["room_id"]))):
-                    first, last = spans.get(span, (word, word))
-                    spans[span] = (word if rank < word_reader_rank(first) else first,
-                                   word if rank > word_reader_rank(last) else last)
+                span = key, word["address"].partition("@")[0]  # a range per written chat, as the gist line shows it
+                rank, (first, last) = word_reader_rank(word), replies.get(span, (word, word))
+                replies[span] = (word if rank < word_reader_rank(first) else first,
+                                 word if rank > word_reader_rank(last) else last)
             if kind == "owner":
                 owners.append(word)
             elif kind == "untold":
@@ -228,16 +222,11 @@ def _sources(group):
         if room.get("overheard") and parts["unread"]:
             overheard_rooms += 1
             overheard_words.extend(parts["unread"])
-    ranges, readers = {}, {}
+    ranges = {}
     for (key, _chat), (first, last) in sorted(replies.items(), key=lambda item: item[1][0]["pos"]):
         ranges.setdefault(key, []).append(row_range(first["address"], last["address"]))
-    for (key, _chat, room_id), (first, last) in sorted(held.items(), key=lambda item: item[1][0]["pos"]):
-        readers.setdefault(key, []).append((room_id, first["address"], last["address"]))
     return {"words": words, "kinds": kinds, "rooms": rooms,
             "replies": {key: ", ".join(spans) for key, spans in ranges.items()},
-            # Each room's part of those replies, which that room's reader returns: membership, not the address's
-            # chat, decides where a row reads (a work moved from Main keeps ``row:1@…``; ``row_reader``).
-            "reply_rooms": readers,
             "overheard": (overheard_rooms, overheard_words),
             "owners": owners, "ids": ids, "gists": _gist_records(group), "untold": untold,
             "ordinary": not untold and all(
