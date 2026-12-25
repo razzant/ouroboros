@@ -796,6 +796,38 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
         tmp_path / "unreadable.md").read_text(encoding="utf-8")
 
 
+def test_the_plan_gives_a_machine_to_every_share_begun_and_runs_nothing(run_tests, monkeypatch, tmp_path, capsys):
+    """post-merge.yml's `window` job asks how many Windows machines share a selection: one is enough up to the size of a share."""
+    from ouroboros import test_selection
+
+    files = ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py")
+    (tmp_path / "tests").mkdir()
+    for path in (*files, "tests/conftest.py"):
+        (tmp_path / path).write_bytes(b"#" * 10)
+    asked = []
+    chosen = test_selection.TestSelection("full", "base", files, (), (), "policy", 3)
+    monkeypatch.setattr(run_tests, "REPO", tmp_path)
+    monkeypatch.setattr(test_selection, "select_tests", lambda _repo, **options: asked.append(options) or chosen)
+    monkeypatch.setattr(run_tests, "_defer_full", lambda selection: selection)
+    monkeypatch.setattr(run_tests, "_run", lambda *_args: pytest.fail("a plan runs nothing"))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+    for share, machines in ((30, []), (29, [1, 2]), (10, [1, 2, 3]), (9, [1, 2, 3, 4])):
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+        monkeypatch.setattr(run_tests, "MACHINE_BYTES", share)
+        assert run_tests.main(["--selected", "--base", "B", "--each-commit", "--defer-full", "--plan"]) == 0
+        assert (tmp_path / "outputs").read_text(encoding="utf-8").splitlines()[-2:] == [f"parts={machines}", f"machines={len(machines)}"]
+        said = "one machine is enough" if not machines else f"{len(machines)} machines share the parallel pass"
+        assert f"=== 3 modules, 0.0 MB of tests: {said}\n" in capsys.readouterr().out
+        assert (tmp_path / "summary").read_text(encoding="utf-8").endswith(f"3 modules, 0.0 MB of tests: {said}\n")
+    assert asked[0]["base"] == "B" and asked[0]["each_commit"] and asked[0]["whole_node"]
+    for wrong in (["--plan"], ["--part", "1/2"], ["--parts", "2"], ["--selected", "--plan", "--part", "1/2"],
+                  ["--selected", "--part", "3/2"], ["--selected", "--part", "0/2"], ["--selected", "--part", "2"],
+                  ["--selected", "--part", "1/2", "--parts", "2"], ["--whose", "--parts", "2"], ["--test-seconds", "9"]):
+        with pytest.raises(SystemExit) as refused:
+            run_tests.main(wrong)
+        assert refused.value.code == 2, wrong
+
+
 def test_a_bare_call_never_means_a_subset(run_tests, monkeypatch):
     monkeypatch.delenv("OUROBOROS_TEST_EVIDENCE_ROOT", raising=False)
     calls = []

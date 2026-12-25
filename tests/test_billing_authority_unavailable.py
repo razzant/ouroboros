@@ -338,7 +338,9 @@ def test_unreadable_authority_parks_the_same_thought_and_only_a_strict_reread_re
     first = messages[0]
     assert first["role"] == "user" and "keep this thought" in str(first["content"])  # the saved stack itself
     notice = messages[-1]["content"]
-    assert "which spending account to use" in notice and "explicit Resume" in notice and "not_a_money_rail" in notice
+    # A technical pause and a Resume somebody pressed; no word of a money limit, for this return moved none.
+    assert "technical pause (it could not read which spending account to use) after an explicit Resume" in notice
+    assert "planning threshold" not in notice and "rail:" not in notice
     assert budget_pause.budget_pause_row(tmp_path, "tech")["state"] == budget_pause.STATE_RESUMED
 
 

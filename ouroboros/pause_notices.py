@@ -33,7 +33,7 @@ COUNTERS_STAND = "Cumulative spend, rounds and elapsed execution time were NOT r
 EFFECTS_STAND = "What the calls above returned stands as recorded; none was run again, and repeating one may repeat its effects."
 TOOLS_ENDED = ("The earlier browser, task-session connections and task-local services ended or are out of reach: what they "
                "returned above tells what was, not what runs now.")
-FILES_MAY_DIFFER = "Files may have changed since."
+FILES_MAY_DIFFER = "Files may have changed since: what was read above tells what they held then."
 
 
 @contextmanager

@@ -1,6 +1,6 @@
 # 7. Configuration (ouroboros/config.py)
 
-All my settings, models by role, reviewers.
+All my settings: routes, models by role, reviewers, context mode, limits, paths. Each has one home and a default, shown here from `config.SETTINGS_DEFAULTS`.
 
 §7.1 covers where the settings are kept, how a setting gets its value, when a change takes effect and how it is saved, which key a call uses and what is special about single providers and my human's own servers.
 
@@ -122,7 +122,7 @@ One row for each key, with the default that ships in `ouroboros/settings_default
 | OUROBOROS_ENGINE_SCOPES | "[]" | Which roles may send their content to which engine on another computer, as my human allowed it: Main, Safety, Light, Vision, Consciousness and the Main chat's own model. It is checked before each upload. Of the roles only Main can name a model on such an engine; the others get there by following Main. The Main chat, a room and a single work can each choose a model there for themselves. Sessions need only the engine's trust, and a room or a single work keeps its own consent (CLIENT_CONTRACT §13). |
 | OUROBOROS_SUBAGENT_COMPUTERS | "{}" | On which computer a row of the helper catalog runs, be it an agent session or a model served by Claudexor: the id of the row and an engine's name or `local`. It stands apart so that older versions can still read the catalog. |
 | OUROBOROS_NEW_SESSIONS_COMPUTER | "" | Where a new session of a helper starts if neither the request nor its row says it; blank or `local` means this computer. Reviewers look only at their own row, never here. The same holds for the second check of Safety where an old row marked `rechecks_flags` still does it: if another computer is set for that row, the check is refused and nothing is sent. |
-| OUROBOROS_NETWORK_PASSWORD | "" | Password for everyone who does not come from this computer itself. Without it a server that listens on the network starts with a warning (DEPLOYMENT). While the settings cannot be read, what the server knew last holds: the same password, or an open door if there was none (§4). |
+| OUROBOROS_NETWORK_PASSWORD | "" | Password for everyone who does not come from this computer itself. Without it a server that listens on the network starts with a warning (DEPLOYMENT). While the settings cannot be read, a running server goes by what it read last, and one that has read nothing since its start lets nobody in from the network (§4). |
 | OUROBOROS_SERVER_HOST | 127.0.0.1 | Address the server listens on. `ouroboros server --host` and the environment come before the saved value. Settings accepts only this computer or `0.0.0.0`; one particular network address must come from the launch. It changes with a restart. `0.0.0.0` means every network, as in Docker (§8). |
 | OUROBOROS_CLI_START_TIMEOUT | 90 | Only from the environment: how long the command line of the installed app waits for the app that it opened |
 | OUROBOROS_TRUST_NONLOCAL_BIND_WITHOUT_PASSWORD | unset | `1` lets Settings save a network address without a password. Cyber Pro allows this anyway. |

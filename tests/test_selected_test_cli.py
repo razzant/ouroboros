@@ -564,7 +564,7 @@ def test_the_parts_are_planned_for_every_worker_the_run_may_get(tmp_path, monkey
     for name in ("OURO_TEST_WORKER_BUDGET", "OUROBOROS_PREFLIGHT_TEST_WORKERS"):
         monkeypatch.delenv(name, raising=False)
 
-    def plan(_files, admitted):  # nothing runs: only what the plan is made of
+    def plan(_files, admitted, _machines):  # nothing runs: only what the plan is made of
         raise KeyboardInterrupt(admitted.workers, admitted.room_bytes // 2**30)
 
     monkeypatch.setattr("ouroboros.preflight_inventory.parts", plan)
@@ -596,6 +596,108 @@ def test_only_failed_tests_let_the_other_parts_of_a_pass_run(tmp_path, monkeypat
     outcomes = json.loads((evidence / "selection.json").read_text(encoding="utf-8"))["outcomes"]
     assert outcomes == {"parallel": "failure", **dict.fromkeys(("parallel-2", "parallel-3"), "success" if goes_on else "skipped"),
                         "serial": "skipped"}
+
+
+def _machine(cli, monkeypatch, evidence, options, *, red=(), dead="", cut=""):
+    """One machine's selected run, whose passes only leave the records real ones would: its exit, the passes it started and its
+    selection.json. ``dead``: the module whose test takes its worker with it, which ends that pass; ``cut``: the one that is
+    running when the machine itself stops. The only test of ``test_a`` belongs to the serial pass."""
+    from ouroboros.test_parallelism import Admission, HostRuns
+    from tests.test_post_merge_check import _identified, _row, _whole
+
+    started, alone = [], "tests/test_a.py::test_alone"
+
+    def run(label, argv, _cwd, *_node):
+        started.append(label)
+        scope = plugin_scope(argv(Admission(4, HostRuns())), evidence / "probe")
+        tests = [alone] if label == "serial" else [f"{path}::test_it" for path in scope if path != "tests/test_a.py"]
+        broken = next((node for node in tests if node.split("::")[0] in (dead, cut) and label != "serial"), None)
+        done = tests[:tests.index(broken)] if broken else tests
+        code = int(bool(broken) or any(node.split("::")[0] in red for node in done)) if tests else 5
+        reports = [row for node in done for row in _whole(node, _row(node, "failed" if node.split("::")[0] in red else "passed"))]
+        raw = [node + "[made-at-collection]" for node in tests]
+        stopped = bool(broken) and broken.startswith(cut or "-")
+        rows = [{"event": "start"}, {"event": "evidence_session", "session": label}, {"event": "collection", "ids": raw},
+                *({"event": "report", "when": "teardown", "nodeid": node, "outcome": "passed"} for node in raw[:len(done)]),
+                *([] if stopped else [{"event": "finish", "exitcode": code}])]
+        (evidence / f"inventory-{label}.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n", encoding="utf-8")
+        if broken and not stopped:
+            reports.append(_row(broken, "failed", phase="crash"))
+        (evidence / label).mkdir(exist_ok=True)
+        journal = [{"event": "session", "session": label}, *({"event": "start", "nodeid": node} for node in (*done, *filter(None, [broken]))),
+                   *({"event": "report", **row} for row in reports), *({"event": "finish", "nodeid": node} for node in done)]
+        (evidence / label / "events.jsonl").write_text("\n".join(map(json.dumps, journal)) + "\n", encoding="utf-8")
+        if stopped:
+            raise KeyboardInterrupt
+        _identified(evidence / label, reports, platform="Windows", session=label, exit_code=code,
+                    **({"selected": tests} if label == "serial" else {"collected": len(tests)}))
+        return code
+
+    monkeypatch.setattr(cli, "_run", run)
+    try:
+        code = cli.main(["--selected", "--keep-going", "--evidence-dir", str(evidence), *options])
+    except KeyboardInterrupt:
+        code = None
+    return code, started, json.loads((evidence / "selection.json").read_text(encoding="utf-8"))
+
+
+def test_machines_share_the_xdist_pass_and_the_leg_runs_what_none_of_them_finished(tmp_path, monkeypatch):
+    """post-merge.yml's `windows-part` machines and the Windows leg after them (#6252): every module runs to its end once, what a
+    pass that broke off saw stays red, and the check measures the range as if one machine had run it all."""
+    from scripts import post_merge_check as pmc
+    from tests.test_post_merge_check import HEAD, _identified, _whole
+
+    files = tuple(f"tests/test_{name}.py" for name in "abcdefg")
+    cli = _cli_over(monkeypatch, *files)
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {files[0]: "its test is the serial pass's"})
+    parts = tmp_path / "parts"
+
+    def machine(number, attempt=1, **how):
+        return _machine(cli, monkeypatch, parts / f"post-merge-part-{number}-77-{attempt}", ["--part", f"{number}/3"], **how)
+
+    # Each runs every third pass, and one pass that breaks off does not end the others; no Node lane, no serial pass.
+    code, started, row = machine(1, cut="tests/test_g.py")
+    assert (code, started) == (None, ["parallel", "parallel-4", "parallel-7"]) and "node" not in row
+    assert row["outcomes"] == {"parallel": "success", "parallel-4": "success", "parallel-7": "skipped"} and row["part"] == [1, 3]
+    assert "made-at-collection" not in json.dumps(row)  # a raw id may hold what no public artifact shows
+    assert machine(2, red={"tests/test_e.py"})[:2] == (1, ["parallel-2", "parallel-5"])
+    assert machine(3, dead="tests/test_c.py")[:2] == (1, ["parallel-3", "parallel-6"])
+
+    leg, options = tmp_path / "leg", ["--parts", "3", "--parts-from", str(parts)]
+    code, started, row = _machine(cli, monkeypatch, leg, options)
+    assert (code, started) == (1, ["parallel-3", "parallel-7", "serial"])  # the red of another machine is this run's too
+    assert row["outcomes"] == {**dict.fromkeys(("parallel", *(f"parallel-{n}" for n in range(2, 8)), "serial"), "success"),
+                               "parallel-5": "failure"}
+    assert sorted(node.split("::")[0] for inventory in row["inventory"].values() for node in inventory["executed"]) == sorted(files)
+    assert {label: why for label, why in row["shared"].items() if why} == {
+        "parallel-3": "on its machine: inventory: expected and executed test ids differ (missing or duplicate execution)",
+        "parallel-7": "on its machine: did not finish"}
+
+    retried = lambda ids, directory: _identified(directory, [r for node in ids for r in _whole(node)], selected=ids)  # noqa: E731
+    record = pmc.classify(leg, run=retried, node=lambda: 0)
+    assert record["problems"] == [] and record["selection_executed"]
+    assert [(red["id"], red["why"], red["retry"]) for red in record["failed"]] == [  # no second run excuses a worker's crash
+        ("tests/test_c.py::test_it", "its worker crashed on the machine that began this pass", "passed")]
+    assert [red["id"] for red in record["flaky"]] == ["tests/test_e.py::test_it"]  # and not the one that ran when its machine stopped
+    wanted = [f"{path}::test_it" for path in files[1:]]
+    settled = pmc.same_run_verdicts(leg, wanted, head=HEAD, system="windows", run_id="77", attempt="1")
+    assert settled == {node: "kept" if node[11] in "ce" else "passed" for node in wanted}
+    (leg / "base.json").write_text(json.dumps({"base": "base", "head": HEAD}), encoding="utf-8")
+    (leg / "classification.json").write_text(json.dumps(record), encoding="utf-8")
+    text = pmc.render_summary(leg, system="windows", debt=[])[0]
+    assert "The parallel pass was shared by 3 machines in 7 parts" in text and "Left to this machine: parallel-3 (on its machine: " in text
+
+    # A later attempt of a machine answers first and an earlier one for what it lacks; one over another selection not at all.
+    machine(1, attempt=2, cut="tests/test_d.py"), machine(3, attempt=2)
+    assert _machine(cli, monkeypatch, tmp_path / "again", options)[1] == ["parallel-7", "serial"]
+    assert machine(1, attempt=3)[0] == 0  # the floor's test belongs to the serial pass, which is the leg's: no red of this machine
+    monkeypatch.setattr(test_selection, "select_tests", lambda *_args, **_kwargs: test_selection.TestSelection(
+        "selected", "base", files[:-1], (), (), "policy", len(files)))
+    code, started, row = _machine(cli, monkeypatch, tmp_path / "other", options)
+    assert (code, len(started), row["cut"]) == (0, len(files), {}) and set(row["shared"].values()) == {"no record of it came from another machine"}
+    # Nothing arrived, and nothing was shared: the leg runs all of it, as the check of a small window does.
+    assert _machine(cli, monkeypatch, tmp_path / "alone", ["--parts", "3", "--parts-from", str(tmp_path / "none")])[0] == 0
+    assert _machine(cli, monkeypatch, tmp_path / "small", ["--parts", "0", "--parts-from", str(parts)])[1] == ["parallel", "serial"]
 
 
 def test_the_post_merge_check_owes_every_part_of_the_xdist_pass(tmp_path):

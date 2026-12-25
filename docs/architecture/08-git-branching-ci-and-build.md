@@ -1,6 +1,6 @@
 # 8. Git Branching, CI, and Build
 
-I look here for my branch and its copies, the feeds of my updates, what each check on GitHub may be trusted with, and how a release is built and proved for the desktop and for Android's pair of files. Before I change CI, packaging or a version I read this and [DEVELOPMENT §14](../development/14-build-and-ci.md).
+I look here for my branch and its copies, the feeds of my updates, the locked versions of my libraries, what each check on GitHub may be trusted with, and how a release is built and proved for desktop and Android. Before I change any of these I read this and [DEVELOPMENT §14](../development/14-build-and-ci.md).
 
 To run tests of my change on other systems before its merge I dispatch `change-check.yml` on its branch and never write a workflow for it ([DEVELOPMENT §14](../development/14-build-and-ci.md#checking-a-change-before-its-merge)).
 
@@ -97,6 +97,8 @@ None of these checks sees a stranger's pull request together with a key: whateve
 
 **After a merge** `post-merge.yml` tests what was pushed to `ouroboros`, several pushes together if they come close. Linux with WAL and Windows with PERSIST each run the tests the merged changes touch and repeat a red one once, but a test whose process crashed stays FAILED. Linux also runs ruff for undefined names, the check of size against the base, and for up to eight minutes the check of scaling (`tests/test_cost_contract.py`), which fails when an idle server or a common operation does more work because the history is thirty times longer (a hundred times on request).
 
+GitHub's Windows machines differ almost fourfold in speed, and a selection that one of them cannot finish holds the base for every later check. So a selection too wide for the slowest of them is shared (`run_tests.py --plan` counts the machines by the size of its test files): each `windows-part` job runs its share in a few short passes and decides nothing, and the Windows job then takes over the passes that came to their own end, runs the others and everything else itself, and reports for all of them. One test may take 15 minutes there, elsewhere five, because on Windows a test at its limit ends its whole pass. A failure or a crash of a test in a pass that broke off still counts. What the helpers finished stands for this run and, for two weeks, for a repeat of its failed jobs, not for the next check, and the Windows job waits until the last of them has had its machine.
+
 Its report keeps apart failures it can compare with the base and blame on a change, parts it could not measure, and failures of cost that are known and expected. When `tests/test_repo_health_smoke.py` differs between the two versions, it and the tests that use it are not compared.
 
 Each system has its own issues with the label `post-merge-red`: one for each merge that broke something, one for failures already red at the base and one for those of unknown origin. Each failure is a row there. The issue links the pull request that broke the test when it is known; the pull request gets a comment only if the issue could not be written. A row leaves in one of three cases:
@@ -146,7 +148,7 @@ Facts about the project for others are in `CODE_OF_CONDUCT.md`, `CITATION.cff`, 
 | `safe_test.py` | runs a command away from the real data and ends its whole process tree; uses only the standard library |
 | `run_tests.py`, `ci_shard_plan.py`, `ci_retry.py` | run the tests, divide them into parts, repeat red ones |
 | `post_merge_check.py`, `post_merge_bisect.py`, `post_merge_window.py`, `post_merge_routing.py` | the check after a merge; its search for the merge that caused a failure, its record of the range and attempt measured, its issues |
-| `browser_select.py`, `browser_ci_scope.py` | name the browser tests that a change touches; tell whether it touches only documents, though today every caller asks for the whole set |
+| `browser_select.py` | names the browser tests that a change touches |
 | `ci_browser_install.py` | installs browsers within a time limit for `ui-browser.yml`, `ui-browser-push.yml`, `change-check.yml`, `docker-ui-smoke` and `e2e-live` |
 | `run_external_review.py`, `contributor_review_evidence.py`, `contributor_session_evidence.py` | ask for a review of the staged change, or with `--contributor` of a branch; build its packet and judgment, and the receipts of its sessions |
 | `run_plan_review.py` | asks the council of `plan_task` about a plan in a data folder of its own |

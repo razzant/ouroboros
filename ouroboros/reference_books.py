@@ -378,13 +378,24 @@ def _under_folders(entries: Iterable[tuple[str, str]]) -> list[str]:
     return rows
 
 
+def _title_beyond_name(chapter: MarkdownSource) -> str:
+    """What a chapter's title adds to its file's own name: nothing, the list after its first ``, `` or ``: ``, or all of it."""
+    title = chapter.headings[0].title
+    name = posixpath.splitext(posixpath.basename(chapter.source_path))[0].lstrip("0123456789-").replace("-", " ")
+    for mark in (", ", ": "):
+        opening, _, rest = title.partition(mark)
+        if opening.lower().replace("&", "and") == name:
+            return rest
+    return title
+
+
 def body_map(architecture: ReferenceBook, development: ReferenceBook | None = None, *,
              readable: bool = True) -> tuple[BookView, str]:
     """The resident Body Map and its parts-and-addresses form (BIBLE P1), both rendered from the book sources.
 
     The Map is the Architecture entrypoint's authored introduction, each chapter's title, physical path and
-    authored opening, the Reference Atlas and the Development chapters by name and title under their folder
-    (``_under_folders``), since the title is all this list tells of a chapter. It carries no line
+    authored opening, the Reference Atlas and the Development chapters by name under their folder
+    (``_under_folders``), each with what its title says beyond the name (``_title_beyond_name``). It carries no line
     number, count or release version, so an edit inside a chapter's body or a release leaves its bytes alone;
     the file on disk keeps its version header (``release_sync``). The second value is what stands when a
     physical window cannot hold the Map: every chapter of both books by title and every Atlas address, each
@@ -401,13 +412,13 @@ def body_map(architecture: ReferenceBook, development: ReferenceBook | None = No
     chapters = [chapter for book in (architecture, development) if book is not None and not book.legacy
                 for chapter in book.chapters]
     handbook = [] if development is None or development.legacy else _under_folders(
-        (chapter.source_path, chapter.headings[0].title) for chapter in development.chapters)
+        (chapter.source_path, _title_beyond_name(chapter)) for chapter in development.chapters)
     atlas = _atlas_rows(entry)
     rows = ["## Body map", entry.text_at(_preamble(entry)).strip(), BODY_MAP_READER if readable else BODY_MAP_NO_READER]
     refs = [_ref(architecture, entry, _preamble(entry))]
     for chapter in architecture.chapters:
         opening = _preamble(chapter)
-        rows.append(f"### {chapter.headings[0].title}\nSource: `{chapter.source_path}`\n{chapter.text_at(opening).strip()}")
+        rows.append(f"### {chapter.headings[0].title}\n`{chapter.source_path}`\n{chapter.text_at(opening).strip()}")
         refs.extend((_ref(architecture, chapter, chapter.headings[0].span), _ref(architecture, chapter, opening)))
     if atlas:
         rows.append(f"### {BODY_MAP_ATLAS}\n" + "\n".join(text for text, _paths in atlas))
