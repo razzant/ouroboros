@@ -1,7 +1,7 @@
 """Minimal auth gate for non-localhost browser/server access.
 
-The gate holds a password only as its digest, the one a session is signed over, and keeps the last answer it heard in
-``state/network_password.digest``. Settings that cannot be read are no answer, so that last one stays in force.
+The gate holds a password only as its digest, the one a session is signed over. Settings that cannot be read are no
+answer: the last one this server heard stays in force, and before it heard any it lets nobody in from the network.
 
 The gate runs on the ASGI loop for every HTTP and WebSocket scope, so nothing it does there waits for the disk: a
 password in the environment needs no read at all, a settings read, the first read or creation of the session key
@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import concurrent.futures
-import contextlib
 import functools
 import hashlib
 import hmac
@@ -43,7 +42,6 @@ from ouroboros.browser_boundary import CROSS_ORIGIN_CODE, browser_request_refuse
 from ouroboros.secret_masking import strip_masked_secrets
 from ouroboros.settings_integrity import NETWORK_PASSWORD_KEY, read_settings_json_strict
 from ouroboros.standalone_page import themed_page
-from ouroboros.utils import write_owner_only_bytes
 
 if TYPE_CHECKING:
     from ouroboros.server_web import ServedUI
@@ -81,59 +79,23 @@ def password_digest(password: str) -> str:
     return hashlib.sha256(f"ouroboros-auth\0{password}".encode("utf-8", "surrogatepass")).hexdigest() if password else ""
 
 
-def _answer_path() -> pathlib.Path:
-    from ouroboros import config as _cfg
-
-    return pathlib.Path(_cfg.DATA_DIR) / "state" / "network_password.digest"
-
-
-def _kept_answer() -> str | None:
-    """The answer the gate last kept: a digest, ``""`` for no password, None where it cannot say. Before any was kept
-    the session key is the only trace of an earlier version: it made one for a sign-in form that was sent, or for a
-    browser that brought an old session, and none for a password only programs send."""
-    path = _answer_path()
-    try:
-        text = path.read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        return None if path.with_name("auth_secret.key").exists() else ""
-    except (OSError, ValueError):
-        return None
-    return "" if text == "none" else text if re.fullmatch(r"[0-9a-f]{64}", text) else None
-
-
-def _keep_answer(digest: str) -> None:
-    """``none`` is written too: what is not said here, the session key would say for it, and it may appear later."""
-    path = _answer_path()
-    try:
-        if not path.exists() or _kept_answer() != digest:
-            write_owner_only_bytes(path, f"{digest or 'none'}\n".encode())
-    except OSError:
-        log.warning("The network sign-in could not keep its last answer in %s", path, exc_info=True)
-
-
-def password_in_force(heard: str | None = None, *, keep: bool = True,
-                      inferred: bool = False) -> tuple[str | None, Exception | None]:
+def password_in_force(heard: str | None = None) -> tuple[str | None, Exception | None]:
     """The digest a visitor from the network must prove, ``""`` where there is no password, None where nothing says; and
-    the failure where the settings were not read for it. An answer that was read is kept where it is not the one
-    ``heard``, or where that one was ``inferred`` while the settings could not be read.
-
-    While the settings cannot be read the last answer decides, the one this server ``heard`` or an earlier one kept:
-    who is signed in stays in, the same password signs in, an install that had none keeps its open door. None is the
-    first start of this version where a password was in use."""
+    the failure where the settings were not read for it. While they cannot be read, what this server last ``heard``
+    decides: who is signed in stays in, the same password signs in, an install that had none keeps its open door. A
+    server that has read nothing since its start says None, and its door is closed to the network."""
     try:
-        digest = password_digest(get_configured_network_password())
+        return password_digest(get_configured_network_password()), None
     except Exception as exc:
-        return (_kept_answer() if heard is None else heard), exc
-    if keep and (inferred or digest != heard):
-        _keep_answer(digest)
-    return digest, None
+        return heard, exc
 
 
 def _say_unread(failure: Exception) -> None:
-    log.warning("The settings could not be read: sign-in from the network goes by what was known before", exc_info=failure)
+    log.warning("The settings could not be read: sign-in from the network goes by what this server read before, and is "
+                "closed where it read nothing yet", exc_info=failure)
 
 
-# Said on the sign-in page and at the start of a server that knows of a password and not which.
+# Said on the sign-in page and at the start of a server that does not know whether there is a password.
 SIGN_IN_CLOSED = ("Ouroboros could not read its settings, so nobody can sign in from the network. Repair or restore "
                   "settings.json in its data folder, or start Ouroboros with OUROBOROS_NETWORK_PASSWORD set.")
 
@@ -253,20 +215,17 @@ def validate_network_auth_configuration(bind_host: str) -> str | None:
 
 
 def get_network_auth_startup_warning(bind_host: str, *, shown: bool = False) -> str | None:
-    """Asked at every start, so the answer is kept before anybody visits. ``shown``: Settings only shows it again."""
+    """The line of a start, ``shown`` again in Settings: there an unread document says nothing of the door, whose
+    running gate may have heard an answer."""
     if is_loopback_host(bind_host):
         return None
-    digest, unread = password_in_force(keep=not shown)
-    if unread is not None and not shown:
-        _say_unread(unread)
-    if digest:
-        return None
-    if digest is None:
-        return SIGN_IN_CLOSED
+    digest, unread = password_in_force()
     if unread is not None:
-        return ("Ouroboros could not read its settings and has no record of a network password, so anybody who can reach "
-                "this server can open it without one until the settings are read.")
-    return (
+        if shown:
+            return None
+        _say_unread(unread)
+        return SIGN_IN_CLOSED
+    return None if digest else (
         "Server is binding to a non-loopback host without OUROBOROS_NETWORK_PASSWORD. "
         "Access will stay open to the network until a password is configured."
     )
@@ -779,7 +738,7 @@ class NetworkAuthGate:
         clears it meanwhile cannot send a settings read onto the loop). Otherwise the settings document is read on
         the gate's reader thread while the loop goes on serving. One resolution at a time takes effect, in arrival
         order, under the serving loop's lock and together with the epoch it implies: an older read never lands
-        after a newer one, so the lease epoch never goes back. The reader keeps a changed answer in the same order."""
+        after a newer one, so the lease epoch never goes back."""
         loop = asyncio.get_running_loop()
         lock = self._order.get(loop)
         if lock is None:
@@ -788,11 +747,8 @@ class NetworkAuthGate:
             env = os.environ.get(NETWORK_PASSWORD_KEY, "").strip()
             if env:
                 digest, unread = password_digest(env), None
-                if digest != self._answer:
-                    with contextlib.suppress(RuntimeError):  # no thread can start: the next change is kept instead
-                        _READER.submit(functools.partial(_keep_answer, digest))
             else:
-                digest, unread = await _off_loop(functools.partial(password_in_force, self._answer, inferred=self._unread is not None))
+                digest, unread = await _off_loop(functools.partial(password_in_force, self._answer))
                 if unread is not None and self._unread is None:
                     _say_unread(unread)
             self._answer, self._unread = digest, unread

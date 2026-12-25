@@ -177,7 +177,7 @@ ouroboros/server_restart.py — carries out a restart: mine waits for running ta
 ouroboros/recovery_turn_facts.py — writes the message of my one recovery turn after a server fault (§9 "Shutdown doors")
 ouroboros/server_runtime.py — decides whether a provider can serve and the models used by default; sends the socket heartbeat (§2 "Provider defaulting", §7 "The model of a role that nobody chose")
 ouroboros/server_web.py — chooses the interface served at `/`: the builtin one, the folder in `OUROBOROS_UI_DIR` or none (`ServedUI`, DEPLOYMENT)
-ouroboros/server_auth.py — asks everyone from another computer for `OUROBOROS_NETWORK_PASSWORD`, if one is set (`state/network_password.digest`), and linked installations for their key (§4)
+ouroboros/server_auth.py — asks everyone from another computer for `OUROBOROS_NETWORK_PASSWORD`, if one is set, and linked installations for their key (§4)
 ouroboros/browser_boundary.py — refuses requests that a page of another site makes through my human's browser (§4)
 ouroboros/peer_door.py — opens listeners for linked Ouroboros installations, which answer only letters and invitations (§12.1 "Linked Ouroboros")
 ouroboros/starlette_backport.py — gives Starlette 1.6.0, kept for Python 3.10, two security fixes of later versions (DEPLOYMENT)

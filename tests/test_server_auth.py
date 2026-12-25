@@ -515,7 +515,6 @@ class _Install:
         gate = server_auth.NetworkAuthGate(Starlette(routes=[Route("/api/secret", endpoint=_ok)]))
         with TestClient(gate, client=peer) as client:
             yield client
-        server_auth._READER.submit(lambda: None).result(timeout=5)  # what no scope waits for has landed
 
 
 @pytest.fixture()
@@ -556,61 +555,43 @@ def _left(install):
 
 
 @pytest.mark.parametrize("spoil", [_damage, _put_a_folder_there, _refuse_to_open_it, _move_to_a_volume_that_is_away])
-def test_settings_that_cannot_be_read_leave_the_door_as_it_was(install, spoil):
-    """The next start cannot read the settings: that is not an install without a password. The same password signs in,
-    whoever was signed in stays (Panic is theirs), a stranger is refused, this computer stays open."""
+def test_settings_that_cannot_be_read_let_nobody_new_in(install, spoil):
+    """Settings that cannot be read are not an install without a password. A running server goes by the answer it heard:
+    whoever is signed in stays (Panic is theirs), the same password signs in. The next start has heard none: nobody
+    enters from the network, this computer stays in, and the file is left as it is."""
     install.save("secret")
     with install.start() as visitor:
         assert _ask(visitor) == 401
         assert visitor.post("/auth/login", json={"password": "secret"}).status_code == 200
         session = f"{server_auth.AUTH_COOKIE_NAME}={visitor.cookies[server_auth.AUTH_COOKIE_NAME]}"
-    spoil(install)
-    left = _left(install)
+        spoil(install)
+        left = _left(install)
+        visitor.cookies.clear()
+        tries = ({"cookie": session}, {"x_ouroboros_password": "secret"}, {"x_ouroboros_password": "wrong"}, {})
+        assert [_ask(visitor, **with_it) for with_it in tries] == [200, 200, 401, 401]
     with install.start() as visitor:
-        assert _ask(visitor) == 401, "the door opened to the network"
-        assert (_ask(visitor, x_ouroboros_password="wrong"), _ask(visitor, cookie=session)) == (401, 200)
-        assert visitor.post("/auth/login", json={"password": "secret"}).status_code == 200
+        assert [_ask(visitor, **with_it) for with_it in tries] == [401] * 4, "the door opened to the network"
     with install.start(THIS_COMPUTER) as local:
         assert _ask(local) == 200
     assert _left(install) == left, "the file was touched"
 
 
-@pytest.mark.parametrize("spoil", [_damage, _put_a_folder_there, _refuse_to_open_it, _move_to_a_volume_that_is_away])
-def test_an_install_without_a_password_keeps_its_door_while_its_settings_cannot_be_read(install, spoil):
-    install.save("")
-    with install.start() as visitor:
-        assert _ask(visitor) == 200
-    # A browser that brings a session of an earlier install here makes this one mint a session key of its own.
-    (install.root / "state" / "auth_secret.key").write_text("01" * 32 + "\n", encoding="utf-8")
-    spoil(install)
-    with install.start() as visitor:
-        assert _ask(visitor) == 200
-
-
-def test_no_password_read_after_a_start_that_could_only_guess_it_is_remembered(install):
-    """Nothing was known and the settings did not read: open, as it was. Once they read, "no password" is an answer, and a
-    session key that appears later does not close the only door of an install that never had one."""
+def test_the_door_is_right_again_as_soon_as_the_settings_are_read(install):
+    """An install without a password: closed at a start that could not read that, open once it is read and as long as
+    this server runs, whatever becomes of the file then."""
     install.settings.write_text("{", encoding="utf-8")
     with install.start() as visitor:
-        assert _ask(visitor) == 200
+        assert _ask(visitor) == 401
         install.save("")
         assert _ask(visitor) == 200
-    (install.root / "state" / "auth_secret.key").write_text("01" * 32 + "\n", encoding="utf-8")
-    _damage(install)
-    with install.start() as visitor:
+        _damage(install)
         assert _ask(visitor) == 200
-
-
-def test_a_start_keeps_the_answer_before_anybody_visits(install):
-    """A server nobody opened between two starts: its password must not be forgotten with the settings. The Settings
-    page shows the same line and keeps nothing: it could land after a newer answer."""
-    install.save("secret")
-    assert server_auth.get_network_auth_startup_warning("0.0.0.0", shown=True) is None
-    assert not (install.root / "state" / "network_password.digest").exists()
-    assert server_auth.get_network_auth_startup_warning("0.0.0.0") is None
-    _damage(install)
-    with install.start() as visitor:
-        assert (_ask(visitor), _ask(visitor, x_ouroboros_password="secret")) == (401, 200)
+        install.save("first")
+        assert [_ask(visitor), _ask(visitor, x_ouroboros_password="first")] == [401, 200]
+        install.save("second")
+        assert _ask(visitor, x_ouroboros_password="second") == 200
+        _damage(install)
+        assert [_ask(visitor, x_ouroboros_password=word) for word in ("first", "second")] == [401, 200]
 
 
 def test_a_start_over_unread_settings_says_so_and_never_that_no_password_is_configured(install, caplog):
@@ -619,11 +600,11 @@ def test_a_start_over_unread_settings_says_so_and_never_that_no_password_is_conf
     assert "without OUROBOROS_NETWORK_PASSWORD" in server_auth.get_network_auth_startup_warning("0.0.0.0")
     assert not said(), "a healthy start has nothing to say about reading"
     _damage(install)
-    line = server_auth.get_network_auth_startup_warning("0.0.0.0")
-    assert "could not read its settings" in line and "without OUROBOROS_NETWORK_PASSWORD" not in line
-    assert len(said()) == 1 and server_auth.get_network_auth_startup_warning("0.0.0.0", shown=True) == line
+    assert server_auth.get_network_auth_startup_warning("0.0.0.0") == server_auth.SIGN_IN_CLOSED
+    # The Settings page of a running server claims nothing of its door: the gate may have heard an answer before.
+    assert len(said()) == 1 and server_auth.get_network_auth_startup_warning("0.0.0.0", shown=True) is None
     with install.start() as visitor:
-        assert [_ask(visitor) for _ in range(3)] == [200] * 3
+        assert [_ask(visitor) for _ in range(3)] == [401] * 3
     assert len(said()) == 2, "once when it begins, not at every request"
 
 
@@ -631,8 +612,6 @@ def test_the_closed_page_is_the_builtin_one_whatever_interface_is_chosen(install
     """A chosen interface's own sign-in page knows nothing of it: it would ask for a password nothing can check."""
     from ouroboros.server_web import resolve_web_dir
 
-    (install.root / "state").mkdir(exist_ok=True)
-    (install.root / "state" / "auth_secret.key").write_text("01" * 32 + "\n", encoding="utf-8")
     install.settings.write_text("{", encoding="utf-8")
     own = SimpleNamespace(custom_page=lambda _name: "<p>my own sign-in</p>", appearance_meta=lambda _headers: "",
                           builtin_dir=resolve_web_dir(pathlib.Path(server_auth.__file__).resolve().parents[1]))
@@ -645,27 +624,10 @@ def test_the_closed_page_is_the_builtin_one_whatever_interface_is_chosen(install
         assert "my own sign-in" in visitor.get("/auth/login", headers={"accept": "text/html"}).text
 
 
-def test_a_running_server_goes_by_what_it_heard_not_by_an_older_kept_answer(install, monkeypatch):
-    install.save("first")
-    with install.start() as visitor:
-        assert _ask(visitor, x_ouroboros_password="first") == 200
-        server_auth._READER.submit(lambda: None).result(timeout=5)
-        monkeypatch.setattr(server_auth, "write_owner_only_bytes",
-                            lambda *_: (_ for _ in ()).throw(OSError("the disk is full")))
-        install.save("second")
-        assert _ask(visitor, x_ouroboros_password="second") == 200
-        _damage(install)
-        assert [_ask(visitor, x_ouroboros_password=word) for word in ("first", "second")] == [401, 200]
-
-
-def test_the_first_start_of_this_version_over_unread_settings_goes_by_what_the_earlier_one_left(install, monkeypatch):
-    """No answer was kept yet. The session key is the only trace of the earlier version, which made one where the sign-in
-    form was sent: there the door closes and says how to open it, elsewhere an install keeps the only door it has."""
+def test_a_closed_door_says_how_to_open_it(install, monkeypatch):
+    """The page, the form's address, a program and the start's line give one reason; a password from the environment or a
+    repaired file opens the door."""
     install.settings.write_text("{", encoding="utf-8")
-    with install.start() as visitor:
-        assert _ask(visitor) == 200
-    (install.root / "state").mkdir(exist_ok=True)
-    (install.root / "state" / "auth_secret.key").write_text("01" * 32 + "\n", encoding="utf-8")
     with install.start() as visitor:
         page = visitor.get("/api/secret", headers={"accept": "text/html"})
         tries = [visitor.post("/auth/login", json={"password": word}) for word in ("", "secret")]
