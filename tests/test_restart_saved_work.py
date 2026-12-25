@@ -733,6 +733,53 @@ def test_a_panic_after_an_acknowledged_restart_returns_nothing_by_itself(tmp_pat
     assert budget_hold_fact(rows["queued"]) is not None, "the queue waits for Resume too"
 
 
+@pytest.mark.parametrize("behavior", ["once", "persistent", "damaged", "stop"])
+def test_a_start_asks_again_before_it_gives_up_the_work_a_crash_interrupted(tmp_path, monkeypatch, behavior):
+    """One refused look at the record of answers cancelled hours of saved work. A start asks again, for half a minute
+    in all; a damaged record is no passing failure, and a stop meanwhile decides nothing."""
+    from types import SimpleNamespace
+
+    from ouroboros.cancel_intents import has_active_intent
+    from ouroboros.utils import JsonDamaged
+    from supervisor import queue_snapshot, restart_returns, terminal_delivery
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    _working_run(tmp_path, workers, "saved-root")
+    queue.persist_queue_snapshot(reason="main_loop")
+    before = queue.QUEUE_SNAPSHOT_PATH.read_bytes()
+    workers.RUNNING.clear()
+    clock, waits, refused, real = [1000.0], [], [], terminal_delivery._read_registry
+    monkeypatch.setattr(restart_returns, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def read_registry(root):
+        if behavior != "once" or not refused:
+            refused.append(behavior)
+            raise JsonDamaged("cut") if behavior == "damaged" else PermissionError(13, "refused just now")
+        return real(root)
+
+    def stopped():
+        return behavior == "stop" and "unreadable" in waits
+
+    def waiting(code, _detail):
+        waits.append(code)
+        clock[0] += 8 if code == "unreadable" else 0
+        return not stopped()
+
+    monkeypatch.setattr(terminal_delivery, "_read_registry", read_registry)
+    restored = queue.restore_pending_from_snapshot(waiting=waiting, terminalized=(terminalized := []), stop_requested=stopped)
+    assert waits == ["read"] + ["unreadable"] * {"once": 1, "persistent": 4, "damaged": 0, "stop": 1}[behavior]
+    given_up = behavior in ("persistent", "damaged")
+    assert terminalized == (["saved-root"] if given_up else [])
+    assert has_active_intent(tmp_path, "saved-root", strict=True) is given_up
+    if behavior == "once":
+        [saved] = workers.PENDING
+        assert saved["_working_recovery"]["source_task_id"] == "saved-root"
+        assert budget_hold_fact(saved)["reason"] == HOLD_SAVED_WORK
+    elif behavior == "stop":
+        assert restored is None and queue.QUEUE_SNAPSHOT_PATH.read_bytes() == before
+        assert queue_snapshot.saved_queue_undecided()
+
+
 def test_a_crash_with_no_teardown_still_recovers_from_the_last_snapshot(tmp_path, monkeypatch):
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     _working_run(tmp_path, workers, "saved-root")

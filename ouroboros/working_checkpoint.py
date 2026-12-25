@@ -464,11 +464,13 @@ def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) ->
     A legacy delivered id proves no exact answer bytes, but still prevents a
     second generation. An unreadable registry also cannot authorize a replay.
     """
-    from supervisor.terminal_delivery import terminal_answer_receipts
+    from ouroboros.utils import JsonDamaged
+    from supervisor.terminal_delivery import _read_registry, terminal_answer_receipts
 
-    receipts = terminal_answer_receipts(root, task_id)
+    document = _read_registry(root) if strict else None  # its own failure says whether asking again can help
+    receipts = terminal_answer_receipts(root, task_id, registry=(lambda: document) if strict else None)
     if strict and receipts.get("registry") == "unreadable":
-        raise OSError("the terminal delivery registry cannot answer now")
+        raise JsonDamaged("the terminal delivery registry holds rows nobody can use")
     return (receipts.get("state") in {"delivered", "owed", "exhausted"}
             or bool(receipts.get("unverified_delivery_ids")) or receipts.get("registry") == "unreadable")
 

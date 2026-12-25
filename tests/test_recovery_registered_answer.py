@@ -18,7 +18,7 @@ import pytest
 
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import terminal_delivery as td
-from tests._cancel_intents_shared import local_answer_host
+from tests._cancel_intents_shared import _CaptureQueue, local_answer_host
 from tests._cancel_intents_shared import qenv as _qenv
 
 # The fixture is requested by name as a test parameter, so it is re-bound through a
@@ -238,6 +238,47 @@ def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qen
     stored = load_task_result(qenv.drive, tid)
     assert (stored["status"], stored["finalization_recovery"]["answer"]) == (
         "failed", "unreadable" if refused == "every read" else "owed")
+
+
+@pytest.mark.parametrize("refused", [1, 2, "every"])
+def test_a_restarts_stop_finds_the_answer_a_direct_turn_owes_by_one_read_asked_again(qenv, monkeypatch, refused):
+    """The turn had spoken and only its result was not saved. One refused look wrote "stopped" beside the answer owed;
+    a refused second look put a notice in the words' place."""
+    from ouroboros import cancel_intents, terminal_outbox
+    from supervisor import cancel_publication
+
+    tid = "spoke-before-the-stop"
+    write_task_result(qenv.drive, tid, "running", task_attempt=1, execution_owner={"kind": "direct"}, chat_id=1, result="draft")
+    evt = _register(qenv.drive, tid, "owed")
+    cancel_intents.request_cancel(qenv.drive, tid, reason="server_shutdown", source="snapshot_restore")
+    bus = _CaptureQueue()
+    monkeypatch.setattr(qenv.workers, "get_event_q", lambda **_kw: bus)
+    monkeypatch.setattr(qenv.workers, "DRIVE_ROOT", qenv.drive)
+    looks, real = [], terminal_outbox._read_registry
+
+    def read_registry(root):
+        looks.append(root)
+        if refused in (len(looks), "every"):
+            raise PermissionError(13, "refused just now")
+        return real(root)
+
+    with monkeypatch.context() as patch:
+        for owner in (terminal_outbox, td):
+            patch.setattr(owner, "_read_registry", read_registry)
+        first = qenv.tl.cancel_task_custody(tid)
+        if refused != 2:
+            assert first == qenv.q.CANCEL_FAILED and load_task_result(qenv.drive, tid)["status"] == "running"
+            assert cancel_intents.active_intent(qenv.drive, tid), "the Stop waits for its next look"
+            if refused == "every":  # and not for ever
+                cancel_publication._OUTBOX_WAITS[tid]["_outbox_retry_until"] = 0.0
+            qenv.tl.cancel_task_custody(tid)
+    stored = load_task_result(qenv.drive, tid)
+    assert not cancel_publication._OUTBOX_WAITS
+    if refused == "every":
+        assert stored["status"] == "cancelled"
+    else:
+        assert (stored["status"], stored["result"]) == ("failed", evt["text"])
+        assert [row["delivery_id"] for row in td.pending_deliveries(qenv.drive)] == [evt["delivery_id"]]
 
 
 def test_a_crashed_works_saved_rounds_wait_for_an_outbox_that_was_not_read(tmp_path, monkeypatch):

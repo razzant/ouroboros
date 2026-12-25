@@ -1499,8 +1499,8 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
     when the fresh transaction returns it, otherwise held for an explicit Resume.
     A stop observed during recovery can set the door without changing the checkpoint's cause.
     A Stop, terminal, final already owed, or absent source keeps the interrupted path; an owner turn cut before
-    its first save returns from input (D5). Retry only a selected boot return's unanswered reads off Q;
-    another failure keeps the queue and receipt. A live Update abort uses its own hold rather than waiting here.
+    its first save returns from input (D5). Unanswered reads are asked again off Q: a selected boot return's failure
+    keeps the queue and receipt, any other work's waits for ``patience_until``. A live Update abort uses its own hold.
     """
     from ouroboros.budget_pause import budget_pause_row
     from ouroboros.model_detach import detached_fields
@@ -1511,10 +1511,10 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
     from ouroboros.working_checkpoint import _read_once, registered_answer
     from supervisor.ended_work_helpers import restore_custody_owns
     from supervisor.events_budget import HOLD_SAVED_WORK, _apply_consumed_resume, hold_budget_row
-    from supervisor.restart_returns import its_places_alone, return_read_gap, return_reader
+    from supervisor.restart_returns import RestoreStopped, its_places_alone, patience_until, return_read_gap, return_reader
     from supervisor.task_admission import SEED_RETURN, seed_returnable
 
-    returning = set((transaction or {}).get("return_ids") or [])
+    returning, until = set((transaction or {}).get("return_ids") or []), patience_until()
     rows = [row for row in rows or () if isinstance(row, dict)]
     candidates: List[tuple] = []
     refused: Dict[str, str] = {}  # why a row takes the ordinary interrupted path
@@ -1525,7 +1525,7 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
         auto = task_id in returning
         selected = auto and cause != "update_aborted"
-        reader = return_reader(waiting, task_id) if selected else None
+        reader = None if auto and not selected else return_reader(waiting, task_id, 0.0 if selected else until)
         read = reader or _read_once
         try:
             stored = read(load_task_result, root, task_id, strict=True) or {}
@@ -1540,7 +1540,7 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
             task.update(returned_basis(task, stored, attempt))  # #2725: a room basis its result holds, the row lacks
             source_cause = "restart" if selected else cause
             seed = task.pop(SEED_RETURN, None)  # the stop's own decision (``retain_saved_running``)
-            if not _recovery_source(root, task, attempt, source_cause, **({"read": read} if selected else {})):
+            if not _recovery_source(root, task, attempt, source_cause, read=read):
                 if not (auto and isinstance(seed, dict) and seed_returnable(root, task, attempt)):
                     basis = registered_answer(root, task_id).get("basis")  # the host holds its answer, or cannot tell
                     refused[task_id] = f"answer_{basis}" if basis else "no_usable_recovery_source"
@@ -1555,7 +1555,7 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
             if auto:
                 retain_consumed_selection(task, pause if selected else stored.get("budget_pause") or {})
         except Exception as exc:
-            if selected and return_read_gap(exc):
+            if isinstance(exc, RestoreStopped) or selected and return_read_gap(exc):
                 raise  # no ordinary running-row cancellation or receipt spend on an undecided return
             log.warning("Saved work of %s unreadable at restore; ordinary interrupted path", task_id, exc_info=True)
             refused[task_id] = "unreadable"

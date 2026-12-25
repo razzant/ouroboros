@@ -7,12 +7,27 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createStateSnapshotSequencer } from '../modules/chat_activity.js';
 import { createChatInstance } from '../modules/chat.js';
-import { bootPhase, startFailureCause, startingStatus, supervisorReady } from '../modules/host_starting_status.js';
+import { bootPhase, createStartFailure, startFailureCause, startingStatus, supervisorReady } from '../modules/host_starting_status.js';
 import { createRoomRetirement, roomSocket } from '../modules/room_retire.js';
 import { emptyWorkState, roomStatusView } from '../modules/work_status.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room, work } from './work_fixture.js';
+
+test('a held start says its plain words beside Restart and keeps the technical cause behind Details', (t) => {
+    const { prior } = installDom();
+    t.after(() => restoreDom(prior));
+    const { el, paint } = createStartFailure(globalThis.document, { restart: () => {} });
+    const shown = () => ({ lead: el.querySelector('.rw-failure-lead').textContent, folded: el.querySelector('details').hidden,
+        cause: el.querySelector('pre').textContent });
+    paint('The file is damaged. Repair it.\nExpecting value: line 1 column 2', true);
+    assert.deepEqual(shown(), { lead: 'The file is damaged. Repair it.', folded: false, cause: 'Expecting value: line 1 column 2' });
+    paint('The file is empty.', true);
+    assert.deepEqual(shown(), { lead: 'The file is empty.', folded: true, cause: '' });
+    paint('No space left on device', false);
+    assert.equal(shown().cause, 'No space left on device', 'another failed start keeps its cause behind Details');
+    assert.notEqual(shown().lead, 'No space left on device');
+});
 
 test('the room says Starting… only where it would say Online', () => {
     const idle = emptyWorkState();

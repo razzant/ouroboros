@@ -115,7 +115,7 @@ test('Costs retains a route’s row, text and control across another route’s e
     assert.equal(exactSummary.textContent, 'only: First/Exact, Second-Provider');
 });
 
-test('Costs says why saved preferences were not read and starts them anew in one press', async (t) => {
+test('Costs says why saved preferences were not read and asks before it starts them anew', async (t) => {
     let costs;
     t.after(() => costs?.destroy());
     const { mount, routes, ws } = setup(t);
@@ -133,7 +133,16 @@ test('Costs says why saved preferences were not read and starts them anew in one
     assert.equal(clear.textContent, 'Clear all');
     let asked = '';
     routes.set('/api/route-preferences?route=*', (url) => { asked = url; return response({ route_preferences: [] }); });
-    await card.fire('click', { target: clear });
+    for (const answer of ['[data-confirm-cancel]', '[data-confirm-ok]']) {
+        const pending = card.fire('click', { target: clear });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(asked, '', 'one press deletes nothing');
+        const button = document.body.querySelector(answer);
+        const dialog = button.closest('[role="dialog"]');
+        assert.match(dialog.textContent, /conversations go through OpenRouter without them/);
+        await dialog.parentElement.fire('click', { target: button });
+        await pending;
+    }
     assert.equal(asked, '/api/route-preferences?route=*');
     assert.equal(card.hidden, true);
 });

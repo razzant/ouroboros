@@ -136,14 +136,17 @@ export function createStartFailure(doc, { restart }) {
         el,
         paint(text, held = false) {
             el.hidden = text === null;
+            // A held start's words stand first, its technical cause on a line of its own (server_liveness.HELD_WORDS).
+            const [plain, ...why] = held ? String(text || '').split('\n') : [];
+            const behind = held ? why.join('\n') : text || '';
             if (text !== null) {
-                for (const [node, words] of [[lead, held ? text : tr('room_work.failed.lead', START_FAILED_LEAD)],
+                for (const [node, words] of [[lead, held ? plain : tr('room_work.failed.lead', START_FAILED_LEAD)],
                     [button, tr('room_work.failed.restart', 'Restart')], [summary, tr('room_work.failed.details', 'Details')]]) {
                     if (node.textContent !== words) node.textContent = words;
                 }
             }
-            if (cause.textContent !== (text || '')) cause.textContent = text || '';
-            details.hidden = !text || held;
+            if (cause.textContent !== behind) cause.textContent = behind;
+            details.hidden = !behind;
         },
     };
 }
