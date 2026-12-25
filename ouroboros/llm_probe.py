@@ -371,14 +371,14 @@ def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any
             connect_types += (openai.APIConnectionError,)
         except Exception:  # pragma: no cover - dependency is shipped
             pass
-        from ouroboros.net_transport import ExtraCaBundleError
+        from ouroboros.net_transport import ExtraCaBundleError, through_proxy
 
         if isinstance(exc, ExtraCaBundleError):
             reason = str(exc)  # the owner's trust bundle, not the provider, is what failed
         elif isinstance(exc, timeout_types):
             reason = "Timed out"
         elif isinstance(exc, connect_types):
-            reason = "Could not reach provider"
+            reason = "Could not reach provider" + through_proxy(target or {})
         else:
             reason = "Model request failed"
     return {

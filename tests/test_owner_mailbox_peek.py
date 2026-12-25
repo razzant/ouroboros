@@ -308,6 +308,7 @@ def test_a_torn_row_keeps_its_bytes_and_the_next_rows_stay_whole_and_reach_the_d
         return real(fd, data, path)
 
     monkeypatch.setattr(utils, "_write_fd_fully", tear_inside_a_character)
+    monkeypatch.setattr(utils, "_blank_half_row", lambda *_args: None)  # a power cut: nobody is left to blank it
 
     def place(msg_id):
         return mailbox.write_task_message(tmp_path, words, "worker", source_task_id="s", provenance="place_event", msg_id=msg_id,
