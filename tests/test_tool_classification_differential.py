@@ -391,6 +391,9 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     "native:TOOL_ARG_ERROR:OWNER_WORDS_UNVERIFIED": (True, "argument_error"),
     # A readable diff with escaped Git output is still successful; the original Git failure, if any, keeps its own code.
     "OUTPUT_NOT_UTF8": (False, "ok"),
+    # registry_core: a helper with no grant for a protected path is refused before any effect; the native code says what
+    # the words say, as the older refusals of a protected path do by their words alone.
+    "CORE_PROTECTION_BLOCKED": (True, "protected_blocked"),
     # Staging was refused before any effect; the producer must publish that refusal, not a successful warning.
     "GIT_INDEX_OUTSIDE_SELECTION_BLOCKED": (True, "blocked"),
     # #5180: a new wave over staged entries whose working files differ is refused at $0 before any effect; the
