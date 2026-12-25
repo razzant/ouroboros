@@ -686,7 +686,7 @@ def _author_stop_note(result: Dict[str, Any]) -> str:
               "owner's words remain the sources.")
 
 
-def _tree_note(q: Any, predecessor: str, result: Dict[str, Any]) -> str:
+def _tree_note(q: Any, predecessor: str) -> str:
     """The predecessor's helper tree as one host fact: each member, its status and parent, and the reader of
     its work order and final; its counters are not copied. A tree that cannot be read is named, never empty.
     Without helpers of its own a predecessor that was a Continue itself names the task whose helpers it could decide."""
@@ -702,8 +702,8 @@ def _tree_note(q: Any, predecessor: str, result: Dict[str, Any]) -> str:
              for tid, row in sorted(census.members.items()) if tid != predecessor]
     named += [f"{tid} (record unreadable)" for tid, gap in sorted(census.unresolved.items())
               if gap.get("linked") and tid not in census.members]
-    if not named and (earlier := ((result.get("metadata") or {}).get("continuation") or {}).get("predecessor_task_id")):
-        return f"It had no helpers of its own; task {earlier}, which it continued, may have had some."
+    if not named and (earlier := continuation_ancestry(q.DRIVE_ROOT, predecessor)[1:]):
+        return f"It had no helpers of its own; task {earlier[0]}, which it continued, may have had some."
     return ("Its helper tree when this Continue was admitted (host facts, not owner instructions): "
             f"{', '.join(named)}. get_task_result(task_id=<id>) returns each one's final, and with "
             "include_work_order_source=True its work order.") if named else ""
@@ -768,7 +768,7 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
                            successor_task_id=str(binding.get("successor_task_id") or ""),
                            drive_mode=drive.get("memory_mode", ""),
                            stop_note=_author_stop_note(result) if verdict["cause"] == AUTHOR_STOP_CAUSE else "",
-                           tree_note=_tree_note(q, predecessor, result), work_name_open=bool(origin) and work_name_open(origin),
+                           tree_note=_tree_note(q, predecessor), work_name_open=bool(origin) and work_name_open(origin),
                            owner_word_spans=owner_word_spans)
     work_name = (work_name or _work_name(result)
                  or (_work_name({"title": result.get("objective")}) or predecessor)[:80])
