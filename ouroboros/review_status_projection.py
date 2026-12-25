@@ -579,10 +579,10 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
                 f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['review_late_result_pending']}; no verdict is counted yet. "
                 "The pending result settles into the ledger when it lands."),
             "result_unanswered": f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['result_unanswered']}. {counted}.",
-            "skill_unanswered": (f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['skill_unanswered']}. {counted}, and "
-                                 "left the skill pending."),
-            "critical_findings": ("Reviewers found critical issues: critical_findings counts them, and include_raw=true adds each "
-                                  "seat's answer while the row still holds it."),
+            "skill_unanswered": (f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['skill_unanswered']}. {counted}. "
+                                 "That review left the skill pending."),
+            "critical_findings": ("Reviewers found critical issues: critical_findings counts them, include_raw=true adds each "
+                                  "seat's answer."),
             "review_quorum": "Not enough reviewers answered; the recorded seat causes follow below.",
             "infra_failure": "An infrastructure failure; block_details_preview holds the recorded cause.",
             "scope_blocked": "The former scope reviewer blocked this commit (history); its findings stand in the attempt.",
@@ -602,6 +602,7 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
         current = (
             f"Last {attempt_kind(ca)} {label} ({ca.block_reason or 'unclassified'}): "
             f"{reason_map.get(ca.block_reason, ca.block_reason or 'unknown')}"
+            f"{' Its seat rows were dropped with age; its counts and its recorded cause stay.' if ca.raw_stripped else ''}"
             f"  |  {current}"
         )
         if ca.block_reason == "review_quorum":
