@@ -881,7 +881,8 @@ def _cancel_task(ctx: ToolContext, task_id: str, reason: str = "", stop_action_i
             "Its result is preserved — use discard_child_result if you want to drop it." + observed_note
         )
     helpers_note = (" It had already finished: its result stays and its still-running helpers and external runs stop with it."
-                    if live_helpers else " Whatever helpers and external runs it started stop with it.")
+                    if live_helpers else "" if retry_hint != tid
+                    else " Whatever helpers and external runs it started stop with it.")
     if own:
         _record_child_decision_beacon(
             ctx, tid,

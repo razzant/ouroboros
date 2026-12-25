@@ -190,11 +190,13 @@ def stop_pooled_wake(task_id: str) -> None:
 
     # The ordinary cancellation sweep owns the actual stop, including the
     # transition from inline park to a pooled attempt; a queued wake ends now.
-    intent = request_cancel(q.DRIVE_ROOT, task_id, reason="background_consciousness_stopped",
-                            source="owner", requested_by="owner", scope="cascade",
-                            requested_stop_policy=STOP_POLICY_FINALIZE)
-    if not intent.get("already_settled"):
-        kick_graceful_stop(str(intent.get("task_id") or task_id))
+    request_cancel(q.DRIVE_ROOT, task_id, reason="background_consciousness_stopped",
+                   source="owner", requested_by="owner", scope="cascade",
+                   requested_stop_policy=STOP_POLICY_FINALIZE)
+    with q._queue_lock:
+        queued = any(row.get("id") == task_id for row in q.PENDING)
+    if queued:
+        kick_graceful_stop(task_id)
 
 
 def pooled_terminal_ok(result: dict):

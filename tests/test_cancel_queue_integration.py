@@ -1028,7 +1028,7 @@ def test_watchdog_settles_never_started_cascade_only_after_owing_summary(qenv, m
     deliveries = []
     deliver = terminal_delivery.deliver_cascade_summary
 
-    def owe(root, tid, row, outcomes, *, intent, require_chatless_handoff=False):
+    def owe(root, tid, row, outcomes, *, intent, require_chatless_handoff=False, queued=False):
         assert ci.active_intent(root, tid, strict=True)["request_id"] == intent["request_id"]
         assert outcomes[tid] == qenv.q.CANCEL_NOT_FOUND
         deliveries.append(intent["request_id"])

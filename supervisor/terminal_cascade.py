@@ -24,7 +24,7 @@ def _td():
 
 def deliver_cascade_summary(
     drive_root: Any, task_id: str, root_task_row: Dict[str, Any], outcomes: Dict[str, str],
-    *, intent: Optional[Dict[str, Any]] = None, require_chatless_handoff: bool = False,
+    *, intent: Optional[Dict[str, Any]] = None, require_chatless_handoff: bool = False, queued: bool = False,
 ) -> bool:
     """ONE chat message for a settled cascade: root salvage + children digest.
 
@@ -141,8 +141,8 @@ def deliver_cascade_summary(
             )
         pressed_by = {intent.get("source"), (intent.get("followup_stop") or intent).get("source")}
         if pressed_by <= {"agent_tool", "cascade_descendant", "work_finished"} and (
-                root_result.get("delegation_role") == "subagent" or not root_result.get("started_at")):
-            return True  # I stopped a helper, whose parent hears of its end, or a task that never began: no news for the chat
+                queued or root_result.get("delegation_role") == "subagent"):
+            return True  # I stopped a task that waited in the queue, or a helper, whose parent hears of its end: no news here
         root_status = str(root_result.get("status") or "")
         # The same attempt owns both its words and whether they can be previewed.
         completed_result = root_result if root_status == "completed" else None

@@ -102,8 +102,9 @@ def test_stopping_a_running_helper_stops_the_helpers_it_started(qenv, monkeypatc
     assert said == ([] if who == "its_parent" else ["helper-b"])
 
 
-@pytest.mark.parametrize("ran", [False, True])
-def test_a_queued_work_i_stop_is_news_for_the_chat_only_if_it_had_begun(qenv, monkeypatch, ran):
+@pytest.mark.parametrize("ran, by", [(False, "me"), (True, "me"), (True, "my_human")])
+def test_a_queued_work_that_i_alone_stop_is_no_news_for_the_chat(qenv, monkeypatch, ran, by):
+    from ouroboros import cancel_intents as ci
     from supervisor import terminal_delivery
 
     said = []
@@ -115,10 +116,13 @@ def test_a_queued_work_i_stop_is_news_for_the_chat_only_if_it_had_begun(qenv, mo
     qenv.q.PENDING[:] = [{"id": "work-q", "chat_id": 5, "root_task_id": "work-q", "_attempt": 1,
                           "admitted_dispatch": "possible" if ran else "none"}]
     _snapshot(qenv.drive, pending=[{"id": "work-q", "task": qenv.q.PENDING[0]}])
-    _cancel_task(_caller(qenv.drive), "work-q", reason="not needed")
+    if by == "me":
+        _cancel_task(_caller(qenv.drive), "work-q", reason="not needed")
+    else:
+        ci.request_cancel(qenv.drive, "work-q", source="http_cascade", requested_by="owner", scope=ci.SCOPE_CASCADE)
     assert qenv.q.drive_cancel_intent_scope("work-q") == qenv.tl.CANCEL_CANCELLED
     assert load_task_result(qenv.drive, "work-q")["status"] == STATUS_CANCELLED and qenv.q.PENDING == []
-    assert said == (["work-q"] if ran else [])
+    assert said == ([] if by == "me" else ["work-q"])
 
 
 @pytest.mark.parametrize("driver", ["control_event", "intent_sweep"])
