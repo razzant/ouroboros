@@ -1459,14 +1459,14 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
                 lines.append(f"Its recorded Reply source: {reply}.")
     # After the words it worked for; how a helper's result is decided is told only where the work had helpers.
     lines += ["", "What that task may have left (host facts, not owner words):", *([
-        f"{tree_note} No helper of the earlier tasks is yours to steer. With integrate_subagent_patch(task_id=...) a FINISHED "
-        "native result of one can be applied or verified (the default), accepted as it stands when it is a shared result "
-        "(decision='accept' with your reason, never a verification) or rejected; a cancelled helper stays cancelled, but its "
-        "ready retained capture is decided the same ways with your reason."] if tree_note else []),
-        "Its stopped delegated runs, if any, are yours to continue with delegate_start(subagent_id=..., continue_from=<run_id>, "
-        "prompt=...) instead of redoing them.",
-        "Follow-ups it scheduled are unchanged: Continue cancels none and releases no hold (manage_schedules(action='list') shows "
-        "them). Original money and hard deadlines still apply to related work."]
+        f"{tree_note} No helper of the earlier tasks is yours to steer. With integrate_subagent_patch(task_id=...) a direct "
+        "one's FINISHED native result can be applied or verified (the default), accepted as it stands when it is a shared "
+        "result (decision='accept' with your reason, never a verification) or rejected; a cancelled helper stays cancelled, "
+        "but its ready retained capture is decided the same ways with your reason."] if tree_note else []),
+        "Its stopped delegated runs other than plans, if any, are yours to continue with delegate_start(subagent_id=..., "
+        "continue_from=<run_id>, prompt=...) instead of redoing them.",
+        "Continue cancels no follow-up it scheduled and releases no hold: a held one does not fire until it is restored "
+        "(manage_schedules(action='list') shows them). Original money and hard deadlines still apply to related work."]
     if work_name_open:
         lines += ["", "This work has no subject name of its own yet. With your first update_focus, also pass work_name: "
                       "a short name for what the work is about that stays as it continues, not its status; the "
