@@ -752,7 +752,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         chat = getattr(self.llm, "chat", None)
         if not callable(chat):
             raise ReviewRouteUnavailable(
-                "native tool-round episode needs a synchronous chat transport",
+                "native tool-round episode needs a client with an ordinary chat call",
                 code="api_chat_unavailable")
         deadline_at = str(getattr(request, "deadline_at", "") or "")
         max_tokens = int(request.max_tokens or slot.max_tokens)

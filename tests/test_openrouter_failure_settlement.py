@@ -458,11 +458,8 @@ def test_only_the_undisputed_reply_teaches_review_density(transport, monkeypatch
         assert density[0] == pytest.approx(50_000 / estimate * ce.MEASURED_DENSITY_SAFETY_FACTOR)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("wallet", [False, True], ids=["clean-signature-refusal", "partial-wallet-bill"])
-def test_signature_repair_does_not_repeat_a_post_with_wallet_evidence(transport, monkeypatch, asynchronous, wallet):
-    import asyncio
-
+def test_signature_repair_does_not_repeat_a_post_with_wallet_evidence(transport, monkeypatch, wallet):
     from tests._openrouter_wire import completion
 
     root, client, _ = transport
@@ -487,14 +484,7 @@ def test_signature_repair_does_not_repeat_a_post_with_wallet_evidence(transport,
         posts.append(json.loads(request.content))
         return httpx.Response(400, json=body) if len(posts) == 1 else httpx.Response(200, json=completion())
 
-    async def send_async():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(serve), trust_env=False) as http:
-            sdk = openai.AsyncOpenAI(api_key="test-key", base_url=PUBLIC, http_client=http, max_retries=0)
-            return await client._create_chat_completion_with_retries_async(sdk.chat.completions.create, kwargs, target)
-
     def send():
-        if asynchronous:
-            return asyncio.run(send_async())
         with httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as http:
             sdk = openai.OpenAI(api_key="test-key", base_url=PUBLIC, http_client=http, max_retries=0)
             return client._create_chat_completion_with_retries(sdk.chat.completions.create, kwargs, target)

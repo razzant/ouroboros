@@ -271,6 +271,8 @@ def answering_session(base: Any) -> Any:
                 if self.mcp_call_answered:  # the answer arrived; what failed came after it
                     exc.mcp_server_answered = True
                 raise
+            finally:
+                self._mcp_call_id = None  # a late duplicate must not change the last call's observation
 
         async def _handle_response(self, message: Any) -> None:
             root = getattr(getattr(message, "message", None), "root", None)
@@ -433,6 +435,14 @@ def call_answered(exc: BaseException) -> bool:
     return any(getattr(error, "mcp_server_answered", False) is True for error in _leaves(exc))
 
 
+def call_no_send(exc: BaseException, *, joined: bool) -> tuple[bool, bool]:
+    """Project a failure's no-send evidence as (settled, exit unconfirmed); a reply contradicts either."""
+    if call_answered(exc):
+        return False, False
+    closing = getattr(exc, "mcp_unsent_closing", False) is True
+    return joined and not closing, closing
+
+
 def failure_mark(exc: BaseException) -> tuple[bool, str] | None:
     """What a failed call says of its server: ``(True, "")`` when its answer arrived first (``mcp_server_answered``:
     the caller still gets the error), None for a local refusal (pause, store, model wait, accounting, a task
@@ -442,7 +452,7 @@ def failure_mark(exc: BaseException) -> tuple[bool, str] | None:
 
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.mcp_oauth import MCPAuthRequired
-    from ouroboros.mcp_task_session import TaskSessionUnavailable
+    from ouroboros.mcp_task_session import TaskSessionStopped, TaskSessionUnavailable
     from ouroboros.model_wait import ModelWaitInterrupted
     from ouroboros.owner_pause import OwnerPauseRefused
     from ouroboros.store import StoreError
@@ -451,8 +461,8 @@ def failure_mark(exc: BaseException) -> tuple[bool, str] | None:
     if call_answered(exc):
         return True, ""
     leaves = _leaves(exc)
-    local = (PhysicalDispatchInterrupted, TaskSessionUnavailable, ModelWaitInterrupted, OwnerPauseRefused, StoreError,
-             UsageAccountingError)
+    local = (PhysicalDispatchInterrupted, TaskSessionUnavailable, TaskSessionStopped, ModelWaitInterrupted,
+             OwnerPauseRefused, StoreError, UsageAccountingError)
     if any(isinstance(error, local) or not isinstance(error, Exception) for error in leaves):
         return None
     if any(isinstance(error, MCPAuthRequired) for error in leaves):

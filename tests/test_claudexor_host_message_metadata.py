@@ -1,6 +1,5 @@
 """Host-only message markers (the owner-source observation, review feedback) never enter the strict
 model-message envelope."""
-import asyncio
 from copy import deepcopy
 import json
 
@@ -56,7 +55,7 @@ _WIRE_CASES = {
     "openai.dispatch.happy_path", "openai.payload.reasoning_metadata_stripped",
     "compatible.dispatch.happy_path", "cloudru.dispatch.happy_path", "minimax.dispatch.happy_path",
     "local.dispatch.tool_call_from_text", "anthropic.dispatch.happy_path", "gigachat.dispatch.happy_path",
-    "fallback.async.preserves_tools", "fallback.body.parameter_rejection_retry",
+    "openrouter.dispatch.tool_call_response", "fallback.body.parameter_rejection_retry",
 }
 
 
@@ -73,19 +72,15 @@ def test_host_feedback_preserves_exact_provider_wire_and_accounting(subtests):
             assert spec == before
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_actual_claudexor_send_copy_preserves_canonical_feedback(claudexor_setup, asynchronous):  # noqa: F811
+def test_actual_claudexor_send_copy_preserves_canonical_feedback(claudexor_setup):  # noqa: F811
     from ouroboros.loop_llm_call import _send_main_candidate
 
     root, gateway, client = claudexor_setup
     messages = [{"role": "user", "content": "Exact reviewer result\r\nПривет", "review_feedback": [
         {"task_id": "host-task", "run_index": 0, "binding_hash": "critic"}]}]
     before = deepcopy(messages)
-    if asynchronous:
-        asyncio.run(client.chat_async(messages, MODEL))
-    else:
-        _send_main_candidate(client, {"messages": messages, "model": MODEL}, model=MODEL,
-            use_local=False, deadline_ts=None, physical_context=None, candidate_predicate=None)
+    _send_main_candidate(client, {"messages": messages, "model": MODEL}, model=MODEL,
+        use_local=False, deadline_ts=None, physical_context=None, candidate_predicate=None)
     payload = gateway.uploads[0][0]
     assert payload["messages"] == [{"role": "user", "content": before[0]["content"]}]
     assert retained(root, "request") == payload

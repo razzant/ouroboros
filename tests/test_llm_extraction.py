@@ -70,8 +70,7 @@ _MODULE_OWNERS = {
     llm_attempt: (
         "_CACHE_TTL_SECONDS _VALID_CACHE_TTLS _applied_payload_cache_ttl _attempt_request "
         "_candidate_before_dispatch _canonical_candidate_bytes _execute_candidate "
-        "_execute_candidate_async _physical_candidate "
-        "_route_normalizes_cache_breakpoints cache_ttl_seconds "
+        "_physical_candidate _route_normalizes_cache_breakpoints cache_ttl_seconds "
         "supports_message_cache_control"
     ),
     llm_capability_policy: "_OPTIONAL_DROPPABLE_PARAMS _OPTIONAL_SAMPLING_PARAMS normalize_reasoning_effort",
@@ -96,8 +95,8 @@ _MIXIN_OWNERS = {
     ),
     (llm_routing, "_ProviderRoutingMixin"): (
         "_chat_remote claudexor_model_sources claudexor_model_catalog supports_response_format "
-        "_explicit_cache_affinity_identity _get_async_remote_client _get_client _get_local_client "
-        "_get_remote_client _make_no_proxy_async_client _make_no_proxy_client _new_remote_client "
+        "_explicit_cache_affinity_identity _get_client _get_local_client "
+        "_get_remote_client _make_no_proxy_client _new_remote_client "
         "_no_proxy_timeout _openrouter_session_identity _parse_provider_model "
         "_prompt_cache_identity _qualified_model_name _resolve_remote_target "
         "probe_provider_readiness"
@@ -110,7 +109,7 @@ _MIXIN_OWNERS = {
         "_strip_openrouter_roundtrip_metadata sanitize_reasoning_on_model_switch"
     ),
     (llm_fallback, "_RecoveryLadderMixin"): (
-        "_create_chat_completion_with_retries _create_chat_completion_with_retries_async "
+        "_create_chat_completion_with_retries "
         "_is_http_status _is_transient_body_error _openrouter_signature_retry_kwargs "
         "_provider_body_error _reroute_kwargs_for_body_error "
         "_reroute_same_model_kwargs _retry_without_prompt_cache_parameter "
@@ -137,7 +136,7 @@ _MIXIN_OWNERS = {
 # Members llm.py keeps: the composition itself, the caller-facing chat surface,
 # and the tool-schema/tool-call translators every lane reaches by class name.
 _PARENT_MEMBERS = frozenset({
-    "__init__", "chat", "chat_async", "vision_query", "default_model",
+    "__init__", "chat", "vision_query", "default_model",
     "available_models", "_parse_tool_calls_from_content",
     "_stringify_tool_description", "_sanitize_chat_completion_tools", "_build_anthropic_tools",
     "_gigachat_sanitize_schema", "_gigachat_functions",
@@ -239,7 +238,8 @@ def test_llm_client_member_inventory_is_unchanged():
     ``clamp_effort_for_route`` band had no production caller either; it is retired
     with its floor/ceiling readers and caches. (11) The local reply reader's one
     rule (``local_reply_grammar.read_qwen_reply``) pairs think tags itself; ``_strip_reasoning_wrappers``
-    is retired with the Markdown model it read through.
+    is retired with the Markdown model it read through. (12) The second, asynchronous way
+    to call a model is removed with its retry driver and its two client builders.
     """
     assert _defined_members(pathlib.Path(llm.__file__), "LLMClient") == _PARENT_MEMBERS
     moved = {name for names in _MIXIN_OWNERS.values() for name in names.split()}
@@ -247,7 +247,7 @@ def test_llm_client_member_inventory_is_unchanged():
     assert hashlib.sha256(
         json.dumps(composed, separators=(",", ":")).encode()
 
-    ).hexdigest() == "35451286b302f4e373822d2520574845bc6580a9fba52146c961d77e428323ee"
+    ).hexdigest() == "8a57a651948b61278eab66cc49dbd30b665f46232ba36ac0d2bee0c0a211bd08"
     for name in composed:
         assert hasattr(LLMClient, name), name
 

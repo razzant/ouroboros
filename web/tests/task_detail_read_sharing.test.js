@@ -7,7 +7,7 @@ import { applyPayload, currentPayload } from '../modules/i18n.js';
 import { childFailureText, summarizeChatLiveEvent, taskReasonPhrase } from '../modules/log_events.js';
 import { terminalChildFrame } from '../modules/settled_card.js';
 import { READ_EPOCH, syncContinueAction } from '../modules/task_continue.js';
-import { installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 import { projection, work } from './work_fixture.js';
 
 const TS = '2026-11-18T09:00:00Z';
@@ -400,7 +400,7 @@ test('an answer naming the retired attempt stays silent: no late offer on the ca
 // (`readCardDetail`): a Details GET in flight is joined, and two GETs of one attempt can no longer answer with
 // different fates — a stale Retry never sits over a Done the other reader proved.
 /** Root card with one open subagent child; every GET of the child is held until the test settles it. */
-function childPair(rootId, childId, childDetail, chatId = 1) {
+function childPair(rootId, childId, childDetail, chatId = 1, history = null) {
     const f = { childDetail, gets: [], hold: true, missing: false };
     const { prior, mount } = installDom(async (url) => {
         if (String(url) === `/api/tasks/${childId}`) {
@@ -412,11 +412,13 @@ function childPair(rootId, childId, childDetail, chatId = 1) {
             return { ok: true, json: async () => f.childDetail };
         }
         if (String(url).startsWith('/api/chat/history')) {
-            return { ok: true, json: async () => ({ messages: [], window: { complete: true } }) };
+            const cursor = new URL(String(url), 'http://local').searchParams.get('cursor');
+            const page = history?.(cursor) || { messages: [], window: { complete: true } };
+            return { ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, ...page }) };
         }
         if (String(url).startsWith('/api/tasks/')) return { ok: false, status: 404, json: async () => ({ error: 'missing' }) };
         return { ok: true, json: async () => ({ active_direct_turns: [] }) };
-    });
+    }, { timelineText: Boolean(history) });
     const handlers = new Map();
     let instance;
     f.close = () => { instance?.destroy(); restoreDom(prior); };
@@ -424,7 +426,7 @@ function childPair(rootId, childId, childDetail, chatId = 1) {
         instance = createChatInstance({
             ws: { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); }, isConnected: () => true, send() {} },
             state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
-            updateUnreadBadge() {}, chatId, idPrefix: 'chat', mountEl: mount,
+            updateUnreadBadge() {}, chatId, idPrefix: 'chat', mountEl: mount, asPanel: Boolean(history),
             stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
                 isCurrent: () => true, apply() {} },
         });
@@ -434,7 +436,15 @@ function childPair(rootId, childId, childDetail, chatId = 1) {
             content: 'child working', subagent_task_id: childId, parent_task_id: rootId,
             delegation_role: 'subagent', subagent_role: 'reader', subagent_event: 'running' });
     } catch (error) { f.close(); throw error; }
-    const childCard = walkCard(globalThis.document.byId.get('chat-messages'), childId);
+    const messages = globalThis.document.byId.get('chat-messages');
+    const childCard = walkCard(messages, childId);
+    f.refresh = () => instance.refreshHistory({ revision: 1 });
+    f.older = async () => {
+        messages.scrollTop = 0;
+        for (const handler of messages.listeners.get('wheel')) handler({ type: 'wheel', deltaY: -1 });
+        for (const handler of messages.listeners.get('scroll')) handler({});
+        await drain();
+    };
     const deep = (el, sel) => el?.querySelector?.(sel)
         || (el?.children || []).reduce((hit, kid) => hit || deep(kid, sel), null);
     f.deep = sel => deep(childCard, sel);
@@ -447,6 +457,7 @@ function childPair(rootId, childId, childDetail, chatId = 1) {
     f.toggleChild = async () => { deep(childCard, '[data-live-disclosure]').click(); await drain(); };
     f.rootStopped = () => handlers.get('log')({ chat_id: chatId, data: { type: 'task_done', task_id: rootId,
         status: 'completed', reason_code: 'author_stop', outcome_axes: STOPPED, ts: TS } });
+    f.childDone = data => handlers.get('log')({ chat_id: chatId, data: { type: 'task_done', task_id: childId, ...data } });
     f.censusRootOnly = () => instance.hydrateStateSnapshot({ supervisor_ready: true, active_chat_activities_complete: true,
         ...projection(chatId, [work({ activity_id: rootId, chat_id: chatId, started_at: 1795000000 })]),
         active_chat_activities: [{ activity_id: rootId, chat_id: chatId, kind: 'managed_task', phase: 'running',
@@ -508,9 +519,9 @@ const partialChildAnswer = {
 const childActivity = f => f.deep('[data-live-activity]')?.textContent || '';
 const childRows = f => [...f.deep('[data-live-timeline]').children]
     .filter(row => row.classList?.contains('chat-live-line'));
-function assertSavedChildAddress(f) {
+function assertSavedChildAddress(f, answer = partialChildAnswer) {
     assert.equal(f.deep('[data-live-disclosure]').getAttribute('aria-expanded'), 'true');
-    const rows = childRows(f).filter(row => row.dataset.rowAddress === partialChildAnswer.row_address);
+    const rows = childRows(f).filter(row => row.dataset.rowAddress === answer.row_address);
     assert.equal(rows.length, 1, 'open Details has one row at the report’s original address');
     assert.equal(rows[0].dataset.workReplyRow, 'assistant');
     return rows[0];
@@ -547,6 +558,109 @@ for (const [reason, incident] of failures) for (const stale of [false, true]) {
                 assert.equal(childActivity(f), failureLine(reason, incident));
                 assert.equal(f.deep('[data-live-activity]').dataset.lead, undefined);
             } else assert.ok(!childActivity(f).includes(failureLine(reason, incident)));
+        } finally { finish(f); }
+    });
+}
+
+for (const copied of [false, true]) for (const label of [null, 'Stopped', 'Done']) {
+    test(`Details recovers a child report with ${copied ? 'a proven copy' : 'a distinct result'}${label ? ` after a sparse ${label} frame` : ''}`, async () => {
+        const kid = 'pair-child-failed', root = 'pair-root-failed';
+        const storedResult = copied ? partialChildAnswer.content : 'Recovered report unavailable in chat.';
+        const good = label === 'Done', phase = good ? 'done' : 'cancelled', authorPresent = !good || copied;
+        const detail = { ...(good ? done(kid, {task_attempt: 0, trace_summary: 'A separate trace.'}) : failedChild(kid, REFUSAL)), result: storedResult,
+            ...(copied ? { copied_final_delivery_id: partialChildAnswer.delivery_id } : {}) };
+        const { content, ...authorship } = partialChildAnswer;
+        const answer = { ...authorship, row_address: partialChildAnswer.row_address.replace('row:1@', 'row:2@'),
+            history_id: 'chat:800', history_position: { source: 'chat:rotation-1', offset: 800 }, text: content,
+            task_id: kid, subagent_task_id: kid, parent_task_id: root, root_task_id: root,
+            delegation_role: 'subagent', subagent_role: 'reader' };
+        const f = childPair(root, kid, detail, 2, cursor => {
+            const i = cursor ? Number(cursor.split(':')[1]) : 0;
+            const offset = i === 0 ? 900 : 800 - i;
+            const marker = { role: 'assistant', text: `Message on page ${i}`, history_id: `chat:${offset}`,
+                history_position: { source: 'chat:rotation-1', offset }, ts: i === 0 ? '2026-11-18T09:00:03Z' : TS };
+            const next = i < 4 ? `before:${i + 1}` : null;
+            return { messages: [i === 1 && authorPresent ? answer : marker], page_cursor: `page:${i}`, next_cursor: next,
+                has_more: next !== null, window: { complete: next === null, truncated_by: next ? ['quota'] : [] } };
+        });
+        const says = (text) => childRows(f).filter(line => line.textContent.includes(text));
+        try {
+            assert.equal((await f.refresh()).painted, true);
+            await f.older();
+            if (authorPresent) assert.equal(f.phase(), 'Done', 'only the authored final arrived; the failure notice was missed');
+            if (label) {
+                const { result, trace_summary, error, copied_final_delivery_id, ...facts } = detail;
+                f.childDone({ ...facts, outcome_final: true, outcome_phase: phase, ts: '2026-11-18T09:00:04Z' });
+                assert.equal(f.phase(), label);
+                if (!good) assert.equal(childActivity(f), REFUSAL);
+            }
+            await f.toggleChild();
+            const authored = authorPresent ? assertSavedChildAddress(f, answer) : null;
+            await until(() => f.gets.length === 1, 'Details reads the child once');
+            await f.settle(0);
+            const hostRow = row => row !== authored && row.classList.contains(phase) && row.querySelector('[data-live-line-toggle]');
+            await until(() => f.phase() === (label || 'Stopped') && childRows(f).some(hostRow), 'the same-attempt GET adds expandable details');
+            if (!good) assert.equal(childActivity(f), REFUSAL);
+            const timeline = f.deep('[data-live-timeline]');
+            const host = childRows(f).find(hostRow);
+            timeline.listeners.get('click')[0]({
+                target: { closest: selector => selector === '.chat-live-line.expandable' ? host : null }, stopPropagation() {},
+            });
+            assert.match(host.textContent, /A separate trace\./);
+            assert.deepEqual(says(content), authorPresent ? [authored] : [], 'the original report keeps its address when present');
+            if (!copied) {
+                assert.deepEqual(says(storedResult), [host], 'the unmarked saved result also appears');
+                return;
+            }
+            for (const node of [f.child(), ...f.child().querySelectorAll('*')]) {
+                node.getBoundingClientRect = () => ({ top: 1000, bottom: 1020, left: 0, right: 100, width: 100, height: 20 });
+            }
+            for (let n = 0; n < 3; n += 1) await f.older();
+            assert.equal(authored.isConnected, false, 'the page carrying the authored report was released');
+            assert.deepEqual(says(content), [host], 'the saved GET copy returns in the recovered failure');
+            assert.equal(host.dataset.expanded, '1');
+            assert.match(host.textContent, /A separate trace\./);
+            assert.equal(f.gets.length, 1, 'the copy returns without another detail read');
+        } finally { finish(f); }
+    });
+}
+
+// A child can close on its task_done alone, its notice missed: the one read of its record then brings the report, and can name another ending.
+// The report reaches the line either way. The later-dated ending is the card's, save a proof of delivery, which no date undoes.
+const CUT_SHORT = { status: 'failed', reason_code: 'finalization_incomplete',
+    outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'finalization_incomplete' } } };
+const UNSENT = { ...OK, objective: { ...OK.objective, warning: 'terminal_delivery_exhausted', warnings: ['terminal_delivery_exhausted'] } };
+for (const [name, was, shown, saved, words, ends] of [
+    ['a delivery that ran out', 'Done', {},
+        { outcome_axes: UNSENT, terminal_delivery: { state: 'exhausted', preserved_path: '/saved/final.md' } },
+        /a copy of the answer is saved at \/saved\/final\.md/, { newer: 'Done with warnings', older: 'Done' }],
+    ['a cut-short answer proven delivered', 'Stopped', CUT_SHORT,
+        { ...CUT_SHORT, terminal_origin: 'model_final', finalization_recovery: { cause: 'worker_crash', answer: 'delivered', attempt: 1, delivery_bound: true } },
+        /The answer was delivered\./, { newer: 'Done', older: 'Done' }],
+    ['warnings the record does not state', 'Done with warnings', { outcome_axes: { ...OK, objective: { status: 'best_effort' } } }, {},
+        /A separate trace\./, { newer: 'Done', older: 'Done with warnings', undated: 'Done with warnings' }],
+]) for (const [date, end] of Object.entries(ends)) {
+    test(`a closed child takes its record's report, and its ending by date: ${name}, ${date} record`, async () => {
+        const kid = 'pair-child-closed', report = 'Recovered report unavailable in chat.';
+        const updated_at = { newer: '2026-11-18T09:00:06Z', older: '2026-11-18T09:00:02Z' }[date];
+        const f = childPair('pair-root-closed', kid, { ...done(kid), ...saved, result: report, trace_summary: 'A separate trace.', updated_at }, 2, () => null);
+        const says = () => childRows(f).filter(line => line.textContent.includes(report));
+        try {
+            f.childDone({ ...done(kid), ...shown, ts: '2026-11-18T09:00:04Z' });
+            assert.equal(f.phase(), was);
+            await f.toggleChild();
+            await until(() => f.gets.length === 1, 'Details reads the child once');
+            await f.settle(0);
+            await until(() => says().length > 0, 'the report only the record holds reaches the line');
+            assert.equal(f.phase(), end);
+            if (end !== was) assert.equal(childActivity(f), report, 'the collapsed line leaves the earlier ending with it');
+            const [host] = says();
+            f.deep('[data-live-timeline]').listeners.get('click')[0]({
+                target: { closest: selector => selector === '.chat-live-line.expandable' ? host : null }, stopPropagation() {},
+            });
+            for (const said of [words, /A separate trace\./]) assert.match(host.textContent, said);
+            assert.equal(childRows(f).length, 1, 'one line says the ending, the report and the trace');
+            assert.equal(f.gets.length, 1, 'and nothing more is read');
         } finally { finish(f); }
     });
 }

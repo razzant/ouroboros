@@ -184,6 +184,20 @@ class ProjectEndingFields(TypedDict, total=False):
     continuation_offer: Dict[str, Any]  # the root's ContinuationOffer when its row was sent; a history read restates it
 
 
+class ChildEndingFields(TypedDict, total=False):
+    """What a child's ending notice (``subagent_terminal_notice``) repeats of its stored result, live and in history:
+    each text a preview beside the flag that says it was cut, whole at ``GET /api/tasks/{task_id}``. A refused start's
+    notice (``subagent_admission_notice``) has ``error`` alone, whole."""
+
+    result: str
+    result_truncated: bool  # P3: the preview was capped; fetch full via task id
+    trace_summary: str
+    trace_summary_truncated: bool  # P3: preview capped
+    error: str
+    error_truncated: bool  # P3: preview capped
+    copied_final_delivery_id: str  # the child's own final (same task_attempt) whose words its result repeats; absent = unproven; never a sign that the final arrived (CLIENT_CONTRACT §5)
+
+
 # `ts` is the publication time.
 class HistoricalTerminal(CompletionLineFields, WorkTitleField, total=False):
     """Facts frozen on one published ending. Its publication time and observed end time are separate."""
@@ -276,7 +290,7 @@ class PeerLetterCardFact(TypedDict, total=False):
     answer_chars: int
 
 
-class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields, ProjectEndingFields, CallEngineField, total=False):
+class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields, ChildEndingFields, ProjectEndingFields, CallEngineField, total=False):
     """One ``GET /api/chat/history`` row. Every row has the six required keys; a stored row also
     has ``history_id`` and ``history_position``. Live frames call ``text`` ``content``.
 
@@ -346,6 +360,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     task_terminal_status: str
     task_phase: str
     task_attempt: int
+    delivery_id: str  # a child's own final, beside its task_attempt and terminal_origin; a Main copy's publication
     task_outcome: Union[str, Dict[str, Any]]  # a legacy status or the recorded ending
     # The model its reply came from, as its ending recorded it; ``standard_retry`` (strict true): that attempt's
     # provider answered the host's Standard resend. The owner's own history only (``lead_fact.owner_only_execution``).
@@ -409,7 +424,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     tool_evidence: Dict[str, Any]  # system_type task_evidence: the task's recorded tool calls
     cancel_origin: Dict[str, Any]
     finalization_recovery: Dict[str, Any]  # an adopted answer's custody: answer, cause, delivery_id, attempt
-    terminal_origin: str
+    terminal_origin: str  # who wrote a child's own report, as its row was saved (absent: not recorded); on any other row, its attempt's ending
 
 
 class ChatHistoryCoverage(TypedDict):

@@ -85,9 +85,9 @@ def test_gaia_judge_uses_canonical_app_attribution(monkeypatch, base, wire_base,
 
 
 # --------------------------------------------------------------------------- OpenAI-compatible endpoint on OpenRouter
-# Every case below goes through the public client (``LLMClient.chat``/``chat_async``/
-# ``probe_provider_readiness``) and the real openai SDK; only the socket is a recording
-# ``httpx`` peer. Keys are dummies; nothing reaches a provider.
+# Every case below goes through the public client (``LLMClient.chat``/``probe_provider_readiness``)
+# and the real openai SDK; only the socket is a recording ``httpx`` peer. Keys are dummies; nothing
+# reaches a provider.
 
 def _configure(monkeypatch, base_url, connection=""):
     """The default compatible endpoint, or a named compatible connection, at ``base_url``."""
@@ -114,9 +114,6 @@ def _private_gateway(monkeypatch, install_http, handler, base_url):
                  else httpx.Response(404, json={"detail": "Not Found"}))
 
 
-_DELIVERIES = ["sync", "async", "no_proxy_sync", "no_proxy_async"]
-
-
 _LOCAL = "http://localhost:11434/v1"  # private: a synthetic gateway (``_private_gateway``), never a socket
 _EDGE_ENDPOINTS = [
     ("https://OpenRouter.ai:443/api/v1/", True, True),
@@ -141,53 +138,52 @@ def _assert_stock_compatible_chat(request, compression_off):
         assert "plugins" not in wire
 
 
-# Attribution is origin-bound; the opt-out is namespace-bound. Exercise both across deliveries.
-@pytest.mark.parametrize("base_url,attributed,compression_off,delivery", [
-    *[(url, attributed, off, delivery)
+# Attribution is origin-bound; the opt-out is namespace-bound. Exercise both for a cached client and one of one call.
+@pytest.mark.parametrize("base_url,attributed,compression_off,no_proxy", [
+    *[(url, attributed, off, no_proxy)
       for url, attributed, off in [(_OR, True, True), (_LOCAL, False, False)]
-      for delivery in _DELIVERIES],
-    *[(url, attributed, off, "sync") for url, attributed, off in _EDGE_ENDPOINTS],
+      for no_proxy in (False, True)],
+    *[(url, attributed, off, False) for url, attributed, off in _EDGE_ENDPOINTS],
 ])
 def test_compatible_endpoint_sends_app_identity_only_to_openrouter(
-        isolated, monkeypatch, install_http, base_url, attributed, compression_off, delivery):
+        isolated, monkeypatch, install_http, base_url, attributed, compression_off, no_proxy):
     sent = []
     _keepalive_wire(monkeypatch, _peer(sent))
     if base_url == _LOCAL:
         _private_gateway(monkeypatch, install_http, _peer(sent), base_url)
     model = _configure(monkeypatch, base_url)
-    client, (msg, usage) = _chat(model, delivery)
-    client, (again, next_usage) = _chat(model, delivery, client)  # the cached client serves the repeat
+    client, (msg, usage) = _chat(model, no_proxy)
+    client, (again, next_usage) = _chat(model, no_proxy, client)  # the cached client serves the repeat
     assert msg["content"] == again["content"] == "ok" and len(sent) == 2
     assert usage["provider"] == next_usage["provider"] == "openai-compatible"
     for request in sent:
         assert _identity(request) == (OPENROUTER_APP_HEADERS if attributed else _ABSENT)
         assert "x-openrouter-metadata" not in request.headers
         _assert_stock_compatible_chat(request, compression_off)
-    cached = client._async_remote_clients if delivery == "async" else client._remote_clients
-    assert len(cached) == (1 if delivery in ("sync", "async") else 0)
+    assert len(client._remote_clients) == (0 if no_proxy else 1)
 
 
-@pytest.mark.parametrize("delivery", _DELIVERIES)
+@pytest.mark.parametrize("no_proxy", [False, True])
 @pytest.mark.parametrize("base_url,attributed", [(_OR, True), ("https://compat.example/v1", False)])
-def test_named_compatible_connection_follows_the_same_rule(isolated, monkeypatch, base_url, attributed, delivery):
+def test_named_compatible_connection_follows_the_same_rule(isolated, monkeypatch, base_url, attributed, no_proxy):
     sent = []
     _keepalive_wire(monkeypatch, _peer(sent))
-    _, (message, usage) = _chat(_configure(monkeypatch, base_url, connection="orc"), delivery)
+    _, (message, usage) = _chat(_configure(monkeypatch, base_url, connection="orc"), no_proxy)
     [request] = sent
     assert message["content"] == "ok" and usage["provider"] == "openai-compatible"
     assert _identity(request) == (OPENROUTER_APP_HEADERS if attributed else _ABSENT)
     _assert_stock_compatible_chat(request, attributed)
 
 
-@pytest.mark.parametrize("delivery", _DELIVERIES)
+@pytest.mark.parametrize("no_proxy", [False, True])
 @pytest.mark.parametrize("location", ["https://elsewhere.example/v1/chat/completions",
                                       "https://openrouter.ai/api/v1/other/chat/completions"],
                          ids=["cross_origin", "same_origin"])
-def test_attributed_compatible_endpoint_follows_no_redirect(isolated, monkeypatch, location, delivery):
+def test_attributed_compatible_endpoint_follows_no_redirect(isolated, monkeypatch, location, no_proxy):
     sent = []
     _keepalive_wire(monkeypatch, _peer(sent, redirect_from="openrouter.ai", location=location))
     with pytest.raises(Exception):
-        _chat(_configure(monkeypatch, _OR), delivery)
+        _chat(_configure(monkeypatch, _OR), no_proxy)
     assert sent and all(str(request.url) == _OR + "/chat/completions" for request in sent)
 
 
@@ -206,19 +202,17 @@ def test_without_the_refusal_the_redirect_would_carry_the_identity(isolated, mon
     assert _identity(sent[1]) == OPENROUTER_APP_HEADERS
 
 
-@pytest.mark.parametrize("delivery", ["sync", "async"])
-def test_unattributed_compatible_endpoint_keeps_following_redirects(isolated, monkeypatch, delivery):
+def test_unattributed_compatible_endpoint_keeps_following_redirects(isolated, monkeypatch):
     sent = []
     _keepalive_wire(monkeypatch, _peer(sent, redirect_from="compat.example"))
-    _, (msg, _usage) = _chat(_configure(monkeypatch, "https://compat.example/v1"), delivery)
+    _, (msg, _usage) = _chat(_configure(monkeypatch, "https://compat.example/v1"))
     assert msg["content"] == "ok"
     assert [request.url.host for request in sent] == ["compat.example", "elsewhere.example"]
     assert all(_identity(request) == _ABSENT for request in sent)
 
 
-@pytest.mark.parametrize("delivery", ["sync", "async"])
 @pytest.mark.parametrize("failure", ["missing_default_client", "rejected_options"])
-def test_an_sdk_without_a_redirect_refusing_client_sends_unlabelled(isolated, monkeypatch, caplog, failure, delivery):
+def test_an_sdk_without_a_redirect_refusing_client_sends_unlabelled(isolated, monkeypatch, caplog, failure):
     """The SDK's own client carries the first request on the same route, key and endpoint; only the
     app identity is left off. No retry, no other route, one diagnostic per client construction."""
     import logging
@@ -228,14 +222,13 @@ def test_an_sdk_without_a_redirect_refusing_client_sends_unlabelled(isolated, mo
     def rejected(**_kwargs):
         raise TypeError("SDK client does not accept the requested options")
 
-    name = "DefaultAsyncHttpxClient" if delivery == "async" else "DefaultHttpxClient"
-    monkeypatch.setattr(openai, name, None if failure == "missing_default_client" else rejected)
+    monkeypatch.setattr(openai, "DefaultHttpxClient", None if failure == "missing_default_client" else rejected)
     sent = []
     _socket_wire(monkeypatch, _peer(sent))
     model = _configure(monkeypatch, _OR)
     with caplog.at_level(logging.WARNING, logger="ouroboros.llm_routing"):
-        client, (msg, _usage) = _chat(model, delivery)
-        _chat(model, delivery, client)
+        client, (msg, _usage) = _chat(model)
+        _chat(model, client=client)
     assert msg["content"] == "ok" and len(sent) == 2
     for request in sent:
         assert str(request.url) == _OR + "/chat/completions"
@@ -259,7 +252,7 @@ def test_dedicated_openrouter_will_not_use_a_redirect_following_sdk_default(isol
     sent = []
     _socket_wire(monkeypatch, _peer(sent))
     with pytest.raises(RuntimeError, match="redirect-free client for OpenRouter"):
-        _chat("openai/gpt-5.6-sol", "sync")
+        _chat("openai/gpt-5.6-sol")
     assert sent == []
 
 
@@ -281,8 +274,7 @@ def test_direct_route_retains_default_headers_without_sdk_http_client(monkeypatc
 
 
 @pytest.mark.parametrize("bundle", [False, True], ids=["proxy", "proxy_and_extra_ca"])
-@pytest.mark.parametrize("delivery", ["sync", "async"])
-def test_proxied_install_still_refuses_redirects_with_identity(isolated, monkeypatch, bundle, delivery):
+def test_proxied_install_still_refuses_redirects_with_identity(isolated, monkeypatch, bundle):
     """A proxy-routed install keeps the SDK Default client's proxy mounts, still holding the refusal."""
     import certifi
 
@@ -295,7 +287,7 @@ def test_proxied_install_still_refuses_redirects_with_identity(isolated, monkeyp
     _socket_wire(monkeypatch, _peer(sent, redirect_from="openrouter.ai"))
     assert net_transport.env_proxies_configured()
     with pytest.raises(Exception):
-        _chat(_configure(monkeypatch, _OR), delivery)
+        _chat(_configure(monkeypatch, _OR))
     assert len(sent) == 1 and str(sent[0].url) == _OR + "/chat/completions"
     assert _identity(sent[0]) == OPENROUTER_APP_HEADERS
 
@@ -304,9 +296,9 @@ def test_named_openrouter_route_wire_carries_categories(isolated, monkeypatch):
     sent = []
     monkeypatch.setenv("OPENROUTER_API_KEY", "dummy-key")
     _keepalive_wire(monkeypatch, _peer(sent))
-    for delivery in _DELIVERIES:
-        _chat("openai/gpt-5.6-sol", delivery)
-    assert len(sent) == 4 and {request.url.host for request in sent} == {"openrouter.ai"}
+    for no_proxy in (False, True):
+        _chat("openai/gpt-5.6-sol", no_proxy)
+    assert len(sent) == 2 and {request.url.host for request in sent} == {"openrouter.ai"}
     for request in sent:
         assert _identity(request) == {"HTTP-Referer": "https://ouroboros-agent.ai/", "X-OpenRouter-Title": "Ouroboros",
                                       "X-OpenRouter-Categories": "personal-agent,programming-app"}
@@ -314,13 +306,12 @@ def test_named_openrouter_route_wire_carries_categories(isolated, monkeypatch):
 
 @pytest.mark.parametrize("base,disabled", [(_OR, True), ("https://openrouter.ai/other/v1", False),
                                            ("https://proxy.example.com/openrouter.ai/api/v1", False)])
-@pytest.mark.parametrize("delivery", ["sync", "async"])
-def test_openrouter_compression_opt_out_goes_only_to_public_api(isolated, monkeypatch, base, disabled, delivery):
+def test_openrouter_compression_opt_out_goes_only_to_public_api(isolated, monkeypatch, base, disabled):
     monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", base)
     monkeypatch.setenv("OPENROUTER_API_KEY", "dummy-key")
     sent = []
     _keepalive_wire(monkeypatch, _peer(sent))
-    _, (message, usage) = _chat("openrouter::vendor/model", delivery)
+    _, (message, usage) = _chat("openrouter::vendor/model")
     [request] = sent
     assert str(request.url) == base + "/chat/completions"
     assert message["content"] == "ok" and usage["provider"] == "openrouter"

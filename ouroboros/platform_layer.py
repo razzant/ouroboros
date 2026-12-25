@@ -17,7 +17,9 @@ import threading
 import time
 from typing import Any, Callable, List, Optional
 from ouroboros.git_selection import keep_reached_git
-from ouroboros.platform_darwin_abi import local_boot_witness, start_token  # noqa: F401 — platform facade
+from ouroboros.platform_darwin_abi import (  # noqa: F401 — platform facade
+    app_location_labels, is_unstable_macos_app_path, local_boot_witness, start_token,
+)
 from ouroboros.platform_peer import local_connection_peer  # noqa: F401 — platform facade
 from ouroboros import platform_tcp_owner as windows_tcp_owner  # noqa: F401 — loopback TCP owner / owner-only paths
 from ouroboros.platform_process_target import (  # noqa: F401 — platform facade
@@ -474,33 +476,30 @@ def unlink_lockfile(lock_path: pathlib.Path) -> None:
     _unlink_lock_path(pathlib.Path(lock_path), None)
 
 
-def open_path_external(path: pathlib.Path) -> None:
-    """Open a local path with the platform default application."""
+def open_path_external(path: pathlib.Path) -> "subprocess.Popen | None":
+    """Open a local path with the platform default application; the started helper's exit says whether there was one."""
 
     target = pathlib.Path(path)
     if IS_MACOS:
-        subprocess.Popen(["open", str(target)])
-    elif IS_WINDOWS:
-        os.startfile(str(target))  # type: ignore[attr-defined]
-    else:
-        from ouroboros.desktop_media import host_environment
+        return subprocess.Popen(["open", str(target)])
+    if IS_WINDOWS:
+        return os.startfile(str(target))  # type: ignore[attr-defined]  # raises when nothing opens it
+    from ouroboros.desktop_media import host_environment
 
-        subprocess.Popen(["xdg-open", str(target)], env=host_environment())
-
-
-def app_location_labels(path) -> list:
-    """What is measured about where an app copy runs: ``translocated`` (an ``AppTranslocation`` path component),
-    ``read-only mount`` (``statvfs`` sets ``ST_RDONLY``; a path that cannot be measured gets no label)."""
-    labels = ["translocated"] if any("AppTranslocation" in pathlib.Path(p).parts for p in (path, os.path.realpath(path))) else []
-    try:
-        return labels + (["read-only mount"] if os.statvfs(path).f_flag & os.ST_RDONLY else [])
-    except (OSError, AttributeError):  # Windows has no statvfs
-        return labels
+    return subprocess.Popen(["xdg-open", str(target)], env=host_environment())
 
 
-def is_unstable_macos_app_path(path: pathlib.Path) -> bool:
-    """Whether an app copy is translocated or on a read-only mount (a disk image); a writable volume is not."""
-    return bool(app_location_labels(path))
+def windows_process_search_paths() -> tuple[str, str, str, str, str | None] | None:
+    """Current Windows process's executable path, cwd, system and Windows directories, and native PATH.
+
+    Callers select this only for Windows. A failed observation returns None, not an empty directory set.
+    """
+    with contextlib.suppress(ImportError, OSError):
+        import win32api
+        with contextlib.suppress(win32api.error):
+            return (win32api.GetModuleFileName(0), os.getcwd(), win32api.GetSystemDirectory(),
+                    win32api.GetWindowsDirectory(), win32api.GetEnvironmentVariable("PATH"))
+    return None
 
 
 def ensure_windows_user_path(path: pathlib.Path) -> None:
@@ -633,11 +632,6 @@ def signal_pid(pid: int, signum: int = 0) -> bool:
     except OSError:
         return False
     return True
-
-
-def pid_is_signalable(pid: int) -> bool:
-    """Whether this caller can signal a PID (POSIX signal-zero, Windows presence); not identity/ownership."""
-    return pid > 0 and (pid_is_alive(pid) if IS_WINDOWS else signal_pid(pid))
 
 
 # Typed ``deliver_signal`` outcomes: delivery proves no identity and no exit; only ``absent`` (ESRCH) means gone.

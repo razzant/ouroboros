@@ -342,34 +342,6 @@ def test_unknown_model_image_reaches_the_vision_query_payload(cold, monkeypatch,
     assert cold.network == []
 
 
-@pytest.mark.parametrize("model", [
-    pytest.param(UNKNOWN, id="openrouter"),
-    pytest.param("openai-compatible::giga-osa-glm53/glm-5.3-flash", id="openai-compatible-incident"),
-    pytest.param("anthropic::acme-never-listed-1", id="direct-anthropic"),
-])
-def test_unknown_model_image_reaches_the_async_send_payload(cold, monkeypatch, model):
-    """The async lane is a send path of its own; it carries the image like the sync one.
-    ``no_proxy`` keeps it off the OpenRouter parameter fetch that predates this contract."""
-    import asyncio
-
-    from ouroboros.llm import LLMClient
-
-    original = LLMClient._normalize_payload_cache_ttl
-
-    def capture(self, target, payload):
-        original(self, target, payload)
-        raise _Captured(copy.deepcopy(payload))
-
-    monkeypatch.setattr(LLMClient, "_normalize_payload_cache_ttl", capture)
-    with pytest.raises(_Captured) as captured:
-        # conftest creates this loop before cold forbids network operations;
-        # constructing another Windows loop here would block its own self-pipe.
-        asyncio.get_event_loop().run_until_complete(
-            LLMClient().chat_async(_image_messages(), model=model, max_tokens=128, no_proxy=True))
-    assert _payload_images(model, captured.value.payload) == [_expected_image(model)]
-    assert cold.network == []
-
-
 _FRESH_PROCESS = r"""
 import copy, json, socket, sys
 attempts = []

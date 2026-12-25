@@ -19,6 +19,8 @@ nothing native; the library handle opens on the first macOS call.
 from __future__ import annotations
 
 import functools
+import os
+import pathlib
 import struct
 import sys
 
@@ -130,6 +132,21 @@ def kept_spelling(path: str, *, directory_fd: int | None = None) -> str | None:
             os.close(fd)
     kept = os.fsdecode(raw.split(b"\0", 1)[0])
     return kept if kept.startswith("/") else None
+
+
+def app_location_labels(path) -> list:
+    """What is measured about where an app copy runs: ``translocated`` (an ``AppTranslocation`` path component),
+    ``read-only mount`` (``statvfs`` sets ``ST_RDONLY``; a path that cannot be measured gets no label)."""
+    labels = ["translocated"] if any("AppTranslocation" in pathlib.Path(p).parts for p in (path, os.path.realpath(path))) else []
+    try:
+        return labels + (["read-only mount"] if os.statvfs(path).f_flag & os.ST_RDONLY else [])
+    except (OSError, AttributeError):  # Windows has no statvfs
+        return labels
+
+
+def is_unstable_macos_app_path(path: pathlib.Path) -> bool:
+    """Whether an app copy is translocated or on a read-only mount (a disk image); a writable volume is not."""
+    return bool(app_location_labels(path))
 
 
 def wait_child_status(pid: int, *, nohang: bool) -> tuple[int, int]:

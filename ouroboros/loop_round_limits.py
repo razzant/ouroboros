@@ -1369,6 +1369,7 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
     from ouroboros.context_budget import ContextReclaimRequest
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.context_source_view import emergency_address_view
+    from ouroboros.window_learning import read_room
 
     measurement = disposition.measurement
     tool_ctx = ctx.tools._ctx
@@ -1397,8 +1398,7 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
         measure_candidate=measure_candidate,
         trace_refs_by_tool_call_id=reclaim_trace_refs(tool_ctx),
         drive_root=pathlib.Path(ctx.drive_root or ctx.drive_logs.parent), task_id=ctx.task_id,
-        usable_input=(measurement.capacity_total_tokens - measurement.response_reserve_tokens
-                      if measurement.capacity_total_tokens is not None else None),
+        usable_input=read_room(ctx, disposition),
         **({"release_shown_chosen": bool(policy.get("provider_refused"))}
            if policy and rung == "bodies" else {}),
     )
@@ -1433,7 +1433,7 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
     mode = str(ctx.active_context_mode or "max")
     before = plan.projection(mode)
     capacity = measurement.capacity_total_tokens
-    from ouroboros.window_learning import route_schema_trials
+    from ouroboros.window_learning import in_walk, route_schema_trials
     trials = (route_schema_trials(ctx.tools, ctx.messages, ctx.tool_schemas, mode, plan.model, plan.provider == "local")
               if capacity is not None else None)
     unread = start_unread(ctx.tools._ctx, getattr(ctx, "accumulated_usage", None))
@@ -1449,7 +1449,7 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
                             else max(1, int(measurement.capacity_deficit_tokens or 0))),
             **({"slack_tokens": int(room)} if room else {}),
             unsent_start=unread, **{name: True for name, asked in (
-                ("telling_floor", telling_floor), ("tellings_only", tellings_only), ("last_forms", last_forms)) if asked},
+                ("telling_floor", telling_floor), ("tellings_only", tellings_only), ("last_forms", last_forms), ("long_to_nano", in_walk(ctx))) if asked},
         )
     def carried(view):  # what a request holds of memory: its system text and the program data row beside the transcript
         return view.system_content_json, getattr(view, "room_data", "")

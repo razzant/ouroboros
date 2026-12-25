@@ -31,6 +31,5 @@ def stub_delegate_engines(monkeypatch):
     monkeypatch.setattr(maintenance, "start_maintenance", lambda *_a, **_kw: pytest.fail("real install forbidden"))
     monkeypatch.setattr(maintenance, "ensure_owned_gateway", daemon.ensure_owned_gateway)
     monkeypatch.setattr(maintenance, "read_owned_gateway", daemon.read_owned_gateway)
-    monkeypatch.setattr(LLMClient, "chat_async", lambda *_a, **_k: pytest.fail("real provider forbidden"))
     monkeypatch.setattr(LLMClient, "chat", lambda *_a, **_k: pytest.fail("real provider forbidden"))
     return calls
