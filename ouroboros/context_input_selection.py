@@ -953,10 +953,10 @@ def _declared_omissions(task: Dict[str, Any], spec: Any) -> Any:
                                other_conversations=False, owner_words=declared_inputs_carry_owner_words(task))
 
 
-def declared_receipt_section(task: Dict[str, Any], held_omitted: Any = ()) -> str:
+def declared_receipt_section(task: Dict[str, Any], held_omitted: Any = (), *, governed: bool = True) -> str:
     """``## Input source selection``: the native request's receipt, the one builder's view named in it, and the notes
     whose heads, with the heads theirs link, a shared child of this situation would hold (``held_omitted``, the
-    claiming topics; none named when none claim it)."""
+    claiming topics; none named when none claim it). ``governed`` False: a governing text could not be loaded."""
     from ouroboros.subagent_work_order import input_source_selection_receipt  # D03->D07 is lazy-only
 
     receipt = input_source_selection_receipt(task, native=True)
@@ -964,4 +964,6 @@ def declared_receipt_section(task: Dict[str, Any], held_omitted: Any = ()) -> st
         receipt["omitted_automatic"].append("the heads of the knowledge notes that claim this work's room, and of the "
                                             "notes their heads link, which a shared child holds: "
                                             + ", ".join(held_omitted))
+    if not governed:
+        receipt["omitted_automatic"].append("SYSTEM.md or BIBLE.md: it could not be loaded, as its place above says")
     return "## Input source selection\n\n" + json.dumps(receipt, ensure_ascii=False, sort_keys=True)

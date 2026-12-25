@@ -48,6 +48,7 @@ JOURNAL_NAME = "knowledge_history.jsonl"
 INDEX_SOURCE_TYPE = "knowledge_index_source"
 UNKNOWN = "unknown"  # knowledge.UNKNOWN_STAMP: a fact the row does not carry
 _BLOCK = 8 * 1024 * 1024  # one backward read of the journal; a longer line grows across reads
+_TAIL_BLOCK = 64 * 1024  # one backward look for the end of its last whole row
 WRITE_TAIL_BYTES = 8 * 1024 * 1024  # a write keeps both texts whole on a miss
 _FIRST_LINE_CHARS = 120
 _CLAIMS_PUBLICATION, _HEAD_REVIEW = "claims_published", "head_reviewed"  # commit rows beside a note's versions
@@ -172,13 +173,25 @@ def _journal_position(handle: Any, offset: int) -> dict:
     return {"offset": offset, "check": hashlib.sha256(ending).hexdigest()}
 
 
+def _whole_rows_end(handle: Any, end: int) -> int:
+    """The offset after the last whole row before ``end``, read backwards from there: as a rule it is ``end`` itself."""
+    while end:
+        start = max(0, end - _TAIL_BLOCK)
+        handle.seek(start)
+        if cut := handle.read(end - start).rfind(b"\n") + 1:
+            return start + cut
+        end = start
+    return 0
+
+
 def knowledge_changes(root: Any, boundary: Any, gaps: set) -> tuple[list, Any]:
     """Other foci's changed pages since accepted byte positions, in first-write order per journal.
 
     The first observation baselines existing journals; an accepted empty map sees new ones from zero.
     Only a fixed ending check precedes unread bytes; unchanged journals are never opened. Invalid
     complete rows are disclosed and skipped; missing/shortened journals drop/re-baseline their cursor.
-    Baselines succeed per journal; an unfinished tail waits while its complete prefix advances.
+    Baselines succeed per journal, at the end of its last whole row; an unfinished tail waits while its complete prefix
+    advances.
     Other unreadable positions stay put. This reader writes nothing.
     """
     root, previous = Path(root), boundary or {}
@@ -205,13 +218,16 @@ def knowledge_changes(root: Any, boundary: Any, gaps: set) -> tuple[list, Any]:
             if end == prior["offset"]:
                 continue
             if end < prior["offset"]:
-                del current[scope]
                 reset_gap = f"knowledge journal shortened ({scope}): {source}, {prior['offset']} → {end} bytes"
             with journal.open("rb") as handle:
                 if boundary is None or reset_gap:
-                    current[scope] = _journal_position(handle, end)
+                    whole = _whole_rows_end(handle, end)
+                    current[scope] = _journal_position(handle, whole)
                     if reset_gap:
-                        gaps.add(f"{reset_gap}; re-baselined at current end")
+                        gaps.add(f"{reset_gap}; re-baselined at {whole}")
+                    if whole != end:
+                        gaps.add(f"knowledge changes unreadable ({scope}): {source}, bytes {whole}..{end} "
+                                 f"(end exclusive); incomplete row pending; position stops at {whole}")
                     continue
                 if _journal_position(handle, prior["offset"]) != prior:
                     raise ValueError("accepted journal ending changed")

@@ -428,7 +428,7 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
 
 
 def list_elements(snapshot):
-    if not snapshot.active:
+    if not snapshot.holds("story"):  # a story whose conversations could not be read is drawn, so it gives way as ever
         return []
     room = snapshot.room or {}
     lane1, lane2 = room.get("lane1") or [], room.get("lane2") or []

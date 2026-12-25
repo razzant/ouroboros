@@ -291,6 +291,15 @@ def _task_hard_bound_reached(q: Any, task_id: str, *, now: float) -> bool:
         return True
 
 
+def kick_graceful_stop(task_id: str) -> None:
+    """``begin_graceful_stop`` on a thread of its own: no door waits for it. One that cannot start leaves the durable
+    intent to the watchdog."""
+    try:
+        threading.Thread(target=begin_graceful_stop, args=(task_id,), name=f"owner-stop-{task_id[:8]}", daemon=True).start()
+    except Exception:
+        log.debug("owner-stop thread failed for %s", task_id, exc_info=True)
+
+
 def begin_graceful_stop(task_id: str) -> None:
     """Ingress kick-off: run one orchestration pass off the HTTP thread.
 
@@ -303,17 +312,15 @@ def begin_graceful_stop(task_id: str) -> None:
 
     try:
         from ouroboros.cancel_intents import active_intent
-        from supervisor.conversation_lane import armed, failed_boot_presence_intake, spawn_refusal
+        from supervisor.conversation_lane import failed_boot_presence_intake
 
         intent = active_intent(q.DRIVE_ROOT, task_id)
         if isinstance(intent, dict) and not sweep_owner_stop_hold(q, task_id, intent, now=time.time()):
             with q._queue_lock:
                 meta = q.RUNNING.get(task_id)
-                drive_now = (failed_boot_presence_intake(meta) if meta is not None
-                             else not armed() and bool(spawn_refusal()))
-            # After a failed boot there is no watchdog. A resend may already have
-            # withdrawn the row seen by HTTP; ordinary custody resolves the miss.
-            if drive_now:
+            # Nothing runs to be wrapped up: a queued row ends now, not at the watchdog's tick, and after a failed
+            # boot there is no watchdog. A resend may have withdrawn the row HTTP saw; custody resolves the miss.
+            if meta is None or failed_boot_presence_intake(meta):
                 q.drive_cancel_intent_scope(task_id)
     except Exception:
         log.warning("owner-stop ingress orchestration failed for %s", task_id, exc_info=True)

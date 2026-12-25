@@ -646,60 +646,6 @@ def mark_finalize_control_drained(
     return bool(recorded)
 
 
-def mark_intent_scope(drive_root: Any, task_id: str, scope: str) -> bool:
-    """Widen an EXISTING intent's scope; never mints one. Returns whether it changed.
-
-    The ingress owns minting and scope (owner batch-4 1=A); a watchdog replay
-    reads the recorded shape before custody starts.
-
-    WIDEN-ONLY (GR2-1d): ``single`` → ``cascade`` is the one legal transition.
-    ``cascade`` → ``single`` is refused as a no-op plus a forensic row — a
-    narrowed record would make the watchdog replay the root alone while its
-    descendants kept running, exactly the shape the scope exists to prevent.
-
-    A corrupt projection raises ``CancelIntentProjectionCorrupt``; it cannot
-    certify there is no intent to widen.
-    """
-    try:
-        tid = _valid_task_id(task_id)
-    except ValueError:
-        return False
-    scope_text = str(scope or "").strip()
-    if not scope_text:
-        return False
-    changed: Dict[str, Any] = {}
-    narrowed: Dict[str, Any] = {}
-
-    def _mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        changed.clear()
-        narrowed.clear()
-        intents = _load_intents(current, strict=True)
-        row = intents.get(tid)
-        if not isinstance(row, dict) or str(row.get("scope") or "") == scope_text:
-            return None
-        if str(row.get("scope") or "") == SCOPE_CASCADE:
-            narrowed.update(row)
-            return None
-        intents[tid] = {**row, "scope": scope_text}
-        changed.update(intents[tid])
-        return _encode_intents(intents)
-
-    try:
-        update_json_locked(_intents_path(drive_root), _mutate, strict_existing_dict=True)
-    except ValueError as exc:
-        raise _refuse_corrupt(drive_root, tid, "mark_intent_scope", exc) from exc
-    except Exception:
-        log.debug("cancel-intent scope update failed for %s", task_id, exc_info=True)
-        return False
-    if narrowed:
-        _record_press(drive_root, "scope_narrow_refused", tid, narrowed,
-                      scope=SCOPE_CASCADE, requested_scope=scope_text)
-        return False
-    if changed:
-        _record_press(drive_root, "scope_recorded", tid, changed, scope=scope_text)
-    return bool(changed)
-
-
 def active_intents(
     drive_root: Any, *, disclose_corruption: bool = False, strict: bool = False, include_close: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
