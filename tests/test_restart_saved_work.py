@@ -1271,3 +1271,65 @@ def test_work_that_arrived_after_the_returns_were_named_returns_with_them(tmp_pa
     for task_id in late:
         hold = budget_hold_fact(rows[task_id])
         assert (hold is None) if door_named else hold["reason"] == HOLD_SAVED_WORK, (task_id, hold)
+
+
+@pytest.mark.parametrize("before", ["restart", "quit_and_resume", "a_crash_and_a_restart"])
+def test_a_work_that_came_back_still_has_its_one_crash_retry(tmp_path, monkeypatch, before):
+    """A return raises the attempt, and no process has died: the first crash after it goes on from the saved state. The
+    second crash ends the work, also when a Restart stood between the two and the retry was still waiting in the queue."""
+    import queue as stdqueue
+
+    from supervisor import task_reaper, worker_health
+    from supervisor.restart_retention import prepare_restart_returns
+    from tests._worker_recovery_helpers import _make_worker
+    from tests.test_owner_wait_restart import InertProcess
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    _pool_events(workers, monkeypatch)
+    jobs = stdqueue.Queue()
+    for owner, name, value in (
+            (task_reaper, "reap_queue", jobs), (queue, "_reap_queue", jobs), (queue, "_ensure_reaper_started", lambda: None),
+            (workers, "respawn_worker", lambda *_a, **_k: None), (workers, "send_with_budget", lambda *_a, **_k: None),
+            (workers, "_LAST_SPAWN_TIME", 0), (workers, "_reconcile_confirmed_dead_review_owner", lambda *_a: None),
+            (workers, "reconstruct_task_cost", lambda *_a, **_k: {}), (workers, "repo_writer_task_allowed", lambda _task: True),
+            (state, "budget_remaining", lambda *_a, **_k: 5.0)):
+        monkeypatch.setattr(owner, name, value)
+
+    def crashes():
+        wid = int(workers.RUNNING["long"]["worker_id"])
+        workers.WORKERS[wid] = _make_worker(wid=wid, busy_task_id="long", exitcode=-9)
+        workers.ensure_workers_healthy()
+        worker_health.recover_confirmed_dead_worker(jobs.get_nowait())
+
+    def comes_back(by):
+        if by == "restart":
+            prepare_restart_returns(tmp_path, workers.RUNNING, workers.PENDING, transaction_id="tx-1")
+            _ack(tmp_path, "tx-1")
+        _stop_and_boot(queue, workers)
+        if by == "quit":
+            assert queue.resume_budget_paused_task("long")["ok"]
+
+    def goes_on():
+        workers.WORKERS.clear()
+        workers.WORKERS[0] = affirm_ready(workers.Worker(0, InertProcess(), stdqueue.Queue()))
+        workers.assign_tasks()
+        launched = workers.RUNNING["long"]["task"]
+        ctx, limit = _loop_ctx(tmp_path, "long", attempt=launched["_attempt"])
+        assert wc.load_recovery(ctx, launched["_working_recovery"])
+        wc.consume_recovery(ctx, launched["_working_recovery"])
+        wc.save_round(limit, "pre_effect")
+
+    _working_run(tmp_path, workers, "long")
+    if before == "a_crash_and_a_restart":
+        crashes()
+        comes_back("restart")
+    else:
+        comes_back("restart" if before == "restart" else "quit")
+        goes_on()
+        crashes()
+    assert [row["id"] for row in workers.PENDING] == ["long"], load_task_result(tmp_path, "long")
+    goes_on()
+    crashes()
+    ended = load_task_result(tmp_path, "long")
+    assert (ended["status"], ended["reason_code"]) == ("failed", "worker_crash_retry_exhausted") and not workers.PENDING
+    assert "after 2 crash(es)" in ended["result"]

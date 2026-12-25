@@ -601,7 +601,7 @@ _QUEUE_FACTS = ("_attempt", "_budget_pause", "_budget_pause_resume", "_working_r
                 "_budget_pause_hold", "_resume_selection", "_continuation_prepared", "queued_at", "priority",
                 "_queue_seq", "root_task_id", "drive_root", "budget_drive_root", "detached_at", "detached_by",
                 "_execution_handoff_sec", "_execution_consumed_sec", "execution_timeout_sec", "admitted_dispatch",
-                "budget_resumed_at", "owner_model", "owner_processing", "_seed_return", "_project_scope_none")
+                "budget_resumed_at", "owner_model", "owner_processing", "_seed_return", "_project_scope_none", "_worker_crashes")
 # What the durable row the turn's own start wrote holds of its built task (``agent._persist_running_record``).
 _STORED_FIELDS = ("chat_id", "actor_id", "project_id", "workspace_root", "workspace_mode", "memory_mode",
                   "task_contract", "metadata", "origin_message_ref", "origin_message_text", "model",

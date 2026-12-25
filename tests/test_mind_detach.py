@@ -100,6 +100,39 @@ def test_ready_detach_arms_then_parks_same_id_and_sleep_grant_is_single_use(tmp_
             assert q.resume_budget_paused_task("head")["ok"], "explicit owner Resume can release the retained sleep"
 
 
+def test_a_turn_taken_to_the_background_waits_for_the_work_in_its_rooms_folder(tmp_path, monkeypatch):
+    """The real row, parked by the supervisor and restored from the saved queue, still names the folder it writes in."""
+    from ouroboros import budget_pause
+    from ouroboros.project_admission import project_admission_basis
+    from ouroboros.project_lease import candidate_is_leasable, lane_folder, lane_holders
+    from ouroboros.projects_registry import create_project
+    from supervisor import message_bus
+    from tests.conversation_carrier_support import lane_row, park_lane_pause
+
+    q, _state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: SimpleNamespace(push_log=lambda *_a: None))
+    (tmp_path / "site").mkdir()
+    room = create_project(tmp_path, "site", working_dir=str(tmp_path / "site"))
+    _ctx, limit, _result = _arm(tmp_path, monkeypatch)
+    _fast_hold(monkeypatch, budget_pause)
+    _quiet_external(monkeypatch, budget_pause)
+    with pytest.raises(budget_pause.BudgetPauseRequested) as raised:
+        budget_pause.enter_cold_sleep(limit)
+    task = {"id": "head", "type": "task", "chat_id": 0, "_is_direct_chat": True, "_attempt": 1, "project_id": room["id"],
+            "_project_admission": project_admission_basis(room["id"], room, frozen=True)}
+    slot = lane_row(workers, task)
+    assert lane_folder(workers.RUNNING["head"]) == "", "in its chat it answers beside the room's work"
+    park_lane_pause(budget_pause.pause_event(task, raised.value.pause), worker_id=slot.wid)
+    budget_pause.end_dispatch_fence("head")
+    assert q.persist_queue_snapshot(reason="detached")
+    workers.PENDING[:] = []
+    assert q.restore_pending_from_snapshot() == 1
+    [parked] = workers.PENDING
+    assert lane_folder(parked) == room["working_dir"]
+    work = {"id": "work", "root_task_id": "work", "workspace_root": room["working_dir"], "workspace_mode": "external"}
+    assert not candidate_is_leasable(parked, lane_holders([{"task": work}], [parked]))
+
+
 @pytest.mark.parametrize("kind", ["service", "delegated_run", "custody_unreadable"])
 def test_detach_refuses_blocker_list_without_arming(tmp_path, monkeypatch, kind):
     from ouroboros import model_sleep

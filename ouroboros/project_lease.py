@@ -110,16 +110,31 @@ def _body_lane(task: Dict[str, Any]) -> str:
     return serving_body() if _intent(task).get("kind") == "system_repo" else ""
 
 
+def _working_folder(task: Dict[str, Any]) -> str:
+    """The shared folder a top-level row works in: the one it records, else the in-place serving checkout its explicit
+    ``system_repo`` intent works in, else its room's for a chat turn the mind took to the background
+    (``continue_in_background``): it goes on there (``workspace_admission.room_lens_applies``), and only its admission
+    names that folder. In its chat the same turn holds none."""
+    if folder := recorded_folder(task) or _body_lane(task):
+        return folder
+    from ouroboros.project_admission import admitted_folder
+    from ouroboros.workspace_admission import room_lens_applies
+
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    if not (task.get("detached_at") or metadata.get("detached_at")) or not room_lens_applies(task):
+        return ""
+    return admitted_folder(task.get("_project_admission"), _task_project_id(task)) or ""
+
+
 def lane_folder(task: Any) -> str:
-    """The shared folder whose lane a top-level row holds, as its row records it, else ``""``: its external folder
-    (a pending move's projection ``_placement_folder``, ``project_placement.placement_folder``, stands for the one its
-    readmission will select), else the in-place serving checkout its explicit ``system_repo`` intent works in."""
+    """The shared folder whose lane a top-level row holds, as its row records it, else ``""``: the one it works in
+    (``_working_folder``); a pending move's projection ``_placement_folder`` (``project_placement.placement_folder``)
+    stands for the one its readmission will select."""
     task = _as_task(task)
     if not _is_lane_occupant(task):
         return ""
     placement = task.get("_placement_folder")  # publication encodes an unset field as null, not as an empty move
-    folder = recorded_folder(task) if placement is None else str(placement)
-    return folder or _body_lane(task)
+    return _working_folder(task) if placement is None else str(placement) or _body_lane(task)
 
 
 def _reads_only(task: Any) -> bool:
@@ -303,7 +318,7 @@ def _sleepers(pending: Iterable[Any]) -> dict[int, tuple[dict, str, bool]]:
         if _is_lane_occupant(task) and (task.get("_budget_pause") or task.get("_budget_pause_resume")):
             cold = carrier_keeps_custody(task, project_lane=True)
             if (cold or _asleep(task)) and not resumes_on_lane(task):
-                observed[id(task)] = (task, recorded_folder(task) or _body_lane(task), cold)
+                observed[id(task)] = (task, _working_folder(task), cold)
     return observed
 
 

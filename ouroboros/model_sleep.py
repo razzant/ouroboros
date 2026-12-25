@@ -848,13 +848,15 @@ def _named_rows(ctx: Any, chosen: Dict[str, Any]) -> tuple:
 
 def _own_lane_folder(ctx: Any) -> str:
     """The folder whose lane this root's tree holds, as its own row records it (``project_lease.lane_folder``): its
-    recorded folder, or the serving checkout an explicit ``system_repo`` intent edits in place; ``""`` for none."""
+    recorded folder, the serving checkout an explicit ``system_repo`` intent edits in place, or its room's for a chat
+    turn taken to the background; ``""`` for none."""
     from ouroboros.project_lease import lane_folder, note_serving_body
 
     note_serving_body(getattr(ctx, "serving_repo_dir", None) or getattr(ctx, "repo_dir", None))
+    metadata = getattr(ctx, "task_metadata", None) or {}
     return lane_folder({"workspace_root": str(getattr(ctx, "workspace_root", "") or ""),
-                        "workspace_mode": str(getattr(ctx, "workspace_mode", "") or ""),
-                        "metadata": getattr(ctx, "task_metadata", None) or {}})
+                        "workspace_mode": str(getattr(ctx, "workspace_mode", "") or ""), "metadata": metadata}) or (
+        str(metadata.get("_project_room_dir") or "") if metadata.get("detached_at") else "")
 
 
 def _cold_sleep_words(ctx: Any, chosen: Dict[str, Any]) -> str:

@@ -1,7 +1,7 @@
 """Regression tests for worker crash retry loop fixes.
 
 Covers:
-- Retry limit enforced (attempt > QUEUE_MAX_RETRIES → STATUS_FAILED, no requeue)
+- Retry limit enforced (crashes > QUEUE_MAX_RETRIES → STATUS_FAILED, no requeue)
 - Attempt counter incremented before requeue
 - Already-completed task is not requeued after crash
 - A signal death takes the same one retry (no crash-storm fence, no signal special case)
@@ -73,12 +73,14 @@ def _isolate_worker_crash_state(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def _make_task(task_id="abc123", attempt=1, chat_id=1):
+    """A later attempt here is a crash's retry, so its earlier crashes are on the row."""
     return {
         "id": task_id,
         "type": "task",
         "chat_id": chat_id,
         "text": "test",
         "_attempt": attempt,
+        "_worker_crashes": attempt - 1,
     }
 
 
@@ -260,10 +262,10 @@ def test_crash_retry_admission_block_terminalizes_task(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_retry_limit_exhausted_marks_failed(tmp_path):
-    """When attempt > QUEUE_MAX_RETRIES, task is marked failed — not requeued."""
+    """When its crashes exceed QUEUE_MAX_RETRIES, task is marked failed — not requeued."""
     import supervisor.workers as W
 
-    task = _make_task(task_id="t002", attempt=2)  # attempt=2 > QUEUE_MAX_RETRIES=1
+    task = _make_task(task_id="t002", attempt=2)  # its second crash > QUEUE_MAX_RETRIES=1
     worker = _make_worker(busy_task_id="t002", exitcode=-11)
 
     W.DRIVE_ROOT = tmp_path

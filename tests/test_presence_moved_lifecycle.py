@@ -681,7 +681,7 @@ def test_a_saved_turn_whose_row_cannot_be_read_ends_through_its_worker_failure_a
     tid = built["id"]
     _boot_window_row(root, tid, built)
     task = {**built, "drive_root": str(root), "_attempt": 2, "_working_recovery": {"cause": "owner_restart"},
-            "metadata": {**built["metadata"], "presence_request_waits": False}}
+            "_worker_crashes": 1, "metadata": {**built["metadata"], "presence_request_waits": False}}
     _mirror_assigned_running_status(task)
     assert load_task_result(root, tid)["execution_owner"]["kind"] == "pooled"
     slot = _slot(workers, 91, os.getpid(), tid, lane="project")
@@ -703,7 +703,7 @@ def test_a_saved_turn_whose_row_cannot_be_read_ends_through_its_worker_failure_a
     assert workers.RUNNING[tid] is meta and slot.busy_task_id == tid
     after_failure = load_task_result(root, tid)
     assert after_failure["status"] == ("failed" if own_terminal else "running")
-    # The exited worker's recovery: its own terminal published, else the crash policy's end of a second attempt.
+    # The exited worker's recovery: its own terminal published, else the crash policy's end at a second crash.
     events, respawned = stdqueue.Queue(), []
     slot.proc = SimpleNamespace(pid=4242, is_alive=lambda: False, exitcode=0)
     monkeypatch.setattr(workers, "QUEUE_MAX_RETRIES", 1)

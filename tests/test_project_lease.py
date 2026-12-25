@@ -363,6 +363,24 @@ def test_the_lane_is_its_trees_while_a_sleeping_root_waits_on_live_members():
     assert not candidate_is_leasable(other_kid, first)
 
 
+def test_a_chat_turn_taken_to_the_background_takes_its_turn_in_its_rooms_folder():
+    """In its chat a turn answers beside the room's work. Taken to the background it goes on writing in the same folder,
+    which only its admission names: it waits for the work there, and the next work waits for it. Asleep, it keeps the
+    folder while a writing helper of its own is at work. A room with no folder has no turn to take."""
+    shared = "/work/shared"
+    turn = {**_task("p", tid="t1"), "root_task_id": "t1", "_is_direct_chat": True,
+            "_project_admission": {"project_id": "p", "project": {"id": "p", "working_dir": shared}}}
+    moved, work = {**turn, "detached_at": 1.0}, _in("p", "r1", shared)
+    assert lane_folder(turn) == "" and wait_folders(moved) == (shared,)
+    assert not candidate_is_leasable(moved, lane_holders([_meta(work)], [moved]))
+    assert not candidate_is_leasable(work, lane_holders([_meta(moved)], [work]))
+    asleep = {**moved, "_budget_pause": {"reason": "sleep"}}
+    helper = _in("p", "k1", shared, role="subagent", root="t1")
+    assert not candidate_is_leasable(work, lane_holders([_meta(helper)], [asleep, work]))
+    assert candidate_is_leasable(work, lane_holders([], [asleep, work])), "asleep alone it gives its turn up"
+    assert lane_folder({**moved, "_project_admission": {"project_id": "p", "project": {"id": "p", "working_dir": ""}}}) == ""
+
+
 def test_one_recorded_folder_is_one_lane_whichever_room_starts_work_in_it():
     """Owner 15.11.2026: independent pooled work in one external folder waits its turn across rooms, and since
     #4538 whatever its scope."""
