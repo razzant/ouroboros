@@ -107,9 +107,12 @@ def mark_sources(root: Any, marks: Iterable[Mapping[str, Any]], lineage: Mapping
             human = owner_speech(row, author)
             route = transport_facts(_mapping(row.get("transport")))  # its ids are the address's to tell, not the name's
             label = label_under_route(row, author, route) if route else str(author.get("label") or "")
+            if not human and label.casefold().startswith("my human"):  # a name anybody can give themselves outside
+                label = f"someone named {label!r}"
             author = {**author, "label": _my_human(label, row) if human else label}
             found[digest] = {"header": memory_row_header(targets[digest], row, author=author), "human": human,
-                             "parts": [part for part in quote_parts(row, root) if part.strip()],
+                             # a question closed without an answer holds the host's words alone
+                             "parts": [part for part in quote_parts(row, root) if part.strip()] if row.get("type") != "quiz_closed" else [],
                              "pressed": _pressed(row, root) if human else ""}
         except Exception:
             log.warning("the row of a mark could not be named", exc_info=True)

@@ -64,6 +64,7 @@ def test_a_mark_names_who_spoke_in_the_row_and_never_takes_it_from_the_quote(tmp
     assert 'pressed "Send it" (the option is the card\'s text) and wrote words beside it, not quoted\n' in drawn["beside"]
     assert 'pressed "Send it" (the option is the card\'s text) and wrote: "but not today"\n' in drawn["comment"]
     assert f"closed — on [My human, closing a question; {addr(closed)}]; " in drawn["closed"]
+    assert "my_human_said_there" not in _mark(ctx, address=addr(closed), text="closed again"), "the host's sentence is not theirs"
     assert "Claude Code" in drawn["program"].split(']: "')[0] and "[My human" not in drawn["program"]
     assert drawn["promise"].startswith("- [room; Main] promise — on [Ouroboros") and "Mine:" not in drawn["promise"]
     assert drawn["lesson"].startswith("- [room; Main] lesson — on task task0001; marked by ")
@@ -208,21 +209,43 @@ def test_a_telling_names_the_marks_on_a_note_it_takes_and_its_receipt_survives_a
     store = ChronicleStore(tmp_path)
     record = store.get(told["node_id"])
     monkeypatch.setattr("ouroboros.memory_view_marks.named_marks", lambda *a: (_ for _ in ()).throw(OSError("busy")))
-    [line] = receipts.standing_marks(store, record)
+    [line] = receipts.standing_marks(store, record, record["author"])
     assert "could not be read here (OSError)" in line and made["mark_id"] in line  # one line, never the whole receipt
     old = {**record, "metadata": {"coverage_facts": {"marks": 3}}}  # written before the marks were named
-    assert receipts.standing_marks(store, old) == ["marks that stood on what this took when it was written: 3"]
+    assert receipts.standing_marks(store, old, record["author"]) == ["marks that stood on what this took when it was written: 3"]
 
 
-def test_a_helper_is_named_the_marks_of_its_own_room_and_the_global_ones(tmp_path):
-    from ouroboros.tools.chronicle_coverage import marks_on
+def test_a_helpers_draft_names_its_own_rooms_marks_and_the_mind_that_accepts_it_all_of_them(tmp_path):
+    """Written through the tool: the rows' own speakers never stand for the writer, whose room decides what it is shown."""
+    from tests._chronicle_pages import read_everything
 
-    ctx = ctx_for(tmp_path)
-    foreign, here, everywhere = (_mark(ctx, task_id="t1", text=text, **where)["mark_id"] for text, where in (
+    row = _row(1, "Shipped", "out", task_id="kid00001", root_task_id="root0001", delegation_role="subagent", parent_task_id="root0001")
+    chat(tmp_path, [row])
+    mind = ctx_for(tmp_path)
+    foreign, here, everywhere = (_mark(mind, address=addr(row), text=text, **where)["mark_id"] for text, where in (
         ("FOREIGN", {"room_id": "77"}), ("HERE", {}), ("ALL", {"scope": "global"})))
-    store, focus = ChronicleStore(tmp_path), {"room_id": "1"}
-    assert set(marks_on(store, {"focus": {**focus, "role": "child"}}, (), (), ["t1"])) == {here, everywhere}
-    assert set(marks_on(store, {"focus": {**focus, "role": "main"}}, (), (), ["t1"])) == {foreign, here, everywhere}
+    helper = read_everything(ctx_for(tmp_path, "kid00001", task_metadata={"delegation_role": "subagent", "parent_task_id": "root0001"}))
+    draft = write(helper, kind="telling", text="Told by a helper.", over=[{"room_id": "1", "from": addr(row), "to": addr(row)}])
+    assert draft["ok"], draft
+    if draft.get("offer"):
+        assert not any(mark in draft["effect"] for mark in (foreign, here, everywhere)), "an offer takes nothing yet"
+    else:
+        assert here in draft["effect"] and everywhere in draft["effect"] and foreign not in draft["effect"]
+    accepted = write(mind, kind="decision", target_id=draft["node_id"], accepted=True, reason="It says what happened")
+    assert accepted["ok"] and all(mark in accepted["effect"] for mark in (foreign, here, everywhere)), accepted
+
+
+def test_a_mark_in_a_projects_room_finds_the_projects_own_note(tmp_path):
+    from ouroboros.projects_registry import create_project
+
+    room = str(create_project(tmp_path, "orchard", name="Orchard")["chat_id"])
+    shelf = tmp_path / "projects" / "orchard" / "knowledge" / "quota"
+    shelf.mkdir(parents=True)
+    (shelf / "daily-watch.md").write_text("---\ntype: rule\nsummary: Who spends which quota\n---\nBody\n", encoding="utf-8")
+    ctx = ctx_for(tmp_path)
+    old = _mark(ctx, task_id="t1", text="Ask first, see quota/daily-watch.", room_id=room)
+    assert old["mark_id"] in str(_mark(ctx, task_id="t2", text="No need to ask (quota/daily-watch).", room_id=room)["also_standing"])
+    assert isinstance(_mark(ctx, task_id="t3", text="Main has no such note: quota/daily-watch.")["also_standing"], str)
 
 
 def test_a_mark_shown_with_its_words_reads_nothing_for_me(tmp_path):

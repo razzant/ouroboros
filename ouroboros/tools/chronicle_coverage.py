@@ -20,7 +20,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.chronicle_quotes import QuoteResolver, QuoteSource
-from ouroboros.chronicle_store import (DELEGATED_FOCUS_ROLES, ChronicleStore, ChronicleWriteUnconfirmed, PublishResult, is_late_review_mark,
+from ouroboros.chronicle_store import (ChronicleStore, ChronicleWriteUnconfirmed, PublishResult, is_late_review_mark,
                                        source_time_span, verify_quotes)
 from ouroboros.chronicle_task_coverage import task_rows
 from ouroboros.dialogue_provenance import quote_parts, row_author
@@ -363,18 +363,17 @@ def told_out(root: Path, last: Mapping[str, int], ends: Mapping[str, int]) -> Li
     return [room for room in ended if int(room) in projects]
 
 
-def marks_on(store: ChronicleStore, author: Mapping[str, Any], rows: Iterable[Any], records: Iterable[Any], tasks: Iterable[Any],
+def marks_on(store: ChronicleStore, rows: Iterable[Any], records: Iterable[Any], tasks: Iterable[Any],
              rooms: Iterable[str] = ()) -> List[str]:
     """The acting marks a page or a telling meets, by id: those whose target it takes (a row, a record or note, a work
-    it tells) and those of ``rooms`` it told out (``told_out``); a helper's, those of its own room and the global ones.
-    Kept in the record's coverage facts, so that its receipt names them (``memory_fold_receipt.standing_marks``). The
-    host's late reviews are no marks of mine."""
-    rooms, focus = set(rooms), author.get("focus") if isinstance(author.get("focus"), dict) else {}
+    it tells) and those of ``rooms`` it told out (``told_out``). Kept whole in the record's coverage facts; its receipt
+    names those its reader holds (``memory_fold_receipt.standing_marks``). The host's late reviews are no marks of mine."""
+    rooms = set(rooms)
     taken = {("chat_row", str(row)) for row in rows} | {("chronicle", str(ident)) for ident in records} | {
         ("task", str(task)) for task in tasks}
     key = {"chat_row": "row_sha256", "chronicle": "id", "task": "task_id"}
     found = []
-    for mark in store.active_marks(focus.get("room_id") if focus.get("role") in DELEGATED_FOCUS_ROLES else None):
+    for mark in store.active_marks(None):
         target = mark.get("target_ref") if isinstance(mark.get("target_ref"), dict) else {}
         kind = str(target.get("kind") or "")
         met = kind in key and (kind, str(target.get(key[kind]) or "")) in taken or (

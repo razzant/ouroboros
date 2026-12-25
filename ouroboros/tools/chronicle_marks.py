@@ -179,7 +179,7 @@ def _beside(root: Path, store: ChronicleStore, record: Dict[str, Any]) -> Dict[s
         whole = ""
         if source.get("human") and (row := chat_chain.resolve_row(root, target)[0]) is not None:
             squeezed = ["".join(part.split()) for part in source["parts"]]
-            if not row.get("text_placeholder") and (source["pressed"] or ["".join(str(record.get("quote") or "").split())] != squeezed):
+            if row.get("type") != "quiz_closed" and not row.get("text_placeholder") and (source["pressed"] or ["".join(str(record.get("quote") or "").split())] != squeezed):
                 whole = render_row_text(row, root=root, addressed=True)
         return {**({"my_human_said_there": whole} if whole else {}),
                 "also_standing": {"what": ALSO, "marks": named_marks(root, others, "memory_mark")} if others else NONE_BESIDE}
@@ -201,7 +201,8 @@ def _also_standing(root: Path, placed: Dict[str, Any], marks: List[Dict[str, Any
     from ouroboros.knowledge import resolve_knowledge_address
     from ouroboros.projects_registry import project_of_room
 
-    project = project_of_room(root, placed.get("room_id")) if placed.get("scope") != "global" else None
+    room = str(placed.get("room_id") or "")
+    project = project_of_room(root, int(room)) if room.isdecimal() and placed.get("scope") != "global" else None
     shelves = ["global", *([f"project:{project['id']}"] if project else [])]
 
     def key(mark: Dict[str, Any]) -> Any:

@@ -114,7 +114,7 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
         room_of = {str(sha): str(each) for each, shas in (covers.get("rooms") or {}).items() for sha in shas}
         last = {room_of.get(address["row_sha256"], room): pos for address, _row, pos in sorted(rows, key=lambda entry: entry[2])}
         ends = {each: chat_chain.last_room_position(root, each) for each in {room, *last} if each != LEGACY_ROOM_ID}
-        facts = {**facts, "mark_ids": marks_on(store, author, covers["rows"], covers["note_ids"], covers["task_ids"],
+        facts = {**facts, "mark_ids": marks_on(store, covers["rows"], covers["note_ids"], covers["task_ids"],
                                                told_out(root, last, ends))}
         stamp = host_stamp(root, covers["task_ids"], rows=rows)
         resolver = _quote_resolver(root, lineage, {address["row_sha256"]: pos for address, _r, pos in rows})
@@ -174,7 +174,7 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
                       last=chat_chain.format_address(covers["last"]) if covers["last"] else None,
                       stamp=dict(sorted(statuses.items())), effect=receipts.fold_receipt(
                           result.record, lambda: [
-                              *receipts.page_lines(result.record, rows, root=root), *receipts.standing_marks(store, result.record),
+                              *receipts.page_lines(result.record, rows, root=root), *receipts.standing_marks(store, result.record, author),
                               *receipts.owner_lines(open_left, result.record)]))
 
 

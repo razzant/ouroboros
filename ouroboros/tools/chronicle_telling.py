@@ -106,7 +106,7 @@ def _by_room(pairs: Iterable[Tuple[_RoomKey, Entry]], *, stream_order: bool = Tr
 
 
 def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken: List[Tuple[str, Entry]],
-           held: List[Mapping[str, Any]], notes: Iterable[str], author: Mapping[str, Any], ends: Mapping[str, int]) -> Dict[str, Any]:
+           held: List[Mapping[str, Any]], notes: Iterable[str], ends: Mapping[str, int]) -> Dict[str, Any]:
     """Facts of what was taken, read from the rows and records the write read; no verdict. ``mark_ids``: the marks it
     meets (``marks_on``), an offer's taken with it included. ``by_author`` counts
     every speaker class; ``last_human`` the rooms whose last row taken is my human's by the owner-speech rule."""
@@ -118,7 +118,7 @@ def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken:
                if owner and chat_chain.last_reply_position(root, room, lineage) < pos]
     return {"by_author": dict(sorted(Counter(str(kind) for _room, _entry, kind, _owner in classes).items())),
             "mark_ids": list(dict.fromkeys([
-                *marks_on(store, author, shas, {*ids, *notes}, {str(entry[1]["task_id"]) for _room, entry in taken if entry[1].get("task_id")},
+                *marks_on(store, shas, {*ids, *notes}, {str(entry[1]["task_id"]) for _room, entry in taken if entry[1].get("task_id")},
                           told_out(root, {str(room): pos for room, (pos, _owner) in last.items()}, ends)),
                 *(mark for found in held for mark in ((found.get("metadata") or {}).get("coverage_facts") or {}).get("mark_ids") or ()
                   if (found.get("metadata") or {}).get("candidate"))])),
@@ -191,7 +191,7 @@ def _answer(ctx: Any, result: PublishResult, store: ChronicleStore, standing: It
                       rows=sum(not str(ref).startswith("note:") for refs in over["rooms"].values() for ref in refs),
                       rooms=sorted(over["rooms"]), left=over.get("left"), through_gist=over.get("through_gist"),
                       effect=receipts.fold_receipt(record, lambda: receipts.telling_lines(record) + (
-                          [] if offer else receipts.standing_marks(store, record)) + receipts.owner_lines(standing, record),
+                          [] if offer else receipts.standing_marks(store, record, record["author"])) + receipts.owner_lines(standing, record),
                                                    (lambda: receipts.OFFERED) if offer else (lambda: receipts.CLOSE)))
 
 
@@ -371,7 +371,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     # Where its writer's later terminal rows begin, in its home room and each room it took rows in (``memory_sealing``).
     ends = {room: chat_chain.last_room_position(root, room) for room in sorted({home, *rooms_out}) if room != LEGACY_ROOM_ID}
     facts = {**_facts(root, store, lineage, taken, held_records, [ref[5:] for refs in rooms_out.values() for ref in refs
-                                                                  if ref.startswith("note:")], author, ends),
+                                                                  if ref.startswith("note:")], ends),
              **receipts.telling_sizes(store, entries, [(m["id"], m.get("revision")) for m in members], root=root)}
     stood = ([home] if told and not over else rooms_out, taken) if rooms_out or members else (fact.get("open", ()), standing)
     result = store.publish_telling(
