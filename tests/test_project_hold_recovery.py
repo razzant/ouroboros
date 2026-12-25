@@ -262,6 +262,8 @@ def test_stop_during_project_hold_wins_recovery(host, tmp_path, monkeypatch):  #
     path.write_bytes(original)
     sent = worker(host, monkeypatch)
     workers.assign_tasks()
+    assert not sent and [row["id"] for row in host.pending] == ["held"]  # its Stop's own custody ends it, not this pass
+    queue.drive_cancel_intent_scope("held")
     assert not sent and not host.pending
     assert load_task_result(host.root, "held")["status"] == "cancelled"
 

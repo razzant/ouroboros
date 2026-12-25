@@ -342,6 +342,7 @@ def test_a_waiting_parents_child_waits_out_critical_pressure_visibly_stoppably_a
                next(row for row in owner if row.startswith("memory_admission: ")))
     cancel_intents.request_cancel(assigning.root, "stopped", reason="owner stop while it waited")
     workers.assign_tasks()
+    queue.drive_cancel_intent_scope("stopped")  # the pass starts no stopped row; its Stop's own custody ends it
     assert [row["id"] for row in workers.PENDING] == ["child"] and not assigning.created
     assert load_task_result(assigning.root, "stopped")["status"] == "cancelled", "Stop ended a waiting row"
     monkeypatch.setattr(conversation_lane, "reconcile_conversation_lane", _REAL_LANE_RECONCILE)

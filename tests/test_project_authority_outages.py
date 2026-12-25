@@ -650,6 +650,8 @@ def test_live_accepted_project_row_waits_through_its_first_unreadable_result(hos
         queue.RUNNING.clear()
         workers.WORKERS[0].busy_task_id = None
     assert [row["id"] for row in sent] == (["sibling"] if veto else ["sibling", "held"])  # never replayed
+    if veto == "stop":  # the passes only keep the row from starting; its Stop's own custody ends it
+        queue.drive_cancel_intent_scope("held")
     assert "held" not in {row["id"] for row in host.pending} and not host.attempts
     stored = load_task_result(host.root, "held")
     # A dispatched child without a prepared drive keeps its receipt status (no RUNNING mirror).
