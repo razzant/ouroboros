@@ -199,12 +199,13 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 
 
 # What a reviewer without tools is delivered. The packet has a fixed cost: chapter 10, the checklist, chapter 5, the
-# design bible and the index of the books. When it grows, a change loses first its whole files, then a selected unit, at
-# last its review. Measured 25 Dec 2026 on the handbook told in whole sentences, with 100,000 tokens and 150 touched
-# lines: the whole design section holds through about 221 added test lines, its principles through about @PRINC@, the protocol
-# chapter through about @PROTO@ and a review at all through about 555; the whole source holds through about @SOURCE@ touched
-# lines, and at 131,072 through about @S131@. The rows stand about 40 lines clear of these edges, so a few words more or less in a book need no new measure. Whoever
-# has to measure again writes the new edges here, and the commit says what moved them.
+# design bible and the index of the books. When it grows, a change loses first its whole files, then a selected unit,
+# at last its review. Measured 25 Dec 2026 on the handbook told in whole sentences, with 100,000 tokens and 150
+# touched lines: the whole design section holds through about 221 added test lines, its principles through about 288,
+# the protocol chapter through about 410 and a review at all through about 555; the whole source holds through about
+# 228 touched lines, and at 131,072 through about 898. The rows stand about 40 lines clear of these edges, so a few
+# words more or less in a book need no new measure. Whoever has to measure again writes the new edges here, and the
+# commit says what moved them.
 # The packet's own room settles what the inline share selected (``governance_context.settled_by_fit``): a packet too large
 # gives its units up in the share's order before it is refused. ``SELECTED`` holds the units each such size carries.
 
