@@ -576,10 +576,16 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         from ouroboros.search_routes import resolve_web_search_route
         from ouroboros.config import get_allow_mutative_subagents
         from ouroboros.contracts.task_constraint import VALID_WRITE_SURFACES
+        from ouroboros.subscription_census import holds_delegation_right
+        from ouroboros.tool_access_roots import task_tool_profile
         from ouroboros.workspace_copies import workspace_copy_source_is_system
 
         copy_source_is_system = workspace_copy_source_is_system(ctx or env, str(task.get("workspace_root") or ""))
-        refused = (VALID_WRITE_SURFACES if observes else  # by the wake's level, whatever the toggle says
+        # No writer is offered where every call for one is refused: an Observe wake (whatever the toggle says), a read-only
+        # helper, a work with no right left to delegate.
+        starts_no_writer = (observes or task_tool_profile(task) == "local_readonly_subagent" or not holds_delegation_right(
+            dict(task.get("task_contract") or {}).get("delegation_budget")))
+        refused = (VALID_WRITE_SURFACES if starts_no_writer else
                    {"self_worktree"} if copy_source_is_system and task_mode_capped_light(task.get("metadata")) else ())
         runtime_data["capabilities"] = {
             "allow_mutative_subagents": bool(get_allow_mutative_subagents()),
