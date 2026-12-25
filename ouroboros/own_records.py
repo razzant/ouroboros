@@ -356,9 +356,6 @@ def listing(ctx: Any, root: Path, words: Any, start: int, limit: int, *, room_id
 
     query = dw.parse(words)
     room = str(room_id).strip() if room_id is not None else ""
-    if room and room != "legacy" and not room.lstrip("-").isdigit():
-        raise ValueError(f"room_id {room!r} is not a room address: words reads one room by its chat id as text (or 'legacy'), "
-                         "or every room without it")
     notes = readable(ctx, "knowledge_read", {"topic": "index", "scope": "global"})
     found = find(root, query, room=room, notes=notes, catch_up=True)
     lines = (_room_lines(root, query, found, room) if room else
