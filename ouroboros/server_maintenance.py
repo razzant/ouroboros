@@ -28,11 +28,10 @@ def _installed_skill_names():
         from ouroboros.config import get_skills_repo_path
         from ouroboros.skill_loader import discover_skills
 
-        names = {s.name for s in discover_skills(DATA_DIR, repo_path=get_skills_repo_path())}
-        # An EMPTY result is None ("unknown"), NOT "everything uninstalled":
-        # discover_skills returns [] when the skills dir is momentarily unavailable,
-        # and an enforced reap over that would mass-kill live companions.
-        return names or None
+        found = discover_skills(DATA_DIR, repo_path=get_skills_repo_path())
+        # An EMPTY result, or one with a folder it could not read, is None ("unknown"),
+        # NOT "uninstalled": an enforced reap over that would kill live companions.
+        return None if getattr(found, "gaps", ()) else {s.name for s in found} or None
     except Exception:
         log.debug("Could not compute installed skill names for custody reaper", exc_info=True)
         return None

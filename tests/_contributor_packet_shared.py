@@ -277,7 +277,8 @@ def golden_physical_seam(sends: list[dict], *, answer=None):
     """A ``ReviewCoordinator._run_slot`` stand-in: the PHYSICAL send of one seat, under
     the REAL custody layer (``review_custody``: attempt keys, settled replays, pending
     rejoins, the paid stamp). Every send is appended to ``sends`` with the identity the
-    custody layer keyed it by; the seat answers with the golden actor unless ``answer``
+    custody layer keyed it by; the seat answers with the golden actor (one question alone
+    with a clean list, never the change contract's object) unless ``answer``
     (``answer(request, slot, actor, retry_state=..., pending_invocation_checkpoint=...)
     -> actor``) says otherwise — e.g. a delegated seat whose start outcome is unknown
     answers an error actor carrying ``usage["pending_invocation_id"]`` after
@@ -290,6 +291,7 @@ def golden_physical_seam(sends: list[dict], *, answer=None):
     from ouroboros.observability import persist_call
     from ouroboros.review_custody import finalize_review_actor
     from ouroboros.review_dispatch import invoke_review_paid_stamp, review_operation_binding
+    from ouroboros.review_seat_outcome import contract_parts
 
     rows = _golden_rows()
 
@@ -303,7 +305,9 @@ def golden_physical_seam(sends: list[dict], *, answer=None):
                       "retry_key": str(request.retry_key or ""), "session_root": str(request.session_root or ""),
                       "retry_state": dict(retry_state or {}), "reconcile_only": bool(request.reconcile_only)})
         actor = self._error_actor(request, slot, "unused", operation_id=call_id)
-        actor.status, actor.error, actor.raw_text = "ok", "", row["raw_text"]
+        one_list = contract_parts(request, slot) in (["change"], ["result"], ["skill"])
+        actor.status, actor.error, actor.raw_text = "ok", "", (
+            "[]" if one_list and row["raw_text"].startswith("{") else row["raw_text"])
         actor.usage, actor.prompt_ref, actor.response_ref = dict(GOLDEN_USAGE[slot.slot_id]), row["prompt_ref"], row["response_ref"]
         invocation = {"id": str((retry_state or {}).get("pending_invocation_id") or "")}
 

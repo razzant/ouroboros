@@ -1359,6 +1359,129 @@ def test_second_forced_owner_arrival_returns_exact_resume_fallback(tmp_path, mon
     )
 
 
+@pytest.mark.parametrize("rail", ["round_limit", "grace", "owner_stop", "owner_stop_window", "budget", "tools"])
+def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_words_overtook(tmp_path, monkeypatch, rail):
+    """My human wrote after the answer was complete, and the work ends: its last call gives nothing, or there is no time
+    for one. The complete answer goes out under the host's own line, which says what it was written before. The host
+    speaks in that row of the room, so the newer words stay unanswered; a silent answer stays unspoken."""
+    from ouroboros import loop_round_limits
+    from ouroboros.loop_messages import owner_source_sha256
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION, selected_final_answer
+    from ouroboros.task_finalization import prepare_terminal_send_event
+
+    loop, registry, ctx, trace = _forced_test_context(tmp_path, incoming=queue.Queue())
+    registry._ctx._owner_directives = [{"source": "initial_user", "content": "Write the report."}]
+    report = "The complete report.\n\nFINAL ANSWER: 42"
+    kept = loop._replace_delivery_candidate(registry, ctx, trace, report, control="candidate")
+    registry._ctx._acceptance_ack_source_sha256 = kept.owner_source_sha256 = owner_source_sha256(registry._ctx)
+    if rail == "tools":  # work after the answer, no new words
+        trace["tool_calls"].append({"tool": "write_file", "args": {"path": "a.md"}, "result": "ok", "is_error": False})
+    else:
+        registry._ctx._owner_directives.append({"source": "owner_mailbox", "content": "Leave the prices out."})
+    assert loop._current_delivery_candidate(ctx, trace) is None, "the answer is not current: that is the scene"
+    monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_args, **_kwargs: (None, 0.0))
+    if rail == "owner_stop_window":
+        monkeypatch.setattr(loop_round_limits, "_owner_stop_window_elapsed", lambda _ctx: True)
+    ends = {"grace": lambda: loop_round_limits._handle_forced_finalization(ctx, "deadline"),
+            "owner_stop": lambda: loop_round_limits._handle_forced_finalization(ctx, REASON_OWNER_REQUESTED_FINALIZATION),
+            "budget": lambda: loop._forced_final_answer(ctx, prompt="[BUDGET LIMIT]", fallback_text="Budget exhausted.",
+                                                        reason_code="budget_exhausted")}
+    ends["owner_stop_window"] = ends["owner_stop"]
+    end = ends.get(rail, lambda: loop_round_limits._handle_round_limit(ctx))
+    since = "the latest work was done" if rail == "tools" else "the newest words arrived"
+    text, usage, _trace = end()
+    line, _, saved = text.partition("\n\nThe last complete answer, written before ")
+    assert line and "report" not in line and saved == f"{since}:\n\n> The complete report.\n> \n> FINAL ANSWER: 42"
+    assert usage["terminal_origin"] == "host_notice"
+    assert selected_final_answer(text, {"tool_calls": []}) == "", "an older line is no answer to what came after it"
+    seen = prepare_terminal_send_event(tmp_path, {"id": "parent1", "chat_id": 1}, text, usage, {"text": text}, presence=False)
+    assert (seen["role"], seen["text"]) == ("system", text)
+    registry._ctx._delivery_candidate = kept
+    kept.quiet = True
+    assert "report" not in end()[0]
+
+
+def test_words_that_land_during_a_last_call_that_gives_nothing_are_named_in_its_ending(tmp_path, monkeypatch):
+    """The kept answer was current when the last call began. My human wrote while it ran, the one repeat gave nothing
+    either: the ending says what the answer was written before as things stand then, not as they stood at the start."""
+    loop, registry, ctx, trace = _forced_test_context(tmp_path, incoming=queue.Queue())
+    loop._replace_delivery_candidate(registry, ctx, trace, "The complete report.", control="candidate")
+    calls = []
+
+    def nothing(*_args, **_kwargs):
+        calls.append(ctx.incoming_messages.put("Leave the prices out.") if not calls else None)
+        return None, 0.0
+
+    monkeypatch.setattr(loop, "call_llm_with_retry", nothing)
+    text, _usage, _trace = loop._forced_final_answer(ctx, prompt="finalize", fallback_text="⚠️ The limit was reached.",
+                                                     reason_code="round_limit")
+    assert len(calls) == 2 and text == ("⚠️ The limit was reached.\n\nThe last complete answer, written before the newest "
+                                        "words arrived:\n\n> The complete report.")
+
+
+@pytest.mark.parametrize("met", ["row_and_new_evidence", "stop_now_and_no_money"])
+def test_what_lands_during_a_last_call_is_told_whatever_the_call_gives(tmp_path, monkeypatch, met):
+    """The last call names the kept answer by its hash while a row is carried in and the evidence changes: the answer goes
+    with both facts. Or it fails for money while my human pressed Stop now: the turn ends as their stop, not as a cost."""
+    from ouroboros.loop_messages import void_unread_answers
+    from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, write_owner_message
+    from ouroboros.usage_accounting import BillingAuthorityUnavailable
+    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
+
+    loop, registry, ctx, trace = _forced_test_context(tmp_path, incoming=queue.Queue())
+    kept = loop._replace_delivery_candidate(registry, ctx, trace, "The complete report.", control="awaiting_control")
+    if met == "row_and_new_evidence":
+        def reply(*_args, **_kwargs):
+            trace["tool_calls"].append({"tool": "write_file", "args": {"path": "a.md"}, "result": "ok", "is_error": False})
+            return {"role": "assistant", "content": json.dumps({"action": "finish", "answer_sha256": kept.content_sha256})}, 0.0
+
+        monkeypatch.setattr(loop, "_drain_incoming_messages", lambda *_args, owner_ctx, **_kwargs: (
+            void_unread_answers(owner_ctx), {"owner_carried_addressed": ["row:1@x"]})[1])
+    else:
+        def reply(*_args, **_kwargs):
+            write_owner_message(tmp_path, REASON_OWNER_STOPPED_DIRECT_TURN, ctx.task_id, kind=KIND_FINALIZE_NOW)
+            raise BillingAuthorityUnavailable("the wallet cannot be read")
+
+    monkeypatch.setattr(loop, "call_llm_with_retry", reply)
+    text, usage, out = loop._forced_final_answer(ctx, prompt="finalize", fallback_text="Budget exhausted.",
+                                                 reason_code="budget_exhausted", single_semantic_turn=True)
+    if met == "row_and_new_evidence":
+        notice = usage["terminal_host_notice"]
+        assert text == "The complete report." and "it has not read them" in notice and "current task evidence differs" in notice
+        assert out["delivery_candidate"]["owner_source_current"] is out["delivery_candidate"]["evidence_current"] is False
+    else:
+        assert usage["reason_code"] == "owner_requested_finalization" and "Budget exhausted" not in text
+        assert registry._ctx._skip_post_task_synthesis is True
+
+
+def test_a_last_reply_during_which_my_humans_files_were_decided_says_it_has_not_seen_them(tmp_path, monkeypatch):
+    """The words of a carried row were in view, its files were decided while the last call ran: that reply goes to the
+    parent marked as not having read them. A rail with another call left asks once more instead."""
+    from ouroboros.loop_messages import void_unread_answers
+
+    loop, registry, ctx, _trace = _forced_test_context(tmp_path, incoming=queue.Queue())
+    replies, decided = [], []
+
+    def drain(*_args, owner_ctx, **_kwargs):
+        if decided or not replies:  # nothing before the call: what is read there, the call carries
+            return {}
+        decided.append(void_unread_answers(owner_ctx))
+        return {"files_decided": True}
+
+    def reply(*_args, **_kwargs):
+        replies.append(f"reply {len(replies) + 1}")
+        return {"role": "assistant", "content": replies[-1]}, 0.0
+
+    monkeypatch.setattr(loop, "_drain_incoming_messages", drain)
+    monkeypatch.setattr(loop, "call_llm_with_retry", reply)
+    for turns, read in ((1, False), (2, True)):
+        replies.clear(), decided.clear(), ctx.accumulated_usage.clear()
+        text, usage, out = loop._forced_final_answer(ctx, prompt="finalize", fallback_text="fallback",
+                                                     reason_code="round_limit", single_semantic_turn=turns == 1)
+        assert text == f"reply {turns}" and out["delivery_candidate"]["owner_source_current"] is read
+        assert ("UNREAD WORDS" in str(usage.get("terminal_host_notice"))) is not read
+
+
 def test_forced_owner_refresh_does_not_resend_unknown_provider_outcome(tmp_path, monkeypatch):
     incoming = queue.Queue()
     loop, registry, ctx, _trace = _forced_test_context(tmp_path, incoming=incoming)

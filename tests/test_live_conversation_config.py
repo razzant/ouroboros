@@ -214,6 +214,24 @@ def test_unknown_catalog_selections_are_refused_and_call_tools_registered(config
     validate_settings_schema(api.sections[0][1]['schema'])
 
 
+def test_languages_that_cannot_be_saved_still_serve_this_call_and_never_end_it(tmp_path, monkeypatch):
+    from skills.live_conversation import call_setup
+
+    tool = next(tool for tool in call_setup.call_tools(tmp_path) if tool.name == 'set_call_languages')
+    host = SimpleNamespace(state={}, hub=SimpleNamespace(spec=SimpleNamespace(presence_binding_id='')))
+    saved = asyncio.run(tool.handler(host, {'languages': ['en-US']}))
+    def busy(*_args, **_kwargs):
+        raise TimeoutError('the file is locked')
+    monkeypatch.setattr(call_setup, 'update_json_locked', busy)
+    unsaved = asyncio.run(tool.handler(host, {'languages': ['ru-RU']}))
+    assert host.state['languages'] == ('ru-RU',) and call_setup.recorded_call_languages(tmp_path) == ('en-US',)
+    assert 'later calls start with the list' in saved and 'failed' not in saved
+    # Whatever recognition did with it, the answer never says both that later calls have the list and that they have not.
+    for taken in (None, 'unchanged', call_setup.RECONNECTING, call_setup.NEXT_CONNECTION, ('ru-RU',), ()):
+        for words in (unsaved, call_setup.languages_result(('ru-RU',), taken, False)):
+            assert 'later calls keep the earlier one' in words and 'later calls start' not in words and 'Recorded' not in words
+
+
 def test_calls_config_explains_the_openai_source_and_clears_it_when_corrected(config_api, monkeypatch):
     from ouroboros import provider_models
     from skills.openai_realtime.plugin import CATALOG

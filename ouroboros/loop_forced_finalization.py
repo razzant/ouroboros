@@ -789,7 +789,8 @@ def _drain_forced_owner_directives(
     ctx: _RoundLimitContext,
     llm_trace: Dict[str, Any],
 ) -> Any:
-    """Drain typed owner input after a forced call and advance answer evidence; ``"carried"``: a carried row, no growth."""
+    """Drain typed owner input after a forced call and advance answer evidence; ``"carried"``: a carried row or my human's
+    files decided now, no growth."""
 
     tools = getattr(ctx, "tools", None)
     if tools is None:
@@ -823,7 +824,7 @@ def _drain_forced_owner_directives(
     directives = getattr(tools._ctx, "_owner_directives", None)
     after = len(directives) if isinstance(directives, list) else 0
     if after <= before:
-        return "carried" if controls.get("owner_carried_addressed") else False
+        return "carried" if controls.get("owner_carried_addressed") or controls.get("files_decided") else False
     if getattr(tools._ctx, "_task_acceptance_sealed_fence_token", None):
         delivery_seal._release_for_owner_followup(tools._ctx, llm_trace)
     _loop()._delivery_evidence_state(tools, ctx, llm_trace)
@@ -1003,6 +1004,10 @@ def _dispatch_forced_work_replies(
         commit_forced_work_replies(tools, llm_trace)
 
 
+UNREAD_WORDS = ("⚠️ UNREAD WORDS (host): newer words or files of the owner reached this work after this answer was written. "
+                "The answer has not read them.")
+
+
 def _publish_stale_forced_candidate(
     ctx: _RoundLimitContext,
     llm_trace: Dict[str, Any],
@@ -1044,10 +1049,14 @@ def _publish_stale_forced_candidate(
     _loop()._publish_delivery_candidate(tools, candidate, llm_trace)
     ctx.delivery_candidate = candidate
     published = llm_trace["delivery_candidate"]
-    detail = ("The preserved answer is tied to an earlier completion observation." if published["evidence_current"] else
-              "The current task evidence differs from the record for the preserved answer."
-              if complete and fingerprint != stale_candidate.evidence_fingerprint else
-              "The host could no longer read or verify all of the current task evidence.")
+    detail = " ".join(part for part in (
+        "" if published["owner_source_current"] else
+        "Newer words or files of the owner came after the preserved answer, and it has not read them.",
+        "" if published["evidence_current"] else
+        "The current task evidence differs from the record for the preserved answer."
+        if complete and fingerprint != stale_candidate.evidence_fingerprint else
+        "The host could no longer read or verify all of the current task evidence.") if part) or (
+        "The preserved answer is tied to an earlier completion observation.")
     set_terminal_host_notice(ctx.accumulated_usage, suffix,
         f"\n\n⚠️ STALE-EVIDENCE NOTICE — RESUME REQUIRED (host): {detail} The preserved answer has not been "
         "regenerated or accepted against the current evidence and does not claim to incorporate it. "
@@ -1077,15 +1086,16 @@ def _forced_fallback_result(
     (``host_salvage``); ``None`` keeps the rail's previous provenance. ``fresh``: this rail's own new reply.
 
     Every no-call exit is admitted here, so a rail stamps its own reason before calling:
-    while Stop now holds an inline Presence turn (``presence_stop_now``), any rail ends on
-    the hard stop's terminal instead, its retained answer kept on the row and never sent.
+    while Stop now holds an inline Presence turn (``presence_stop_now``), or a direct turn's reached
+    this rail's own drain, any rail ends on the hard stop's terminal, its answer kept on the row, unsent.
     The hard stop and Wrap up compose here under the owner's own reason, not read again."""
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     from ouroboros.loop_completion_schema import RECOVERED_REVISION_NOTICE, ends_before_revision
     from supervisor.owner_stop import presence_stop_now
 
     _close_forced_intake(ctx)  # a rail ending without its call reads nothing new either
-    if reason_code != REASON_OWNER_REQUESTED_FINALIZATION and presence_stop_now(tool_ctx):
+    if reason_code != REASON_OWNER_REQUESTED_FINALIZATION and (
+            presence_stop_now(tool_ctx) or getattr(ctx, "_forced_direct_stop_now", False)):
         from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
 
         return _handle_direct_turn_hard_stop(ctx)
@@ -1105,9 +1115,7 @@ def _forced_fallback_result(
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
     if candidate is not None:
         if candidate.overtaken:  # a row carried to this work moves no hash: its answer goes, and says so
-            set_terminal_host_notice(ctx.accumulated_usage, suffix, provider_notice,
-                "⚠️ UNREAD WORDS (host): newer words or files of the owner reached this work after this answer was "
-                "written. The answer has not read them.")
+            set_terminal_host_notice(ctx.accumulated_usage, suffix, provider_notice, UNREAD_WORDS)
         composed = (
             candidate.model_text or candidate.full_text if provider_terminal else
             candidate.full_text
@@ -1324,6 +1332,10 @@ def _forced_final_answer(
     live_trace = getattr(ctx, "llm_trace", None)
     llm_trace = live_trace if isinstance(live_trace, dict) else {}
     _close_forced_intake(ctx)
+
+    def told() -> str:  # what the ending says when its call gives nothing, as things stand at that moment
+        return _loop().with_kept_answer(ctx, fallback_text) if fallback_host_words is None else fallback_text
+
     reprice = False
     tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     if not _prompt_prepared:
@@ -1343,16 +1355,16 @@ def _forced_final_answer(
         reason_code == "finalization_grace" and getattr(tools_ctx, "_recovered_tool_draft", None)):
         ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
         return _loop()._forced_fallback_result(
-            ctx, llm_trace, fallback_text, reason_code,
+            ctx, llm_trace, told(), reason_code,
             source=f"{reason_code}_window_elapsed", host_words=fallback_host_words,
         )
     if TIMEOUT_REPEAT_KEY in ctx.accumulated_usage:  # owed or spent: no summary is bought for it
-        return _timeout_repeat_final(ctx, llm_trace, fallback_text, reason_code, provider_terminal)
+        return _timeout_repeat_final(ctx, llm_trace, told(), reason_code, provider_terminal)
     if (legacy_resume_send(ctx.accumulated_usage, ctx.round_idx) is not None
             or legacy_transport_round(ctx.accumulated_usage) is not None):
         ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
         return _loop()._forced_fallback_result(
-            ctx, llm_trace, fallback_text, reason_code, source="legacy_resume_no_recap",
+            ctx, llm_trace, told(), reason_code, source="legacy_resume_no_recap",
             provider_terminal=provider_terminal, host_words=fallback_host_words)
     from ouroboros.loop_output_exhaustion import no_recap, finish
     if no_recap(ctx.accumulated_usage):
@@ -1427,7 +1439,7 @@ def _forced_final_answer(
             # wrap-up neither reopens it nor buys a retry for a late owner directive.
             ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code,
                 forced_authority_unavailable={"kind": error.kind, "cause": error.cause, "detail": str(error)})
-            return _loop()._forced_fallback_result(ctx, llm_trace, fallback_text, reason_code,
+            return _loop()._forced_fallback_result(ctx, llm_trace, told(), reason_code,
                 source="forced_authority_unavailable", provider_terminal=provider_terminal,
                 host_words=fallback_host_words)
         except ForcedCandidateUnaffordable:
@@ -1435,14 +1447,14 @@ def _forced_final_answer(
                 "checkpoint_kind": "forced_candidate_unaffordable", "reason_code": reason_code})
             ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
             return _loop()._forced_fallback_result(
-                ctx, llm_trace, fallback_text, reason_code, source="budget_wrapup_unaffordable",
+                ctx, llm_trace, told(), reason_code, source="budget_wrapup_unaffordable",
                 provider_terminal=provider_terminal, host_words=fallback_host_words)
         except Exception:
             log.warning("Failed to get final response after %s", reason_code, exc_info=True)
             extracted = ""
             response_meta = {}
         if TIMEOUT_REPEAT_KEY in ctx.accumulated_usage:  # this call's own timeout repeat did not answer either
-            return _timeout_repeat_final(ctx, llm_trace, fallback_text, reason_code, provider_terminal)
+            return _timeout_repeat_final(ctx, llm_trace, told(), reason_code, provider_terminal)
         ctx.accumulated_usage["execution_status"] = "failed"
         ctx.accumulated_usage["reason_code"] = reason_code
         late = _loop()._drain_forced_owner_directives(ctx, llm_trace)
@@ -1512,7 +1524,7 @@ def _forced_final_answer(
         tools_ctx._forced_work_replies_pending = None
     if not stop_now and preamble and not stale_selection:
         return _loop()._forced_fallback_result(
-            ctx, llm_trace, extracted or fallback_text, reason_code,
+            ctx, llm_trace, extracted or told(), reason_code,
             source="forced_model_incomplete", candidate_reason=control_degraded, fresh=bool(extracted),
             provider_terminal=provider_terminal, host_words=None if extracted else fallback_host_words)
     if keep_reply and not retained and tools_ctx is not None:  # fresh words: they answer what their own call carried
@@ -1521,6 +1533,9 @@ def _forced_final_answer(
         with finalization_child_scope():
             candidate = (_publish_model_forced_candidate(ctx, llm_trace, extracted, reason_code,
                          degraded_reason=control_degraded, retained_only=retained) if keep_reply else None)
+            if late == "carried" and (gone := candidate or _loop()._live_delivery_candidate(ctx)) is not None:
+                gone.overtaken = True  # a row or files read into the transcript during this very call, the last
+                _loop()._publish_delivery_candidate(ctx.tools, gone, llm_trace)
             if retained and candidate is None:
                 if request is not None:
                     llm_trace["forced_completion_request"].update(status="refused", reason="stale_evidence")
@@ -1539,7 +1554,8 @@ def _forced_final_answer(
                 cut = forced_response_cut(response_meta) if isinstance(request, dict) else ""
                 set_terminal_host_notice(ctx.accumulated_usage, plan_suffix, _loop()._forced_orphan_note(ctx), (
                     f"The provider cut this reply at its output limit ({cut}) after its completion request; anything "
-                    "the model meant to add after that request is not here.") if cut else "")
+                    "the model meant to add after that request is not here.") if cut else "",
+                    UNREAD_WORDS if candidate is not None and candidate.overtaken else "")
                 if isinstance(getattr(tools_ctx, "_presence_forced_pending", None), dict):
                     tools_ctx._presence_forced_declaration = tools_ctx._presence_forced_pending
             carry_forced_selection(tools_ctx, request, candidate, retained=retained)
@@ -1577,5 +1593,5 @@ def _forced_final_answer(
             notice = _loop()._provider_terminal_fallback_text(ctx.accumulated_usage, round_idx=ctx.round_idx,
                 is_context_overflow=False, is_transport_wait=False, waited_sec=0.0, is_deadline_exhausted=False)
     return _loop()._forced_fallback_result(
-        ctx, llm_trace, fallback_text, reason_code, source=source, provider_terminal=provider_terminal,
+        ctx, llm_trace, told(), reason_code, source=source, provider_terminal=provider_terminal,
         host_words=fallback_host_words, provider_notice=notice)

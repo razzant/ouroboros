@@ -20,6 +20,12 @@ from ouroboros.delegate_registration_policy import independent_review_without_ap
 
 log = logging.getLogger(__name__)
 
+# The one duty a return states: on the line of the run it is about, only while nobody confirmed that run's end, and on
+# every line that cannot say which run that is.
+NO_SECOND_WRITER = "never start a second writer over it"
+MAY_STILL_RUN = f"it may still be running; {NO_SECOND_WRITER}"
+ANY_MAY_STILL_RUN = "never start a second writer over a run whose end is not confirmed"
+
 # External-run stop outcomes as recorded on the pause row (independent facts,
 # never collapsed into one boolean).
 EXTERNAL_RUNNING = "running"
@@ -389,7 +395,7 @@ def _ended_member_lines(ctx: Any, root: Any, record: Any) -> str:
             return ""
     except Exception as exc:
         return (f"- this Pause's record of its ended members is unreadable ({type(exc).__name__}): "
-                "what became of the runs they left is UNKNOWN")
+                f"what became of the runs they left is UNKNOWN; {ANY_MAY_STILL_RUN}")
     members = {member: item for member, item in kept.items() if isinstance(item, dict) and item.get("episode_runs")}
     lines = [PARTIAL_LINE] if any(item.get(PARTIAL_KEY) is True for item in members.values()) else []
     lines += [episode_disclosure(root, member, item["episode_runs"], reader=reader)
@@ -423,7 +429,7 @@ def paused_runs_notice(ctx: Any, record: Any, observation: Any = None) -> str:
         root = custody_root(ctx)
     except Exception as exc:
         return (f"{gap}- custody root unresolvable ({type(exc).__name__}): what became of "
-                + (", ".join(_name(row) for row in participants) or "this Pause's runs") + " is UNKNOWN")
+                + (", ".join(_name(row) for row in participants) or "this Pause's runs") + f" is UNKNOWN; {ANY_MAY_STILL_RUN}")
     ended = _ended_member_lines(ctx, root, record)
     own = "" if ended and not participants else episode_disclosure(
         root, str(getattr(ctx, "task_id", "") or ""), participants)
@@ -447,12 +453,12 @@ def episode_disclosure(root: Any, task_id: str, participants: Any, *, reader: st
         view = task_snapshot(pathlib.Path(root), str(task_id))
     except Exception as exc:
         return (f"- custody unreadable now ({type(exc).__name__}): what became of "
-                + ", ".join(_name(row) for row in rows) + f" is UNKNOWN; {each}")
+                + ", ".join(_name(row) for row in rows) + f" is UNKNOWN; {each}; {ANY_MAY_STILL_RUN}")
     pending = {str(item.get("invocation_id") or ""): item for item in view["pending"] if isinstance(item, dict)}
     lines = [_participant_line(root, task_id, row, view["runs"], pending, reader) for row in rows[:_DETAILED]]
     if len(rows) > _DETAILED:
         lines.append(f"- {len(rows) - _DETAILED} more, not detailed here: "
-                     + ", ".join(_name(row) for row in rows[_DETAILED:]) + f"; {each}")
+                     + ", ".join(_name(row) for row in rows[_DETAILED:]) + f"; {each}; {ANY_MAY_STILL_RUN}")
     return "\n".join(lines)
 
 
@@ -473,11 +479,25 @@ def passed_reviews_notice(observation: Any) -> str:
             "change this work. Its outcome and cost were unresolved at that grant.") if rows else ""
 
 
-def held_run_line(row: Dict[str, Any]) -> str:
-    """One run of a Resume's "delegated runs this task holds" list: a start without a run id by its invocation,
-    and a review that cannot change the work said as that (no writer to keep clear of)."""
-    return (f"\n- {_name(row)}: {row.get('state')} (stop outcome: {row.get('stop_outcome') or 'n/a'})"
-            + ("; independent review that cannot change this work" if row.get("independent_review") is True else ""))
+def held_run_lines(observation: Dict[str, Any]) -> str:
+    """A return's list of the delegated runs its task holds, each line on a new one: a start without a run id by its
+    invocation; a review that cannot change the work said as that; any other run without a confirmed end as a writer to
+    keep clear of. "none" only of a custody that was read."""
+    lines = ""
+    for row in (row for row in observation.get("runs") or [] if isinstance(row, dict)):
+        state, outcome = str(row.get("state") or ""), str(row.get("stop_outcome") or "")
+        ended = state == EXTERNAL_RUNNING and str(row.get("terminal_state") or "")  # its engine terminal was observed
+        observed = outcome == "awaiting_collection" or ended and row.get("terminal_source")
+        kept = row.get("output_complete") or row.get("review_owned")  # collected, or its panel's to collect
+        lines += (f"\n- {_name(row)}: " + (f"ended ({ended})" if ended else state)
+                  + (("" if kept else "; its output awaits collection") if observed else
+                     f" (stop outcome: {outcome})" if outcome else "")
+                  + ("; independent review that cannot change this work" if row.get("independent_review") is True else
+                     "" if ended or state in {EXTERNAL_STOP_CONFIRMED, "terminal"} else
+                     f"; {NO_SECOND_WRITER if state == EXTERNAL_RUNNING else MAY_STILL_RUN}"))
+    if observation.get("custody_read", "ok" if "runs" in observation else "failed") != "ok":
+        lines += f"\n- custody could not be read, so another run of this work may still be going: {ANY_MAY_STILL_RUN}"
+    return lines or "\n- none"
 
 
 def _participant_line(root: Any, task_id: str, row: Dict[str, Any], runs: Dict[str, Any], pending: dict,
@@ -489,6 +509,7 @@ def _participant_line(root: Any, task_id: str, row: Dict[str, Any], runs: Dict[s
     run = runs.get(run_id) if run_id else next(
         (entry for entry in runs.values() if invocation and entry.invocation_id == invocation), None)
     review = bool(row.get("review_owned") or getattr(run, "review_owned", False))
+    may_run = "it may still be running" if independent_review_without_apply(run or pending.get(invocation) or {}) else MAY_STILL_RUN
     route = str(row.get("route") or getattr(run, "route_id", "") or "")
     foreign = reader != str(task_id)  # a run its ended starter left: live control and its session stay that starter's
     facts = [f"- {_name({'run_id': getattr(run, 'run_id', '') or run_id, 'invocation_id': invocation})}"
@@ -499,20 +520,21 @@ def _participant_line(root: Any, task_id: str, row: Dict[str, Any], runs: Dict[s
     if run is None:
         if decision := (pending.get(invocation, {}).get("resume_decisions") or {}).get(reader):
             from ouroboros.delegate_resume import risk_words
-            return "; ".join([*facts, risk_words(decision)])
-        facts.append((f"no run is bound to start {invocation} yet: its start outcome is UNKNOWN; "
-                      + ("it may be running; never start a second writer over it" if foreign else
-                         f'delegate_start(retry_of="{invocation}") retrieves it without starting another'))
-                     if invocation and invocation in pending else "custody holds no row for it now: its fate is UNKNOWN")
+            writes = may_run == MAY_STILL_RUN and not decision.get("successor_of")  # that one asked for reads alone
+            return "; ".join([*facts, *([NO_SECOND_WRITER] if writes else []), risk_words(decision)])
+        facts.append((f"no run is bound to start {invocation} yet: its start outcome is UNKNOWN; {may_run}"
+                      + ("" if foreign else f'; delegate_start(retry_of="{invocation}") retrieves it without starting another'))
+                     if invocation and invocation in pending else
+                     f"custody holds no row for it now: its fate is UNKNOWN; {may_run}")
         return "; ".join(facts)
     inspection = (f'get_task_result("{task_id}")' if foreign
                   else f'delegate_wait(run_id="{run.run_id}")')
     if not run.terminal_state and getattr(run, "resume_start_state", None) in TERMINAL_STATES:
         facts.append(f"the start lookup observed {run.resume_start_state}; its terminal output awaits collection")
     elif not run.terminal_state:
-        facts.append("custody closed it without a recorded engine terminal: what became of its work is UNKNOWN"
+        facts.append(f"custody closed it without a recorded engine terminal: what became of its work is UNKNOWN; {may_run}"
                      if run.settled else
-                     "no engine terminal observed yet: it may still be running; never start a second writer over it")
+                     f"no engine terminal observed yet: {may_run}")
     else:
         facts.append(f"engine terminal: {run.terminal_state}" + (f" ({run.terminal_reason})" if run.terminal_reason else ""))
         if row.get("stop_requested") and run.terminal_state == "succeeded":

@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 
 import ouroboros.loop as loop
+from ouroboros.delivery_facts import FACTS_NOTED_LINE
 from ouroboros.tools.registry import ToolRegistry
 from tests._delivery_candidate_shared import holds  # noqa: F401  (the shared rows reader, kept importable from here)
 from tests.test_presence_owner_contact import contact_runtime as _contact_runtime
@@ -120,8 +121,7 @@ def hold_first_delivery(monkeypatch, *, cause="debt"):
 
 # --- Selection refusals: one row beside the historical trace record ------------------------------
 
-@pytest.mark.parametrize("refusal", ["selection_unavailable", "unobserved_tool_results",
-                                     "owner_input_changed"])
+@pytest.mark.parametrize("refusal", ["selection_unavailable", "unobserved_tool_results"])
 def test_a_refused_selection_is_one_typed_hold_beside_the_unchanged_trace_record(turn, refusal):
     retained = None
     if refusal == "selection_unavailable":
@@ -131,15 +131,6 @@ def test_a_refused_selection_is_one_typed_hold_beside_the_unchanged_trace_record
         first = finish("Chosen before the result")
         first["tool_calls"].insert(0, tool_call("chat_history", "read"))
         retained = sha("Chosen before the result")  # the selection was retained, then refused
-    elif refusal == "contradictory_completion_requests":
-        first = finish("first")
-        second = finish("second")["tool_calls"][0]
-        second["id"] = "second"
-        first["tool_calls"].append(second)
-    else:
-        def first():
-            turn.registry._ctx._owner_directives.append({"source": "owner", "content": "New requirement"})
-            return finish("Answer predating the owner input")
 
     text, usage, trace = turn.run([first, finish("Now informed")])
 
@@ -150,7 +141,7 @@ def test_a_refused_selection_is_one_typed_hold_beside_the_unchanged_trace_record
     assert facts(row) == (1, "selection", "selection_refused", refusal, retained)
     assert row["task_id"] == "author-task" and row["execution_id"] == usage["execution_id"]
     assert "candidate_revision" in row and (row["candidate_revision"] is None) is (retained is None)
-    assert "Now informed" not in json.dumps(row) and "Answer predating" not in json.dumps(row)
+    assert "Now informed" not in json.dumps(row)
 
 
 # --- After an accepted selection, and before one -------------------------------------------------
@@ -245,26 +236,50 @@ def test_a_park_its_owner_ends_keeps_its_recorded_hold(turn):
     assert canonical_holds_now(turn.root) == [(1, "prose", "left_review_wait", "parked", None)]
 
 
-@pytest.mark.parametrize("cause", ["owner_input_changed", "quiet_selection_lost"])
-def test_a_resumed_candidate_hold_is_attributed_to_the_resume(tmp_path, cause):
-    from ouroboros.loop_messages import owner_source_sha256
+@pytest.mark.parametrize("cause, came", [("owner_input_changed", "mine"), ("owner_input_changed", "carried"),
+                                         ("owner_input_changed", "chosen"), ("quiet_selection_lost", "")])
+def test_a_resumed_candidate_hold_is_attributed_to_the_resume(tmp_path, cause, came):
+    from ouroboros.loop_messages import owner_source_sha256, void_unread_answers
     from tests.test_acceptance_preparation_loop import _delivery_ctx
 
     trace = {"tool_calls": [], "reasoning_notes": []}
     registry, limit_ctx = _delivery_ctx(tmp_path, trace)
     candidate = loop._replace_delivery_candidate(registry, limit_ctx, trace, "Saved answer", control="candidate")
-    if cause == "owner_input_changed":
+    if came == "mine":
         candidate.owner_source_sha256 = owner_source_sha256(registry._ctx)
         registry._ctx._owner_directives = [{"source": "owner", "content": "A newer requirement"}]
+    elif came:  # a row carried to a helper moves no hash: the drain that showed it marked the answer
+        void_unread_answers(registry._ctx)
+        if came == "chosen":  # its finish, whose diagram repair was cut
+            registry._ctx._completion_selected = {"action": "finish", "answer_sha256": candidate.content_sha256}
     else:
         candidate.quiet = True  # a wake's silent selection, lost with its execution id
 
     assert loop._finalize_loop_candidate(None, limit_ctx, registry, lambda *_a, **_k: None,
                                          resume_candidate=True) is None
 
+    # The next words are the model's own again: an older choice never ends the work over them, and it is told so.
+    assert getattr(registry._ctx, "_completion_selected", None) is None
+    assert ("The answer was not sent." in str(limit_ctx.messages)) is (came == "chosen")
     [row] = holds(tmp_path)
     assert facts(row) == (1, "resume", cause, None, sha("Saved answer"))
     assert row["task_id"] == "parent1" and row["candidate_revision"] == candidate.revision
+
+
+def test_a_selection_a_note_holds_takes_its_decision_over_a_running_review_with_it(tmp_path):
+    """A finish chosen over a running review was cut by a restart and is held for an agent's note alone. The next answer
+    may be another one: it needs a decision of its own, and no selection is owed for it, a second restart included."""
+    from ouroboros.loop_completion_schema import hold_selection_for_context
+    from tests.test_acceptance_preparation_loop import _delivery_ctx
+
+    trace = {"tool_calls": [], "reasoning_notes": []}
+    registry, limit_ctx = _delivery_ctx(tmp_path, trace)
+    candidate = loop._replace_delivery_candidate(registry, limit_ctx, trace, "Answer A", control="selected")
+    registry._ctx._completion_selected = {"action": "finish", "pending_review": "finish"}
+    registry._ctx._acceptance_pending_review_choice = "finish"
+    hold_selection_for_context(registry, limit_ctx, origin="selection", arm=False)
+    assert registry._ctx._completion_selected is None and registry._ctx._acceptance_pending_review_choice == ""
+    assert candidate.finalization_control == "candidate" and not registry._ctx._delivery_control_required
 
 
 def test_a_later_hold_names_the_current_candidate_never_an_earlier_held_response(turn, monkeypatch):
@@ -394,15 +409,15 @@ def test_a_ready_selection_is_held_once_for_an_addressed_carried_row_and_stands_
 
 
 @pytest.mark.parametrize("form", ["prose", "finish", "stop", "beside-a-read"])
-@pytest.mark.parametrize("words, pressed", [("mine", "stop_now"), ("mine", "wrap_up"), ("carried", "wrap_up"),
-                                            ("carried", "wrap_up_unanswered")])
+@pytest.mark.parametrize("words, pressed", [("mine", "stop_now"), ("mine", "wrap_up"), ("mine", "wrap_up_unanswered"),
+                                            ("carried", "wrap_up"), ("carried", "wrap_up_unanswered")])
 def test_a_stop_pressed_beside_new_words_still_ends_the_work_whichever_drain_reads_both(tmp_path, monkeypatch, form, words,
                                                                                        pressed):
     """My human writes and presses Stop now or Wrap up while the answer is being written. The closing drain of a prose
     answer, the round top after a finish and a stop's own drain each read both at once and nothing repeats the control:
     Stop now ends the turn with no further call, and the wrap-up's one call reads the words before anything leaves. So
     it does for an answer that was kept but not chosen, because its batch also read something. Where that call gives
-    nothing, a helper's older answer still goes to its parent and says what it has not read."""
+    nothing, the older answer still goes, to its human or to the parent, and says what it has not read."""
     from ouroboros import cancel_intents
     from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
     from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, write_owner_message
@@ -447,10 +462,44 @@ def test_a_stop_pressed_beside_new_words_still_ends_the_work_whichever_drain_rea
     if pressed == "stop_now":
         assert len(turn.calls) == 1 and "no further work was done" in text
         return
-    assert text == ("Before the words." if unanswered else "After the words.") and len(turn.calls) == 2
-    assert ("UNREAD WORDS" in str(usage.get("terminal_host_notice"))) is unanswered
+    assert len(turn.calls) == 2
+    if unanswered and words == "mine":  # the host's own line, over the answer it could not have renewed
+        assert text.startswith("⚠️ The owner requested finalize-then-stop; no final answer could be produced")
+        assert text.endswith("\n\nThe last complete answer, written before the newest words arrived:\n\n> Before the words.")
+    else:
+        assert text == ("Before the words." if unanswered else "After the words.")
+        assert ("UNREAD WORDS" in str(usage.get("terminal_host_notice"))) is unanswered
     last = json.dumps(turn.calls[1], ensure_ascii=False)
     assert said in last and "[OWNER_STOP]" in last
+
+
+def test_words_carried_into_a_cut_wait_are_read_before_a_helpers_kept_answer_leaves(tmp_path, monkeypatch):
+    """A helper kept an answer and waits for its next call. My human's correction and their Wrap up arrive together and
+    cut that wait: its one last call reads the correction, and the older answer does not leave in its place."""
+    from ouroboros import cancel_intents
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, write_owner_message
+    from supervisor.owner_stop import owner_stop_control_id
+    from tests.test_helper_owner_words_flow import LATEST, _carried_mail, _late_row
+
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    turn = runner(tmp_path, monkeypatch, task_id="helper")
+    turn.registry._ctx.is_direct_chat = False
+    turn.registry._ctx.task_metadata = {"delegation_role": "subagent", "root_task_id": "root", "parent_task_id": "root"}
+    kept = finish("Before the words.")
+    kept["tool_calls"].insert(0, tool_call("chat_history"))  # beside a read it is kept and not chosen
+
+    def cut():
+        _carried_mail(tmp_path, "helper", *_late_row(tmp_path), went_to="")
+        intent = cancel_intents.request_cancel(tmp_path, "helper", requested_stop_policy=cancel_intents.STOP_POLICY_FINALIZE)
+        assert write_owner_message(tmp_path, REASON_OWNER_REQUESTED_FINALIZATION, "helper", kind=KIND_FINALIZE_NOW,
+                                   msg_id=owner_stop_control_id(intent))
+        raise ModelWaitInterrupted("finalize_requested")
+
+    text, usage, _trace = turn.run([kept, cut, {"content": "After the words."}])
+    assert text == "After the words." and usage["reason_code"] == REASON_OWNER_REQUESTED_FINALIZATION
+    assert len(turn.calls) == 3 and LATEST in json.dumps(turn.calls[2], ensure_ascii=False)
 
 
 # --- Review answers settled since the mind's last read reach it before delivery (cec586e9) ------
@@ -1522,7 +1571,7 @@ def test_a_report_repeated_after_the_pre_delivery_notice_is_delivered(turn):
     assert [facts(row) for row in holds(turn.root)] == [
         (2, "prose", "finalization_nudge", "pre_delivery_notice", sha(report))]
     assert "Your next answer is not returned for these facts." in str(turn.calls[2])
-    assert "Your next answer is delivered as written, so make it the whole answer." in str(turn.calls[2])
+    assert FACTS_NOTED_LINE in str(turn.calls[2])
     assert "You chose silence" not in str(turn.calls[2])  # a spoken answer hears nothing about silence
     assert "No completion selection was made" not in str(turn.calls[2])  # no selection is demanded of prose
 
@@ -1539,7 +1588,7 @@ def test_a_parent_answering_after_its_childs_result_ends_its_turn(tmp_path, monk
     assert len(parent.calls) == 2  # the held selection with the child's result shown, then the corrected answer
     assert [row["reason"] for row in holds(tmp_path)] == ["subagent_handoff"]
     assert "[SUBAGENT_RESULTS" in str(parent.calls[1]) and "899" in str(parent.calls[1])
-    assert "Your next answer is delivered as written" in str(parent.calls[1])
+    assert FACTS_NOTED_LINE in str(parent.calls[1])
 
 
 def _plan_gate_once(monkeypatch):
@@ -1565,7 +1614,7 @@ def test_an_armed_control_episode_still_requires_a_selection(turn, monkeypatch):
                                      finish(answer_sha256=sha("Report again"))])
     assert text == "Report again" and len(turn.calls) == 3
     assert [row["reason"] for row in holds(turn.root)] == ["plan_gate", "selection_required"]
-    assert "Your next answer is delivered as written" not in str(turn.calls)
+    assert FACTS_NOTED_LINE not in str(turn.calls)
 
 
 def _shown(monkeypatch):

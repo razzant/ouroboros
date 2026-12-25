@@ -592,7 +592,7 @@ def test_stored_lineage_warm_decodes_only_candidate_frames_and_leaves_exact_rows
     assert calls == [(1, 3, 6), (8,)]  # the scanner proves the nested lookalike is not a task field
     assert list(page.rows()) == list(page.rows()) == rows and page.tasks() == expected_tasks
     all_ordinary = (0, 1, 2, 3, 4, 5, 6, 7, 9)
-    assert calls[2:] == [all_ordinary, all_ordinary, (1, 3, 6)]
+    assert calls[2:] == [all_ordinary, all_ordinary, (1, 3, 6)] and page.terminal_blob is None  # decoded once, let go
     assert list(page.at_positions({2})) == [rows[2]]
 
 

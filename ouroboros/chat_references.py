@@ -1401,19 +1401,16 @@ def name_question_copies(root, copies) -> None:
 def saved_decisions(root, keys) -> dict:
     """``(asker, quiz id) -> row``: each question's saved answer or closure, by the name its writer gives it
     (``quiz_answer:<asker>:<quiz>``, ``quiz_closed:<asker>:<quiz>``), all in one lookup: what settles a card whose
-    question block has gone while no page read holds its answer. Unreadable is no record: the card stays as stored."""
+    question block has gone while no page read holds its answer. A read that fails raises: unknown is no open card."""
     from ouroboros import dialogue_store as ds
 
     names = {f"{kind}:{asker}:{quiz}": (asker, quiz) for asker, quiz in keys for kind in ("quiz_answer", "quiz_closed")}
     found: dict = {}
-    try:
-        for entry in ds.iter_probes(root, "chat", [("client_message_id", name) for name in sorted(names)]):
-            key, quiz = names.get(str(entry.row.get("client_message_id") or "")), entry.row.get("quiz")
-            if (key and entry.row.get("type") in {"quiz_answer", "quiz_closed"} and entry.row.get("task_id") == key[0]
-                    and isinstance(quiz, dict) and quiz.get("quiz_id") == key[1]):
-                found.setdefault(key, entry.row)
-    except (OSError, StoreError):
-        return {}
+    for entry in ds.iter_probes(root, "chat", [("client_message_id", name) for name in sorted(names)]):
+        key, quiz = names.get(str(entry.row.get("client_message_id") or "")), entry.row.get("quiz")
+        if (key and entry.row.get("type") in {"quiz_answer", "quiz_closed"} and entry.row.get("task_id") == key[0]
+                and isinstance(quiz, dict) and quiz.get("quiz_id") == key[1]):
+            found.setdefault(key, entry.row)
     return found
 
 

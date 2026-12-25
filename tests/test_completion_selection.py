@@ -470,7 +470,8 @@ def test_observation_precedes_model_response_and_siblings(turn, monkeypatch):
     text, _, trace = run([response, finish('Now considered')])
     assert text == 'Now considered' and len(calls) == 2
     assert seen['owner_source_sha256'] != owner_source_sha256(registry._ctx)
-    assert trace['completion_refusals'][0]['reason'].startswith('owner_input_changed')
+    # The answer is kept with its text and held for one round: nothing is refused.
+    assert 'completion_refusals' not in trace and 'Completion held: new words for this work' in str(calls[1])
 
 
 def test_stop_with_completed_error_sibling_preserves_error_without_more_work(turn):
@@ -562,7 +563,7 @@ def test_child_stop_never_seals_the_parent_root(turn):
     assert trace['task_completion']['action'] == 'stop'
 
 
-@pytest.mark.parametrize('refusal', ['unseen_work', 'missing_answer', 'new_owner'])
+@pytest.mark.parametrize('refusal', ['unseen_work', 'missing_answer'])
 def test_refused_completion_keeps_the_retained_answer_unselected(tmp_path, refusal):
     from ouroboros.loop_delivery import completion_observation, consume_completion_request
     from ouroboros.tools.control_runtime import _finish_task
@@ -576,8 +577,6 @@ def test_refused_completion_keeps_the_retained_answer_unselected(tmp_path, refus
         answer_sha256='unavailable' if refusal == 'missing_answer' else candidate.content_sha256)
     if refusal == 'unseen_work':
         trace['tool_calls'].append({'tool': 'chat_history', 'result': 'New result', 'is_error': False})
-    elif refusal == 'new_owner':
-        registry._ctx._owner_directives = [{'source': 'owner', 'content': 'A new requirement'}]
     assert consume_completion_request(registry, ctx, trace) is False
     assert trace['completion_refusals']
     assert not getattr(registry._ctx, '_completion_selected', None)
@@ -765,6 +764,7 @@ def test_a_saved_finish_is_taken_first_and_held_for_words_the_restart_brought(tm
         live = ctxs[-1]
         content = json.dumps(live.messages, ensure_ascii=False)
         assert words in content and f'It is kept as answer_sha256={sha}' in content
+        assert live._delivery_candidate.owes_no_selection and not live._delivery_control_required, 'plain prose will do'
         assert content.index(words) < content.index('new words for this work arrived after this answer was prepared (shown above)')
         assert live._completion_request is None and live._completion_selected is None
         assert (live._delivery_candidate.full_text, live._delivery_candidate.quiet) == (draft, silent)

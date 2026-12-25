@@ -411,8 +411,12 @@ def test_the_real_loop_continues_the_frozen_state_and_never_reruns_the_unknown_c
     unknown = [row for row in seen_messages if row.get("tool_call_id") == "inflight"]
     assert unknown and "UNKNOWN" in unknown[0]["content"] and "NOT re-executed" in unknown[0]["content"]
     notice = next(text for text in contents if "continued from its working checkpoint" in text)
-    assert "pre_effect" in notice and f"because {why}" in notice and "Delegated runs of this task" in notice
-    assert ("new execution of task t-wait" in notice) is new_id
+    assert "pre_effect" in notice and f"because {why}" in notice
+    # The list is of the execution that held the runs; with none in it nothing is said of continuing them.
+    assert f"\nDelegated runs of {'task t-wait' if new_id else 'this task'}:\n- none" in notice
+    assert "The host continues none of them" not in notice and "Files may have changed since." in notice
+    assert ("new execution of task t-wait: rounds and working time go on, its own spend counts from here" in notice) is new_id
+    assert ("Cumulative spend, rounds and elapsed execution time were NOT reset." in notice) is not new_id
     assert registry._ctx.working_recovery is None
     assert usage.get("cost", 0.0) == (0.0 if new_id else 3.0), "a new id keeps its own accounting"
     assert not wc.checkpoint_path(tmp_path, "t-wait", 1).exists(), "the consumer retired the captured file"
@@ -562,6 +566,8 @@ def test_same_task_retry_rebuilds_acknowledged_ordinary_mail_without_redelivery(
             (row,) = [row for source, row in sources if source == digest(msg_id)]
             assert letters[msg_id] in row and row.startswith(history) is (start != "first")
     assert ("could not be restored" in seen[0]) is (start == "unusable")
+    # That start knows no run of the lost work, so it is told of the one duty it could break unawares.
+    assert ("never start a second writer over a run whose end is not confirmed" in seen[0]) is (start == "unusable")
     assert ("continued from its working checkpoint" in seen[0]) is (start == "restored")
     injections = [row["source_task_id"] for row in events.queue if row.get("type") == "task_message_injected"]
     if start == "first":
@@ -798,7 +804,7 @@ def test_a_cold_helper_s_late_held_map_keeps_its_restored_return_addresses(tmp_p
 def test_an_elapsed_deadline_names_the_recovered_clarification_only_for_an_older_answer(tmp_path, monkeypatch, answer):
     """No request follows an elapsed deadline either way. An answer prepared after recovered owner input, stale since
     for other evidence, is not reported as unrevised, nor is a recovery that found no prepared answer at all: the
-    ordinary deadline notice ends those runs."""
+    ordinary deadline notice ends those runs, over the prepared answer where there is one."""
     from datetime import datetime, timedelta, timezone
 
     from ouroboros.loop_completion_schema import drain_before_completion
@@ -829,7 +835,8 @@ def test_an_elapsed_deadline_names_the_recovered_clarification_only_for_an_older
         assert text == "⚠️ The task stopped before it could revise its answer using your recovered clarification."
         assert usage["terminal_origin"] == "host_notice"
     else:
-        assert text == "⚠️ Task reached its deadline; local finalization produced no answer."
+        saved = "\n\nThe last complete answer, written before the latest work was done:\n\n> The chart title is blue."
+        assert text == "⚠️ Task reached its deadline; local finalization produced no answer." + saved * (answer == "revised")
 
 
 @pytest.mark.parametrize("recovered", [False, True])

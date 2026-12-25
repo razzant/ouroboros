@@ -703,7 +703,7 @@ def test_main_wait_confirms_settings_before_exposing_switch(live_wait, monkeypat
     monkeypatch.setattr(owner_settings, "_owner_update_settings", writer)
     second = {**action, "decision_id": "model_wait:task-one:wait-two", "revision": 2}
 
-    def before_replace(*_):
+    def before_replace(*_args, **_kwargs):
         raise OSError("fixture Settings replace refused")
 
     with monkeypatch.context() as fault:
@@ -949,7 +949,7 @@ def test_invalid_persistent_choice_and_failed_revalidation_do_not_wedge_action(l
             assert mailbox.write_owner_message(root, json.dumps(control), "task-one", msg_id=msg_id,
                                                kind=mailbox.KIND_MODEL_WAIT, once=True)
 
-        def fail_replace(target, _value):
+        def fail_replace(target, _value, **_how):
             assert target == path
             raise OSError("fixture Settings replace refused")
 

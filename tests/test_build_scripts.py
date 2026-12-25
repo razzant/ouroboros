@@ -277,6 +277,40 @@ class TestBuildSh:
         assert all(match.start() < symlink_pos < _find_pyinstaller_cmd_pos(src) for match in installs)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="build.sh is a macOS script; its retry needs only a POSIX shell")
+@pytest.mark.parametrize("already_open", [True, False])
+def test_a_failed_disk_image_is_retried_without_touching_anybody_elses(tmp_path, already_open):
+    """The retry used to detach any volume called Ouroboros by force and to end every disk image helper of the account.
+    Stand-ins for the tools: the first two creations fail and leave a volume of their own, beside one already open or none."""
+    src = _read("build.sh")
+    start = src.rindex("for attempt in 1 2 3; do\n", 0, src.index("hdiutil create"))
+    volumes, tools, said = tmp_path / "Volumes", tmp_path / "bin", tmp_path / "said"
+    block = src[start:src.index("\ndone\n", start) + 6].replace("/Volumes", str(volumes))
+    volumes.mkdir()
+    if already_open:
+        (volumes / "Ouroboros").mkdir()  # a person's open installer
+    tools.mkdir()
+    (tools / "hdiutil").write_text(f"""#!/bin/bash
+echo "$@" >> '{said}'
+case "$1" in
+  create) n=$(grep -c ^create '{said}'); [ "$n" -ge 3 ] && exit 0; mkdir '{volumes}/Ouroboros '"$n"; exit 1;;
+  detach) rmdir "$2";;
+esac
+""", encoding="utf-8")
+    (tools / "sleep").write_text("#!/bin/bash\n", encoding="utf-8")
+    for name in ("pkill", "killall", "kill"):
+        (tools / name).write_text(f"#!/bin/bash\necho {name} >> '{said}'\n", encoding="utf-8")
+    for tool in tools.iterdir():
+        tool.chmod(0o755)
+    done = subprocess.run(["bash", "-e", "-c", block], capture_output=True, text=True, timeout=60, env={
+        **os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "DMG_STAGE_DIR": "stage", "DMG_PATH": str(tmp_path / "o.dmg")})
+    assert done.returncode == 0, done.stderr
+    calls = said.read_text(encoding="utf-8").splitlines()
+    assert [call for call in calls if not call.startswith("create ")] == [
+        f"detach {volumes}/Ouroboros 1 -force", f"detach {volumes}/Ouroboros 2 -force"], calls
+    assert [path.name for path in volumes.iterdir()] == ["Ouroboros"] * already_open
+
+
 def test_compileall_env_neutralization_actually_seals_bytecode(tmp_path):
     """BEHAVIORAL guard for WA6 / CRITICAL-1 (the string checks above can't catch
     an env re-inheritance regression). Every build script exports

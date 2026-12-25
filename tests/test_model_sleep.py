@@ -379,6 +379,7 @@ def test_a_cold_wake_says_when_it_was_ready_granted_and_started_and_a_missing_ti
     readiness is said apart from the sleep. A time it does not know is not said, never invented; a warm wake passes
     none and reads as before."""
     from ouroboros import model_sleep
+    from ouroboros.pause_notices import FILES_MAY_DIFFER, TOOLS_ENDED
 
     at = 1_790_000_000.0
     iso = [datetime.datetime.fromtimestamp(at + delta, datetime.timezone.utc).isoformat(timespec="seconds")
@@ -394,6 +395,8 @@ def test_a_cold_wake_says_when_it_was_ready_granted_and_started_and_a_missing_ti
     assert "became ready" not in unready and "your turn" not in unready
     warm = model_sleep.wake_notice({"mode": "warm"}, "timeout", 5.0)["content"]
     assert warm.startswith("[SYSTEM NOTICE]\nYou slept 5s (warm) and were woken by the wake time you chose. Mail you did")
+    # Only a cold sleep ended the browser and the services; the process of a warm one is still here.
+    assert TOOLS_ENDED in whole and TOOLS_ENDED not in warm and FILES_MAY_DIFFER in whole
     assert model_sleep.wake_notice({"mode": "cold"}, "timeout", 5.0, ready_at=0, granted_at="soon")["content"] == (
         model_sleep.wake_notice({"mode": "cold"}, "timeout", 5.0)["content"]), "nothing known: nothing said"
 

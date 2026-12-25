@@ -1,7 +1,7 @@
 """One-shot facts at the finish door and the answer they returned (leaf of ``loop_delivery``).
 
 The pre-delivery notice, a red check, children's results and a result review's outcome each return an answer once.
-Like an owner follow-up they leave the next answer fresh: prose after them is delivered as written, without a
+Like an owner follow-up they leave the next answer fresh: prose after them is a whole answer of its own, without a
 selection only ``finish_task`` could make (on the stand Qwen3.5-9B repeated its report instead, and its turn never
 ended). Three rules keep that honest for every model:
 
@@ -27,7 +27,7 @@ from typing import Any, Dict, List
 log = logging.getLogger(__name__)
 
 FACTS_NOTED_CONTROL = "delivery_facts_noted"
-FACTS_NOTED_LINE = "Your next answer is delivered as written, so make it the whole answer."
+FACTS_NOTED_LINE = "Your next answer needs no separate selection: write the whole answer."
 # After a silent selection: the next prose inherits that silence (owed replies aside); told first (review 8).
 FACTS_NOTED_QUIET = (" You chose silence, so it stays unspoken, except that prose may be sent if your human awaits a "
                      "reply; finish_task without silent speaks.")

@@ -1044,7 +1044,7 @@ def _record_history_change(drive_root: Path, origin: str, task_id: str) -> None:
     try:
         path = history_changes_path(drive_root)
         path.parent.mkdir(parents=True, exist_ok=True)
-        update_json_locked(path, update)
+        update_json_locked(path, update, strict_existing_dict=False)
     except Exception:
         log.debug("sent-history change record unavailable", exc_info=True)
 

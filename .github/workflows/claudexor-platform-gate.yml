@@ -44,8 +44,8 @@
 #             across three OSes, cold daemons, and someone else's rate limits. Paying
 #             that on every push would make PR feedback on the seam hostage to vendor
 #             availability, which is the same trade this repository already made for
-#             `skill-smoke` in ci.yml. So it runs where that paid lane runs:
-#             ouroboros-stable, manual dispatch, and tags.
+#             `skill-smoke` in ci.yml. So it runs on pushes to ouroboros-stable, on
+#             release tags, and in a manual run whose `run_live_lane` box is ticked.
 #
 # lifecycle — production exact_start/delegate_wait/custody against the pinned
 # engine: cancel and crash recovery, continuation, then retirement by owner
@@ -190,9 +190,13 @@ on:
 permissions:
   contents: read
 
+# A dispatched run is its own request: it neither waits for an automatic run of its ref nor cuts one, and
+# nothing cuts it. Pushes to one ref keep one run going and the newest waiting, as post-merge.yml does; only
+# in a pull request does a newer run replace the one going. This group's name is new: a run of an older copy
+# of this file (a tag, a re-run) cancels in the group it knew, "claudexor-gate-<ref>".
 concurrency:
-  group: claudexor-gate-${{ github.ref }}
-  cancel-in-progress: true
+  group: claudexor-platform-gate-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -378,10 +382,11 @@ jobs:
   # ────────────────────────────────────────────────────────────────────────────
   live:
     name: live · ${{ matrix.os }} · ${{ matrix.harness }} · API key only, subscription NOT covered
+    # A manual run pays only for a ticked box, whatever branch or tag it runs on.
     if: |
-      github.ref == 'refs/heads/ouroboros-stable'
-      || (github.event_name == 'workflow_dispatch' && inputs.run_live_lane)
-      || startsWith(github.ref, 'refs/tags/v')
+      (github.event_name == 'workflow_dispatch' && inputs.run_live_lane)
+      || (github.event_name == 'push'
+          && (github.ref == 'refs/heads/ouroboros-stable' || startsWith(github.ref, 'refs/tags/v')))
     strategy:
       fail-fast: false
       matrix:

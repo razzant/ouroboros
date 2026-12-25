@@ -4,9 +4,11 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 import httpx
@@ -286,28 +288,6 @@ def test_generic_async_physical_attempt_releases_typed_connect_timeout(data_root
     assert ua.usage_projection(data_root)["unresolved_upper_bound_usd"] == 0.0
 
 
-def test_abandoned_attempt_settles_with_the_usage_the_dead_child_reported(data_root, monkeypatch):
-    """A killed out-of-process dispatch must not hold its bound forever."""
-    monkeypatch.setattr(ua, "estimate_cost_optional", lambda *a, **k: 0.42)
-    reservation = ua.reserve_attempt(_request(data_root, reservation_usd=None, max_budget_usd=5.0))
-    ua.mark_dispatched(reservation)
-    assert ua.usage_projection(data_root)["unresolved_upper_bound_usd"] == 5.0
-
-    state = ua.terminalize_abandoned_attempt(
-        reservation,
-        reason="child timed out",
-        usage={"prompt_tokens": 1200, "completion_tokens": 300},
-    )
-
-    assert state == "settled"
-    projection = ua.usage_projection(data_root)
-    assert projection["unresolved_upper_bound_usd"] == 0.0
-    assert projection["accounted_usd"] < 5.0
-    # Idempotent: a terminal attempt is never transitioned again.
-    assert ua.terminalize_abandoned_attempt(reservation, reason="again") == "settled"
-    assert [(row["state"], row["revision"]) for row in _ledger(data_root)] == [("settled", 3)]
-
-
 def test_abandoned_attempt_closes_with_its_price_honestly_unknown(data_root):
     reservation = ua.reserve_attempt(_request(data_root))
     ua.mark_dispatched(reservation)
@@ -317,6 +297,9 @@ def test_abandoned_attempt_closes_with_its_price_honestly_unknown(data_root):
     assert projection["unresolved_upper_bound_usd"] == projection["accounted_usd"] == 1.0
     assert projection["confirmed_usd"] == 0.0 and projection["cost_final"] is False
     assert _ledger(data_root)[-1]["settle_reason"] == "abandoned"
+    # Idempotent: a terminal attempt is never transitioned again.
+    assert ua.terminalize_abandoned_attempt(reservation, reason="again") == "settled"
+    assert [(row["state"], row["revision"]) for row in _ledger(data_root)] == [("settled", 3)]
 
 
 def test_abandoned_attempt_before_dispatch_is_released(data_root):
@@ -357,6 +340,126 @@ def test_paid_response_survives_settlement_storage_failure(data_root, monkeypatc
     assert ua.execute_physical_attempt(_request(data_root), lambda: response) is response
     assert _ledger(data_root)[-1]["state"] == "unresolved"
     assert ua.usage_projection(data_root)["unresolved_upper_bound_usd"] == 1.0
+
+
+def _store_fails(monkeypatch, times):
+    """The money store refuses ``times`` settled writes and works again."""
+    write, left = usage_store.Txn.write, [times]
+
+    def flaky(txn, row, previous=None):
+        if row.get("state") == "settled" and left[0]:
+            left[0] -= 1
+            raise sqlite3.OperationalError("disk I/O error")
+        return write(txn, row, previous)
+
+    monkeypatch.setattr(usage_store.Txn, "write", flaky)
+    return left
+
+
+def _reply(cost):
+    return {"id": "r", "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 100, "cost": cost}}
+
+
+class _Failed(RuntimeError):
+    status_code = 502
+
+    def __init__(self, cost):
+        super().__init__("failed after work")
+        self.body = {"error": {"code": 502, "message": "bad"}, "usage": _reply(cost)["usage"]}
+
+
+def _send(data_root, door):
+    ask = _request(data_root, provider="openrouter", model="openai/gpt-x")
+    if door == "async reply":
+        async def send():
+            return _reply(2.0)
+        return asyncio.run(ua.execute_physical_attempt_async(ask, send))
+    if door == "reply":
+        return ua.execute_physical_attempt(ask, lambda: _reply(2.0))
+    with pytest.raises(_Failed):
+        ua.execute_physical_attempt(ask, lambda: (_ for _ in ()).throw(_Failed(2.0)))
+
+
+@pytest.mark.parametrize("door", ["reply", "async reply", "failed call with its bill"])
+def test_a_known_bill_counts_for_the_next_admission_when_its_first_write_fails(data_root, monkeypatch, door):
+    monkeypatch.setenv("TOTAL_BUDGET", "2")
+    left = _store_fails(monkeypatch, 1)
+    _send(data_root, door)
+    [row] = _ledger(data_root)
+    assert left == [0] and (row["state"], row["cost_usd"], row["cost_final"]) == ("settled", 2.0, True)
+    assert ua.last_physical_attempt_capture().state == "settled"
+    with pytest.raises(ua.BudgetExceeded):
+        ua.reserve_attempt(_request(data_root, provider="openrouter", task_id="next", root_task_id="next"))
+
+
+def test_a_bill_refused_twice_keeps_the_answer_and_leaves_its_bound_open(data_root, monkeypatch):
+    left = _store_fails(monkeypatch, 5)
+    assert _send(data_root, "reply")["id"] == "r"
+    [row] = _ledger(data_root)
+    assert left == [3], "one repeat, then the caller's own fallback"
+    assert (row["state"], row["reason"]) == ("unresolved", "post_response_accounting_failed:UsageAccountingError")
+
+
+def test_a_bill_that_landed_before_the_call_raised_is_returned_as_stored(data_root, monkeypatch):
+    from ouroboros import swarm_receipt
+
+    raised = []
+
+    def after_commit(*_args, **_kwargs):
+        if len(raised) < 1 and _ledger(data_root)[0]["state"] == "settled":
+            raised.append(1)
+            raise OSError("the lock's release failed after COMMIT")
+
+    monkeypatch.setattr(swarm_receipt, "usage_changed", after_commit)
+    _send(data_root, "reply")
+    [row] = _ledger(data_root)
+    assert raised and (row["state"], row["cost_usd"], row["revision"]) == ("settled", 2.0, 3)
+    assert ua.last_physical_attempt_capture().state == "settled" and ua.usage_projection(data_root)["settled_usd"] == 2.0
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_a_whole_receipt_that_landed_before_the_call_raised_is_written_once(data_root, monkeypatch, pending):
+    """Voice records a receipt with no send of ours before it: its caller gets the reservation, not an accounting error."""
+    from ouroboros import swarm_receipt
+
+    raised = []
+    monkeypatch.setattr(swarm_receipt, "usage_changed", lambda *_a, **_k: raised or (_ for _ in ()).throw(
+        raised.append(1) or OSError("the lock's release failed after COMMIT")))
+    usage = {"prompt_tokens": 10, "completion_tokens": 5}
+    reservation = ua.record_received_attempt(_request(data_root), usage, cost_usd=0.5, pending=pending)
+    [row] = _ledger(data_root)
+    assert raised and row["attempt_id"] == reservation.attempt_id
+    assert (row["state"], row.get("cost_usd"), row["revision"]) == (("dispatched", None, 2) if pending else ("settled", 0.5, 3))
+
+
+def test_a_completed_search_counts_its_bill_when_the_first_write_fails(data_root, monkeypatch):
+    from ouroboros import net_transport
+    from ouroboros.tools import search
+
+    monkeypatch.setattr(search, "_responses_search_candidate", lambda *a: (
+        {"provider": "openai"}, {}, _request(data_root, provider="openai"), lambda r: None))
+    body = {"id": "s", "output": [], "usage": {"input_tokens": 10, "output_tokens": 5, "cost": 0.14}}
+    done = SimpleNamespace(model_dump=lambda: json.loads(json.dumps(body)), **body)
+    monkeypatch.setattr(net_transport, "web_search_openai_client", lambda **k: SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **k: iter([
+            SimpleNamespace(type="response.output_text.delta", delta="found"),
+            SimpleNamespace(type="response.completed", response=done)]))))
+    ctx = SimpleNamespace(task_id="child", task_metadata={"root_task_id": "dominant"}, pending_events=[], drive_root=data_root)
+    _store_fails(monkeypatch, 1)
+    out = json.loads(search._web_search_openai(ctx, "q", model="gpt", _resolved_target={
+        "provider": "openai", "api_key": "k", "base_url": "https://api.openai.com/v1"}))
+    [row] = _ledger(data_root)
+    assert out["answer"] == "found" and (row["state"], row["cost_usd"]) == ("settled", 0.14)
+    assert ctx.pending_events[-1]["cost"] == 0.14
+
+
+def test_a_receipt_recorded_whole_is_written_again_when_its_first_write_fails(data_root, monkeypatch):
+    """A voice call's receipt has no reservation to fall back to: unwritten, its money is in no row at all."""
+    left = _store_fails(monkeypatch, 1)
+    ua.record_received_attempt(_request(data_root), {"prompt_tokens": 10, "completion_tokens": 5}, cost_usd=0.5)
+    [row] = _ledger(data_root)
+    assert left == [0] and (row["state"], row["cost_usd"]) == ("settled", 0.5)
 
 
 def test_paid_response_survives_usage_extractor_failure(data_root):

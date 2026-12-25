@@ -943,15 +943,15 @@ def _handle_owner_stop_finalization(
     ctx: _RoundLimitContext, control_text: str,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Owner-requested finalization: zero or one tool-less model turn; one where newer words overtook the kept answer."""
-    live_trace = getattr(ctx, "llm_trace", None)
-    llm_trace = live_trace if isinstance(live_trace, dict) else {}
+    llm_trace = live if isinstance(live := getattr(ctx, "llm_trace", None), dict) else {}
     fallback = "⚠️ The owner requested finalize-then-stop; no final answer could be produced inside the grace window."
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
     if candidate is not None and not candidate.overtaken or _owner_stop_window_elapsed(ctx):
         _loop()._finalize_forced_services(ctx, llm_trace)
         ctx.accumulated_usage.update(execution_status="failed", reason_code=REASON_OWNER_REQUESTED_FINALIZATION)
         return _loop()._forced_fallback_result(
-            ctx, llm_trace, candidate.full_text if candidate is not None else fallback, REASON_OWNER_REQUESTED_FINALIZATION,
+            ctx, llm_trace, candidate.full_text if candidate is not None else _loop().with_kept_answer(ctx, fallback),
+            REASON_OWNER_REQUESTED_FINALIZATION,
             **({"retained_source": "owner_stop_retained_candidate"} if candidate is not None
                else {"source": "owner_stop_window_elapsed"}),
         )
@@ -1184,9 +1184,9 @@ def _handle_model_wait_control(
     trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
     _loop()._finalize_forced_services(ctx, trace)
     ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
-    fallback = _loop()._last_assistant_text(ctx.messages) or (
-        "⚠️ The model wait ended on the task's stop or deadline; no further model call was made."
-    )
+    line = "⚠️ The model wait ended on the task's stop or deadline; no further model call was made."
+    fallback = (_loop().with_kept_answer(ctx, line) if _loop()._live_delivery_candidate(ctx) is not None else
+                _loop()._last_assistant_text(ctx.messages) or line)
     result = no_call_answer(ctx, trace, fallback, reason_code, source="model_wait_control",
                             retained_source="model_wait_retained_candidate")
     result[2].setdefault("forced_finalization", {}).update(
@@ -1217,15 +1217,14 @@ def local_deadline_remaining(tool_ctx: Any, limit_ctx: Any = None) -> Optional[f
 def _maybe_deadline_local_finalize(
     ctx: _RoundLimitContext, tools: ToolRegistry
 ) -> Optional[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
-    """Loop-local graceful finalization on a REAL task deadline or explicit execution budget.
+    """Loop-local graceful finalization on an explicit task deadline or execution budget.
 
-    Headless runs (benchmarks, harbor) often get no supervisor finalize_now:
-    the process is killed at the bound, discarding any best-effort artifact.
-    With less than the finalization-grace window left on an explicit calendar
-    ``deadline_at`` or API/CLI ``execution_timeout_sec`` (#939), self-finalize
-    one tool-less best answer — independent of the supervisor — so a bound
-    NEVER returns emptiness. Never fires without one (no synthesized deadline;
-    leaderboard timeouts stay legal); confirmed waits extend only the execution budget."""
+    When a round boundary enters the finalization reserve on an explicit calendar
+    ``deadline_at`` or API/CLI ``execution_timeout_sec`` (#939) — and neither an
+    elapsed bound nor a lost answer bars a fresh send — ask for a final answer
+    without executing ordinary host tools. If a bound interrupts an in-flight model
+    call, this loop skips its host tools and makes no further answer request. Never fires
+    without an explicit bound; confirmed waits extend only the execution budget."""
     remaining = local_deadline_remaining(tools._ctx, ctx)
     if remaining is None or remaining > task_pacing.effective_finalization_reserve_sec(tools._ctx):
         return None

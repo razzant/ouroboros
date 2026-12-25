@@ -57,6 +57,17 @@ def test_a_first_hold_set_is_recorded_and_an_identical_second_pass_writes_nothin
     assert len(_events(tmp_path)) == 1
 
 
+def test_a_date_its_retirer_gives_a_class_is_written_when_it_alone_moves(tmp_path):
+    """As many are held, but the oldest of them went: the row must not keep its date. The same date writes nothing."""
+    store_import.ensure_current_store(tmp_path)
+    for date, written in (("2026-12-01", True), ("2026-12-01", False), ("2026-12-02", True), ("2026-12-02", False)):
+        holds = Holds()
+        holds.note("run_fate_unknown", "seat-1", f"{date}T00:00:00+00:00")
+        assert (record_pass(tmp_path, "review_checkout_prune", pass_report(0, holds)) is not None) is written
+        held, = maintenance_jobs.job(tmp_path, "review_checkout_prune")["holds"]
+        assert held["since"][:10] == date
+
+
 def test_since_carries_over_while_a_class_stays_held_and_restarts_once_it_went(tmp_path):
     store_import.ensure_current_store(tmp_path)
     held = Holds()

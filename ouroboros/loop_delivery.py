@@ -454,6 +454,19 @@ def _live_delivery_candidate(ctx: _RoundLimitContext) -> Optional[DeliveryCandid
     return candidate if isinstance(candidate, DeliveryCandidate) else None
 
 
+def with_kept_answer(ctx: _RoundLimitContext, line: str) -> str:
+    """The host's line of an ending whose call gives nothing, over the complete answer kept so far, quoted. An answer that
+    newer words or work overtook is neither lost nor passed off as an answer to them: the words stay unanswered (a host
+    text never answers: ``unanswered_owner_mail``) and its ``FINAL ANSWER:`` line is no program's result. A silent answer
+    stays unspoken; a current one goes by itself. Asked when the text is given: what lands during a last call counts."""
+    kept = _live_delivery_candidate(ctx)
+    if kept is None or kept.quiet or kept.full_text == line:  # a provider's ending already speaks its words
+        return line
+    unread = kept.overtaken or delivery_seal._owner_generation_changed(getattr(getattr(ctx, "tools", None), "_ctx", None))
+    since = "the newest words arrived" if unread else "the latest work was done"
+    return f"{line}\n\nThe last complete answer, written before {since}:\n\n> " + kept.full_text.replace("\n", "\n> ")
+
+
 def _current_delivery_candidate(
     ctx: Optional[_RoundLimitContext],
     llm_trace: Dict[str, Any],
@@ -672,7 +685,7 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
                                emit_progress=None) -> bool:
     """Resolve one staged author act after the full batch, using its original observation."""
     from ouroboros.tool_capabilities import completion_observation_calls
-    from ouroboros.loop_messages import OWNER_REPLY_OWED_REFUSAL, owner_reply_owed, owner_source_sha256
+    from ouroboros.loop_messages import OWNER_REPLY_OWED_REFUSAL, owner_reply_owed
     tool_ctx = tools._ctx
     request = getattr(tool_ctx, "_completion_request", None)
     if not isinstance(request, dict) or (request.get("reply_later") and content is None):
@@ -701,8 +714,6 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
         # A legacy failed sibling may have contradicted the request or failed argument validation.
         error = ("completion_conflict_unknown: whether a failed completion request of this batch contradicted "
                  "this one is UNKNOWN (not recorded); select again after reading the completed batch")
-    if observation.get("owner_source_sha256") != owner_source_sha256(tool_ctx):  # a reply_later's words came between
-        error = "owner_input_changed: consider the new owner input before selecting completion"
     unseen = completion_observation_calls(calls)
     riding = riding_sends(tool_ctx, calls)  # a queued send into the turn's own conversation rides with its finish
     tool_ctx._completion_riding_send, unseen = bool(riding), [call for call in unseen if call not in riding]

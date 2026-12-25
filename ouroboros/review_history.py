@@ -1055,6 +1055,7 @@ def review_decision_aliases(history: dict, entry: dict) -> list[tuple[list, Any]
     Unknown renderer shapes remain full; equal prose alone is never identity.
     """
     from ouroboros.review_history_view import _decision_ref, _decision_alias
+    from ouroboros.triad_review import uncounted_row
     row, binding = entry["row"], entry["bound_decision"]
     source = _decision_ref(row.get("source"))
     alias, paths, kind = _decision_alias(binding), [], row["decision_kind"]
@@ -1096,20 +1097,14 @@ def review_decision_aliases(history: dict, entry: dict) -> list[tuple[list, Any]
                             **({"model": item["model"]} if item.get("model") else {}),
                             **({"obligation_id": item["obligation_id"]} if item.get("obligation_id") else {})}
                             for item in answer.get("findings", []) if item.get("verdict") == "FAIL"]
-                        if answer.get("status") != "responded":
-                            error = str(answer.get("error") or "")
-                            model = (seat.get("requested") or {}).get("model") or ""
-                            diagnostics = []
-                            if error:
-                                diagnostics.append((f"review_{row['part']}_unanswered", f"Part '{row['part']}' unanswered: {error}", model))
-                            for item in answer.get("discarded") or []:
-                                diagnostics.append((str(item.get("item", "?")),
-                                    f"not counted ({row['part']} answer unanswered: {error or 'invalid'}); "
-                                    f"the seat's {str(item.get('severity') or 'advisory')} FAIL said: {item.get('reason', '')}",
-                                    item.get("model") or model))
-                            commit_items.extend({"severity": "advisory", "item": item, "reason": reason,
-                                "tag": "triad", "verdict": "FAIL", **({"model": model} if model else {})}
-                                for item, reason, model in diagnostics)
+                        model = (seat.get("requested") or {}).get("model") or ""
+                        diagnostics = [(str(item.get("item") or "?"), uncounted_row(row["part"], answer, item),
+                                        item.get("model") or model) for item in answer.get("discarded") or []]
+                        if answer.get("status") != "responded" and (error := str(answer.get("error") or "")):
+                            diagnostics.append((f"review_{row['part']}_unanswered", f"Part '{row['part']}' unanswered: {error}", model))
+                        commit_items.extend({"severity": "advisory", "item": item, "reason": reason,
+                            "tag": "triad", "verdict": "FAIL", **({"model": model} if model else {})}
+                            for item, reason, model in diagnostics)
                         verdict = wave.get("verdict")
                         if not isinstance(verdict, dict):
                             continue  # answer aliases above still apply; scalar verdict has no nested mirrors
