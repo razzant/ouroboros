@@ -264,8 +264,8 @@ def get_network_auth_startup_warning(bind_host: str, *, shown: bool = False) -> 
     if digest is None:
         return SIGN_IN_CLOSED
     if unread is not None:
-        return ("Ouroboros could not read its settings. It knew of no network password before, so access stays open to the "
-                "network until they can be read.")
+        return ("Ouroboros could not read its settings and has no record of a network password, so access stays open to "
+                "the network until they can be read.")
     return (
         "Server is binding to a non-loopback host without OUROBOROS_NETWORK_PASSWORD. "
         "Access will stay open to the network until a password is configured."

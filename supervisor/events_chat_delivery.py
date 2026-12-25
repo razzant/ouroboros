@@ -18,7 +18,7 @@ from collections import deque
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Dict
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import error_fields, utc_now_iso
 from ouroboros.observability import emit_finalization_timing, timed_phase
 from ouroboros.store import StoreError, acquisition_budget, open_store
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
@@ -815,7 +815,7 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
             ctx.DRIVE_ROOT / "logs" / "supervisor.jsonl",
             {
                 "ts": utc_now_iso(),
-                "type": "send_message_event_error", "error": repr(e),
+                "type": "send_message_event_error", **error_fields(e),
             },
         )
         return False
@@ -904,7 +904,7 @@ def _handle_send_photo(evt: Dict[str, Any], ctx: Any) -> None:
         if not ok:
             _log_error(ctx, "send_photo_error", chat_id=chat_id, error=err)
     except Exception as e:
-        _log_error(ctx, "send_photo_event_error", error=repr(e))
+        _log_error(ctx, "send_photo_event_error", **error_fields(e))
 
 
 @_on_consumer
@@ -926,7 +926,7 @@ def _handle_send_video(evt: Dict[str, Any], ctx: Any) -> None:
         if not ok:
             _log_error(ctx, "send_video_error", chat_id=chat_id, error=err)
     except Exception as e:
-        _log_error(ctx, "send_video_event_error", error=repr(e))
+        _log_error(ctx, "send_video_event_error", **error_fields(e))
 
 
 @_on_consumer
@@ -953,7 +953,7 @@ def _handle_send_document(evt: Dict[str, Any], ctx: Any) -> None:
         if not ok:
             _log_error(ctx, "send_document_error", chat_id=chat_id, error=err)
     except Exception as e:
-        _log_error(ctx, "send_document_event_error", error=repr(e))
+        _log_error(ctx, "send_document_event_error", **error_fields(e))
 
 
 @_on_consumer
@@ -973,7 +973,7 @@ def _handle_send_links(evt: Dict[str, Any], ctx: Any) -> None:
         if not ok:
             _log_error(ctx, "send_links_error", chat_id=chat_id, error=err)
     except Exception as e:
-        _log_error(ctx, "send_links_event_error", error=repr(e))
+        _log_error(ctx, "send_links_event_error", **error_fields(e))
 
 
 @_on_consumer
@@ -995,7 +995,7 @@ def _handle_send_card(evt: Dict[str, Any], ctx: Any) -> None:
         if not ok:
             _log_error(ctx, "send_card_error", chat_id=chat_id, error=err)
     except Exception as e:
-        _log_error(ctx, "send_card_event_error", error=repr(e))
+        _log_error(ctx, "send_card_event_error", **error_fields(e))
 
 
 @_on_consumer
@@ -1044,7 +1044,7 @@ def _handle_send_quiz(evt: Dict[str, Any], ctx: Any) -> None:
             _log_error(ctx, "send_quiz_error", task_id=tid, quiz_id=qid, chat_id=chat_id, error=err)
     except Exception as exc:
         record_quiz_delivery_failure(ctx.DRIVE_ROOT, tid, qid, "publication_write_failed")
-        _log_error(ctx, "send_quiz_event_error", task_id=tid, quiz_id=qid, error=repr(exc))
+        _log_error(ctx, "send_quiz_event_error", task_id=tid, quiz_id=qid, **error_fields(exc))
 
 
 @_on_consumer

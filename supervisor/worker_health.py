@@ -760,14 +760,17 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     # and published like a saved terminal, with the answer still replayed by the
     # outbox. Only a confirmed absence of any registered answer reaches crash policy.
     from ouroboros.terminal_time import captured_task_attempt
-    from ouroboros.working_checkpoint import adopt_registered_answer
+    from ouroboros.working_checkpoint import adopt_registered_answer, outbox_not_read
 
     # Label the already-selected answer; the retry and checkpoint rails keep their queue ordinal.
     physical_attempt = captured_task_attempt(task, meta.get("attempt"))
+    registry_root = pathlib.Path(task.get("budget_drive_root") or root)
+    if failure := outbox_not_read(registry_root):  # neither owed nor absent: the next look decides, not this one
+        raise TerminalFileRecoveryPending("the delivery registry could not be read") from failure
     try:
         adopted = adopt_registered_answer(
             root, task, task_id, attempt=attempt if physical_attempt is None else physical_attempt, cause="worker_crash",
-            registry_root=pathlib.Path(task.get("budget_drive_root") or root),
+            registry_root=registry_root,
         )
     except Exception as exc:
         raise TerminalFileRecoveryPending("registered-answer finalization could not be stored") from exc

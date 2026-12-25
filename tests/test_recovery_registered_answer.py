@@ -183,8 +183,12 @@ def test_dead_worker_recovery_keeps_a_first_direct_launchs_answer_on_its_own_att
     assert current_answer_delivery(qenv.drive, {**stored, "task_id": tid}) == {"state": state}
 
 
-def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qenv, monkeypatch):
-    """A registered answer with a store that refuses the write: no retry, no silent drop."""
+@pytest.mark.parametrize("refused", ["write", "read"])
+def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qenv, monkeypatch, refused):
+    """A registered answer with a store that refuses the write, or a registry that does not open just then: no retry, no
+    silent drop, and no ending written for a work whose answer nobody could look up. The next look decides."""
+    from pathlib import Path
+
     from supervisor import task_reaper, worker_health as health, workers
 
     tid = "store-refuses"
@@ -202,13 +206,21 @@ def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qen
     def refuse(*_args, **_kwargs):
         raise OSError("store unavailable")
 
-    monkeypatch.setattr("ouroboros.task_results.write_task_result", refuse)
+    monkeypatch.setattr(task_reaper, "_finish_self_finalized_task", lambda *_a, **_k: None)
+    registry, real = qenv.drive / "state" / "terminal_deliveries.json", Path.read_text
     worker = SimpleNamespace(proc=SimpleNamespace(pid=4321, is_alive=lambda: False), active_capacity=True)
     job = {"worker": worker, "task_id": tid, "task": task, "meta": {"task": task, "attempt": 1},
            "worker_id": 0, "exitcode": 1, "drive_root": str(qenv.drive)}
-    with pytest.raises(task_reaper.TerminalFileRecoveryPending):
-        health._recover_crashed_task_without_terminal(job, qenv.q)
+    with monkeypatch.context() as patch:
+        if refused == "write":
+            patch.setattr("ouroboros.task_results.write_task_result", refuse)
+        else:
+            patch.setattr(Path, "read_text", lambda self, *a, **k: refuse() if self == registry else real(self, *a, **k))
+        with pytest.raises(task_reaper.TerminalFileRecoveryPending):
+            health._recover_crashed_task_without_terminal(job, qenv.q)
     assert load_task_result(qenv.drive, tid)["status"] == "running"
+    health._recover_crashed_task_without_terminal(job, qenv.q)
+    assert load_task_result(qenv.drive, tid)["finalization_recovery"]["answer"] == "owed"
 
 
 def test_a_crashed_works_saved_rounds_wait_for_an_outbox_that_was_not_read(tmp_path, monkeypatch):

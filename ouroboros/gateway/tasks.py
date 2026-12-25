@@ -84,7 +84,7 @@ from ouroboros.task_status import (
     load_effective_task_result,
     observe_cancellation_target,
 )
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.tool_access import path_is_relative_to, paths_overlap_casefold
 from ouroboros.workspace_preflight import (
     collect_workspace_preflight,
@@ -1063,7 +1063,7 @@ def _record_cascade_incident(task_id: str, kind: str, detail: str = "") -> None:
     # timestamp would defeat the Logs panel's backfill/live dedupe key.
     incident = {"type": kind, "task_id": task_id}
     if detail:
-        incident["error"] = detail
+        incident["error"] = sanitize_tool_result_for_log(detail)
     try:
         from ouroboros.utils import utc_now_iso
 

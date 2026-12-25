@@ -107,14 +107,14 @@ def test_strict_publication_failure_keeps_timed_debt_then_exposes_delivered_fact
     from ouroboros import dialogue_store as ds
 
     real_append = ds.append
-    observed = []
+    observed, key = [], "sk-or-v1-" + "a" * 64
 
     def refuse(*_args, **_kwargs):
         block = _block(publication)
         observed.append(block["delivery"]["attempts"])
         assert block["publication_chat_id"] == 1
         assert block["publication_evidence"] == "pre_exposure"
-        raise ds.StoreError("injected publication write failure")
+        raise ds.StoreError(f"injected publication write failure {key}")
 
     monkeypatch.setattr(ds, "append", refuse)
     handlers._handle_send_quiz(publication.event, publication.ctx)
@@ -125,7 +125,8 @@ def test_strict_publication_failure_keeps_timed_debt_then_exposes_delivered_fact
     assert not block.get("published_at")
     rows = [json.loads(line) for line in (publication.root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
     [failure] = [row for row in rows if row["type"] == "send_quiz_event_error"]
-    assert (failure["task_id"], failure["quiz_id"]) == ("t", "q") and failure["error"]
+    assert (failure["task_id"], failure["quiz_id"]) == ("t", "q")
+    assert "write failure" in failure["error"] and key not in failure["error"]
     # A duplicate event must not bypass the persisted retry delay.
     handlers._handle_send_quiz(publication.event, publication.ctx)
     assert observed == [1] and _block(publication)["delivery"] == block["delivery"]

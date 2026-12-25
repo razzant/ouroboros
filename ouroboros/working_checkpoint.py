@@ -473,6 +473,21 @@ def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) ->
             or bool(receipts.get("unverified_delivery_ids")) or receipts.get("registry") == "unreadable")
 
 
+def outbox_not_read(root: Any) -> Optional[OSError]:
+    """The failure where the delivery registry could not be read just now, None where it answered. A damaged one
+    answers too: waiting mends nothing there, and ``adopt_registered_answer`` ends the work once and says so."""
+    from ouroboros.terminal_outbox import _read_registry
+    from ouroboros.utils import JsonDamaged
+
+    try:
+        _read_registry(root)
+    except JsonDamaged:
+        return None
+    except OSError as exc:
+        return exc
+    return None
+
+
 REASON_FINALIZATION_INCOMPLETE = "finalization_incomplete"
 
 
