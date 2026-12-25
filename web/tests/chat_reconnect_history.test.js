@@ -655,7 +655,7 @@ function returnWithReadingPlace(t, options = {}) {
         feed.scrollTop = before(node);
         for (const fn of feed.listeners.get('wheel') || []) fn({ type: 'wheel', deltaY: -1, target: feed, timeStamp: 0 });
         for (const fn of feed.listeners.get('scroll') || []) fn({ target: feed });
-        nextFrame(); nextFrame();
+        for (let i = 0; i < 15; i++) nextFrame();  // the wheel's motion over: twelve still frames (chat_reading_position.js)
     };
     const live = (n, content) => r.rawWs.emit('chat', { role: 'assistant', chat_id: 2, content, ts: ts(n),
         row_address: `row:2@${ts(n)}#0000000000${n}` });

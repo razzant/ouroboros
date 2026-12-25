@@ -509,7 +509,7 @@ function shortRoom() {
         get offsetHeight() { return this.clientHeight; },
         getBoundingClientRect() { return { top: 0, bottom: this.clientHeight, height: this.clientHeight }; },
         // The owner takes geometry back by as much, as an Element does (chat_reading_position.js settle).
-        scrollBy(x, y) { this.scrollTop += y; },
+        scrollTo({ top }) { this.scrollTop = top; },
         contains: node => node === feed || rows.includes(node) };
     const rows = Array.from({ length: 30 }, (_, i) => ({ historyId: `chat:${i}`, parentElement: feed, isConnected: true, y: 49 + 100 * i,
         getBoundingClientRect() { const top = this.y - feed.scrollTop; return { top, bottom: top + 100, width: 390, height: 100 }; } }));
@@ -1458,7 +1458,7 @@ test('a 300 px disappearance above the viewport during a 60 px downward scroll k
     const feed = { clientWidth: 400, offsetWidth: 400, clientHeight: 500, offsetHeight: 500, scrollHeight: 3000, scrollTop: 1000,
         ownerDocument: doc, addEventListener: (k, fn) => heard.set(k, fn), removeEventListener() {}, style: owedStyle(),
         getBoundingClientRect: () => ({ top: 0, bottom: 500, left: 0, right: 400, width: 400, height: 500 }),
-        scrollBy(x, y) { feed.scrollTop += y; },
+        scrollTo({ top }) { feed.scrollTop = top; },
         contains: node => node === feed || Boolean(node?.inFeed) };
     let rowY = 1390; // starts at +390 px when scrollTop = 1000
     const row = { inFeed: true, parentElement: feed, isConnected: true, historyId: 'chat:r',
@@ -1628,7 +1628,7 @@ function makeSeriesDom(doc, feedHeard, { scrollTop, scrollHeight = 5000, clientH
         style: owedStyle(() => within()),
         ownerDocument: doc, addEventListener: (k, fn) => feedHeard.set(k, fn), removeEventListener() {},
         getBoundingClientRect: () => ({ top: 0, bottom: clientHeight, left: 0, right: 400, width: 400, height: clientHeight }),
-        scrollBy(x, y) { feed.scrollTop += y; },
+        scrollTo({ top }) { feed.scrollTop = top; },
         contains: node => node === feed || Boolean(node?.inFeed),
         querySelectorAll: () => children.filter(c => c.dataset?.historyId),
     };
@@ -1862,8 +1862,8 @@ test('geometry nothing waits on changes at rest: no finger, no held scrollbar, n
     assert.equal(f.reading.resting, false);
     f.frame(); f.reading.scroll(); f.frame(); f.frame();
     assert.equal(ran.length, 3, 'the wheel\'s scrolls still arrive');
-    f.frame(); f.frame();
-    assert.deepEqual(ran.slice(3), ['wheel']);
+    for (let i = 0; i < GLIDE_FRAMES; i++) f.frame();
+    assert.deepEqual(ran.slice(3), ['wheel'], 'a trackpad\'s glide comes as a wheel: at rest once it has stood still as long as any');
     // A place still being reached holds it; a hidden room runs nothing.
     f.reading.whenResting(() => { ran.push('place'); });
     f.reading.request();
@@ -2015,7 +2015,7 @@ function observersFor(defaultView) {
 // A room whose geometry the test moves by hand, as the feed's engine leaves it: style.css turns the engine's scroll
 // anchoring off on the feed, so nothing but the reading owner keeps the place. `view` is the feed's window (`anchoring`:
 // what it reports it supports and the feed's computed overflow-anchor, which the owner leans on nowhere), `writes` every
-// scrollBy; `observers`: the window has ResizeObserver and MutationObserver, delivered by the test (observersFor);
+// take-back's scrollTo, by how much; `observers`: the window has ResizeObserver and MutationObserver, delivered by the test (observersFor);
 // `measured`: the bookmark is handed the reading owner's measure, as chat.js hands it.
 function growthRoom(t, { anchoring = 'none', scrollTop = 1000, afterScroll = () => {}, observers = false,
     measured = true, band = undefined, wakeRow, alive = () => true, menuAnchor } = {}) {
@@ -2035,8 +2035,8 @@ function growthRoom(t, { anchoring = 'none', scrollTop = 1000, afterScroll = () 
         flowTop: measured ? (node) => reading.flowTop(node) : null });
     const picture = addRow({ historyId: 'chat:photo', y: scrollTop - 300, height: 58 });
     const row = addRow({ historyId: 'chat:read', y: scrollTop + 390, height: 100 });
-    const writes = [], by = feed.scrollBy, searched = { count: 0 };
-    feed.scrollBy = (x, y) => { writes.push(y); by(x, y); };
+    const writes = [], to = feed.scrollTo, searched = { count: 0 };
+    feed.scrollTo = ({ top }) => { writes.push(top - feed.scrollTop); to({ top }); };
     const reading = createChatReadingPosition({ feed, visible: () => shown, alive, wakeRow, menuAnchor, ready: () => true,
         anchors: { serialize: () => null, restore: anchors.restoreVisibleTimelineAnchor,
             capture: (...args) => { searched.count++; return anchors.captureVisibleTimelineAnchor(...args); } },
@@ -2106,21 +2106,23 @@ test('growth above the passage is the owner\'s to take back by as much, once, wh
         if (scrollTop) { wheel(-20); frame(); feed.scrollTop -= 20; }
         grow(150);
         reading.observe(); frame(); frame();
-        assert.deepEqual(writes, [150], `${name}: one relative write, by the growth`);
+        assert.deepEqual([writes, feed.style.drawn], scrollTop ? [[], -150] : [[150], 0], `${name}: drawn under the wheel, written at rest`);
         assert.equal(row.getBoundingClientRect().top, at + (scrollTop ? 20 : 0), `${name}: the row read moved by the wheel alone`);
         // Read again with nothing grown: nothing more to take back.
         if (scrollTop) feed.scrollTop -= 20;
         reading.observe(); frame(); frame();
-        assert.equal(writes.length, 1, `${name}: taken back once`);
+        for (let i = 0; i < GLIDE_FRAMES; i++) frame();
+        assert.deepEqual([writes, feed.style.drawn], [[150], 0], `${name}: one write, by the growth, taken back once`);
+        assert.equal(row.getBoundingClientRect().top, at + (scrollTop ? 40 : 0), `${name}: written, nothing moved`);
     }
 });
 
-test('growth under a key\'s downward animation is drawn back at once and written once it ends, a load\'s reflow meanwhile included; under a wheel, written at once', t => {
+test('growth under a downward animation, a key\'s or a wheel\'s, is drawn back at once and written once it ends, a load\'s reflow meanwhile included', t => {
     // The picture loads with the first of three animated steps (a scroll read notices it), or after the last step's read,
     // when only the load's reflow on the next frame (chat.js) notices it. A key's animation stops short at a write (WebKit's
     // PageDown): the take-back is drawn on the rows in the frame that finds it, the reflow waits
     // for the animation, and once it rests the drawing is written into the scroll in one task, nothing moving on screen.
-    // A wheel's steps go on over a write: the growth is put back in the frame that reads it.
+    // A wheel is no other: a trackpad's glide comes as its steps, and WebKit left a blank band where a write crossed one.
     for (const input of ['PageDown', 'wheel']) for (const loadAfter of [1, 3]) {
         const { row, reading, writes, frame, grow, feed, wheel, key, feedHeard, frames } = growthRoom(t);
         const name = `${input} ${loadAfter}`;
@@ -2135,7 +2137,7 @@ test('growth under a key\'s downward animation is drawn back at once and written
             }
         }
         if (loadAfter === 3) { grow(150); frames.push(() => reading.reflow()); frame(); }
-        assert.deepEqual([writes, feed.style.drawn], input === 'wheel' ? [[150], 0] : [[], -150], `${name}: under the animation`);
+        assert.deepEqual([writes, feed.style.drawn], [[], -150], `${name}: under the animation`);
         assert.equal(row.getBoundingClientRect().top, 330, `${name}: the row read where the 60 px scrolled alone moved it`);
         for (let i = 0; i < GLIDE_FRAMES; i++) frame();
         assert.deepEqual([writes, feed.style.drawn], [[150], 0], `${name}: the growth is put back once, by as much`);
@@ -2260,9 +2262,9 @@ test('a drawn take-back is written in the task its drawing goes: no frame shows 
     {
         const { reading, frame, grow, feed, key } = growthRoom(t);
         let frames = 0;
-        const log = [], { removeProperty } = feed.style, by = feed.scrollBy;
+        const log = [], { removeProperty } = feed.style, to = feed.scrollTo;
         feed.style.removeProperty = (name) => { log.push(['undrawn', frames, feed.scrollTop]); removeProperty(name); };
-        feed.scrollBy = (x, y) => { log.push(['written', frames, y]); by(x, y); };
+        feed.scrollTo = ({ top }) => { log.push(['written', frames, top - feed.scrollTop]); to({ top }); };
         const tick = () => { frames++; frame(); };
         key('PageDown'); tick();
         feed.scrollTop += 20; grow(150); reading.observe(); tick();
@@ -2745,8 +2747,10 @@ function tallRoom(t, room = growthRoom(t, { observers: true })) {
     room.row.height = 0; room.row.y = -5000;
     const block = (dy, height) => {
         const node = { parentElement: tall, isConnected: true, inFeed: true, dy, height, children: [],
-            getBoundingClientRect: () => ({ top: tall.y + node.dy - feed.scrollTop, bottom: tall.y + node.dy + node.height - feed.scrollTop,
-                left: 0, right: 400, width: 400, height: node.height }) };
+            getBoundingClientRect: () => {
+                const top = tall.y + node.dy - feed.scrollTop + feed.style.drawn;
+                return { top, bottom: top + node.height, left: 0, right: 400, width: 400, height: node.height };
+            } };
         return node;
     };
     const above = block(0, 200), line = block(200, 300), below = block(500, 400);
@@ -2860,6 +2864,7 @@ test('a gesture from rest takes back no change no size explains: a margin laid o
     const at = row.getBoundingClientRect().top;
     assert.equal(at, 390 + 60 + 20, 'the wheel\'s 20 px from where the passage was found');
     // What grows after that is taken back by itself alone.
+    for (let i = 0; i < GLIDE_FRAMES; i++) frame();
     grow(30); heard.resized();
     assert.deepEqual(writes, [30]);
     assert.equal(row.getBoundingClientRect().top, at);
@@ -2872,11 +2877,14 @@ test('growth laid out before a gesture begins, its size not heard yet, is still 
     // that dispatches input with its frame): the gesture's own reading lays the growth out before that frame delivers it.
     grow(150);
     wheel(-20);
-    assert.deepEqual(writes, [150], 'taken back as the gesture begins, not taken for the reader\'s place');
+    // The engine may have scrolled the wheel's first step before the page hears it: nothing is written across it.
+    assert.deepEqual([writes, feed.style.drawn, row.getBoundingClientRect().top], [[], -150, 390],
+        'taken back as the gesture begins, not taken for the reader\'s place');
     heard.resized();
     feed.scrollTop -= 20; reading.observe(); frame(); frame();
-    assert.deepEqual(writes, [150], 'once');
     assert.equal(row.getBoundingClientRect().top, 410, 'the wheel\'s 20 px alone');
+    for (let i = 0; i < GLIDE_FRAMES; i++) frame();
+    assert.deepEqual([writes, feed.style.drawn, row.getBoundingClientRect().top], [[150], 0, 410], 'written once, at rest');
 });
 
 // An engine's scroll position in whole pixels: WebKit floors what a write leaves, Chromium rounds it
@@ -2909,7 +2917,7 @@ test('changes of a fraction above the line read add up to no drift, whichever wa
         '-0.4 px, 12 frames': Array(12).fill(-0.4) };
     for (const [quantize, round] of Object.entries(QUANTIZE)) for (const [name, steps] of Object.entries(runs)) {
         const { row, reading, frame, grow, feed, heard } = growthRoom(t, { observers: true });
-        feed.scrollBy = (x, y) => { feed.scrollTop = round(feed.scrollTop + y); };
+        feed.scrollTo = ({ top }) => { feed.scrollTop = round(top); };
         frame(); heard.resized();
         const start = row.getBoundingClientRect().top;
         let wrote = false;
@@ -2932,7 +2940,7 @@ test('the scroll of the owner\'s own take-back keeps its line and the part it ca
     // line (a next fraction adds to the part not yet written), and a height-only reflow after it (a keyboard) keeps the
     // passage: the row is not put back where it stood before the take-back.
     const { reading, writes, frame, heard, above, line, below, feed } = tallRoom(t);
-    feed.scrollBy = (x, y) => { writes.push(y); feed.scrollTop = QUANTIZE.round(feed.scrollTop + y); };
+    feed.scrollTo = ({ top }) => { writes.push(top - feed.scrollTop); feed.scrollTop = QUANTIZE.round(top); };
     const at = line.getBoundingClientRect().top;
     const growAbove = (by) => { above.height += by; line.dy += by; below.dy += by; below.height -= by; heard.resized(); };
     growAbove(120.4);
@@ -2952,8 +2960,10 @@ function boxesIn(feed, parent, specs) {
     parent.children = specs.map((spec) => {
         const node = { parentElement: parent, isConnected: true, inFeed: true, dy: spec.dy, height: spec.height, children: [],
             name: spec.name, origin: () => parent.origin() + node.dy,
-            getBoundingClientRect: () => ({ top: node.origin() - feed.scrollTop, bottom: node.origin() + node.height - feed.scrollTop,
-                left: 0, right: 400, width: 400, height: node.height }),
+            getBoundingClientRect: () => {
+                const top = node.origin() - feed.scrollTop + (feed.style?.drawn || 0);
+                return { top, bottom: top + node.height, left: 0, right: 400, width: 400, height: node.height };
+            },
             get offsetHeight() { return Math.round(node.height); } };
         if (spec.picture) node.complete = false;
         if (spec.kids) boxesIn(feed, node, spec.kids);
@@ -3010,8 +3020,8 @@ test('a photo\'s own tile read, its picture loading across the band\'s top: the 
     t.after(() => { globalThis.requestAnimationFrame = previous; });
     const doc = { body: {}, documentElement: {}, addEventListener() {}, removeEventListener() {}, defaultView: {} };
     const { feed, addRow } = makeSeriesDom(doc, new Map(), { scrollTop: 1000, clientHeight: 500, scrollHeight: 3500 });
-    const writes = [], by = feed.scrollBy;
-    feed.scrollBy = (x, y) => { writes.push(y); by(x, y); };
+    const writes = [], to = feed.scrollTo;
+    feed.scrollTo = ({ top }) => { writes.push(top - feed.scrollTop); to({ top }); };
     const photo = addRow({ historyId: '', y: 1000 - 40, height: 106 });
     photo.origin = () => photo.y;
     boxesIn(feed, photo, PHOTO_ROW);
@@ -3047,7 +3057,7 @@ test('the rows after the line read are not heard, and a gesture from an unmoved 
     const moved = growthRoom(t, { observers: true });
     moved.frame(); moved.heard.resized();
     moved.grow(40); moved.wheel(-20);
-    assert.deepEqual(moved.writes, [40]);
+    assert.deepEqual([moved.writes, moved.feed.style.drawn], [[], -40]);
 });
 
 test('a box first heard outside a frame (after the app\'s own move) has its size from then: a change before its first delivery is still settled', t => {
@@ -3065,8 +3075,10 @@ test('a box first heard outside a frame (after the app\'s own move) has its size
     const line = named(tall, 'line'), at = line.getBoundingClientRect().top;
     pictureGrows(feed, named(tall, 'img'), 60);
     wheel(-20);
-    assert.deepEqual(writes, [60], 'settled as the gesture begins, not taken for the reader\'s place');
+    assert.deepEqual([writes, feed.style.drawn], [[], -60], 'settled as the gesture begins, not taken for the reader\'s place');
     assert.equal(line.getBoundingClientRect().top, at);
+    for (let i = 0; i < GLIDE_FRAMES; i++) frame();
+    assert.deepEqual([writes, feed.style.drawn, line.getBoundingClientRect().top], [[60], 0, at], 'and written at rest');
 });
 
 test('a reflow before the take-back\'s own scroll is read keeps the line it kept, and the part of a pixel it carries', t => {
@@ -3074,7 +3086,7 @@ test('a reflow before the take-back\'s own scroll is read keeps the line it kept
     // a bar) before that scroll's event was read once put the row's stale bookmark back, undoing the take-back.
     for (const [first, second] of [[120, 0], [120.4, 0.3]]) {
         const { reading, writes, frame, heard, above, line, below, feed } = tallRoom(t);
-        feed.scrollBy = (x, y) => { writes.push(y); feed.scrollTop = QUANTIZE.round(feed.scrollTop + y); };
+        feed.scrollTo = ({ top }) => { writes.push(top - feed.scrollTop); feed.scrollTop = QUANTIZE.round(top); };
         const at = line.getBoundingClientRect().top;
         const growAbove = (by) => { above.height += by; line.dy += by; below.dy += by; below.height -= by; heard.resized(); };
         growAbove(first);
@@ -3311,6 +3323,27 @@ test('a box the reader scrolls stays where it is drawn when what lies outside it
     assert.deepEqual([writes, line.getBoundingClientRect().top - at, line.scrollTop], [[120], 0, 220]);
     frame(); frame();
     assert.deepEqual(writes, [120], 'once');
+});
+
+test('a box the reader scrolled, hidden just before the feed is moved, has no place: nothing is taken back for its empty box', t => {
+    // A disclosure closed over a scrolled block of text: the block stays in the page with no box, its rectangle all zero at
+    // the page's origin. Measured as the bookmark, that would draw the feed down by where the block stood.
+    for (const how of ['PageUp', 'wheel']) {
+        const { writes, frame, line, content, tall, feed, feedHeard, key } = boxRoom(t);
+        feed.scrollTop -= 180; feedHeard.get('scroll')({ target: feed, timeStamp: 90 }); frame(); frame();
+        feedHeard.get('wheel')({ type: 'wheel', deltaY: 120, target: content, timeStamp: 100 });
+        line.scrollTop += 120; feedHeard.get('scroll')({ target: line, timeStamp: 101 });
+        for (let i = 0; i < GLIDE_FRAMES; i++) frame();
+        const at = tall.getBoundingClientRect().top;
+        assert.ok(line.getBoundingClientRect().top > 0, 'the box stands inside the band');
+        line.getBoundingClientRect = () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 });
+        line.getClientRects = () => [];
+        if (how === 'PageUp') key('PageUp'); else feedHeard.get('wheel')({ type: 'wheel', deltaY: -20, target: tall, timeStamp: 900 });
+        frame();
+        assert.deepEqual([writes, feed.style.drawn, tall.getBoundingClientRect().top], [[], 0, at], `${how}: nothing drawn`);
+        for (let i = 0; i < GLIDE_FRAMES; i++) frame();
+        assert.deepEqual([writes, feed.style.drawn, tall.getBoundingClientRect().top], [[], 0, at], `${how}: nor written`);
+    }
 });
 
 // A row read that a long press scales about its middle (style.css [data-row-press]: 0.985 held, 1.012 lifted under its
@@ -3695,13 +3728,13 @@ test('a write that grows a box inside the row read above its line keeps the line
     }
 });
 
-test('growth under a key\'s or a finger\'s animation, up or down, is put back once it ends; under a wheel, either way, at once', t => {
+test('growth under a key\'s, a finger\'s or a wheel\'s animation, up or down, is drawn back in its frame and written once it ends', t => {
     // When only a downward animation was owed, what grew under PageUp or an upward fling was written at once,
-    // stopping the animation short.
+    // stopping the animation short; under a trackpad's glide, either way, it left the feed blank in WebKit (bug 262287).
     for (const input of ['PageUp', 'PageDown', 'finger up', 'finger down', 'wheel up', 'wheel down']) {
         const { row, reading, writes, frame, grow, feed, wheel, key, feedHeard, docHeard } = growthRoom(t);
-        const direction = /up|Up/.test(input) ? -1 : 1, finger = input.startsWith('finger'), wheeled = input.startsWith('wheel');
-        if (wheeled) wheel(20 * direction);
+        const direction = /up|Up/.test(input) ? -1 : 1, finger = input.startsWith('finger');
+        if (input.startsWith('wheel')) wheel(20 * direction);
         else if (finger) {
             docHeard.get('touchstart')({ type: 'touchstart', target: row, touches: [{}] });
             feedHeard.get('touchstart')({ type: 'touchstart', target: row, touches: [{ clientX: 0, clientY: 300 }], timeStamp: 100 });
@@ -3714,11 +3747,37 @@ test('growth under a key\'s or a finger\'s animation, up or down, is put back on
             reading.observe(); frame();
         }
         if (finger) docHeard.get('touchend')({ type: 'touchend', target: row, touches: [] });  // the fling goes on
-        assert.deepEqual(writes, wheeled ? [150] : [], `${input}: under the animation`);
+        assert.deepEqual([writes, feed.style.drawn, row.getBoundingClientRect().top], [[], -150, 390 - 60 * direction], `${input}: under the animation`);
         for (let i = 0; i < GLIDE_FRAMES; i++) frame();
         assert.deepEqual(writes, [150], `${input}: put back once, by as much`);
         assert.equal(row.getBoundingClientRect().top, 390 - 60 * direction, `${input}: the row read moved by the scroll alone`);
     }
+});
+
+test('an older page landing under a wheel on its way to the top opens as soon as the top is reached, the wheel still turning', t => {
+    // Drawn back under the wheel, the page lies above where the scroll can go. Steps that turn on against the top move
+    // nothing, so nothing waits for them to end: the page's room is written there and the next step goes on into it.
+    const { row, reading, writes, frame, grow, feed, wheel } = growthRoom(t, { scrollTop: 60 });
+    const step = by => {  // against the top an engine moves nothing and reports no scroll
+        const top = Math.max(0, feed.scrollTop - by), moved = top !== feed.scrollTop;
+        wheel(-20); feed.scrollTop = top; if (moved) reading.observe(); frame();
+    };
+    step(20);
+    reading.mutate(() => { grow(700); return true; });
+    assert.deepEqual([writes, feed.style.drawn, row.getBoundingClientRect().top], [[], -700, 410], 'drawn, the row read where the step left it');
+    step(20); step(20);
+    assert.deepEqual([feed.scrollTop, writes], [0, []], 'the top reached, still drawn');
+    let turns = 0;
+    while (feed.style.drawn && turns < GLIDE_FRAMES) { step(0); turns++; }
+    assert.deepEqual([writes, feed.scrollTop, row.getBoundingClientRect().top], [[700], 700, 450], 'written, nothing moved on screen');
+    assert.ok(turns <= 4, `within a few frames of a wheel still turning: ${turns}`);
+    // That step's own frame comes after the rest that wrote the room: a wheel that stops on it owes nothing.
+    reading.observe(); for (let i = 0; i < 4; i++) frame();
+    assert.equal(reading.resting, true, 'a wheel that stops there leaves the feed at rest');
+    grow(30); reading.observe(); frame(); frame();
+    assert.deepEqual([writes, feed.style.drawn, row.getBoundingClientRect().top], [[700, 30], 0, 450], 'what grows next is written at once');
+    step(20);
+    assert.deepEqual([feed.scrollTop, row.getBoundingClientRect().top], [710, 470], 'one that goes on, goes on into the page');
 });
 
 test('an upward key from the newest message is not followed back while its first scrolls are near the end; what grows under it waits', t => {
@@ -4198,8 +4257,38 @@ test('a line taken out or a row replaced before the reader\'s scroll is read kee
     const copy = swapRow(room, row);
     heard.listed(); frame(); frame();
     assert.deepEqual([writes, copy.getBoundingClientRect().top], [[], at - 100], 'a keyed copy: the reader\'s step kept');
+    for (let i = 0; i < GLIDE_FRAMES; i++) frame();
     picture.height += 150; copy.y += 150; feed.scrollHeight += 150; heard.resized();
     assert.deepEqual([writes, copy.getBoundingClientRect().top], [[150], at - 100], 'and what grows next is taken back');
+});
+
+test('a line or a row replaced under a gesture together with growth above it, the feed not moved: the row stays where it was', t => {
+    // Nothing that followed the line shows, so the bookmark's row is the passage. It is found again and measured; put back
+    // by a write it would cross the gesture, read anew where the growth left it the passage would be lost.
+    for (const how of ['wheel down', 'wheel up', 'PageUp', 'heard by the gesture itself']) for (const swapped of ['the line', 'the row']) {
+        const room = tallRoom(t, shortBand(t)), { reading, writes, frame, heard, tall, above, line, below, picture, feed, wheel, key } = room;
+        const name = `${how}, ${swapped}`, rowAt = tall.getBoundingClientRect().top, first = how === 'heard by the gesture itself';
+        const begin = () => { if (how === 'PageUp') key('PageUp'); else wheel(how === 'wheel down' ? 20 : -20); };
+        if (!first) { begin(); frame(); }
+        let shown = tall;
+        if (swapped === 'the row') {
+            shown = swapRow(room, tall);
+            for (const block of [above, line, below]) Object.assign(block, { isConnected: false, inFeed: false });
+        } else {
+            Object.assign(line, { isConnected: false, inFeed: false, parentElement: null });
+            const next = { parentElement: tall, isConnected: true, inFeed: true, dy: line.dy, height: line.height, children: [],
+                getBoundingClientRect: () => {
+                    const top = tall.y + next.dy - feed.scrollTop + feed.style.drawn;
+                    return { top, bottom: top + next.height, left: 0, right: 400, width: 400, height: next.height };
+                } };
+            tall.children = [above, next, below];
+        }
+        picture.height += 120; shown.y += 120; feed.scrollHeight += 120;
+        if (first) begin(); else { heard.listed(); heard.resized(); frame(); }
+        assert.deepEqual([writes, feed.style.drawn, shown.getBoundingClientRect().top], [[], -120, rowAt], `${name}: drawn back`);
+        for (let i = 0; i < GLIDE_FRAMES + 2; i++) frame();
+        assert.deepEqual([writes, feed.style.drawn, shown.getBoundingClientRect().top], [[120], 0, rowAt], `${name}: written at rest`);
+    }
 });
 
 test('a row read replaced by its keyed copy at rest: the copy is the place, heard, and what grows above it next is taken back', t => {
@@ -4801,7 +4890,7 @@ test('a scrollTop past a limit that no scroll of the motion reported is no rubbe
     // keeps nothing there (a test's DOM, as the history suite's room read up from past its end) stands where written.
     const { reading, frame, frames, stretch, wheel } = growthRoom(t, { scrollTop: 3000 });
     stretch(3160); wheel(-1);
-    for (let i = 0; i < SETTLE_FRAMES; i++) frame();
+    for (let i = 0; i < GLIDE_FRAMES + SETTLE_FRAMES; i++) frame();
     assert.deepEqual([reading.resting, frames.length], [true, 0]);
 });
 

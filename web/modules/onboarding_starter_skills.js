@@ -306,7 +306,8 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
             if (caret && field?.setSelectionRange) field.setSelectionRange(...caret);  // typing goes on where it was
             const again = anchor && host.querySelector(`[data-starter-skill="${quote(anchor.id)}"]`);
             const moved = again ? layoutTop(again) - anchor.top : 0;
-            if (moved) host.ownerDocument?.defaultView?.scrollBy(0, moved);
+            const view = moved && host.ownerDocument?.defaultView;
+            if (view) view.scrollTo({ top: view.scrollY + moved });  // never `scrollBy`: chat_reading_position.js
         };
     }
 
