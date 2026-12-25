@@ -165,13 +165,30 @@ def test_no_redo_is_spent_on_a_pinned_account(setup, monkeypatch):
 
 
 def test_no_redo_changes_the_bytes_of_an_admitted_candidate(setup):
+    """A forced last answer may leave only as it was admitted: its own check refuses the redo."""
     root, gateway, client = setup
-    gateway.results = [substituted()]
-    with ua.bind_physical_attempt_context(None, lambda request: True):
+    gateway.results, gateway.dispatch = [substituted(), result()], ["response_received"] * 2
+    judged = []
+
+    def only_as_admitted(request):
+        judged.append(request.candidate_raw_sha256)
+        return len(judged) == 1
+
+    with ua.bind_physical_attempt_context(None, only_as_admitted):
         with pytest.raises(transport.ClaudexorModelError) as raised:
             call(client)
-    assert raised.value.problem["context"]["reason"] == "admitted_candidate"
-    assert len(gateway.creates) == 1
+    assert raised.value.code == "model_substituted" and raised.value.problem["context"] == {
+        "requested_model": "exact-model", "observed_model": "cheaper-model", "reason": "admitted_candidate", "redos": 0}
+    assert len(judged) == 2 and len(gateway.creates) == 1
+
+
+def test_a_round_that_checks_its_sends_asks_again_too(setup):
+    """Every ordinary round binds a check of size, and that was taken for a ban on the redo."""
+    root, gateway, client = setup
+    gateway.results, gateway.dispatch = [substituted(), result()], ["response_received"] * 2
+    with ua.bind_physical_attempt_context(None, lambda request: True):
+        message, _usage = call(client)
+    assert message["content"] == "Ответ 🐍" and len(gateway.creates) == 2
 
 
 def test_a_redo_never_spends_a_send_its_caller_still_needs(setup):
