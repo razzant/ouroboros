@@ -102,9 +102,15 @@ def test_a_task_that_never_ran_stops_at_once_and_shows_nobodys_edits_as_its_own(
         delete_document(env.root, TASK)
 
 
-@pytest.mark.parametrize("fields,lead", [({"source": "snapshot_restore", "reason": "server_shutdown"}, ""), ({}, ""), ({}, "lead")],
-                         ids=["the-restart-closes-it", "my-human-stops-it", "a-helper"])
-def test_a_running_task_whose_worker_is_gone_keeps_its_edits_and_its_last_text(env, tmp_path_factory, fields, lead):
+_HANDED_IN = {"content": "Let me hand it in.", "tool_calls": [{"id": "c1", "type": "function", "function": {
+    "name": "finish_task", "arguments": '{"action": "finish", "answer": "Half of the page is written."}'}}]}
+
+
+@pytest.mark.parametrize("fields,lead,message", [
+    ({"source": "snapshot_restore", "reason": "server_shutdown"}, "", {"content": "Half of the page is written."}),
+    ({}, "", {"content": "Half of the page is written."}), ({}, "lead", {"content": "Half of the page is written."}),
+    ({}, "lead", _HANDED_IN)], ids=["the-restart-closes-it", "my-human-stops-it", "a-helper", "a-ready-answer-that-waited"])
+def test_a_running_task_whose_worker_is_gone_keeps_its_edits_and_its_last_text(env, tmp_path_factory, fields, lead, message):
     from ouroboros.observability import persist_call, preserved_salvage_path
 
     folder = _folder(tmp_path_factory)
@@ -112,8 +118,7 @@ def test_a_running_task_whose_worker_is_gone_keeps_its_edits_and_its_last_text(e
         write_task_result(env.root, lead, "running", root_task_id=lead, chat_id=7)
     write_task_result(env.root, TASK, "running", root_task_id=lead or TASK, chat_id=7, started_at="2026-12-24T10:00:00+00:00",
                       task_attempt=1, **({"parent_task_id": lead, "delegation_role": "subagent"} if lead else {}), **folder)
-    persist_call(env.root, task_id=TASK, call_id="llm_1_response", call_type="llm_response",
-                 payload={"message": {"content": "Half of the page is written."}})
+    persist_call(env.root, task_id=TASK, call_id="llm_1_response", call_type="llm_response", payload={"message": message})
     _stop(env, **fields)
     env.q.drive_cancel_intent_scope(TASK)
     ended = load_task_result(env.root, TASK)
