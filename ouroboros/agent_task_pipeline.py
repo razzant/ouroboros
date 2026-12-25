@@ -905,6 +905,8 @@ def emit_task_results(
     from ouroboros.delegate_terminal import terminal_custody_disclosure, record_terminal_reconciliation
 
     custody_root = task.get("budget_drive_root") or env.drive_root
+    from ouroboros.chat_chain import full_addresses
+    text = full_addresses(custody_root, text or "")  # a short id opens only in the view that printed it
     with timed_phase("custody_audit", timing=usage.get("_finalization_timing") or {}):
         custody_audit = terminal_custody_disclosure(custody_root, str(task.get("id") or ""),
                                                    usage.get("delegate_terminal_reconciliation"))

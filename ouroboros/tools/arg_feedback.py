@@ -124,55 +124,51 @@ def repair_call_available(ctx: Any, tool: str) -> bool:
         return False
 
 
-# The arguments that name chat rows. The mind may give a row by the short id its memory view prints; everything past
-# this point compares, hashes and stores full addresses only, so this is the one place that turns the one into the other.
-ROW_ARGUMENTS = {
-    "memory_read": ("from", "to"),
-    "chronicle_write": ("covers", "over", "quotes"),
-    "memory_mark": ("address",),
-    "tell_task": ("quote",),
-    "start_task": ("owner_source", "owner_quote"),
-    "set_task_retention": ("owner_source",),
-    "set_task_cost_cap": ("owner_source",),
-}
-_ROW_KEYS = frozenset({"from", "to", "address"})  # where an object names rows; its other values (a quote's words) stay
+# What a call gives to a file, a search or a command is compared or run letter by letter; a gateway's inner call has its
+# own turn here.
+_LITERAL_CALLS = frozenset({"browser_action", "call_tool", "skill_exec", "web_search"})
+_LITERAL = frozenset({"read", "list", "search", "write", "edit", "vcs", "shell", "service"})  # of a call with such a target
+_WORDS = frozenset({"owner_words", "quote", "quotes"})  # words somebody wrote, or the address of their row
 
 
 def full_row_arguments(ctx: Any, name: str, args: dict[str, Any]) -> ToolResult | None:
-    """Each short row id in this call's row arguments as that row's full address (``chat_chain.full_address``), or a
-    typed refusal of the whole call where one names no such row."""
-    named = [key for key in ROW_ARGUMENTS.get(name, ()) if args.get(key)]
-    if not named:
-        return None
-    from ouroboros.chat_chain import RowAddressError, full_address
+    """Each short row id in this call's arguments (``chat_chain.short_address``) written out as the row's full address
+    before anything is compared, stored or sent: the mind names a row as its view prints it, and no list says which
+    arguments may. A value that is an id names a row, or the whole call is refused, typed; one inside a longer text is
+    written out where it names one. Quoted words, and what is taken letter by letter, stay as they came."""
+    from ouroboros.chat_chain import RowAddressError, full_address, full_addresses, short_ids
     from ouroboros.store import StoreError
     from ouroboros.tool_access import canonical_data_root
+    from ouroboros.tools.tool_resolution import _target_binding_operation
 
-    root = canonical_data_root(ctx)
+    if name in _LITERAL_CALLS or name != "delegate_start" and _target_binding_operation(name, args) in _LITERAL:
+        return None
 
-    def full(value: Any) -> Any:
-        if isinstance(value, str):
-            return full_address(root, value)
+    def full(value: Any, words: bool = False) -> Any:
+        if isinstance(value, str) and (held := short_ids(value)) and (held == "all" or not words):
+            return (full_address if held == "all" else full_addresses)(canonical_data_root(ctx), value)
         if isinstance(value, list):
-            return [full(item) for item in value]
-        return ({key: full(item) if key in _ROW_KEYS else item for key, item in value.items()}
+            return [full(item, words) for item in value]
+        return ({key: item if words and key == "text" else full(item, words or key in _WORDS) for key, item in value.items()}
                 if isinstance(value, dict) else value)
 
-    form = "the full address, row:<chat_id>@<ts>#<first 12 hex of row_sha256>" + (
-        ", as memory_read(rows=true) prints it (period narrows that read)" if repair_call_available(ctx, "memory_read") else "")
+    def form() -> str:
+        return "the full address, row:<chat_id>@<ts>#<first 12 hex of row_sha256>" + (
+            ", as memory_read(rows=true) prints it (period narrows that read)" if repair_call_available(ctx, "memory_read") else "")
+
     try:
-        args.update({key: full(args[key]) for key in named})
+        args.update(full(args))
     except RowAddressError as exc:
         status = str(exc.resolution["status"])
         why = ("no row stands at that number" if status == "row_missing" else "the row at that number has another "
                "digest, so a character was miscopied or the row's words were revised since")
         return ToolResult(status="error", code="TOOL_ARG_ERROR", meta={"reason_code": status}, text=(
             f"⚠️ TOOL_ARG_ERROR ({name}): {exc.resolution['given']!r} names no chat row ({status}): {why}. Nothing was "
-            f"done. Copy the id whole from the view that shows the row, or give {form}."))
+            f"done. Copy the id whole from the view that shows the row, or give {form()}."))
     except (OSError, StoreError) as exc:
         return ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", meta={"reason_code": "row_unreadable"}, text=(
             f"⚠️ CAPABILITY_UNAVAILABLE ({name}): a row this call names by its short id could not be read now "
-            f"({type(exc).__name__}: {exc}). Nothing was done. Repeat the call later, or give {form}."))
+            f"({type(exc).__name__}: {exc}). Nothing was done. Repeat the call later, or give {form()}."))
     return None
 
 

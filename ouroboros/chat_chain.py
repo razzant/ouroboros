@@ -33,7 +33,8 @@ from ouroboros.utils import json_dumps_utf8
 _TEXT_ADDRESS = re.compile(r"row:(-?\d+)@(.*)#([0-9a-f]{12,64})")
 _DIGEST = re.compile(r"[0-9a-f]{12,64}")
 _FULL_DIGEST = re.compile(r"[0-9a-f]{64}")
-_SHORT_ID = re.compile(r"r([0-9]{1,18})#([0-9a-f]{4,64})")
+_SHORT_IN_TEXT = re.compile(r"(?<![\w#])r([0-9]{1,18})#([0-9a-f]{4,64})(?![\w#])")
+_SHORT_ID = re.compile(_SHORT_IN_TEXT.pattern + r"(?: in chat -?\d+)?")  # as a view names a row it shows away from its chat
 # A short id's number is the row's byte position, so a mistyped one almost never names a row at all; its digest has to
 # catch another row's number. Four hex characters let one such mistake in 65,536 through, and each further character is
 # paid on every row a start shows.
@@ -144,6 +145,23 @@ def full_address(root: Any, text: str) -> str:
     if not address["row_sha256"].startswith(match[2]):
         raise RowAddressError({"status": "row_mismatch", "given": text})
     return format_address(address)
+
+
+def short_ids(text: str) -> str:
+    """``"all"`` for a text that is one short id, ``"some"`` for one that holds any, else ``""``."""
+    return "all" if _SHORT_ID.fullmatch(text.strip()) else "some" if _SHORT_IN_TEXT.search(text) else ""
+
+
+def full_addresses(root: Any, text: str) -> str:
+    """``text`` with each short id in it written out in full, so what is kept or sent outlives the numbering of one store;
+    an id that names no row now stays as it came."""
+    def full(match: "re.Match[str]") -> str:
+        try:
+            return full_address(root, match[0])
+        except (RowAddressError, OSError, ds.StoreError):
+            return match[0]
+
+    return _SHORT_IN_TEXT.sub(full, text)
 
 
 def parse_address(text: str) -> Dict[str, Any]:
