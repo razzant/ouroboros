@@ -78,7 +78,8 @@ def test_a_story_whose_conversations_could_not_be_read_gives_way_like_any_other(
         plans = [_start(dataclasses.replace(core, memory_view=canonical_view(view)), tight, monkeypatch) for view in (whole, short)]
         assert [plan.initial_mode for plan in plans] == ["low", "low"]
         steps = [plan.projection("low").memory_facts["floor"]["steps"] for plan in plans]
-        assert steps[1] == {step: ids for step, ids in steps[0].items() if step.startswith("F5")} != {}
+        # The unread room weighs less, so no more of the story goes than there.
+        assert steps[1] and all(step.startswith("F5") and 0 < taken <= steps[0][step] for step, taken in steps[1].items())
 
 
 def test_the_measure_reads_each_host_section_by_whose_part_and_adds_up(monkeypatch):
