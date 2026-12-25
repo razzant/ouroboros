@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import codecs
 import errno
 import logging
 import mimetypes
 import os
 import pathlib
+import re
 import shutil
 from contextlib import suppress
 from typing import Any
@@ -22,8 +24,10 @@ from starlette.routing import Route
 from ouroboros import chat_uploads, store
 from ouroboros.gateway._helpers import json_error, run_sync_to_completion
 from ouroboros.peer_link_store import is_secret_file, may_be_secret_file
+from ouroboros.platform_file_rename import publish_new
 from ouroboros.server_auth import is_loopback_host
-from ouroboros.utils import safe_relpath
+from ouroboros.temp_sweep import atomic_temp_path
+from ouroboros.utils import safe_relpath, write_text_atomic
 from ouroboros.contracts.skill_payload_policy import (
     is_skill_control_plane_path as _policy_is_skill_control_plane_path,
     is_skill_owner_state_alias,
@@ -60,31 +64,25 @@ def _request_is_local(request: Request) -> bool:
     return is_loopback_host(host)
 
 
-def _normalize_root(raw: str) -> pathlib.Path:
-    return pathlib.Path(os.path.expanduser(os.path.expandvars(raw))).resolve()
-
-
-def _configured_root_text() -> str:
-    return (os.environ.get("OUROBOROS_FILE_BROWSER_DEFAULT", "") or "").strip()
+def _configured_root() -> pathlib.Path | None:
+    """The folder the owner chose for Files, resolved whether or not it is there now; None when none is chosen."""
+    raw = (os.environ.get("OUROBOROS_FILE_BROWSER_DEFAULT", "") or "").strip()
+    return pathlib.Path(os.path.expanduser(os.path.expandvars(raw))).resolve() if raw else None
 
 
 def _get_file_browser_root(request: Request) -> pathlib.Path:
-    raw = _configured_root_text()
-    local_request = _request_is_local(request)
-    if not raw:
-        if local_request:
+    root_dir = _configured_root()
+    if root_dir is None:
+        if _request_is_local(request):
             return pathlib.Path.home().resolve()
         raise ValueError(
             "OUROBOROS_FILE_BROWSER_DEFAULT must point to an existing directory "
             "when the server is accessed over network."
         )
-
-    root_dir = _normalize_root(raw)
-    if root_dir.exists() and root_dir.is_dir():
-        return root_dir
-    if local_request:
-        return pathlib.Path.home().resolve()
-    raise ValueError(f"Configured file browser root does not exist: {root_dir}")
+    if not root_dir.is_dir():  # an unplugged disk: another folder in its place would answer to the same paths
+        raise ValueError(f"The Files folder is not available: {root_dir}. Connect it and press Refresh, or change "
+                         "OUROBOROS_FILE_BROWSER_DEFAULT (settings.json or the environment) and restart.")
+    return root_dir
 
 
 def download_url_for_local_file(abs_path: pathlib.Path | str) -> str:
@@ -94,11 +92,10 @@ def download_url_for_local_file(abs_path: pathlib.Path | str) -> str:
     Request-less companion to ``_get_file_browser_root`` (used by chat file
     delivery, which has no HTTP request in hand). The path is resolved first so
     a symlink whose target escapes the root cannot leak. The returned URL uses a
-    root-relative, URL-quoted path because ``safe_relpath`` lstrips a leading
+    root-relative, URL-quoted path because ``_resolve_target`` lstrips a leading
     ``/`` (an absolute ``path=`` would resolve under the root, not to the file).
     """
-    raw = _configured_root_text()
-    root = _normalize_root(raw) if raw and _normalize_root(raw).is_dir() else pathlib.Path.home().resolve()
+    root = _configured_root() or pathlib.Path.home().resolve()
     try:
         rel = pathlib.Path(abs_path).expanduser().resolve(strict=False).relative_to(root)
     except (ValueError, OSError):
@@ -126,8 +123,11 @@ def resolve_task_file_reference(drive_root: Any, task_id: str, ref: Any) -> path
 
 
 def _resolve_target(request: Request, rel_path: str) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """The entry at ``rel_path`` under the root, spelled exactly as ``list`` gave it: a space at either end of a name
+    and, outside Windows, a backslash are its letters, never trimmed or read as a separator onto a neighbour."""
     root_dir = _get_file_browser_root(request)
-    requested = root_dir / safe_relpath(rel_path or ".")
+    rel = safe_relpath(rel_path or ".")
+    requested = root_dir / (rel if os.name == "nt" else (rel_path or ".").lstrip("/"))
     try:
         requested.relative_to(root_dir)
     except ValueError as exc:
@@ -263,6 +263,15 @@ def _read_prefix(path: pathlib.Path, limit: int) -> bytes:
     return store.read_file_bytes(path, limit=limit)
 
 
+def _exact_text(raw: bytes, *, whole: bool) -> str | None:
+    """The UTF-8 text these bytes are, or None when a byte of them is not (a NUL marks no text at all). A sample cut
+    short (not ``whole``) may end inside a letter: that letter is left out, never held against the file."""
+    try:
+        return None if b"\x00" in raw else codecs.getincrementaldecoder("utf-8")().decode(raw, final=whole)
+    except UnicodeDecodeError:
+        return None
+
+
 def _guess_text_file(path: pathlib.Path) -> bool:
     if path.suffix.lower() in _TEXT_PREVIEW_EXTENSIONS:
         return True
@@ -270,13 +279,7 @@ def _guess_text_file(path: pathlib.Path) -> bool:
         sample = _read_prefix(path, 4096)
     except Exception:
         return False
-    if b"\x00" in sample:
-        return False
-    try:
-        sample.decode("utf-8")
-        return True
-    except UnicodeDecodeError:
-        return False
+    return _exact_text(sample, whole=len(sample) < 4096) is not None
 
 
 def _file_response(target: pathlib.Path, *, filename: str | None = None, media_type: str | None = None) -> Response:
@@ -297,7 +300,8 @@ def _file_response(target: pathlib.Path, *, filename: str | None = None, media_t
 
 
 def _sanitize_upload_filename(filename: str) -> str:
-    raw = (filename or "").replace("\\", "/").strip()
+    """The name a new entry gets. A control sign, a line break too, becomes a space: no later request could name it."""
+    raw = re.sub(r"[\x00-\x1f\x7f]+", " ", filename or "").replace("\\", "/").strip()
     name = pathlib.PurePosixPath(raw).name.strip()
     if not name or name in {".", ".."}:
         raise ValueError("Invalid filename.")
@@ -463,15 +467,17 @@ async def api_files_read(request: Request) -> JSONResponse:
             return JSONResponse(_file_preview_payload(root_dir, target, rel, size))
 
         raw = _read_prefix(target, _FILE_BROWSER_MAX_READ_BYTES + 1)
-        truncated = len(raw) > _FILE_BROWSER_MAX_READ_BYTES or size > _FILE_BROWSER_MAX_READ_BYTES
-        text = raw[:_FILE_BROWSER_MAX_READ_BYTES].decode("utf-8", errors="replace")
-        if len(text) > _FILE_BROWSER_MAX_PREVIEW_CHARS:
-            text = text[:_FILE_BROWSER_MAX_PREVIEW_CHARS]
-            truncated = True
-
+        whole, raw = len(raw) <= _FILE_BROWSER_MAX_READ_BYTES, raw[:_FILE_BROWSER_MAX_READ_BYTES]
+        exact = _exact_text(raw, whole=whole)
+        text = raw.decode("utf-8", errors="replace") if exact is None else exact
+        # Why this text is not the file's own and must never be written back over it. ``truncated`` says so to every
+        # client, one that does not read ``read_only`` included.
+        read_only = [why for why, holds in (("size", not whole or len(text) > _FILE_BROWSER_MAX_PREVIEW_CHARS),
+                                            ("encoding", exact is None)) if holds]
         return JSONResponse(_file_preview_payload(
             root_dir, target, rel, size,
-            {"is_text": True, "content": text, "truncated": truncated},
+            {"is_text": True, "content": text[:_FILE_BROWSER_MAX_PREVIEW_CHARS], "truncated": bool(read_only),
+             "read_only": read_only},
         ))
     except ValueError as exc:
         return json_error(str(exc), status=400)
@@ -580,65 +586,39 @@ async def api_files_write(request: Request) -> JSONResponse:
         return json_error("Invalid JSON payload.", status=400)
 
     try:
-        rel_path = str(payload.get("path") or "").strip()
+        rel_path = str(payload.get("path") or "")
         if not rel_path:
             return json_error("Missing path.", status=400)
         if "content" not in payload:
             return json_error("Missing content.", status=400)
 
-        content = str(payload.get("content"))
-        create = bool(payload.get("create"))
-        root_dir, target, _ = _resolve_target(request, rel_path)
+        root_dir, target, resolved = _resolve_target(request, rel_path)
         if _contains_owner_only_file(target):
             return _OWNER_ONLY_FILES_API_ERROR
         if _contains_skill_control_plane_file(target):
             return _CONTROL_PLANE_FILES_API_ERROR
         if (managed := _managed_extension_error(target)) is not None:
             return managed
-        if not target.exists():
-            if not create:
+        created = not target.exists()
+        if created:
+            if not payload.get("create"):
                 return JSONResponse({"error": f"Path not found: {rel_path}"}, status_code=404)
             if not target.parent.exists():
                 return JSONResponse({"error": f"Parent directory not found: {target.parent}"}, status_code=404)
             if not target.parent.is_dir():
                 return json_error("Parent path is not a directory.", status=400)
-            tmp_target = target.with_name(f".{target.name}.editing")
-            try:
-                tmp_target.write_text(content, encoding="utf-8")
-                tmp_target.replace(target)
-            finally:
-                if tmp_target.exists():
-                    with suppress(Exception):
-                        tmp_target.unlink()
-            return JSONResponse({
-                "ok": True,
-                "created": True,
-                "path": _relative_path(root_dir, target),
-                "display_path": _format_path(root_dir, _relative_path(root_dir, target)),
-                "name": target.name,
-                "size": int(target.stat().st_size),
-            })
-
-        if not target.is_file():
+        elif not target.is_file():
             return JSONResponse({"error": f"Not a file: {rel_path}"}, status_code=400)
-        if target.suffix.lower() in _IMAGE_PREVIEW_EXTENSIONS or not _guess_text_file(target):
+        elif target.suffix.lower() in _IMAGE_PREVIEW_EXTENSIONS or not _guess_text_file(target):
             return json_error("Only text files can be edited in the browser.", status=400)
 
-        if target.is_symlink():
-            target.write_text(content, encoding="utf-8")
-        else:
-            tmp_target = target.with_name(f".{target.name}.editing")
-            try:
-                tmp_target.write_text(content, encoding="utf-8")
-                tmp_target.replace(target)
-            finally:
-                if tmp_target.exists():
-                    with suppress(Exception):
-                        tmp_target.unlink()
-
+        # The text as sent, its line endings included; the file a link names, so the link and the file's mode stay. A link
+        # that names no file gives its place to the new one.
+        write_text_atomic(target if created else resolved, str(payload.get("content")))
         rel = _relative_path(root_dir, target)
         return JSONResponse({
             "ok": True,
+            **({"created": True} if created else {}),
             "path": rel,
             "display_path": _format_path(root_dir, rel),
             "name": target.name,
@@ -657,7 +637,7 @@ async def api_files_mkdir(request: Request) -> JSONResponse:
         return json_error("Invalid JSON payload.", status=400)
 
     try:
-        rel_dir = str(payload.get("path") or ".").strip() or "."
+        rel_dir = str(payload.get("path") or ".")
         name = _sanitize_upload_filename(str(payload.get("name") or ""))
         root_dir, target_dir, _ = _resolve_target(request, rel_dir)
         if not target_dir.exists():
@@ -697,7 +677,7 @@ async def api_files_delete(request: Request) -> JSONResponse:
         return json_error("Invalid JSON payload.", status=400)
 
     try:
-        rel_path = str(payload.get("path") or "").strip()
+        rel_path = str(payload.get("path") or "")
         if not rel_path:
             return json_error("Missing path.", status=400)
 
@@ -710,23 +690,21 @@ async def api_files_delete(request: Request) -> JSONResponse:
             return _CONTROL_PLANE_FILES_API_ERROR
         if (managed := _managed_extension_error(target)) is not None:
             return managed
-        if not target.exists():
+        if not os.path.lexists(target):  # a link that leads nowhere is still the entry that was listed
             return JSONResponse({"error": f"Path not found: {rel_path}"}, status_code=404)
-
-        rel = _relative_path(root_dir, target)
-        if target.is_symlink():
-            target.unlink()
-            deleted_type = "symlink"
-        elif target.is_file():
-            target.unlink()
-            deleted_type = "file"
-        elif target.is_dir():
-            shutil.rmtree(target)
-            deleted_type = "dir"
-        else:
+        # Judged once: what the person agreed to lose is what goes. Of a link only the link goes, whatever was agreed.
+        kind = "symlink" if target.is_symlink() else "dir" if target.is_dir() else "file"
+        if kind != "symlink" and payload.get("type") not in (None, kind):
+            return json_error("Nothing was deleted: this entry is no longer what the list showed.", status=409)
+        if kind == "file" and not target.is_file():
             return JSONResponse({"error": f"Unsupported path type: {rel_path}"}, status_code=400)
 
-        return JSONResponse({"ok": True, "path": rel, "type": deleted_type})
+        rel = _relative_path(root_dir, target)
+        if kind == "dir":
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+        return JSONResponse({"ok": True, "path": rel, "type": kind})
     except ValueError as exc:
         return json_error(str(exc), status=400)
     except Exception as exc:
@@ -740,8 +718,8 @@ async def api_files_transfer(request: Request) -> JSONResponse:
         return json_error("Invalid JSON payload.", status=400)
 
     try:
-        source_rel = str(payload.get("source_path") or "").strip()
-        dest_rel = str(payload.get("destination_dir") or ".").strip() or "."
+        source_rel = str(payload.get("source_path") or "")
+        dest_rel = str(payload.get("destination_dir") or ".")
         mode = str(payload.get("mode") or "copy").strip().lower()
         if not source_rel:
             return json_error("Missing source_path.", status=400)
@@ -797,7 +775,7 @@ async def api_files_transfer(request: Request) -> JSONResponse:
             return JSONResponse({"error": f"Not a directory: {dest_rel}"}, status_code=400)
 
         destination = dest_dir / source.name
-        if destination.exists():
+        if os.path.lexists(destination):  # a link that leads nowhere has the name too
             return _path_exists_error(f"Path already exists: {destination.name}", destination.name)
         try:
             destination.relative_to(root_dir)
@@ -848,7 +826,7 @@ async def api_files_upload(request: Request) -> JSONResponse:
         if not target_dir.is_dir():
             return JSONResponse({"error": f"Not a directory: {rel_dir}"}, status_code=400)
 
-        filename = _sanitize_upload_filename(upload.filename or "")
+        filename = _sanitize_upload_filename(str(form.get("name") or upload.filename or ""))
         destination = target_dir / filename
         # Upload destinations can clobber existing owner-only files.
         if _is_owner_only_file(destination):
@@ -860,10 +838,10 @@ async def api_files_upload(request: Request) -> JSONResponse:
         if destination.exists():
             return _path_exists_error(f"File already exists: {filename}", filename)
 
-        tmp_destination = destination.with_name(f".{destination.name}.uploading")
+        tmp_destination = atomic_temp_path(destination)  # this upload's alone
         bytes_written = 0
         try:
-            with tmp_destination.open("wb") as handle:
+            with tmp_destination.open("xb") as handle:
                 while True:
                     chunk = await upload.read(_FILE_BROWSER_UPLOAD_CHUNK_SIZE)
                     if not chunk:
@@ -874,12 +852,13 @@ async def api_files_upload(request: Request) -> JSONResponse:
                             f"Upload exceeds {_FILE_BROWSER_MAX_UPLOAD_BYTES} bytes."
                         )
                     handle.write(chunk)
-            tmp_destination.replace(destination)
+            publish_new(tmp_destination, destination)
+        except FileExistsError:  # taken while the bytes were arriving
+            return _path_exists_error(f"File already exists: {filename}", filename)
         finally:
             await upload.close()
-            if tmp_destination.exists():
-                with suppress(Exception):
-                    tmp_destination.unlink()
+            with suppress(OSError):
+                tmp_destination.unlink()
 
         rel = _relative_path(root_dir, destination)
         return JSONResponse({

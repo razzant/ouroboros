@@ -485,7 +485,7 @@ def provider_has_credentials(provider: str) -> bool:
 
 
 def provider_has_credentials_in_settings(provider: str, settings: dict) -> bool:
-    """Mapping-based twin used by pure config/default compilers (no ambient env)."""
+    """Mapping-based twin used by pure config/default compilers (no ambient env but GigaChat's launch token)."""
     kind = provider if provider in ROUTE_KINDS or provider == "local" else "openrouter"
     return _route_has_credentials(RouteParts(kind, "", ""), settings or {})
 
@@ -807,21 +807,10 @@ DIRECT_PROVIDER_REVIEW_ROLES = {
     "aimlapi": ("main",),
 }
 
-# Direct-provider id spellings (with ``migrate_model_value``), shipped: a catalog confirms a current id, never a
-# saved spelling's intent. Retire an alias only through a documented window: removing one breaks upgrades,
-# guessing one silently reroutes.
-_ANTHROPIC_MODEL_ALIASES = {
-    "claude-opus-4.6": "claude-opus-4-6",
-    "claude-opus-4.7": "claude-opus-4-7",
-    "claude-opus-4.8": "claude-opus-4-8",
-    "claude-sonnet-4.6": "claude-sonnet-4-6",
-    "claude-opus-5.5": "claude-opus-5-5",
-}
-
-
 def normalize_anthropic_model_id(model_id: str) -> str:
-    text = str(model_id or "").strip()
-    return _ANTHROPIC_MODEL_ALIASES.get(text, text)
+    """Anthropic's own spelling of a model: routers write a generation with a dot (``claude-opus-5.5``), its API with a
+    dash. The older order (``claude-3.7-sonnet``) and dated or suffixed ids are not respelled: those differ in more."""
+    return re.sub(r"\A(claude-[a-z]+-\d+)\.(\d+)\Z", r"\1-\2", str(model_id or "").strip())
 
 
 def migrate_model_value(provider: str, value: str) -> str:
@@ -855,8 +844,9 @@ def migrate_model_value(provider: str, value: str) -> str:
             return f"deepseek::{text[len('deepseek/'):]}"
         return text
     if provider == "zai":
-        if text.startswith("zai/"):
-            return f"zai::{text[len('zai/'):]}"
+        for vendor in ("zai/", "z-ai/"):  # OpenRouter lists this vendor as ``z-ai``
+            if text.startswith(vendor):
+                return f"zai::{text[len(vendor):]}"
         return text
     return text
 
@@ -890,17 +880,18 @@ def direct_only_kinds(settings: Mapping[str, Any] | None = None, *, kinds: set[s
 
 
 def exclusive_direct_kind(settings: Mapping[str, Any] | None = None) -> str:
-    """The one direct-only kind, else ''; any legacy base URL keeps the router-style defaults it always kept.
+    """The one direct-only kind, else ''. The legacy pair (``OPENAI_BASE_URL`` with ``OPENAI_API_KEY``) leaves none even
+    with the compatible connection switched off: its key belongs to that address. The address alone decides nothing.
 
     A profiled compatible key (``compatible_profiles``) never counts here:
     adding one beside a direct provider, and choosing it for a role, leaves that provider's proposals for the other
     roles as they were. Every other compatible key counts as it always did."""
-    if legacy_openai_base(settings):
-        return ""
     from ouroboros.provider_connections import configured_connections, find_row, settings_view
     from ouroboros.compatible_profiles import profile_of
 
-    _read, rows = settings_view(settings)
+    read, rows = settings_view(settings)
+    if all(str(read(key, "") or "").strip() for key in _LEGACY_COMPATIBLE_KEYS):
+        return ""
     kinds = {kind for kind, name in configured_connections(settings)
              if not (name and profile_of(find_row(rows, kind, name)))}
     direct = direct_only_kinds(settings, kinds=kinds)
@@ -1026,21 +1017,12 @@ def normalize_builtin_choices(settings: dict, keys=None) -> str:
     return ""
 
 
-def compute_direct_review_models_fallback(
-    provider: str,
-    main_model: str,
-    light_model: str = "",
-) -> list[str]:
-    """Compile a direct-provider review panel from declarative role names."""
-    return [model for _role, model in compute_direct_review_seats(provider, main_model, light_model)]
-
-
 def compute_direct_review_seats(
     provider: str,
     main_model: str,
     light_model: str = "",
 ) -> list[tuple[str, str]]:
-    """The same panel as ``(role, model)`` seats, one per declared role: ``role`` is the owner slot a
+    """A direct provider's review panel as ``(role, model)`` seats, one per declared role: ``role`` is the owner slot a
     seat runs (``main``, or ``light`` for a Light of this provider), '' where the provider's shipped
     Light stands in, on Main's connection (a named Main's key pays for its whole panel)."""
     if provider not in DIRECT_PROVIDER_DEFAULTS:

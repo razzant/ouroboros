@@ -8,6 +8,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+import pytest
 from starlette.applications import Starlette
 
 from ouroboros.gateway.router import collect_routes
@@ -675,6 +676,30 @@ def test_widget_board_bounds_have_one_value_in_python_and_the_browser():
     assert js("WIDGET_SIZE_MAX_ITEMS") == prefs._MAX_WIDGET_SIZE_ITEMS
     assert js("WIDGET_HEIGHT_MIN") == prefs.WIDGET_HEIGHT_MIN
     assert js("WIDGET_HEIGHT_MAX") == prefs.WIDGET_HEIGHT_MAX
+
+
+def test_a_write_over_preferences_that_were_not_read_changes_none_of_them(tmp_path, monkeypatch):
+    """One failed read of a whole file: the write would keep its own group and lose the pins, sizes and read marks."""
+    from pathlib import Path
+
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway.ui_preferences import record_model_recent
+
+    app = Starlette(routes=collect_routes(data_dir=tmp_path))
+    app.state.drive_root = tmp_path
+    path, real = tmp_path / "state" / "ui_preferences.json", Path.read_text
+    with TestClient(app) as client:
+        assert client.post("/api/ui/preferences", json={"sidebar_width": 250}).status_code == 200
+        before = path.read_bytes()
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                          if self == path else real(self, *a, **k))
+            refused = client.post("/api/ui/preferences", json={"nested_subagents_expanded": True})
+            with pytest.raises(OSError, match="injected"):
+                record_model_recent(tmp_path, "vendor/model")
+        assert refused.status_code == 503 and "injected" in refused.json()["error"] and path.read_bytes() == before
+        assert client.post("/api/ui/preferences", json={"nested_subagents_expanded": True}).json()["sidebar_width"] == 250
 
 
 def test_model_recents_are_bounded_deduplicated_and_server_written(tmp_path):

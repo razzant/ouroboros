@@ -824,6 +824,15 @@ def effective_plan_slots(slots: list) -> list:
     return [apply_review_model_override(slot, waiter.overrides) for slot in slots] if waiter else list(slots)
 
 
+def packet_input_limits(slots: list) -> dict:
+    """Each packet row's calibrated input cap in tokens, by seat (Capability Evidence windows)."""
+    from ouroboros.tools.review_synthesis import per_slot_input_token_limits
+
+    packets = [slot for slot in slots if not slot_retrieves(slot)]
+    return per_slot_input_token_limits([str(getattr(slot, "model", "") or "") for slot in packets],
+                                       output_reserve=PLAN_REVIEW_MAX_TOKENS, tokenizer_margin=155_000, slots=packets)
+
+
 def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional[dict] = None,
                   packet_sizing: Optional[dict] = None) -> tuple[list, list[dict]]:
     """``(callable_slots, oversize_rows)`` for one ask fanned across mixed-window slots —
@@ -832,7 +841,6 @@ def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional
     each participant's estimated tokens. An excluded slot is a typed `preflight_oversize`
     row (ok=False, $0) so it is REPORTED as not participating; an ask nobody can take is
     the caller's typed refusal (``PLAN_ASK_NOTHING_SENDABLE``)."""
-    from ouroboros.tools.review_synthesis import per_slot_input_token_limits
     slots = effective_plan_slots(slots)
 
     # Only api_chat rows are sized: a RETRIEVING (agent_session) row's model id is an opaque
@@ -850,9 +858,7 @@ def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional
             limits[str(slot.slot_id)] = limit
         else:
             unread.append(slot)
-    limits.update(per_slot_input_token_limits(
-        [str(getattr(slot, "model", "") or "") for slot in unread], output_reserve=PLAN_REVIEW_MAX_TOKENS,
-        tokenizer_margin=155_000, slots=unread))
+    limits.update(packet_input_limits(unread))
     callable_slots, oversize = [], []
     for slot in slots:
         estimated = max(1, (int((slot_prompt_chars or {}).get(str(slot.slot_id), prompt_chars)) + 3) // 4)

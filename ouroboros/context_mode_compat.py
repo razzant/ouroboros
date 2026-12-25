@@ -84,7 +84,7 @@ def normalize_and_persist_context_mode_compat(
     try:
         guard_live_write()
         with settings_publication_boundary(_drive_root):
-            write_text_atomic(settings_path, serialize_settings(normalized))
+            write_text_atomic(settings_path, serialize_settings(normalized), fsync=True)
     except Exception:
         log.warning(
             "Context settings were normalized in memory, but the canonical compatibility "

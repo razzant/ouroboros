@@ -32,7 +32,7 @@ from typing import Any, Optional
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from ouroboros.gateway._helpers import boot_precondition, json_error, request_drive_root
+from ouroboros.gateway._helpers import boot_precondition, json_error, request_drive_root, unopened_error
 
 TARGET_FIELDS = ("project_id", "chat_id", "workspace_path")
 NOTE_FIELDS = frozenset({"text", "author", "reply_to", "reply_excerpt", "if_boot", "idempotency_key", "origin",
@@ -243,7 +243,7 @@ async def api_agent_note(request: Request, body: Any) -> JSONResponse:
 
     bridge = try_get_bridge()
     if bridge is None:
-        return json_error("Complete provider setup before leaving a note.", 409, accepted=False)
+        return unopened_error(request.app.state, "Complete provider setup before leaving a note.")
     from ouroboros.store import StoreError
 
     try:

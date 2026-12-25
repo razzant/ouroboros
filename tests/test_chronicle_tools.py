@@ -1169,18 +1169,16 @@ CHILD_META = {"delegation_role": "subagent", "parent_task_id": "root0001", "root
 
 
 def test_both_child_sets_read_write_knowledge_mark_and_draft_but_neither_writes_identity():
-    from ouroboros.tool_capabilities import (
-        ACTING_SUBAGENT_TOOL_NAMES, COGNITIVE_MEMORY_TOOL_NAMES, LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
-    )
+    from ouroboros.tool_capabilities import ACTING_SUBAGENT_TOOL_NAMES, LOCAL_READONLY_SUBAGENT_TOOL_NAMES
 
-    memory_names = COGNITIVE_MEMORY_TOOL_NAMES | {"chronicle_write"}
     child_memory = {"knowledge_read", "knowledge_list", "knowledge_write", "memory_read", "memory_mark", "chat_history",
                     "chronicle_write"}
+    memory_names = child_memory | {"update_identity", "update_world", "update_scratchpad"}
     # Parity: a read-only and an acting child hold the same memory tools; chat_history is new for acting.
     # chronicle_write publishes only the child's drafts (tests/test_child_chronicle_drafts.py).
     assert LOCAL_READONLY_SUBAGENT_TOOL_NAMES & memory_names == child_memory
     assert ACTING_SUBAGENT_TOOL_NAMES & memory_names == child_memory
-    for name in ("update_identity", "update_scratchpad"):
+    for name in ("update_identity", "update_world", "update_scratchpad"):
         assert name not in LOCAL_READONLY_SUBAGENT_TOOL_NAMES and name not in ACTING_SUBAGENT_TOOL_NAMES
 
 
