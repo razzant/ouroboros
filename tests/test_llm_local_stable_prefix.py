@@ -530,7 +530,7 @@ def test_claude_behind_the_persons_own_gateway_keeps_the_marks_it_caches_by(monk
     and the newest tool result without its mark, so every round of a work paid for the whole conversation anew. A Claude
     model gets there what it gets at a public address. Another model, and one that only carries the name on a server that
     stated itself llama.cpp, keep the local copy: their templates may print the first part of a list alone."""
-    from ouroboros import llm_ollama_guard, llm_routing
+    from ouroboros import llm_ollama_guard, llm_routing, local_role_order
     from ouroboros.context_fit import seal_task_transcript
 
     marked = {"cache_control": {"type": "ephemeral"}}
@@ -554,6 +554,17 @@ def test_claude_behind_the_persons_own_gateway_keeps_the_marks_it_caches_by(monk
     public = sent("claude-sonnet-5", "https://llm.example.com/v1")[1]
     target, home = sent("claude-sonnet-5", address)
     assert home == public and marks(home) == ["system", "tool"]
+    # A gateway that once refused two turns in a row hears them joined from the first request on, its marks kept.
+    monkeypatch.setattr(local_role_order, "_records", {})
+    rows.append({"role": "user", "content": "a word more"})
+    rows.append({"role": "user", "content": "and another"})
+    assert [row["role"] for row in sent("claude-sonnet-5", address)[1]][-2:] == ["user", "user"]
+    local_role_order.remember_alternating(target, "/v1", SimpleNamespace(status_code=400))
+    joined = sent("claude-sonnet-5", address)[1]
+    assert [part["text"] for part in joined[-1]["content"]][::2] == ["a word more", "and another"]
+    assert marks(joined) == ["system", "tool"]
+    local_role_order._records.clear()
+    del rows[-2:]
     local = sent("qwen3.5-9b", address)[1]
     assert isinstance(local[0]["content"], str) and "tool" not in marks(local)
     llm_ollama_guard.note_check(target, "llama.cpp")
