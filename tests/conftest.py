@@ -988,8 +988,8 @@ def _launcher_no_real_network(request):
     assert not attempts, f"Launcher test tried real network I/O, even if caught: {attempts}"
 
 
-# The server generation a launcher start publishes (launcher.py's import-time values are all None).
-_LAUNCHER_GENERATION = ("_agent_proc", "_agent_job", "_agent_start", "_agent_stopping", "_start_output")
+# The process fields a launcher start publishes. The optional told address uses the same reset semantics.
+_LAUNCHER_GENERATION = ("_agent_proc", "_agent_job", "_agent_start", "_agent_stopping", "_start_output", "_generation_at", "_told_host")
 _LAUNCHER_FIRST_IMPORTED = pytest.StashKey()  # this test imported launcher first: no patch of ours restores it
 
 

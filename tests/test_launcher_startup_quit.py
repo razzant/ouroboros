@@ -67,7 +67,7 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
 
     def awaited(*args):
         if door.startswith("setup_"):
-            return True, 8124
+            return True, ("127.0.0.1", 8124)
         if door == "tray":
             owners[0].request_quit()  # returns at once; its body stops the owned server off this thread
             _finish_quit()
@@ -425,7 +425,7 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
         if gesture == "browser_restart":
             created["window"].dismiss()  # web setup never called the native bridge
             launcher._agent_proc = SimpleNamespace(pid=43, poll=lambda: None)
-            launcher._generation_port = 8125
+            launcher._generation_at = ("127.0.0.1", 8125)
             return
         if gesture.startswith("close"):
             created["window"].dismiss()
@@ -462,7 +462,7 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
             if gesture == "browser_restart":
                 return real_await_ready(*args, **kwargs)
             assert gesture == "close"
-        return (window != "failed", 8124)
+        return (window != "failed", ("127.0.0.1", 8124))
 
     def shell_facts():
         if gesture == "fused_quit_gap":
@@ -493,7 +493,7 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
         "_crash_fuse": fuse,
         "_agent_proc": SimpleNamespace(pid=42) if window in {"setup", "notice"} else None, "_agent_start": None,
         "_webview_window": None, "_shutdown_event": shutdown, "DATA_DIR": tmp_path, "Background": owner,
-        "_generation_port": None, "_generation_binding": None,
+        "_generation_at": None, "_generation_binding": None,
         "_detect_headless": lambda: None, "acquire_pid_lock": lambda: True,
         "release_pid_lock": lambda: events.append("lock released"), "automatic_launch_allowed": lambda *a: True,
         "stop_tray_before_exit": lambda release: release(), "paint_room": lambda window: None,
