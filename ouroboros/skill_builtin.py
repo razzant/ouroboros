@@ -60,14 +60,18 @@ def bundled_skills_dir() -> pathlib.Path:
 
 def builtin_trust(settings: Optional[Dict[str, Any]] = None) -> str:
     """The built-in source's trust: its row in the source list (while no list is saved, the derived row
-    follows ``OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS``, as does a saved list without a built-in row). ``settings``:
+    follows ``OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS``, as does a saved list without a built-in row; a saved row that
+    can't be used, like a value that is no list, trusts nothing: my human may have said so there). ``settings``:
     a document the caller already read (strictly), so both answers come from that one read."""
-    from ouroboros.config import get_trust_native_seeded_skills
-    from ouroboros.skill_sources import BUILTIN_ID, _flag, load_sources, source_by_id
+    from ouroboros.config import get_trust_native_seeded_skills, load_settings
+    from ouroboros.skill_sources import BUILTIN_ID, _flag, load_sources, source_by_id, source_unusable
 
-    row = source_by_id(load_sources(settings), BUILTIN_ID)
+    view = load_settings() if settings is None else settings
+    row = source_by_id(load_sources(view), BUILTIN_ID)
     if row is not None:
         return str(row["trust"])
+    if source_unusable(view, BUILTIN_ID):
+        return "review"
     if settings is not None:
         return "trusted" if _flag(settings, "OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS", "true") else "review"
     return "trusted" if get_trust_native_seeded_skills() else "review"
@@ -632,7 +636,7 @@ def automatic_name_check(drive: pathlib.Path) -> Callable[[str, str], str]:
     from ouroboros.skill_install_record import ACTIVATION_UNSETTLED, activation_pending, update_backup_path
     from ouroboros.skill_loader import _sanitize_skill_name
     from ouroboros.skill_source_install import SkillInstallError
-    from ouroboros.skill_sources import load_sources, source_by_id, sources_problem
+    from ouroboros.skill_sources import WHOLE_LIST_ID, load_sources, source_by_id, sources_problem, unusable_sources
 
     listings = {}  # reuse stable directory names, not the decisions derived from them
 
@@ -661,8 +665,9 @@ def automatic_name_check(drive: pathlib.Path) -> Callable[[str, str], str]:
                                               and _state_case_alias(drive, canonical, other))
 
             settings = skill_settings(strict=True)
-            if problem := sources_problem(settings):
-                raise ValueError(problem)
+            unusable = unusable_sources(settings)
+            if any(row["id"] == WHOLE_LIST_ID or row["kind"] == "local" or source_id and row["saved_id"] == source_id for row in unusable):
+                raise ValueError(sources_problem(unusable))  # a folder nobody can read may hold a skill of this name
             rows = load_sources(settings)
             selected = source_by_id(rows, source_id)
             if source_id and (selected is None or selected["kind"] != "builtin"):
