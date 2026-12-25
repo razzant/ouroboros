@@ -341,10 +341,12 @@ def test_actual_inspect_pair_remains_in_newer_tail_without_echoing_original_reas
     assert LONG not in str(after), text_paths(after, LONG)
 
 
-@pytest.mark.parametrize('known_renderer, counted', [(True, False), (False, False), (True, True)])
+@pytest.mark.parametrize('known_renderer, counted', [(True, False), (False, False), (True, True), ('seat_findings', False)])
 def test_discarded_answer_uses_exact_producer_mirror_unknown_renderer_stays_full(known_renderer, counted):
-    """``counted``: the row that says no weight stands beside a critical finding that did count."""
+    """``counted``: the row that says no weight stands beside a critical finding that did count. The commit gate and the
+    record of a change, a result or a skill (``seat_findings``) are the two producers of such a line."""
     import hashlib
+    from ouroboros.review_ledger import seat_findings
     item = {'item': 'D01->D02', 'reason': LONG, 'verdict': 'FAIL', 'severity': '' if counted else 'critical', 'model': 'fixture'}
     answer = {'status': 'unanswered', 'verdict': '', 'critical': 0, 'coverage': 'missing',
               'error': 'matrix invalid', 'findings': [], 'discarded': [item]}
@@ -358,6 +360,9 @@ def test_discarded_answer_uses_exact_producer_mirror_unknown_renderer_stays_full
               'tag': 'triad' if known_renderer else 'future_renderer',
               'reason': ("not counted (1 FAIL did not say its weight); the seat's unweighted FAIL said: " if counted else
                          "not counted (coupling answer unanswered: matrix invalid); the seat's critical FAIL said: ") + LONG}
+    if known_renderer == 'seat_findings':
+        [mirror] = seat_findings([{'slot_id': 'seat', 'answers': {'coupling': answer}}], set())[1]
+        assert mirror['severity'] == 'advisory' and mirror['reason'].endswith("the seat's critical FAIL said: " + LONG)
     history = {'rounds': [{'review_record_id': 'record', 'verdict': {'aggregate': 'UNANSWERED', 'advisory_findings': [mirror]},
         'reviewers': [{'seat_id': 'seat', 'requested': {'model': 'fixture'}, 'response': {'source': source},
                        'answers': {'coupling': answer}}]}], 'decision_rows': [{

@@ -307,7 +307,7 @@ def view_capture_args(spec, *, heads=False) -> dict:
     from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
 
     tail = ("all" if spec.other_conversations else
-            "terminal" if spec.story or spec.room_id is not None and spec.room_page else "none")
+            "terminal" if spec.story or spec.room_id is not None and (spec.room_page or spec.room_lanes) else "none")
     narrow = spec.room_id is not None and not spec.other_conversations and spec.role in DELEGATED_FOCUS_ROLES
     plan = tail_read_plan(str(spec.room_id) if narrow else None, legacy_seals=(spec.story or spec.room_page),
                           heads=heads and tail == "all")

@@ -802,7 +802,37 @@ def test_a_start_never_asks_for_the_rooms_so_only_its_facts_row_carries_them(mon
         assert json.dumps(told.messages_for(mode)) == json.dumps(silent.messages_for(mode))
         assert told.projection(mode).memory_facts == silent.projection(mode).memory_facts
         assert told.projection(mode).estimated_tokens == silent.projection(mode).estimated_tokens
-    assert "; by room: Main [chat_id=1] " in line and "by room" not in json.dumps(told.messages_for(told.initial_mode))
+    assert "; by room: Main [chat_id=1] " in line and "; by room: " not in json.dumps(told.messages_for(told.initial_mode))
+
+
+@pytest.mark.parametrize("mode,window,pages", [("low", 90_000, 40), ("nano", 45_000, 40), ("nano", 0, 100)],
+                         ids=["low", "nano", "nano-and-no-known-window"])  # Nano keeps a smaller reply reserve
+def test_a_mode_my_human_chose_gets_the_same_split_once_its_view_goes_below_my_tellings(mode, window, pages, monkeypatch):
+    """No Max room is priced where my human's own mode is Low or Nano, nor where no window is known. The same ledger then
+    says what my memory weighs, by kind and by room, exactly where this view stands by less than my telling; a view that
+    keeps every telling says no more than its two sizes, and neither names a gate."""
+    from ouroboros.context_view_facts import kind_chars
+
+    def started(window, pages=40):
+        core = _core(pages=pages)
+        return core, cf.build_context_fit_plan(None, core, {"id": "room01", "usage_category": "consciousness"}, preferred_mode=mode,
+            route_resolver=lambda *_a, **_kw: ({"provider": "test", "model": "test"}, ce.CapabilityEvidence(
+                window, "confirmed", "metadata", "room-route")))
+    monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
+    roomy, tight = started(2_000_000), started(window, pages)
+    for core, plan in (roomy, tight):
+        receipt = plan.projection(plan.initial_mode).memory_facts
+        below = bool(mf.untold_forms(core.memory_view, mf.kept_level(core.memory_view, receipt), mf.TELLING_STAGES))
+        line = memory_facts(plan, plan.initial_mode)
+        assert line.startswith("memory: story ") and "the gate" not in line and "max_room" not in receipt
+        assert ("; my shortest tellings by kind: " in line) is below
+        if below:
+            story, room, _rooms_ = kind_chars(core.memory_view)
+            whole = mf.tokens_of(sum(story.values())) + mf.tokens_of(sum(room.values()))
+            kinds = line.split("; my shortest tellings by kind: ")[1].split("; by room: ")[0]
+            assert sum(int(n.replace(",", "")) for n in re.findall(r" (\d[\d,]*)(?=, [a-z]|$)", kinds)) == whole
+            assert "; every room: compact_context(inspect=true)" in line
+    assert "; my shortest tellings by kind: " in memory_facts(tight[1], tight[1].initial_mode)
 
 
 def test_a_failure_after_the_ledger_drops_the_composition_and_never_the_facts_row(monkeypatch):

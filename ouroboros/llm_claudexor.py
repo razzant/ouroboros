@@ -1122,7 +1122,7 @@ class _ModelInvocation:
         elif (result.get("outcome") == "completed" and result.get("nativeContinuation") is None
               and "nativeContinuation" not in message):
             usage["claudexor"]["stateless_completed"] = True  # no finish reason inferred
-            if self.payload["account"]["mode"] == "auto" and result.get("modelMismatch") is None:
+            if (self.payload.get("account") or {}).get("mode") == "auto" and result.get("modelMismatch") is None:
                 from ouroboros.density_identity import remote_engine_scope
                 usage["claudexor"]["auto_engine"] = remote_engine_scope(self.engine_binding().get("engine_ref")) if self.target.get("connection") else "owned"
         message = copy.deepcopy(message)

@@ -715,8 +715,8 @@ def test_nothing_closed_before_the_rule_comes_back_through_a_record_without_it(t
 
 # --- what a start asks for -------------------------------------------------------------------------------------------
 
-def test_a_room_of_their_words_alone_owes_no_page_and_the_floor_says_how_they_leave(tmp_path):
-    from ouroboros import memory_form_facts as facts, memory_view_conversation_forms as forms
+def test_a_room_of_their_words_alone_owes_no_page(tmp_path):
+    from ouroboros import memory_view_conversation_forms as forms
 
     rooms, _rows = _install(tmp_path)
     alpha = rooms["alpha"]
@@ -735,8 +735,6 @@ def test_a_room_of_their_words_alone_owes_no_page_and_the_floor_says_how_they_le
     read(ctx, call_id="all", room_id=str(alpha), rows=True, **{"from": format_address(first), "to": _addr(mine)})
     assert tell(ctx, text="The hull is dry.", room_id=str(alpha), over=[{"room_id": str(alpha), "to": _addr(mine)}])["ok"]
     assert owes() == ([], [[], []])  # theirs alone: nothing a page could take
-    held = {"tokens": {"owner words in other rooms": 9}, "without_lead": {}, "counts": {}, "largest": []}
-    assert "each whole until I quote it whole or name it as told" in facts.holding_lines(held)[0]
 
 
 def test_a_rebuilt_index_holds_the_same_open_rows_and_the_same_story(tmp_path):

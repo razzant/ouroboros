@@ -103,7 +103,7 @@ test('server status alone owns the headline even with finished or active rows in
         ['wake_paused', 'The last wake-up returned while paused.'], ['disabled', '2 places are heard, not answered.'],
         ['owner_chat_unknown', 'The owner chat could not be read (runtime state unavailable); retry at 14:20.']]) {
         const composed = ['wake_failed', 'wake_rejected', 'owner_chat_unknown'].includes(status) ? { composed: true } : {};
-        assert.deepEqual(headlineView({ ...full(), status, detail, position: '' }),
+        assert.deepEqual(headlineView({ ...full(), status, detail, detailNotice: null, position: '' }),
             { text: detail, position: '', moving: false, ...composed });
     }
     assert.equal(headlineView({ ...full(), status: 'thinking' }).moving, true);

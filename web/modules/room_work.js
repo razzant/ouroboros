@@ -373,7 +373,7 @@ export function createRoomWork({
         if (said) return { text: fmt('Reply to “{text}”', { text: clip(said, REPLY_CHARS) }),
             full: fmt('Reply to “{text}”', { text: said }), source: 'owner_message' };
         if (item.kind === 'question') {
-            // The question's own words name its row; a row that carries none (Main's own question) keeps a plain name.
+            // The question's own words name its row; a row that carries none (an older host's) keeps a plain name.
             // Its opening words, plain and bounded: the card it leads to holds the whole question.
             const words = questionWords(item.said?.question, REPLY_CHARS);
             return words ? { text: words, full: words, source: 'question' }
@@ -1496,7 +1496,7 @@ export function createRoomWork({
         holdsReadingEpisode: id => !backPlace?.present && readingEpisodes(backAnchor).includes(id),
         extras,
         close: () => close({ restoreFocus: false }),
-        // The room leaves the screen: the list closes, a Model sheet its composer or a card opened closes, and the saved
+        // The room leaves the screen: the list closes, a sheet its composer or a card opened closes, and the saved
         // passage no longer applies.
         leave() {
             navigationIntent += 1;

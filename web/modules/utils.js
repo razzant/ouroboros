@@ -143,6 +143,17 @@ export function listTime(value, now = Date.now()) {
     return days < 7 ? weekdayOf(date) : dayOf(date, today);
 }
 
+/** The day a list's rows came, as the heading over them: Today, Yesterday, then the day, with its year when that is not
+ *  this calendar year; '' when unreadable. */
+export function dayHeading(value, now = Date.now()) {
+    const date = readDate(value);
+    if (!date) return '';
+    const today = new Date(now);
+    const days = dayNumber(today) - dayNumber(date);
+    if (days <= 0) return tr('time.today', 'Today');
+    return days === 1 ? tr('time.yesterday', 'Yesterday') : dayOf(date, today);
+}
+
 /** A moment this window saw itself (when a list it shows was read), as the chat's compact clock says it. */
 export function clockTime(value, now = Date.now()) {
     const date = readDate(value);
