@@ -79,7 +79,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_CONNECTIONS | [] | Named provider rows: masked credentials, no host env export. Its own skill grant covers the list, AI/ML API included, not flat keys. Launch rows: Turn off, not Remove. |
 | OUROBOROS_ENGINE_CONNECTIONS | [] | Named SSH engines (§6) |
 | OUROBOROS_ENGINE_TRUST | "{}" | Owner-confirmed engine store (§6) |
-| OUROBOROS_ENGINE_SILENT_PERIODS | "{}" | Disk-only JSON text: `{name: {period_sec, subject: {ssh_host, engine_home, store, principal}}}`. Only trusted 1, 2 or 4 h overrides persist; unmatched entries use 15 min. Older cores ignore this key for new starts but may retain it across trust edits: reset to 15 min before downgrading or check the interval after upgrading if the same identity is trusted again (§6.3, CLIENT_CONTRACT §13). |
+| OUROBOROS_ENGINE_SILENT_PERIODS | "{}" | Disk-only JSON text: `{name: {period_sec, subject: {ssh_host, engine_home, store, principal}}}`. Only trusted 1, 2 or 4 h overrides persist; unmatched entries use 15 min. Older cores ignore this key for new starts but may retain it across trust edits: reset to 15 min before downgrading or check the interval after upgrading if the same identity is trusted again (§6.9, CLIENT_CONTRACT §13). |
 | OUROBOROS_ENGINE_SCOPES | "[]" | Recipient and scope consent; checked at send (§6) |
 | OUROBOROS_SUBAGENT_COMPUTERS | "{}" | `{subagent_id: engine}`; older clients read the roster |
 | OUROBOROS_NEW_SESSIONS_COMPUTER | "" | New sessions: blank selects this computer |
