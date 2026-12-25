@@ -140,7 +140,7 @@ def deliver_cascade_summary(
                 or root_result
             )
         pressed_by = {intent.get("source"), (intent.get("followup_stop") or intent).get("source")}
-        if pressed_by <= {"agent_tool", "cascade_descendant"} and (
+        if pressed_by <= {"agent_tool", "cascade_descendant", "work_finished"} and (
                 root_result.get("delegation_role") == "subagent" or not root_result.get("started_at")):
             return True  # I stopped a helper, whose parent hears of its end, or a task that never began: no news for the chat
         root_status = str(root_result.get("status") or "")
