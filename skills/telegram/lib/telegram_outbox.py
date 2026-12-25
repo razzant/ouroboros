@@ -122,6 +122,9 @@ class _Probe:
     def failed(self, exc: BaseException) -> None:
         self.failure = exc
 
+    def text_goes_first(self, _chat_id: int, too_long: bool) -> bool:
+        return too_long
+
     async def call(self, _client, _method: str, **_request) -> Dict[str, Any]:
         raise _WouldSend()
 
@@ -196,6 +199,19 @@ class _Operation:
     def older_tables(self) -> bool:
         """Whether the saved parts hold a table's earlier form: their requests repeat as they were saved."""
         return bool(self.record and self.record["parts"] and not self.record.get("text_format"))
+
+    def text_goes_first(self, chat_id: int, too_long: bool) -> bool:
+        """Whether a media's caption goes ahead as its own message (``TelegramClient.media_caption``). A saved send keeps
+        the form it began with, except one an older bridge began with a caption Telegram refuses: while nothing of it
+        has left for this same chat, it starts over."""
+        parts = (self.record or {}).get("parts") or []
+        if not parts or parts[0].get("method") == "sendMessage":
+            return bool(parts) or too_long
+        if too_long and self.record.get("chat_id") == chat_id and all(
+                part.get("state") in ("pending", "retry_wait", "refused") for part in parts):
+            parts.clear()
+            return True
+        return False
 
     def failed(self, exc: BaseException) -> None:
         """The handler ended in ``exc`` (its ``_report_failure``): unreached waiting parts are not superseded."""

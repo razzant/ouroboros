@@ -72,6 +72,19 @@ def _read_all(view, ref, size=1000):
         start = answer["next"]
 
 
+def test_speech_in_a_call_is_shown_to_a_skill_as_recognized_speech_with_its_correction(tmp_path):
+    """A program's first hearing of my human is not a message they wrote, and its correction stands beside it."""
+    said = dict(source="live_call", sender_label="voice", client_message_id="call:c1:i1")
+    heard = _row(tmp_path, 1, "Send the report on Friday.", **said)
+    _row(tmp_path, 2, "Do not send the report before Friday.", **{**said, "client_message_id": "call:c1:i1:v2"},
+         version_of={"address": format_address(row_address(heard)), "version": 2}, host_fact={"kind": "call_transcript_revision"})
+    task = _send(tmp_path, _row(tmp_path, 3, "Go on."))
+    view = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["conversation"])
+    assert [(row["text"], row["author"]) for row in view.request["conversation"]["rows"]] == [
+        ("Send the report on Friday.", "Owner's speech in a live call as a program recognized it, not verbatim"),
+        ("Do not send the report before Friday.", "A program's later recognition of the owner's speech, not a new message")]
+
+
 def test_send_identical_requests_get_different_exact_reply_sources(tmp_path):
     first = _row(tmp_path, 1, "Translate the line. " + "é" * 10_000, direction="out")
     second = _row(tmp_path, 2, "Refactor the scheduler.", direction="out")

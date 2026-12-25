@@ -1286,21 +1286,21 @@ def test_a_refusal_only_history_proves_no_prior_route(installed):
 
 
 def test_an_unreadable_store_defers_every_decision_that_needs_it(installed, install_http, monkeypatch):
-    """An existing evidence store that cannot be parsed is unknown, never empty: the migration snapshot defers
+    """An existing evidence store that was not read is unknown, never empty: the migration snapshot defers
     unstamped, a retirement raises, Settings keeps working with honest facts, and a send whose admission the
     store would decide is withheld — nothing is admitted from an imagined empty store, and no guard write
-    'repairs' the file by overwriting it."""
+    takes its place. (A damaged one starts anew: tests/test_capability_evidence_transaction.py.)"""
     from ouroboros import capability_evidence as ce
     from ouroboros import startup_migrations as boot
     from ouroboros.llm_ollama import OllamaRouteUnsettledError
-    from ouroboros.llm_ollama_guard import (EvidenceStoreUnavailable, connection_facts, retire_prior_routes,
-                                            store_checked)
+    from ouroboros.llm_ollama_guard import connection_facts, note_ollama, retire_prior_routes, store_checked
 
     root = _left_serving(installed(SAVED))
     path = ce._store_path(root)
     good = path.read_text(encoding="utf-8")
-    path.write_text("{corrupt", encoding="utf-8")
-    with pytest.raises(EvidenceStoreUnavailable):
+    path.unlink()
+    path.mkdir()  # every platform refuses to open it as a file
+    with pytest.raises(OSError):
         store_checked(root)
     assert boot.record_prior_compatible_routes(root, earlier_body=True) is None
     assert "prior_compatible_routes_generation" not in boot.watermarks(root), "deferred, not judged"
@@ -1312,7 +1312,9 @@ def test_an_unreadable_store_defers_every_decision_that_needs_it(installed, inst
     assert "evidence store could not be read" in str(withheld.value)
     facts = connection_facts("openai-compatible", GATEWAY, GATEWAY)["unidentified"]
     assert facts["evidence"] == "unreadable" and facts["admission"] == "consent"
-    assert path.read_text(encoding="utf-8") == "{corrupt", "no guard write overwrote the unreadable store"
+    assert not note_ollama({"base_url": GATEWAY}, "0.12", "a send")
+    assert path.is_dir(), "no guard write took the unread store's place"
+    path.rmdir()
     path.write_text(good, encoding="utf-8")
     assert boot.record_prior_compatible_routes(root, earlier_body=True) == 2, "the deferred snapshot returns with the store"
 

@@ -346,11 +346,12 @@ def _unconfirmed(keys):
     (_FREE, 17, 23, True),  # a slot observed free: the first private Panic stops, before anyone is bound
     (_FREE, 0, 0, False),  # no sender identity
     (_FREE, 17, -100123, False),  # a group chat is never an owner's private chat
-    (None, 17, 23, False),  # never observed: unknown is not free
-    ({**_FREE, "initialization_id": ""}, 17, 23, False),
-    ({"initialization_id": "i", "owner_external_id": None}, 17, 23, False),  # one key missing is unknown
-    (_unconfirmed(["owner_external_chat_id"]), 17, 23, False),  # a key a backup could not confirm is unknown
-    ({**_FREE, "_recovery": {"unconfirmed": ["owner_external_id"]}}, 17, 23, False),
+    (None, 17, 23, None),  # never observed: unknown is not free, and no refusal of this sender either
+    (None, 0, 0, False),
+    ({**_FREE, "initialization_id": ""}, 17, 23, None),
+    ({"initialization_id": "i", "owner_external_id": None}, 17, 23, None),  # one key missing is unknown
+    (_unconfirmed(["owner_external_chat_id"]), 17, 23, None),  # a key a backup could not confirm is unknown
+    ({**_FREE, "_recovery": {"unconfirmed": ["owner_external_id"]}}, 17, 23, None),
     (_BOUND, 17, 23, True),
     (_BOUND, 99, 23, False),  # a recorded pair still decides
 ])

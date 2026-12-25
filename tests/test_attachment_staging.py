@@ -432,28 +432,47 @@ class TestBuildUserContentAttachmentImages:
         image_blocks = [b for b in content if b.get("type") == "image_url"]
         assert len(image_blocks) == 1
 
-    def test_cap_respected(self, tmp_path, monkeypatch):
-        import ouroboros.context_budget as cb
+    def test_a_picture_past_the_limit_is_named_where_it_would_have_stood(self, tmp_path):
+        """Seven pictures and a broken one: five are in view, the broken one says so and takes no place, and each of
+        the two left out is named with the path that opens it. Nothing is said when everything is in view."""
         from ouroboros.artifacts import stage_task_attachments
-        from ouroboros.context import build_user_content
+        from ouroboros.context import build_incoming_user_content, build_user_content
 
-        monkeypatch.setattr(cb, "MAX_LIVE_IMAGE_BLOCKS", 1)
         drive = _drive(tmp_path)
         items = []
-        for i in range(3):
+        for i in range(8):
             p = tmp_path / f"img{i}.png"
-            p.write_bytes(_PNG_BYTES)
+            p.write_bytes(_PNG_BYTES if i != 1 else _PNG_BYTES[:24])
             items.append({"path": str(p), "label": f"img{i}"})
         manifest = stage_task_attachments(drive, "tcap", items)
-        task = {
-            "id": "tcap",
-            "drive_root": str(drive),
-            "text": "many",
-            "attachment_images": [m for m in manifest if m["is_image"]],
-        }
-        content = build_user_content(task)
-        image_blocks = [b for b in content if b.get("type") == "image_url"]
-        assert len(image_blocks) == 1  # capped; rest stay manifest-readable
+        assert all(row["is_image"] for row in manifest)
+        opening = build_user_content({"id": "tcap", "drive_root": str(drive), "text": "many", "attachment_images": manifest})
+        arriving = build_incoming_user_content({"text": "many", "attachment_manifest": manifest}, str(drive), "tcap")
+        assert opening == arriving, "one builder: the first input and a message that comes while the work runs"
+        assert sum(b.get("type") == "image_url" for b in opening) == 5
+        lines = [b["text"] for b in opening if b.get("type") == "text" and "[image" in b["text"]]
+        assert [f"img{i}" in line for i, line in enumerate(lines)] == [True] * 8 and "Pixels unavailable" in lines[1]
+        for index in (6, 7):
+            head, path = lines[index].removesuffix("]").split("; view: view_image path=")
+            assert head == f"[image not in view, a message shows at most 5 attached pictures: img{index}"
+            assert pathlib.Path(path).is_absolute() and pathlib.Path(path).read_bytes() == _PNG_BYTES
+        assert not any("not in view" in line for line in lines[:6])
+        # A focus without the tool is told the path alone, as for a picture that left its view.
+        from ouroboros.context_images import render_image_placeholders
+        toolless = render_image_placeholders([{"role": "user", "content": opening}], reader_available=False)
+        assert "view_image" not in str(toolless) and f"img7; path={path}]" in str(toolless)
+        few = build_user_content({"id": "tcap", "drive_root": str(drive), "text": "few", "attachment_images": manifest[2:7]})
+        assert sum(b.get("type") == "image_url" for b in few) == 5 and "not in view" not in str(few)
+
+    def test_a_picture_past_the_limit_outside_the_tasks_own_folder_is_never_named_as_openable(self, tmp_path, monkeypatch):
+        import ouroboros.context_budget as cb
+        from ouroboros.context import build_user_content
+
+        monkeypatch.setattr(cb, "MAX_LIVE_IMAGE_BLOCKS", 0)
+        for relpath in ("../../elsewhere.png", "deleted.png"):  # a path that escapes the folder, a file that is gone
+            said = str(build_user_content({"id": "tcap", "drive_root": str(_drive(tmp_path)), "text": "x", "attachment_images": [
+                {"is_image": True, "relpath": relpath, "label": "outside"}]}))
+            assert "[image: outside] Pixels unavailable" in said and "view_image" not in said
 
     def test_non_image_attachment_not_injected(self, tmp_path):
         """A staged non-image (binary/text) yields no attachment_images entry, so

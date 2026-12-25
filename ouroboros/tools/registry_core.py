@@ -1383,8 +1383,7 @@ class ToolRegistry:
             )
         if name in tool_resolution._ROOT_ARG_REPO_WRITE_TOOLS:
             protected_matches = protected_paths_in(tool_resolution.protected_repo_write_paths(
-                self._ctx, name, args, resolved_binding,
-                workspace_mode=workspace_mode, acting_system_worktree=acting_system_worktree))
+                self._ctx, resolved_binding, acting_system_worktree=acting_system_worktree))
             # The one protected-path rule, shared with the three integration doors (owner decision 6A).
             allow_protected = registry_guards._authorized_managed_update_resolver(self._ctx) or protected_write_admitted(
                 _runtime_mode, acting=acting_subagent, grant=acting_protected_grant)

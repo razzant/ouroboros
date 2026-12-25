@@ -34,8 +34,7 @@ from tests.worker_pool_support import affirm_ready
 qenv = _qenv
 
 
-@pytest.mark.parametrize("attempt", [1, 2])
-def test_drop_cancelled_pending_consults_the_intent_projection(qenv, monkeypatch, attempt):
+def test_drop_cancelled_pending_consults_the_intent_projection(qenv, monkeypatch):
     from supervisor import workers
 
     emitted: list = []
@@ -46,7 +45,7 @@ def test_drop_cancelled_pending_consults_the_intent_projection(qenv, monkeypatch
 
     qenv.q.PENDING[:] = [
         {"id": "keepme", "chat_id": 1},
-        {"id": "dropme", "chat_id": 1, "_attempt": attempt},
+        {"id": "dropme", "chat_id": 1, "_attempt": 1, "admitted_dispatch": "none"},
     ]
     write_task_result(qenv.drive, "dropme", "scheduled")
     ci.request_cancel(qenv.drive, "dropme", reason="parent stopped the plan")
@@ -56,8 +55,7 @@ def test_drop_cancelled_pending_consults_the_intent_projection(qenv, monkeypatch
     assert [t["id"] for t in qenv.q.PENDING] == ["keepme"]
     stored = load_task_result(qenv.drive, "dropme")
     assert stored["status"] == STATUS_CANCELLED
-    assert stored["result"] == ("Cancelled before start." if attempt == 1
-                                else "Cancelled before this continuation started.")
+    assert stored["result"] == "Cancelled before start."
     assert "cost_accounting_status" in stored  # reconstructed, not omitted
     assert terminal_time_fact(stored)["source"] == "supervisor_cancel"  # the supervisor dropped it and saw the end
     assert ci.active_intent(qenv.drive, "dropme") is None
@@ -121,7 +119,7 @@ def test_assignment_retains_pending_when_claim_authority_raises(qenv, monkeypatc
     from supervisor import state, workers
 
     task_id = "claim-authority-failure"
-    pending = [{"id": task_id, "type": "task", "chat_id": 1, "depth": 0}]
+    pending = [{"id": task_id, "type": "task", "chat_id": 1, "depth": 0, "admitted_dispatch": "none"}]
     delivered: list[dict] = []
     worker = affirm_ready(types.SimpleNamespace(
         wid=1,
@@ -485,8 +483,8 @@ def test_drop_cancelled_pending_stamps_the_decision_and_honors_the_stored_status
     monkeypatch.setattr(workers, "DRIVE_ROOT", qenv.drive, raising=False)
 
     qenv.q.PENDING[:] = [
-        {"id": "drop-decided", "chat_id": 1},
-        {"id": "drop-completed", "chat_id": 1},
+        {"id": "drop-decided", "chat_id": 1, "admitted_dispatch": "none"},
+        {"id": "drop-completed", "chat_id": 1, "admitted_dispatch": "none"},
     ]
     write_task_result(qenv.drive, "drop-decided", "scheduled")
     ci.request_cancel(qenv.drive, "drop-decided", reason="parent stopped the plan",
@@ -529,7 +527,7 @@ def test_drop_cancelled_pending_retains_custody_until_task_done_is_published(
         "persist_queue_snapshot",
         lambda reason="": snapshots.append(reason) or True,
     )
-    qenv.q.PENDING[:] = [{"id": "drop-event-gap", "chat_id": 1, "depth": 0}]
+    qenv.q.PENDING[:] = [{"id": "drop-event-gap", "chat_id": 1, "depth": 0, "admitted_dispatch": "none"}]
     write_task_result(qenv.drive, "drop-event-gap", "scheduled")
     ci.request_cancel(
         qenv.drive,
@@ -619,7 +617,7 @@ def test_drop_cancelled_pending_releases_a_failed_intent_claim(
     monkeypatch.setattr(ci, "settle_intent", failed_settle)
     monkeypatch.setattr(ci, "release_claim", release_claim)
 
-    qenv.q.PENDING[:] = [{"id": task_id, "chat_id": 1, "depth": 0}]
+    qenv.q.PENDING[:] = [{"id": task_id, "chat_id": 1, "depth": 0, "admitted_dispatch": "none"}]
     write_task_result(qenv.drive, task_id, "scheduled")
     ci.request_cancel(qenv.drive, task_id, source="http_single", stop_action_id="press-1")
 
@@ -663,7 +661,7 @@ def test_drop_cancelled_pending_does_not_assume_settled_when_settle_helper_missi
     )
     monkeypatch.setattr(qenv.q, "persist_queue_snapshot", lambda reason="": True)
 
-    qenv.q.PENDING[:] = [{"id": task_id, "chat_id": 1, "depth": 0}]
+    qenv.q.PENDING[:] = [{"id": task_id, "chat_id": 1, "depth": 0, "admitted_dispatch": "none"}]
     write_task_result(qenv.drive, task_id, "scheduled")
     ci.request_cancel(qenv.drive, task_id, source="http_single", stop_action_id="press-1")
 
@@ -717,7 +715,7 @@ def test_drop_cancelled_pending_leaves_the_intent_open_when_the_write_fails(
         "ouroboros.task_results.write_task_result",
         lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
     )
-    qenv.q.PENDING[:] = [{"id": "drop-nowrite", "chat_id": 1}]
+    qenv.q.PENDING[:] = [{"id": "drop-nowrite", "chat_id": 1, "admitted_dispatch": "none"}]
     write_task_result(qenv.drive, "drop-nowrite", "scheduled")
     ci.request_cancel(qenv.drive, "drop-nowrite")
 
@@ -764,7 +762,7 @@ def test_drop_cancelled_pending_yields_to_a_live_claim_owner(qenv, monkeypatch):
                         lambda task, tid, status, **kw: emitted.append((tid, status)) or True)
     monkeypatch.setattr(workers, "PENDING", qenv.q.PENDING, raising=False)
     monkeypatch.setattr(workers, "DRIVE_ROOT", qenv.drive, raising=False)
-    qenv.q.PENDING[:] = [{"id": "drop-owned", "chat_id": 1}]
+    qenv.q.PENDING[:] = [{"id": "drop-owned", "chat_id": 1, "admitted_dispatch": "none"}]
     write_task_result(qenv.drive, "drop-owned", "scheduled")
     ci.request_cancel(qenv.drive, "drop-owned")
     ci.claim_intent(qenv.drive, "drop-owned", owner="cancel_task_custody")  # live owner
@@ -789,7 +787,7 @@ def test_drop_cancelled_pending_defers_when_intent_vanishes_before_settle(
     from supervisor import queue, state, workers
 
     task_id = "drop-intent-race"
-    pending = [{"id": task_id, "type": "task", "chat_id": 1, "depth": 0}]
+    pending = [{"id": task_id, "type": "task", "chat_id": 1, "depth": 0, "admitted_dispatch": "none"}]
     delivered: list[dict] = []
     worker = affirm_ready(types.SimpleNamespace(
         wid=1,

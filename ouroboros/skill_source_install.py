@@ -149,6 +149,7 @@ def plan_install(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
     registry_retry = starter_reset_id and row["kind"] == "registry"
     index = installed_index(drive_root) if item.get("name") or registry_retry else {}
     if registry_retry:
+        from ouroboros.marketplace.clawhub import may_be_same_skill
         from ouroboros.marketplace.provenance import read_provenance
         from ouroboros.skill_sources import effective_registry_url
 
@@ -158,7 +159,7 @@ def plan_install(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
             source = record.get("source") or {}
             if (origin and held["locations"] == ["clawhub"] and source.get("id") == row["id"]
                     and source.get("kind") == "registry" and record.get("starter_reset_id") == starter_reset_id
-                    and record.get("entry") == item.get("registry_slug")):
+                    and may_be_same_skill(record.get("entry"), item.get("registry_slug"))):
                 installed_origin = (read_provenance(drive_root, name) or {}).get("registry_url")
                 if installed_origin and effective_registry_url(installed_origin) == origin:
                     plan.update(name=name, own_landing=record)
@@ -403,6 +404,7 @@ def _registry_publication(drive_root: pathlib.Path, row: Dict[str, Any], item: D
                           origin: str) -> Optional[tuple]:
     """A registry starter folder this Reset's choice published before a stop, whose provenance and install record
     were not written yet: (name, journal), found only by its own journal and directory."""
+    from ouroboros.marketplace.clawhub import may_be_same_skill
     from ouroboros.skill_sources import effective_registry_url
 
     bucket = pathlib.Path(drive_root) / "skills" / REGISTRY_BUCKET
@@ -417,7 +419,7 @@ def _registry_publication(drive_root: pathlib.Path, row: Dict[str, Any], item: D
         provenance = (claim or {}).get("provenance")
         if (claim and isinstance(provenance, dict) and record.get("starter_reset_id") == reset_id
                 and source.get("id") == row["id"] and source.get("kind") == "registry"
-                and record.get("entry") == item.get("registry_slug")
+                and may_be_same_skill(record.get("entry"), item.get("registry_slug"))
                 and effective_registry_url(provenance.get("registry_url")) == origin
                 and not install_record_path(drive_root, target.name).exists()):
             return target.name, claim
@@ -671,7 +673,8 @@ def _install_registry(drive_root: pathlib.Path, plan: Dict[str, Any], *, actor: 
                            install_record=record, registry_url=row.get("url") or None,
                            expected_digest=str(expected_digest or ""))
     if not result.ok:
-        codes = {"name_taken", "landing_pending", "activation_unsettled", "owner_uninstalled", "uninstall_source_unknown"}
+        codes = {"name_taken", "landing_pending", "activation_unsettled", "owner_uninstalled", "uninstall_source_unknown",
+                 "author_needed"}
         code = result.error_code if result.error_code in codes else "registry_install_failed"
         raise SkillInstallError(code, result.error or "install failed", int(result.error_status or 400))
     plan["name"] = result.sanitized_name  # the adapter decides the local name (it may avoid a clash)
@@ -1087,8 +1090,11 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
                      actor: str = "owner", reason: str = "", task_id: str = "",
                      rows: Optional[List[Dict[str, Any]]] = None, repo_dir: Optional[pathlib.Path] = None,
                      progress: Optional[Callable[[str], None]] = None,
-                     check: str = "review", check_notes: str = "", skip_review: bool = False, cyber: Optional[bool] = None) -> Dict[str, Any]:
-    """Apply one update choice (inside the lane): ``replace``, ``keep`` or ``merge``."""
+                     check: str = "review", check_notes: str = "", skip_review: bool = False, cyber: Optional[bool] = None,
+                     author: str = "", version: str = "", expected_source_key: str = "") -> Dict[str, Any]:
+    """Apply one update choice (inside the lane): ``replace``, ``keep`` or ``merge``. ``author`` is whose ClawHub
+    skill a copy installed before authors were recorded follows from now on; ``version`` and ``expected_source_key``
+    are the release and the registry its card showed."""
     from ouroboros.config import get_skills_repo_path
     from ouroboros.skill_loader import find_skill
     from ouroboros.skill_sources import load_sources
@@ -1115,7 +1121,8 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
         raise SkillInstallError("local_changed", f"The local copy of {name} changed; look at it again.",
                                 local_digest=current)
     if (record.get("source") or {}).get("kind") == "registry":
-        return _update_registry(drive_root, name, mode=mode, digest=digest, repo_dir=repo_dir, progress=progress,
+        return _update_registry(drive_root, name, mode=mode, digest=digest, author=author, version=version,
+                                expected_source_key=expected_source_key, repo_dir=repo_dir, progress=progress,
                                 acceptance_options={"check": check, "check_notes": check_notes, "cyber": cyber,
                                                     "skip_review": skip_review, "task_id": task_id})
     plan = _candidate_plan(drive_root, name, record, rows, repo_dir)
@@ -1150,7 +1157,7 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
     return result
 
 
-def _update_registry(drive_root: pathlib.Path, name: str, *, mode: str, digest: str,
+def _update_registry(drive_root: pathlib.Path, name: str, *, mode: str, digest: str, author: str, version: str, expected_source_key: str,
                      repo_dir: Optional[pathlib.Path], progress: Optional[Callable[[str], None]],
                      acceptance_options: Dict[str, Any]) -> Dict[str, Any]:
     if mode != "replace":
@@ -1159,10 +1166,12 @@ def _update_registry(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
     from ouroboros.marketplace.install import update_skill
 
     rejected = (read_install_record(drive_root, name) or {}).get("update_rejected") or {}
-    version = rejected.get("version") if digest and rejected.get("digest") == digest else None
+    if digest and rejected.get("digest") == digest:  # that very release, and whose it was: the restored record may name nobody
+        version, author = rejected.get("version") or "", author or rejected.get("entry") or ""
     # The registry is the one the copy's own provenance pins (``update_skill``), never the record's address alone.
     result = update_skill(pathlib.Path(drive_root), pathlib.Path(repo_dir or REPO_DIR), sanitized_name=name,
-                          version=version, expected_digest=digest, progress_callback=progress,
+                          version=version or None, expected_digest=digest, progress_callback=progress, author=author,
+                          expected_source_key=expected_source_key,
                           auto_review=False, acceptance_options=acceptance_options)
     if not result.ok:
         raise SkillInstallError(result.error_code or "registry_update_failed", result.error or "update failed",

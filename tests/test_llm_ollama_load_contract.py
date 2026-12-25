@@ -99,7 +99,7 @@ class _Turn:
         from ouroboros.usage_accounting import UsageScope, last_physical_attempt_capture, usage_scope
 
         options = dict(target=dict(self.runner.target), messages=list(MESSAGES), tools=None, reasoning_effort="high",
-                       max_tokens=2048, tool_choice="auto", no_proxy=True, window=self.plan.requested_load_window)
+                       max_tokens=2048, tool_choice="auto", window=self.plan.requested_load_window)
 
         async def sent():
             result = await chat_ollama_async(**options)
