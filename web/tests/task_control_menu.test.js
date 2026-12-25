@@ -229,14 +229,14 @@ test('Hurry distinguishes a lost receipt from admission refusal; retries POST th
     ]);
 });
 
-test('a refused control asks for its own words, never for the server\'s reason, and shows that reason as written', async (t) => {
+test('a refused control asks for its own words, and for the server\'s reason only as the server\'s', async (t) => {
     const prior = currentPayload(), priorFetch = globalThis.fetch;
     t.after(() => { globalThis.fetch = priorFetch; applyPayload(prior); flushMisses(); });
     setMissTransport(() => Promise.resolve(null));
     applyPayload({ language: 'ru', english: false, revision: 1, entries: { Settings: { text: 'Настройки' } } });
     const refused = (reason) => async () => { throw Object.assign(new Error(reason), { status: 409, body: { error: reason } }); };
     const shown = [];
-    const toast = (words, _tone, { translate = true } = {}) => shown.push(translate ? tx(words) : words);  // as toast.js lets the overlay read it
+    const toast = (words, _tone, { translate = true } = {}) => shown.push(translate ? tx(words, '', { said: translate === 'server' ? 'server' : '' }) : words);  // as toast.js lets the overlay read it
     await pauseTaskAction('quill-1', { pause: refused('Settings'), toast });
     await closeExpiredAction('quill-1', 'a'.repeat(64), { close: refused('Settings'), toast });
     await requestStopAll(['quill-1', 'quill-2'], ACTION_STOP_NOW, { stopOne: refused('Quill 7 is busy'), toast });
@@ -244,7 +244,7 @@ test('a refused control asks for its own words, never for the server\'s reason, 
     await requestStopAll(['quill-1', 'quill-2'], ACTION_STOP_NOW, { stopOne: async () => { if (stops++) await refused('Quill 7 is busy')(); }, toast });
     globalThis.fetch = async () => ({ ok: false, status: 409, json: async () => ({ ok: false, error: 'Quill 7 is stopping' }) });
     await hurryTaskAction('quill-1', { toast });
-    assert.deepEqual(shown, ['Pause refused: Settings', 'Settings', 'Stop failed: Quill 7 is busy',
+    assert.deepEqual(shown, ['Pause refused: Settings', 'Настройки', 'Stop failed: Quill 7 is busy',
         'Stop failed for 1 of 2 parts of this work: Quill 7 is busy', 'Hurry up: refused — Quill 7 is stopping']);
     assert.deepEqual(pendingMisses(), ['Pause refused: {reason}', 'Stop failed: {reason}',
         'Stop failed for {failed} of {total} parts of this work: {reason}', 'Hurry up: refused — {reason}']);

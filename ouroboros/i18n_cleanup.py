@@ -10,6 +10,7 @@ update or back from a rollback."""
 
 from __future__ import annotations
 
+import functools
 import html
 import logging
 import pathlib
@@ -120,24 +121,41 @@ _READERS: Dict[str, Callable[[str], Iterable[str]]] = {
     "skills/*/SKILL.md": _MANIFEST.findall}
 
 
-def _interface_words() -> set:
-    """Every piece of text the program's own files spell, without tests. ``OSError`` when they cannot be read whole: what
-    the program says is then unknown, and nothing is judged by it."""
+def _words_in(readers: Dict[str, Callable[[str], Iterable[str]]]) -> set:
     words: set = set()
-    for path, read in ((path, read) for pattern, read in _READERS.items() for path in _REPO.glob(pattern)):
+    for path, read in ((path, read) for pattern, read in readers.items() for path in _REPO.glob(pattern)):
         if not {"tests", "vendor", "node_modules"} & set(path.relative_to(_REPO).parts) and not path.name.endswith(".min.js"):
             words |= _pieces(map(html.unescape, read(path.read_text(encoding="utf-8", errors="replace"))))
-    if not _SURE <= words:
-        raise FileNotFoundError(f"the interface's files under {_REPO} are not all there")
     words |= _pieces(filter(_NUMBER.search, words), _NUMBER)
     return {word for word in words if any(map(str.isalpha, word))}  # a bare number is an amount, whoever else spells it
 
 
+def _interface_words() -> set:
+    """Every piece of text the program's own files spell, without tests. ``OSError`` when they cannot be read whole: what
+    the program says is then unknown, and nothing is judged by it."""
+    words = _words_in(_READERS)
+    if not _SURE <= words:
+        raise FileNotFoundError(f"the interface's files under {_REPO} are not all there")
+    return words
+
+
+@functools.lru_cache(maxsize=1)
+def server_words() -> Callable[[str, Dict[str, Any]], bool]:
+    """``own_words`` for a sentence the server said: a refusal the gateway spells whole is the program's, one with a name in it
+    is not. A page may open it with a capital. Read once for the process: the gateway is a fifteenth of the program."""
+    words = _words_in({"ouroboros/gateway/*.py": lambda text: _spelled(text, *_PYTHON)})
+    return _judge(words | {word[0].upper() + word[1:] for word in words})
+
+
 def own_words() -> Callable[[str, Dict[str, Any]], bool]:
     """``(key, entry or queued row) -> whether its English is the program's own``. Reads the files once."""
+    return _judge(_interface_words())
+
+
+def _judge(words: set) -> Callable[[str, Dict[str, Any]], bool]:
     from ouroboros.ui_translation import catalog_entries
 
-    catalog, words = catalog_entries(), _interface_words()
+    catalog = catalog_entries()
 
     def ours(key: str, entry: Dict[str, Any]) -> bool:
         if key in catalog or entry.get("context") == memory.HOST_TEMPLATE_CONTEXT or entry.get("host_template"):

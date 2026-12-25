@@ -28,11 +28,11 @@ const SOURCES = [
 const failureWords = (e) => (e?.body?.error_code === 'auth_required'
     ? { text: 'Set up Git access where Ouroboros runs the clone. For a managed work container, ask the operator.', tone: 'danger',
         details: errorWords(e).details }
-    : errorWords(e, { authored: true }));
+    : errorWords(e, { authored: 'server' }));
 // A refused write as its dialog says it: the server's sentence and the raw error stay as written.
 const failureCopy = (e) => {
-    const { text, details, authored } = errorWords(e, { authored: true });
-    return { ...(authored ? { body: '{reason}', bodyParams: { reason: text } } : { body: text }),
+    const { text, details, authored } = errorWords(e, { authored: 'server' });
+    return { ...(authored ? { body: '{reason}', bodyParams: { reason: { own: text, said: authored } } } : { body: text }),
         details: { summary: 'Details', rows: [{ label: 'Error', value: details, authored: true }] } };
 };
 

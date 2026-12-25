@@ -45,9 +45,9 @@ const shortDate = (value) => {
     return Number.isFinite(time) ? new Date(time).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '';
 };
 export const statusLine = (status) => (status?.text
-    ? `<p class="place-sheet-status ui-status" data-tone="${escapeHtml(status.tone || 'muted')}" role="status"${status.authored ? ' data-i18n-authored' : ''}>${escapeHtml(status.text)}</p>` : '');
+    ? `<p class="place-sheet-status ui-status" data-tone="${escapeHtml(status.tone || 'muted')}" role="status"${status.authored ? ` data-i18n-${status.authored === 'server' ? 'server' : 'authored'}` : ''}>${escapeHtml(status.text)}</p>` : '');
 /** A failure as a status line: what the server answered stays as it said it, the page's own words for it translate. */
-export const failureStatus = (error, { text = failureText(error), tone = 'error' } = {}) => ({ text, tone, authored: error?.status !== undefined });
+export const failureStatus = (error, { text = failureText(error), tone = 'error' } = {}) => ({ text, tone, authored: error?.status !== undefined && 'server' });
 const section = (key, title, inner, ui) => `<section class="place-sheet-section" data-place-section="${key}">
     ${title ? `<h3>${escapeHtml(title)}</h3>` : ''}${inner}${statusLine(ui.status?.[key])}</section>`;
 

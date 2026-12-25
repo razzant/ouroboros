@@ -599,7 +599,7 @@ export function openCardModel(record) {
     let transientRefusal = null;  // `refusalWords` of an act that is not offered again
     function paintRefusal() {
         const said = state.pendingRetry || transientRefusal;
-        refusalText.toggleAttribute('data-i18n-authored', Boolean(said?.authored));
+        refusalText.toggleAttribute('data-i18n-server', Boolean(said?.authored));
         if (state.pendingRetry && state.pendingRetry.target !== state.view?.target) state.pendingRetry = null;
         if (state.pendingRetry) {
             write(refusalText, state.pendingRetry.words);
@@ -673,7 +673,7 @@ export function openCardModel(record) {
             } else if (said.retry && openPopover?.record === record) {
                 openPopover.sync();  // sheet was already reopened while this saved 503 was in flight
             } else {
-                deps.toast(said.words, 'error', { translate: !said.authored });  // its sheet went while the answer was on its way
+                deps.toast(said.words, 'error', { translate: !said.authored || 'server' });  // its sheet went while the answer was on its way
             }
         } finally {
             busy = false;
@@ -844,7 +844,7 @@ export function openCardModel(record) {
             onPin: (route, pinned) => {
                 const pinSay = modalNotice(sheet?.el, deps.toast);
                 return store.setPinned(route, pinned).catch((error) => pinSay(error?.message || 'Could not change the pinned models.', 'error',
-                    { translate: error?.status === undefined }));  // a server's answer stays as it said it
+                    { translate: error?.status === undefined || 'server' }));  // a server's answer stays as it said it
             },
         },
         tier: { onChoose: (tier) => run('processing', null, undefined, tier), view: tierView,

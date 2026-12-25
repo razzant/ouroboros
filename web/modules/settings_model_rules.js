@@ -215,7 +215,7 @@ function createForm(container, { path, ctx }, { name, skill = '', asks = false, 
                 renew = Boolean(done.landed);
                 words = done.landed ? await landed(done, sent) : done.words;
             }
-        } catch (error) { words = errorWords(error, { authored: true }); }
+        } catch (error) { words = errorWords(error, { authored: 'server' }); }
         finally { form.saving = false; }
         // Read after both writes: a snapshot between saving the rules and choosing them does not show the chat's pick.
         if (renew) void source.renew();
@@ -346,7 +346,7 @@ function createPicker(ctx, form) {
             place: (el, at) => bindPopoverPosition(el, { anchor: at, align: 'end' }),
             list: { store, main: () => form.seen?.main || null, current, recents: () => store.recents(), mainRow: false,
                 onRoute: (route) => { close(true); onRoute(route); },
-                onPin: (route, pinned) => store.setPinned(route, pinned).catch((error) => { showToast(error?.message || 'Could not change the pinned models.', 'error', { translate: error?.status === undefined }); }),
+                onPin: (route, pinned) => store.setPinned(route, pinned).catch((error) => { showToast(error?.message || 'Could not change the pinned models.', 'error', { translate: error?.status === undefined || 'server' }); }),
                 onSettings: () => { close(); ctx.openSettings('accounts'); } },
             onClose: () => { off(); sheet = null; },
         });

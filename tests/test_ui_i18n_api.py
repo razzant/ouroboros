@@ -3,11 +3,17 @@ free, the language write goes through the locked owner-settings writer, misses a
 filtered and bounded, imports and regeneration keep owner pins."""
 from __future__ import annotations
 
+import ast
+import json
+import pathlib
+
+import pytest
 from starlette.applications import Starlette
 
 from ouroboros import i18n_memory as memory
+from ouroboros.gateway import ui_i18n
 from ouroboros.gateway.router import collect_routes
-import pytest
+from ouroboros.i18n_cleanup import server_words
 
 
 @pytest.fixture(autouse=True)
@@ -114,6 +120,32 @@ def test_missing_filters_and_queues_only_for_the_current_language(tmp_path, monk
     with _client(tmp_path) as client:
         english = client.post("/api/ui/i18n/missing", json={"language": "en", "items": [{"key": "Settings"}]}).json()
         assert english == {"accepted": 0, "dropped": 1, "pending": 0}
+
+
+def test_the_door_buys_a_refusal_of_the_server_only_when_the_gateway_spells_it_whole(tmp_path, monkeypatch):
+    """A page marks an answer of the server as such: a sentence of the program is translated, one with a name in it is let go."""
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
+    memory.update_memory(tmp_path, "ru", lambda d: None, create=True)
+    server = {"role": "p", "said": "server"}
+    offered = ["language is not the install's current language", "Items must be a list.", "Alice Quill is not in this room.",
+               "Could not read /Users/alice/plan.md.", "Next up: alice@private.test"]
+    with _client(tmp_path) as client:
+        result = client.post("/api/ui/i18n/missing", json={"language": "ru", "items": [
+            *({"key": key, "context": server} for key in offered), {"key": "Kanban of a hub skill", "context": {"role": "button"}}]}).json()
+    assert (result["accepted"], result["dropped"]) == (3, 3)
+    assert set(json.loads(memory.pending_path(tmp_path, "ru").read_text(encoding="utf-8"))["items"]) == {*offered[:2], "Kanban of a hub skill"}
+
+
+def test_every_constant_refusal_of_the_gateway_is_known_as_the_programs():
+    """The whole list, as the answer carries it and as a result line shows it (``serverSentence`` in ui_primitives.js)."""
+    ours, refusals = server_words(), set()
+    for path in pathlib.Path(ui_i18n.__file__).parent.glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") in {"json_error", "unsaved_error"} and node.args:
+                text = getattr(node.args[0], "value", None)
+                if isinstance(text, str) and '{"' not in text:  # a request's shape is said to a developer
+                    refusals |= {text, text[0].upper() + text[1:].rstrip(".") + "."}
+    assert len(refusals) > 400 and [text for text in refusals if not ours(memory.key_text(text), {})] == []
 
 
 def test_import_export_and_regenerate_keep_owner_pins(tmp_path, monkeypatch):

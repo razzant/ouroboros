@@ -297,6 +297,7 @@ export function setMissTransport(fn) { missTransport = typeof fn === 'function' 
 
 /** A rendered string the memory does not know: asked for by its number template, a line fact by fact, unless `fmt` made it. */
 function noteUnknown(text, context, element = null) {
+    if (element?.closest?.('[data-i18n-server]')) context.said = 'server';
     for (const { text: fact, finished } of factsOf(text)) if (!finished && !lookupString(fact, element).found) noteMiss(missKeyFor(fact), context);
 }
 
@@ -327,7 +328,8 @@ export function flushMisses() {
     return Promise.resolve(result).catch(() => null);
 }
 
-export function pendingMisses() { return Array.from(misses.keys()); }
+/** What would leave for the translator now: the page's own words, or (`'server'`) the sentences the server said. */
+export function pendingMisses(said = '') { return [...misses].filter(([, miss]) => (miss.context.said || '') === said).map(([key]) => key); }
 
 // ---------------------------------------------------------------------------
 // tr / fmt — the seams host sentences and composed strings use
@@ -373,20 +375,21 @@ export function catalogChrome(render) {
  * Never for model prose or owner-supplied names. `passive` (a row said again in another language) reports no
  * miss: saying a mounted row again never queues work for the generator.
  */
-export function tx(text, sharedCode = '', { passive = false } = {}) {
+export function tx(text, sharedCode = '', { passive = false, said: whose = '' } = {}) {
     const source = keyText(text);
     if (!source || state.plain) return source;
     let code = sharedCode ? state.entries[CODE_PREFIX + sharedCode] : undefined;
     if (code && !PINNED[code.provenance] && keyText(code.source) !== source) code = undefined;
     const { text: said, found } = code ? lookupRenderedString(source, null, state.entries, '', code) : lookupLine(source);
-    if (!found && !passive) noteUnknown(source, { role: 'host-text' });
+    if (!found && !passive) noteUnknown(source, { role: 'host-text', ...(whose && { said: whose }) });
     return said;
 }
 
 /** A composed string: the translated template (plural form by `params.n`) or `template`,
  *  with `{name}` placeholders filled. The key IS the English template unless `template` is given.
  *  A value is a name, a number or a phrase already said, shown as it is; one given as `{ own: 'today' }` is a word of
- *  the page, said in the interface's language (`tx`) and said again with the phrase.
+ *  the page, said in the interface's language (`tx`) and said again with the phrase; `said: 'server'` beside it marks
+ *  the server's sentence.
  *  A generated entry translates its `source`, else its text key: one written for another English
  *  under this key (a phone's sentence where this template is keyed) is a stale miss, as in `tr`. */
 export function fmt(key, params = {}, template = key, { passive = false } = {}) {
@@ -401,7 +404,7 @@ export function fmt(key, params = {}, template = key, { passive = false } = {}) 
         if (typeof text === 'string' && !other) chosen = unsigned(text, template);
         else if (!passive) noteMiss(key, { source: template, params: Object.keys(params), ...(other ? { stale: true } : {}) });
     }
-    const values = Object.fromEntries(Object.entries(params).map(([name, value]) => [name, value && typeof value === 'object' && 'own' in value ? (value.own ? tx(value.own, '', { passive }) : '') : value]));
+    const values = Object.fromEntries(Object.entries(params).map(([name, value]) => [name, value && typeof value === 'object' && 'own' in value ? (value.own ? tx(value.own, '', { passive, said: value.said }) : '') : value]));
     const said = fill(chosen, values);
     if (said !== chosen) noteFinished(said, Object.values(values), [key, params, template]);
     return said;
@@ -451,8 +454,10 @@ export function stripExternalLinkDecoration(text) {
     return text.replace(EDGE_ARROWS, (edge) => edge.replace(/[^\p{Bidi_Control}]/gu, ''));
 }
 
-/** A marked piece of a sentence (a name, a path, words its producer already said): its place is in the key, its text is not. */
-const opaque = (slot) => slot.closest?.('[data-i18n-authored],[data-i18n-skip],[data-i18n-fmt]') === slot;
+/** A marked piece of a sentence (a name, a path, words its producer already said): its place is in the key, its text is not.
+ *  What the server said (`data-i18n-server`) is a text of its own: the page cannot tell a sentence of the program from one
+ *  with a name in it, so it is asked for as the server's, and the server buys it only if the program itself spells it. */
+const opaque = (slot) => slot.closest?.('[data-i18n-authored],[data-i18n-skip],[data-i18n-fmt],[data-i18n-server]') === slot;
 
 const externalLinkWords = (translated, source) => stripExternalLinkDecoration(translated) + source.slice(source.trimEnd().length);
 
@@ -718,7 +723,7 @@ export function createTranslator({
         const parent = node.parentElement;
         if (!parent) return null;
         if (parent.__ouroInline || isInlineComposite(parent)) return parent;
-        const holder = INLINE_TAGS.has(parent.tagName) ? parent.parentElement : null;
+        const holder = INLINE_TAGS.has(parent.tagName) && !opaque(parent) ? parent.parentElement : null;
         if (holder && !excluded(holder) && (holder.__ouroInline || isInlineComposite(holder))) return holder;
         return null;
     }

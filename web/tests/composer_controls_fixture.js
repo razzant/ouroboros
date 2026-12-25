@@ -125,7 +125,7 @@ export function mountPair({ hover = false, reply, win, withBox = false, boxClass
     row.appendChild(contextEl);
     const posts = [];
     const toasts = [];
-    const asWritten = [];  // the notices whose words are the server's, which the translator leaves alone
+    const asWritten = [];  // the notices whose words are the server's, which the page never asks for as its own
     const refreshes = [];
     const answer = { value: reply || { ok: true } };
     const effortAnswer = { value: null };
@@ -175,7 +175,7 @@ export function mountPair({ hover = false, reply, win, withBox = false, boxClass
             return response.json ? response : { ...response, json: async () => ({ project_id: projectId, context_mode: body.mode }) };
         },
         saveEffortRange: async (body) => { posts.push(['/api/owner/effort-range', body]); return effortAnswer.value || { project_id: projectId, effort_range: body }; },
-        showToast: (message, tone, { translate = true } = {}) => { toasts.push([message, tone]); if (!translate) asWritten.push(message); },
+        showToast: (message, tone, { translate = true } = {}) => { toasts.push([message, tone]); if (translate !== true) asWritten.push(message); },
         refreshState: (force) => refreshes.push(force),
     });
     const fire = (node, type, event) => Promise.all((node.listeners.get(type) || []).map((fn) => fn(event)));

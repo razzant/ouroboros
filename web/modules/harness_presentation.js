@@ -162,13 +162,13 @@ export function joinMetaParts(parts) {
 /** Why something failed, as a value of a phrase (`fmt`): the server's sentence as it said it, the page's own as its words.
  *  A line that holds nothing else is `errorWords` with its `authored` mark. */
 export const failureValue = (error) => {
-    const { text, authored } = errorWords(error, { authored: true });
-    return authored ? text : { own: text };
+    const { text, authored } = errorWords(error, { authored: 'server' });
+    return { own: text, said: authored };
 };
 /** The same said now, for an outcome that carries its `message` as a plain string (settings_controls.js). */
 export const failureSentence = (error) => {
-    const said = failureValue(error);
-    return said.own ? tx(said.own) : said;
+    const { own, said } = failureValue(error);
+    return tx(own, '', { said });
 };
 
 /** `joinMetaParts` for a line where a part names an account, a key, an address or a model (`{ raw }`, shown as written):

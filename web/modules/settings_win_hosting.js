@@ -286,8 +286,8 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
     let request = {};  // the key and networks of the last Set up, which Copy commands repeats
 
     const show = (line) => setResult(node.status, { text: line?.text || '', tone: line?.tone || 'muted', details: line?.details || '',
-        ends: Boolean(line?.ends), authored: Boolean(line?.authored) });
-    const failed = (error) => errorWords(error, { authored: true });  // the host's own answer stays as it said it
+        ends: Boolean(line?.ends), authored: line?.authored });
+    const failed = (error) => errorWords(error, { authored: 'server' });  // the host's own answer stays as it said it
     const paintBusy = () => { for (const name of ['setup', 'undo']) if (node[name]) node[name].disabled = busy; };
     const paint = (next) => {
         view = next;

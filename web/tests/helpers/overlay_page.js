@@ -63,7 +63,7 @@ export function overlayPage(t, { entries = {}, doc = null } = {}) {
 }
 
 /** Draws once while the interface speaks Russian and reads the drawn markup: the page (`page`) and what the memory is asked
- *  for (`asked`). The language in force before is back afterwards. */
+ *  for: the page's words (`asked`) and the server's sentences (`server`). The language in force before is back afterwards. */
 export function overlaid(draw, payload = RUSSIAN) {
     const before = currentPayload();
     speak(payload);
@@ -71,7 +71,7 @@ export function overlaid(draw, payload = RUSSIAN) {
     try {
         const page = walkable(dom.doc, dom).createElement('div');
         page.innerHTML = draw();
-        return { page: read(page), asked: pendingMisses() };
+        return { page: read(page), asked: pendingMisses(), server: pendingMisses('server') };
     } finally {
         dom.restore();
         speak(before);

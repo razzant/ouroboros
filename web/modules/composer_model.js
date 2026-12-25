@@ -446,7 +446,7 @@ export function createModelControl({
                 if (state.destroyed) return false;
                 state.lastOk = false;
                 if (error?.declined) showToast('Nothing was changed.', 'info');
-                else showToast(error?.message || 'Could not change the model.', 'error', { translate: error?.status === undefined });
+                else showToast(error?.message || 'Could not change the model.', 'error', { translate: error?.status === undefined || 'server' });
             } finally {
                 state.saving = null;
                 if (unanswered === pending) unanswered = null;
@@ -527,7 +527,7 @@ export function createModelControl({
                 haptic('tick');
                 ok = true;
             } catch (error) {
-                if (!state.destroyed) say(error?.message || 'Could not change the processing tier.', 'error', { translate: error?.status === undefined });
+                if (!state.destroyed) say(error?.message || 'Could not change the processing tier.', 'error', { translate: error?.status === undefined || 'server' });
             } finally {
                 state.tierSaving = null;
                 if (!state.destroyed) { render(); refreshState(true); }
@@ -541,7 +541,7 @@ export function createModelControl({
         try {
             await store.setPinned(route, pinned);
         } catch (error) {
-            if (!state.destroyed) say(error?.message || 'Could not change the pinned models.', 'error', { translate: error?.status === undefined });
+            if (!state.destroyed) say(error?.message || 'Could not change the pinned models.', 'error', { translate: error?.status === undefined || 'server' });
         }
     }
 
