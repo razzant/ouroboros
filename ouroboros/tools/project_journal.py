@@ -621,7 +621,7 @@ def _update_focus(ctx: ToolContext, text: str, work_name: Any = "", source_ref: 
     try:
         focus = normalize_focus(text, task_id=task_id)
     except ValueError as exc:
-        return f"⚠️ TOOL_ARG_ERROR (update_focus): {exc}"
+        return f"⚠️ TOOL_ARG_ERROR (update_focus): {exc}. Nothing was published; an earlier line stays as it was."
 
     def _project(current: Dict[str, Any], fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not _live(current):

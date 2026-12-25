@@ -836,7 +836,7 @@ function markCut(stack, { reconsider = true } = {}) {
  * An error toast answers the owner's own action and plays Telegram's error haptic (haptics.js); a notice the owner did
  * not cause passes `{ haptic: false }`.
  * Optional `host` confines the stack to a room (above its composer) or to a blocking surface, whose page behind is inert.
- * Its owner calls the returned node's `dispose()` on teardown. `translate: false` keeps already composed words out of the overlay.
+ * Its owner calls the returned node's `dispose()` on teardown. `translate: false` keeps already composed words out of the overlay; `'server'` marks an answer of the server.
  */
 export function showToast(message, tone = 'info', { ttl = 6000, action = null, haptic: felt = true, dismissLabel = '', host = null, onlyIfVisible = false, replace = null, translate = true } = {}) {
     if (onlyIfVisible && !host && pageNoticesHeld()) return null;
@@ -860,7 +860,7 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
     // The words keep their own box beside the controls; the page column's shared edge masks only it.
     const words = document.createElement('span');
     words.className = 'toast-words scroll-fade-y';
-    if (!translate) words.setAttribute('data-i18n-skip', '');
+    if (translate !== true) words.setAttribute(translate === 'server' ? 'data-i18n-server' : 'data-i18n-skip', '');
     toast.append(words);
     words.textContent = message || '';
     let timer = 0;

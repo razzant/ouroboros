@@ -89,7 +89,7 @@ def test_the_page_reports_only_the_generation_it_names(native_guard, tmp_path, m
         "IS_WINDOWS": False, "DATA_DIR": tmp_path, "REPO_DIR": repo, "EMBEDDED_PYTHON": sys.executable,
         "_shutdown_event": threading.Event(), "_agent_exit_before_ready": threading.Event(),
         "_agent_restart_requested": threading.Event(), "_agent_proc": None, "_agent_start": None,
-        "_start_output": None, "_generation_port": None, "_external_host_result": {},
+        "_start_output": None, "_generation_at": None, "_external_host_result": {},
         "_pre_generation_cleanup": lambda: [], "automatic_launch_allowed": lambda *a: True,
         "_clear_port_file": lambda: True, "update_external_host": lambda *a: {},
         "_shell_facts": lambda: {"bundle_version": ""}, "_load_settings": load_settings,

@@ -88,7 +88,7 @@ def _load(root, task):
     from ouroboros.headless_status import ARTIFACT_TERMINAL_STATUSES
     from ouroboros.obligations import review_collection_pending
     from ouroboros.owner_mailbox import settled_mailbox_cleanup_allowed
-    from ouroboros.plan_record import collection_pending
+    from ouroboros.plan_record import reply_pending
     from ouroboros.process_scope import task_scope_terminal_evidence
     from ouroboros.task_custody import child_drive_candidates
     from supervisor.task_ownership import settlement_control_fields
@@ -109,7 +109,7 @@ def _load(root, task):
     # Status is judged separately: a proven superseded attempt may still owe real post-work.
     mailbox_fields = {key: row.get(key) for key in ("root_phase_checkpoint", "child_ref_promotion")}
     post_work = (not settled_mailbox_cleanup_allowed({**mailbox_fields, "status": "completed"})
-                 or review_collection_pending(row) or collection_pending(row.get("plan_record")))
+                 or review_collection_pending(row) or reply_pending(row.get("plan_record")))
     artifact = row.get("artifact_status")
     scope = row.get("process_scope")
     return _TaskUse(fields, stamp, terminal, post_work, bool(artifact and artifact not in ARTIFACT_TERMINAL_STATUSES),

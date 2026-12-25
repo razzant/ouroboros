@@ -27,7 +27,7 @@ function fakeNode() {
     return {
         hidden: false, disabled: false, checked: false, innerHTML: '', dataset: {}, attrs: {},
         // Its words are its own, or the host's in a span marked as written (ui_primitives.js setResult).
-        get textContent() { return own + this.children.filter((child) => 'i18nAuthored' in child.dataset).map((child) => child.textContent).join(''); },
+        get textContent() { return own + this.children.filter((child) => 'i18nServer' in child.dataset || 'i18nAuthored' in child.dataset).map((child) => child.textContent).join(''); },
         set textContent(words) { own = String(words ?? ''); this.children.length = 0; },
         children: [], ownerDocument: fakeDocument(),
         append(...nodes) { this.children.push(...nodes); },
@@ -624,7 +624,7 @@ test('the card asks the translator for its own words, never for a network, an ac
     nodes.toggle.checked = false;
     await nodes.toggle.fire('change');
     assert.equal(nodes.status.textContent, 'Quill holds the port.');
-    assert.equal(nodes.status.children.some((child) => 'i18nAuthored' in child.dataset), true, 'the host answered: its sentence is left as it said it');
+    assert.equal(nodes.status.children.some((child) => 'i18nServer' in child.dataset), true, 'the host answered: its sentence is marked as its own');
     answer = async () => ({ hosting: true, steps: { cli: { state: 'failed', error: 'quill.exe is open' } } });
     nodes.toggle.checked = true;
     await nodes.toggle.fire('change');

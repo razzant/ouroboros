@@ -31,7 +31,7 @@ from ouroboros.runtime_mode_policy import (
 # Manifest policy identity. It rides the commit gate's review-contract
 # fingerprint, so a change to what a scope reviewer is owed lapses recorded
 # free-replay authority instead of surviving it.
-SCOPE_REQUIRED_SOURCES_POLICY = "v7"
+SCOPE_REQUIRED_SOURCES_POLICY = "v8"
 
 # The logical root every row addresses — ``read_file``'s own default root, so a
 # reviewer that opens a required source without naming a root already matches.
@@ -60,11 +60,11 @@ _DERIVED_FAMILIES: Tuple[frozenset, ...] = (
 )
 
 # Wire fields are declared once, in Python. The browser still carries the
-# release version (not the ABI version) and two live limits, quiz options and
-# link actions in core_artifacts.
+# release version (not the ABI version) and two live limits: quiz options, set
+# in core_artifacts, and link actions, set in link_actions.
 # These values, not every frozen shape, are declared on both sides.
 _BROWSER_VALUES = "web/modules/api_types.js"
-_BROWSER_VALUE_OWNERS = ("VERSION", "ouroboros/tools/core_artifacts.py")
+_BROWSER_VALUE_OWNERS = ("VERSION", "ouroboros/tools/core_artifacts.py", "ouroboros/link_actions.py")
 _DECLARED_TWINS: Dict[str, Tuple[str, ...]] = {
     _BROWSER_VALUES: _BROWSER_VALUE_OWNERS,
     **{path: (_BROWSER_VALUES,) for path in _BROWSER_VALUE_OWNERS},

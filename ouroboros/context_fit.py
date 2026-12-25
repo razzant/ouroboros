@@ -20,7 +20,6 @@ from types import SimpleNamespace
 from typing import Any, Iterable, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.context_measurement import (
-    MainFitMeasurement as MainFitMeasurement, MainFitDisposition as MainFitDisposition,
     measure_main_fit as measure_main_fit, reclaim_low_water_margin as reclaim_low_water_margin,
     bounded_prompt_tokens_for_payload as bounded_prompt_tokens_for_payload, sends_local_copy,
     effort_lengthens_request as effort_lengthens_request, estimate_context_prompt_tokens as estimate_context_prompt_tokens,
@@ -28,7 +27,6 @@ from ouroboros.context_measurement import (
     tool_schema_tokens as tool_schema_tokens, FIRST_CONTACT_START as FIRST_CONTACT_START, _custom_ladder,
     _frame_choices as _frame_choices, resolved_api_surface, route_calibration_ratio as _route_calibration_ratio, own_count as own_count,
     StartToolPrice, start_local_lead, start_schema_observer, counterfactual_start_shape as counterfactual_start_shape,
-    UncapturedStartToolShape as UncapturedStartToolShape,
     BOOK_NOTE_KEY, rebind_request_sizes, _physical_context_for_fit as _physical_context_for_fit,
     MinimumViewUnfit as MinimumViewUnfit, _request_rows as _request_rows,
     _request_tail as _request_tail, _request_tokens as _request_tokens, _wire_measure,
@@ -44,7 +42,6 @@ from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
 from ouroboros.context_window import WindowRecord, resolve_window, route_observation_scope
 from ouroboros.response_limits import preparation_limit
 from ouroboros.window_learning import asked_low, fresh_route_tool_frames, holds_low_start, started_in_nano
-from ouroboros.tool_result_delivery import project_tool_result_batch  # noqa: F401
 from ouroboros.context_timing import adopt, another_pass, apart, counted, timed, timed_section
 
 log = logging.getLogger(__name__)

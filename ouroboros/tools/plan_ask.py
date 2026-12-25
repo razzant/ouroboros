@@ -8,10 +8,11 @@ stable part, the objective with its author, the owner's verbatim words and room
 snapshot, the plan whole or as the delta since the revision it last answered about
 (before any revision no plan: a reading of the request, whose replies move no
 objection), everything said in the council since the ask it last answered in plus the
-peer replies to earlier asks that settled after its last delivery, its own open
+peer replies to earlier asks missing from that delivery, its own open
 objections, the mind's message, the attachments. Continuation is per participant: a
-packet seat continues its own exact transcript, a session seat its own thread; a
-changed roster elsewhere resets nobody.
+packet seat continues its own exact transcript, a session seat the thread chosen before
+its delivery is built (``next_turn_thread``), and "last answered" counts in that
+conversation alone; a changed roster elsewhere resets nobody.
 
 Dispatch goes through the existing review substrate (``run_plan_review_slots``)
 with release at the dispatch barrier; replies settle into the plan record from the
@@ -36,9 +37,20 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from ouroboros import plan_record
 from ouroboros.plan_intention_ledger import (
-    PlanReplySourceUnavailable, can_recover_initial_refusal, continuation_offers, held_choice_handoff, lost_continuation_facts,
-    plan_roster_rows, producer_answer, recorded_answer, recorded_intention_seats, recorded_refusal_facts,
-    settle_ledger_seat, write_intention_record,
+    LedgerRevisionRefused,
+    PlanReplySourceUnavailable,
+    can_recover_initial_refusal,
+    continuation_offers,
+    held_choice_handoff,
+    lost_continuation_facts,
+    plan_roster_rows,
+    producer_answer,
+    recorded_answer,
+    recorded_intention_seats,
+    recorded_refusal_facts,
+    settle_ledger_seat,
+    settle_owed_seat,
+    write_intention_record,
 )
 from ouroboros.review_execution_projection import plan_reply_name
 from ouroboros.tools import plan_body_pack, plan_delivery, plan_packet
@@ -342,14 +354,15 @@ def _prior_transcript(state_root: pathlib.Path, task_id: str, participant_row: M
 def participant_content(ctx: Any, record: Mapping[str, Any], revision: Optional[Mapping[str, Any]], participant: Participant, *,
                         message: str, manifest: Mapping[str, Any], dialogue_section: str,
                         legacy: Optional[Mapping[str, Any]] = None, state_root: Any = None, task_id: str = "",
-                        objective_author: str = "", snapshot_section: str = "",
-                        managed_preview: bool = False) -> tuple[str, tuple[int, int]]:
+                        objective_author: str = "", snapshot_section: str = "", managed_preview: bool = False,
+                        conversation: Optional[str] = None) -> tuple[str, tuple[int, int]]:
     """One participant's user content and its room seams (``plan_packet.participant_layout``): whole plan the first
     time, the delta since the revision it last answered about afterwards (none before any revision: a reading of the
     request); the council since its last answer; its own open objections (an imported legacy one included: its
-    raiser must see what holds the task); message; attachments."""
+    raiser must see what holds the task); message; attachments. First and last are counted in the ``conversation``
+    its turn goes on, when given (``plan_delivery.last_answer_row``)."""
     seat_id = participant.seat_id
-    last_ask, _row = plan_delivery.last_answer_row(record, seat_id)
+    last_ask, _row = plan_delivery.last_answer_row(record, seat_id, conversation)
     first_time = last_ask is None
     hydrate = state_root is not None and bool(task_id)
     delta = None
@@ -361,10 +374,8 @@ def participant_content(ctx: Any, record: Mapping[str, Any], revision: Optional[
         if delta is not None and seen.get("plan_unavailable"):
             delta["plan_previous_unavailable"] = seen["plan_unavailable"]
     own = [o for o in plan_record.open_objections(record, legacy) if o.get("seat_id") == seat_id]
-    # The council since the ask it last answered in, preceded by the peer replies to earlier asks
-    # that settled after that delivery was built (selected by answered_at, never lost to the index).
-    council = [*plan_delivery.late_peer_replies(record, seat_id, last_ask),
-               *plan_delivery.asks_since(record, str((last_ask or {}).get("ask_id") or ""))]
+    # The council since the ask it last answered in, preceded by earlier asks' replies that delivery did not hold.
+    council = [*plan_delivery.late_peer_replies(record, seat_id, last_ask), *plan_delivery.asks_since(record, seat_id, last_ask)]
     if hydrate:
         council = plan_delivery.delivered_asks(state_root, task_id, council)
     cross_talk = plan_packet.render_cross_talk(council, seat_id=seat_id)
@@ -401,8 +412,10 @@ class PreparedAsk:
     body_first_ask: bool
     system_root: pathlib.Path
     active_root: pathlib.Path
+    new_replies: List[str]
     panel: Dict[str, Any] = field(default_factory=dict)
     books_left_out: Dict[str, List[str]] = field(default_factory=dict)  # by packet seat: what its window had no room for
+    thread_gaps: Dict[str, Dict[str, str]] = field(default_factory=dict)  # why a seat's last thread is not its next one
 
 
 def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mapping[str, Any]], ask: Any, message: str,
@@ -416,7 +429,9 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
     admitted, for the session seats it sends, whose deliveries are then fitted to those copies; the others'
     stay as admitted. ``place_copies=False`` (a preview that sends nothing) places none."""
     from ouroboros import body_candidate
+    from ouroboros.delegate_custody import custody_root
     from ouroboros.owner_words import objective_author_text
+    from ouroboros.review_checking import next_turn_thread
     from ouroboros.tools.plan_dialogue import (
         RoomReading, attach_own_dialogue, dialogue_slot_inputs, render_dialogue, seat_line, session_copies, session_input_limits)
     from ouroboros.tools.review_helpers import review_wave_binding_fence
@@ -448,13 +463,18 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
         prompts = stable_prompts(body=body, system_root=system_root, affected_paths=(revision or {}).get("affected_paths"))
     except plan_body_pack.PlanPacketError as exc:
         raise PlanAskRefused("TOOL_ERROR", f"ERROR: PLAN_ASK_PACK_INCOMPLETE: {exc}. Nothing was written.") from exc
-    contents, seams, session_tasks, slot_messages, session_threads, continued = {}, {}, {}, {}, {}, {}
+    contents, seams, session_tasks, slot_messages, continued = {}, {}, {}, {}, {}
     packet_sizing: Dict[str, Any] = {}
     session_prompt, caps, books_left_out = prompts.retrieving(), packet_input_limits(slots) if body else {}, {}
     merged: Dict[str, Any] = {"slot_messages": {}, "slot_session_tasks": {}, "slot_prompt_chars": {}, "dialogue_delivery": {},
                               "continuation_restarted": {}, "request_policy": {}}
     author = objective_author_text(ctx)  # one typed fact per task: byte-stable across its asks (the cached prefix)
     limits = session_input_limits(slots)
+    # One choice of thread for each hosted seat, made before its delivery, so that it is told what that thread lacks. The row
+    # of a seat the ask sends records the choice, and its turn runs there or is refused.
+    choices = {p.seat_id: next_turn_thread(custody_root(ctx), task_id, "plan_review", p.slot,
+                                           plan_delivery.last_answer_row(record, p.seat_id)[1])
+               for p in participants if slot_is_session(p.slot)}
 
     def standing(sid: str) -> str:
         """A packet seat's stable part, in what its own window leaves beside this ask's content. Earlier asks take nothing
@@ -469,16 +489,15 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
         dialogue_section, snapshot_section = render_dialogue(manifest, room=room, keep=0)
         for participant in seats:
             sid = participant.seat_id
+            conversation = choices[sid][0] if sid in choices else "api_chat"  # an API seat goes on from its API answers
             contents[sid], seams[sid] = participant_content(
                 ctx, record, revision, participant, message=message, manifest=manifest, dialogue_section=dialogue_section,
                 legacy=legacy, state_root=state_root, task_id=task_id, objective_author=author,
-                snapshot_section=snapshot_section, managed_preview=managed and admitting)
+                snapshot_section=snapshot_section, managed_preview=managed and admitting, conversation=conversation)
             session_tasks[sid] = _session_task_text(frame if slot_is_session(participant.slot) else session_prompt,
                                                     contents[sid], str(active_root))
-            _ask, prior = plan_delivery.last_answer_row(record, sid)
-            if prior is not None and slot_is_session(participant.slot) and prior.get("review_thread_id"):
-                session_threads[sid], continued[sid] = str(prior["review_thread_id"]), True
-            elif prior is not None and not slot_retrieves(participant.slot):
+            _ask, prior = plan_delivery.last_answer_row(record, sid, conversation)
+            if prior is not None and not slot_retrieves(participant.slot):
                 transcript = _prior_transcript(state_root, task_id, prior)
                 if transcript is not None:
                     # The stable prompt is the host's standing frame, not the seat's words: a seat
@@ -535,6 +554,8 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
         raise PlanAskRefused("CAPABILITY_UNAVAILABLE", f"ERROR: {'PLAN_ASK_BILLING_AUTHORITY_UNAVAILABLE' if auth else 'PLAN_ASK_SKIPPED_BUDGET'}: "
                              f"the ask was declined before dispatch — {detail}. To continue, {remedy}. Nothing was written.")
     readers = {str(slot.slot_id) for slot in callable_slots if slot_is_session(slot)}
+    session_threads = {sid: thread for sid, (thread, _gap) in choices.items() if thread and sid in readers}
+    continued.update(dict.fromkeys(session_threads, True))
     if managed and place_copies and readers:  # only the seats the admitted ask sends, then fitted to what was placed
         manifest, books = session_copies(state_root, task_id, manifest, str(active_root),
                                          [slot for slot in callable_slots if str(slot.slot_id) in readers],
@@ -547,7 +568,8 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
         delivery=merged, session_threads=session_threads, continued=continued, manifest=manifest, message=message,
         attach=list(attach or []), reviewer_effort=str(reviewer_effort or ""), body=body, body_first_ask=body_first,
         books_left_out=books_left_out,
-        system_root=system_root, active_root=active_root, panel=panel)
+        system_root=system_root, active_root=active_root, new_replies=plan_delivery.new_replies(record), panel=panel,
+        thread_gaps={sid: gap for sid, (_thread, gap) in choices.items() if gap and sid in readers})
 
 
 # ------------------------------------------------------------------ dispatch
@@ -683,7 +705,7 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
             "retrieves": bool(slot_retrieves(participant.slot)), "owner_marked": bool(participant.owner_marked),
             "host_added": bool(participant.host_added), "dispatched": sid in base_facts and base_facts[sid]["status"] == "pending",
             "continued": bool(prepared.continued.get(sid)), "continued_thread": prepared.session_threads.get(sid, ""),
-            "slot": slot,
+            **({"thread_gap": prepared.thread_gaps[sid]} if sid in prepared.thread_gaps else {}), "slot": slot,
             "delivery_ref": delivery_refs.get(sid), **base_facts[sid],
             **({"operation_id": reserved[sid], "operation_state": "pending_dispatch"} if sid in reserved else {}),
             **(_room_delivery(prepared.delivery.get("dialogue_delivery", {}).get(sid)) if base_facts[sid]["status"] == "pending" else {}),
@@ -697,7 +719,7 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
         "omissions": list(prepared.manifest.get("omissions") or []), "reviewer_effort": prepared.reviewer_effort,
         "body_first_ask": bool(prepared.body_first_ask), "panel": prepared.panel, "reason": prepared.panel.get("reason", ""),
         **_dialogue_carrier(prepared.manifest),
-        "host_added": [p.seat_id for p in prepared.participants if p.host_added],
+        "host_added": [p.seat_id for p in prepared.participants if p.host_added], "new_replies": prepared.new_replies,
         "participants": list(participants.values()), "record_id": record_id, "retry_key": prepared.retry_key,
         **({"dispatch_controller": controller} if controller is not None else {}),
     }
@@ -837,7 +859,8 @@ def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: st
                  barrier_snapshot: Optional[Dict[str, Any]] = None,
                  original_assignment: Optional[tuple[Mapping[str, Any], Optional[Mapping[str, Any]]]] = None,
                  observed_participant: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    """Settle the original ledger before linking its reply in Plan. Once the barrier sees displacement, keep
+    """Settle the original ledger before linking its reply in Plan. A ledger that refuses the revision withholds no
+    reply: the linked row owes it (``ledger_owed``) to a free collection. Once the barrier sees displacement, keep
     that snapshot for the rest of its returned replies. A displaced callback has no Plan row to publish."""
     from ouroboros import late_review_marks as late
     from ouroboros.review_seat_outcome import UNREAD_OUTCOME, raise_review_read_contention
@@ -855,7 +878,7 @@ def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: st
     ask, participant = _ask_and_participant(record, ask_id, seat_id, retry_key)
     if participant is not None and not plan_record.participant_patch(participant, facts):
         return record  # unchanged custody loss is an observation, not another task write
-    reply_ref = None
+    reply_ref = refused = None
     target = ledger_record_id or str((ask or {}).get("record_id") or "")
     masked = facts["status"] in {"answered", "unparseable"} and _producer_masks_reply(row)
     response = row.get("response_ref") or {}
@@ -877,20 +900,22 @@ def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: st
             raise_review_read_contention(exc.__cause__)
             raise PlanReplySourceUnavailable("the original Plan reply is unreadable") from exc
         facts = reply_facts_from_row({**row, "text": raw})
-        reply_ref = settle_ledger_seat(state_root, task_id, target, seat_id, facts, reply_ref=source,
-                                       producer_assignment=assignment)
+        reply_ref, refused = settle_ledger_seat(state_root, task_id, target, seat_id, facts, reply_ref=source,
+                                                producer_assignment=assignment)
     elif masked and response.get("producer_projection"):
         if participant is None:
             return record if barrier_snapshot is not None else None
         reply_ref, facts = _original_reply(state_root, task_id, ask, participant, row)
     elif target and facts["status"] != "pending":
-        reply_ref = settle_ledger_seat(state_root, task_id, target, seat_id, facts,
-                                       raw_text=str(row.get("text") or ""), masked_producer=masked)
+        reply_ref, refused = settle_ledger_seat(state_root, task_id, target, seat_id, facts,
+                                                raw_text=str(row.get("text") or ""), masked_producer=masked)
     if participant is None:
         return record if barrier_snapshot is not None else None
 
     if reply_ref:
         facts["reply_ref"] = reply_ref
+    if refused is not None or participant.get("ledger_owed"):
+        facts["ledger_owed"] = refused is not None
     duty, accepted = None, False
     reply = _late_reply_record(task_id, ask, participant, facts, reply_ref) if reply_ref and participant["status"] == "pending" else None
     placement = late.plan_reply_placement(state_root, task_id) if reply else None
@@ -1184,7 +1209,7 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.review_custody import _attempt_key
     from ouroboros.review_execution import ReviewRouteUnavailable
-    from ouroboros.review_operation import recorded_review_assignment
+    from ouroboros.review_operation import controller_identity, recorded_review_assignment
     from ouroboros.review_session_custody import lookup_recorded_continuation_start
     from ouroboros.review_substrate import run_review_request
     from ouroboros.store import StoreBusy
@@ -1220,6 +1245,11 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
                 if (observed.usage or {}).get("engine_claim") in {"refused", "unsent"}:
                     save_observation(seat, _actor_row(observed, slot))
                 continue  # a miss or a confirmed refusal never enters the sender
+        else:  # an accepted send the row never learned of is collected under its own sender's name, never this call's
+            start = {} if item["start_recorded_now"] or participant.get("delegated_run_id") else (
+                plan_record.read_choice_start(custody, task_id, participant))
+            run_id = start.get("run_id") if start.get("state") == "started" else ""
+        if run_id:
             bound = plan_record.update_participant(
                 state_root, task_id, ask_id=ask_id, seat_id=seat, retry_key=retry_key, expected=participant,
                 facts={"operation_id": operation, "delivery_only": True, "delegated_run_id": run_id})
@@ -1239,6 +1269,14 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
                     latest.get("status"), latest.get("operation_id"), latest.get("delegated_run_id"),
                     latest.get("pending_invocation_id")) != ("pending", operation, run_id, token):
                 continue
+        else:  # named before the send, as an initial seat's checkpoint does: its kept final is read once this sender is proven gone
+            sender = controller_identity()
+            claimed = plan_record.update_participant(
+                state_root, task_id, ask_id=ask_id, seat_id=seat, retry_key=retry_key, expected=participant,
+                facts={"operation_id": operation, "review_controller": sender})
+            _, participant = _ask_and_participant(claimed, ask_id, seat, retry_key)
+            if not participant or participant.get("review_controller") != sender:
+                continue  # the compare-and-set lost to a newer observation; nothing is sent over it
         request = replace(request, reconcile_only=True, drain_deadline=time.monotonic())
         pending = getattr(ctx, "_review_pending_invocations", None)
         if not isinstance(pending, dict):
@@ -1261,10 +1299,15 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
             facts = lost_continuation_facts(custody, request, seat, operation, decision["invocation_id"])
             if isinstance(exc, ReviewRouteUnavailable) and exc.code:
                 facts["failure_code"] = exc.code
+            if facts["status"] != "pending":
+                facts["ledger_owed"] = True  # in the refusal's own write: a crash before the ledger takes it leaves the debt visible
             now = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat, facts=facts, retry_key=retry_key)
             _, saved = _ask_and_participant(now, ask_id, seat, retry_key)
             if saved and saved.get("continuation_return_lost") and (saved.get("status"), saved.get("operation_id")) == (facts["status"], operation):
-                settle_ledger_seat(state_root, task_id, record_id, seat, facts)  # keeps an already settled ledger seat
+                if facts["status"] == "pending":
+                    settle_ledger_seat(state_root, task_id, record_id, seat, facts)  # keeps an already settled ledger seat
+                else:  # ``settle_owed_seat``; a ledger that does not take it now is asked again by the next free read
+                    collect_pending(ctx, now, state_root=state_root, task_id=task_id, operations={operation})
             continue
         for actor in result.actors:
             save_observation(seat, _actor_row(actor, slot))
@@ -1275,8 +1318,11 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
 
 def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.Path, task_id: str,
                     unattended: bool = False, on_unavailable: Optional[Callable[[Exception], None]] = None,
-                    deferred: Optional[set] = None, operations=None, on_external_pending=None, decide_claim: bool = False) -> Dict[str, Any]:
-    """Settle, at $0, every pending seat whose answer already exists — through the shared
+                    deferred: Optional[set] = None, operations=None, on_external_pending=None,
+                    decide_claim: bool = False, failures: Optional[Dict[tuple, str]] = None,
+                    stop: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
+    """Settle, at $0, every pending seat whose answer already exists, and repeat the ledger revision a settled one
+    still owes (``settle_owed_seat``: its reply stands, nothing is read again) — through the shared
     recorded-actor collector (``review_operation.collect_recorded_review_actor``, the skill
     review's precedent): the live join with the worker that still owns the seat, the settled
     cache, the retained producer outcome, an attach-only read of a delegated run whose worker
@@ -1286,23 +1332,37 @@ def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.
     Other lost custody stays pending and unresolved (03, D6). Source errors leave the seat pending, not its
     siblings. Contention keeps the after-end pass due; other source errors rest after examination.
     Only that unattended pass leaves Settings' last execution unchanged. Only the addressed author's
-    tool call may seek a decision on an original start; sender proof and controls still apply."""
+    tool call may seek a decision on an original start; sender proof and controls still apply.
+    With ``failures`` (the author's ask and read) no seat's failure ends the pass: it is kept there by ask
+    and seat id as the exception's type, and in the log whole. ``stop`` is asked before each seat, inside its
+    reading and after one that settled nothing: the interrupted seat and the later ones stay pending, told to
+    ``on_unavailable``. An engine process that left one seat's opening unanswered is not waited for again in this
+    pass: a later seat settles from its own kept final or stays pending."""
     from ouroboros import store
+    from ouroboros.review_pause import _ask_stop, _StopAsked
     from ouroboros.review_seat_outcome import raise_review_read_contention
 
     current = dict(record)
     own_read = decide_claim and not unattended and getattr(ctx, "task_id", None) == task_id
-    ledger_seats = {}
-    for ask, participant in list(plan_record.pending_participants(record)):
+    ledger_seats, silent = {}, {}
+    for ask, participant in list(plan_record.owed_participants(record)):
         if operations is not None and participant.get("operation_id") not in operations:
             continue
         ask_id, retry_key, seat_id = ask["ask_id"], str(ask.get("retry_key") or ""), participant["seat_id"]
-        row = None
+        returned = False
         try:
+            _ask_stop(stop)
+            if participant["status"] != "pending":
+                current = settle_owed_seat(state_root, task_id, ask, participant)
+                continue
             row, observed = collect_plan_participant(
                 state_root, task_id, ask, participant, usage_ctx=ctx, unattended=unattended,
                 on_external_pending=on_external_pending,
-                decide_claim=own_read and not participant.get("superseded_operation_ids"))
+                decide_claim=own_read and not participant.get("superseded_operation_ids"), stop=stop, silent=silent)
+            status = "pending" if row is None else reply_facts_from_row(row)["status"]
+            if status == "pending":
+                _ask_stop(stop)  # it may have come while this read waited in vain: the seat stays as it was
+            returned = deferred is not None and status not in {"pending", "not_dispatched"}
             needs_refusal = row is None or row.get("delivery_only") or row.get("operation_state") == "custody_lost" or (
                 row.get("failure_code") == "plan_dispatch_controller_lost_before_checkpoint")
             refusal = {}
@@ -1321,13 +1381,23 @@ def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.
                 settled = None if row is None else record_reply(
                     ctx, state_root=state_root, task_id=task_id, ask_id=ask_id, seat_id=seat_id, row=row,
                     retry_key=retry_key, ledger_record_id=str(ask.get("record_id") or ""), observed_participant=observed)
-        except (store.StoreBusy, plan_record.PlanRecordInvalid, PlanReplySourceUnavailable) as exc:
-            if isinstance(exc, plan_record.PlanRecordInvalid) and not isinstance(exc.__cause__, store.StoreBusy):
+        except _StopAsked as exc:
+            if on_unavailable is None:
                 raise
-            if deferred is not None and row is not None and reply_facts_from_row(row)["status"] not in {"pending", "not_dispatched"}:
+            on_unavailable(exc)
+            break  # what settled before it stays settled
+        except Exception as exc:
+            if isinstance(exc, plan_record.PlanRecordInvalid) and isinstance(exc.__cause__, store.StoreBusy):
+                exc = exc.__cause__
+            if failures is None and not isinstance(exc, (store.StoreBusy, PlanReplySourceUnavailable, LedgerRevisionRefused)):
+                raise
+            if returned:
                 deferred.add((retry_key, seat_id, row.get("operation_id")))
+            if failures is not None:
+                log.warning("plan ask %s: %s could not be read or linked now", ask_id, seat_id, exc_info=True)
+                failures[ask_id, seat_id] = type(exc).__name__
             if on_unavailable is not None:
-                on_unavailable(exc.__cause__ if isinstance(exc, plan_record.PlanRecordInvalid) else exc)
+                on_unavailable(exc)
             elif isinstance(exc, PlanReplySourceUnavailable):
                 _settlement_deferred(ctx, seat_id, exc)
             continue

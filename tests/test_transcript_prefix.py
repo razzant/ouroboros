@@ -431,7 +431,7 @@ def test_predicted_pressure_keeps_the_append_only_prefix_without_automatic_recla
         if ctx.round_idx != 3 or fired or automatic_pass_used:
             return None
         fired.append(True)
-        from ouroboros.context_fit import MainFitMeasurement
+        from ouroboros.context_measurement import MainFitMeasurement
 
         # A real measurement: only a positive deficit decides "reclaim_once", and the
         # reclaim's low-water telemetry reads the deficit and boundary fields.

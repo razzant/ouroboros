@@ -103,6 +103,8 @@ def test_the_matrix_uses_one_shared_base_and_keeps_the_same_receipt_on_both_syst
         "base ${{ steps.base.outputs.base }}")
     assert plan["id"] == "plan" and plan["continue-on-error"] is True and plan["timeout-minutes"] <= 10
     assert silent["if"] == "${{ !cancelled() && steps.plan.outcome == 'failure' }}" and "::warning title=" in silent["run"]
+    # A checkout without a limit hung here, and every later check waited behind it (run 51790282301).
+    assert all(step.get("timeout-minutes") for step in WINDOW["steps"] if "uses" in step or "scripts/" in step["run"])
     assert WINDOW["outputs"] == {"window": "${{ steps.base.outputs.window }}",
                                  "parts": "${{ steps.plan.outputs.parts || '[]' }}",
                                  "machines": "${{ steps.plan.outputs.machines || '0' }}"}

@@ -385,8 +385,8 @@ def test_physical_budget_exit_discloses_stale_candidate_after_service_teardown(
     candidate = registry._ctx._delivery_candidate
     assert text == candidate.full_text
     assert text.startswith(old.full_text)
-    assert "STALE-EVIDENCE NOTICE — RESUME REQUIRED (host)" in usage["terminal_host_notice"]
-    assert "does not claim to incorporate it" in usage["terminal_host_notice"]
+    assert "may be out of date" in usage["terminal_host_notice"]
+    assert "Continue the work or run it again" in usage["terminal_host_notice"]
     assert candidate is not old
     assert candidate.content_sha256 == hashlib.sha256(text.encode("utf-8")).hexdigest()
     assert candidate.revision > old.revision
@@ -518,8 +518,8 @@ def test_budget_latch_preserves_stale_candidate_with_resume_disclosure(
 
     rebound = registry._ctx._delivery_candidate
     assert text.startswith(answer)
-    assert "STALE-EVIDENCE NOTICE — RESUME REQUIRED (host)" in usage["terminal_host_notice"]
-    assert "has not been regenerated or accepted" in usage["terminal_host_notice"]
+    assert "may be out of date" in usage["terminal_host_notice"]
+    assert "was not checked again" in usage["terminal_host_notice"]
     assert rebound is not old
     assert rebound.content_sha256 == hashlib.sha256(text.encode("utf-8")).hexdigest()
     assert rebound.revision > old.revision
@@ -583,8 +583,8 @@ def test_provider_unavailable_preserves_stale_candidate_with_resume_disclosure(
     rebound = registry._ctx._delivery_candidate
     assert forced_calls == 1
     assert text.startswith(answer)
-    assert "STALE-EVIDENCE NOTICE — RESUME REQUIRED (host)" in usage["terminal_host_notice"]
-    assert "does not claim to incorporate it" in usage["terminal_host_notice"]
+    assert "may be out of date" in usage["terminal_host_notice"]
+    assert "Continue the work or run it again" in usage["terminal_host_notice"]
     assert rebound is not old
     assert rebound.content_sha256 == hashlib.sha256(text.encode("utf-8")).hexdigest()
     assert rebound.revision > old.revision
@@ -1484,7 +1484,7 @@ def test_what_lands_during_a_last_call_is_told_whatever_the_call_gives(tmp_path,
                                                  reason_code="budget_exhausted", single_semantic_turn=True)
     if met == "row_and_new_evidence":
         notice = usage["terminal_host_notice"]
-        assert text == "The complete report." and "it has not read them" in notice and "current task evidence differs" in notice
+        assert text == "The complete report." and "it has not read them" in notice and "rests on changed after it was written" in notice
         assert out["delivery_candidate"]["owner_source_current"] is out["delivery_candidate"]["evidence_current"] is False
     else:
         assert usage["reason_code"] == "owner_requested_finalization" and "Budget exhausted" not in text
@@ -1743,7 +1743,9 @@ def test_forced_door_compares_a_retained_selector_against_the_final_child_sample
         assert "task_completion" not in returned
         assert not {"wake_summary", "fold_read", "about_work_task_id", "wake_silent"} & usage.keys()
         if choice != "owner_stop":
-            assert "STALE-EVIDENCE NOTICE" in usage["terminal_host_notice"]
+            # The kept answer's own record had the gap: the whole one read now proves no change.
+            assert "could not be read, so" in usage["terminal_host_notice"] and "changed after" not in usage["terminal_host_notice"]
+            assert "may be out of date" in usage["terminal_host_notice"]
             assert "could not verify child result decisions" not in usage["terminal_host_notice"]
             assert returned["delivery_candidate"]["evidence_fingerprint"] == old.evidence_fingerprint
             assert returned["delivery_candidate"]["acceptance_binding"]["stale_evidence"] is True

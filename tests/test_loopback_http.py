@@ -3,6 +3,7 @@
 Real sockets on 127.0.0.1: one server stands for Ouroboros, one for a proxy that answers whatever it is asked."""
 import contextlib
 import json
+import socket
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,7 +14,7 @@ from ouroboros import cli, colab_bootstrap, launcher_readiness, loopback_http, p
 
 
 @contextlib.contextmanager
-def _serving(answer):
+def _serving(answer, host="127.0.0.1"):
     """A server whose ``answer(path) -> (status, body, headers)``; yields its port and the paths it was asked."""
     asked = []
 
@@ -30,7 +31,7 @@ def _serving(answer):
         def log_message(self, *_args):
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = ThreadingHTTPServer((host, 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield server.server_port, asked
@@ -67,6 +68,22 @@ def test_the_launcher_sees_its_own_server_behind_a_proxy(proxied):
         with urllib.request.build_opener().open(f"http://127.0.0.1:{port}/api/health", timeout=5) as response:
             assert response.read() == b"the proxy", "whom the standard opener asks and believes here"
     assert launcher_readiness.wait_for_server(port, timeout=0.2) is False, "a closed server, and the proxy's 200"
+
+
+def test_the_launcher_asks_the_bound_address_and_only_that_server(proxied, host="127.0.0.2"):
+    """A server bound to one address answers there alone (another loopback address stands for a network one), and
+    neither a redirect nor the proxy answers for it."""
+    try:
+        with socket.socket() as probe:
+            probe.bind((host, 0))
+    except OSError:
+        pytest.skip(f"this system has no {host}")  # macOS configures 127.0.0.1 alone
+    with _serving(lambda path: (200, b'{"status": "ok"}', {}), host=host) as (port, asked):
+        assert launcher_readiness.wait_for_server(port, timeout=5, host=host) is True and asked == ["/api/health"]
+        assert launcher_readiness.wait_for_server(port, timeout=0.2) is False, "nothing listens on the desktop's address"
+        with _serving(lambda path: (302, b"", {"Location": f"{launcher_readiness.server_url(host, port)}/api/health"})) as (moved, _):
+            assert launcher_readiness.wait_for_server(moved, timeout=0.2) is False
+    assert asked == ["/api/health"] and proxied == []
 
 
 def test_the_command_line_asks_its_own_server_and_not_the_proxy(proxied):

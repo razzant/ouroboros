@@ -2267,6 +2267,8 @@ def test_a_nonfit_start_ends_its_task_named_and_the_same_worker_runs_the_next(tm
     # Details only what those two do not say; the result keeps the whole record (#3206).
     assert text == notice["template"].format(**notice["values"]) and notice["values"]["limit"] == "150,000"
     assert "with the development handbook it requires" in text and notice["step"] == "required_book"
+    least = int(notice["values"]["need"].replace(",", ""))
+    assert f"(about {notice['values']['book']} tokens), needs at least {least:,} tokens" in text
     assert "window=" not in text, "a person reads the limit in words, never the refusal's key=value record"
     details = notice["details"]
     assert "directly requires the whole development handbook" in details and "without it the start fits" in details
@@ -2278,11 +2280,47 @@ def test_a_nonfit_start_ends_its_task_named_and_the_same_worker_runs_the_next(tm
     total = int(re.match(r"input ([\d,]+)", measured).group(1).replace(",", ""))
     assert "handbook" in parts and sum(int(value.replace(",", "")) for value in parts.values()) == total, measured
     assert "larger window" in record and "Context mode" in record and "without this requirement" in record
+    assert "reads the chapters it needs at the addresses in its body map" in record
     assert "Error during processing" not in record and "task_exception" not in json.dumps(stored.get("outcome_axes"))
     # Nothing is invented for this attempt: its own loop evidence is absent, never a zero or a no-effect claim.
     loop_usage = stored["loop_outcome"]["usage"]
     assert loop_usage["prompt_tokens"] is None and loop_usage["total_rounds"] is None
     assert load_task_result(drive, "fits")["status"] == "completed"
+    # With hardly any memory here that least is enough: the same requirement on such a route runs.
+    monkeypatch.setattr(context, "_context_fit_route", _route(math.ceil(least * 1.01)))
+    _worker_run(tmp_path, monkeypatch, repo, [_queued("wider", task_contract={KEY: True}, context_requires_self_body_docs=False)])
+    assert least > 150_000 and ran == ["fits", "wider"]
+
+
+@pytest.mark.parametrize("owner", ["max", "low", "nano"])
+@pytest.mark.parametrize("much", [False, True])
+def test_a_refused_start_names_the_least_window_it_needs(tmp_path, fixed_density, monkeypatch, owner, much):
+    """The refusal says at once what the book takes and the least window this start needs with it: no window from this
+    one up to that number opens it. It is never called enough. A wider window shows more of my memory beside the same
+    book, so with much memory the named window refuses again and names more (#4352)."""
+    from ouroboros.agent_dispatch import _context_capacity_terminal
+
+    if much:
+        pages = syn.placed_pages(90, 16_000)
+        monkeypatch.setattr(syn, "pages", lambda *_a, **_kw: pages)
+    core = _core(tmp_path, required=True, book_tokens=120_000)
+
+    def least(window):
+        """The number a refusal names on this window; 0 when the start opens."""
+        try:
+            _plan(tmp_path, core, owner, window)
+            return 0
+        except fit.MinimumViewUnfit as unfit:
+            notice = _context_capacity_terminal(unfit)[1]["host_notice_row"]["notice"]
+            said = {key: int(value.replace(",", "")) for key, value in notice["values"].items()}
+            assert said["book"] == unfit.required_book_tokens and said["limit"] == window < said["need"]
+            assert "needs at least {need} tokens" in notice["template"] and "can need more" in notice["details"]
+            return said["need"]
+
+    named = least(200_000)
+    assert named and all(least(200_000 + part * (named - 200_000) // 4) for part in (1, 2, 3)), named
+    again = least(math.ceil(named * 1.02))
+    assert again > named if much and owner != "nano" else not again, (named, again)
 
 
 def _real_agent(repo, drive):

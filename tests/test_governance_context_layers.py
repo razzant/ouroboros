@@ -229,12 +229,12 @@ def test_the_packets_own_room_settles_what_the_inline_share_selected(governance_
     own = settled_by_fit(mid, one + 1, one, size)
     assert ARCH_TEXT in own.selected_inline and RELEASE_SYNC_TEXT not in own.selected_inline
     # A packet's seat is told on its own wire which matched addresses it was not given, and only then.
-    from ouroboros.tools.governance_context import PACKET_LEFT_OUT, RETRIEVING_DELIVERY
+    from ouroboros.tools.governance_context import PACKET_LEFT_OUT, RETRIEVING_DELIVERY, RETRIEVING_LEFT_OUT
 
     assert f"{PACKET_LEFT_OUT}: `{section}`." in tight.navigation and PACKET_LEFT_OUT not in both.navigation
-    assert f"`{protocol}`; `{section}`" in bare.navigation and PACKET_LEFT_OUT not in governance_context(
-        governance_root, surface="triad", touched_paths=TOUCHED, usable_window_tokens=0,
-        delivery=RETRIEVING_DELIVERY).navigation  # a retrieving seat opens them itself
+    opens = governance_context(governance_root, surface="triad", touched_paths=TOUCHED, usable_window_tokens=0,
+                               delivery=RETRIEVING_DELIVERY).navigation  # a retrieving seat opens them itself
+    assert f"`{protocol}`; `{section}`" in bare.navigation and PACKET_LEFT_OUT not in opens and f"{RETRIEVING_LEFT_OUT}: `{protocol}`" in opens
     # Not even bare: nothing of the share's is left in what the refusal measures.
     irreducible = settled_by_fit(roomy, size(roomy), size(bare) - 1, size)
     assert not irreducible.selected_inline and size(irreducible) == size(bare) and not irreducible.share_admitted

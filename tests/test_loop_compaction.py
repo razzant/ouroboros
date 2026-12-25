@@ -29,7 +29,7 @@ def _fit(
     reply_allowance=0,
     round_id="exec:round:1",
 ):
-    from ouroboros.context_fit import MainFitDisposition, MainFitMeasurement
+    from ouroboros.context_measurement import MainFitDisposition, MainFitMeasurement
 
     measurement = MainFitMeasurement(
         route_fp="route-a",

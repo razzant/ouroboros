@@ -68,14 +68,14 @@ def _run_lifecycle(monkeypatch, tmp_path, generations, *, headless=False, endpoi
         "_shutdown_event": threading.Event(), "_agent_exit_before_ready": threading.Event(),
         "_agent_restart_requested": threading.Event(), "_agent_proc": None, "_agent_start": None,
         "_agent_stopping": None, "_background": SimpleNamespace(renderer=renderer, stopped=""),
-        "_start_output": None, "_generation_port": None, "_external_host_result": {}, "_headless": headless,
+        "_start_output": None, "_generation_at": None, "_external_host_result": {}, "_headless": headless,
         "_crash_fuse": fuse, "_pre_generation_cleanup": lambda: [], "automatic_launch_allowed": lambda *a: True,
         "_clear_port_file": lambda: True, "update_external_host": lambda *a: {},
         "_shell_facts": lambda: {"bundle_version": ""}, "_load_settings": lambda: {},
         "_apply_settings_to_env": lambda settings: None, "subprocess_new_group_kwargs": lambda *, suspended: {},
         "_hidden_popen": spawn, "_write_server_process_record": lambda *a, **kw: None,
         "_await_generation_endpoint": lambda proc, **kw: proc.port, "_update_server_process_record_port": lambda *a: None,
-        "_wait_for_server": lambda port, **kw: kw["proc"].serves, "_retire_agent": lambda *a: None,
+        "_wait_for_server": lambda port, **kw: setattr(kw["proc"], "asked_at", kw["host"]) or kw["proc"].serves, "_retire_agent": lambda *a: None,
         "sync_existing_repo_from_bundle": lambda *a: None, "_bootstrap_context": lambda: None,
         "install_deps": lambda *a: True, "launcher_sources_changed": lambda *a, **kw: False, **real,
     }.items():
@@ -130,6 +130,16 @@ def test_a_restart_goes_on_after_the_apps_files_were_replaced(native_guard, tmp_
         sync_existing_repo_from_bundle=boot.sync_existing_repo_from_bundle, _bootstrap_context=lambda: context)
     assert len(spawned) == 2 and fuse.failure is None
     assert "does not match launcher app version" in caplog.text
+
+
+def test_the_lifecycle_probes_and_publishes_the_address_its_binding_names(native_guard, tmp_path, monkeypatch):
+    """A server on one network address (#5995): asked there, not on loopback, and offered to no loopback door."""
+    import launcher
+
+    monkeypatch.setattr(launcher, "_generation_binding", (None, {"host": "192.0.2.7", "port": 8765}))
+    events = []
+    _, _, children = _run_lifecycle(monkeypatch, tmp_path, [(True, 0, b"quit\n", "stop")], endpoint_events=events)
+    assert children[0].asked_at == "192.0.2.7" and events == [None, None]
 
 
 @pytest.mark.parametrize("case", ["never served", "headless", "restarts are not crashes"])

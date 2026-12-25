@@ -121,6 +121,18 @@ def test_a_short_view_and_exact_fields_come_from_one_read(tmp_path, view):
         assert refused.code == "TOOL_ARG_ERROR" and f"view={view} is incompatible with authority/source selectors" in refused.text
 
 
+@pytest.mark.parametrize("mixture,sent", [
+    ({"authority_fields": ["status"], "include_work_order_source": True}, "authority_fields, include_work_order_source"),
+    ({"source_only": True, "source_start_char": 0}, "source_only, source_start_char"),
+    ({"call_id": "c", "manifest_sha256": "0" * 64, "include_authority": True}, "include_authority, call_id, manifest_sha256"),
+])
+def test_a_refused_mixture_names_what_was_sent(tmp_path, mixture, sent):
+    ctx = _ctx(tmp_path)
+    _write(ctx)
+    refused, _ = _read(ctx, **mixture)
+    assert refused.code == "TOOL_ARG_ERROR" and f"(sent: {sent})" in refused.text
+
+
 @pytest.mark.parametrize("view", ["answer", "summary", "evidence"])
 def test_a_work_that_has_not_started_says_so_beside_the_fields(tmp_path, view):
     """A view of such a work alone is the notice about its start. Beside exact fields the view carries that notice, so
