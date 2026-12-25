@@ -117,7 +117,7 @@ The browser tests, and some others with a real server, run a copy of the candida
 
 **Tool descriptions and providers.** A static check puts every built-in tool through JSON Schema and the subset that all providers accept, and checks that no name gets lost. Tools of skills and MCP servers, which differ between installations, are not in it. `integration-test` sends each route the tools fitted to it and asks for one call of `delegate_start`, which nobody executes. The provider and the model that were asked must answer, with exactly the required arguments and the number of tokens used; a finished answer without that number is only a warning, except at OpenAI itself. A spent quota, 429, 5xx, a lost stream and a timeout count as not decided; an error about the contract, the login, the model, the tools or the reasoning is red (DEVELOPMENT "Provider Independence").
 
-**A hanging test** is sampled by `tests/stack_samples.py` from inside Python, because the native watchdog could crash the process; so a hang in native code that keeps the interpreter's lock is not sampled (DEVELOPMENT "Reading CI failure evidence").
+**A hanging test** is sampled by `tests/stack_samples.py` from inside Python, because the native watchdog could crash the process; so a hang in native code that keeps the interpreter's lock is not sampled.
 
 **The engine.** `claudexor-platform-gate.yml` checks it on Linux, macOS and Windows without credentials:
 
