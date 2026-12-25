@@ -505,6 +505,7 @@ class _Install:
         monkeypatch.setattr(config, "SETTINGS_PATH", self.settings)
         monkeypatch.setattr(config, "load_settings", lambda **_: pytest.fail("the gate needs one saved key, not all settings"))
         monkeypatch.delenv(server_auth.NETWORK_PASSWORD_KEY, raising=False)
+        monkeypatch.setattr(server_auth, "_START_ANSWER", None)
 
     def save(self, password):
         self.settings.write_text(json.dumps({server_auth.NETWORK_PASSWORD_KEY: password}, ensure_ascii=False), encoding="utf-8")
