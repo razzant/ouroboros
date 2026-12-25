@@ -208,8 +208,11 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # edit_text say in fewer words what they did, so the first request grows by nothing (ac4ea2f8... before).
     # Rolled for write_file alone: Python and JSON are checked on the repository roots only, and a person's former
     # version is kept by every file tool, not by this one (f67c17db... before).
+    # Rolled for the repeats that left the file tools and search_code (a59299f1... before), then for escalate alone: its first
+    # paragraph names the whole call, since it is called from the map of tools, and each field says its own fact once, in the
+    # first person; 0 structure drift (fd678e3e... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "a59299f11c76bbdf7cf1598ad5608119b81c4fbf55386ad60d2adfa377fc992d"
+        "fde2f1b29585f3e63b260c181297e11e12a346560d5194801dbf8942f76514e5"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
