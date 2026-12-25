@@ -164,6 +164,19 @@ def full_addresses(root: Any, text: str) -> str:
     return _SHORT_IN_TEXT.sub(full, text)
 
 
+def written_out(ctx: Any, text: Any) -> Any:
+    """What the mind wrote for others to read, its short ids in full (``full_addresses``); the caller asks before anything
+    keeps, reviews, signs or sends those bytes."""
+    if isinstance(text, list):  # a provider's typed blocks
+        return [{**block, "text": written_out(ctx, block["text"])} if isinstance(block, dict) and "text" in block else block
+                for block in text]
+    if not isinstance(text, str) or not short_ids(text):
+        return text
+    from ouroboros.tool_access import canonical_data_root
+
+    return full_addresses(canonical_data_root(ctx), text)
+
+
 def parse_address(text: str) -> Dict[str, Any]:
     match = _TEXT_ADDRESS.fullmatch(str(text or "").strip())
     if match is None:

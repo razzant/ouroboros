@@ -32,6 +32,7 @@ from ouroboros.loop_completion_schema import (append_ordinary_tool_reply, drain_
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.held_note_relay import revalidate_restored
 from ouroboros.reply_source import append_opening_reply
+from ouroboros.chat_chain import written_out
 from ouroboros import loop_output_exhaustion as output_recovery, working_checkpoint
 from ouroboros.context import build_user_content  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
@@ -261,6 +262,7 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
     if assistant_message is not None and (unfinished := output_recovery.unfinished_reply(limit_ctx, assistant_message)) is not False:
         return unfinished  # a typed cut or tool-call finish: never selected, consumed or parked as an answer
     ctx = tools._ctx
+    content = written_out(ctx, content)  # here first: nothing has kept, reviewed or bound the answer's bytes yet
     if resume_candidate:
         content = ctx._delivery_candidate.full_text
     if resume_candidate and (ctx._delivery_candidate.finalization_control == "owner_revision_required"

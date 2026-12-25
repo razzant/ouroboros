@@ -8,8 +8,10 @@ own writer: a row imported from the old files has no number of its own and keeps
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,10 +22,11 @@ from ouroboros.memory_view_work import gist_address
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests import _memory_inventory_shared as shared, _memory_view_synthetic as syn
 from tests._chronicle_pages import read_everything
+from tests._delivery_candidate_shared import _run_loop
 from tests._owner_relay_shared import context
 
 LEGEND = ("Row times are UTC; one without a year is the latest such date up to 2026-10-27. r<number>#<hex> is a row's short "
-          "address: every tool takes it, and the host puts the full address in its place in what I write. "
+          "address: every built-in tool takes it, and the host writes the full one in its place in what I write. "
           "get_task_result(task_id=<task>) reads a task's result.")
 MAIN_TASK = {"id": "turn0001", "type": "task", "chat_id": 1, "_is_direct_chat": True}
 
@@ -207,8 +210,8 @@ def test_every_shorter_form_puts_a_rooms_messages_under_one_line_that_names_it()
         word.update(seq=number, pos=number, mark=mark, line=word["line"].replace(word["head"], head), head=head)
     assert " in chat " not in forms.render_group(group, set(), set(), 0)
     for gone, drawn in ((set(), lambda word: word["line"]), ({word["id"] for word in (first, between, last)}, forms.owner_pointer)):
-        want = "\n".join([f"#### {other['label']} [chat_id={other['room_id']}]", drawn(between),
-                          f"#### {room['label']} [chat_id={room['room_id']}]", drawn(first), drawn(last)])
+        want = "\n".join([f"#### {other['label']}", drawn(between), f"#### {room['label']}", drawn(first), drawn(last)])
+        assert want.count(f"[chat_id={other['room_id']}]") == want.count(f"[chat_id={room['room_id']}]") == 1
         assert all(forms.render_group(group, set(), gone, form).endswith("\n" + want) for form in (1, 2, 3))
         assert forms._counted_text([group], gone, True).endswith("\n" + want)
     assert forms.owner_pointer(last) == f"[{last['mark']}] ({last['chars']} chars)"
@@ -217,10 +220,26 @@ def test_every_shorter_form_puts_a_rooms_messages_under_one_line_that_names_it()
 def test_a_message_no_longer_than_its_address_never_stands_as_one():
     group = syn.conversation(1, words=2, owner=True)
     short, long = group["rooms"][0]["words"]
-    for word, text in ((short, "Yes, do it."), (long, "Please keep every one of my requirements whole.")):
-        word.update(mark="10-27 12:01; r12#0a0a", head="[10-27 12:01; Owner; r12#0a0a]", chars=len(text), text=text)
-        word["line"] = f"{word['head']} {text}"
-    assert [ident for ident, _whole, _short in forms.floor_steps([group])["F7"]] == [long["id"]]
+    pointer = "[10-27 12:01; r12#0a0a] (35 chars)"
+    for text, yields in (("Yes, do it.", []), ("y" * len(pointer), []), ("y" * (len(pointer) + 1), [short["id"]])):
+        for word, said in ((short, text), (long, "Please keep every one of my requirements whole.")):
+            word.update(mark="10-27 12:01; r12#0a0a", head="[10-27 12:01; Owner; r12#0a0a]", chars=len(said), text=said)
+            # What the host says beside it, here the message it answers, is no reason to drop it.
+            word["line"] = f"{word['head']} [Reply to a long message of mine: «{'m' * 90}»] {said}"
+        assert [ident for ident, _whole, _short in forms.floor_steps([group])["F7"]] == [*yields, long["id"]]
+    assert forms.owner_pointer(short) == pointer
+
+
+def test_a_shorter_form_says_the_rest_of_the_route_a_rooms_messages_came_by():
+    """Every message named its own route; the room's line says once what its name leaves out, and nothing its name holds."""
+    group = syn.conversation(1, words=1, owner=True)
+    [room] = group["rooms"]
+    room.update(label="Team notes · DM · thread t1 [chat_id=-77]", room_id="-77",
+                via="provider=telegram; account=bot-1; conversation=-100; thread=t1")
+    line = "#### Team notes · DM · thread t1 [chat_id=-77] via [provider=telegram; account=bot-1; conversation=-100]"
+    for drawn in (*(forms.render_group(group, set(), set(), form) for form in (1, 2, 3)), forms._counted_text([group], set(), True)):
+        assert drawn.endswith(f"\n{line}\n{room['words'][0]['line']}") and drawn.count("account=bot-1") == 1
+    assert forms.render_group(group, set(), set(), 0).count("rows via [provider=telegram; account=bot-1") == 1
 
 
 def test_a_view_saved_before_short_ids_renders_and_prices_as_it_did():
@@ -297,11 +316,11 @@ def test_a_held_owner_row_named_by_its_short_id_reaches_the_event_and_the_fact_w
 
     sent, question = [], world.id("question")
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_args, **_kwargs: (True, ""))
-    monkeypatch.setattr(control_events, "_emit_and_wait_for_routing", lambda _ctx, event, **_kwargs: (sent.append(event), (
-        "direct", {"status": "delivered" if event["type"] == "steer_task" else "scheduled"}))[1])
-    assert "QUOTE_NOT_HELD" in str(world.call("tell_task", task_id="other001", quote=[question]).meta)  # a row, but not held
+    monkeypatch.setattr(control_events, "_emit_control_event", lambda _ctx, event: sent.append(event) or "live")
     retain_owner_message(world.ctx, world.rows["question"])
     write_task_result(world.root, "finished", "completed", result="Done.")
+    refused = world.call("tell_task", task_id="other001", note="Passing it on.", quote=[world.id("answer")])
+    assert refused.meta["reason_code"] == "QUOTE_NOT_HELD" and world.full("answer") in refused.text and not sent  # my own reply
     assert world.call("tell_task", task_id="other001", note="Passing it on.", quote=[question]).status == "ok"
     # A turn another message of theirs opened chooses the one this new work answers.
     world.ctx.task_metadata = context(world.root, world.rows["last year"]).task_metadata
@@ -319,9 +338,7 @@ CALLS = [("memory_read", {"rows": True, "from": ROW, "to": ROW}), ("chronicle_wr
          ("chronicle_write", {"kind": "telling", "text": "x", "over": [{"room_id": "1", "from": ROW, "to": ROW}]}),
          ("chronicle_write", {"kind": "page", "text": ROW, "covers": {"task_ids": ["work0001"]},
                               "quotes": [{"address": ROW, "text": "x", "speaker": "human"}]}),
-         ("memory_mark", {"text": "x", "address": ROW}), ("tell_task", {"task_id": "other001", "quote": [ROW]}),
-         ("start_task", {"objective": "x", "owner_source": ROW}), ("start_task", {"objective": "x", "owner_quote": ROW}),
-         ("set_task_retention", {"task_id": "work0001", "keep": True, "reason": "x", "owner_source": ROW}),
+         ("tell_task", {"task_id": "other001", "quote": [ROW]}),
          ("set_task_cost_cap", {"task_id": "work0001", "limit_usd": 5, "reason": "x", "owner_source": ROW})]
 
 
@@ -381,14 +398,58 @@ def test_every_door_writes_a_short_id_out_and_leaves_what_is_taken_letter_by_let
              {"address": full, "quote": f"see {ident}", "text": f"({full})"}),
             ("knowledge_write", {"content": f"r12, #4a4a, x{ident}, {ident}f0g and {ident}."},
              {"content": f"r12, #4a4a, x{ident}, {ident}f0g and {full}."}),
+            ("knowledge_write", {"edits": [{"old_str": f"see {ident}", "new_str": f"read {ident}"}]},
+             {"edits": [{"old_str": f"see {ident}", "new_str": f"read {full}"}]}),
             *((name, given, given) for name, given in (
+                ("chat_history", {"search": gone}), ("chat_history", {"words": [ident]}), ("memory_mark", {"quote": gone}),
+                ("memory_mark", {"anchor": {"tool": "tell_task", "text": ident}}),
                 ("write_file", {"path": "a.md", "content": ident}), ("edit_text", {"path": "a.md", "old_str": ident, "new_str": gone}),
                 ("search_code", {"pattern": ident}), ("run_command", {"command": f"grep {ident} a.md"}), ("web_search", {"query": ident})))):
         call = json.loads(json.dumps(given))
         assert full_row_arguments(world.ctx, name, call) is None and call == taken, name
 
 
-def test_a_link_in_an_answer_leaves_with_the_full_address(world):
-    """A short id opens only where my view printed it: a person's click, another install and a later import need the row's own."""
-    text = f"I said so [here]({world.id('answer')}), not in r1#4a4a."
-    assert chat_chain.full_addresses(world.root, text) == f"I said so [here]({world.full('answer')}), not in r1#4a4a."
+def test_an_answers_short_ids_are_written_out_before_anything_binds_its_bytes(world, monkeypatch):
+    """A short id opens only where my view printed it: a person's click, another install and a later import need the row's
+    own address. The loop writes it out as the answer enters, so the candidate, the words given to a letter's sender, the
+    writer's record and the stored result are one text."""
+    from ouroboros import agent_task_pipeline as pipeline, peer_letters
+    from ouroboros.task_results import load_task_result
+
+    letter = {"place_id": "place-b", "link_id": "link-1", "letter_id": "letter-1"}
+    admitted, contexts, events = [], [], []
+
+    def setup(ctx):
+        contexts.append(ctx)
+        ctx.task_metadata["peer_letter"] = letter
+
+    def admit(_ctx, place_id, text, *, link_id, **_kwargs):
+        admitted.append(text)
+        final = "final:" + peer_letters.letter_task_id(place_id, letter["letter_id"])
+        return {"place_id": place_id, "sha256": hashlib.sha256(text.encode()).hexdigest(), "publication_id": final}, ""
+
+    monkeypatch.setattr(peer_letters, "is_letter_root", lambda metadata, _task_id: bool(metadata.get("peer_letter")))
+    monkeypatch.setattr(peer_letters, "admit_words", admit)
+    monkeypatch.setattr(pipeline, "_run_post_task_processing_async", lambda *_args, **_kwargs: None)
+    written = f"I said so [here]({world.id('answer')}), not in r1#4a4a."
+    said = f"I said so [here]({world.full('answer')}), not in r1#4a4a."
+    text, usage, trace, _calls = _run_loop(world.root, monkeypatch, [written], setup_context=setup)
+    pipeline.emit_task_results(SimpleNamespace(drive_root=world.root, repo_dir=world.root), None, None, events,
+                               {"id": "parent1", "type": "task", "chat_id": 1, "text": "x", "metadata": {"peer_letter": letter}},
+                               text, usage, trace, 0.0, world.root / "logs", ctx=contexts[0])
+    row = load_task_result(world.root, "parent1")
+    assert (text, admitted, row["result"], peer_letters.admitted_reply(row)) == (said, [said], said, said)
+    assert trace["delivery_candidate"]["content_sha256"] == hashlib.sha256(said.encode()).hexdigest()
+    [sent] = [event for event in events if event["type"] == "send_message"]
+    assert sent["text"] == said
+
+
+def test_a_forced_finish_writes_its_short_ids_out_as_a_dispatched_one_does(world, monkeypatch):
+    """The last call of a run at its limit runs no tool, so its finish passes no tool's door: its answer and its one
+    sentence for the history are written out where the reply is taken."""
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")
+    finish = {"action": "finish", "answer": f"See {world.id('answer')}.", "summary": f"Named {world.id('question')}."}
+    looked, final = ({"content": None, "tool_calls": [{"id": name, "type": "function", "function": {
+        "name": name, "arguments": json.dumps(given)}}]} for name, given in (("knowledge_list", {}), ("finish_task", finish)))
+    text, usage, _trace, _calls = _run_loop(world.root, monkeypatch, [looked, final])
+    assert (text, usage["wake_summary"]) == (f"See {world.full('answer')}.", f"Named {world.full('question')}.")
