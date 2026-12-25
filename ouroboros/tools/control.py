@@ -187,7 +187,7 @@ _SCHEDULE_SUBAGENT_DESCRIPTION = (
     "workspace_root: existing (default mine; omit for genesis). "
     f"Owner picks computer. input_files: read-only file/git_range {STAGED_INDEX}. "
     "ACTING write_surface: self_worktree (Git only) isolates eligible files incl. uncommitted (integrate_subagent_patch); "
-    "external_workspace shares write_root or workspace_root (match if both), else my folder, else this work's own Git tree, made once; "
+    "external_workspace shares write_root or workspace_root (match if both), else my folder, else the work's one Git tree, made once; "
     "in Git both take the worktree root, never a subfolder; "
     "genesis: own empty durable Git repo. Harness copies: integrate_delegated_patch. "
     "Non-acting sessions: private evidence-only copies, configured access or access='readonly'. "
