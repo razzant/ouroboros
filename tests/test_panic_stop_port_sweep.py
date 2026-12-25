@@ -27,7 +27,7 @@ class _ExitCalled(RuntimeError):
     pass
 
 
-def _harness(monkeypatch, tmp_path, *, port_kill=None):
+def _harness(monkeypatch, tmp_path):
     """Neutralize every destructive teardown op and record the panic timeline."""
     from ouroboros import server_control
 
@@ -39,11 +39,6 @@ def _harness(monkeypatch, tmp_path, *, port_kill=None):
     def _phase(name, *, request_only=False):
         _record(name + ("_request" if request_only else "_settlement"))
         return [{"requested": True, "scope": "group", "pid": 123}] if request_only else None
-
-    def _kill_port(port):
-        _record("kill_process_on_port", port)
-        if port_kill is not None:
-            port_kill(port)
 
     from ouroboros.startup_historical_audit import audit
 
@@ -70,7 +65,6 @@ def _harness(monkeypatch, tmp_path, *, port_kill=None):
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda **kw: _phase("companions", **kw))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
     monkeypatch.setattr("ouroboros.platform_layer.force_kill_pid", lambda *a, **k: None)
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", _kill_port)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     before = set(threading.enumerate())
 
@@ -97,15 +91,12 @@ def _sentinel_listener():
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the sentinel port probe uses POSIX lsof semantics")
 def test_panic_sweeps_no_port_and_a_foreign_listener_survives(monkeypatch, tmp_path):
-    """The removed sweeps targeted the bound main port and the Host Service port: a stranger
-    there survives Panic, and the real port primitive is never reached."""
+    """The removed sweeps targeted the bound main port and the Host Service port: a stranger there survives Panic."""
     import server
-    from ouroboros import platform_layer
 
     sentinel, port = _sentinel_listener()
     try:
-        # The recorder forwards to the REAL primitive: the old sweep would have killed the sentinel.
-        events = _harness(monkeypatch, tmp_path, port_kill=platform_layer.kill_process_on_port)
+        _harness(monkeypatch, tmp_path)
         monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: port)
         monkeypatch.setattr(server, "DEFAULT_PORT", port)
         monkeypatch.setattr(server, "DATA_DIR", tmp_path)
@@ -116,7 +107,6 @@ def test_panic_sweeps_no_port_and_a_foreign_listener_survives(monkeypatch, tmp_p
         assert sentinel.poll() is None, "Panic killed an unrelated listener by port"
         with socket.create_connection(("127.0.0.1", port), timeout=2):
             pass
-        assert not any(event[0] == "kill_process_on_port" for event in events)
     finally:
         sentinel.kill()
         sentinel.wait(timeout=5)
@@ -204,8 +194,6 @@ def test_emergency_process_cleanup_stays_a_separate_path_from_panic(monkeypatch,
     monkeypatch.setattr("supervisor.workers.kill_workers", lambda **kw: worker_calls.append(kw))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
     monkeypatch.setattr("ouroboros.platform_layer.force_kill_pid", lambda *a, **k: None)
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port",
-                        lambda _port: pytest.fail("the restart cleanup sweeps no port"))
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda: None)
 
     # Returns normally: no os._exit patch is needed, which is the whole point.

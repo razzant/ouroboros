@@ -8,7 +8,7 @@ import asyncio
 import json
 import sys
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 
 import httpx
@@ -837,6 +837,50 @@ def test_a_stale_compatible_verdict_must_be_refreshed_inside_the_admission_deadl
             dispatch()
     assert expired.value.slot_acquired and "route_caution" not in target
     assert not list(queue_root.glob("*/*.slot")) and not list(queue_root.glob("*/*.ticket"))
+
+
+@pytest.mark.parametrize("phase, settled", [("stale-read", False), ("queued-read", False), ("stale-read", True)])
+def test_a_stop_during_the_presend_read_releases_exactly_the_unsent_attempt(root, monkeypatch, phase, settled):
+    """Stop meets a dispatched attempt whose own sender still reads its route, after an accounting wait or behind its
+    slot: nothing is sent, that attempt alone is released and its claim comes back. A bill recorded for it meanwhile
+    stays, and so does another attempt's row."""
+    from ouroboros import _usage_wait, llm_ollama, model_concurrency
+    from ouroboros import usage_accounting as ua
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted, physical_attempt_headroom
+    from ouroboros.model_wait import task_model_wait_scope
+    from ouroboros.task_results import write_task_result
+
+    write_task_result(root, "root", "running", root_task_id="root")
+    monkeypatch.setattr(_usage_wait, "_PRESEND_WAIT_GENERATION", 0)
+    monkeypatch.setattr(model_concurrency, "model_call_slot",
+                        lambda *_a, **_k: nullcontext((phase == "queued-read", None)))
+    request = ua.AttemptRequest(model="stub", provider="local", drive_root=root, reservation_usd=1.0)
+    ua.mark_dispatched(ua.reserve_attempt(request))
+    other_row, = attempt_rows_in_start_order(root)
+    stop, held = [], []
+
+    def read(*_):
+        if settled:
+            ua.settle_attempt(held[0], {}, cost_usd=0.25, cost_final=True)
+        stop.append(True)
+        return "fresh", "test"
+
+    monkeypatch.setattr(llm_ollama, "_read_verdict", read)
+    target = {"ollama_checked": True}
+    llm_ollama._set_verdict(target, ("prepared", "test"))
+    dispatch = llm_ollama.limit_compatible_send(target, lambda: pytest.fail("sent after Stop"))
+    if phase == "stale-read":
+        _usage_wait._note_presend_wait()
+    with ua.physical_attempt_limit(1), task_model_wait_scope(
+            task={"id": "root", "_attempt": 1}, drive_root=root, event_queue=None, worker_slot_held=False,
+            owner_control=lambda: "cancelled" if stop else None):
+        with pytest.raises(PhysicalDispatchInterrupted) as stopped:
+            ua.execute_physical_attempt(request, dispatch, before_dispatch=held.append)
+        assert stopped.value.control_reason == "cancelled"
+        assert physical_attempt_headroom() == (0 if settled else 1)
+    untouched, row = attempt_rows_in_start_order(root)
+    assert untouched == other_row and row["attempt_id"] == held[0].attempt_id
+    assert (row["state"], row.get("cost_usd")) == (("settled", 0.25) if settled else ("released", None))
 
 
 @pytest.mark.parametrize("phase, prior_state", [

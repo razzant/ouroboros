@@ -232,6 +232,8 @@ def test_the_finder_never_reads_the_custody_ledger():
     """Missing ledger entries are the defect being repaired, so consulting the
     ledger would spare exactly the strays that matter."""
     source = inspect.getsource(reaper)
+    source = source[source.index("def _path_forms("):]  # the finder and its reap; the close finalizer above reads it
+    assert "def find_same_install_server_pids(" in source and "def reap_same_install_strays(" in source
     assert "process_ledger" not in source
     assert "process_custody" not in source
 

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from ouroboros import llm_attempt, model_concurrency as mc, net_transport, usage_accounting as ua
+from ouroboros import llm_attempt, model_concurrency as mc, model_wait, net_transport, usage_accounting as ua
 from ouroboros.transport_custody import (
     YieldedToOwnerTurn, attempt_end_known, outcome_unknown_on_chain, single_physical_send)
 from tests._ollama import TARGET, OllamaHTTP, chat, completed
@@ -424,17 +424,21 @@ def test_a_call_of_the_owners_goes_first_on_the_built_in_model_too(host_world, m
         ("background", "settled", None)], rows  # the call's own request, answered between the background's two
 
 
-@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.parametrize(("ended", "asynchronous"), [
+    ("", False), ("", True), ("repeat in line", False), ("repeat in line", True), ("first send in line", False),
+    ("sending", False), ("sending, reply lost", False)])
 def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_left(tmp_path, monkeypatch, scope,
-                                                                                    cancelled):
-    """Review r6 (Astra), through the public ``LLMClient.chat_async(use_local=True)``, whose sync send runs in a worker
-    thread (``asyncio.to_thread``): a background call's first send is cut by its real ``SendCut`` for a call the owner
-    awaits (its socket shut, the attempt settled as a yield) and its repeat waits in line behind that call. Cancelled
-    there, the caller gets ``CancelledError`` and its worker sends nothing more: once the owner's call lets go there is
-    no second POST, and the repeat's row is released, never settled or left unresolved. Not cancelled, the repeat goes
-    and is answered."""
+                                                                                    ended, asynchronous):
+    """Through the public call of the built-in model: a background call's first send is cut by its real ``SendCut`` for
+    a call the owner awaits (its socket shut, the attempt settled as a yield) and its repeat waits in line behind that
+    call. Stopped there, or while its first send waits there, it sends nothing more: once the owner's call lets go there
+    is no further POST, its row is released, never settled or left unresolved, its claim comes back and no ticket stays.
+    So it is for ``chat_async`` (its sync send in a worker thread) whose caller is cancelled. Not stopped, the repeat
+    goes and is answered; Stop does not cut a send that began, and if its reply is lost then, the attempt stays
+    unresolved with its claim spent: the send may have reached the engine."""
     from ouroboros import local_model
     from ouroboros.llm import LLMClient
+    from ouroboros.transport_custody import _capture_on_chain
     from tests._ollama import MESSAGES, _chat_completion
 
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # the built-in model: one request at a time
@@ -443,7 +447,7 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
     monkeypatch.setattr(local_model, "get_manager", lambda **_: SimpleNamespace(
         serving_context_evidence=lambda **_: {}, measure_prepared_input=lambda *a, **k: None, serving_artifact=dict))
     monkeypatch.setattr(local_model, "local_dispatch_port", lambda: 31337)
-    client, posts = LLMClient(api_key="test-only"), []
+    client, posts, stop = LLMClient(api_key="test-only"), [], []
     first_started, worker_ended, chat_local = threading.Event(), threading.Event(), client._chat_local
 
     def worker(*args, **kwargs):  # the worker thread's whole call
@@ -455,6 +459,9 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
     def wire(_transport, request):
         posts.append(request.url.path)
         if len(posts) > 1:
+            stop.extend([True] if ended.startswith("sending") else [])
+            if ended == "sending, reply lost":
+                raise httpx.ReadError("the reply was lost", request=request)
             return _chat_completion("served after the owner")
         host, peer = socket.socketpair()  # the first send computes until its own connection is shut
         try:
@@ -478,40 +485,58 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
             await asyncio.sleep(0.01)
         raise AssertionError("timed out")
 
+    in_line = ended.endswith("in line")
+
     async def run():
-        work = asyncio.create_task(client.chat_async(MESSAGES, "local-model", max_tokens=32,
-                                                     reasoning_effort="high", use_local=True, no_proxy=True))
-        await until(lambda: first_started.is_set() or work.done())
         with mc.owner_action_calls():
             owner = mc._Waiter("local-model", True, None, route, None, None)
+        if ended == "first send in line":
+            assert owner.step()  # the owner's call holds the model before the background one's first send
+        call = dict(max_tokens=32, reasoning_effort="high", use_local=True, no_proxy=True)
+        work = asyncio.create_task(client.chat_async(MESSAGES, "local-model", **call) if asynchronous
+                                   else asyncio.to_thread(client.chat, MESSAGES, "local-model", **call))
         try:
-            assert not owner.step()  # the owner's call waits behind the background one, which is cut
-            await until(owner.step)
-            await until(lambda: any(owner.directory.glob("*.ticket")))  # the repeat waits in line behind it
-            if cancelled:
-                work.cancel()
-                with pytest.raises(asyncio.CancelledError):
+            if ended != "first send in line":
+                await until(lambda: first_started.is_set() or work.done())
+                assert not owner.step()  # the owner's call waits behind the background one, which is cut
+                await until(owner.step)
+            await until(lambda: any(owner.directory.glob("*.ticket")))  # the send waits in line behind it
+            if in_line:
+                work.cancel() if asynchronous else stop.append(True)
+                with pytest.raises(asyncio.CancelledError if asynchronous else model_wait.ModelWaitInterrupted):
                     await work
         finally:
             owner.close()
-        reply = None if cancelled else await work
+        if ended == "sending, reply lost":
+            with pytest.raises(Exception) as lost:
+                await work
+            assert _capture_on_chain(lost.value).state == "unresolved"
+        reply = await work if ended in ("", "sending") else None
         await until(worker_ended.is_set)
+        assert [path.name for path in owner.directory.iterdir() if path.suffix in (".ticket", ".slot", ".held")] == []
         return reply
 
-    with ua.usage_scope(scope):
+    with ua.usage_scope(scope), ua.physical_attempt_limit(1), model_wait.task_model_wait_scope(
+            task={"id": "root", "_attempt": 1}, drive_root=tmp_path, event_queue=None, worker_slot_held=False,
+            owner_control=lambda: "cancelled" if stop else None):
         reply = asyncio.run(run())
+        assert ua._PHYSICAL_LIMIT.get().used == (0 if in_line else 1)
     rows = attempt_rows_in_start_order(tmp_path)
+    if in_line:  # it ended in line, nothing sent
+        earlier = 1 if ended == "repeat in line" else 0
+        assert posts == ["/v1/chat/completions"] * earlier, "the worker sent again after its caller left"
+        assert [(row["state"], row["reason"]) for row in rows[earlier:]] == [("released", "before_dispatch_failed:" + (
+            "ModelSlotCancelled" if asynchronous else "_PhysicalSendNotStarted"))]
+        if not earlier:
+            return
     assert (rows[0]["state"], rows[0]["settle_reason"]) == ("settled", "yielded_to_owner_turn")
     [cut] = [event for event in _events(tmp_path) if event["type"] == "llm_call_yielded"]
     assert cut["physical_attempt_id"] == rows[0]["attempt_id"]  # #5181 item 5: the cut send's own time, as its row's
     assert cut["duration_ms"] >= 0 and rows[0]["duration_ms"] == cut["duration_ms"]
-    if not cancelled:
-        assert reply[0]["content"] == "served after the owner" and len(posts) == 2
-        assert [row["state"] for row in rows] == ["settled", "settled"]
-        return
-    assert posts == ["/v1/chat/completions"], "the worker sent again after its caller left"
-    assert [(row["state"], row["reason"]) for row in rows[1:]] == [  # it ended in line, nothing sent
-        ("released", "before_dispatch_failed:ModelSlotCancelled")]
+    if not in_line:
+        lost = ended == "sending, reply lost"
+        assert posts == ["/v1/chat/completions"] * 2 and (lost or reply[0]["content"] == "served after the owner")
+        assert [row["state"] for row in rows] == ["settled", "unresolved" if lost else "settled"]
 
 
 @pytest.mark.parametrize("where", ["in line", "first send in line", "sending"])

@@ -46,7 +46,6 @@ _MOVED_OWNERS = {
     "_chat_turn_wedged": server_liveness,
     "_start_supervisor_liveness_watchdog": server_liveness,
     "_supervisor_loop_stalled": server_liveness,
-    "_installed_skill_names": server_maintenance,
     "_periodic_supervisor_maintenance": server_maintenance,
     "_prune_delegated_snapshots": server_maintenance,
     "_prune_worktrees": server_maintenance,
