@@ -1702,7 +1702,7 @@ context lists them all, and it may hand this exact message to one (`tell_task(ar
 living work that is not reading at that moment (preparing, past its final close): its waking
 message is never only heard. Queued, held, cancelling,
 owner-paused and money-paused work receives nothing and is not resumed (a turn can still leave
-your human's own message with it, quoted). Each arrival has one
+your human's own message, quoted, with queued or paused work). Each arrival has one
 holder, recorded on its room row before any mail is written: a retry after a lost answer goes to
 that holder alone, and one whose effect there cannot be proven goes to a focus that is told so,
 never to another work.

@@ -163,7 +163,7 @@ def test_two_answers_to_one_message_keep_the_passage_each_was_given_to(desk):  #
     door.place(desk.root)
     site = door.started(desk, door.owner_turn(desk), "Site")
     asked = {"message_id": 7, "from": {"first_name": "Kate"}, "text": "Release the draft? Send a preview?"}
-    turn = door.place_turn(desk, MINE, text="No", reply_to_message=asked, quote={"text": "Release the draft?", "position": 0})
+    turn = door.place_turn(desk, MINE, text="No", reply_to_message=asked, quote={"text": "Release the draft?"})
     door.heard(desk.root, MINE, sid="e-2", text="Yes", reply_to_message=asked, quote={"text": "Send a preview?"})
     assert "Queued for" in _tell_task(turn, site.task_id, "", quote=[_address(desk.root), _address(desk.root, "e-2")])
     _heard(desk, site)
@@ -172,6 +172,23 @@ def test_two_answers_to_one_message_keep_the_passage_each_was_given_to(desk):  #
         return {row["content"]: row["reply_citation"].partition("citation only] ")[2] for row in safety_sources(ctx)
                 if row.get("content") in ("No", "Yes")}
     assert given(site) == given(door.helper(desk, site)) == {"No": '"Release the draft?"', "Yes": '"Send a preview?"'}
+
+
+def test_where_a_passage_stands_is_never_guessed(desk):  # noqa: F811
+    """A chat tells the passage, not its place. Found twice, its place is not told. Without the message it was taken from,
+    the fragment is not passed off as the whole message."""
+    from ouroboros.owner_words import safety_sources
+
+    door.place(desk.root)
+    site = door.started(desk, door.owner_turn(desk), "Site")
+    twice = {"message_id": 7, "from": {"first_name": "Kate"}, "text": "Draft: send? Preview: send?"}
+    turn = door.place_turn(desk, MINE, text="Yes", reply_to_message=twice, quote={"text": "send?"})
+    door.heard(desk.root, MINE, sid="e-2", text="This one", reply_to_message_id=8, quote={"text": "the blue logo"})
+    assert "Queued for" in _tell_task(turn, site.task_id, "", quote=[_address(desk.root), _address(desk.root, "e-2")])
+    _heard(desk, site)
+    words = {row["content"]: row for row in safety_sources(site)}
+    assert words["Yes"]["reply_citation"].endswith('UTF-16 offset not told, citation only] "send?"')
+    assert words["This one"]["reply_citation"].endswith('"the blue logo"') and not words["This one"]["reply_to"]["text"]
 
 
 def test_a_long_description_is_cut_with_a_reader_that_opens_it(desk):  # noqa: F811
@@ -269,6 +286,7 @@ def test_a_late_message_shows_when_it_was_written_and_when_it_came(desk):  # noq
 
     door.place(desk.root)
     site = door.started(desk, door.owner_turn(desk), "Site")
+    running = door.helper(desk, site)
     turn = door.place_turn(desk, MINE, text="Publish it", sent_at=None, sent_at_epoch=1766600000)
     assert "Queued for" in _tell_task(turn, site.task_id, "", quote=opening_address(turn))
     assert "[Owner words quoted verbatim; 2025-12-24T18:13:20+00:00; Admin · group;" in _heard(desk, site)
@@ -276,6 +294,9 @@ def test_a_late_message_shows_when_it_was_written_and_when_it_came(desk):  # noq
     assert word["sent_at"] == "2025-12-24T18:13:20+00:00" and word["received"] == word["ts"] > word["sent_at"]
     both = f"2025-12-24T18:13:20+00:00 (received {word['ts']})"
     assert f"[{both} · owner · " in work_words_text(site), "a reviewer of the work reads both"
+    _drain_incoming_messages([], stdqueue.Queue(), Path(running.drive_root), running.task_id, None, set(), owner_ctx=running)
+    [carried] = [row for row in safety_sources(running) if row.get("content") == "Publish it"]
+    assert carried["sent_at"] == word["sent_at"] and f"[{both} · owner · " in work_words_text(running), "so does a helper at work"
     kept = owner_sources(desk.root, {"origin_message_text": "Do it", "origin_message_ref": {}, "owner_mailbox": {
         "rows": [], "read_complete": True}}, site.task_id)
     assert [_later_time(row) for row in owner_corpus_rows(kept) if row["content"] == "Publish it"] == [both], "and so does a Continue"

@@ -861,11 +861,12 @@ def relay_quotes(entry: Mapping[str, Any]) -> List[Mapping[str, Any]]:
 def excerpt_citation(ref: Mapping[str, Any]) -> str:
     """Label the sender's complete citation independently of source speech and newly typed words."""
     excerpt = _mapping(ref.get("excerpt"))
-    if not isinstance(excerpt.get("text"), str) or type(excerpt.get("start_utf16")) is not int or not ref.get("address"):
+    at = excerpt.get("start_utf16", "")  # None: a chat told the passage, not where it stands
+    if not isinstance(excerpt.get("text"), str) or not (at is None or type(at) is int) or not ref.get("address"):
         return ""
     author = ref.get("author") or ref.get("author_label") or "author not recorded"
     return (f"[Sender-selected passage of {author} at {ref['address']}; client-reported rendered text, "
-            f"UTF-16 offset {excerpt['start_utf16']}, citation only] "
+            f"UTF-16 offset {'not told' if at is None else at}, citation only] "
             + json.dumps(excerpt["text"], ensure_ascii=False))
 
 

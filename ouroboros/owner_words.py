@@ -767,6 +767,7 @@ def _chat_words(row: Mapping[str, Any], *, key: str, carrier: str, source: str, 
     (``answered_card_reply``: the one card projection). ``root`` reads a chat reply target; without one it rides by its
     address. ``targets`` False leaves all unread but a selected passage's: its citation beside the words names its author."""
     from ouroboros import peer_letter_reply as peer_reply
+    from ouroboros.owner_held_state import place_clock
     from ouroboros.owner_relay import owner_row_identity, owner_text
     from ouroboros.safety_evidence import verified_chat_mail_kind
 
@@ -781,7 +782,7 @@ def _chat_words(row: Mapping[str, Any], *, key: str, carrier: str, source: str, 
                       "reply_to": carried.get("reply_to") or replied,
                       "source_task_id": asker or carried.get("source_task_id"),
                       "quiz_id": _mapping(block).get("quiz_id") or carried.get("quiz_id")}
-    item = {**item, "row_sha256": owner_row_identity(row)["row_sha256"], **accepted_answer_stamp(block),
+    item = {**item, "row_sha256": owner_row_identity(row)["row_sha256"], **place_clock(row), **accepted_answer_stamp(block),
             "mail_kind": verified_chat_mail_kind(row, item["source"], living)}
     found = _words_rows(item, carrier=carrier, task_id=task_id, ts=row.get("ts"), attachments=row.get("attachments") if attachments is None else attachments,
                        ref=_chat_ref(row) if row.get("client_message_id") else key)
@@ -1001,6 +1002,7 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "", _ids=No
     ``_ids`` aliases off-wire. Listed by carrier, not by time; writes nothing."""
     from ouroboros.chat_chain import _FULL_DIGEST, format_address
     from ouroboros.dialogue_provenance import excerpt_citation
+    from ouroboros.owner_held_state import place_clock
     from ouroboros.owner_relay import owner_row_address, owner_row_identity
     from ouroboros.peer_letter_reply import context_facts, with_letter_once
     from ouroboros.safety_evidence import complete_held_mail_kind, held_owner_source, place_mail_context, stamp_when
@@ -1070,8 +1072,8 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "", _ids=No
         cited = bool(cites and isinstance(row, Mapping) and owner_row_identity(row)["row_sha256"] == cites and (
             prior_cite is None or prior_cite.get("source") == "owner_mailbox" and not prior_cite.get("mail_kind")))
         if reaches(row) or cited:
-            add(held_owner_source(key, row, row.get("_owner_source_root") or root, origin,
-                                  carried=came if reaches(row) else {}, accounts=place_accounts))
+            add({**held_owner_source(key, row, row.get("_owner_source_root") or root, origin,
+                                     carried=came if reaches(row) else {}, accounts=place_accounts), **place_clock(row)})
         if not _private:
             qualify_reconstructed_card_reference(row, kept)
     if cite_row is not None and (cited := kept.get(f"row-sha256:{cites}")) is not None:

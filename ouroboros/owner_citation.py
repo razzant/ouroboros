@@ -172,17 +172,18 @@ def _answers(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     selected in it is this message's own (``excerpt``, as a Reply in the app keeps it): "yes" to the second of two
     questions is no answer to the first, whoever reads the word next."""
     from ouroboros.owner_relay import SOURCE_AVAILABLE
-    from ouroboros.presence_message_facts import reply_target
+    from ouroboros.presence_message_facts import reply_target, reply_word_field
 
     message = _mapping(_mapping(row.get("transport")).get("message"))
-    target, quote = reply_target(message, room=f"room {row.get('chat_id')}"), _mapping(message.get("quote"))
-    selected, at = quote.get("text"), quote.get("position")
-    if target and target["text"] and isinstance(selected, str) and selected.strip():
-        before, found, _after = target["text"].partition(selected)
-        at = at if type(at) is int and at >= 0 else len(before.encode("utf-16-le")) // 2 if found else None
-        if at is not None:
-            target.update({"excerpt": {"text": selected, "start_utf16": at}, SOURCE_AVAILABLE: True})
-    return target
+    target, selected = reply_target(message, room=f"room {row.get('chat_id')}"), _mapping(message.get("quote")).get("text")
+    if not (target and isinstance(selected, str) and selected.strip()):
+        return target
+    if reply_word_field(_mapping(message.get("reply_to_message"))) is None:  # the chat gave the passage, not the message
+        return {**target, "text": "", "author": target["author"].removesuffix(" (quoted excerpt)"),
+                "excerpt": {"text": selected, "start_utf16": None}, SOURCE_AVAILABLE: False}
+    before, _found, _after = target["text"].partition(selected)
+    at = len(before.encode("utf-16-le")) // 2 if target["text"].count(selected) == 1 else None  # never guessed between two
+    return {**target, "excerpt": {"text": selected, "start_utf16": at}, SOURCE_AVAILABLE: True}
 
 
 def _sent_files(root: Any, row: Mapping[str, Any]) -> List[Dict[str, Any]]:
