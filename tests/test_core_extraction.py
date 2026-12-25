@@ -208,8 +208,10 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # edit_text say in fewer words what they did, so the first request grows by nothing (ac4ea2f8... before).
     # Rolled for write_file alone: Python and JSON are checked on the repository roots only, and a person's former
     # version is kept by every file tool, not by this one (f67c17db... before).
+    # Rolled for read_file, write_file and edit_text: each fact once, where it is in time; what left stands in SYSTEM.md
+    # (artifact_store) or in the tool's own answer (the diff after an overwrite); 0 structure drift (a59299f1... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "a59299f11c76bbdf7cf1598ad5608119b81c4fbf55386ad60d2adfa377fc992d"
+        "8145d1239b614996de333d42de6bce3b7957efe09c16558c582e46313fa39ad4"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

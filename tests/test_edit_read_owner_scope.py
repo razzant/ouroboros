@@ -632,7 +632,7 @@ def test_apply_patch_schema_and_add_file_warn_on_syntax_after_applying(file_tool
 
     registry, _, _, _, workspace, *_ = file_tools
     description = next(entry for entry in get_tools() if entry.name == "apply_patch").schema["description"]
-    assert "(Add File included) is reported as SYNTAX_WARNING after it is applied, never refused" in description
+    assert "Python/JSON that does not parse, a new file's too, is written and reported, not refused" in description
     result = registry.execute("apply_patch", {"patch": "*** Add File: broken.py\n+def broken(:\n"})
     assert result.startswith("✅") and "SYNTAX_WARNING" in result and "the edit WAS applied" in result, result
     assert (workspace / "broken.py").read_text() == "def broken(:\n"

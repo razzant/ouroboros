@@ -615,8 +615,8 @@ def get_tools() -> List[ToolEntry]:
             "name": "read_file",
             "description": (
                 "Read a UTF-8 text file from a declared resource root. "
-                "The result header shows root:path and 'lines X\u2013Y of Z'; each displayed source line has a cat -n style number and tab. "
-                "Line numbers are display guides, not file content: exclude them when copying edit context."
+                "The result header shows root:path and 'lines X\u2013Y of Z'. Each line comes after its number and a tab, "
+                "which are not file text: an edit that copies them does not match."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -624,14 +624,13 @@ def get_tools() -> List[ToolEntry]:
                 "max_lines": {"type": "integer", "default": 2000, "description": "Default 2000."},
                 "start_line": {"type": "integer", "default": 1, "description": "1-indexed first line."},
                 "start_char": {"type": "integer", "default": 0,
-                               "description": "Source-character cursor: skip this many characters (Unicode code points) "
-                                              "of the selected source window before adding display line numbers. Use it "
-                                              "to advance WITHIN a single line longer than what one turn can hold; a "
-                                              "partial result view names the exact start_char of its omitted range."},
+                               "description": "Characters (Unicode code points) of the selected lines to skip, line numbers "
+                                              "not counted: the way on WITHIN a line longer than one turn can hold. A "
+                                              "partial view names the start_char of what it left out."},
                 "max_chars": {"type": "integer", "minimum": 1,
-                              "description": "Exact source-character budget for THIS view of the selected window, counted "
-                                             "after start_char; display line numbers are not counted. Choose the piece instead "
-                                             "of having the result cut from outside. Omit for the whole window."},
+                              "description": "How many characters to show after start_char, line numbers not counted. "
+                                             "Omitted: all the selected lines, and what one turn cannot hold of them is "
+                                             "cut from outside."},
                 "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
             }, "required": ["path"]},
@@ -654,10 +653,8 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("write_file", {
             "name": "write_file",
             "description": (
-                "Create, overwrite or append UTF-8 files using path+content or files=[...]. "
-                "Canonical output uses root=artifact_store, created lazily. "
-                "On repo roots an overwrite returns a diff to check. Before replacing a person's own bytes every file tool "
-                "keeps them, unless Git has them; the result names the copy."
+                "Create, overwrite or append UTF-8 files: path+content, or files=[...]. Before replacing a person's own "
+                "bytes every file tool keeps them, unless Git has them; the result names the copy."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -675,10 +672,9 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("edit_text", {
             "name": "edit_text",
             "description": (
-                "Replace exactly one occurrence of old_str with new_str in a file, "
-                "or pass edits=[{old_str,new_str,count?}, ...] for ordered atomic "
-                "replacements in that SAME file. Do not mix the forms. "
-                "For several files use edit_batch or apply_patch; editor calls run one after another in call order."
+                "Replace old_str, which must occur exactly once in the file, with new_str; or pass "
+                "edits=[{old_str,new_str,count?}, ...]: replacements in order in that SAME file, all or none. One form per "
+                "call. For several files: edit_batch or apply_patch. Editor calls run one after another in call order."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
