@@ -1184,9 +1184,9 @@ def _handle_model_wait_control(
     trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
     _loop()._finalize_forced_services(ctx, trace)
     ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
-    fallback = _loop()._last_assistant_text(ctx.messages) or (
-        "⚠️ The model wait ended on the task's stop or deadline; no further model call was made."
-    )
+    line = "⚠️ The model wait ended on the task's stop or deadline; no further model call was made."
+    fallback = (_loop().with_kept_answer(ctx, line) if _loop()._live_delivery_candidate(ctx) is not None else
+                _loop()._last_assistant_text(ctx.messages) or line)
     result = no_call_answer(ctx, trace, fallback, reason_code, source="model_wait_control",
                             retained_source="model_wait_retained_candidate")
     result[2].setdefault("forced_finalization", {}).update(

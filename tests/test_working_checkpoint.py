@@ -829,7 +829,7 @@ def test_an_elapsed_deadline_names_the_recovered_clarification_only_for_an_older
         assert text == "⚠️ The task stopped before it could revise its answer using your recovered clarification."
         assert usage["terminal_origin"] == "host_notice"
     else:
-        saved = "\n\nThe last complete answer, written before the latest work was done:\n\nThe chart title is blue."
+        saved = "\n\nThe last complete answer, written before the latest work was done:\n\n> The chart title is blue."
         assert text == "⚠️ Task reached its deadline; local finalization produced no answer." + saved * (answer == "revised")
 
 

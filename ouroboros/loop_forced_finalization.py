@@ -1332,8 +1332,10 @@ def _forced_final_answer(
     live_trace = getattr(ctx, "llm_trace", None)
     llm_trace = live_trace if isinstance(live_trace, dict) else {}
     _close_forced_intake(ctx)
-    if fallback_host_words is None:
-        fallback_text = _loop().with_kept_answer(ctx, fallback_text)
+
+    def told() -> str:  # what the ending says when its call gives nothing, as things stand at that moment
+        return _loop().with_kept_answer(ctx, fallback_text) if fallback_host_words is None else fallback_text
+
     reprice = False
     tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     if not _prompt_prepared:
@@ -1353,16 +1355,16 @@ def _forced_final_answer(
         reason_code == "finalization_grace" and getattr(tools_ctx, "_recovered_tool_draft", None)):
         ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
         return _loop()._forced_fallback_result(
-            ctx, llm_trace, fallback_text, reason_code,
+            ctx, llm_trace, told(), reason_code,
             source=f"{reason_code}_window_elapsed", host_words=fallback_host_words,
         )
     if TIMEOUT_REPEAT_KEY in ctx.accumulated_usage:  # owed or spent: no summary is bought for it
-        return _timeout_repeat_final(ctx, llm_trace, fallback_text, reason_code, provider_terminal)
+        return _timeout_repeat_final(ctx, llm_trace, told(), reason_code, provider_terminal)
     if (legacy_resume_send(ctx.accumulated_usage, ctx.round_idx) is not None
             or legacy_transport_round(ctx.accumulated_usage) is not None):
         ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
         return _loop()._forced_fallback_result(
-            ctx, llm_trace, fallback_text, reason_code, source="legacy_resume_no_recap",
+            ctx, llm_trace, told(), reason_code, source="legacy_resume_no_recap",
             provider_terminal=provider_terminal, host_words=fallback_host_words)
     from ouroboros.loop_output_exhaustion import no_recap, finish
     if no_recap(ctx.accumulated_usage):
@@ -1437,7 +1439,7 @@ def _forced_final_answer(
             # wrap-up neither reopens it nor buys a retry for a late owner directive.
             ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code,
                 forced_authority_unavailable={"kind": error.kind, "cause": error.cause, "detail": str(error)})
-            return _loop()._forced_fallback_result(ctx, llm_trace, fallback_text, reason_code,
+            return _loop()._forced_fallback_result(ctx, llm_trace, told(), reason_code,
                 source="forced_authority_unavailable", provider_terminal=provider_terminal,
                 host_words=fallback_host_words)
         except ForcedCandidateUnaffordable:
@@ -1445,14 +1447,14 @@ def _forced_final_answer(
                 "checkpoint_kind": "forced_candidate_unaffordable", "reason_code": reason_code})
             ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
             return _loop()._forced_fallback_result(
-                ctx, llm_trace, fallback_text, reason_code, source="budget_wrapup_unaffordable",
+                ctx, llm_trace, told(), reason_code, source="budget_wrapup_unaffordable",
                 provider_terminal=provider_terminal, host_words=fallback_host_words)
         except Exception:
             log.warning("Failed to get final response after %s", reason_code, exc_info=True)
             extracted = ""
             response_meta = {}
         if TIMEOUT_REPEAT_KEY in ctx.accumulated_usage:  # this call's own timeout repeat did not answer either
-            return _timeout_repeat_final(ctx, llm_trace, fallback_text, reason_code, provider_terminal)
+            return _timeout_repeat_final(ctx, llm_trace, told(), reason_code, provider_terminal)
         ctx.accumulated_usage["execution_status"] = "failed"
         ctx.accumulated_usage["reason_code"] = reason_code
         late = _loop()._drain_forced_owner_directives(ctx, llm_trace)
@@ -1522,7 +1524,7 @@ def _forced_final_answer(
         tools_ctx._forced_work_replies_pending = None
     if not stop_now and preamble and not stale_selection:
         return _loop()._forced_fallback_result(
-            ctx, llm_trace, extracted or fallback_text, reason_code,
+            ctx, llm_trace, extracted or told(), reason_code,
             source="forced_model_incomplete", candidate_reason=control_degraded, fresh=bool(extracted),
             provider_terminal=provider_terminal, host_words=None if extracted else fallback_host_words)
     if keep_reply and not retained and tools_ctx is not None:  # fresh words: they answer what their own call carried
@@ -1591,5 +1593,5 @@ def _forced_final_answer(
             notice = _loop()._provider_terminal_fallback_text(ctx.accumulated_usage, round_idx=ctx.round_idx,
                 is_context_overflow=False, is_transport_wait=False, waited_sec=0.0, is_deadline_exhausted=False)
     return _loop()._forced_fallback_result(
-        ctx, llm_trace, fallback_text, reason_code, source=source, provider_terminal=provider_terminal,
+        ctx, llm_trace, told(), reason_code, source=source, provider_terminal=provider_terminal,
         host_words=fallback_host_words, provider_notice=notice)

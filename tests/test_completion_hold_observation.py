@@ -465,7 +465,7 @@ def test_a_stop_pressed_beside_new_words_still_ends_the_work_whichever_drain_rea
     assert len(turn.calls) == 2
     if unanswered and words == "mine":  # the host's own line, over the answer it could not have renewed
         assert text.startswith("⚠️ The owner requested finalize-then-stop; no final answer could be produced")
-        assert text.endswith("\n\nThe last complete answer, written before the newest words arrived:\n\nBefore the words.")
+        assert text.endswith("\n\nThe last complete answer, written before the newest words arrived:\n\n> Before the words.")
     else:
         assert text == ("Before the words." if unanswered else "After the words.")
         assert ("UNREAD WORDS" in str(usage.get("terminal_host_notice"))) is unanswered

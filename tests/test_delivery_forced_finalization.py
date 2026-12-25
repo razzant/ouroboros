@@ -1366,12 +1366,13 @@ def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_wor
     speaks in that row of the room, so the newer words stay unanswered; a silent answer stays unspoken."""
     from ouroboros import loop_round_limits
     from ouroboros.loop_messages import owner_source_sha256
-    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION, selected_final_answer
     from ouroboros.task_finalization import prepare_terminal_send_event
 
     loop, registry, ctx, trace = _forced_test_context(tmp_path, incoming=queue.Queue())
     registry._ctx._owner_directives = [{"source": "initial_user", "content": "Write the report."}]
-    kept = loop._replace_delivery_candidate(registry, ctx, trace, "The complete report.", control="candidate")
+    report = "The complete report.\n\nFINAL ANSWER: 42"
+    kept = loop._replace_delivery_candidate(registry, ctx, trace, report, control="candidate")
     registry._ctx._acceptance_ack_source_sha256 = kept.owner_source_sha256 = owner_source_sha256(registry._ctx)
     if rail == "tools":  # work after the answer, no new words
         trace["tool_calls"].append({"tool": "write_file", "args": {"path": "a.md"}, "result": "ok", "is_error": False})
@@ -1390,13 +1391,32 @@ def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_wor
     since = "the latest work was done" if rail == "tools" else "the newest words arrived"
     text, usage, _trace = end()
     line, _, saved = text.partition("\n\nThe last complete answer, written before ")
-    assert line and "report" not in line and saved == f"{since}:\n\nThe complete report."
+    assert line and "report" not in line and saved == f"{since}:\n\n> The complete report.\n> \n> FINAL ANSWER: 42"
     assert usage["terminal_origin"] == "host_notice"
+    assert selected_final_answer(text, {"tool_calls": []}) == "", "an older line is no answer to what came after it"
     seen = prepare_terminal_send_event(tmp_path, {"id": "parent1", "chat_id": 1}, text, usage, {"text": text}, presence=False)
     assert (seen["role"], seen["text"]) == ("system", text)
     registry._ctx._delivery_candidate = kept
     kept.quiet = True
     assert "report" not in end()[0]
+
+
+def test_words_that_land_during_a_last_call_that_gives_nothing_are_named_in_its_ending(tmp_path, monkeypatch):
+    """The kept answer was current when the last call began. My human wrote while it ran, the one repeat gave nothing
+    either: the ending says what the answer was written before as things stand then, not as they stood at the start."""
+    loop, registry, ctx, trace = _forced_test_context(tmp_path, incoming=queue.Queue())
+    loop._replace_delivery_candidate(registry, ctx, trace, "The complete report.", control="candidate")
+    calls = []
+
+    def nothing(*_args, **_kwargs):
+        calls.append(ctx.incoming_messages.put("Leave the prices out.") if not calls else None)
+        return None, 0.0
+
+    monkeypatch.setattr(loop, "call_llm_with_retry", nothing)
+    text, _usage, _trace = loop._forced_final_answer(ctx, prompt="finalize", fallback_text="⚠️ The limit was reached.",
+                                                     reason_code="round_limit")
+    assert len(calls) == 2 and text == ("⚠️ The limit was reached.\n\nThe last complete answer, written before the newest "
+                                        "words arrived:\n\n> The complete report.")
 
 
 @pytest.mark.parametrize("met", ["row_and_new_evidence", "stop_now_and_no_money"])

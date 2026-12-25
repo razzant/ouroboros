@@ -307,8 +307,8 @@ def hold_selection_for_context(tools: Any, ctx: Any, *, origin: str, words: tupl
                                   + (f" It is kept as answer_sha256={kept}." if kept and not arm else ""), slot=tools._ctx)
     if arm:
         _arm_delivery_control(tools, ctx, ctx.llm_trace, control="owner_revision_required" if words else "awaiting_control")
-    elif candidate is not None:  # no selection was asked for: a second restart asks for none either
-        candidate.finalization_control = "candidate"
+    elif candidate is not None:  # no selection was asked for, and a second restart asks for none either
+        candidate.finalization_control = "owner_revision_required" if words else "candidate"
     observe_completion_hold(tools, ctx, origin, *(words or ("agent_note",)))
 
 
