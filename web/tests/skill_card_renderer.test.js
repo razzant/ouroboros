@@ -695,6 +695,10 @@ test('access the host says stops nothing stays a voluntary grant: Connect tools 
     assert.match(traysOf(html), /LATER_KEY is saved in Settings but not granted to this skill\./);
     assert.notDeepEqual((chipOf(html) || []).slice(2), ['Needs access']);
     assert.equal(installedSkillModel(pending).needs, false);
+    // A setting whose name does not say that keys sit inside it says so where the grant is asked.
+    const servers = traysOf(renderInstalledSkillCard(skill({ ...pending, grants: { ...pending.grants, missing_keys: ['MCP_SERVERS'], pending_keys: ['MCP_SERVERS'] } })));
+    assert.match(servers, /Wants to use your MCP servers and any tokens or sign-in headers saved with them \(MCP_SERVERS\)\./);
+    assert.match(servers, /data-skill-action="grant" data-keys="MCP_SERVERS"/);
     const blocked = renderInstalledSkillCard(skill({ ...pending, grants: { ...pending.grants, blocked: true, pending_keys: [] } }));
     assert.doesNotMatch(blocked, /connect_tools|saved in Settings/);
     assert.deepEqual(chipOf(blocked).slice(1), ['warn', 'Needs access']);

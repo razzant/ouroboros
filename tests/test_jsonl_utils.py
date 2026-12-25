@@ -436,3 +436,56 @@ def test_record_integrity_closes_its_handle_when_the_first_size_read_fails(tmp_p
         assert handle.closed
     assert not outcome.get("write_attempted")
     assert target.read_bytes() == b""
+
+
+def _refuse_to_read(monkeypatch, path):
+    """The bytes are on disk; opening them fails, as under a scanner's lock, a lost permission or an I/O error."""
+    real = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError(errno.EIO, "injected"))
+                        if self == path else real(self, *a, **k))
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_a_store_that_could_not_be_read_is_never_written_over(tmp_path, monkeypatch, strict):
+    """Not read is not empty, for a record that starts anew too: the next write would keep only its own entry."""
+    path = tmp_path / "store.json"
+    path.write_text('{"earlier": 1}', encoding="utf-8")
+    with monkeypatch.context() as patch:
+        _refuse_to_read(patch, path)
+        with pytest.raises(OSError, match="injected") as refused:
+            utils.update_json_locked(path, lambda _current: pytest.fail("the mutator saw an imagined empty store"),
+                                     strict_existing_dict=strict)
+    assert not isinstance(refused.value, ValueError), "a passing failure is not damage, and the next try may read"
+    assert utils.update_json_locked(path, lambda current: {**current, "next": 2}) == {"earlier": 1, "next": 2}
+
+
+@pytest.mark.parametrize("damaged", [b'{"earlier": 1', b"[1, 2]", b"null", b"\xff\xfe", b"", b"\0" * 512])  # the last two: a power loss
+def test_a_damaged_store_starts_anew_only_where_its_caller_says_so(tmp_path, damaged):
+    path = tmp_path / "store.json"
+    path.write_bytes(damaged)
+    for handler in (OSError, ValueError):  # a caller's handler for a refused file and one for a damaged file both meet it
+        with pytest.raises(handler, match="store.json"):
+            utils.update_json_locked(path, lambda current: {**current, "next": 2})
+    assert path.read_bytes() == damaged
+    assert utils.update_json_locked(path, lambda current: {**current, "next": 2}, strict_existing_dict=False) == {"next": 2}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="making a link needs a privilege there")
+def test_a_link_whose_volume_is_away_is_no_new_store(tmp_path):
+    """The store was moved to a volume that is not mounted: written anew, the link itself would be replaced."""
+    path = tmp_path / "store.json"
+    path.symlink_to(tmp_path / "away" / "store.json")
+    with pytest.raises(OSError):
+        utils.update_json_locked(path, lambda current: {**current, "next": 2}, strict_existing_dict=False)
+    assert path.is_symlink() and utils.read_json_dict(path) is None
+    (tmp_path / "away").mkdir()
+    (tmp_path / "away" / "store.json").write_text('{"earlier": 1}', encoding="utf-8")
+    assert utils.read_json_strict(path) == {"earlier": 1}
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_an_absent_store_is_new_for_every_caller(tmp_path, strict):
+    path = tmp_path / "store.json"
+    assert utils.read_json_strict(path) is None
+    assert utils.update_json_locked(path, lambda current: {**current, "first": 1}, strict_existing_dict=strict,
+                                    reject_existing_empty_dict=True) == {"first": 1}

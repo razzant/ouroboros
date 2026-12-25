@@ -1,0 +1,249 @@
+"""What a stopped task had changed is saved before its card says "stopped", whichever door the Stop came through (F6).
+
+A running task's Stop and the host's own closure looked at the folder; a Stop of a parked task, of a task whose worker
+was gone, and the queue's own drop before assignment did not, and the edits were in no result. Real queue, real cancel
+intents and a real Git folder; no capture is mocked except the one made to fail.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from ouroboros import cancel_intents as ci
+from ouroboros.headless import task_artifacts_dir
+from ouroboros.task_results import load_task_result, write_task_result
+from tests._budget_pause_exact_helpers import _parked
+from tests.test_ended_work_helpers import _helper_repository, env as _env
+
+env = _env  # the fixture by its own name: an import that reappears as a parameter is a redefinition to the linter
+TASK = "solo"
+
+
+def _folder(tmp_path_factory):
+    """A task's own folder with one edit nobody handed in, and what its rows say of it."""
+    workspace = _helper_repository(tmp_path_factory)
+    base = subprocess.run(["git", "-C", str(workspace), "rev-parse", "HEAD"], check=True, capture_output=True,
+                          text=True).stdout.strip()
+    (workspace / "note.txt").write_text("base\nsaved by the task\n", encoding="utf-8")
+    return {"workspace_root": str(workspace), "workspace_mode": "external", "metadata": {
+        "workspace_root": str(workspace), "workspace_mode": "external", "workspace_preflight": {"git": {"head": base}}}}
+
+
+def _stop(env, scope="single", **fields):
+    ci.request_cancel(env.root, TASK, **{"source": "http_single", "requested_by": "owner", **fields},
+                      **({"scope": ci.SCOPE_CASCADE} if scope == "tree" else {}))
+
+
+def _patch(env):
+    return "".join(path.read_text(encoding="utf-8") for path in task_artifacts_dir(env.root, TASK).rglob("*.patch"))
+
+
+@pytest.mark.parametrize("door", ["stop", "tree", "assignment_pass"])
+def test_a_parked_tasks_stop_saves_its_edits_first(env, tmp_path_factory, door):
+    fields = _folder(tmp_path_factory)
+    row, _pause = _parked(env.root, env.monkeypatch, task_id=TASK,
+                          extra={**fields, "chat_id": 7, "admitted_dispatch": "possible"})
+    write_task_result(env.root, TASK, "scheduled", root_task_id=TASK, chat_id=7, **fields)
+    _stop(env, door)
+    if door == "assignment_pass":  # a parent's Stop is written first and wakes its custody later: the tick is earlier
+        from supervisor.worker_assignment import _candidate_ineligible
+
+        row.pop("_budget_pause")  # a continuation about to run, not a row a hold keeps out of the choice anyway
+        with env.q._queue_lock:
+            assert env.workers._drop_cancelled_pending() is True
+        assert [task["id"] for task in env.workers.PENDING] == [TASK] and ci.active_intent(env.root, TASK)
+        assert _candidate_ineligible(env.q, row, 5.0, set()) is True
+    env.q.drive_cancel_intent_scope(TASK)
+    ended = load_task_result(env.root, TASK)
+    assert (ended["status"], ended["artifact_status"]) == ("cancelled", "ready_with_changes"), ended
+    assert "saved by the task" in _patch(env)
+    assert not env.workers.PENDING and not ci.active_intent(env.root, TASK)
+    assert ended["artifact_attribution"] == "shared_unproven"  # whose edits they are stays unproven, and said so
+
+
+def test_a_task_that_never_ran_stops_at_once_and_shows_nobodys_edits_as_its_own(env, tmp_path_factory, monkeypatch):
+    import ouroboros.headless as headless
+    from ouroboros.task_store import delete_document
+
+    monkeypatch.setattr(headless, "finalize_task_artifacts", lambda *_a, **_k: pytest.fail("nothing ran here"))
+    fields = _folder(tmp_path_factory)
+    row = {"id": TASK, "type": "task", "chat_id": 7, "root_task_id": TASK, "_attempt": 1, "admitted_dispatch": "none", **fields}
+    for door in ("stop", "assignment_pass", "no_queue_row"):
+        write_task_result(env.root, TASK, "scheduled", root_task_id=TASK, chat_id=7, **fields)
+        env.workers.PENDING[:] = [] if door == "no_queue_row" else [dict(row)]
+        _stop(env)
+        if door == "assignment_pass":
+            with env.q._queue_lock:
+                env.workers._drop_cancelled_pending()
+        else:
+            env.q.drive_cancel_intent_scope(TASK)
+        ended = load_task_result(env.root, TASK)
+        assert ended["status"] == "cancelled" and ended.get("artifact_status") in (None, "", "missing"), (door, ended)
+        assert not env.workers.PENDING and not ci.active_intent(env.root, TASK)
+        delete_document(env.root, TASK)
+
+
+@pytest.mark.parametrize("fields,lead", [({"source": "snapshot_restore", "reason": "server_shutdown"}, ""), ({}, ""), ({}, "lead")],
+                         ids=["the-restart-closes-it", "my-human-stops-it", "a-helper"])
+def test_a_running_task_whose_worker_is_gone_keeps_its_edits_and_its_last_text(env, tmp_path_factory, fields, lead):
+    from ouroboros.observability import persist_call, preserved_salvage_path
+
+    folder = _folder(tmp_path_factory)
+    if lead:
+        write_task_result(env.root, lead, "running", root_task_id=lead, chat_id=7)
+    write_task_result(env.root, TASK, "running", root_task_id=lead or TASK, chat_id=7, started_at="2026-12-24T10:00:00+00:00",
+                      task_attempt=1, **({"parent_task_id": lead, "delegation_role": "subagent"} if lead else {}), **folder)
+    persist_call(env.root, task_id=TASK, call_id="llm_1_response", call_type="llm_response",
+                 payload={"message": {"content": "Half of the page is written."}})
+    _stop(env, **fields)
+    env.q.drive_cancel_intent_scope(TASK)
+    ended = load_task_result(env.root, TASK)
+    assert (ended["status"], ended["artifact_status"]) == ("cancelled", "ready_with_changes"), ended
+    assert "saved by the task" in _patch(env)
+    # A helper's draft goes to nobody's chat: its parent reads it on this row or not at all.
+    assert "Half of the page is written." in ended["result"] and preserved_salvage_path(env.root, TASK)
+
+
+@pytest.mark.parametrize("place", ["parked", "worker_gone"])
+def test_a_stop_lands_when_the_look_fails_and_says_the_files_failed(env, tmp_path_factory, monkeypatch, place):
+    import ouroboros.headless as headless
+
+    def broken(*_args, **_kwargs):
+        raise OSError("fixture: the disk is full")
+
+    monkeypatch.setattr(headless, "finalize_task_artifacts", broken)
+    fields = _folder(tmp_path_factory)
+    if place == "parked":
+        _parked(env.root, env.monkeypatch, task_id=TASK, extra={**fields, "chat_id": 7, "admitted_dispatch": "possible"})
+    write_task_result(env.root, TASK, "scheduled" if place == "parked" else "running", root_task_id=TASK, chat_id=7, **fields)
+    _stop(env)
+    env.q.drive_cancel_intent_scope(TASK)
+    ended = load_task_result(env.root, TASK)
+    assert (ended["status"], ended["artifact_status"]) == ("cancelled", "failed"), ended
+    assert "could not be saved when it was stopped" in ended["artifact_error"] and not ci.active_intent(env.root, TASK)
+
+
+def test_a_restore_that_refuses_a_task_that_ran_keeps_its_edits_and_its_last_text(env, tmp_path_factory):
+    """The queue's restore ends a child of a root that entered acceptance review by itself, with no Stop."""
+    from ouroboros.observability import persist_call
+    from supervisor.ended_work_helpers import cancelled_after_look
+
+    fields = _folder(tmp_path_factory)
+    write_task_result(env.root, TASK, "scheduled", root_task_id=TASK, chat_id=7, **fields)
+    row = {"id": TASK, "chat_id": 7, "admitted_dispatch": "possible", **fields}
+    persist_call(env.root, task_id=TASK, call_id="llm_1_response", call_type="llm_response",
+                 payload={"message": {"content": "Half of the page is written."}})
+    write_task_result(env.root, TASK, "cancelled", **cancelled_after_look(env.q, row, TASK, result="Not restored."))
+    ended = load_task_result(env.root, TASK)
+    assert ended["result"].startswith("Not restored.") and "Half of the page is written." in ended["result"]
+    assert ended["artifact_status"] == "ready_with_changes"
+    assert "saved by the task" in _patch(env)
+
+
+def test_a_shared_folder_is_not_read_while_a_session_of_the_task_still_writes_there(env, tmp_path_factory, monkeypatch):
+    """The session did not end in time: half of an edit under "ready" is worse than the reason and the folder itself."""
+    from ouroboros import claudexor_daemon, delegate_custody as custody, delegate_directory
+    from supervisor import ended_work_helpers
+    from tests._delegated_transport_shared import _LiveRunStub
+
+    fields = _folder(tmp_path_factory)
+    where = fields["workspace_root"]
+    write_task_result(env.root, TASK, "scheduled", root_task_id=TASK, chat_id=7, **fields)
+    assert custody.record_started(env.root, custody.RunCustody(
+        run_id="its-session", task_id=TASK, route_id="r", invocation_id="start", root_task_id=TASK,
+        execution_root=where, target_root=where, resource_ref=delegate_directory.in_place_ref()))
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: _LiveRunStub("its-session"))
+    monkeypatch.setattr(ended_work_helpers, "_SESSION_END_POLLS", (0.0, 0.0))
+    _parked(env.root, env.monkeypatch, task_id=TASK, extra={**fields, "chat_id": 7, "admitted_dispatch": "possible"})
+    _stop(env)
+    env.q.drive_cancel_intent_scope(TASK)
+    ended = load_task_result(env.root, TASK)
+    assert (ended["status"], ended["artifact_status"]) == ("cancelled", "missing") and not _patch(env), ended
+    assert "still in the folder" in ended["artifact_error"]
+
+
+@pytest.mark.parametrize("claim,done,expected", [
+    ({"request_id": "ci_1"}, (), ["helper", "lead", "(their sessions)", "deeper", "parked"]),
+    (None, ("lead",), ["helper", "deeper", "parked"])], ids=["stop", "wrap-up"])
+def test_a_stop_of_the_whole_work_ends_what_runs_before_it_looks_at_what_is_parked(env, monkeypatch, claim, done, expected):
+    """A folder can take half a minute to save; the running root, and the sessions of those parked, would go on working
+    and spending meanwhile. A Wrap up lets the root finish: its own sessions go on, and only its helpers are stopped."""
+    from supervisor import task_lifecycle
+
+    def row(task_id, parent="", depth=0):
+        return {"id": task_id, "type": "task", "chat_id": 7, "root_task_id": "lead", "parent_task_id": parent, "depth": depth}
+
+    env.workers.PENDING[:] = [row("parked", "lead", 1), row("deeper", "parked", 2)]
+    env.workers.RUNNING.update({"lead": {"task": row("lead")}, "helper": {"task": row("helper", "lead", 1)}})
+    order = []
+    monkeypatch.setattr(env.q, "cancel_task_custody", lambda task_id, **_k: order.append(task_id) or env.q.CANCEL_CANCELLED)
+    monkeypatch.setattr(task_lifecycle, "_stop_open_tree_runs", lambda *_a: order.append("(their sessions)"))
+    task_lifecycle._cancel_subtree_sweep(env.q, "lead", already=set(done), cascade_claim=claim)
+    assert order == expected
+
+
+@pytest.mark.parametrize("own_stop", [False, True], ids=["with-the-tree", "stopped-itself-a-moment-before"])
+def test_a_second_pass_waits_for_a_helper_that_is_still_being_saved(env, tmp_path_factory, monkeypatch, own_stop):
+    """The running root ends first. The watchdog then saw nobody alive and told the tree's one summary, for good, with the
+    helper "running" and unsaved, while its folder was still being read."""
+    from supervisor import ended_work_helpers, task_lifecycle, task_reaper
+    from supervisor.cancel_publication import CascadeObservation
+
+    lead = {"id": "lead", "type": "task", "chat_id": 7, "root_task_id": "lead", "admitted_dispatch": "possible"}
+    helper = {**lead, "id": TASK, "parent_task_id": "lead", "delegation_role": "subagent", "depth": 1, **_folder(tmp_path_factory)}
+    for row in (lead, helper):
+        write_task_result(env.root, row["id"], "running", task_attempt=1, **{key: row[key] for key in row if key != "id"})
+    dead = SimpleNamespace(pid=None, is_alive=lambda: False, join=lambda **_k: None)
+    monkeypatch.setattr(task_reaper, "_respawn_after_reap", lambda *_a, **_k: env.workers.WORKERS.clear())
+    env.workers.WORKERS[1] = env.workers.Worker(1, dead, None, busy_task_id="lead")
+    env.workers.RUNNING["lead"] = {"worker_id": 1, "task": lead}
+    env.workers.PENDING.append(helper)
+    save, passes = ended_work_helpers.save_before_stop, []
+
+    def interrupted(q, task, task_id, **kwargs):
+        if task_id == TASK:
+            passes.append(task_lifecycle.sweep_cancel_intents(now=time.time() + 60))
+            pressed_again = CascadeObservation()
+            assert env.q.drive_cancel_intent_scope("lead", observation=pressed_again) == env.q.CANCEL_FAILED
+            assert pressed_again.episode  # a named wait, never "the stop did nothing" in Logs
+            assert ci.active_intent(env.root, "lead") and "cancel_receipt" not in load_task_result(env.root, "lead")
+        return save(q, task, task_id, **kwargs)
+
+    monkeypatch.setattr(ended_work_helpers, "save_before_stop", interrupted)
+    if own_stop:
+        _stop(env)
+    ci.request_cancel(env.root, "lead", scope=ci.SCOPE_CASCADE, source="http_cascade", requested_by="owner")
+    assert env.q.cancel_task_by_id("lead") is True and passes == [{"lead": env.q.CANCEL_FAILED}]
+    told = load_task_result(env.root, "lead")["cancel_receipt"]["children"]
+    assert [(child["task_id"], child["outcome"]) for child in told] == [(TASK, "cancelled")]
+    assert "saved by the task" in _patch(env) and not ci.active_intents(env.root)
+
+
+def test_a_helper_another_pass_is_saving_is_a_named_wait(env, monkeypatch):
+    """A Stop of two sleeping helpers takes longer than the watchdog waits, and its pass takes the second one. The press
+    that was refused there wrote "the stop did nothing" in Logs, while both were being stopped."""
+    from supervisor.cancel_publication import CascadeObservation
+
+    lead = {"id": "lead", "type": "task", "chat_id": 7, "root_task_id": "lead", "admitted_dispatch": "none", "_attempt": 1}
+    helper = {**lead, "id": TASK, "parent_task_id": "lead", "delegation_role": "subagent", "depth": 1}
+    for row in (lead, helper):
+        write_task_result(env.root, row["id"], "scheduled", **{key: row[key] for key in row if key not in ("id", "_attempt")})
+    env.workers.PENDING[:] = [lead, helper]
+    ci.request_cancel(env.root, "lead", scope=ci.SCOPE_CASCADE, source="http_cascade", requested_by="owner")
+    ci.request_cancel(env.root, TASK, source="cascade_descendant", requested_by="lead")
+    assert not ci.claim_intent(env.root, TASK, owner="the watchdog's pass").get("claim_refused")
+    custody = env.q.cancel_task_custody
+
+    def refused(task_id, **kwargs):
+        if task_id != TASK:
+            return custody(task_id, **kwargs)
+        env.workers.PENDING[:] = [row for row in env.workers.PENDING if row["id"] != TASK]  # taken out to be saved
+        return env.q.CANCEL_FAILED
+
+    monkeypatch.setattr(env.q, "cancel_task_custody", refused)
+    press = CascadeObservation()
+    assert env.q.drive_cancel_intent_scope("lead", observation=press) == env.q.CANCEL_FAILED and press.episode

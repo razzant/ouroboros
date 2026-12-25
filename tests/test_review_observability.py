@@ -653,13 +653,13 @@ def test_two_responded_plus_one_parse_failure_meets_quorum(tmp_path):
     # DEGRADED must be recorded because 1 actor failed
     assert ctx._review_degraded_reasons, "parse_failure with quorum met must still record DEGRADED"
     # parse_failure must NOT be in critical_fails — it should only be an advisory note
-    parse_fail_in_critical = any("parse" in f.lower() or "Could not parse" in f for f in critical_fails)
+    parse_fail_in_critical = any("no verdict could be read" in f for f in critical_fails)
     assert not parse_fail_in_critical, (
         f"parse_failure must not appear in critical_fails when quorum is met. "
         f"critical_fails={critical_fails}"
     )
     # parse_failure must appear as an advisory warning
-    parse_fail_in_advisory = any("parse_failure" in w or "Could not parse" in w for w in advisory_warns)
+    parse_fail_in_advisory = any("no verdict could be read" in w for w in advisory_warns)
     assert parse_fail_in_advisory, (
         f"parse_failure must produce an advisory warning. advisory_warns={advisory_warns}"
     )

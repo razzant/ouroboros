@@ -33,10 +33,10 @@ from ouroboros.chat_uploads import answer_evidence
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
 from ouroboros.dialogue_provenance import presence_metadata_binding, row_provenance
 from ouroboros.owner_relay import KIND_RELAY, owner_row_source, owner_text, quotable_owner_row
+from ouroboros.owner_source import recognized_speech, speech_label
 from ouroboros.project_dialogue import owner_message_entry, owner_message_ref_is_valid
 from ouroboros.quiz_input_facts import (
-    bound_late_answer, is_late_answer_row, late_answer_message_id, late_answer_owner_text, late_answer_ref,
-    proven_publication,
+    bound_late_answer, is_late_answer_row, late_answer_message_id, late_answer_owner_text, late_answer_ref, proven_publication,
 )
 from ouroboros.room_membership import binding_origin_allowed
 from ouroboros.secret_masking import configured_secret_values, redact_known_values
@@ -140,15 +140,14 @@ def _opening_words(row: dict, living: dict) -> str:
 
 def _dialogue_text(row: dict, root: Path) -> str:
     """Only authored chat words of a visible row. Card terms, outcomes and displayed labels use the decisions scope."""
-    if (_is_decision(row) or is_card_input_row(row)
+    revised = recognized_speech(row) == "call_transcript_revision"
+    if not revised and (_is_decision(row) or is_card_input_row(row)
             or any(row.get(key) for key in ("is_progress", "relay", "text_placeholder", "host_fact"))):
         return ""
-    if row.get("direction") == "in" and quotable_owner_row(row, root):
+    if revised or row.get("direction") == "in" and quotable_owner_row(row, root):
         return owner_text(row)
-    if row.get("direction") == "out" and row.get("role") != "system" and not row.get("system_type"):
-        if row.get("type") not in {"task_summary", "relay_entry", "presence_delivery"}:
-            return excerpt_source_text(row)
-    return ""
+    mine = row.get("direction") == "out" and row.get("role") != "system" and not row.get("system_type")
+    return excerpt_source_text(row) if mine and row.get("type") not in {"task_summary", "relay_entry", "presence_delivery"} else ""
 
 
 def _opening(root: Path, ref: dict) -> dialogue_store.Row | None:
@@ -372,7 +371,7 @@ class _WorkSources:
                 "truncated": len(text) > _OPENING_CHARS}
 
     def _row(self, row: dict, text: str, seq: int | None = None, *, chars: int = _INLINE_CHARS, author: str = "") -> dict:
-        author = "Owner" if quotable_owner_row(row, self.root) else author or _author(self.root, row, seq)
+        author = speech_label(row) or ("Owner" if quotable_owner_row(row, self.root) else author or _author(self.root, row, seq))
         ts = _text(row.get("ts"))
         # This is a property of the admitted row; it exposes nothing about the target.
         has_reply = bool(_text(_mapping(row.get("reply_to")).get("address")))
@@ -893,7 +892,7 @@ class _WorkSources:
                  for entry in children.get(key, ()) if entry["ref"]]
         refs += [entry["summary_ref"] for entry in children["memory"] if "summary_ref" in entry]
         children, gaps = deepcopy(children), deepcopy(self.request["gaps"])
-        self._add("work", lambda: self._source("work", text, author="Owner" if origin else "", ts=ts,
+        self._add("work", lambda: self._source("work", text, author=(speech_label(origin.row) or "Owner") if origin else "", ts=ts,
                                                refs=dict.fromkeys(refs), sources=children, gaps=gaps))
 
 

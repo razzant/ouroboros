@@ -263,7 +263,7 @@ def test_a_name_added_again_for_another_view_does_not_inherit_the_installs_of_th
     installer.install_item(drive, "team/alpha", rows=rows)
     record = read_install_record(drive, "alpha")
     # The owner removes Team and adds the name again for the next branch: the same id now reads another view.
-    rows, again = sources.with_added_source(sources.without_source(rows, "team"), kind="git", url=remote.url,
+    rows, again = sources.with_added_source([], kind="git", url=remote.url,
                                             name="Team", trust="trusted", revision="next")
     assert again["id"] == "team" and not catalog.refresh_source(drive, again).get("error")
     offered = _item(drive, rows, "team/alpha")
@@ -356,6 +356,47 @@ def test_a_connected_folder_loads_its_standard_folder_and_keeps_the_first_name(d
     # skill, another connected folder) is the ordinary collision of any two locations: neither copy is preferred.
     write_skill(drive / "skills" / "ouroboroshub", "beta", "2.0.0")
     assert loader.skill_identity_collision_names(drive) == {"beta"}
+
+
+@pytest.mark.skipif(sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="POSIX folder permissions; root reads any folder")
+def test_an_unreadable_folder_is_a_named_problem_and_costs_no_other_skill_or_source(drive, tmp_path, monkeypatch):
+    """A folder the server may not read, at each level the walk reads, behind a link, or above a whole connected folder:
+    its readable neighbours stay offered and installed, the other sources stay, and the folder is named instead of
+    reading as empty."""
+    from ouroboros import server_maintenance, skill_loader as loader
+
+    monkeypatch.setattr(server_maintenance, "DATA_DIR", drive)
+    folder, other, vault = tmp_path / "project", tmp_path / "other", tmp_path / "vault"
+    write_skill(folder, "alpha", "1.0.0")
+    write_skill(folder / "pack", "beta", "1.0.0")
+    write_skill(other, "gamma", "1.0.0")
+    write_skill(vault / "inside", "delta", "1.0.0")
+    (folder / "link").symlink_to(vault / "inside")
+    (folder / "round").symlink_to(folder / "round")  # leads nowhere: nothing is there, so nothing is said of it
+    rows, row = sources.with_added_source([], kind="local", path=str(folder), name="Project", trust="review")
+    rows, _other = sources.with_added_source(rows, kind="local", path=str(other), name="Other", trust="review")
+    rows, behind = sources.with_added_source(rows, kind="local", path=str(vault / "inside"), name="Behind", trust="review")
+    monkeypatch.setenv(sources.SOURCES_SETTING, json.dumps(rows))
+    closed = [folder / "private", folder / "pack" / "closed", folder / ".agents" / "skills" / "shut", vault]
+    for path in closed:
+        path.mkdir(parents=True, exist_ok=True)
+        path.chmod(0)
+    try:
+        view = catalog.catalog_view(drive, rows=rows)
+        assert {i["name"]: i["installed"]["state"] for i in view["items"]} == dict.fromkeys(("alpha", "beta", "gamma"), "installed")
+        assert sorted(skill.name for skill in loader.discover_skills(drive)) == ["alpha", "beta", "gamma"]
+        assert server_maintenance._installed_skill_names() is None, "not known, so no companion counts as orphaned"
+        problems = {s["id"]: [p.split(" (")[0] for p in s.get("problems", [])] for s in view["sources"]}
+        assert sorted(problems.pop(row["id"])) == [
+            ".agents/skills/shut: could not be read", "link: could not be read", "pack/closed: could not be read",
+            "private: could not be read"]
+        assert problems.pop(behind["id"]) == ["this folder: could not be read"]
+        assert not any(problems.values())
+    finally:
+        for path in closed:
+            path.chmod(0o755)
+    assert server_maintenance._installed_skill_names() == {"alpha", "beta", "gamma", "delta"}
 
 
 @pytest.mark.skipif(sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,

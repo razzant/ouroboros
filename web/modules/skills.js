@@ -16,7 +16,7 @@ import {
     observePurposeFolds, paintPageModuleCases, patchInstalledSkillEnrichment, renderInstalledSkillCard, skillReviewRequestKey,
     paintRequirementNotice, revealPublishReason,
 } from './skill_card_renderer.js';
-import { createSkillBrowse, installedHere, offeredUpdate } from './skill_browse.js';
+import { authorUnknown, createSkillBrowse, installedHere, offeredUpdate } from './skill_browse.js';
 import { createSkillSources, unconfirmedHubRows } from './skill_sources_view.js';
 import { openSkillDetailSheet } from './skill_detail_sheet.js';
 import { readSignInStatus, SIGN_IN_STATUS_EVENT } from './skill_sign_in.js';
@@ -446,7 +446,7 @@ export function initSkills(ctx = {}) {
 
     // ---- shared reads (Browse and Sources reuse them) -------------------------------------------
     const cache = { sources: null, sourcesValue: null, sourcesError: null, sourcesProblem: '', sourceSuggestions: [], catalog: null, catalogValue: null };
-    const sourceSnapshot = () => ({ rows: cache.sourcesValue, error: cache.sourcesError, problem: cache.sourcesProblem });
+    const sourceSnapshot = () => ({ rows: cache.sourcesValue, error: cache.sourcesError, problem: cache.sourcesProblem, unusable: cache.sourcesUnusable });
     // Browse says how an entry installs from the shown catalog, not this list. The list can establish that the
     // source of an open offer was removed, in which case the sheet keeps its identity but withdraws its actions.
     function paintSourceFacts() {
@@ -469,6 +469,7 @@ export function initSkills(ctx = {}) {
                     cache.sourcesValue = list;
                     cache.sourcesError = null;
                     cache.sourcesProblem = String(data?.problem || '');
+                    cache.sourcesUnusable = Array.isArray(data?.unusable) ? data.unusable : [];
                     cache.sourceSuggestions = Array.isArray(data?.suggestions) ? data.suggestions : [];
                     paintSourceFacts();
                 }
@@ -880,7 +881,7 @@ export function initSkills(ctx = {}) {
     async function currentSkill(name, browseItem = null) {
         const { skills } = await fetchSkills();
         const skill = skills.find((item) => item.name === name);
-        if (!skill || (browseItem && !installedHere(browseItem, skill))) throw new Error(tx('Skill not found in the current list. Refresh and try again.'));
+        if (!skill || (browseItem && !installedHere(browseItem, skill) && !authorUnknown(browseItem, skill))) throw new Error(tx('Skill not found in the current list. Refresh and try again.'));
         return skill;
     }
 
@@ -891,7 +892,7 @@ export function initSkills(ctx = {}) {
         if (!revision) throw new Error(tx('Skill revision is unavailable. Refresh and retry.'));
         const ok = await openConfirmDialog({
             title: fmt('Grant access to {name}', { name }), composed: true,
-            body: [fmt('Let {name} use these keys and permissions?', { name }), cleanItems.map((item) => (grantItemLabel(item) === item ? item : tx(grantItemLabel(item)))).join('\n'), tx('Only grant access to skills you trust.')].join('\n\n'),
+            body: [fmt('Let {name} use these keys and permissions?', { name }), cleanItems.map(grantItemLabel).join('\n'), tx('Only grant access to skills you trust.')].join('\n\n'),
             confirmLabel: tx('Grant access'),
         });
         if (!ok) throw Object.assign(new Error(tx('Skill grant cancelled.')), { cancelled: true });
@@ -1020,7 +1021,7 @@ export function initSkills(ctx = {}) {
             return true;
         }
         const update = browseItem ? offeredUpdate(browseItem, skill) : skill.install?.update_available;
-        if (!update?.digest) throw new Error(tx('No update is waiting for this skill.'));
+        if (update?.digest === undefined) throw new Error(tx('No update is waiting for this skill.'));  // a registry's is ''
         let mode = 'replace';
         // A copy changed here, or one whose original is unknown, asks what to keep (SPEC §7, A03).
         if (skill.install?.modified || skill.install?.base_known === false) {
@@ -1038,11 +1039,11 @@ export function initSkills(ctx = {}) {
             }
         }
         // The host refuses when the candidate or the local files changed since this card was read.
-        const result = await skillSourcesApi.updateSkill(name, mode, update.digest, skill.content_hash || '');
+        const result = await skillSourcesApi.updateSkill(name, mode, update.digest, skill.content_hash || '', { author: update.author, version: update.digest ? '' : update.version, sourceKey: update.source_key });
         const version = versionText(update.version);
         const words = { replace: '{name}: updating to {version}', keep: version ? '{name}: you keep your version; {version} isn’t offered again' : '{name}: you keep your version; this version isn’t offered again',
             merge: result?.base_available === false ? '{name}: Ouroboros is merging your changes into the update without the original version — see chat' : '{name}: Ouroboros is updating it and keeping your changes — see chat' };
-        say(fmt(words[mode] || '{name}: updated', { name, version }), 'ok');
+        say(fmt(words[mode] || '{name}: updated', { name, version: version || { own: 'the newest version' } }), 'ok');
         emitSkillLifecycle('update', name, result);
         return true;
     }

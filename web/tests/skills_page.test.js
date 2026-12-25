@@ -895,6 +895,29 @@ test('Browse Update uses the card provenance and digest, including a cold listin
     } finally { controls.destroy(); }
 });
 
+test('a ClawHub copy of unknown author is updated from the author whose card is pressed, through the page', async (t) => {
+    const { env, state, layers, showPage, document, reply, card, press, entry } = browsePage(t);
+    const registry = { id: 'clawhub', name: 'ClawHub', kind: 'registry', trust: 'review' };
+    const byAuthor = (author) => entry(registry, 'weather', { id: `clawhub/${author}/weather`, registry_slug: `${author}/weather`,
+        source_key: 'registry-a', owner: author, digest: '' });
+    const copy = { name: 'weather', version: '0.9.0', enabled: true, review_status: 'clean', source: 'clawhub', source_key: 'registry-a',
+        registry_slug: 'weather', content_hash: 'b'.repeat(64),
+        install: { source: { id: 'clawhub', kind: 'registry' }, base_known: true, modified: false, release: { version: '0.9.0' } } };
+    env.routes.set('/api/skill-catalog', reply({ items: [byAuthor('steipete'), byAuthor('thcjp')], sources: [registry], categories: [] }));
+    env.routes.set('/api/skill-sources', reply({ sources: [registry] }));
+    env.routes.set('/api/extensions', () => reply({ skills: [copy] }));
+    const sent = [];
+    env.routes.set('/api/skills/weather/update', (_path, options) => { sent.push(JSON.parse(options.body)); return reply({ ok: true }); });
+    const controls = initSkills({ state, layers, showPage });
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        await controls.open('browse');
+        await settle();
+        await press(card('clawhub/thcjp/weather').querySelector('[data-browse-action="update"]'));
+        assert.deepEqual(sent, [{ mode: 'replace', digest: '', local_digest: 'b'.repeat(64), author: 'thcjp', version: '1.0.0', expected_source_key: 'registry-a' }]);
+    } finally { controls.destroy(); }
+});
+
 test('an installed skill\'s sheet is named as its card, before and after Browse read the catalog; only the name is authored', async (t) => {
     const { env, state, layers, showPage, document, reply, press, entry } = browsePage(t);
     const hub = { id: 'hub', name: 'Example hub', kind: 'hub', part: 'official', url: 'https://example.test/hub', trust: 'trusted', confirmed: true };
@@ -1493,7 +1516,7 @@ test('what a press of a skill’s action answers names the skill, its source and
     const asked = pendingMisses();
     assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
     for (const key of ['{name} is on', '{name}: updating to {version}', 'Uninstall {name}?', '{name} uninstalled; it is still in {source}', 'Let {name} use these keys and permissions?',
-        'write into your chat (inject_chat)', '{name}: delete failed — {error}', '{name}: {state} It finishes in the background; you can leave this page.']) assert.ok(asked.includes(key), `${key} is asked for`);
+        'write into your chat', '{name}: delete failed — {error}', '{name}: {state} It finishes in the background; you can leave this page.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });
 
 test('the detail sheet keeps a source, an author, a hash, a folder and key names as written and asks for its own words', async (t) => {

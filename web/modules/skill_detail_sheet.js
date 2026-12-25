@@ -14,7 +14,7 @@ import { mountSkillSignIn } from './skill_sign_in.js';
 import { fmt, tx } from './i18n.js';
 import { reviewSentence } from './skill_card_renderer.js';
 import {
-    authored, catalogWhoHtml, connectsServices, declaredPermissionWords, displayAddress, externalLinkHtml, officialMarkHtml, permissionWords, popularityText,
+    authored, catalogWhoHtml, connectsServices, declaredPermissionWords, displayAddress, externalLinkHtml, grantItemLabel, officialMarkHtml, permissionWords, popularityText,
     relativeAge, repoLabel, routeExternalLink, skillOfferChanged, skillTitle, sourceWords, trustSentence, versionText,
 } from './skill_presentation.js';
 
@@ -48,7 +48,8 @@ function usesHtml(detail, item, declared = false) {
         if (word && !words.includes(word)) words.push(word);
     }
     const keys = uses ? uses.filter((use) => use.kind === 'key').map((use) => String(use.id || '')).filter(Boolean) : (item.needs_keys || []);
-    return `<p>${words.length ? words.map(escapeHtml).join(' · ') : 'Nothing beyond its own folder'}</p>${note(`Your keys: ${keys.length ? authored(keys.join(', ')) : 'none'}`)}`;
+    const named = keys.map((id) => (grantItemLabel(id) === id ? authored(id) : `<span>${escapeHtml(grantItemLabel(id))}</span>`));
+    return `<p>${words.length ? words.map(escapeHtml).join(' · ') : 'Nothing beyond its own folder'}</p>${note(`Your keys: ${named.join(', ') || 'none'}`)}`;
 }
 
 function authorRepoHtml(item) {

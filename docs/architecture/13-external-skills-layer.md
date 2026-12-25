@@ -4,7 +4,7 @@ I find and install skills (`skill_search`, `skill_install`) or review local repl
 
 ### Skill gates
 
-Paths: §1. Gates: §10 invariant 8. `skill_lifecycle_queue.py` serializes mutations; `answer_or_job` waits unless asked to reply early. Same-job grants keep enablement; grant/setup outcomes differ (CLIENT_CONTRACT §11). Panels lend the lane. Reviews stay private; read-only lists flag late heartbeats until exit or expiry. Lock ordinals explain retries and grant no review.
+Paths: §1. Gates: §10 invariant 8. Each gate has a proof of its own. One step may still start the next: after an accepted review the host may install packages, grant access and switch on a skill that I wrote. `skill_lifecycle_queue.py` serializes mutations; `answer_or_job` waits unless asked to reply early. Same-job grants keep enablement; grant/setup outcomes differ (CLIENT_CONTRACT §11). Panels lend the lane. Reviews stay private; read-only lists flag late heartbeats until exit or expiry. Lock ordinals explain retries and grant no review.
 
 `skill_peer_inventory.py` hashes only the selected payload and required peers while `skill_discovery_reuse.py` reuses inventory, loads and release digests while all change keys hold (racy, Windows and non-local reads keep nothing). Live unique well-formed ON peers conflict symmetrically under the registry lock (`skill_conflicts.py`, unreadable payloads keeping valid conflicts, verdicts shared per request); `skill_loader._native_platform_visible` hides foreign built-ins except retained Windows Unix-remote copies (§2). Disable/revoke/restored-mtime edits apply at next lifecycle/dispatch check; OFF keeps provenance without execution authority, required packages read ON over saved Off only, and `execution` loads trusted bytes only (DEPLOYMENT).
 
@@ -22,7 +22,7 @@ For [local review](../CREATING_SKILLS.md#review-a-local-replacement-before-switc
 
 ### Telegram built-in
 
-The native Consciousness panel (`telegram_mind.py`) reads a fresh localized switch preview and points slow reads to Dashboard. A fresh, authenticated owner Panic in the received batch supersedes the old switch offer; unprocessed presses for it in that batch settle by callback identity without advancing the poll offset. Transport ACKs do not queue behind panel edits. Ordinary `/bg` retains owner ingress (§5, DESIGN “Dashboard › Consciousness”).
+The native Consciousness panel (`telegram_mind.py`) reads a fresh localized switch preview and points slow reads to Dashboard. The owner's Panic drops the old switch offer, and a press made before it starts nothing later. Transport ACKs do not queue behind panel edits. Ordinary `/bg` retains owner ingress (§5, DESIGN “Dashboard › Consciousness”).
 
 The notifier reads bounded `state/dialog.sqlite` windows (seen IDs kept on read errors; untyped child finals unsent), titled per Project/Main work (direct replies, unknown: none) by `supervisor/message_origin.py`, rendered literally per part by `telegram_origin.py`.
 
@@ -42,7 +42,7 @@ Source updates check release and optional local digests. Replace keeps `.previou
 
 Startup settles [activations](../PERSISTENCE.md) in-lane before source updates and consent recovery; explicit replacement settles before base selection. Pending names defer installed reviews, setup, grants and removal; owner Off survives the rename gap. Finished landings may load before cleanup. Startup retries restored dependencies; workers revisit deferred names even after same-generation rollback.
 
-ClawHub lands atomically by file hash. Direct review precedes `ensure_skill_dependencies`; callers own deferred review/acceptance. Errors do not waive hash-bound admission. Accepted specs run literal build/check argv; manual steps are guidance (`marketplace/install_specs.py`, CREATING_SKILLS). `deps.json`/venv drift voids readiness; creating or replacing a host venv invalidates its fingerprint first. `provenance.py` clears local receipts only; `tools/skill_exec.py` runs skills.
+ClawHub lands atomically by file hash. Several authors publish one name there, so a ClawHub skill is `<author>/<name>` in its card, its install record and every request; its folder is the name, or `<name>-<author>` when another skill holds that. Direct review precedes `ensure_skill_dependencies`; callers own deferred review/acceptance. Errors do not waive hash-bound admission. Accepted specs run literal build/check argv; manual steps are guidance (`marketplace/install_specs.py`, CREATING_SKILLS). `deps.json`/venv drift voids readiness; creating or replacing a host venv invalidates its fingerprint first. `provenance.py` clears local receipts only; `tools/skill_exec.py` runs skills.
 
 `skill_uninstall_state.removal_action` selects `uninstall`/`delete`/`""` for the catalog; `skill_source_install.uninstall_installed` and `skill_uninstall_state.delete_local_skill` perform removal. If a late connection prevents removal, release its lock before `skill_uninstall_state.reconcile_after_aborted_change`. Landing rollback shares this helper; the registry adapter and uninstall state never import `skill_source_install`.
 

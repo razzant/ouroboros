@@ -504,7 +504,7 @@ def test_an_unreadable_findings_array_is_no_answer_and_a_readable_entry_beside_j
     assert "QUORUM_FAILED" in outcome.error or "quorum" in outcome.error.lower(), outcome.error
     record = review_ledger.load_record(harness.drive, outcome.record_id)
     assert record["verdict"]["aggregate"] == "QUORUM_FAILED" and record["rows"][0]["answers"]["skill"]["status"] == "unanswered"
-    assert "none of the 1 entries has an item and a PASS/FAIL verdict" in record["rows"][0]["answers"]["skill"]["error"]
+    assert "1 of its 1 entries have no item or no PASS/FAIL verdict" in record["rows"][0]["answers"]["skill"]["error"]
     assert _state(harness).gate_for(outcome.content_hash)["executable_review"] is False
 
     (harness.skill_dir / "SKILL.md").write_text("# weather\n\nRevised.\n", encoding="utf-8")

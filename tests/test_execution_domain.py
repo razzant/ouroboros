@@ -638,7 +638,7 @@ def _panic(tmp_path, monkeypatch):
     for path in ("ouroboros.startup_historical_audit.audit.stop", "ouroboros.maintenance.child.stop",
                  "ouroboros.storage.count.stop", "ouroboros.storage_free.free.stop"):
         monkeypatch.setattr(path, lambda: None)
-    for path in ("ouroboros.tools.shell.kill_all_tracked_subprocesses", "ouroboros.workspace_executor.kill_all_foreground",
+    for path in ("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", "ouroboros.workspace_executor.kill_all_foreground",
                  "ouroboros.tools.services.kill_all_services", "ouroboros.extension_companion.panic_kill_all",
                  "ouroboros.process_custody.stop_ledgered_processes"):
         monkeypatch.setattr(path, lambda *a, **kw: [])
@@ -652,7 +652,7 @@ def _panic(tmp_path, monkeypatch):
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
     started_at = time.monotonic()
     with pytest.raises(SystemExit) as raised:
-        server_control.execute_panic_stop(None, lambda **_: None, data_dir=tmp_path, panic_exit_code=99,
+        server_control.execute_panic_stop(None, data_dir=tmp_path, panic_exit_code=99,
                                           log=logging.getLogger("execution-domain-panic"))
     return raised.value.code, time.monotonic() - started_at
 

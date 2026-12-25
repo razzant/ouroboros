@@ -29,7 +29,7 @@ import { statusMarkHtml } from './status_mark.js';
 import { hasSemanticVerdict, lifecycleMeta } from './review_presentation.js';
 import { signInMetaHtml, signInTray } from './skill_sign_in.js';
 import {
-    authored, buttonHtml, canUpdateWithoutReview, chipHtml, connectsServices, connectsText, countsAsYoursText, declaredPermissionWords, grantPhrases, officialMarkHtml,
+    authored, buttonHtml, canUpdateWithoutReview, chipHtml, connectsServices, connectsText, countsAsYoursText, declaredPermissionWords, grantItemLabel, grantPhrases, officialMarkHtml,
     plural, relativeAge, shortDate, skillIconHtml, skipReviewButtonHtml, sourceHtml, sourceWords, trayHtml, updateRejectionSentence, versionText,
     manifestUnread, opensDetail, skillDoorNameHtml, skillTitle,
 } from './skill_presentation.js';
@@ -517,7 +517,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
         const saved = (grants.pending_keys || []).filter((key) => keys.includes(key));
         const note = fmt([earlier.size ? `You granted ${share} to an earlier version of the skill; its files changed since.` : '',
             saved.length ? `{saved} ${saved.length === 1 ? 'is' : 'are'} saved in Settings but not granted to this skill.` : ''].filter(Boolean).join(' '), { saved: saved.join(', ') });
-        trays.push(trayHtml({ sentence: escapeHtml(fmt(wants || 'Wants access you haven’t given yet.', { keys: keys.join(', '), permissions: phrases.length === 1 && !phrases[0].raw ? { own: phrases[0] } : saidMetaParts(phrases, ', ') })), note: escapeHtml(note),
+        trays.push(trayHtml({ sentence: escapeHtml(fmt(wants || 'Wants access you haven’t given yet.', { keys: saidMetaParts(keys.map(grantItemLabel).map((key) => (keys.includes(key) ? { raw: key } : key)), ', '), permissions: phrases.length === 1 && !phrases[0].raw ? { own: phrases[0] } : saidMetaParts(phrases, ', ') })), note: escapeHtml(note),
             actions: smallButton('Grant access', name, 'grant', `data-keys="${escapeHtml([...keys, ...permissions].join(','))}"`) }));
     }
 

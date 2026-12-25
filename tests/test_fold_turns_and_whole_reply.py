@@ -121,7 +121,7 @@ def _reader(tmp_path, chat_id=1, *, active=True):
 
 # --- what fold_last_n counts and what its receipt says --------------------------------------------------------------
 
-def test_keep_last_n_bounds_zero_short_history_and_keep_unit_ids_precedence(tmp_path, monkeypatch):
+def test_keep_last_n_bounds_zero_short_history_and_never_beside_keep_unit_ids(tmp_path, monkeypatch):
     view = _two_turns()
     note, _four = _tool_units(view)
     for bad in (21, -1, True, None):
@@ -138,15 +138,22 @@ def test_keep_last_n_bounds_zero_short_history_and_keep_unit_ids_precedence(tmp_
     short_ctx = SimpleNamespace(active_context_mode="low")
     kept_short = _fold(tmp_path, monkeypatch, short_ctx, one_turn, "k4", keep_last_n=4)
     assert "only-0" in _calls(kept_short)
-    # Explicit keep_unit_ids keeps priority over keep_last_n.
-    prio_ctx = SimpleNamespace(active_context_mode="low")
-    kept_explicit = _fold(tmp_path, monkeypatch, prio_ctx, view, "k-prio", keep_last_n=0, keep_unit_ids=[note.unit_id])
-    assert "note-0" in _calls(kept_explicit) and "four-0" not in _calls(kept_explicit)
+    # Two different answers to what stays raw: neither wins silently (an empty list used to fold the turns the count kept).
+    both_ctx = SimpleNamespace(active_context_mode="low", _active_builtin_tool_result=None)
+    record_context_view(both_ctx, view, [])
+    for listed in ([], [note.unit_id]):
+        assert "keep_last_n and keep_unit_ids both say what stays raw (keep_unit_ids=[] names no step)" in _compact_context(
+            both_ctx, working_note="Keep note.", keep_last_n=2, keep_unit_ids=listed)
+        assert both_ctx._active_builtin_tool_result.code == "TOOL_ARG_ERROR"
+        assert getattr(both_ctx, "_pending_compaction", None) is None
+    only_listed = _fold(tmp_path, monkeypatch, SimpleNamespace(active_context_mode="low"), view, "k-ids", keep_unit_ids=[note.unit_id])
+    assert "note-0" in _calls(only_listed) and "four-0" not in _calls(only_listed)
 
 
-def test_fold_last_n_schema_explains_one_model_turn_with_all_calls_and_results():
-    desc = get_tools()[0].schema["parameters"]["properties"]["fold_last_n"]["description"].lower()
-    assert "one model turn" in desc and "calls and results" in desc
+def test_the_schema_says_a_turn_is_one_reply_with_all_its_calls_and_results():
+    fields = get_tools()[0].schema["parameters"]["properties"]
+    assert "A turn is one reply of mine with all its calls and results" in fields["keep_last_n"]["description"]
+    assert "my newest N foldable tool turns" in fields["fold_last_n"]["description"]
 
 
 def test_a_refusal_names_at_most_the_newest_eight_turns():

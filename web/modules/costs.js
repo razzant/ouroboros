@@ -332,10 +332,12 @@ const formatPreferenceOptions = (options) => {
 };
 
 /** Pure projection for saved per-route provider preferences: empty list stays hidden on Costs. */
-export function routePreferencesPresentation(rows) {
+export function routePreferencesPresentation(rows, unread = '') {
+    // Saved and not read: one row says why nothing goes through OpenRouter, with the act that starts them anew.
+    if (unread) return [{ route: '*', label: 'Can’t be read', summary: String(unread), meta: '', clear: 'Clear all' }];
     if (!Array.isArray(rows) || !rows.length) return [];
     return rows.filter((row) => row && typeof row.route === 'string' && row.route.trim()).map((row) => {
-        const byLabel = row.by === 'owner_words' ? 'From your instruction' : 'Saved by Ouroboros';
+        const byLabel = { owner_words: 'From your instruction', mind: 'Saved by Ouroboros' }[row.by] || '';
         const updated = String(row.updated_at || '').slice(0, 10);
         const meta = [byLabel, String(row.why || '').trim(), updated].filter(Boolean).join(' · ');
         const refusal = row.observed_refusal && typeof row.observed_refusal === 'object' ? row.observed_refusal : null;
@@ -343,6 +345,7 @@ export function routePreferencesPresentation(rows) {
             ? (Number.isInteger(refusal.status) ? `Yielding · HTTP ${refusal.status}` : 'Yielding')
             : '';
         const refusalWords = refusal ? String(refusal.words || '').trim() : '';
+        if (row.unusable) return { route: row.route.trim(), meta: '', ours: true, summary: 'This version can’t use what is saved here, so it doesn’t ask this model through OpenRouter.' };
         return {
             route: row.route.trim(),
             summary: formatPreferenceOptions(row.options),
@@ -357,13 +360,13 @@ export function routePreferencesPresentation(rows) {
  *  their author's words (`data-i18n-authored`); only who saved it, that the route yields and Clear are the page's. */
 export const routePreferenceRowHtml = (item) => `<li class="costs-pref-row" data-row-key="${escapeHtmlAttr(item.route)}" data-pref-route="${escapeHtmlAttr(item.route)}">
         <div class="costs-pref-body">
-            <span class="costs-pref-route" data-i18n-authored>${escapeHtmlAttr(item.route)}</span>
-            <span class="costs-pref-summary" data-i18n-authored${item.summary ? '' : ' hidden'}>${escapeHtmlAttr(item.summary)}</span>
-            <span class="costs-pref-meta">${escapeHtmlAttr(item.byLabel)}<span data-i18n-authored>${escapeHtmlAttr(item.meta.slice(item.byLabel.length))}</span></span>
+            <span class="costs-pref-route"${item.label ? '' : ' data-i18n-authored'}>${escapeHtmlAttr(item.label || item.route)}</span>
+            <span class="costs-pref-summary"${item.ours ? '' : ' data-i18n-authored'}${item.summary ? '' : ' hidden'}>${escapeHtmlAttr(item.summary)}</span>
+            <span class="costs-pref-meta">${escapeHtmlAttr(item.byLabel || '')}<span data-i18n-authored>${escapeHtmlAttr(item.meta.slice((item.byLabel || '').length))}</span></span>
             ${item.refusalStatus ? `<span class="costs-pref-refusal ui-status" data-tone="warn">${escapeHtmlAttr(item.refusalStatus)}${item.refusalWords ? `<span data-i18n-authored> · ${escapeHtmlAttr(item.refusalWords)}</span>` : ''}</span>` : ''}
             <p class="costs-pref-error ui-status" data-tone="warn" role="alert" hidden></p>
         </div>
-        <button type="button" class="btn btn-default btn-sm costs-pref-clear" data-clear-route="${escapeHtmlAttr(item.route)}">Clear</button>
+        <button type="button" class="btn btn-default btn-sm costs-pref-clear" data-clear-route="${escapeHtmlAttr(item.route)}">${item.clear || 'Clear'}</button>
     </li>`;
 
 export function initCosts({ state, mount, openDashboardTab = null, openSettings = null, ws = null, setControls = null, onTabAnswer = null }) {
@@ -610,11 +613,11 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         read.end();
     }
 
-    function renderRoutePreferences(rows) {
+    function renderRoutePreferences(rows, unread = '') {
         const card = page.querySelector('#costs-route-prefs');
         const list = page.querySelector('[data-costs-route-prefs]');
         if (!card || !list) return;
-        const items = routePreferencesPresentation(rows);
+        const items = routePreferencesPresentation(rows, unread);
         card.hidden = items.length === 0;
         patchMarkupRows(list, items.map(routePreferenceRowHtml));
     }
@@ -627,7 +630,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             const resp = await apiFetch('/api/cost-breakdown', { signal: read.signal });
             const d = await resp.json();
             if (read.current()) {
-                if (Array.isArray(d?.route_preferences)) renderRoutePreferences(d.route_preferences);
+                if (d?.route_preferences_error || Array.isArray(d?.route_preferences)) renderRoutePreferences(d.route_preferences, d.route_preferences_error);
                 else if (d && typeof d === 'object' && d.accounting?.error_code === 'ledger_unavailable') renderRoutePreferences([]);
             }
             const presentation = costDashboardPresentation(d);
@@ -762,7 +765,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             const resp = await apiFetch(`/api/route-preferences?route=${encodeURIComponent(route)}`, { method: 'DELETE' });
             const body = await resp.json().catch(() => ({}));
             if (!resp.ok) throw Object.assign(new Error(body?.error || `Could not clear preference (HTTP ${resp.status}).`), { authored: Boolean(body?.error) });
-            if (Array.isArray(body?.route_preferences)) renderRoutePreferences(body.route_preferences);
+            if (Array.isArray(body?.route_preferences)) renderRoutePreferences(body.route_preferences, body.route_preferences_error);
             else loadCosts();
         } catch (error) {
             errEl?.toggleAttribute('data-i18n-authored', Boolean(error?.authored));  // the server's own words

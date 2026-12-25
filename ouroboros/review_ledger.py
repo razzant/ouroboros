@@ -942,7 +942,7 @@ def typed_critical_items(listed: Any) -> List[Dict[str, Any]]:
 def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
     """One answer onto its seat; ``_apply_execution`` always follows with what ran, its model and cost kind."""
     from ouroboros.helper_receipt import service_gap_fact  # a start's failed preparation: kept past an outcome-less end
-    from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS, review_failure_facts
+    from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS, review_failure_facts, unvoted_words
     from ouroboros.review_session_usage import incomplete_review_cash
 
     outcome = raw.get("outcome") or {}
@@ -980,7 +980,7 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
                 parts_answered=[p for p in seat["parts"] if seat["answers"][p]["status"] == ANSWER_RESPONDED],
                 usd=None if (incomplete := incomplete_review_cash(usage)) else raw.get("cost_usd"),
                 cost_kind="unknown" if incomplete else "",  # reset on every new answer
-                raw_text=str(raw.get("raw_text") or (raw.get("error") if not answered else "") or ""),
+                raw_text=str(raw.get("raw_text") or unvoted_words(usage) or (raw.get("error") if not answered else "") or ""),
                 critical_count=sum(int(seat["answers"][p].get("critical") or 0) for p in seat["parts"]),
                 operation_state=str(raw.get("operation_state") or ("settled" if answered else status)))
     # Only this answer says these: a legacy terminal keeps no earlier pending interpretation, a settling answer no pending timeout's
@@ -1082,9 +1082,9 @@ def _retain_wave_sources(drive_root: Any, task_id: str, record_id: str, rows: Li
 
 def _retain_seat_text(drive_root: Any, task_id: str, record_id: str, seat: dict, *, retain=True) -> None:
     """Pending notes remain historical evidence; only terminal answers/failures are current sources."""
-    if retain and seat.get("raw_text"):
+    if retain and (seat.get("raw_text") or seat.get("status") == "parse_failure"):  # an empty answer keeps an empty source
         pending = seat_open(seat)
-        role = "pending" if pending else "response" if seat.get("status") in ANSWERED_STATUSES else "failure"
+        role = "pending" if pending else "response" if seat.get("status") in {*ANSWERED_STATUSES, "parse_failure"} else "failure"
         seat.setdefault("historical_source_refs" if pending else "source_refs", []).append(retain_text_source(
             drive_root, task_id, record_id=record_id, seat_id=seat["seat_id"], role=role,
             part=",".join(seat["parts"]), text=seat["raw_text"]))

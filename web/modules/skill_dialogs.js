@@ -8,6 +8,7 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { apiClient, skillSourcesApi } from './api_client.js';
 import { bindDialogFocus, bindMenu } from './ui_interactions.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
+import { saidMetaParts } from './harness_presentation.js';
 import { fmt, tx } from './i18n.js';
 import { SHELL_ICONS } from './page_icons.js';
 import {
@@ -143,15 +144,24 @@ export function openSkipReviewDialog({ name, sourceName = '', owner = '', permis
  * Astra A03): merge, replace or keep. `editedByOwner`: the host recorded the
  * owner's edit of these files. Resolves the mode or null.
  */
-export function openUpdateDialog({ name, sourceName = '', update = {}, installedVersion = '', currentVersion = '', baseKnown = true, editedByOwner = false }) {
+export function openUpdateDialog({ name, sourceName = '', update = {}, installedVersion = '', currentVersion = '', baseKnown = true, editedByOwner = false }, { dialog = openConfirmDialog } = {}) {
     const v = versionText(update.version) || 'the new version';
-    const version = versionText(update.version) || tx('the new version');  // inside a phrase with a name
+    const version = versionText(update.version) || { own: 'the new version' };
     const differ = `differ from ${installedVersion ? '{installed}' : 'the version'} you installed${currentVersion && currentVersion !== installedVersion ? ' (your copy says {current})' : ''}`;
-    const lead = !baseKnown ? 'The original files of {name} aren’t known, so Ouroboros can’t tell whether this copy was changed here.'
-        : editedByOwner ? `You changed {name} on this computer: its files ${differ}.` : `{name} was changed on this computer: its files ${differ}.`;
+    const lead = fmt(!baseKnown ? 'The original files of {name} aren’t known, so Ouroboros can’t tell whether this copy was changed here.'
+        : editedByOwner ? `You changed {name} on this computer: its files ${differ}.` : `{name} was changed on this computer: its files ${differ}.`,
+        { name, installed: versionText(installedVersion), current: versionText(currentVersion) });
+    const by = update.author ? ' by {author}' : '', author = update.author || '';
+    const title = fmt(`Update {name} to {version}${by}?`, { name, version, author });
+    const replaced = fmt(`You get {version} exactly as published${by}${sourceName ? ' in {source}' : ''}. Your ${baseKnown ? 'changed version' : 'current copy'} is kept as a backup you can restore.`,
+        { version, author, source: sourceWords(sourceName) });
+    // A registry's update (it names no digest) is taken whole or not at all: no merge, no release to skip.
+    if (update.digest === '') {
+        return dialog({ title, body: saidMetaParts([lead, replaced], ' '), confirmLabel: baseKnown ? 'Replace my changes' : 'Replace this copy', danger: true }).then((ok) => (ok === true ? 'replace' : null));
+    }
     return openChoiceDialog({
-        title: fmt('Update {name} to {version}?', { name, version }),
-        lead: fmt(lead, { name, installed: versionText(installedVersion), current: versionText(currentVersion) }),
+        title,
+        lead,
         groupLabel: 'What to keep',
         choices: [
             { value: 'merge', label: 'Ask Ouroboros to update and keep my changes', confirmLabel: 'Ask Ouroboros', tone: 'primary',
@@ -159,8 +169,7 @@ export function openUpdateDialog({ name, sourceName = '', update = {}, installed
                     ? `Ouroboros installs ${v}, re-applies your changes where they still fit and reviews the result. It tells you in chat what it could not keep.`
                     : `Ouroboros compares your copy with ${v} and carries over what it can, then reviews the result. It tells you in chat what it could not keep.` },
             { value: 'replace', label: 'Update and replace my changes', confirmLabel: 'Replace my changes', tone: 'danger',
-                detail: fmt(sourceName ? 'You get {version} exactly as published in {source}. Your changed version is kept as a backup you can restore.'
-                    : 'You get {version} exactly as published. Your changed version is kept as a backup you can restore.', { version, source: sourceWords(sourceName) }) },
+                detail: replaced },
             // The host records the skipped release: this one is not offered again, a newer one is.
             { value: 'keep', label: 'Keep my version', confirmLabel: 'Keep my version', tone: 'default',
                 detail: `Stay on your changed copy. ${versionText(update.version) || 'This version'} isn’t offered again; a newer version will be.` },
@@ -173,8 +182,8 @@ export async function updateWithoutReview(skill, { dialog = openConfirmDialog, u
     const release = skill.install?.update_rejected;
     if (!canUpdateWithoutReview(skill.install)) return null;
     const confirmed = await dialog({
-        title: fmt('Update {name} to {version} without review?', { name: skill.name, version: release.version }),
-        body: `${updateRejectionSentence(release)} This replaces your current copy with that exact version and lets it run without review. Your choice is recorded.`,
+        title: fmt(`Update {name} to {version}${release.author ? ' by {author}' : ''} without review?`, { name: skill.name, version: release.version, author: release.author || '' }),
+        body: saidMetaParts([updateRejectionSentence(release), 'This replaces your current copy with that exact version and lets it run without review. Your choice is recorded.'], ' '),
         confirmLabel: 'Update without review', cancelLabel: 'Keep the previous version', danger: true,
     });
     if (confirmed !== true) return null;
@@ -340,8 +349,11 @@ export function openRenameSourceDialog(source) {
 export function openRemoveSourceDialog(source, installedNames = []) {
     const some = installedNames.length;
     return openConfirmDialog({
-        title: fmt('Remove {source}?', { source: sourceWords(source.name) }),
-        body: some
+        // A saved list nobody can read, or one source of it this version cannot use: nothing of it is in Browse now.
+        title: fmt('Remove {source}?', { source: source.id === '#list' ? { own: source.name } : sourceWords(source.name) }),
+        body: source.id === '#list'
+            ? 'The default sources come back, and what the saved list says now is deleted. If you still need it, copy it from settings.json first.'
+            : source.unusable ? 'It is not in use now. What your settings say about it is deleted.' : some
             ? fmt(`You have {n} ${some === 1 ? 'skill' : 'skills'} from it: {names}. They keep working without updates; uninstall any of them from Installed.${source.kind === 'hub' ? ' You can add this source back any time with Add source.' : ''}`,
                 { n: some, names: installedNames.join(', ') })
             : `Its skills disappear from Browse.${source.kind === 'hub' ? ' You can add this source back any time with Add source.' : ''}`,

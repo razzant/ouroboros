@@ -273,6 +273,20 @@ test('the typed capture gap keeps earlier rows out of the ordinary limit even wi
     assert.doesNotMatch(render(record.items[0].resultArtifacts), /could not be linked|missing\.zip/);
 });
 
+test('a file left out of the result is named in the Files row', () => {
+    const record = { groupId: TASK, items: [] };
+    const manifest = { kind: 'workspace_patch_manifest', name: 'workspace_patch.json', size: 10, status: 'ready',
+        left_out: Array.from({ length: 9 }, (_, index) => ({ path: index ? `big${index}.bin` : 'a<b>.env', reason: 'why',
+            ...(index === 1 && { files: 2 }) })), left_out_total: 12 };
+    assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [manifest] }), true);
+    const html = render(record.items[0].resultArtifacts);
+    assert.match(html, /Not included in the result: a&lt;b&gt;\.env, big1\.bin \(2 files\), .*big7\.bin, … 4 more<\/span>/);
+    assert.match(html, /title="[^"]*big8\.bin: why/);
+    // A result that left nothing out, or was written before the fact was kept, says nothing of it.
+    assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [{ ...manifest, left_out: undefined }] }), true);
+    assert.doesNotMatch(render(record.items[0].resultArtifacts), /Not included/);
+});
+
 const SAVED = { name: 'work-saved-at-wrap-up-task-files.md', request_id: 'ci_1' };
 
 test("Wrap up's saved work leads the Files row, uncounted and unsized, past any number of files", () => {

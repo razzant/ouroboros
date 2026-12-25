@@ -119,8 +119,32 @@ def test_task_api_enqueue_workspace_creates_child_drive(tmp_path, monkeypatch):
     assert "/tmp/forged-child" not in json.dumps(result["metadata"])
     assert result["metadata"]["workspace_preflight"]["git"]["head"] == ""
     assert any(item["kind"] == "workspace_preflight" for item in result["artifacts"])
-    assert "workspace_preflight:" in captured[0]["text"]
-    assert "target workspace, not the Ouroboros system repo" in captured[0]["text"]
+    text = captured[0]["text"]
+    assert "workspace_preflight:" in text and "come before the first edit" in text
+    # Written once, at admission: facts of this work's folder, never a choice a later setting would make wrong.
+    assert "schedule_subagent" not in text
+
+
+def test_a_report_file_that_could_not_be_written_leaves_the_report_with_the_work(tmp_path, monkeypatch):
+    """The starting commit was read; only the file of the report was refused, and the finished work lost its patch."""
+    workspace, repo, data = tmp_path / "workspace", tmp_path / "repo", tmp_path / "data"
+    git_repository(workspace)
+    repo.mkdir()
+    (data / "memory").mkdir(parents=True)
+    captured = []
+    monkeypatch.setattr("supervisor.queue.enqueue_task", lambda task: captured.append(dict(task)) or task)
+    monkeypatch.setattr("supervisor.queue.persist_queue_snapshot", lambda reason="": True)
+    monkeypatch.setattr("ouroboros.gateway.tasks.write_workspace_preflight_artifact",
+                        lambda *_a, **_k: (_ for _ in ()).throw(OSError("No space left on device")))
+    app = Starlette(routes=[Route("/api/tasks", endpoint=api_tasks_create, methods=["POST"])])
+    app.state.drive_root, app.state.repo_dir = data, repo
+
+    response = TestClient(app).post("/api/tasks", json={"description": "fix it", "workspace_root": str(workspace)})
+
+    assert response.status_code == 200, response.text
+    report = captured[0]["metadata"]["workspace_preflight"]
+    assert len(report["git"]["head"]) >= 40 and report["git"]["dirty"] is False and "No space left" in report["error"]
+    assert "preflight_error: OSError: No space left on device" in captured[0]["text"]
 
 
 def test_task_api_admission_refusal_is_terminal_not_scheduled_phantom(tmp_path, monkeypatch):

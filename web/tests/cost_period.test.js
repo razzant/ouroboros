@@ -293,11 +293,18 @@ test('multi-upstream rows render collapsed disclosure preserving open state acro
 test('routePreferencesPresentation stays empty when no preferences exist and formats saved entries cleanly', () => {
     assert.deepEqual(routePreferencesPresentation([]), []);
     assert.deepEqual(routePreferencesPresentation(null), []);
+    // One row this version cannot use holds its own model: it is shown, and its Clear clears it alone.
+    const [held] = routePreferencesPresentation([{ route: 'openrouter::demo/Z', unusable: true }]);
+    assert.equal(held.route, 'openrouter::demo/Z');
+    assert.match(held.summary, /can’t use what is saved here/);
+    assert.equal(held.clear, undefined);
     const rows = routePreferencesPresentation([
         { route: 'openrouter::z-ai/glm-5.3', options: { ignore: ['baidu'], allow_fallbacks: true }, by: 'mind', why: 'Avoid 0% cache', updated_at: '2026-12-05T20:00:00Z' },
         { route: 'openrouter::qwen/qwen3', options: { only: ['wafer/us'] }, by: 'owner_words', updated_at: '2026-12-05T21:00:00Z' },
+        { route: 'openrouter::demo/by-hand', options: { zdr: true } },
     ]);
-    assert.equal(rows.length, 2);
+    assert.equal(rows.length, 3);
+    assert.equal(rows[2].meta, '', 'nobody says who saved it');
     assert.equal(rows[0].route, 'openrouter::z-ai/glm-5.3');
     assert.equal(rows[0].summary, 'ignore: baidu · allow_fallbacks: true');
     assert.equal(rows[0].meta, 'Saved by Ouroboros · Avoid 0% cache · 2026-12-05');
