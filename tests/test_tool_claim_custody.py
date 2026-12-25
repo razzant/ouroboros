@@ -474,7 +474,6 @@ def test_the_startup_sweep_retires_an_ended_owners_claims_after_the_reaper(tmp_p
 
     order = []
     monkeypatch.setattr(server_maintenance, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(server_maintenance, "_installed_skill_names", lambda: set())
     monkeypatch.setattr("ouroboros.process_custody.reap_orphaned_processes",
                         lambda *_a, **_k: order.append("reaper") or [])
     monkeypatch.setattr("ouroboros.process_scope.settle_task_scopes", lambda *_a, **_k: None)

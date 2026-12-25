@@ -30,7 +30,7 @@ from ouroboros.contracts.plugin_api import (
 from ouroboros.deployment_extensions import change_refusal, discloses_failure, failure_words
 from ouroboros.event_bus import get_global_event_bus
 from ouroboros.extension_contributions import stage_contributions
-from ouroboros.extension_companion import CompanionDescriptor, get_global_supervisor, is_server_process  # noqa: F401
+from ouroboros.extension_companion import CompanionDescriptor, CompanionPortRefused, get_global_supervisor, is_server_process  # noqa: F401
 from ouroboros.extension_ui_validation import (
     _assert_ws_message_type,  # noqa: F401
     WIDGET_FRAME_MAX_HEIGHT,  # noqa: F401
@@ -418,7 +418,7 @@ def reconcile_extension(
             )
         except Exception as exc:  # an unexpected raise must still revert enable + record
             log.error("extension %s reconcile load raised", skill_name, exc_info=discloses_failure(skill_name))
-            err = f"skill {skill_name!r} load failure: {failure_words(skill_name, exc)}"
+            err = _load_failure(skill_name, exc)
         if err:
             record_load_failure(skill_name, subject, err)
             state.update(reason="load_error", load_error=err, action="extension_load_error",
@@ -558,7 +558,7 @@ def ensure_companions_running(
             if disposed:
                 try:
                     record_load_failure(skill_name, skill,
-                                        f"skill {skill_name!r} companion recovery failure: {failure_words(skill_name, exc)}")
+                                        _load_failure(skill_name, exc, "companion recovery"))
                     after = runtime_state_for_skill_name(skill_name, drive_root, repo_path=resolved_repo_path)
                     after.update(action="extension_load_error", companions={"action": "recovery_failed"})
                     _finalize_extension_reconcile(after, drive_root, skill, reason="companion_recovery_failed")
@@ -569,6 +569,12 @@ def ensure_companions_running(
                                 exc_info=discloses_failure(skill_name))
             raise
     return {"action": "started_missing" if started == missing else "start_deferred", "started": started, "missing": missing}
+
+
+def _load_failure(name: str, exc: BaseException, what: str = "load") -> str:
+    """The words a failed load is recorded with; a companion's refused port is already the sentence its card shows."""
+    plain = isinstance(exc, CompanionPortRefused)
+    return ("" if plain else f"skill {name!r} {what} failure: ") + failure_words(name, exc, typed=not plain)
 
 
 def load_extension(
@@ -719,7 +725,7 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
         except Exception as exc:
             unload_extension(skill.name)
             log.error("extension %s failed to catalog out-of-process", skill.name, exc_info=discloses_failure(skill.name))
-            return f"skill {skill.name!r} out-of-process catalog failure: {failure_words(skill.name, exc)}"
+            return _load_failure(skill.name, exc, "out-of-process catalog")
     module_key = _module_key(skill.name)
     api: Optional[PluginAPIImpl] = None
     try:
@@ -799,7 +805,7 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
             api._abort_registration()
         unload_extension(skill.name)
         log.error("extension %s failed to load", skill.name, exc_info=discloses_failure(skill.name))
-        return f"skill {skill.name!r} load failure: {failure_words(skill.name, exc)}"
+        return _load_failure(skill.name, exc)
     return None
 
 

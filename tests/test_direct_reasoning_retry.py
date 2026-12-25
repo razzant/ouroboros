@@ -132,7 +132,8 @@ def _run(lane, messages, *, asynchronous=False, adopt=False, effort="high", stre
         return error, pop_replay_omission()
 
 
-@pytest.mark.parametrize(("kind", "asynchronous"), [("thinking", False), ("redacted_thinking", True)])
+@pytest.mark.parametrize(("kind", "asynchronous"), [
+    ("thinking", False), ("redacted_thinking", False), ("redacted_thinking", True)])
 @pytest.mark.parametrize("settled", [False, True], ids=["active", "settled"])
 def test_generic_400_rebuilds_once_without_native_receipt_and_main_keeps_the_omission(lane, asynchronous, kind, settled):
     messages = _history(kind)

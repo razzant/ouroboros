@@ -44,7 +44,7 @@ def events(root, kind):
     return [row for row in rows if row.get("type") == kind]
 
 
-@pytest.mark.parametrize(("pin", "asynchronous"), [("", False), ("account-a", True)])
+@pytest.mark.parametrize(("pin", "asynchronous"), [("", False), ("account-a", False), ("account-a", True)])
 def test_released_auth_change_answers_from_one_new_operation_on_the_same_route(setup, asynchronous, pin):
     root, gateway, client = setup
     gateway.results, gateway.dispatch = [auth_refusal(), result()], ["not_started", "response_received"]
@@ -94,8 +94,10 @@ def test_a_second_auth_change_keeps_the_previous_refusal(setup, asynchronous):
 
 @pytest.mark.parametrize(("case", "asynchronous"), [
     ("unknown_outcome", False),
+    ("unknown_dispatch", False),
     ("unknown_dispatch", True),
     ("unreleased", False),
+    ("other_code", False),
     ("other_code", True),
 ])
 def test_only_a_released_typed_auth_change_is_asked_again(setup, monkeypatch, asynchronous, case):
@@ -157,10 +159,11 @@ def test_a_discarded_answer_ends_presence_no_start_but_not_the_repair(setup, mon
 
 
 @pytest.mark.parametrize(("asynchronous", "case"), [
-    (False, "released"), (True, "released"), (True, "received"), (False, "unknown"),
-    (True, "unreleased"), (False, "contradictory"), (True, "different_attempt"),
-    (False, "other_strict"), (True, "overlapping_strict"), (False, "other_code"),
-    (True, "same_error_twice"), (False, "text_only"),
+    (False, "released"), (True, "released"), (False, "received"), (True, "received"), (False, "unknown"),
+    (False, "unreleased"), (True, "unreleased"), (False, "contradictory"),
+    (False, "different_attempt"), (True, "different_attempt"), (False, "other_strict"),
+    (False, "overlapping_strict"), (True, "overlapping_strict"), (False, "other_code"),
+    (False, "same_error_twice"), (True, "same_error_twice"), (False, "text_only"),
 ])
 def test_legacy_resume_reissues_only_its_unstarted_auth_operation(setup, monkeypatch, asynchronous, case):
     from dataclasses import replace

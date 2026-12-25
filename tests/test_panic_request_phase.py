@@ -42,7 +42,6 @@ def test_public_panic_requests_attached_and_local_children_before_blocked_settle
     assert manager._proc is None and len(manager._panic_targets) == 1
     monkeypatch.setattr(daemon, "_MANAGER", manager)
     monkeypatch.setattr(local_model, "_manager", model)
-    monkeypatch.setattr(platform, "kill_process_on_port", lambda _: None)
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
     monkeypatch.setattr(server_control, "_persist_panic_controls", lambda _: None)
     receipt_calls, writes = [], []

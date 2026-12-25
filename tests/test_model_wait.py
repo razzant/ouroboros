@@ -432,6 +432,20 @@ def test_a_wait_on_the_local_runtime_observes_no_subscription_access(live_wait):
         assert ("availability_observation" in waiting, "access_reason" in waiting) == (local, not local), local
 
 
+def test_a_callers_own_control_resolves_only_its_wait_and_keeps_shared_task(live_wait):
+    """The task did not stop: its shared controller stays open and serves the caller's next call."""
+    root, transport, client, controller, events, _decide = live_wait
+    transport.results, transport.dispatch = [_refusal(), result()], ["not_started", "response_received"]
+    messages = [{"role": "user", "content": "hi"}]
+    with pytest.raises(model_wait.ModelWaitInterrupted, match="cancelled"):
+        client.chat(messages, MODEL, model_role="main",
+                    model_poll_control=lambda: "cancelled" if controller.waits else None)
+    assert list(events.queue)[-1]["resolution"] == "cancelled"
+    assert not controller.closed and len(transport.accepted_operations) == 1
+    assert all(row["state"] == "resolved" for row in load_task_result(root, "task-one")["model_waits"].values())
+    assert client.chat(messages, MODEL, model_role="main")[0] == result()["message"]
+
+
 def test_async_cancellation_resolves_only_its_wait_and_keeps_shared_task(live_wait, monkeypatch):
     root, transport, client, controller, events, _decide = live_wait
     transport.results = [_refusal()]
@@ -1305,7 +1319,8 @@ def test_a_waiting_row_names_the_processing_tier_its_call_pays(elapsed_quota_wai
     assert rows[0]["state"] == "waiting" and rows[0]["processing_preference"] == tier
 
 
-@pytest.mark.parametrize(("dispatch", "asynchronous"), [("not_started", False), ("response_received", True)])
+@pytest.mark.parametrize(("dispatch", "asynchronous"), [
+    ("not_started", False), ("response_received", False), ("response_received", True)])
 def test_confirmed_mixed_pool_waits_and_heals_on_the_same_live_call(elapsed_quota_wait, dispatch, asynchronous):
     root, transport, client, controller, events, _decide = elapsed_quota_wait
     transport.results = [result(outcome="failed", problem={
@@ -1387,6 +1402,7 @@ def test_mixed_pool_wait_keeps_calendar_deadline_and_existing_quota_union(live_w
 
 @pytest.mark.parametrize(("code", "asynchronous"), [
     ("auth_required", False),
+    ("subscription_window_exhausted", False),
     ("subscription_window_exhausted", True),
     ("credential_pool_exhausted", False),
 ])
