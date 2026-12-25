@@ -464,7 +464,8 @@ ouroboros/dialogue_positions.py — turns a row's place in the chat store into t
 ouroboros/dialogue_import.py — moves chats from the old JSONL logs into `state/dialog.sqlite` and writes them back for an older version (PERSISTENCE)
 ouroboros/dialogue_history_evidence.py — looks for signs of Projects in saved chats when `projects.json` is missing, to tell a first start from a loss
 ouroboros/dialogue_unpack.py — unpacks compressed progress rows in a stopped copy of the data folder for an older version; runs only by hand (PERSISTENCE)
-ouroboros/dialogue_word_index.py — keeps an index of the words in chats for `chat_history(words=…)`; only proposes rows (PERSISTENCE)
+ouroboros/dialogue_word_index.py — proposes chat rows by word for `chat_history(words=…)` (PERSISTENCE)
+ouroboros/dialogue_conversation_index.py — proposes chat rows by conversation ID, including unindexed rows (PERSISTENCE)
 ouroboros/room_membership.py — decides which rooms show a chat row, by its work, where it was written and what it answers (§3.1 "Main rows and host-stamped card rows")
 ouroboros/room_appearances.py — indexes the rows a Project shows though they were written elsewhere (PERSISTENCE)
 ouroboros/room_messages.py — keeps the time of each room's newest message, by which the sidebar orders Projects (§3.1 "Main rows and host-stamped card rows")

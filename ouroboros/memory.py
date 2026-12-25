@@ -679,7 +679,7 @@ class Memory:
                 predicate=None if newest else matches,
                 newest=newest, skip=max(0, offset) if newest else 0,
                 stamp_matches=chat_history_period(filters),  # a date bound fetches only the bodies it can keep
-                coordinates=seqs,
+                conversation=str(filters.get("conversation_id") or "").strip(), coordinates=seqs,
             )
             # "From latest" is by time: an imported earlier message, stored after newer rows, pages at its send time,
             # and its room's live rows read as the room does whichever of them the filters kept.
@@ -763,7 +763,7 @@ class Memory:
         predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
         room_id: Optional[int] = None, newest: int = 0, skip: int = 0,
         stamp_matches: Optional[Callable[[str], bool]] = None, coordinates: Optional[Dict[int, int]] = None,
-        include_consolidation: bool = True, upper: Optional[int] = None,
+        include_consolidation: bool = True, upper: Optional[int] = None, conversation: str = "",
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """A frozen SQL horizon with honest import/invalid-interval coverage.
 
@@ -772,13 +772,15 @@ class Memory:
         ``newest`` (a whole-stream read without A2A and without a predicate): only that many rows, the newest in
         reading order (``chat_chain.reading_tail``) less the newest ``skip``, with the whole order's count in
         ``matched_rows`` and ``coverage["reading_tail"]["total"]``; a timed room without its reading index reads
-        every row instead (and ``skip`` is the caller's to apply). ``stamp_matches``, ``predicate``'s own date check
-        (``chat_history_period``), scans indexed stamps on a complete import (``chat_chain.dated_rows``).
-        A pending import reads rows in coordinate order. The predicate decides each candidate in that order.
+        every row instead (and ``skip`` is the caller's to apply). On a complete import, A2A aside, ``stamp_matches``,
+        ``predicate``'s own date check (``chat_history_period``), scans indexed stamps (``chat_chain.dated_rows``); else
+        ``conversation``, the exact id it asks for, reads what ``dialogue_conversation_index`` proposes, and a
+        ``predicate`` alone reads every row in windows (``chat_chain.whole_stream``); any other whole-stream
+        read has one reader. The predicate decides each candidate in coordinate order.
         ``coordinates`` receives each kept row's stored coordinate by ``id`` of the returned row.
         Question recovery supplies its own ``upper`` and proves consolidation coverage separately on a miss.
         """
-        from ouroboros import chat_chain, dialogue_store as ds
+        from ouroboros import chat_chain, dialogue_conversation_index, dialogue_store as ds
 
         if upper is None:
             upper = ds.stream_end(self.drive_root, "chat")
@@ -788,10 +790,16 @@ class Memory:
                 if newest > 0 and exclude_a2a and predicate is None and room_id is None else None)
         if tail is None:
             # An unfinished import can still insert below the frozen end while index pages are being read.
-            dated = room_id is None and exclude_a2a and stamp_matches is not None and imported["imported"]
-            source = (chat_chain.dated_rows(self.drive_root, upper=upper, matches=stamp_matches) if dated else
-                      ds.iter_rows(self.drive_root, "chat", upper=upper) if room_id is None else
-                      chat_chain.room_rows(self.drive_root, room_id, upper=upper, gaps=shown))
+            settled = room_id is None and exclude_a2a and imported["imported"]
+            if settled and stamp_matches is not None:
+                source = chat_chain.dated_rows(self.drive_root, upper=upper, matches=stamp_matches)
+            elif settled and predicate is not None:  # an undated filter or search (``chat_history``)
+                source = (dialogue_conversation_index.rows(self.drive_root, conversation, upper=upper) if conversation
+                          else chat_chain.whole_stream(self.drive_root, upper=upper))
+            elif room_id is None:
+                source = ds.iter_rows(self.drive_root, "chat", upper=upper)
+            else:
+                source = chat_chain.room_rows(self.drive_root, room_id, upper=upper, gaps=shown)
             entries = []
             for entry in source:
                 if (not (exclude_a2a and is_a2a_chat_id(entry.row.get("chat_id")))
