@@ -1939,6 +1939,7 @@ def _routable_snapshot(pools=(), profiles=(), harnesses=None, *, legacy_accounts
         roster["accountPools"] = list(pools)
     return {
         "daemon": {"state": "running"},
+        "reads": {"accounts": "ok"},
         "harnesses": harnesses if harnesses is not None else [
             {"id": "claude", "status": "ok", "enabled": True, "models": [{"id": "claude-opus-5"}]},
             {"id": "codex", "status": "ok", "enabled": True, "models": [{"id": "gpt-5.6-sol"}]},
@@ -2203,11 +2204,14 @@ def test_no_routable_account_is_a_typed_failure_that_names_the_reason():
 def test_an_engine_with_no_accounts_authority_vouches_nothing():
     from ouroboros.gateway.onboarding import verified_harness_discoveries
 
-    discoveries, failure = verified_harness_discoveries({
-        "daemon": {"state": "running"}, "harnesses": [], "profiles": {}})
+    answered = {"daemon": {"state": "running"}, "harnesses": [], "profiles": {}, "reads": {"accounts": "ok"}}
+    discoveries, failure = verified_harness_discoveries(answered)
 
     assert discoveries == ()
     assert failure is not None and failure.code == "no_verified_account"
+    for said in ("not_read", "failed"):  # a sign-in ended meanwhile, or one read failed: nobody was counted
+        _none, failure = verified_harness_discoveries({**answered, "reads": {"accounts": said}})
+        assert failure.code == "daemon_unavailable" and "not read" in failure.detail
 
 
 def test_generic_settings_save_cannot_author_or_clear_preset_facts():
