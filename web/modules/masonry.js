@@ -1,4 +1,4 @@
-/* Absolute-position masonry for the Widgets list. `layout()` measures the
+/* Absolute-position masonry for the Widgets board and the cards of Browse. `layout()` measures the
    container and its items, plans the columns (`planMasonryLayout`, pure) and
    writes the plan back ONLY as narrow custom properties — `--masonry-w/-x/-y`
    on each item, `--masonry-h` on the container — which one static rule set in
