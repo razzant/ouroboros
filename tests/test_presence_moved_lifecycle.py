@@ -552,6 +552,9 @@ def test_saved_work_runs_in_its_carrier_after_taking_the_conversation_and_a_cras
                       result="Task is running.")
     _move(root, crashed, PROJECT)
     crash = {**built, "id": crashed, "_attempt": 2, "_working_recovery": {"cause": "worker_crash"}}
+    # Nor is one after a Restart whose newer state could not be frozen: the Restart's own source is still on the row.
+    kept = {**crash, "_attempt": 3, "_worker_crashes": 1, "_working_recovery": {"cause": "restart", "from_attempt": 1}}
+    assert not presence_carrier._authorized_continuation(kept)
     refused = presence_carrier.carry_presence_turn(dict(crash), out_q, root, root, worker_id=91)
     assert [event["type"] for event in refused] == ["task_done"]
     assert seen["built"] == 0 and frames[-1]["error"]["code"] == "presence_attempt_outcome_unknown"

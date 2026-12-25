@@ -1042,8 +1042,8 @@ def _authorized_continuation(task: Mapping[str, Any]) -> bool:
     if isinstance(handoff, Mapping):
         return bool(handoff.get("restart_transaction_id"))
     recovery = task.get("_working_recovery")
-    if isinstance(recovery, Mapping):
-        return str(recovery.get("cause") or "") != "worker_crash"
+    if isinstance(recovery, Mapping):  # beside a counted crash a failed relay can have kept an earlier return's source
+        return str(recovery.get("cause") or "") != "worker_crash" and not task.get("_worker_crashes")
     return bool(task.get("budget_resumed_at")) and int(task.get("_attempt") or 1) == 1
 
 
