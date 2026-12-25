@@ -1642,6 +1642,23 @@ def test_what_each_recorded_form_can_tell(tmp_path, monkeypatch, live, recorded,
         proc.kill(); proc.wait(timeout=5)
 
 
+@pytest.mark.parametrize("given_again", [False, True])
+def test_a_service_whose_number_another_process_bears_holds_nothing(tmp_path, given_again):
+    """Windows gives a number again soon. An ended service then showed as running in Background, its Stop stayed
+    unconfirmed and Continue of its task was refused, all over a stranger's process."""
+    from ouroboros import launch_custody
+
+    row = record_process(tmp_path, pid=os.getpid(), cmd="svc", purpose="service:web", scope="task", owner_task_id="t1",
+                         reap_process_group=False)
+    if given_again:
+        birth = row["fingerprint"].get("start_time_boot") or row["fingerprint"]["start_time"]
+        earlier = birth.replace(re.search(r"\d+", birth)[0], "1", 1)
+        ledger = ledger_path(tmp_path)
+        ledger.write_text(ledger.read_text(encoding="utf-8").replace(birth, earlier), encoding="utf-8")
+    held = launch_custody.unsettled_rows(tmp_path, {"t1"})
+    assert [(found["pid"], state) for found, state in held] == ([] if given_again else [(os.getpid(), "live")])
+
+
 @_POSIX_ONLY
 def test_a_birth_recorded_beside_an_older_fingerprint_settles_it(tmp_path):
     """The release before already wrote ``kernel_birth`` beside the rows of its single helpers and kept services, whose

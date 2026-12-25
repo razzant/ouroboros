@@ -11,7 +11,6 @@ nothing about escaped descendants; pre-spawn failure starts nothing.
 from __future__ import annotations
 
 import json
-import hashlib
 import os
 import pathlib
 import shlex
@@ -30,11 +29,12 @@ from ouroboros.platform_layer import (
     IS_WINDOWS,
     bootstrap_process_path,
     kill_pid_tree, kill_process_group_id, kill_process_tree,
-    pid_is_signalable, pid_provably_gone,
-    process_command, process_group_id,
+    pid_provably_gone,
+    process_group_id,
     request_process_tree_kill,
     scrub_repo_from_pythonpath, subprocess_new_group_kwargs,
 )
+from ouroboros.process_identity import birth_identity, process_kernel_birth
 from ouroboros.tool_access_roots import refuse_unusable_launch_folder
 from ouroboros.tool_custody import invocation_binding
 from ouroboros.utils import atomic_write_json, utc_now_iso
@@ -526,23 +526,15 @@ def _register_process(drive_root: pathlib.Path | None, payload: dict[str, Any], 
     if state_dir is None:
         return failed("executor_custody_unavailable") if binding.get("task_id") else None
     record_id = _safe_record_id(str(payload.get("record_type") or "process"))
-    host_command_sha256 = ""
-    try:
-        host_pid = int(payload.get("host_pid") or 0)
-    except (TypeError, ValueError):
-        host_pid = 0
-    if host_pid > 0:
-        host_command_sha256 = _process_command_sha256(host_pid)
     path = state_dir / f"{record_id}.json"
     record = {
         "schema_version": _PROCESS_RECORD_SCHEMA_VERSION,
         "owner": _PROCESS_RECORD_OWNER,
         "id": record_id,
         "created_at": utc_now_iso(),
+        **_birth_fields(_host_process(payload)["pid"]),
         **payload,
     }
-    if host_command_sha256:
-        record["host_command_sha256"] = host_command_sha256
     try:
         atomic_write_json(path, record, trailing_newline=True)
     except Exception:
@@ -602,35 +594,35 @@ def _load_process_record(path: pathlib.Path) -> dict[str, Any] | None:
         return None
 
 
-def _process_command_sha256(pid: int) -> str:
+def _birth_fields(pid: int) -> dict[str, str]:
+    """What proves the process at ``pid`` to a later stop, whatever it runs by then: the kernel's birth or, where a
+    system hides its boot identifier, the census's."""
+    if pid <= 0:
+        return {}
+    birth = process_kernel_birth(pid) or ""
+    if (birth_identity(birth) or ("ticks",))[0] != "ticks":
+        return {"kernel_birth": birth}
+    from ouroboros.process_census import birth_text
+
+    return {"host_birth": birth_text(pid)}
+
+
+def _host_process(record: dict[str, Any]) -> dict[str, Any]:
+    """The record's host process as a custody row names one. A record of an older release may hold only the text of a
+    command line: that proves neither this process nor another, so the record stays, unsignalled, until its PID is free."""
     try:
-        command = process_command(int(pid))
-    except Exception:
-        command = ""
-    if not command:
-        return ""
-    return hashlib.sha256(command.encode("utf-8", errors="replace")).hexdigest()
+        pid = int(record.get("host_pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    return {"pid": pid, "fingerprint": {"start_time_boot": record.get("kernel_birth") or ""}}
 
 
 def _host_pid_matches_record(record: dict[str, Any]) -> bool:
-    try:
-        host_pid = int(record.get("host_pid") or 0)
-    except (TypeError, ValueError):
-        return False
-    if host_pid <= 0:
-        return False
-    if _recorded_launch(record) and record.get("host_birth"):  # services too; a gated command exec'd past its hash
-        from ouroboros.process_custody import record_birth_matches
+    from ouroboros.process_custody import process_fingerprint_matches, record_birth_matches
 
+    if record.get("host_birth"):  # services and memory-gated commands carry it too
         return record_birth_matches(record)
-    expected = str(record.get("host_command_sha256") or "").strip()
-    if not expected:
-        # Windows has no POSIX command capture; macOS ps can also miss a spawn.
-        # Owner/schema/id were validated. Fallback requires signalability:
-        # pid_is_alive includes EPERM, which grants no right to kill. This
-        # protects foreign processes only for non-root (root can signal all).
-        return pid_is_signalable(host_pid)
-    return _process_command_sha256(host_pid) == expected
+    return process_fingerprint_matches(_host_process(record), require_measured=True)
 
 
 def _valid_process_record(path: pathlib.Path, record: dict[str, Any], *, check_identity: bool = True) -> bool:

@@ -19,7 +19,7 @@ def roots(tmp_path, monkeypatch):
     for root in (a, b):
         monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
         install_identity.initialize_install()
-    monkeypatch.setattr(executor, "_process_command_sha256", lambda pid: "")
+    monkeypatch.setattr(executor, "_birth_fields", lambda _pid: {})
     return a, b, bare
 
 

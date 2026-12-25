@@ -563,8 +563,8 @@ def retire_process_invocations(root: Any, *, pid: int, process_birth: str, kerne
 def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
     """Strict read of existing canonical executor custody without backend I/O.
 
-    Kill identity (command hash/signalability) is not a completion predicate:
-    failed probes, access denial and exec must not hide a still-live process.
+    Kill identity (the recorded birth) is not a completion predicate: a failed
+    probe or a denied access must not hide a still-live process.
     Legacy unattributed records cannot prove a specific task's custody.
     """
     import pathlib

@@ -20,16 +20,10 @@ import pytest
 
 def _sleeper():
     from ouroboros.platform_layer import subprocess_new_group_kwargs
-    from ouroboros import workspace_executor as executor
 
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                             **subprocess_new_group_kwargs())
-    for _ in range(200):  # the registered command hash must already be readable
-        if executor._process_command_sha256(proc.pid):
-            break
-        time.sleep(0.02)
-    return proc
 
 
 def _reap(*procs):
@@ -352,6 +346,7 @@ def test_a_target_recorded_after_the_stop_began_is_finished_by_the_next_start(tm
 def test_a_live_process_under_an_unproven_identity_is_never_signalled(tmp_path, monkeypatch, measurable):
     from ouroboros import owned_shutdown
     from ouroboros import workspace_executor as executor
+    from ouroboros.process_identity import process_kernel_birth
 
     _budget(monkeypatch, 0.5)
     data = tmp_path / "data"
@@ -360,10 +355,12 @@ def test_a_live_process_under_an_unproven_identity_is_never_signalled(tmp_path, 
         path = executor._register_process(data, {"record_type": "foreground", "executor_type": "local",
                                                   "executor_id": "host", "host_pid": proc.pid})
         record = json.loads(path.read_text(encoding="utf-8"))
-        record["host_command_sha256"] = "0" * 64  # the pid now names some other command
+        assert record["kernel_birth"] == process_kernel_birth(proc.pid)
+        record["kernel_birth"] = process_kernel_birth(os.getpid())  # the number now names another process
+        if not measurable:  # an older release wrote the text of the command line, or nothing
+            del record["kernel_birth"]
+            record["host_command_sha256"] = "0" * 64
         path.write_text(json.dumps(record), encoding="utf-8")
-        if not measurable:
-            monkeypatch.setattr(executor, "_process_command_sha256", lambda _: "")
         monkeypatch.setattr(executor, "_kill_host_pid", lambda _pid: pytest.fail("unproven identity signalled"))
         outcome = owned_shutdown.stop_owned_work(data)
         assert proc.poll() is None
@@ -371,8 +368,36 @@ def test_a_live_process_under_an_unproven_identity_is_never_signalled(tmp_path, 
             assert outcome["state"] == "completed" and not path.exists()
             event = json.loads((data / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()[0])
             assert event["outcome"] == "not_ours" and event["record_id"] == path.stem
+            assert event["recorded"] == {"start_time_boot": record["kernel_birth"]} and event["mismatches"] == ["start_time"]
         else:
             assert outcome["unconfirmed"] == [path.stem] and path.exists()
+    finally:
+        _reap(proc)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows starts another process instead of an exec")
+def test_a_recorded_command_that_became_another_program_is_still_ended(tmp_path, monkeypatch):
+    """An ``exec`` changes the command line and never the birth. Known by its text, our own command was a stranger by
+    then: the exit forgot it and left it running."""
+    from ouroboros import owned_shutdown
+    from ouroboros import workspace_executor as executor
+    from ouroboros.platform_layer import process_command, subprocess_new_group_kwargs
+
+    _budget(monkeypatch, 5)
+    data, go = tmp_path / "data", tmp_path / "go"
+    proc = subprocess.Popen(["/bin/sh", "-c", 'while [ ! -e "$1" ]; do sleep 0.05; done; exec sleep 60', "sh", str(go)],
+                            stdin=subprocess.DEVNULL, **subprocess_new_group_kwargs())
+    try:
+        path = executor._register_process(data, {"record_type": "foreground", "executor_type": "local",
+                                                  "executor_id": "host", "host_pid": proc.pid})
+        go.touch()
+        deadline = time.monotonic() + 20
+        while "sleep 60" != process_command(proc.pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert process_command(proc.pid) == "sleep 60"
+        outcome = owned_shutdown.stop_owned_work(data)
+        assert outcome["state"] == "completed" and not path.exists()
+        assert proc.wait(timeout=10) < 0, "ended by the exit's signal"
     finally:
         _reap(proc)
 

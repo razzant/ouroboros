@@ -635,11 +635,6 @@ def signal_pid(pid: int, signum: int = 0) -> bool:
     return True
 
 
-def pid_is_signalable(pid: int) -> bool:
-    """Whether this caller can signal a PID (POSIX signal-zero, Windows presence); not identity/ownership."""
-    return pid > 0 and (pid_is_alive(pid) if IS_WINDOWS else signal_pid(pid))
-
-
 # Typed ``deliver_signal`` outcomes: delivery proves no identity and no exit; only ``absent`` (ESRCH) means gone.
 SIGNAL_SENT, SIGNAL_ABSENT, SIGNAL_DENIED = "sent", "absent", "denied"
 SIGNAL_FAILED, SIGNAL_UNSUPPORTED = "failed", "unsupported"
