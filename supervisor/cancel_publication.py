@@ -1097,6 +1097,9 @@ def _stop_bound_runs_after_copyback_failure(q: Any, task_id: str, intent: Option
         log.warning("Could not reconcile bound runs while copy-back for %s is pending", task_id, exc_info=True)
 
 
+_OUTBOX_WAITS: Dict[str, dict] = {}  # task id -> since when its outbox could not be read (``outbox_read``)
+
+
 class MissCopybackPending(RuntimeError):
     """An addressed file recovery whose proof is still owed (messages contain no paths)."""
 
@@ -1387,13 +1390,17 @@ def _finalize_cancel_intent_on_miss(
         from ouroboros.store import StoreBusy, acquisition_budget
         from ouroboros.working_checkpoint import adopt_registered_answer, registered_answer
         from supervisor.task_reaper import _deferred_reap_jobs
+        from supervisor.worker_health import outbox_read
         registry_root = pathlib.Path(existing.get("budget_drive_root") or q.DRIVE_ROOT)
-        # A direct restore fence keeps a positively held answer, like dead-worker recovery.
-        # Other cancel paths (including pooled restore) keep their existing outcome.
-        owner = existing.get("execution_owner")
-        adopt = (isinstance(owner, dict) and owner.get("kind") == "direct"
-                 and bool(shutdown_cancel_text(active))
-                 and registered_answer(registry_root, task_id).get("basis") in {"owed", "exhausted", "delivered"})
+        # A direct restore fence keeps a positively held answer, like dead-worker recovery and by the same one read: a
+        # refused one returns the claim. Other cancel paths (including pooled restore) keep their existing outcome.
+        owner, registry = existing.get("execution_owner"), None
+        adopt = isinstance(owner, dict) and owner.get("kind") == "direct" and bool(shutdown_cancel_text(active))
+        if adopt:
+            registry = outbox_read(_OUTBOX_WAITS.setdefault(task_id, {}), registry_root)
+            _OUTBOX_WAITS.pop(task_id, None)
+            adopt = registered_answer(registry_root, task_id, registry=registry).get("basis") in {
+                "owed", "exhausted", "delivered"}
         if not deliver and not adopt and text and not path:  # the cascade owes the message
             _release_intent_claim(q, task_id, error="cascade salvage not preserved", intent=intent)
             return CANCEL_FAILED
@@ -1415,7 +1422,7 @@ def _finalize_cancel_intent_on_miss(
                 if not replaying and adopt:
                     adopted = adopt_registered_answer(q.DRIVE_ROOT, existing, task_id, cause="app_stop",
                                                       attempt=int(existing.get("task_attempt") or 0),
-                                                      registry_root=registry_root)
+                                                      registry_root=registry_root, registry=registry)
                 if not replaying and not adopted:
                     stored = write_task_result(
                         q.DRIVE_ROOT, task_id, STATUS_CANCELLED, _field_projector=observe_transition,
