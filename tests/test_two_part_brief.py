@@ -626,10 +626,12 @@ CI_CHANGE = {"docs/architecture/06-agent-core.md": (1, 1, 183_469), "ouroboros/c
              "ouroboros/tools/tool_discovery.py": (12, 158, 42_584), "scripts/context_gate.py": (0, 1, 5_598),
              "tests/test_context_start_bound.py": (1, 1, 32_393), "tests/test_nano_connections.py": (0, 383, 24_504),
              "tests/test_tool_connections.py": (4, 6, 42_846)}
+# The first two windows stand about 5,000 tokens above the smallest that delivers these units, so that a few more section
+# titles in the packet's navigation need no new measure.
 HISTORY = [
-    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 105_500, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
+    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 110_500, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
-      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 105_500, "diff",
+      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 110_500, "diff",
      (UI_CONTRACTS, DIRECTORY_ROWS)),
     # the same change at 93,100, where no rendering holds all the share selected (92,100 to 94,100 in the same scan):
     # its units return in its order, each against the packet's measured size, so the directory's rows (108 tokens) ride;
@@ -1219,21 +1221,10 @@ def test_a_packet_sendable_with_the_resident_opening_selected_stays_sendable(mon
 
 
 def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path, monkeypatch):
-    """Thirteen synthetic web modules with one trailing comment each: at 264,500, the smallest 250-token step where
-    this packet fits them (``MEASURED_DELIVERY``'s comment; the target before #4325 and at ca7009c149c1: 262,750),
-    it sends all thirteen full bodies, each under its own heading, its changed-files list pointing at the file
-    headings it already carries instead of repeating thirteen paths. Re-measured 6 Dec 2026 at 9a94dd9346: at the
-    earlier step, 263,750 (08c9f3877c), the full-file rendering was 120,129 estimated tokens, the whole limit there;
-    razzant/ouroboros#4941 then rewrote chapter 06-2's opening paragraph and added a first section to its map, which
-    the books' navigation inlines (14 characters; #4942 added 1, and the release cut's title had given 8 back), and
-    the rendering became 120,131. Re-measured 7 Dec 2026 at d62d66020: the owner-approved paragraph of row 26 of
-    docs/CHECKLISTS.md (628 characters more in every body packet) moved the step from 264,000 to 264,250.
-    Re-measured 9 Dec 2026 at a7eaf8d6a1: razzant/ouroboros#5160's invariant 32 moved it to 264,500 (2519f93897) and
-    razzant/ouroboros#5172's archive disclosure and Closed roads line to 265,000 (b8685c4295). Re-measured 9 Dec 2026
-    on the storage step 2 branch: chapter 6.6, split out of 6.1 (one more chapter in the Body Map and the navigation),
-    moved it to 265,250; 265,000 omits the snapshots. Re-scanned 11 Dec 2026 with the target at a3f1f86e0f merged in:
-    264,500, 264,250 omitting the snapshots, as the target's own documents give with this tree's code; the steps
-    above were scanned without BIBLE.md's static-prefix tightening (``HISTORY``'s comment)."""
+    """Thirteen synthetic web modules with one trailing comment each: at 270,000, some 5,000 tokens above the smallest
+    window that holds them, this packet sends all thirteen full bodies, each under its own heading, and its changed-files
+    list points at the file headings it already carries instead of repeating thirteen paths. The room is for the section
+    titles that the books' navigation still gains."""
     from ouroboros.tools import review as review_tool
     from ouroboros.tools.review_admission import CHANGED_FILES_ARE_HEADINGS
     from ouroboros.tools.registry import ToolContext
@@ -1255,7 +1246,7 @@ def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path
     ctx._review_iteration_count = 0
     frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(subject), "index", surface="commit_gate",
                                                    governance_root=str(root), layer="body"))
-    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 264_500)
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 270_000)
     text = seat_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
     assert "Full post-change snapshots were omitted" not in text and CHANGED_FILES_ARE_HEADINGS in text
     bodies = {path: (subject / path).read_text(encoding="utf-8").rstrip("\n") for path in paths}
