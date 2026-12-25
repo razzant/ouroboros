@@ -182,22 +182,14 @@ def _scrub_env(
 
 
 def _drain_pipe_with_cap(pipe, cap: int, buf: bytearray, overflow_flag: Dict[str, bool], label: str) -> None:
-    try:
-        while True:
-            chunk = pipe.read1(4096)  # what is there now: a full block may never come from a script that left a helper behind
-            if not chunk:
-                return
-            remaining = cap - len(buf)
-            if remaining <= 0:
+    """Keep the first ``cap`` bytes, taken as they come: a full block may never come from a script that left a helper
+    behind. The rest is read and dropped, or that helper would hang on a full pipe. The pipe closes with its last writer."""
+    with suppress(OSError, ValueError), pipe:
+        while chunk := pipe.read1(4096):
+            room = cap - len(buf)
+            buf.extend(chunk[:room])
+            if len(chunk) > room:
                 overflow_flag[label] = True
-                return
-            if len(chunk) > remaining:
-                buf.extend(chunk[:remaining])
-                overflow_flag[label] = True
-                return
-            buf.extend(chunk)
-    except (OSError, ValueError):
-        return
 
 
 def _attached(cmd: List[str], cwd: str, env: Dict[str, str]) -> Any:
@@ -365,11 +357,12 @@ def _run_skill_subprocess(
         try:
             proc.wait(timeout=5 if stop_by is None else seconds_left(stop_by))
         except subprocess.TimeoutExpired:
-            if stop_by is not None:
-                raise  # its kill and wait used this command's allowance; do not start it again
-            stop_by = time.monotonic() + 2
-            requested = _kill_process_group(proc, deadline=stop_by)
-            proc.wait(timeout=seconds_left(stop_by))
+            if stop_by is None:
+                stop_by = time.monotonic() + 2
+                requested = _kill_process_group(proc, deadline=stop_by)
+                proc.wait(timeout=seconds_left(stop_by))
+            elif not stopped:
+                raise  # its kill and wait used this command's allowance; a Stop says below that no end was seen
         for reader in (stdout_thread, stderr_thread):
             reader.join(timeout=2 if stop_by is None else min(2, seconds_left(stop_by)))
     except BaseException:
