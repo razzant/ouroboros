@@ -7,7 +7,7 @@
 
 import { syncResultFilesItem } from './result_files.js';
 import { syncReviewGateItem } from './review_gate_card.js';
-import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, readCandidateRemainder, renderLiveCardMeta,
+import { boundActivityPreview, cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, readCandidateRemainder, renderLiveCardMeta,
     TERMINAL_SUBAGENT_EVENTS, TERMINAL_TASK_STATUSES } from './chat_activity.js';
 import { anchorCard, referencesTaskOnly } from './chat_row_placement.js';
 import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
@@ -267,10 +267,25 @@ function noteChildFailure(record, evt, summary) {
     }
 }
 
+/** Whether the child's own answer on its card stands for this attempt: one that names no other does. */
+const answeredBy = (record, attempt) => Boolean(record.answerRow) && (attemptOf(record.answerRow) ?? attempt) === attempt;
+const reportedBy = (record, attempt) => record.childReport === attempt || answeredBy(record, attempt);
+
+/** An older frame of the attempt whose wordless ending stands: its report or error is what the card's line was missing.
+ *  Answers whether the line now says it. */
+function lendEarlierWords(record, { report, childFailure: failure, phase, activityPreview, activityLead }, attempt) {
+    const held = record.childFailure?.attempt === attempt ? record.childFailure : null;
+    if (!report || held?.priority || reportedBy(record, attempt) || record.phaseEl?.dataset.phase !== phase) return false;
+    if (report.result || report.trace) record.childReport = attempt;
+    if (failure) record.childFailure = { attempt, priority: failure.priority, source: failure.source };
+    Object.assign(record, { collapsedActivity: boundActivityPreview(activityPreview || ''), collapsedActivityLead: activityLead || '' });
+    return true;
+}
+
 export function childFailureLine(record) {
     const failure = record.childFailure, attempt = selectedChildAttempt(record);
     // Words that name no cause are said last: the attempt's own report, a row or a result, stands before them.
-    const reported = record.childReport === attempt || record.answerRow && (attemptOf(record.answerRow) ?? attempt) === attempt;
+    const reported = reportedBy(record, attempt);
     return record.isSubagent && record.finished && record.phaseEl?.dataset.phase !== 'done'
         && failure?.attempt === attempt && (failure.priority || !reported) ? childFailureText(failure.source) : null;
 }
@@ -306,12 +321,15 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
         anchorCard(record, rawTs);
         const current = !evt.enrichChildOutput && (attempt == null && (!summary.terminal || !summary.report && !record.finished)
             || (attempt ?? -1) >= selectedChildAttempt(record));
-        const slot = childEndingSlot(record, attempt, rawTs, current, summary, attemptOf(record.answerRow, true) === attempt && record.answerRow);
+        const slot = childEndingSlot(record, attempt, rawTs, current, summary, answeredBy(record, attempt));
         if (!slot) { observeChildStart(record, evt); record.paintMeta?.(); return false; }
         const filled = slot.childCauseTs && write({ ...evt, enrichChildOutput: true }, rawTs);  // an older frame's words fill its line first
         if (slot.lentCause) summary = summarizeSubagentCardFrame(evt, childId, { ...facts, ...slot.lentCause }, rawTs);
         Object.assign(summary, slot, slot.childCauseTs && { report: undefined, fullOutput: '', truncated: false });
-        if (slot.timelineOnly) return Boolean(summary.report && queueTaskLiveUpdate(summary, childId, rawTs));
+        if (slot.timelineOnly) {
+            if (current) summary.lent = lendEarlierWords(record, summary, attempt);
+            return Boolean(summary.report && queueTaskLiveUpdate(summary, childId, rawTs));
+        }
         if (summary.terminal) subagentTerminalChildren.add(childId);
         if (evt.system_type === 'subagent_started' && !isReplayActive()) noteChildStartAttempt(record, evt.task_attempt);
         observeChildStart(record, evt);
