@@ -630,28 +630,30 @@ def _persisted_response_payloads(drive_root):
 
 
 @pytest.mark.parametrize(
-    "transcript, conformance",
+    "transcript, conformance, shown",
     [
         # Schema-conformant: canonicalization legitimately reduces this to "[]".
-        ('{"findings": []}', "passed"),
-        # Narrative: light extraction replaces the whole thing.
-        ("I reviewed the diff at length and found nothing that blocks.\nNO_FINDINGS", ""),
+        ('{"findings": []}', "passed", "[]"),
+        # Narrative: the Light model reads its verdict; the story stays the answer, the reading after it.
+        ("I reviewed the diff at length and found nothing that blocks.\nNO_FINDINGS", "",
+         "I reviewed the diff at length and found nothing that blocks.\nNO_FINDINGS\n\n"
+         "The Light model read it as:\n\n```json\n[]\n```"),
     ],
 )
 def test_delegated_transcript_survives_canonicalization_durably(
-    tmp_path, fake_route, transcript, conformance
+    tmp_path, fake_route, transcript, conformance, shown
 ):
-    """P1: the session's own output is the cognitive artifact, and canonicalization
-    destroys it — `{"findings": []}` becomes `[]`, and extraction replaces a narrative
-    wholesale. Keeping it only in the executor made the decision unreconstructible
+    """P1: the session's own output is the cognitive artifact, and what the gate counts is
+    a form made from it — `{"findings": []}` becomes `[]`, and the Light model reads a
+    narrative into the same `[]`. Keeping it only in the executor made the decision unreconstructible
     once the process ended; it must reach the DURABLE record with its provenance."""
     fake_route.detail = _terminal_detail(transcript, conformance=conformance)
     result = run_review_request(_agent_request(), slots=[_agent_slot()],
                                drive_root=tmp_path, llm=FakeLLM())
     actor = result.actors[0]
 
-    # The canonical form is still what the gate parses...
-    assert actor["raw_text"] == "[]"
+    # The answer shows the canonical form, or a story with the form Light read from it...
+    assert actor["raw_text"] == shown
     # ...and the RAW transcript is recoverable from the durable response payload.
     carriers = [p for p in _persisted_response_payloads(tmp_path)
                 if str((p.get("message") or {}).get("session_transcript") or "")]
@@ -660,7 +662,7 @@ def test_delegated_transcript_survives_canonicalization_durably(
 
     prov = actor["usage"]["verdict_provenance"]
     assert prov["raw_transcript_chars"] == len(transcript)
-    assert prov["canonical_chars"] == len("[]")
+    assert prov["canonical_chars"] == len("[]")  # the form the gate read, whatever text the answer shows
     assert prov["raw_transcript_sha256"] != prov["canonical_sha256"]
     assert prov["verdict_method"] == actor["usage"]["verdict_method"]
     assert prov["conformance_trusted"] is (conformance == "passed")

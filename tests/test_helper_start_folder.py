@@ -229,12 +229,12 @@ def test_a_writer_named_a_folder_inside_git_is_answered_by_the_call_and_every_la
 def test_an_omitted_write_root_is_the_folder_its_description_names(start_registry, monkeypatch, tmp_path, parent):
     """Omitted, a shared writer goes into the folder it starts in, else its parent's own; only a parent without a
     folder gets a new shared Git tree. The words a caller reads before the call say so."""
-    from ouroboros.tools import control_delegation
+    from ouroboros.task_results import write_task_result
 
-    registry, args, home, _repo, _data, _outside = start_registry
+    registry, args, home, _repo, data, _outside = start_registry
+    write_task_result(data, registry._ctx.task_id, "running", root_task_id=registry._ctx.task_id)
     monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(tmp_path / "projects"))
     monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "true")
-    monkeypatch.setattr(control_delegation, "_COOP_SHARED_ROOTS", {})
     folder = home / "room"
     folder.mkdir()
     if parent == "with a folder":
@@ -319,10 +319,11 @@ def _admit_event(registry, data, repo):
 def test_bound_candidate_in_refused_room_checks_cooperative_root_before_git(start_registry, monkeypatch, location):
     import time
     from ouroboros import body_candidate
-    from ouroboros.tools import control_delegation
+    from ouroboros.task_results import write_task_result
 
     registry, args, home, repo, data, _outside = start_registry
     ctx = registry._ctx
+    write_task_result(data, ctx.task_id, "running", root_task_id=ctx.task_id)
     ctx.is_direct_chat, ctx.project_id = True, "project-fixture"
     ctx.task_metadata = {"_project_room_note": "The project folder was refused"}
     candidate = home / "working-copies" / "body-candidate"
@@ -331,7 +332,6 @@ def test_bound_candidate_in_refused_room_checks_cooperative_root_before_git(star
     monkeypatch.setattr(body_candidate, "_attribute_surface", lambda *a, **k: {})
     body_candidate.bind(ctx, {"candidate_id": "fixture", "path": str(candidate), "repo_dir": str(repo),
                              "used_at": time.time()})
-    monkeypatch.setattr(control_delegation, "_COOP_SHARED_ROOTS", {})
     projects = {"serving_checkout": repo, "candidate_checkout": candidate,
                 "sibling": repo.parent}[location] / "cooperative-projects"
     monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(projects))

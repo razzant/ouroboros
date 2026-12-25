@@ -22,7 +22,8 @@ BOOKS = {
                              "- [10. Key Invariants](architecture/10-key-invariants.md)\n"
                              "- [11. Frozen Contracts](architecture/11-frozen-contracts-v1.md)\n"),
     OWNER: "# 5. Loop\n\nHow a turn runs.\n\n## Turns\n\n" + "A turn ends once, and only its owner ends it.\n" * 4_000,
-    "docs/architecture/06-other.md": "# 6. Other\n\nAnother part.\n\n## Beside\n\nIt calls `ouroboros/loop.py` twice.\n\n## Apart\n\nNOT NEEDED.\n",
+    "docs/architecture/06-other.md": "# 6. Other\n\nAnother part.\n\n## Beside\n\nIt calls `ouroboros/loop.py` twice, for the price in \"What it costs\".\n\n"
+                                      "## What it costs\n\nTHE PRICE OF A CALL.\n\n## Apart\n\nNOT NEEDED.\n",
     "docs/architecture/10-key-invariants.md": "# 10. Key Invariants\n\nThe rules.\n\n1. ONE OWNER RULE.\n" + "A reason stands beside its rule.\n" * 1_000,
     "docs/architecture/11-frozen-contracts-v1.md": "# 11. Frozen Contracts\n\nThe contracts.\n\n## Shapes\n\nA FROZEN SHAPE.\n",
     "docs/DEVELOPMENT.md": "# Change\n\nHow.\n\n## Chapters\n\n- [Naming](development/01-naming.md)\n",
@@ -56,8 +57,9 @@ def test_each_seat_gets_the_chapters_of_the_declared_file_as_its_own_window_hold
     request = substrate.calls[0]["request"]
     assert [slot.slot_id for slot in substrate.calls[0]["slots"]] == ["wide", "narrow", "reader"]  # nobody was refused
     wide, narrow = (_user_text(request.slot_messages[seat][0]["content"]) for seat in ("wide", "narrow"))
-    for text in (wide, narrow):  # what every plan for the body is held to, and the one section that names the file
-        assert all(text.count(piece) == 1 for piece in ("ONE OWNER RULE.", "A FROZEN SHAPE.", BESIDE)) and "NOT NEEDED." not in text
+    for text in (wide, narrow):  # what every plan for the body is held to, the one section that names the file, what that refers to
+        assert all(text.count(piece) == 1 for piece in ("ONE OWNER RULE.", "A FROZEN SHAPE.", BESIDE, "THE PRICE OF A CALL."))
+        assert "NOT NEEDED." not in text
     assert wide.count(OWNED) == 1 and "Left out of this packet" not in wide
     assert OWNED not in narrow and f"Left out of this packet for room: `{OWNER}`." in narrow
     rows = {row["seat_id"]: row for row in _record(council)["asks"][0]["participants"]}

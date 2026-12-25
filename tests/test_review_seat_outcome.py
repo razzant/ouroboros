@@ -1227,7 +1227,8 @@ def test_a_final_blockers_pair_rides_beside_its_one_vote_masked_and_voting_nothi
     assert kept["earlier"]["text"].startswith("The initial report found a separate defect")
     assert "compute_digest(payload)" not in json.dumps(kept), "the earlier report is masked whole"
     assert (actor.status, actor.raw_text, actor.signal) == before and actor.usage["verdict_method"] == "paired_final_blocker"
-    seat = {**asdict(actor), "outcome": {"answers": {"change": {"verdict": "FAIL", "critical": 1}}}}
+    read = triad_review.parse_seat_answer({**asdict(actor), "text": actor.raw_text}, ("change",))
+    seat = {**asdict(actor), "outcome": {"answers": read.answers}}
     assert unvoted_shape(seat) == "", "the blocker stays the seat's one vote, never an unvoted pair"
     said = room_seat_words(seat)
     assert said.startswith("change FAIL (1 critical)") and said.endswith(

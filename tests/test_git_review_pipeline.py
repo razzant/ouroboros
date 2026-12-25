@@ -566,7 +566,7 @@ def test_a_recorded_wave_or_a_saved_error_keeps_its_own_reading(task, monkeypatc
     with_error = summary_after(triad_raw_results=[], status="failed", block_reason="infra_failure",
                                 block_details="the transport died")
     assert "does not confirm" not in with_error, with_error
-    assert "Last commit FAILED (infra_failure)" in with_error, with_error
+    assert "Last commit attempt FAILED (infra_failure)" in with_error, with_error
 
 
 # --- repo_write tool registration ---
