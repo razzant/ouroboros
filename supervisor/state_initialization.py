@@ -472,10 +472,11 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
             # have accepted, whose START_REQUESTED row outlived its worker. An owner Reset stops this
             # generation first, so no recovering seat ever rejoins it (rejoin_recorded_review is a live
             # seat's first step); unread, it would hold this Reset as delegated_starts_unknown forever.
-            # The custody owner reads that recorded start itself — the same read-only, per-engine bind
-            # the sweep's watched lane uses, never a send — so a positively bound run joins ``held`` for
-            # the normal Stop below. A miss, an unreachable engine or a foreign store leaves the start
-            # pending and this Reset interrupted: no answer about a review start reads as absence of work.
+            # The custody owner reads that recorded start itself, per engine and never as a send, so a
+            # positively bound run joins ``held`` for the normal Stop below. A start its own store does not
+            # know, that store is made to refuse (``delegate_accepted.decide_unclaimed``). An unreachable
+            # engine, a foreign store or any other gap leaves the start pending and this Reset interrupted:
+            # no answer about a review start reads as absence of work.
             runs.observe_review_pending_starts(drive_root)
             held = runs.open_runs(drive_root)
         for tree in sorted({runs.run_tree_id(run) for run in held}):

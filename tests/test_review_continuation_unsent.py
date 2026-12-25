@@ -200,10 +200,12 @@ def _start_recorded_then_crashed(a, monkeypatch, first):
 @pytest.mark.parametrize("carried,fact,may_close", [
     (False, "absent", True),
     (False, "local_refusal", True),
+    (False, "given_up", True),
     (False, "refused", False),
     (False, "turn_sealed", False),
     (True, "absent", False),
     (True, "local_refusal", False),
+    (True, "given_up", False),
     (True, "unsent", True),
     (True, "entered", False),
     (True, "task_id", False),
@@ -213,9 +215,11 @@ def _start_recorded_then_crashed(a, monkeypatch, first):
 def test_ended_review_continuation_closes_only_with_local_unsent_proof(tmp_path, carried, fact, may_close):
     """Drive the preview and its locked attempt-row write against the real invocation reducer, not a predicate stub."""
     from ouroboros import delegate_invocation as inv, review_state_custody as state_custody
+    from ouroboros.delegate_engine_claims import retire_reserved_start
     from ouroboros.gateways.claudexor_start_claims import RUN, TURN
     from ouroboros.review_state import CommitAttemptRecord, update_state
     from ouroboros.task_results import write_task_result
+    from ouroboros.tools.review_change_custody import custody_closed_seats
 
     decision = {"operation_id": "successor", "supersedes": "original", "invocation_id": "start", "surface": "multi_model_review"}
     now = "2026-12-14T09:00:00Z"
@@ -239,7 +243,9 @@ def test_ended_review_continuation_closes_only_with_local_unsent_proof(tmp_path,
             body["_thread_id"] = "thread"
         assert delegate_custody.record_start_requested(tmp_path, **event, surface=decision["surface"],
             idempotency_key="start", request=body,
-            daemon_store_id="fixture-store", handoff=inv.HANDOFF_UNSENT, **{inv.MODE: True})
+            daemon_store_id="fixture-store", handoff=inv.HANDOFF_UNSENT, **({} if fact == "given_up" else {inv.MODE: True}))
+        if fact == "given_up":  # by the pass over ended reviews' starts, before this review settled the seat itself
+            assert retire_reserved_start(tmp_path, {**event, "source": "review_substrate"})
         if fact in {"entered", "refused", "turn_sealed"}:
             assert delegate_custody.emit(tmp_path, delegate_custody.START_HANDOFF, event)
         if fact in {"refused", "turn_sealed"}:
@@ -272,6 +278,9 @@ def test_ended_review_continuation_closes_only_with_local_unsent_proof(tmp_path,
             assert delegate_custody.invocation_record(tmp_path, "start")["state"] == "failed_definite"
     else:
         assert result is None and current_row() == before
+        if fact in {"local_refusal", "given_up"}:  # a row that names its start settles by that start's own end
+            [seat] = custody_closed_seats(tmp_path, attempt, {})
+            assert (seat["operation_state"], seat["status"]) == ("not_dispatched", "not_dispatched")
         if receipt is not None:
             assert delegate_custody.invocation_record(tmp_path, "start")[inv.RECEIPT] == receipt
 

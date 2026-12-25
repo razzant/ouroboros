@@ -1471,11 +1471,11 @@ def test_a_review_seat_whose_read_is_refused_sends_nothing_where_its_store_permi
 LEFT = {"prompt": "review this", "mode": "ask", "access": "readonly"}
 
 
-def _left_start(root, token="left", *, task="t-ended", request=LEFT, source="review_substrate"):
+def _left_start(root, token="left", *, task="t-ended", request=LEFT, source="review_substrate", **extra):
     assert c.record_start_requested(
         root, run_id="", task_id=task, root_task_id=task, invocation_id=token, idempotency_key=token, request=request,
         route="some-route", project_id="", project_owned=False, source=source, surface="plan_review", slot_id="seat",
-        operation_id=f"op-{token}", handshake_store_id="store-a", store_identity_unproven=True)
+        operation_id=f"op-{token}", handshake_store_id="store-a", store_identity_unproven=True, **extra)
 
 
 def _look(root, monkeypatch, engine, *, live=(), admitted=lambda: True):
@@ -1657,11 +1657,12 @@ def _on_another_computer(engine):
 
 
 @pytest.mark.parametrize("lane", ["ended", "reset"])
-@pytest.mark.parametrize("request_body, ending", [(LEFT, "refused"), ({**LEFT, "_thread_id": "th-1"}, "refused"),
-                                                  ({**LEFT, "_thread_id": "th-1"}, "turn_sealed")], ids=["run", "turn", "turn_kept"])
+@pytest.mark.parametrize("request_body, ending", [
+    ({**LEFT, "scope": {"kind": "project", "root": "/a/copy", "ephemeral": True}}, "refused"),
+    ({**LEFT, "_thread_id": "th-1"}, "refused"), ({**LEFT, "_thread_id": "th-1"}, "turn_sealed")], ids=["run", "turn", "turn_kept"])
 def test_a_start_its_engine_does_not_know_is_sealed_there_and_closes(tmp_path, monkeypatch, lane, request_body, ending):
     """Nobody is left to send it, so the engine is made to decide: it issues the claim the plain create never had, refuses
-    it for good, and that receipt closes the start in every reader. Nothing is created, and the cost stays unknown."""
+    it, and that receipt closes the start in every reader. Nothing is created, and the cost stays unknown."""
     engine = _claims_engine(tmp_path)
     if ending == "turn_sealed":
         engine.settle_result = (200, {"status": ending, "turnId": "tn-1", "sealedAt": "2026-12-01T00:00:00Z"})
@@ -1671,7 +1672,8 @@ def test_a_start_its_engine_does_not_know_is_sealed_there_and_closes(tmp_path, m
             "reset": lambda: reconcile.observe_review_pending_starts(tmp_path)}[lane]
     closed, = look()
     assert (closed["action"], closed["reason"]) == ("invocation_closed", f"engine_claim_{ending}")
-    assert [row["body"] for row in engine.pending.values()] == [LEFT] and engine.creates == []
+    assert [row["body"] for row in engine.pending.values()] == [
+        {key: value for key, value in request_body.items() if key != "_thread_id"}] and engine.creates == []
     failed, = _rows(tmp_path, c.START_FAILED, "left")
     record = c.invocation_record(tmp_path, "left")
     assert failed["definite"] is True and failed["engine_claim_receipt"] == record["engine_claim_receipt"]
@@ -1685,6 +1687,60 @@ def test_a_start_its_engine_does_not_know_is_sealed_there_and_closes(tmp_path, m
     assert c.invocation_record(tmp_path, "left") == record and len(engine.lookups) == 1
 
 
+@pytest.mark.parametrize("lane", ["ended", "reset"])
+@pytest.mark.parametrize("sender, closes", [("plain", True), ("claimed_dead", True), ("claimed_alive", False)])
+def test_a_start_only_reserved_for_a_continuation_is_given_up_without_asking(tmp_path, monkeypatch, lane, sender, closes):
+    """Its own record says that no sender ever entered it, which proves more than any engine could: it closes unsent, at
+    no cost, and its review can settle the seat as it settles any choice it never sent. A claimed one waits until the
+    process that recorded it is dead."""
+    from ouroboros import delegate_invocation as inv, review_operation
+
+    controller = {"pid": 1, "started": "then"}
+    claimed = {inv.MODE: True, inv.CLAIM_SENDER: controller} if sender != "plain" else {}
+    monkeypatch.setattr(review_operation, "controller_state", lambda who: (
+        "dead" if who == controller and sender == "claimed_dead" else "alive"))
+    engine = _claims_engine(tmp_path)
+    _left_start(tmp_path, handoff=inv.HANDOFF_UNSENT, **claimed)
+    monkeypatch.setattr(reconcile, "attach_only_gateway", engine.gateway)
+    outcomes = _look(tmp_path, monkeypatch, engine) if lane == "ended" else reconcile.observe_review_pending_starts(tmp_path)
+    assert engine.lookups == engine.claim_requests == engine.creates == []
+    record = c.invocation_record(tmp_path, "left")
+    if not closes:
+        assert record["state"] == "pending" and not any(row["action"] != "invocation_retained" for row in outcomes)
+        return
+    assert [row["action"] for row in outcomes] == (["invocation_closed_unsent"] if lane == "ended" else [])
+    assert record["state"] == "failed_definite" and "engine_claim_receipt" not in record and c.pending_invocations(tmp_path) == []
+    assert "closed_unpriced" not in current.task_snapshot(tmp_path, "t-ended", include_closed_cost=True)
+
+
+def test_a_reserved_start_a_sender_entered_is_decided_by_the_engine(tmp_path, monkeypatch):
+    from ouroboros import delegate_invocation as inv
+
+    engine = _claims_engine(tmp_path)
+    _left_start(tmp_path, handoff=inv.HANDOFF_UNSENT)
+    assert c.emit(tmp_path, c.START_HANDOFF, {"invocation_id": "left", "task_id": "t-ended"})
+    closed, = _look(tmp_path, monkeypatch, engine)
+    assert closed["reason"] == "engine_claim_refused" and engine.pending["left"]["sealed"]
+
+
+@pytest.mark.parametrize("arrives", ["pause", "continue"])
+def test_what_arrives_while_the_claim_is_issued_still_forbids_the_decision(tmp_path, monkeypatch, arrives):
+    """The decision cannot be taken back, so the controls and the end of the review are asked right before it. Issuing
+    decided nothing: the next pass is given the same claim."""
+    from ouroboros import delegate_engine_claims as claims
+
+    engine, live, held = _claims_engine(tmp_path), set(), []
+    _left_start(tmp_path)
+    allowed = claims._may_seal
+    monkeypatch.setattr(claims, "_may_seal", lambda *args: not held and allowed(*args))
+    engine.after_issue = lambda _key: held.append(True) if arrives == "pause" else live.add("t-ended")
+    assert _look(tmp_path, monkeypatch, engine, live=live) == []
+    assert not engine.pending["left"]["sealed"] and "start_lookup" not in c.pending_invocations(tmp_path)[0]
+    held.clear(), live.clear()
+    closed, = _look(tmp_path, monkeypatch, engine, live=live)
+    assert closed["reason"] == "engine_claim_refused" and len(engine.pending) == 1
+
+
 def test_work_the_claim_names_after_a_not_found_is_bound(tmp_path, monkeypatch):
     engine = _claims_engine(tmp_path)
     _left_start(tmp_path)
@@ -1696,7 +1752,7 @@ def test_work_the_claim_names_after_a_not_found_is_bound(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("case, reason", [
     ("keeps_no_claims", "accepted_start_not_found"), ("another_store", "accepted_start_not_found"),
-    ("another_computer", "accepted_start_not_found"),
+    ("another_computer", "accepted_start_not_found"), ("registered_folder", "accepted_start_not_found"),
     ("refuses_the_claim", "engine_claim_issue_refused"), ("forgot_its_run", "accepted_start_unbound"),
     ("paused", ""), ("issue_lost", ""), ("settlement_lost", ""), ("sealed_but_unheard", "")])
 def test_a_start_its_engine_cannot_decide_stays_unknown(tmp_path, monkeypatch, case, reason):
@@ -1705,7 +1761,8 @@ def test_a_start_its_engine_cannot_decide_stays_unknown(tmp_path, monkeypatch, c
     from ouroboros import delegate_engine_claims as claims
 
     engine = _claims_engine(tmp_path)
-    _left_start(tmp_path, request={**LEFT, "_thread_id": "th-1"} if case == "another_computer" else LEFT)
+    _left_start(tmp_path, request={**LEFT, **{"another_computer": {"_thread_id": "th-1"}, "registered_folder": {
+        "scope": {"kind": "project", "root": "/a/folder"}}}.get(case, {})})
     with monkeypatch.context() as fault:
         if case == "keeps_no_claims":
             engine.support = False
@@ -1715,6 +1772,8 @@ def test_a_start_its_engine_cannot_decide_stays_unknown(tmp_path, monkeypatch, c
             engine.store = "store-b"
         elif case == "paused":
             fault.setattr(claims, "_may_seal", lambda *_args: False)
+        elif case == "registered_folder":
+            pass  # another project may hold that path by now, so neither answer is about this start for sure
         elif case == "forgot_its_run":
             engine.settle_result = (200, {"status": "accepted_unretained", "acceptedAs": {"kind": "job", "id": "job-1"}})
         elif case in ("settlement_lost", "sealed_but_unheard"):
@@ -1735,7 +1794,7 @@ def test_a_start_its_engine_cannot_decide_stays_unknown(tmp_path, monkeypatch, c
         assert (row.get("start_lookup") or {}).get("reason", "") == reason and len(engine.lookups) == (1 if reason else 2)
         assert _rows(tmp_path, c.START_FAILED, "left") == [] and engine.creates == []
         assert any(claim["sealed"] for claim in engine.pending.values()) is (case == "sealed_but_unheard")
-        if case in ("keeps_no_claims", "another_store", "another_computer"):
+        if case in ("keeps_no_claims", "another_store", "another_computer", "registered_folder"):
             assert engine.claim_requests == [], "none of them is asked for a claim"
     engine.settle_result = None
     if not reason:
@@ -1798,15 +1857,48 @@ def test_what_an_older_body_only_looked_up_is_asked_for_once_more(tmp_path, monk
     assert closed["action"] == "invocation_closed"
 
 
-@pytest.mark.parametrize("change", [{"store_id": "store-b"}, {"status": "accepted_unretained"}, {"decided_at": ""}, {}],
-                         ids=["another_store", "no_refusal", "undated", "whole"])
-def test_only_the_recorded_stores_own_refusal_closes_an_unclaimed_start(tmp_path, change):
+REFUSED = {"claim_id": "sc-" + "1" * 32, "store_id": "store-a", "operation": "run.create", "thread_id": None,
+           "request_digest": "sha256:" + "a" * 64, "status": "refused", "decided_at": "2026-12-25T00:00:00Z"}
+
+
+@pytest.mark.parametrize("change, bound", [
+    ({"store_id": "store-b"}, False), ({"status": "accepted_unretained"}, False), ({"decided_at": ""}, False), ({}, True),
+    ({}, False)], ids=["another_store", "no_refusal", "undated", "bound_after_all", "whole"])
+def test_only_the_recorded_stores_own_refusal_closes_an_unclaimed_start(tmp_path, change, bound):
+    """Also where the start's row says pending beside a run that names it, as a stale partial import leaves it."""
+    from ouroboros import store
+    from ouroboros.delegate_invocation import INVOCATIONS
+
     _left_start(tmp_path)
-    receipt = {"claim_id": "sc-" + "1" * 32, "store_id": "store-a", "operation": "run.create", "thread_id": None,
-               "request_digest": "sha256:" + "a" * 64, "status": "refused", "decided_at": "2026-12-25T00:00:00Z", **change}
-    written = c.emit(tmp_path, c.START_FAILED, {"run_id": "", "invocation_id": "left", "task_id": "t-ended",
-                                               "definite": True, "reason": "engine_claim_refused", "engine_claim_receipt": receipt})
-    assert bool(written) is (not change) and len(c.pending_invocations(tmp_path)) == (1 if change else 0)
+    if bound:
+        with store.open_store(tmp_path, write=False) as txn:
+            rows = {name: (key, txn.get_row(name, key)) for name, key in (
+                ("custody_open", "invocation:left"), (INVOCATIONS, "left"))}
+        assert c.record_started(tmp_path, c.RunCustody(run_id="run-1", task_id="t-ended", invocation_id="left"))
+        with store.open_store(tmp_path, write=True) as txn:
+            for name, (key, row) in rows.items():
+                txn.put_row(name, key, row)
+    written = c.emit(tmp_path, c.START_FAILED, {
+        "run_id": "", "invocation_id": "left", "task_id": "t-ended", "definite": True, "reason": "engine_claim_refused",
+        "engine_claim_receipt": {**REFUSED, **change}})
+    closes = not (change or bound)
+    assert bool(written) is closes and len(c.pending_invocations(tmp_path)) == (0 if closes else 1)
+
+
+@pytest.mark.parametrize("entered", [False, True])
+def test_a_reservation_closes_only_as_unsent_and_a_sent_start_never_so(tmp_path, entered):
+    from ouroboros import delegate_invocation as inv
+    from ouroboros.delegate_accepted import close_unclaimed
+
+    _left_start(tmp_path, handoff=inv.HANDOFF_UNSENT)
+    if entered:
+        assert c.emit(tmp_path, c.START_HANDOFF, {"invocation_id": "left", "task_id": "t-ended"})
+    record = {"invocation_id": "left", "task_id": "t-ended"}
+    wrong = {"receipt": REFUSED} if not entered else {"unsent": True}
+    assert close_unclaimed(tmp_path, None, record, "wrong", **wrong)["action"] == "invocation_retained"
+    right = {"receipt": REFUSED} if entered else {"unsent": True}
+    assert close_unclaimed(tmp_path, None, record, "right", **right)["action"] == "invocation_closed"
+    assert [row["reason"] for row in _rows(tmp_path, c.START_FAILED, "left")] == ["right"]
 
 
 @pytest.mark.parametrize("supported", [True, False])

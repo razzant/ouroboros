@@ -19,7 +19,8 @@ from threading import Lock
 from typing import Any, Callable
 from uuid import uuid4
 
-from ouroboros.delegate_invocation import CLAIM, CLAIM_FAILURE, CLAIM_RETURNED, CLAIM_SENDER, HANDOFF_UNSENT, INVOCATIONS, MODE, RECEIPT
+from ouroboros.delegate_invocation import (CLAIM, CLAIM_FAILURE, CLAIM_RETURNED, CLAIM_SENDER, HANDOFF_UNSENT, INVOCATIONS, MODE, RECEIPT,
+                                           sealed_later)
 from ouroboros.gateways import claudexor_start_claims as wire
 
 log = logging.getLogger(__name__)
@@ -586,14 +587,21 @@ def _close(root, gateway, key, raw, reason, receipt=None, history=None, *, failu
     return bool(written or same)
 
 
-def reset_reserved_start(root, record):
-    """Only the post-stop Reset door may retire an unused reservation after the recorded controller died."""
+def retire_reserved_start(root, record):
+    """Retire a reservation no sender entered, for a caller that proved nobody is left to use it (Reset's after the stops,
+    an ended review's): a claimed one once its recorded controller died, one from before claims at once, because its sender
+    reads it again under the lock this closing takes."""
     from ouroboros.remote_stops import owed
     from ouroboros.review_operation import controller_state
 
     if owed(record):
         closed = close_stopped_empty(root, record, reset=True)
         return closed is not None and closed["action"] == "invocation_closed_unsent"
+    if not opted_in(record):
+        from ouroboros.delegate_accepted import close_unclaimed
+
+        return close_unclaimed(root, None, record, "continuation_start_unsent", unsent=True,
+                               basis="its handoff was never entered")["action"] == "invocation_closed"
     key = record["invocation_id"]
     with _send_lease(root, key) as held:
         try:
@@ -849,11 +857,10 @@ def closed_result(record):
     if facts.get("status") in _CLOSED:
         reason = "engine_claim_turn_sealed" if facts["status"] == "turn_sealed" else "engine_claim_refused"
         failure = record.get(CLAIM_FAILURE) or {}
-        # Sealed only after its plain create (``delegate_accepted.decide_unclaimed``), a start is not proven unrun.
-        late = facts["status"] == "refused" and not opted_in(record)
+        late = sealed_later(record)
         return {"reason": failure.get("code", reason), "detail": words({"claim_resolution": facts}) if not late else (
-                    "The engine held no work of this start and now refuses it for good. "
-                    "Whether an earlier run of it was forgotten, and what it cost, is unknown."),
+                    "The engine held no work of this start and refused it. "
+                    "Whether it had forgotten an earlier run of it, and what that cost, is unknown."),
                 "facts": {**({} if late else {"definitely_unrun": True}), "claim_resolution": facts,
                           **{k: failure[k] for k in ("reset_at", "continuation_of", "superseded_by_head") if k in failure}}}
     return None
@@ -907,10 +914,11 @@ def admits(txn, event: dict) -> bool:
     raw, intact = _current(txn, iid, positive_only=stop_binding)
     if not opted_in(raw):
         if RECEIPT in event and closing:  # ``delegate_accepted.decide_unclaimed``: a claim sealed for a plain create
-            from ouroboros.delegate_invocation import _read as addressed
+            from ouroboros.delegate_invocation import _read as addressed, bound_runs
 
-            held, claim = addressed(txn, iid) or {}, _tuple(event[RECEIPT])
-            return (kind == c.START_FAILED and held.get("state") == "pending" and claim is not None
+            bound, claim = bound_runs(txn, iid), _tuple(event[RECEIPT])
+            held = addressed(txn, iid, bound=bound) or {}
+            return (kind == c.START_FAILED and not bound and held.get("state") == "pending" and claim is not None
                     and held["request"]["task_id"] == event.get("task_id")
                     and claim["store_id"] == _recorded_store(held["request"]) and wire.valid_closure(event[RECEIPT], claim))
         return kind not in transitions and RECEIPT not in event and not (empty_stop or stop_binding)

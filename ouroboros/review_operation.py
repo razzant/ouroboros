@@ -1191,7 +1191,7 @@ def stopped_review_start(root: Any, *, task_id: str, root_task_id: str, surface:
         token = next(iter(tokens)) if len(tokens) == 1 else ""
         found = inv.invocation_record(root, token) if token else inv.operation_record(root, named, seat_id, run_id=run_id)
         start = {**found, **({"invocation_id": token} if token else {})} if found else {}
-        state, own = str(start.get("state") or ""), str(start.get("run_id") or "")
+        state, own = "pending" if inv.sealed_later(start) else str(start.get("state") or ""), str(start.get("run_id") or "")
         never_sent = bool(decision) and not run_id and (
             state in ("", "failed_definite") or (state, start.get("handoff")) == ("pending", inv.HANDOFF_UNSENT))
         expected = {"task_id": task_id, "surface": surface, "slot_id": seat_id, "operation_id": named, "root_task_id": next(iter(roots), task_id)}

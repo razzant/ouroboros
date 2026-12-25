@@ -47,6 +47,12 @@ def start_is_unsent(record: Mapping[str, Any]) -> bool:
             and record.get(CLAIM) is None and not record.get("run_id"))
 
 
+def sealed_later(record: Mapping[str, Any]) -> bool:
+    """The engine refused a claim issued only after this start's plain create (``delegate_accepted.decide_unclaimed``):
+    nothing of the start is alive or can still arrive, but that it never ran is not proven."""
+    return (record.get(RECEIPT) or {}).get("status") == "refused" and MODE not in record and CLAIM not in record
+
+
 def operation_key(operation_id: str, slot_id: str) -> str:
     return json.dumps([operation_id, slot_id], ensure_ascii=False)
 

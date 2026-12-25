@@ -223,8 +223,8 @@ def test_seats_whose_starts_the_engine_closed_after_the_end_settle_and_tell_no_r
     for owed in (2, 0):
         assert late_review_marks._collect_ended_plan_asks(harness.drive, None, candidates=["task-1"]) == owed
     seats = _rows(harness)
-    assert {seat: (row["status"], bool(row.get("reply"))) for seat, row in seats.items()} == {
-        "s1": ("failed", False), "s2": ("not_dispatched", False)}
+    assert {seat: (row["status"], row["cost_kind"], bool(row.get("reply"))) for seat, row in seats.items()} == {
+        "s1": ("failed", "unknown", False), "s2": ("not_dispatched", "subscription", False)}
     with store.open_store(harness.drive, write=False) as txn:
         assert txn.set_rows(late_review_marks.OWED_SET) == {}
     assert asked == [] and ChronicleStore(harness.drive).active_marks(None) == [] and barrier.calls == [["s1", "s2"]]

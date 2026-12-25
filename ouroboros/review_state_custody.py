@@ -1152,6 +1152,9 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
             state = "in_flight"  # retain the original operation even if the attach or its acknowledgement fails
         if claimed:
             facts = resolution(current.get(RECEIPT))
+        elif current.get("state") == "failed_definite" and not current.get(RECEIPT):  # as ``_observe_delegated_review`` says it
+            return "", claim_closure_actor(slot, operation_id, row, "The daemon definitively refused this reviewer's start.",
+                                           None, code="")
         record, run_id, _started = recover_review_start(
             custody, root, token, str(request.task_id or ""), str(request.surface or ""),
             slot_id=str(slot.slot_id or ""), operation_id=operation_id, record=current)

@@ -93,10 +93,11 @@ def recover_review_start(custody, drive, token, task_id, surface, *, slot_id="",
         from ouroboros.delegate_engine_claims import closed_result, opted_in, words
         from ouroboros.delegate_invocation import CLAIM, RECEIPT
 
-        if opted_in(record):
+        closed = closed_result(record)  # also of a start that had no claim until the engine sealed one
+        if closed or opted_in(record):
             binding = tuple(str(record.get(key) or "") for key in ("task_id", "surface", "slot_id", "operation_id"))
             if binding == (task_id, surface, slot_id, operation_id):
-                if closed := closed_result(record):
+                if closed:
                     facts = closed["facts"]
                     raise review_claim_failure(closed["reason"], closed["detail"], facts["claim_resolution"],
                                                reset_at=facts.get("reset_at", ""))

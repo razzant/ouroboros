@@ -14,6 +14,7 @@ from ouroboros.delegate_invocation import CLAIM, HANDOFF_UNSENT, MODE, RECEIPT
 from ouroboros.gateways import claudexor_start_claims as wire
 from ouroboros.review_price import skill_result_usage, skill_review_progress
 from ouroboros.review_records import ReviewSlot
+from ouroboros.review_session_usage import incomplete_review_cash
 from ouroboros.task_results import write_task_result
 from supervisor.state import reconstruct_task_cost
 from tests.test_delegate_engine_claims import ClaimEngine
@@ -71,7 +72,7 @@ def test_closed_claim_reader_retains_diagnostic_gap_without_an_open_start(tmp_pa
         assert not own["cost_custody"]["pending_invocation_ids"]
         assert own["cost_final"] is False and own["accounted_upper_bound_usd"] is None
         assert own["cost_presentation"]["accounting_open"] is False
-        assert cost_display(own) == "unknown (diagnostic cost of a closed delegated start)"
+        assert cost_display(own) == "unknown (cost of a closed delegated start)"
         tree = usage.usage_breakdown(tmp_path, root_task_id="tree", include_custody=True)
         assert tree["cost_custody"]["closed_unpriced_invocation_ids"] == ["ordinary"] and not tree["cost_final"]
         assert not tree["by_task"]["buyer"]["cost_final"]
@@ -275,8 +276,9 @@ def test_an_unclaimed_starts_end_says_only_what_it_proves(tmp_path, sealed):
         return
     actor, disposition = seen
     assert disposition == review_operation.COLLECTED and (actor.operation_state, actor.status) == ("settled", "error")
-    assert repaired["error"] == actor.error and "now refuses it for good" in actor.error and not actor.raw_text
+    assert repaired["error"] == actor.error and "held no work of this start and refused it" in actor.error and not actor.raw_text
     assert actor.usage["cost"] is repaired["usage"]["cost"] is None and "definitely_unrun" not in repaired["custody_closure"]
+    assert incomplete_review_cash(actor.usage) and incomplete_review_cash(repaired["usage"])  # no subscription covers it
 
 
 @pytest.mark.parametrize("ending", ["live", "accepted_unretained", "accepted_unavailable"])

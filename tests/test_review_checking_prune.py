@@ -1262,7 +1262,7 @@ def test_the_start_that_could_still_bind_a_run_is_recorded_under_the_copys_own_t
 def test_an_ended_reviews_copy_follows_what_became_of_its_lost_start(tmp_path, monkeypatch, fate):
     """The server's pass over real custody (#5843). The engine is asked about a start that lost its answer once its task
     and every review operation of it are over. An accepted run is bound, the sweep settles it, and its copy goes, saved.
-    What the engine does not know it is made to refuse for good, and the copy goes in that very pass, on the save an ended
+    What the engine does not know it is made to refuse, and the copy goes in that very pass, on the save an ended
     task's copy gets. An engine that cannot (it keeps no claims) leaves the copy whatever its age, counted apart with the
     oldest such start's date."""
     from ouroboros import delegate_custody as custody
