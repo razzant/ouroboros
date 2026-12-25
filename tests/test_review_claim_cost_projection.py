@@ -28,15 +28,15 @@ def _billing_trees(root, *trees):
         write_task_result(root, tree, "running", root_task_id=tree)
 
 
-def _requested(root, token, *, task="buyer", tree="tree", wave="", reserve=False, **extra):
+def _requested(root, token, *, task="buyer", tree="tree", wave="", reserve=False, claimed=True, **extra):
     assert custody.record_start_requested(
         root, task_id=task, root_task_id=tree, invocation_id=token, idempotency_key=token,
         request={"prompt": "Review the candidate", "access": "readonly", "mode": "ask"},
         route="test", handshake_store_id="store", review_skill="weather" if wave else "", review_wave_id=wave,
-        **{MODE: True}, **({"handoff": HANDOFF_UNSENT} if reserve else {}), **extra)
+        **({MODE: True} if claimed else {}), **({"handoff": HANDOFF_UNSENT} if reserve else {}), **extra)
 
 
-def _close(root, token, status=None, *, task="buyer"):
+def _close(root, token, status=None, *, task="buyer", claimed=True):
     ref = {"invocation_id": token, "task_id": task}
     if status is None:
         assert custody.emit(root, custody.START_UNSENT, {**ref, "definite": True})
@@ -44,7 +44,8 @@ def _close(root, token, status=None, *, task="buyer"):
     turn = status == "turn_sealed"
     claim = {"claim_id": "sc-" + "1" * 32, "store_id": "store", "operation": wire.TURN if turn else wire.RUN,
              "thread_id": "thread" if turn else None, "request_digest": "sha256:" + "1" * 64}
-    assert custody.emit(root, custody.ENGINE_CLAIM, {**ref, CLAIM: claim})
+    if claimed:
+        assert custody.emit(root, custody.ENGINE_CLAIM, {**ref, CLAIM: claim})
     receipt = {**claim, "status": status, "decided_at": STAMP,
                **({"turn_id": "retained-turn", "sealed_at": STAMP} if turn else {})}
     assert custody.emit(root, custody.START_FAILED, {**ref, "definite": True, RECEIPT: receipt})
@@ -244,6 +245,38 @@ def test_cold_seat_and_attempt_repair_agree_on_exact_claim_closure(tmp_path, sta
         result = {"state": "settled", "verdict": {"aggregate": "NOT_DISPATCHED"},
                   "panel": {"assigned": ["slot"]}, "rows": [{**repaired, "seat_id": "slot"}]}
         assert skill_result_usage(tmp_path, "weather", result) == {"rounds": 0, "total_tokens": 0, "total_usd": 0.0}
+
+
+@pytest.mark.parametrize("sealed", [True, False], ids=["sealed_later", "never_read"])
+def test_an_unclaimed_starts_end_says_only_what_it_proves(tmp_path, sealed):
+    """Sealed after its plain create, a start is closed at an unknown price and not called unrun; one whose request the
+    engine never read cost nothing. The seat's cold reader and the attempt's repair agree."""
+    from ouroboros.tools.review_change_custody import custody_closed_seats
+
+    _billing_trees(tmp_path, "tree")
+    _requested(tmp_path, "seat", claimed=False, source="review_substrate", surface="multi_model_review",
+               slot_id="slot", operation_id="seat-op")
+    if sealed:
+        _close(tmp_path, "seat", "refused", claimed=False)
+    else:
+        assert custody.emit(tmp_path, custody.START_FAILED, {"invocation_id": "seat", "task_id": "buyer", "definite": True,
+                                                             "reason": "engine_request_too_large", "status_code": 413})
+    record = {**custody.invocation_record(tmp_path, "seat"), "invocation_id": "seat"}
+    row = {"operation_id": "seat-op", "slot_id": "slot", "pending_invocation_id": "seat",
+           "operation_state": "in_flight", "status": "error", "usage": {"cost": 0.0}}
+    seen = review_session_custody.pending_claim_observation(
+        tmp_path, None, ReviewSlot(slot_id="slot", model="test"), row, "seat-op", record, decide=False, usage_ctx=None)
+    [repaired] = custody_closed_seats(tmp_path, SimpleNamespace(task_id="buyer", triad_raw_results=[row], scope_raw_result={}), {})
+    own = reconstruct_task_cost("buyer", fields=True, drive_root=tmp_path)
+    assert own["cost_final"] is not sealed
+    if not sealed:
+        assert seen is None and (repaired["operation_state"], repaired["status"]) == ("not_dispatched", "not_dispatched")
+        assert "claim_resolution" not in repaired["usage"]
+        return
+    actor, disposition = seen
+    assert disposition == review_operation.COLLECTED and (actor.operation_state, actor.status) == ("settled", "error")
+    assert repaired["error"] == actor.error and "now refuses it for good" in actor.error and not actor.raw_text
+    assert actor.usage["cost"] is repaired["usage"]["cost"] is None and "definitely_unrun" not in repaired["custody_closure"]
 
 
 @pytest.mark.parametrize("ending", ["live", "accepted_unretained", "accepted_unavailable"])

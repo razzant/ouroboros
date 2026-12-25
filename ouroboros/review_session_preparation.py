@@ -49,7 +49,8 @@ def render_review_session_prompt(request: Any, slot: Any, task: str) -> str:
 
 # Claudexor 6.7.0's HTTP body reader defaults to 10 MiB for runs and thread turns. Its catalog only
 # declares some harnesses' text limits. Recheck at an engine pin: too high brings back HTTP 413 for
-# busy rooms; too low sends more of the discussion by file.
+# busy rooms; too low sends more of the discussion by file. Every release up to 6.11.0 has this bound, so a start it
+# refused was never accepted (``delegate_accepted.decide_unclaimed``).
 ENGINE_POST_BODY_BYTES = 10 * 1024 * 1024
 # What a turn's body carries beside its prompt and instructions: options, paths, the execution grant, a schema.
 _POST_OPTIONS_BYTES = 64 * 1024

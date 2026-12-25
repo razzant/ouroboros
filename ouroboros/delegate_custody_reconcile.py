@@ -385,10 +385,11 @@ def observe_review_pending_starts(drive_root: Any) -> List[Dict[str, Any]]:
     (``review_session_custody.rejoin_recorded_review``); the Reset's profile-work check runs once this
     generation's own stops are confirmed, so no seat ever recovers and the start would stay pending
     forever — holding the Reset as ``delegated_starts_unknown`` with nobody left to resolve it. This pass
-    is attach-only, grouped by engine and scoped to those review rows. A legacy start can only be read;
-    a claim-mode start can also be decided by the engine for its exact claim (#5147). Binding an acceptance
+    is attach-only, grouped by engine and scoped to those review rows. A claim-mode start is decided by the
+    engine for its exact claim (#5147), a legacy one it does not know for a claim issued now
+    (``delegate_accepted.decide_unclaimed``). Binding an acceptance
     leaves Stop to the caller (``stop_tree_runs``); a valid refusal receipt closes the start without creating
-    or replaying it. A miss, unreadable request, unreachable or foreign store, unsettled claim or bare legacy
+    or replaying it. An unreadable request, unreachable or foreign store, unsettled claim or bare legacy
     refusal keeps the start pending and the Reset interrupted.
     """
     from ouroboros.delegate_engine_claims import reset_reserved_start
@@ -410,7 +411,8 @@ def observe_review_pending_starts(drive_root: Any) -> List[Dict[str, Any]]:
 
 # The answers that leave a start unknown for as long as the same store and engine release serve.
 _LEAVES_UNKNOWN = frozenset({"accepted_start_not_found", "accepted_start_refused", "accepted_start_unsupported",
-                             "accepted_start_store_mismatch", "accepted_turn_without_run", "engine_claim_store_mismatch"})
+                             "accepted_start_store_mismatch", "accepted_turn_without_run", "engine_claim_store_mismatch",
+                             "engine_claim_issue_refused"})
 
 
 def _engine_cannot_say(read: Dict[str, Any], store_id: str) -> bool:
@@ -430,10 +432,11 @@ def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], adm
     is read as Reset reads it (``_observe_pending_invocation``): at the engine it was recorded for, attached to and never
     started, under its own key, never sent again. An accepted run is bound and settled by the sweep like any other; a
     start is closed only by its own claim, which the engine refused or which its dead sender never saved
-    (``settle_saved``). An answer that leaves it unknown (``_engine_cannot_say``) is kept on its row
-    (``START_LOOKED_UP``) with the store and engine release that gave it, and that start is asked for again only once
-    another store or release serves: a request body can be tens of megabytes; an engine's heaviest go last. ``admitted()``
-    is asked before each start. Returns the starts that no longer wait: bound (here or by another reader) or closed."""
+    (``settle_saved``), or, where it has none, by the engine's decision (``delegate_accepted.decide_unclaimed``). An
+    answer that leaves it unknown (``_engine_cannot_say``) is kept on its row (``START_LOOKED_UP``) with the store and
+    engine release that gave it, and that start is asked for again only once another store or release serves: a request
+    body can be tens of megabytes; an engine's heaviest go last. ``admitted()`` is asked before each start. Returns the
+    starts that no longer wait: bound (here or by another reader) or closed."""
     from ouroboros.delegate_invocation import snapshot
     from ouroboros.execution_domain import engine_factory, engine_groups
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -451,7 +454,8 @@ def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], adm
         try:
             with engine_factory(ref, attach_only_gateway, attach=False)() as gateway:
                 gateway.handshake()
-                serving = {"store_id": gateway.store_identity, "engine_version": gateway.engine_version}
+                # ``asked``: a body before ``decide_unclaimed`` only looked, so what it kept is asked for once more.
+                serving = {"store_id": gateway.store_identity, "engine_version": gateway.engine_version, "asked": "to_decide"}
                 for record in starts:
                     if not admitted():
                         break
@@ -730,10 +734,11 @@ def _observe_pending_invocation(drive_root: Any, gateway: Any, record: Dict[str,
 
     A watcher only reads; it can record an engine decision already made, never seal a new one. Only the lanes that
     know its owner gone, Reset's after the stop and ``look_up_ended_review_starts``, pass ``settle`` to permit a
-    decision for a saved claim. A miss keeps the owner, retry token and Pause intact. No lane re-sends or cancels;
+    decision: for a saved claim, or for a start that has none (``delegate_accepted.decide_unclaimed``). A miss keeps
+    the owner, retry token and Pause intact. No lane re-sends or cancels;
     the existing owners of an open run still own its fate.
     """
-    from ouroboros.delegate_accepted import recover
+    from ouroboros.delegate_accepted import decide_unclaimed, recover
     from ouroboros.delegate_engine_claims import opted_in, settle_saved
     from ouroboros.delegate_pending import request_body
     from ouroboros.review_session_custody import _recover_recorded_review_start
@@ -748,6 +753,8 @@ def _observe_pending_invocation(drive_root: Any, gateway: Any, record: Dict[str,
         asked = {**record, "request": body}
         held, receipt = (_recover_recorded_review_start(drive_root, gateway, asked, str(record["invocation_id"]))
                          if _custody().review_owned_source(record.get("source")) else recover(drive_root, gateway, asked))
+        if held is None and settle:
+            held, receipt = decide_unclaimed(drive_root, gateway, asked, receipt)
     if held is not None and receipt["action"] == "accepted_start_bound":
         _custody().emit(drive_root, _custody().RECONCILED, receipt)
     return receipt

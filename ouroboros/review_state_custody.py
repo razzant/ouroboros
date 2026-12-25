@@ -1284,10 +1284,11 @@ def pending_claim_observation(root, request, slot, row, operation_id, record, *,
         recorded_source_delivery,
     )
 
-    if not opted_in(record) or record.get("state") == "started":
+    own = closed_result(record or {})  # also of a start that had no claim until the engine sealed one
+    if not (own or opted_in(record)) or record.get("state") == "started":
         return None
     gap = recorded_source_delivery(record)
-    if own := closed_result(record):
+    if own:
         facts = own["facts"]
         actor = claim_closure_actor(slot, operation_id, row, own["detail"], facts["claim_resolution"],
                                     code=own["reason"], reset_at=facts.get("reset_at", ""))

@@ -24,7 +24,7 @@ from ouroboros.review_dispatch import review_operation_binding, review_reconcili
 from ouroboros.review_records import ReviewActorRecord
 from ouroboros.tools import plan_review as pr
 from tests._cases import chosen_rows
-from tests._kept_session_final import GONE, _engine, exited_controller, kept_session_final
+from tests._kept_session_final import GONE, STORE, _engine, exited_controller, kept_session_final
 from tests._review_session_route_shared import (  # noqa: F401 - pytest fixtures (the offline delegated route)
     _owned_gateway_uses_each_test_transport,
     fake_route,
@@ -132,6 +132,13 @@ def test_cold_read_keeps_an_unbound_producers_transport_failure_without_resendin
     assert barrier.calls == [["s1"]]
 
 
+def _left_by_a_dead_process(request, slot, operation):
+    """The row facts of a delegated seat whose controller is gone and whose start is named."""
+    token = f"inv-{slot.slot_id}"
+    return {"pending_invocation_id": token, "usage": {"review_controller": GONE},
+            "recovery_binding": {**review_operation_binding(request, slot, operation), "pending_invocation_id": token}}
+
+
 @pytest.mark.parametrize(("silence", "door"), [
     ("opening", "read"), ("run_read", "ask"), ("opening", "gate"), ("run_read", "after_end")])
 def test_every_final_this_host_kept_reaches_its_plan_while_the_engine_is_silent(harness, silence, door):
@@ -148,20 +155,14 @@ def test_every_final_this_host_kept_reaches_its_plan_while_the_engine_is_silent(
     harness.monkeypatch.setattr("ouroboros.usage_accounting.record_subscription_session",
                                 lambda run_id, **_: money.append(run_id))
     exited_controller(harness.monkeypatch)
-    controller = GONE
     said = {"s1": ("No rollback step.", "Say how it is undone."), "s2": ("Nobody owns the export.", "Name its owner.")}
-
-    def released(request, slot, operation):
-        token = f"inv-{slot.slot_id}"
-        return {"pending_invocation_id": token, "usage": {"review_controller": controller},
-                "recovery_binding": {**review_operation_binding(request, slot, operation), "pending_invocation_id": token}}
 
     def as_sent():
         return {seat: {key: row.get(key) for key in ("operation_id", "recovery_binding", "route", "model", "owner_marked", "slot")}
                 for seat, row in _rows(harness).items()}
 
     harness.state["slots"] = _slots(("s1", "m/a", "session"), ("s2", "m/b", "session"))
-    barrier = _install(harness, _Barrier(harness.drive, pending=said, row_extra=dict.fromkeys(said, released)))
+    barrier = _install(harness, _Barrier(harness.drive, pending=said, row_extra=dict.fromkeys(said, _left_by_a_dead_process)))
     _write(harness.make_ctx(), ask="council")
     for seat, (prose, objection) in said.items():
         entry, kept = kept_session_final(harness.drive, *barrier.sent[seat], run_id=f"run-{seat}", token=f"inv-{seat}",
@@ -192,6 +193,41 @@ def test_every_final_this_host_kept_reaches_its_plan_while_the_engine_is_silent(
             seat: ("answered", prose, [{"id": "o1", "text": objection}], f"thread-{seat}") for seat, (prose, objection) in said.items()}
         assert as_sent() == sent and barrier.calls == [["s1", "s2"], *([["s2"]] if door == "ask" else [])]
         assert asked.count(("handshake",)) == len(money) == 2 and custody.custody_rows(harness.drive) == booked
+
+
+def test_seats_whose_starts_the_engine_closed_after_the_end_settle_and_tell_no_room(harness):
+    """Two lost starts of an ended task were decided at the engine (#5843): one sealed there, one never read. The pass
+    after the end settles both seats at once, without a reply or an engine call, and leaves no mark in the task's room."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import late_review_marks, store
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.task_results import write_task_result
+
+    exited_controller(harness.monkeypatch)
+    harness.state["slots"] = _slots(("s1", "m/a", "session"), ("s2", "m/b", "session"))
+    barrier = _install(harness, _Barrier(harness.drive, pending={"s1", "s2"},
+                                         row_extra=dict.fromkeys(("s1", "s2"), _left_by_a_dead_process)))
+    _write(harness.make_ctx(), ask="council")
+    receipt = {"claim_id": "sc-" + "1" * 32, "store_id": STORE, "operation": "run.create", "thread_id": None,
+               "request_digest": "sha256:" + "a" * 64, "status": "refused", "decided_at": "2026-12-25T00:00:00Z"}
+    for seat, ended in (("s1", {"reason": "engine_claim_refused", "engine_claim_receipt": receipt}),
+                        ("s2", {"reason": "engine_request_too_large", "status_code": 413})):
+        request, slot, operation = barrier.sent[seat]
+        start = {"invocation_id": f"inv-{seat}", "task_id": request.task_id, "root_task_id": request.task_id}
+        assert custody.record_start_requested(
+            harness.drive, **start, idempotency_key=start["invocation_id"], surface=request.surface, slot_id=slot.slot_id,
+            operation_id=operation, route="codex", source="review_substrate", handshake_store_id=STORE, request={"prompt": "q"})
+        assert custody.emit(harness.drive, custody.START_FAILED, {**start, "definite": True, **ended})
+    write_task_result(harness.drive, "task-1", "completed", chat_id=1, result="The author ended.")
+    asked = _engine(harness.monkeypatch)
+    for owed in (2, 0):
+        assert late_review_marks._collect_ended_plan_asks(harness.drive, None, candidates=["task-1"]) == owed
+    seats = _rows(harness)
+    assert {seat: (row["status"], bool(row.get("reply"))) for seat, row in seats.items()} == {
+        "s1": ("failed", False), "s2": ("not_dispatched", False)}
+    with store.open_store(harness.drive, write=False) as txn:
+        assert txn.set_rows(late_review_marks.OWED_SET) == {}
+    assert asked == [] and ChronicleStore(harness.drive).active_marks(None) == [] and barrier.calls == [["s1", "s2"]]
 
 
 def test_cold_collection_reads_a_delegated_seat_attach_only_and_names_a_dead_api_seat_unknown(harness):

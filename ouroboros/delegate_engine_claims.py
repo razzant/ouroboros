@@ -849,8 +849,12 @@ def closed_result(record):
     if facts.get("status") in _CLOSED:
         reason = "engine_claim_turn_sealed" if facts["status"] == "turn_sealed" else "engine_claim_refused"
         failure = record.get(CLAIM_FAILURE) or {}
-        return {"reason": failure.get("code", reason), "detail": words({"claim_resolution": facts}),
-                "facts": {"definitely_unrun": True, "claim_resolution": facts,
+        # Sealed only after its plain create (``delegate_accepted.decide_unclaimed``), a start is not proven unrun.
+        late = facts["status"] == "refused" and not opted_in(record)
+        return {"reason": failure.get("code", reason), "detail": words({"claim_resolution": facts}) if not late else (
+                    "The engine held no work of this start and now refuses it for good. "
+                    "Whether an earlier run of it was forgotten, and what it cost, is unknown."),
+                "facts": {**({} if late else {"definitely_unrun": True}), "claim_resolution": facts,
                           **{k: failure[k] for k in ("reset_at", "continuation_of", "superseded_by_head") if k in failure}}}
     return None
 
@@ -902,6 +906,13 @@ def admits(txn, event: dict) -> bool:
         return not stop_binding and not empty_stop
     raw, intact = _current(txn, iid, positive_only=stop_binding)
     if not opted_in(raw):
+        if RECEIPT in event and closing:  # ``delegate_accepted.decide_unclaimed``: a claim sealed for a plain create
+            from ouroboros.delegate_invocation import _read as addressed
+
+            held, claim = addressed(txn, iid) or {}, _tuple(event[RECEIPT])
+            return (kind == c.START_FAILED and held.get("state") == "pending" and claim is not None
+                    and held["request"]["task_id"] == event.get("task_id")
+                    and claim["store_id"] == _recorded_store(held["request"]) and wire.valid_closure(event[RECEIPT], claim))
         return kind not in transitions and RECEIPT not in event and not (empty_stop or stop_binding)
     if not intact or raw["request"]["task_id"] != event.get("task_id"):
         return False
