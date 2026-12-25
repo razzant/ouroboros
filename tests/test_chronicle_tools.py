@@ -536,7 +536,9 @@ def test_rows_read_attributes_each_row_by_its_source_fields_as_text(tmp_path):
     bounded = _memory_read(ctx_for(tmp_path), rows=True, **{"from": addr(rows[1]), "to": addr(rows[2])})
     assert len(bounded.split("\n")) == 4
     missing = _memory_read(ctx_for(tmp_path), rows=True, **{"from": "row:1@" + ts(9) + "#" + "a" * 12})
-    assert "TOOL_ARG_ERROR" in missing and "row_missing" in missing
+    assert "TOOL_ARG_ERROR" in missing and "row_missing" in missing and "period={from, to}" in missing
+    wrong = _memory_read(ctx_for(tmp_path), rows=True, **{"from": addr(rows[1])[:-12] + "a" * 12})
+    assert "TOOL_ARG_ERROR" in wrong and "row_mismatch" in wrong and addr(rows[1]) not in wrong  # it may be another room's
 
 
 @pytest.mark.parametrize("host_card", [False, True], ids=["task-card", "host-card"])
