@@ -1,6 +1,6 @@
 # DEVELOPMENT.md — Development Principles & Module Guide
 
-This handbook tells how Ouroboros's own code is changed: what a change of each kind has to keep, why, and which test or review holds it. No rule here stands above judgment. When a rule and the code disagree, find out which one is wrong and correct it in the same change, the rule as well as the code (chapter 01).
+This handbook tells how Ouroboros's own code is changed: what a change of each kind has to keep, why, and which test or review holds it. No rule here stands above judgment. When a rule and the code disagree, find out which one is wrong and correct that side in the same change, whether it is the rule or the code (chapter 01).
 
 Open the chapter whose title names what you are about to change; its first lines say which cases it covers. When a rule changes, rewrite the sentence that states it and keep no record of the past here. How these texts are written and what they may cost is in chapter 02, "Documentation contract".
 

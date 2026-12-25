@@ -73,7 +73,7 @@ Patch marks, switches and open sections in place. When Settings redraws a saved 
 - `select.ui-control` clips its value, or a long value makes the page scroll sideways.
 - A grid that is itself a size container never uses `auto-fit`, because older WebKit gives such columns no width there (WebKit bug 256047, `tests/test_design_system_css_static.py`). Use `auto-fill` if every column is filled, else make the element around the grid the container.
 
-**Use `:has()` only on the element the rule styles,** never `.a:has(.b) .c`, or WebKit can re-check the whole document on every change and make a busy chat paint in jerks. Two more forms are as slow: a combinator (space, `>`, `+` or `~`) inside `:is()`, `:where()` or `:not()` in its argument, and `:has()` on a chat message container. Never test `:empty`, `:focus` or `:focus-within` inside `:has()` either, because WebKit keeps its first answer when content changes. `tests/test_design_system_css_static.py` refuses all four forms and shows how to rewrite them. No browser test shows these faults, because none measures cost and Playwright's newer WebKit does not keep the old answer.
+**Use `:has()` only on the element the rule styles,** never `.a:has(.b) .c`, or WebKit can re-check the whole document on every change and make a busy chat paint in jerks. Two more forms are as slow: a combinator (space, `>`, `+` or `~`) inside `:is()`, `:where()` or `:not()` in its argument, and `:has()` on an element that holds the rows of a room: the feed, a room's panel, the chat page, `body`, `html` or `:root`. On one message `:has()` is allowed. Never test `:empty`, `:focus` or `:focus-within` inside `:has()` either, because WebKit keeps its first answer when content changes. `tests/test_design_system_css_static.py` refuses all four forms and shows how to rewrite them. No browser test shows these faults, because none measures cost and Playwright's newer WebKit does not keep the old answer.
 
 ### Words and values
 
@@ -226,7 +226,7 @@ The tests are `web/tests/widget*.test.js`, `tests/test_widget_asset_leases.py`, 
 
 A skill serves both files through its own route, reading them with `ouroboros.server_web.read_author_kit_assets(request.app.state.repo_dir)` at each GET, never when it registers. Give this function no cache, no endpoint in the core and no way around the sign-in.
 
-The kit stays optional, and an author may override any part of it. An open frame keeps the style it was loaded with: the app neither polls for a new theme nor reloads the frame for it. `tests/test_author_ui_kit.py` and `tests/test_author_ui_kit_browser.py` prove that the files come from the installed source and that the examples work in real frames, not that the kit fits the content policy or the application of any author.
+The kit stays optional, and an author may override any part of it. An open frame keeps the style it was loaded with: the app neither polls for a new theme nor reloads the frame for it. `tests/test_author_ui_kit.py` and `tests/test_author_ui_kit_browser.py` prove that the files come from the installed source and that the examples work in real frames, not that the kit fits the Content-Security-Policy or the application of any author.
 
 ### Invariant: notifications ring for live events only
 
