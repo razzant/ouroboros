@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from ouroboros.delegate_capture_attempt import failure_retry
 from ouroboros.skill_loader import (
     _SKILL_DIR_CACHE_NAMES,
     SkillPayloadUnreadable,
@@ -123,6 +124,7 @@ def test_a_folder_nobody_could_list_makes_the_release_unreadable_and_a_vanished_
                     with pytest.raises(SkillPayloadUnreadable) as refused:
                         read(root)
                     assert refused.value.relpath == "included" and refused.value.err.errno == number
+                    assert failure_retry(refused.value) == ("changed_input" if name == "EACCES" else "transient")
         assert compute_content_hash(root) == _expected_hash(payload)
 
 
