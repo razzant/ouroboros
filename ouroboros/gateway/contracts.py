@@ -1069,6 +1069,7 @@ class ProviderTestRequest(TypedDict):
     # The built-in compatible pair under test; absent = the historical resolution (its Clear blanks both addresses).
     api_key_setting: NotRequired[Literal["OPENAI_COMPATIBLE_API_KEY", "OPENAI_API_KEY"]]
     connection_edit: NotRequired[str]  # the edit revision of the saved connection the draft was drawn from
+    connections_if_unchanged: NotRequired[str]  # setup's named-list read token, instead of Settings' connection_edit
     draft_only: NotRequired[bool]  # a named Add draft, never an overlay on a saved connection
 
 
@@ -1077,7 +1078,7 @@ class ProviderTestResponse(TypedDict):
     error: NotRequired[str]
     caution: NotRequired[str]  # the request went to a server that named no program, whatever the outcome
     code: NotRequired[Literal["ollama_guard_consent", "ollama_guard_held", "ollama_guard_unavailable"]]  # a failed Test's withheld send: consent needed, an address hold, an Ollama to upgrade
-    model: NotRequired[str]  # Kimi profiles: the model ID the Test's request named, whatever the outcome; absent if none was sent or it is unsafe to show (llm_probe._model_label)
+    model: NotRequired[str]  # Kimi and Hopscotch: the ID the Test request named, pass or fail; absent before dispatch or if unsafe to show (llm_probe._model_label)
 
 
 class ExecutorRef(TypedDict, total=False):
@@ -1409,6 +1410,7 @@ class LogTailResponse(TypedDict, total=False):
 class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding/subagents/preview accepts this same draft and declarations and returns an editable actor list without saving it.
     """Setup draft and choices; subscriptionsConnected requests a live account read, and the server re-proves fresh install."""
     role_tiers_if_unchanged: str  # the bootstrap's tier token: Start refuses 409 tiers_changed_elsewhere once it moved; the role map is then sent only as a choice
+    connections_if_unchanged: str  # with OUROBOROS_CONNECTIONS: bootstrap's read token, stale draft gets 409
     subscriptionsConnected: bool
     skipSubscriptionPresets: bool
     OUROBOROS_SUBAGENTS: Dict[str, Any]

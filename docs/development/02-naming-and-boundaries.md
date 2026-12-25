@@ -217,6 +217,7 @@ The main records are in these modules under `ouroboros/`:
 | that OpenCode Go wants an id for each conversation, since a shared one can mix two | `opencode_go.py` |
 | the region of a QwenCloud key, its token limits, efforts and quota errors | `qwencloud.py` |
 | the two products of Kimi, the Kimi Code membership and Chat on the Open Platform | `kimi_code.py`, `kimi_payg.py` |
+| that Hopscotch keeps a cached prefix for five minutes only and takes no `medium` effort for GLM | `hopscotch.py` |
 | what Ollama and local reply grammars take and send | `llm_ollama_wire.py`, `local_reply_grammar.py` |
 | where a cached prefix may end | `llm_attempt.py` |
 | that Codex conversations can share one cached prefix while each keeps its own turn state | `llm_claudexor.py` |
