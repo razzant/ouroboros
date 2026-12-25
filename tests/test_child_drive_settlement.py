@@ -489,7 +489,7 @@ def _older_releases_command(data, monkeypatch, task, pid):
     from ouroboros import workspace_executor
 
     monkeypatch.setattr(workspace_executor, "invocation_binding", lambda: {})
-    monkeypatch.setattr(workspace_executor, "_birth_fields", lambda _pid: {})
+    monkeypatch.setattr(workspace_executor, "_host_fingerprint", lambda _pid: {})
     with monkeypatch.context() as older_release:
         older_release.setattr(owned_shutdown, "record_executor_process", lambda *_: True)
         path = workspace_executor._register_process(data, {

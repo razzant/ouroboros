@@ -526,13 +526,16 @@ def _register_process(drive_root: pathlib.Path | None, payload: dict[str, Any], 
     if state_dir is None:
         return failed("executor_custody_unavailable") if binding.get("task_id") else None
     record_id = _safe_record_id(str(payload.get("record_type") or "process"))
+    if (pid := _host_process(payload)["pid"]) > 0:
+        # An older release, after a rollback, signals whoever bears the PID of a record without a command hash; this one
+        # fits no command.
+        payload = {"fingerprint": _host_fingerprint(pid), "host_command_sha256": "fingerprint", **payload}
     path = state_dir / f"{record_id}.json"
     record = {
         "schema_version": _PROCESS_RECORD_SCHEMA_VERSION,
         "owner": _PROCESS_RECORD_OWNER,
         "id": record_id,
         "created_at": utc_now_iso(),
-        **_birth_fields(_host_process(payload)["pid"]),
         **payload,
     }
     try:
@@ -594,35 +597,34 @@ def _load_process_record(path: pathlib.Path) -> dict[str, Any] | None:
         return None
 
 
-def _birth_fields(pid: int) -> dict[str, str]:
-    """What proves the process at ``pid`` to a later stop, whatever it runs by then: the kernel's birth or, where a
-    system hides its boot identifier, the census's."""
-    if pid <= 0:
-        return {}
+def _host_fingerprint(pid: int) -> dict[str, str]:
+    """What proves the process at ``pid`` to a later stop: the kernel's birth, which no ``exec`` changes, or, where a
+    system hides its boot identifier, what a ledger row holds there: the date and the command."""
     birth = process_kernel_birth(pid) or ""
     if (birth_identity(birth) or ("ticks",))[0] != "ticks":
-        return {"kernel_birth": birth}
-    from ouroboros.process_census import birth_text
+        return {"start_time_boot": birth}
+    from ouroboros.process_custody import process_fingerprint
 
-    return {"host_birth": birth_text(pid)}
+    return process_fingerprint(pid)
 
 
 def _host_process(record: dict[str, Any]) -> dict[str, Any]:
-    """The record's host process as a custody row names one. A record of an older release may hold only the text of a
-    command line: that proves neither this process nor another, so the record stays, unsignalled, until its PID is free."""
+    """The record's host process as a custody row names one. A record of an older release holds the hash of a command line
+    at most: that proves neither this process nor another, so it stays, and signals nothing, until its PID is free."""
     try:
         pid = int(record.get("host_pid") or 0)
     except (TypeError, ValueError):
         pid = 0
-    return {"pid": pid, "fingerprint": {"start_time_boot": record.get("kernel_birth") or ""}}
+    return {"pid": pid, "fingerprint": record.get("fingerprint")}
 
 
 def _host_pid_matches_record(record: dict[str, Any]) -> bool:
     from ouroboros.process_custody import process_fingerprint_matches, record_birth_matches
 
-    if record.get("host_birth"):  # services and memory-gated commands carry it too
+    process = _host_process(record)
+    if process["pid"] > 0 and _recorded_launch(record) and record.get("host_birth"):  # its group outlives a dead leader
         return record_birth_matches(record)
-    return process_fingerprint_matches(_host_process(record), require_measured=True)
+    return process_fingerprint_matches(process, require_measured=True)
 
 
 def _valid_process_record(path: pathlib.Path, record: dict[str, Any], *, check_identity: bool = True) -> bool:

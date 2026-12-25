@@ -101,8 +101,8 @@ def test_exception_after_spawn_keeps_live_process_then_releases_after_join(
         registry._ctx.budget_drive_root = tmp_path
     from ouroboros import workspace_executor as executor
     if command_probe != 'measured':  # the record holds no birth, or another process's
-        birth = {} if command_probe == 'missing' else executor._birth_fields(os.getpid())
-        monkeypatch.setattr(executor, '_birth_fields', lambda _pid: birth)
+        birth = {} if command_probe == 'missing' else executor._host_fingerprint(os.getpid())
+        monkeypatch.setattr(executor, '_host_fingerprint', lambda _pid: birth)
     original = subprocess.Popen
     owned, attempts = [], []
     stop_group = shell_process._kill_process_group

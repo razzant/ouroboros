@@ -355,10 +355,11 @@ def test_a_live_process_under_an_unproven_identity_is_never_signalled(tmp_path, 
         path = executor._register_process(data, {"record_type": "foreground", "executor_type": "local",
                                                   "executor_id": "host", "host_pid": proc.pid})
         record = json.loads(path.read_text(encoding="utf-8"))
-        assert record["kernel_birth"] == process_kernel_birth(proc.pid)
-        record["kernel_birth"] = process_kernel_birth(os.getpid())  # the number now names another process
-        if not measurable:  # an older release wrote the text of the command line, or nothing
-            del record["kernel_birth"]
+        assert record["fingerprint"] == {"start_time_boot": process_kernel_birth(proc.pid)}
+        assert record["host_command_sha256"], "an older release without one signals whoever bears the PID"
+        record["fingerprint"] = {"start_time_boot": process_kernel_birth(os.getpid())}  # the number names another process
+        if not measurable:  # an older release wrote the hash of a command line, or nothing
+            del record["fingerprint"]
             record["host_command_sha256"] = "0" * 64
         path.write_text(json.dumps(record), encoding="utf-8")
         monkeypatch.setattr(executor, "_kill_host_pid", lambda _pid: pytest.fail("unproven identity signalled"))
@@ -368,7 +369,7 @@ def test_a_live_process_under_an_unproven_identity_is_never_signalled(tmp_path, 
             assert outcome["state"] == "completed" and not path.exists()
             event = json.loads((data / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()[0])
             assert event["outcome"] == "not_ours" and event["record_id"] == path.stem
-            assert event["recorded"] == {"start_time_boot": record["kernel_birth"]} and event["mismatches"] == ["start_time"]
+            assert event["recorded"] == record["fingerprint"] and event["mismatches"] == ["start_time"]
         else:
             assert outcome["unconfirmed"] == [path.stem] and path.exists()
     finally:
