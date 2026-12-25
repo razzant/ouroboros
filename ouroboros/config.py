@@ -48,7 +48,7 @@ from ouroboros.settings_scales import (
     EFFORT_SCALE, EFFORT_RANGE_KEYS, EFFORT_FORMAT_KEY, normalize_effort_document, OPTIONAL_BOUND_LEGACY, UNLIMITED,  # noqa: F401
     PROMPT_CACHE_TTL_SCALE, defaults_for_settings_document, optional_bound_value, OPTIONAL_VALUE_KEYS, document_optional_value, unchosen_saved_document,  # noqa: F401
     REVIEW_POOL_DEFAULT_EFFORT,  # noqa: F401
-    VALID_RUNTIME_MODES, VALID_SUBAGENTS_MODES, normalize_subagents_mode,  # noqa: F401
+    VALID_RUNTIME_MODES, VALID_SUBAGENTS_MODES, mode_word, normalize_subagents_mode, normalize_task_review_mode,  # noqa: F401
     VALID_SAFETY_MODES,  # noqa: F401
     _RUNTIME_MODE_RANK,  # noqa: F401
     _SAFETY_MODE_RANK,  # noqa: F401
@@ -375,9 +375,7 @@ def get_deliverables_root() -> str:
 
 
 def get_task_review_mode() -> str:
-    default_val = str(SETTINGS_DEFAULTS["OUROBOROS_TASK_REVIEW_MODE"])
-    raw = (runtime_setting("OUROBOROS_TASK_REVIEW_MODE", default_val) or default_val).strip().lower()
-    return raw if raw in {"off", "auto", "required"} else default_val
+    return normalize_task_review_mode(runtime_setting("OUROBOROS_TASK_REVIEW_MODE", ""))
 
 
 FLAG_SETTING_KEYS = ("OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS", "OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS",
@@ -781,6 +779,7 @@ def _release_settings_lock(fd: Optional[int]) -> None:
 _CLOSED_CHOICES = {
     "OUROBOROS_RUNTIME_MODE": normalize_runtime_mode, "OUROBOROS_UPDATE_CHANNEL": normalize_update_channel,
     "OUROBOROS_SUBAGENTS_MODE": normalize_subagents_mode, "OUROBOROS_CONTEXT_MODE": normalize_context_mode,
+    "OUROBOROS_TASK_REVIEW_MODE": normalize_task_review_mode,
 }
 _NO_VALUE = object()  # the fallback ``settings_of_document`` passes to tell a text read as written from a typo
 # Text settings whose blank is not the "no": it means Auto, the recommended list or what the launch environment says (the
@@ -803,7 +802,7 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if key in _CLOSED_CHOICES:
         choice = _CLOSED_CHOICES[key](value)
-        return choice if fallback is None or choice == str(value or "").strip().lower() else fallback
+        return choice if fallback is None or choice == mode_word(value) else fallback
     if key in OPTIONAL_VALUE_KEYS:  # a number, else "unlimited" or blank; a typo is finite
         value = document_optional_value(key, value)
         return max(60, value) if clamp_wake_bounds and key == "OUROBOROS_BG_WAKEUP_MAX" and value != "" else value
