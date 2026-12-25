@@ -316,8 +316,9 @@ export function bindLanguageSettings(page, {
         try {
             const fresh = await client.uiI18n();
             const held = currentPayload();
-            // A read that answers after a newer revision of the same language landed is not applied over it.
-            const older = held && fresh && held.language === fresh.language && Number(fresh.revision || 0) < Number(held.revision || 0);
+            // Over it is applied neither a read of an older revision of the same language nor one that could not read the file.
+            const older = held && fresh && (fresh.memory_error
+                || (held.language === fresh.language && Number(fresh.revision || 0) < Number(held.revision || 0)));
             if (!older) applyPayload(fresh);
             payload = currentPayload() || fresh;
             render();

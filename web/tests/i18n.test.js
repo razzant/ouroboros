@@ -1438,6 +1438,42 @@ test('a read of the memory names the language this window last showed', async ()
     }
 });
 
+test('a read that brings no dictionary leaves the words in force; a page without words still remembers its language', async () => {
+    const { refreshDictionary } = await import('../modules/i18n.js');
+    const savedFetch = globalThis.fetch;
+    const answer = (body) => async () => ({ ok: true, status: 200, json: async () => body });
+    const unread = { language: 'ru', chosen: true, english: false, revision: 0, entries: {}, memory_error: 'ru.json: unreadable JSON' };
+    const failures = [async () => { throw new TypeError('Failed to fetch'); }, async () => ({ ok: false, status: 503, json: async () => ({ error: 'busy' }) }),
+        async () => ({ ok: true, status: 200, json: async () => JSON.parse('<html>Sign in</html>') }),  // a proxy's own page
+        answer(unread), answer({ ...unread, language: '', chosen: false, english: true, memory_error: 'any other error' })];
+    try {
+        for (const failed of failures) {
+            applyPayload(RU);
+            globalThis.fetch = failed;
+            await refreshDictionary();
+            assert.deepEqual([currentPayload() === RU, tx('System')], [true, 'Системная']);
+        }
+        globalThis.fetch = answer({ ...RU, revision: 8, entries: { System: { text: 'Система' } } });
+        await refreshDictionary();
+        assert.deepEqual([currentPayload().revision, tx('System')], [8, 'Система'], 'the next good read is taken');
+        // English was chosen on another device: the page follows it, whatever became of the file of the owner's own words.
+        globalThis.fetch = answer({ ...unread, language: 'en', english: true, memory_error: 'en.json: unreadable JSON' });
+        await refreshDictionary();
+        assert.deepEqual([currentPayload().language, tx('System')], ['en', 'System']);
+        // Nothing in force yet: the tag is remembered for the next read, and a file the server could not read is told.
+        applyPayload(null);
+        globalThis.fetch = failures[0];
+        await setLanguage('ru');
+        assert.deepEqual([currentPayload().language, currentPayload().english], ['ru', false]);
+        globalThis.fetch = answer(unread);
+        await refreshDictionary();
+        assert.equal(currentPayload().memory_error, unread.memory_error);
+    } finally {
+        globalThis.fetch = savedFetch;
+        applyPayload(RU);
+    }
+});
+
 test('the read behind the first socket open brings an update that landed before the subscription existed', async () => {
     const { markBootRead, pendingBootRead, refreshDictionary, dictionaryRevision } = await import('../modules/i18n.js');
     const { apiClient } = await import('../modules/api_client.js');
