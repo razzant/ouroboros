@@ -447,7 +447,7 @@ export const amberNote = (kind, tr = translateAmber) => (kind === 'question' ? t
 /**
  * The room's status in its bar: the server's room in short words, with the client's own facts on top. Tone is the
  * word's ink (live, queued, wait for the owner's own question, held, unknown, starting, offline, online); `mark` the
- * work's shape after it (the server's room mark under this module's four overlays; the transcript's typing bubble
+ * work's shape after it (the server's room mark under this module's five overlays; the transcript's typing bubble
  * moves only while it does, whatever waits for the owner); `owner` whether something waits for the owner (the room's
  * turn: status_mark.js draws it amber, the word keeps its ink); `amber` what waits (roomAmber's kinds), said in
  * words where the word does not already say it. `stopping` is the owner's own Stop press on every working work of the
