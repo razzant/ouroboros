@@ -765,6 +765,22 @@ test('Escape and a second press on the pill close the list and give the focus ba
     assert.deepEqual(main.calls.scrolled, [], 'and none of it goes anywhere');
 });
 
+test('the pill is one of the row to its capsules: a press closes what is open there, and the list is what is open next', async t => {
+    const main = mainPage(t), { control } = main.waiting;
+    let closed = 0;
+    control.peers = [{ snapClosed: () => { closed += 1; } }];
+    main.feed.scrollTop = 100 * ROW;
+    main.waiting.snapshot(census({ questions: [question('q1'), question('q2', { ts: '2020-01-01T09:30:00Z' })] }));
+    assert.deepEqual([control.el === main.pill, control.isOpen()], [true, false]);
+    await main.press();
+    assert.deepEqual([closed, control.isOpen()], [1, true]);
+    control.snapClosed();  // a capsule opening beside it
+    assert.deepEqual([main.sheet(), control.isOpen()], [null, false]);
+    main.waiting.snapshot(census({ questions: [question('q1')] }));
+    await main.press();
+    assert.deepEqual([closed, control.isOpen()], [2, false], 'a single one is gone to with no strip left open over it');
+});
+
 test('on a phone the list is a sheet from below over a scrim; the scrim, Back and a row each close it and only it', async t => {
     const main = mainPage(t), layers = shellStack(t);
     Object.assign(document.documentElement.dataset, { layout: 'stack', pointer: 'coarse' });

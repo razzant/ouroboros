@@ -2432,7 +2432,7 @@ export function createChatInstance({
     composer = createComposer({ page, byId, ws, replies, chatSessionId, isMain, chatId, projectId, storeKey,
         durableDraft: Boolean(roomProfile.profileScope), refreshState: refreshHeaderControlState,
         openSettings, onLayout: () => updateMessagesPadding(),
-        onSent: showSent, readingBack: () => !reading.stick && reading.ownMove });
+        onSent: showSent, readingBack: () => !reading.stick && reading.ownMove, waiting: mainWaiting?.control });
 
     // Show a sent bubble as `Sending...` until the host's saved echo.
     function showSent({ text, frame, reply, result, views }) {

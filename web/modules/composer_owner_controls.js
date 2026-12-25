@@ -571,7 +571,7 @@ function createContextModeControl({ el, row, chatId, saveContextMode, showToast,
  * @param {() => boolean} [deps.readingBack]  the owner's own gesture took the room off its newest row (composer_fold.js)
  * @param {object} [deps.modelDeps]  the Model capsule's own seams (its catalog store, its confirming sheet)
  */
-export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRange, saveSubagentsMode, saveChatModel, openSettings = () => {}, showToast, refreshState, onLayout, projectId = '', chatId = projectId ? null : 1, box = null, win = globalThis.window, doc = globalThis.document, readingBack, modelDeps = {} }) {
+export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRange, saveSubagentsMode, saveChatModel, openSettings = () => {}, showToast, refreshState, onLayout, projectId = '', chatId = projectId ? null : 1, box = null, win = globalThis.window, doc = globalThis.document, readingBack, waiting = null, modelDeps = {} }) {
     let destroyed = false;
     const scoped = body => projectId ? { ...body, project_id: projectId } : body;
     const readback = reply => {
@@ -746,8 +746,9 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
         openSettings: (path = 'accounts') => openSettings(path), ...shared, ...modelDeps }) : null;
     const controls = [model, subagents, context, effort].filter(Boolean);
     for (const control of controls) capsules.push(control.capsule);
-    // One capsule is open at a time.
-    for (const capsule of capsules) capsule.peers = capsules.filter((other) => other !== capsule);
+    // One of the row is open at a time, the list of what waits (`waiting`, main_waiting.js `control`) with the capsules.
+    const openable = [...capsules, ...(waiting ? [waiting] : [])];
+    for (const one of openable) one.peers = openable.filter((other) => other !== one);
     win?.addEventListener?.('resize', fitNames);
     const stopObserving = observeLayout(win, [row], fitNames);
     // A draft that grows lifts the row with its open capsule: the capsule's hint finds its place again.

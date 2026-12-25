@@ -601,6 +601,8 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     // ---- the list a press opens where several wait: a row for each one the pill counts, under the day it came. A row
     // leads to its card, as the pill does to a single one; it answers and starts nothing.
     let sheet = null, listed = '';
+    // To the composer's row the list is one of its capsules (composer_owner_controls.js): one of them is open at a time.
+    const control = { el: pill, peers: [], isOpen: () => Boolean(sheet), snapClosed: () => sheet?.close() };
     const rows = document.createElement('div');
     rows.className = 'ui-popup-body scroll-fade-y';
     rows.setAttribute('data-i18n-skip', '');  // people's words, and the page's own said again with the pill's
@@ -720,6 +722,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     }
     pill.addEventListener('click', () => {
         if (sheet) { sheet.close({ focus: true }); return undefined; }
+        control.peers.forEach(peer => peer.snapClosed());
         const list = targets();
         if (list.length > 1) return openList();
         return list.length ? go(list[0]) : undefined;
@@ -751,6 +754,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     languageWindow?.addEventListener('ouro:language-changed', resay);
 
     return {
+        control,
         // A binding can appear before a current census reaches its portal. Do not give that gap a live editor.
         holdPortal(card) {
             const record = records.get(card.groupId);
