@@ -71,9 +71,8 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "input_sources": {
             "type": "string", "enum": ["shared", "declared"],
             "description": (
-                "What a helper knows at its start beside this assignment and my human's words for the work, the marks in force "
-                "and the knowledge outline, which every helper gets. shared (default) adds the opening texts of the notes held "
-                "for this room and of those they link. A session also gets what was said in a linked conversation since the link, "
+                "Every helper gets this assignment, my human's words for the work, the marks in force and the knowledge outline. "
+                "shared (default) adds the opening texts of the notes held for this room and of those they link. A session also gets what was said in a linked conversation since the link, "
                 "again at each start. An API helper or a nanny also gets my identity, the page of the room and the files that came "
                 "with the work; an API helper my story too (memory_view). "
                 "declared adds nothing but knowledge_notes and the files I name: for a blind judge or an independent first "
@@ -115,7 +114,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "enum": ["read_only", "self_worktree", "external_workspace", "genesis"],
             "description": "Omitted or read_only: the helper changes no file. Which of the others I may grant now for my own folder stands in Runtime context (mutative_subagent_surfaces); for another folder self_worktree can differ.",
         },
-        "write_root": {"type": "string", "description": "Folder whose files an external_workspace child writes directly, shared with whoever else works there: an ordinary folder, or inside Git the root of the worktree (a subfolder is refused: name it in objective). A relative name is read from my folder. Omitted: workspace_root, else my own folder, else the work's one Git tree, made once. The other surfaces ignore it."},
+        "write_root": {"type": "string", "description": "Folder whose files an external_workspace child writes directly, shared with whoever else works there: an ordinary folder, or in Git the root of a worktree; I name a subfolder in objective. A relative name is read from my folder. Omitted: workspace_root, else my own folder, else the work's one Git tree, made once. The other surfaces ignore it."},
         **run_folder_parameters("With a write_surface, for an agent session"),
         **attachment_parameters(
             "Only for an agent session's first start; a later start names its own. Files of my human's later mail (owner_text) "
@@ -140,7 +139,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "description": "Private services that the helper's browser may open, as exact HTTP(S) origins such as http://192.168.1.20:5173, without paths or credentials. A root names those the task calls for; a helper and an outside chat only pass on what they were given. Omitted: mine. []: none. Other limits stay.",
         },
         "delegation_intent": {"type": "string", "description": "Whether and how the helper should ask helpers of its own, at every level below it. Omitted: the instruction I was given myself."},
-        "may_mutate": {"type": "boolean", "default": False, "description": "The helper may start helpers that write, as far as the switches and limits for that allow."},
+        "may_mutate": {"type": "boolean", "default": False, "description": "Only for a helper with a write_surface: it may start helpers that write, as far as the switches and limits allow. A reading helper never can."},
         "may_fan_out": {"type": "boolean", "default": True, "description": "false: the helper may start one helper in its whole lifetime, a finished one included."},
         "max_children": {"type": "integer", "default": 0, "description": "How many helpers it may ever start, finished ones included. 0 (default) does not forbid them: my own limit holds, which no number raises."},
         "requested_depth": {

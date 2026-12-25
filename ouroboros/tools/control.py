@@ -178,19 +178,19 @@ _START_CHOICE_PARAMS = {
 # Facts SYSTEM holds in every mode, Nano included, stay there: the depth cap ("Depth bounds how DEEP delegation
 # goes") and "Runtime `data/` is never a `write_surface`"; genesis as the deliverable also has its own carriers.
 _SCHEDULE_SUBAGENT_DESCRIPTION = (
-    "Give a helper one objective: a task of this work with a view of its own, whose result I read by the returned task_id "
-    "(wait_tasks, get_task_result). Helpers started in one round work at the same time, and each may have to pay for its whole "
-    "first request. "
+    "Give a helper one objective: a task of this work with its own view, whose result I read by the returned task_id "
+    "(wait_tasks, get_task_result). Helpers started in one round work at the same time, and each may pay for its whole first "
+    "request. "
     # The default child reads; only a write_surface value below makes it acting.
     "By default a helper only reads: repository, data, history, web and browser. It has no shell, no reviews and no hand in the "
     "runtime or in skills, and writes only knowledge notes, memory marks and chronicle drafts in its own name. With "
     "write_surface it changes files, runs commands and can ask for a review, but it cannot commit, grant itself tools or "
     "change my identity or scratchpad; in Cyber Pro only its contract and each tool's own checks bind it. "
     "self_worktree: in a private copy of a Git folder, uncommitted files included, ignored ones not; I apply the result with "
-    "integrate_subagent_patch. external_workspace: the files of a folder themselves, which helpers can share. genesis: in a "
-    "new, empty Git repository of its own. What a helper's agent session writes in a private copy the helper takes over with "
-    "integrate_delegated_patch. "
-    "A session can also be sent, whole, what was said in conversations linked in this work's notes, other people's words included. "
+    "integrate_subagent_patch. external_workspace: in a folder itself, which helpers can share; in Git the root of a worktree, "
+    "never a subfolder. genesis: in a new, empty Git repository of its own. What a helper's agent session writes in a private "
+    "copy the helper takes over with integrate_delegated_patch. "
+    "A session can be sent, whole, what was said in conversations linked in this work's notes, other people's words included. "
     "input_sources='declared' keeps that, my memory and my view out of a start, for a blind judge or an independent first position."
 )
 

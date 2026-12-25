@@ -565,10 +565,10 @@ def test_the_parent_is_told_what_a_child_and_a_session_start_with():
     assert "why the work exists" in prompt and "only advice beside the order that the host sends itself" in prompt
     assert "my human's words verbatim" in prompt and "tells the run not to commit, push" in prompt
 
-    assert selection.startswith("What a helper knows at its start beside this assignment and my human's words for the work, ")
-    common, modes = selection.split("shared (default) adds ", 1)
+    assert selection.startswith("Every helper gets this assignment, my human's words for the work, the marks in force and the "
+                                "knowledge outline. ")
+    modes = selection.split("shared (default) adds ", 1)[1]
     shared, declared = modes.split("declared adds nothing but ", 1)
-    assert "the marks in force and the knowledge outline, which every helper gets" in common
     for fact in ("the opening texts of the notes held for this room and of those they link",
                  "what was said in a linked conversation since the link, again at each start",
                  "my identity, the page of the room and the files that came with the work", "my story too"):

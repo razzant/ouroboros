@@ -69,14 +69,14 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
 _SCHEDULE_PRECALL = (
     "whose result I read by the returned task_id",
     "Helpers started in one round work at the same time",
-    "each may have to pay for its whole first request",
+    "each may pay for its whole first request",
     "By default a helper only reads: repository, data, history, web and browser",
     "It has no shell, no reviews and no hand in the runtime or in skills, and writes only knowledge notes, memory marks and "
     "chronicle drafts in its own name",
     "With write_surface it changes files, runs commands and can ask for a review",
     "it cannot commit, grant itself tools or change my identity or scratchpad; in Cyber Pro only its contract",
     "self_worktree: in a private copy of a Git folder",
-    "external_workspace: the files of a folder themselves, which helpers can share",
+    "external_workspace: in a folder itself, which helpers can share; in Git the root of a worktree, never a subfolder",
     "genesis: in a new, empty Git repository of its own",
     "what was said in conversations linked in this work's notes, other people's words included",
     "input_sources='declared' keeps that, my memory and my view out of a start",

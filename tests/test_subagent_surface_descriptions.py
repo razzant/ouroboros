@@ -6,10 +6,11 @@ from ouroboros.tools.control import get_tools as control_tools
 from ouroboros.tools.subagent_integration import get_tools as integration_tools
 from supervisor.events_subagent_admission import _compose_subagent_text
 
-# The lead names each surface and the tool that takes its result; which folder it is stands in the two fields that name one.
+# The lead names each surface, the tool that takes its result and the one folder rule that was refused most: the root of a
+# worktree. Which folder it is when I name none stands in the two fields that name one.
 _SURFACES = ("self_worktree: in a private copy of a Git folder, uncommitted files included, ignored ones not; "
              "I apply the result with integrate_subagent_patch",
-             "external_workspace: the files of a folder themselves, which helpers can share",
+             "external_workspace: in a folder itself, which helpers can share; in Git the root of a worktree, never a subfolder",
              "genesis: in a new, empty Git repository of its own")
 
 
@@ -27,7 +28,7 @@ def test_schedule_and_integration_describe_the_three_write_surfaces():
         assert words in said["workspace_root"], words
     # Two folders given must match (admit_child_start_folder refuses different ones, and says so).
     for words in ("Folder whose files an external_workspace child writes directly, shared",
-                  "inside Git the root of the worktree (a subfolder is refused: name it in objective)",
+                  "in Git the root of a worktree; I name a subfolder in objective",
                   "A relative name is read from my folder",
                   "Omitted: workspace_root, else my own folder, else the work's one Git tree, made once"):
         assert words in said["write_root"], words
