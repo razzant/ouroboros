@@ -104,7 +104,7 @@ class CompanionRuntime:
         return code is None or self.lingers or (code == 0 and not self.exited and not self.retiring and self.left_work())
 
     def left_work(self) -> bool:
-        """Whether its group or Job still runs something after its root; a look that could not tell is no end of it yet."""
+        """Whether its group or Job still runs something after its root; a look that could not tell, where one can, is no end of it."""
         remains, held = _tree_remains(self.process, wait=1.0), vars(self.process)
         return bool(remains or remains is None and (held.get("_ouroboros_group_held") or held.get("_ouroboros_job")))
 
@@ -639,7 +639,7 @@ class CompanionSupervisor:
                 log.debug("Failed to journal a companion exit", exc_info=True)
         while runtime.lingers:  # once the work it left behind ends too, this was an ordinary clean exit
             time.sleep(_LINGER_LOOK_SEC)
-            if self._runtimes.get(key) is not runtime or not _tree_remains(runtime.process, wait=1.0):  # a second failed look lets go
+            if self._runtimes.get(key) is not runtime or not runtime.left_work():
                 runtime.lingers = not self._settle_runtime(key, runtime)
 
     def _record_failure(self, key: str, runtime: CompanionRuntime, returncode: int, observed_at: str,
