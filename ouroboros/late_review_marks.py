@@ -807,9 +807,13 @@ def _collect_ended_plan_asks(drive_root: Any, stop: Any, *, candidates=None, on_
     """The crash window of a plan reply: a seat of an ended task whose producer completed while nobody was
     listening settles at $0 through the organ's own collector (``plan_ask.collect_pending``), whose settlement
     keeps the reply in its room. An examination with no retained outcome leaves that seat pending.
-    ``on_check`` reports availability to the job, which owns retry and wake acknowledgement."""
-    from ouroboros import plan_record  # D15->D06 is lazy-only
-    from ouroboros import store  # D15->D17 is lazy-only
+    ``on_check`` reports availability to the job, which owns retry and wake acknowledgement; a Stop inside a task
+    is reported like contention, so the task stays due."""
+    from ouroboros import (
+        plan_record,  # D15->D06 is lazy-only
+        store,  # D15->D17 is lazy-only
+    )
+    from ouroboros.review_pause import _StopAsked  # D15->D06 is lazy-only
     from ouroboros.task_store import plan_collection_candidates  # D15->D17 is lazy-only
     from ouroboros.tools.plan_ask import collect_pending  # D15->D06 is lazy-only
 
@@ -826,7 +830,7 @@ def _collect_ended_plan_asks(drive_root: Any, stop: Any, *, candidates=None, on_
 
     def unavailable_seat(exc):
         nonlocal failure, contention
-        if isinstance(exc, store.StoreBusy):
+        if isinstance(exc, (store.StoreBusy, _StopAsked)):
             contention = True
         else:
             failure = failure or exc
@@ -841,10 +845,10 @@ def _collect_ended_plan_asks(drive_root: Any, stop: Any, *, candidates=None, on_
         try:
             record = plan_record.load_plan_record(root, task_id)
             pending = {(ask.get("ask_id"), seat.get("seat_id")) for ask, seat in plan_record.pending_participants(record)}
-            if pending and ended_task_row(root, task_id, strict=True) is not None:
+            if any(plan_record.owed_participants(record)) and ended_task_row(root, task_id, strict=True) is not None:
                 after = collect_pending(None, record, state_root=root, task_id=task_id, unattended=True,
                                         on_unavailable=unavailable_seat, on_external_pending=external.add,
-                                        operations=(retry_operations or {}).get(task_id))
+                                        operations=(retry_operations or {}).get(task_id), stop=stop)
                 settled += sum(1 for ask in after.get("asks") or [] for seat in ask.get("participants") or []
                                if (ask.get("ask_id"), seat.get("seat_id")) in pending and seat.get("status") != "pending")
         except (*read_failures, ValueError, TypeError, AttributeError, KeyError) as exc:

@@ -830,7 +830,9 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
     parsed_budget: dict[str, float] = {}
     for field in _BUDGET_FIELDS:
         key = field["settingKey"]
-        value, error = parse_budget_setting(key, data.get(key), use_default_for_blank=True)
+        value, error = parse_budget_setting(key, data.get(key, current_settings.get(key)), use_default_for_blank=True)
+        if error and key not in data:  # a saved limit setup cannot show (0 is none) stood there as the default: that is what was seen
+            value, error = field["default"], None
         if error:
             return {}, error
         parsed_budget[key] = float(value)
@@ -877,7 +879,7 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
     prepared.update(parsed_budget)
     prepared.update({
         "OUROBOROS_RUNTIME_MODE": runtime_mode,
-        "OUROBOROS_SKILLS_REPO_PATH": _string(data.get("OUROBOROS_SKILLS_REPO_PATH")),
+        "OUROBOROS_SKILLS_REPO_PATH": _string(data.get("OUROBOROS_SKILLS_REPO_PATH", current_settings.get("OUROBOROS_SKILLS_REPO_PATH"))),
         "LOCAL_MODEL_SOURCE": local_source if has_local else "",
         "LOCAL_MODEL_FILENAME": local_filename if has_local else "",
         "LOCAL_MODEL_CHAT_FORMAT": local_chat_format if has_local else "",

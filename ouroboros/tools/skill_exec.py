@@ -14,6 +14,7 @@ from subprocess import Popen
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.config import get_skills_repo_path, load_settings
+from ouroboros.settings_scales import saved_number
 from ouroboros.settings_integrity import skill_settings
 from ouroboros.contracts.plugin_api import FORBIDDEN_SKILL_SETTINGS
 from ouroboros.platform_layer import merge_hidden_kwargs, subprocess_new_group_kwargs
@@ -64,7 +65,7 @@ from ouroboros.utils import append_jsonl, utc_now_iso
 log = logging.getLogger(__name__)
 
 _HARD_TIMEOUT_CEILING_SEC = 300
-_SKILL_REVIEW_TOOL_TIMEOUT_SEC = int(os.environ.get("OUROBOROS_SKILL_REVIEW_TOOL_TIMEOUT_SEC", "1800"))
+_SKILL_REVIEW_TOOL_TIMEOUT_SEC = saved_number(os.environ.get("OUROBOROS_SKILL_REVIEW_TOOL_TIMEOUT_SEC")) or 1800
 _DEFAULT_TIMEOUT_SEC = 60
 _MAX_STDOUT_BYTES = 256 * 1024
 _MAX_STDERR_BYTES = 128 * 1024
@@ -365,6 +366,7 @@ def _run_skill_subprocess(
                 raise  # its kill and wait used this command's allowance; a Stop says below that no end was seen
         for reader in (stdout_thread, stderr_thread):
             reader.join(timeout=2 if stop_by is None else min(2, seconds_left(stop_by)))
+        lost = overflow_flag["stdout"] or overflow_flag["stderr"]  # also what the last block brought after the exit
     except BaseException:
         _stop_failed_skill_start(proc, launch, confirmed, stop_by=stop_by, readers=(stdout_thread, stderr_thread))
         raise
@@ -387,7 +389,7 @@ def _run_skill_subprocess(
 
         raise WorkDomainUnsettled("The script's container process group has not been confirmed ended; its executor "
                                   "record is kept. Effects may have happened; do not repeat the operation blindly.",
-                                  (proc.returncode, bytes(stdout_buf), bytes(stderr_buf), overflowed))
+                                  (proc.returncode, bytes(stdout_buf), bytes(stderr_buf), lost))
     if stopped:
         raise CommandStopped(cmd, _stream_text(stdout_buf), _stream_text(stderr_buf), exit_observed=exited)
     if timed_out:
@@ -397,7 +399,7 @@ def _run_skill_subprocess(
             output=bytes(stdout_buf),
             stderr=bytes(stderr_buf),
         )
-    return proc.returncode or 0, bytes(stdout_buf), bytes(stderr_buf), overflowed
+    return proc.returncode or 0, bytes(stdout_buf), bytes(stderr_buf), lost
 
 
 def _deno_permission_args(ctx: ToolContext, permissions: List[str], state_dir: pathlib.Path,
@@ -602,7 +604,7 @@ def _render_skill_exec_result(
             header = (
                 f"⚠️ SKILL_EXEC_OVERFLOW: skill {skill_name!r} script {script_rel!r} "
                 f"exceeded stdout/stderr byte caps (stdout<={_MAX_STDOUT_BYTES}B, "
-                f"stderr<={_MAX_STDERR_BYTES}B) and was killed."
+                f"stderr<={_MAX_STDERR_BYTES}B). The output past them is lost, and a script still at work then was stopped."
             )
         else:
             header = (
@@ -657,9 +659,8 @@ def _skill_tool_preflight(
     if discover_skills(canonical_data_root(ctx), repo_path=""):
         return None
     return (
-        "⚠️ SKILLS_UNAVAILABLE: No skills are discoverable. Point "
-        "OUROBOROS_SKILLS_REPO_PATH at a local checkout in Extensions → "
-        "Sources, or install skills into the data plane."
+        "⚠️ SKILLS_UNAVAILABLE: No skills are installed. skill_search finds one in the connected sources and "
+        "skill_install installs it by its id; a local folder is connected in Extensions → Sources."
     )
 
 
@@ -1150,10 +1151,7 @@ def _execute_skill_script(ctx: ToolContext, drive_root: pathlib.Path, skill_name
         return f"⚠️ SKILL_EXEC_BLOCKED: {ACTIVATION_UNSETTLED}"
     loaded = find_skill(drive_root, skill_name)
     if loaded is None:
-        return (
-            f"⚠️ SKILL_EXEC_ERROR: skill {skill_name!r} not found in "
-            "OUROBOROS_SKILLS_REPO_PATH."
-        )
+        return f"⚠️ SKILL_EXEC_ERROR: no installed skill is named {skill_name!r}; list_skills shows them."
     if loaded.load_error:
         return (
             f"⚠️ SKILL_EXEC_ERROR: skill {skill_name!r} manifest is broken "
@@ -1164,8 +1162,7 @@ def _execute_skill_script(ctx: ToolContext, drive_root: pathlib.Path, skill_name
     if not loaded.manifest.is_script():
         return (
             f"⚠️ SKILL_EXEC_ERROR: skill {skill_name!r} has type "
-            f"{loaded.manifest.type!r}. Only 'script' skills can execute "
-            "via skill_exec in Phase 3."
+            f"{loaded.manifest.type!r}. Only 'script' skills run through skill_exec."
         )
     if not loaded.enabled:
         return (
@@ -1506,7 +1503,7 @@ _EXEC_SCHEMA = {
         "properties": {
             "skill": {
                 "type": "string",
-                "description": "Skill name (directory name in OUROBOROS_SKILLS_REPO_PATH).",
+                "description": "The name of an installed skill (list_skills).",
             },
             "script": {
                 "type": "string",

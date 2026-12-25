@@ -59,12 +59,17 @@ jobs:
       window: ${{ steps.base.outputs.window }}
       parts: ${{ steps.plan.outputs.parts || '[]' }}
       machines: ${{ steps.plan.outputs.machines || '0' }}
+    # A step that hangs here holds every later check (the checkout of run 51790282301 did). At its limit the run ends red without
+    # a measured range, and the next check takes that range whole. A limit of the job would end the run as `cancelled`.
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 5
         with:
-          fetch-depth: 0
+          fetch-depth: 0  # the history the base is chosen from and every commit a bisection probes
       - name: Choose the selection window for both systems
         id: base
+        timeout-minutes: 20  # it reads every check since the held base: 183 s for 375 of them on 5 December
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
@@ -72,6 +77,7 @@ jobs:
         run: python3 scripts/post_merge_check.py base --evidence-dir "$RUNNER_TEMP/post-merge-window"
       - name: Upload the full replay input
         if: steps.base.outputs.handoff_file == 'yes'
+        timeout-minutes: 5
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: post-merge-handoff-window-${{ github.run_id }}-${{ github.run_attempt }}
@@ -127,11 +133,7 @@ jobs:
     # limit ends the whole run as `cancelled`, a tolerated `windows-part` too and whatever the legs found (run 51722502290),
     # and no reader takes a cancelled run for a measurement.
     steps: &leg_steps
-      - &checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        timeout-minutes: 5
-        with:
-          fetch-depth: 0  # the base and every commit a bisection probes
+      - *checkout
       - name: Prepare OpenSSH for the disposable local test daemon
         if: ${{ runner.os == 'Linux' }}
         run: |

@@ -286,8 +286,8 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
     let request = {};  // the key and networks of the last Set up, which Copy commands repeats
 
     const show = (line) => setResult(node.status, { text: line?.text || '', tone: line?.tone || 'muted', details: line?.details || '',
-        ends: Boolean(line?.ends), authored: Boolean(line?.authored) });
-    const failed = (error) => errorWords(error, { authored: true });  // the host's own answer stays as it said it
+        ends: Boolean(line?.ends), authored: line?.authored });
+    const failed = (error) => errorWords(error, { authored: 'server' });
     const paintBusy = () => { for (const name of ['setup', 'undo']) if (node[name]) node[name].disabled = busy; };
     const paint = (next) => {
         view = next;
@@ -427,7 +427,7 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
         } catch (error) {
             if (destroyed || current !== generation || !view) return;  // never read: the card stays hidden
             const words = failed(error);
-            show({ ...words, authored: false, text: fmt('Could not read this computer’s state. {reason}', { reason: words.authored ? words.text : { own: words.text } }) });
+            show({ ...words, authored: false, text: fmt('Could not read this computer’s state. {reason}', { reason: { own: words.text, said: words.authored } }) });
         }
     };
 

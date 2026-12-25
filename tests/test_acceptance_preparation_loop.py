@@ -188,8 +188,8 @@ def test_a_forced_exit_over_an_unreadable_fingerprint_preserves_the_answer_as_un
     assert loop._current_delivery_candidate(ctx, trace) is None
     preserved = loop._publish_stale_forced_candidate(ctx, trace, candidate, "budget_exhausted", "")
     notice = str(ctx.accumulated_usage["terminal_host_notice"])
-    assert "STALE-EVIDENCE NOTICE" in notice and "could no longer read" in notice
-    assert "newer task evidence" not in notice
+    assert "may be out of date" in notice and "could not be read, so" in notice
+    assert "rests on changed" not in notice
     assert preserved.acceptance_binding["authoritative"] is False
     assert preserved.acceptance_binding["stale_evidence"] is True
     assert trace["delivery_candidate"]["evidence_current"] is False

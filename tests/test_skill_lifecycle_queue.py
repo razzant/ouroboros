@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+import pathlib
 import queue
+import subprocess
+import sys
 import threading
 
 import pytest
@@ -20,6 +24,18 @@ def _reset_queue():
     q._active = None
     q._lock = None
     q._dedupe_jobs.clear()
+
+
+@pytest.mark.parametrize("typed, read", [(("30m", "", "0"), [1800, 7200, 1800]), (("900", "5400", " 60 "), [900, 5400, 60])])
+def test_a_mistyped_limit_from_the_environment_takes_its_default_and_stops_no_import(typed, read):
+    """Three limits of work on skills are read while their modules load, and the server's routes load them: one typo there
+    kept the whole app from starting."""
+    names = ("OUROBOROS_SKILL_LIFECYCLE_STALE_SEC", "OUROBOROS_SKILL_REVIEW_JOB_STALE_SEC", "OUROBOROS_SKILL_REVIEW_TOOL_TIMEOUT_SEC")
+    code = ("from ouroboros import skill_lifecycle_queue as q, skill_review_runner as r\nfrom ouroboros.tools import skill_exec as e\n"
+            "print(q._STALE_RUNNING_JOB_SEC, r._STALE_REVIEW_JOB_SEC, e._SKILL_REVIEW_TOOL_TIMEOUT_SEC)")
+    ran = subprocess.run([sys.executable, "-c", code], cwd=pathlib.Path(q.__file__).parents[1], env={**os.environ, **dict(zip(names, typed))},
+                         capture_output=True, text=True, encoding="utf-8", timeout=120)
+    assert ran.stdout.split() == [str(value) for value in read], ran.stderr
 
 
 def test_lifecycle_job_success_notifies(monkeypatch):

@@ -400,7 +400,7 @@ export async function reviewEngineSends(name, label, { ask = openConfirmDialog, 
         await save({ [CONFIRMATION_FIELD]: { preview: true, engine: name } });
     } catch (error) {
         preview = recipientsOf(error);
-        if (!preview) return errorWords(error, { authored: true });
+        if (!preview) return errorWords(error, { authored: 'server' });
     }
     if (!preview?.fingerprint) return { text: 'Nothing routes there now that you have not confirmed.', tone: 'muted' };
     const answer = await confirmRecipients({ preview, dialog: ask, doc, title: fmt('What goes to {name}', { name: label }), confirmLabel: 'Confirm' });
@@ -410,7 +410,7 @@ export async function reviewEngineSends(name, label, { ask = openConfirmDialog, 
         return { text: 'Confirmed: it is sent there from now on.', tone: 'ok' };
     } catch (error) {
         return recipientsOf(error) ? { text: 'What goes there changed meanwhile: review it again.', tone: 'danger' }
-            : errorWords(error, { authored: true });
+            : errorWords(error, { authored: 'server' });
     }
 }
 

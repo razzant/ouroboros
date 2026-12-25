@@ -223,10 +223,10 @@ def test_a_kept_answer_chosen_after_a_late_reply_stands_only_on_a_complete_mater
         assert "owner_message_sent" not in usage and ctx._forced_work_replies_pending is None
         notice = usage["terminal_host_notice"]
         if evidence in {"changed", "recovers_changed"}:
-            assert "current task evidence differs from the record" in notice
+            assert "rests on changed after it was written" in notice
             assert not out["child_result_dispositions"].get("unavailable")
         else:
-            assert "could no longer read" in notice and "newer task evidence" not in notice
+            assert "could not be read, so" in notice and "rests on changed" not in notice
             assert out["child_result_dispositions"].get("unavailable") == {
                 "decision_gap": ["relay-child"], "capture_failure": True,
             }[evidence]

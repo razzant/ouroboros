@@ -157,6 +157,55 @@ def test_every_nonblocking_outcome_returns_before_git(candidate, monkeypatch, ru
     assert commit_gate.resolve_commit_review_reference(ctx, reference).pre_review_fingerprint == critic.pre_review_fingerprint
 
 
+@pytest.mark.parametrize("runtime_mode,spent", [("pro", False), ("pro", True), ("cyber_pro", False)], indirect=["runtime_mode"])
+def test_a_module_without_its_row_costs_neither_tests_nor_a_panel(candidate, monkeypatch, runtime_mode, spent):  # noqa: F811
+    """The second call refuses a new module that is no row of the map, and with paths omitted it takes the reviewed
+    files alone: a row added after the review met the same refusal again. The first call says so before anything is
+    paid, also when the paid allowance is ``spent``. Cyber Pro refuses nothing here and goes on to tests and panel."""
+    ctx, repo = candidate, candidate.repo_dir
+    manifest = '[domains]\nD01 = "Core"\n\n[modules]\n"ouroboros/old.py" = "D01"\n'
+    ctx.branch_dev = git.run_cmd(["git", "branch", "--show-current"], cwd=repo).strip()
+    git.run_cmd(["git", "reset", "--hard", "HEAD"], cwd=repo)
+    (repo / "ouroboros").mkdir()
+    for path, text in (("VERSION", "1.0.0\n"), ("ouroboros/domains.toml", manifest), ("ouroboros/old.py", '"""Old."""\n')):
+        (repo / path).write_text(text, encoding="utf-8")
+    git.run_cmd(["git", "add", "-A"], cwd=repo)
+    git.run_cmd(["git", "commit", "-m", "fixture body"], cwd=repo)
+    write_task_result(ctx.drive_root, ctx.task_id, "running")
+    capture_mutation_baseline(ctx.drive_root, ctx.task_id, [{"surface_type": "system_repo", "host_root": str(repo)}])
+    (repo / "ouroboros" / "fresh.py").write_text('"""Fresh."""\n', encoding="utf-8")
+    checks, panels = [], []
+    monkeypatch.setattr(git, "_run_review_preflight_tests", lambda *_a, **_kw: checks.append("tests"))
+    monkeypatch.setattr(git, "_post_commit_result", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git, "_auto_push", lambda *_a, **_kw: "")
+
+    def reviewer(_ctx, message, **kw):
+        from ouroboros.review_dispatch import invoke_review_paid_stamp
+        invoke_review_paid_stamp(ctx._review_paid_stamp)
+        panels.append(sorted(git.run_cmd(["git", "diff", "--cached", "--name-only"], cwd=repo).split()))
+        ctx._last_triad_raw_results = [{"slot_id": "critic", "status": "responded", "parsed": [], "raw_text": "[] PASS"}]
+        return None, CouplingOutcome(verdict="PASS", status="responded"), "", []
+    monkeypatch.setattr(git, "_run_parallel_review", reviewer)
+    if spent:
+        monkeypatch.setattr(git, "check_review_cycles_ceiling", lambda *_a, **_kw: {"message": "spent", "cycles_paid": 1, "cap": 1})
+
+    first = git._repo_commit_push(ctx, "Add fresh", skip_advisory_review=True)
+    if runtime_mode == "cyber_pro":
+        assert checks and panels == [["ouroboros/fresh.py"]], first
+        return
+    assert "no `[modules]` row" in first and not checks and not panels, first
+    assert load_state(ctx.drive_root).attempts[-1].block_reason == "preflight"
+    if spent:
+        return
+    (repo / "ouroboros" / "domains.toml").write_text(manifest + '"ouroboros/fresh.py" = "D01"\n', encoding="utf-8")
+    reviewed = git._repo_commit_push(ctx, "Add fresh", skip_advisory_review=True)
+    assert panels == [["ouroboros/domains.toml", "ouroboros/fresh.py"]], reviewed
+    second = git._repo_commit_push(ctx, "Add fresh", review_reference=json.loads(reviewed.split("\n", 1)[1])["review_reference"],
+        author_disposition={"disposition": "accepted", "rationale": "The panel read the module with its row."})
+    assert git.run_cmd(["git", "log", "-1", "--format=%s"], cwd=repo).strip() == "Add fresh", second
+    assert not any(row.review_override_reason for row in load_state(ctx.drive_root).attempts if row.paid)
+
+
 def test_no_current_test_proof_means_no_author_commit(candidate, monkeypatch):  # noqa: F811
     from ouroboros.tools.commit_gate import _record_commit_attempt
     ctx = candidate

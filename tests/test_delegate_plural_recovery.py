@@ -1,12 +1,15 @@
 """Plural recovery follows each saved binding through independent outcomes."""
-from types import SimpleNamespace
 import json
 import os
+from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import delegate_custody as custody, delegate_recovery as recovery
+from ouroboros import delegate_custody as custody
+from ouroboros import delegate_recovery as recovery
 from ouroboros import delegate_supervision as supervision
+from ouroboros import delegate_supervision_state as checkpoints
+from tests._run_wait_shared import wake_now
 
 
 def task_and_context(root):
@@ -33,6 +36,16 @@ def add_holder(root, task, name, *, pending=False, settled=False):
 def reserve(root, task, **kwargs):
     return recovery.prepare_handoff(root, task, old_attempt=1, new_attempt=2,
                                     cause=kwargs.pop("cause", recovery.CAUSE_WORKER_CRASH), **kwargs)
+
+
+def asks(ctx, run_id, question):
+    """The wake ``ctx``'s attempt publishes from one read of ``run_id``: its question, always at the same cursor."""
+    state = supervision._load_state(ctx, run_id)
+    state["checkpoint"] = {"reason": question}
+    supervision._save_state(ctx, state)
+    return json.loads(wake_now(ctx, run_id, lambda *_a, **_k: json.dumps({
+        "status": "waiting_on_user", "run_id": run_id, "last_seq": 7,
+        "pending_interactions": [{"interaction_id": question}]})).text)
 
 
 @pytest.mark.parametrize("door", ["startup", "worker"])
@@ -219,6 +232,354 @@ def test_root_recovers_live_pending_and_settled_wake_before_configured_return(tm
     assert all(h["status"] == "adopted" for h in receipt["recovery"]["holders"])
     assert next(h["wake"] for h in receipt["recovery"]["holders"] if h.get("wake"))["supervision_wake_id"] == "kept"
     assert supervision.supervision_checkpoint(ctx)["runs"]["done"]["journal_cursor"] == 19
+
+
+def test_each_return_of_an_attempt_shows_only_the_wakes_its_runs_still_owe(tmp_path, monkeypatch):
+    """A restart reserves every run's wait before the old process stops, so the old attempt may still take its wake
+    and publish the next one. Each return of the successor shows a run only the wake its record owes then, and leaves
+    the record's later wake, checkpoint and acknowledged questions as they are."""
+    from ouroboros import delegate_interactions as interactions
+    from ouroboros.owner_mailbox import KIND_HURRY, write_owner_message
+    from ouroboros.subagent_bootstrap import bootstrap_before_context
+
+    monkeypatch.setattr(supervision, "_loop_gateway", lambda _entry: None)
+    monkeypatch.setattr(interactions, "_REPORTED_INTERACTIONS", {})
+    task, ctx = task_and_context(tmp_path)
+    task["_working_recovery"] = {}
+    old = SimpleNamespace(**{**vars(ctx), "task_attempt": 1})
+    runs = ("unread", "read", "next_unread", "next_read")
+    for run_id in runs:
+        add_holder(tmp_path, task, run_id)
+        assert supervision.acknowledge_pending_wake(old, asks(old, run_id, "earlier"))
+    first = {run_id: asks(old, run_id, "first") for run_id in runs}
+    assert recovery.prepare_planned_restart_handoffs(
+        tmp_path, {"root": {"task": task, "attempt": 1}}, restart_transaction_id="tx") == {"root"}
+    for run_id in runs[1:]:
+        assert supervision.acknowledge_pending_wake(old, first[run_id])
+    assert write_owner_message(tmp_path, "owner_hurry", "root", msg_id="hurry", kind=KIND_HURRY)
+    second = {run_id: asks(old, run_id, "second") for run_id in runs[2:]}
+    assert supervision.acknowledge_pending_wake(old, second["next_read"])
+    assert recovery.acknowledge_observed_restart_exit(tmp_path, supervisor_pid=os.getpid(), exit_code=42)
+    assert recovery.pre_adopt_planned_handoffs(tmp_path, [task]) == {"root"}
+    interactions._REPORTED_INTERACTIONS.clear()  # the successor is another process
+
+    def returned():
+        """The wakes one cold return shows by run: exactly those the runs' records owe."""
+        holders = json.loads(bootstrap_before_context(ctx, task, None))["recovery"]["holders"]
+        shown = {holder["run_id"]: holder["wake"] for holder in holders if holder.get("wake")}
+        record = supervision.supervision_checkpoint(ctx)["runs"]
+        assert {holder["run_id"] for holder in holders} == set(record) == set(runs)
+        assert shown == {run_id: state["pending_wake"]["payload"] for run_id, state in record.items()
+                         if state["pending_wake"]}
+        return shown, record
+
+    for _cold_return in range(2):
+        shown, record = returned()
+        assert {run_id: wake["supervision_wake_id"] for run_id, wake in shown.items()} == {
+            "unread": first["unread"]["supervision_wake_id"],
+            "next_unread": second["next_unread"]["supervision_wake_id"]}
+        assert {run_id: (state["status"], state["checkpoint"]["reason"]) for run_id, state in record.items()} == {
+            "unread": ("wake_pending", "first"), "read": ("awake", "first"),
+            "next_unread": ("wake_pending", "second"), "next_read": ("awake", "second")}
+    assert "wake_events" in second["next_unread"] and "wake_events" not in shown["next_unread"], \
+        "a loop control ends with its attempt"
+    assert not interactions._interactions_are_news("next_read", [{"interaction_id": "second"}],
+                                                   record["next_read"]["interaction_acknowledged_ids"])
+    assert supervision.acknowledge_pending_wake(ctx, list(shown.values()))
+    assert returned()[0] == {} and supervision._replay(ctx, list(runs))[0] is None
+
+
+def test_each_lost_transcript_replays_its_acknowledged_wake_once_under_a_new_id(tmp_path, monkeypatch):
+    """Every return of the successor shows the same replay until it is acknowledged, then nothing of that loss; the
+    wake this attempt publishes itself stays whole, its own loop control included."""
+    from ouroboros.owner_mailbox import KIND_HURRY, write_owner_message
+
+    monkeypatch.setattr(supervision, "_loop_gateway", lambda _entry: None)
+    monkeypatch.setattr("ouroboros.delegate_interactions._REPORTED_INTERACTIONS", {})
+    task, ctx = task_and_context(tmp_path)
+    task["_working_recovery"] = {}
+    add_holder(tmp_path, task, "live")
+    ctx.task_attempt = 1
+    shown = asks(ctx, "live", "first")
+    known = {shown["supervision_wake_id"]}
+    for attempt in (2, 3):  # two workers lost one after another
+        assert supervision.acknowledge_pending_wake(ctx, shown)
+        task["_attempt"] = ctx.task_attempt = attempt
+        assert recovery.prepare_handoff(tmp_path, task, cause=recovery.CAUSE_WORKER_CRASH,
+                                        old_attempt=attempt - 1, new_attempt=attempt)
+        shown, again = [recovery.adopt_handoff(ctx, task)["wake"] for _cold_return in range(2)]
+        assert shown == again and shown["replayed_after_worker_loss"] and shown["supervision_wake_id"] not in known
+        assert shown["pending_interactions"] == [{"interaction_id": "first"}]
+        known.add(shown["supervision_wake_id"])
+    assert supervision.acknowledge_pending_wake(ctx, shown)
+    assert "wake" not in recovery.adopt_handoff(ctx, task)
+    assert write_owner_message(tmp_path, "owner_hurry", "root", msg_id="hurry", kind=KIND_HURRY)
+    own = asks(ctx, "live", "second")
+    assert own["wake_events"] and recovery.adopt_handoff(ctx, task)["wake"] == own
+
+
+def test_a_plural_startup_receipt_records_a_question_one_runs_wake_shows_of_another(tmp_path, monkeypatch):
+    """#2992: a wake published for a quiet run lists its sibling's question. Each holder of the receipt carries its own
+    wake, so a question shown there wakes nobody again; a wake the record does not owe marks nothing, and the sibling's
+    next question still wakes its nanny."""
+    from ouroboros import model_sleep
+    from ouroboros.subagent_bootstrap import _adopt_recovery_handoff, append_startup_receipt
+    from ouroboros.working_checkpoint import flush_content_acks
+    from tests._run_wait_shared import _asks, _nanny
+
+    monkeypatch.setattr(supervision, "_loop_gateway", lambda _entry: None)
+    (task, _ctx), (ctx, _limit) = task_and_context(tmp_path), _nanny(tmp_path, "root")
+    task["_working_recovery"] = {}
+    for run_id in ("asking", "quiet"):
+        add_holder(tmp_path, task, run_id)
+    _asks(tmp_path, "asking", "q1")
+    wake = json.loads(wake_now(ctx, "quiet", lambda *_a: json.dumps({
+        "status": "no_progress", "run_id": "quiet", "last_seq": 1}), woke_by="run_question:asking").text)
+    assert [row["run_id"] for row in wake["questions"]] == ["asking"]
+    assert reserve(tmp_path, task, worker_id=11, exitcode=1)
+    ctx.task_attempt, messages = 2, []
+
+    def woken():
+        return model_sleep.wake_reason(ctx, {"runs": ["quiet"]})
+
+    supervision.stage_pending_wake_exposure(
+        ctx, {"recovery": {"holders": [{"wake": {**wake, "supervision_wake_id": "another"}}]}})
+    assert woken() == "run_question:asking"
+    append_startup_receipt(ctx, messages, _adopt_recovery_handoff(ctx, task))
+    assert '"q1"' in messages[0]["content"] and ctx._sleep_interaction_seen == {"asking": ["q1"]} and not woken()
+    flush_content_acks(ctx)
+    assert supervision._load_state(ctx, "quiet")["pending_wake"] == {}
+    _asks(tmp_path, "asking", "q2")
+    assert woken() == "run_question:asking"
+
+
+def _pooled_bootstrap(root, task, result):
+    from multiprocessing import parent_process
+
+    from ouroboros.subagent_bootstrap import bootstrap_before_context
+
+    _, ctx = task_and_context(root)
+    ctx.task_metadata = task
+    result.send((os.getpid(), parent_process().pid, json.loads(bootstrap_before_context(ctx, task, None))))
+    result.close()
+
+
+def test_pooled_successor_bootstraps_the_reserved_wake(tmp_path, monkeypatch):
+    from multiprocessing import get_context
+
+    monkeypatch.setattr(supervision, "_loop_gateway", lambda _entry: None)
+    task, ctx = task_and_context(tmp_path)
+    task["_working_recovery"] = {}
+    add_holder(tmp_path, task, "live")
+    old = SimpleNamespace(**{**vars(ctx), "task_attempt": 1})
+    first = asks(old, "live", "first")
+    assert supervision.acknowledge_pending_wake(old, first)
+    assert custody.emit(tmp_path, custody.SETTLED, {"task_id": "root", "run_id": "live", "state": "succeeded"})
+    row = reserve(tmp_path, task, worker_id=11, exitcode=1)
+    assert row["supervisor_pid"] == os.getpid()
+    monkeypatch.setenv(recovery._RECEIVER_ENV, recovery._PROCESS_GENERATION)
+    pool = get_context("spawn")
+    recv, send = pool.Pipe(duplex=False)
+    with recv, send:
+        worker = pool.Process(target=_pooled_bootstrap, args=(tmp_path, task, send))
+        worker.start()
+        send.close()
+        try:
+            assert recv.poll(20), "the supervised wake never reached bootstrap"
+            child_pid, parent_pid, notice = recv.recv()
+            worker.join(10)
+            assert worker.exitcode == 0
+        finally:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(5)
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join(5)
+    assert child_pid != parent_pid == row["supervisor_pid"]
+    receipt = notice["recovery"]
+    assert receipt["status"] == "adopted" and receipt["run_id"] == "live"
+    delivered = notice["wake"]
+    assert delivered["pending_interactions"] == first["pending_interactions"]
+    assert delivered["replayed_after_worker_loss"] and delivered["supervision_wake_id"] != first["supervision_wake_id"]
+    assert supervision.acknowledge_pending_wake(ctx, delivered)
+    assert supervision._replay(ctx, ["live"])[0] is None
+
+
+@pytest.mark.parametrize("fence", ["foreign_generation", "foreign_parent", "legacy_pool", "stopped", "revoked"])
+def test_worker_bootstrap_does_not_return_a_wake_outside_its_crash_handoff(tmp_path, monkeypatch, fence):
+    import multiprocessing
+
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.subagent_bootstrap import bootstrap_before_context
+
+    monkeypatch.setattr(supervision, "_loop_gateway", lambda _entry: None)
+    task, ctx = task_and_context(tmp_path)
+    task["_working_recovery"] = {}
+    add_holder(tmp_path, task, "live")
+    first = asks(SimpleNamespace(**{**vars(ctx), "task_attempt": 1}), "live", "first")
+    assert custody.emit(tmp_path, custody.SETTLED, {"task_id": "root", "run_id": "live", "state": "succeeded"})
+    row = reserve(tmp_path, task, exitcode=1)
+    if fence == "legacy_pool":
+        row.pop("generation", None)
+        recovery._write(tmp_path, row)
+    if fence != "revoked":
+        monkeypatch.setattr(multiprocessing, "parent_process", lambda: SimpleNamespace(
+            pid=row["supervisor_pid"] + (fence == "foreign_parent")))
+    monkeypatch.setenv(recovery._RECEIVER_ENV, {
+        "foreign_generation": "other-generation", "revoked": "-",
+    }.get(fence, recovery._PROCESS_GENERATION))
+    if fence == "stopped":
+        assert request_cancel(tmp_path, task["id"], reason="Stop before worker bootstrap", source="test")
+    receipt = json.loads(bootstrap_before_context(ctx, task, None))["recovery"]
+    assert receipt["status"] == "recovery_required"
+    assert receipt["reason"] == ("work_stopped" if fence == "stopped" else "successor_generation_mismatch")
+    assert "wake" not in receipt
+    pending = supervision.supervision_checkpoint(ctx)["runs"]["live"]["pending_wake"]
+    assert pending["wake_id"] == first["supervision_wake_id"]
+
+
+def test_a_return_retires_an_old_control_only_wake_from_storage_and_the_next_handoff(tmp_path, monkeypatch):
+    from ouroboros.owner_mailbox import KIND_HURRY, write_owner_message
+    from ouroboros.subagent_bootstrap import bootstrap_before_context
+
+    monkeypatch.setattr(supervision, "_loop_gateway", lambda _entry: None)
+    task, ctx = task_and_context(tmp_path)
+    task["_working_recovery"] = {}
+    old = SimpleNamespace(**{**vars(ctx), "task_attempt": 1})
+    add_holder(tmp_path, task, "quiet")
+    assert write_owner_message(tmp_path, "owner_hurry", "root", msg_id="hurry", kind=KIND_HURRY)
+    quiet = json.loads(wake_now(old, "quiet", lambda *_a: json.dumps({
+        "status": "no_progress", "run_id": "quiet", "last_seq": 1})).text)
+    assert [event["kind"] for event in quiet["wake_events"]] == [KIND_HURRY]
+    add_holder(tmp_path, task, "question")
+    question = asks(old, "question", "keep this question")
+    assert reserve_restart(tmp_path, task)
+    receipt = json.loads(bootstrap_before_context(ctx, task, None))["recovery"]
+    assert {row["run_id"]: row["status"] for row in receipt["holders"]} == {
+        "quiet": "adopted", "question": "adopted"}
+    record = supervision.supervision_checkpoint(ctx)["runs"]
+    assert record["quiet"]["pending_wake"] == {}
+    assert record["question"]["pending_wake"]["wake_id"] == question["supervision_wake_id"]
+    task["_attempt"] = 3
+    successor = recovery.prepare_handoff(tmp_path, task, cause=recovery.CAUSE_WORKER_CRASH,
+                                         old_attempt=2, new_attempt=3, exitcode=1)
+    assert {row["run_id"]: bool(row["pending_wake"]) for row in successor["holders"]} == {
+        "quiet": False, "question": True}
+
+
+def test_a_return_takes_back_a_reserved_provider_hold_only_for_a_lost_record(tmp_path):
+    task, ctx = task_and_context(tmp_path)
+    task["_working_recovery"] = {}
+    add_holder(tmp_path, task, "live")
+    supervision.write_unknown_hold(ctx, "live", {"run_id": "live"})
+    reserve(tmp_path, task)
+
+    def hold_after_return():
+        assert recovery.adopt_handoff(ctx, task)["status"] == "adopted"
+        return supervision.read_unknown_hold(ctx)
+
+    assert hold_after_return() == {"run_id": "live"}
+    supervision.clear_unknown_hold(ctx)
+    assert hold_after_return() == {}, "it ended after the reservation"
+    supervision._state_path(ctx).unlink()
+    assert hold_after_return() == {"run_id": "live"}
+
+
+def reserve_restart(root, task):
+    """A planned restart's reservation, its old server's exit already proved."""
+    row = reserve(root, task, cause=recovery.CAUSE_PLANNED_SELF_RESTART, restart_transaction_id="tx")
+    recovery._write_restart_transaction(root, {"transaction_id": "tx", "status": "normal_exit_acknowledged",
+        "supervisor_pid": os.getpid(), "exit_code": 42, "task_ids": ["root"]})
+    return row
+
+
+@pytest.mark.parametrize("control", [False, True], ids=["plain", "loop_control"])
+@pytest.mark.parametrize("meanwhile", ["taken", "taken_and_next", "next", "lost"])
+def test_a_return_shows_what_the_record_owes_once_it_holds_the_lock(tmp_path, monkeypatch, meanwhile, control):
+    """While a return waits for the record's lock, another writer can take the wake it is about to show or publish the
+    next one, and the file itself can be lost. What the return shows, what it saves and what the record owes come from
+    one read under that lock: a taken wake is neither shown nor written back without its ended loop control, and
+    neither another run's record nor a hold that ended is touched."""
+    from ouroboros.owner_mailbox import KIND_HURRY, write_owner_message
+
+    monkeypatch.setattr(supervision, "_loop_gateway", lambda _entry: None)
+    monkeypatch.setattr("ouroboros.delegate_interactions._REPORTED_INTERACTIONS", {})
+    task, ctx = task_and_context(tmp_path)
+    task["_working_recovery"] = {}
+    old = SimpleNamespace(**{**vars(ctx), "task_attempt": 1})
+    add_holder(tmp_path, task, "live")
+    first = asks(old, "live", "first")
+    asks(old, "other", "kept")  # a run the handoff does not hold
+    supervision.write_unknown_hold(old, "live", {"run_id": "live"})
+    assert reserve_restart(tmp_path, task)["pending_wake"]["wake_id"] == first["supervision_wake_id"]
+    supervision.clear_unknown_hold(old)
+    assert supervision.acknowledge_pending_wake(old, first)
+    if control:
+        assert write_owner_message(tmp_path, "owner_hurry", "root", msg_id="hurry", kind=KIND_HURRY)
+    second = asks(old, "live", "second")
+    assert bool(second.get("wake_events")) is control
+    if meanwhile == "next":
+        assert supervision.acknowledge_pending_wake(old, second)
+    owed = [first] if meanwhile == "lost" else []
+
+    def others():
+        if meanwhile == "lost":
+            supervision._state_path(ctx).unlink()
+        if meanwhile.startswith("taken"):
+            assert supervision.acknowledge_pending_wake(old, second)
+        if meanwhile.endswith("next"):
+            owed.append(asks(old, "live", "next"))
+
+    def after_others(*args, **kwargs):  # the return waits for the lock while ``others`` holds it
+        monkeypatch.setattr(checkpoints, "custody", custody)
+        others()
+        return custody.actor_decision_lock(*args, **kwargs)
+
+    kept = supervision.supervision_checkpoint(ctx)["runs"]["other"]
+    monkeypatch.setattr(checkpoints, "custody", SimpleNamespace(actor_decision_lock=after_others))
+    receipt = recovery.adopt_handoff(ctx, task)
+    record, shown = supervision.supervision_checkpoint(ctx)["runs"], (owed or [{}])[0]
+    live = record["live"]
+    assert receipt["status"] == "adopted" and receipt.get("wake", {}) == shown
+    assert (live.get("pending_wake") or {}).get("payload", {}) == shown
+    assert live["status"] == ("wake_pending" if owed else "awake")
+    assert supervision.read_unknown_hold(ctx) == ({"run_id": "live"} if meanwhile == "lost" else {})
+    assert meanwhile == "lost" or record["other"] == kept
+
+
+def test_a_wake_left_pending_beside_its_own_acknowledgement_is_owed_to_nobody(tmp_path, monkeypatch):
+    """An older body put the reserved copy back over its acknowledgement: one wake ID both pending and last
+    acknowledged. No wait and no return shows it again, reading changes no bytes, the next save clears it, and the
+    other run's unread wake still comes. A lost transcript still repeats the taken wake once, under a new ID."""
+    monkeypatch.setattr(supervision, "_loop_gateway", lambda _entry: None)
+    monkeypatch.setattr("ouroboros.delegate_interactions._REPORTED_INTERACTIONS", {})
+    task, ctx = task_and_context(tmp_path)
+    task["_working_recovery"] = {}
+    old = SimpleNamespace(**{**vars(ctx), "task_attempt": 1})
+    for run_id in ("read", "unread"):
+        add_holder(tmp_path, task, run_id)
+    first, unread = asks(old, "read", "first"), asks(old, "unread", "kept")
+    copies = {holder["run_id"]: holder["pending_wake"] for holder in reserve_restart(tmp_path, task)["holders"]}
+    assert supervision.acknowledge_pending_wake(old, first)
+    path = supervision._state_path(ctx)
+    damaged = json.loads(path.read_text(encoding="utf-8"))
+    damaged["runs"]["read"].update(status="wake_pending", pending_wake=copies["read"])
+    path.write_text(json.dumps(damaged), encoding="utf-8")
+    assert supervision._replay(ctx, ["read"])[0] is None
+    assert path.read_text(encoding="utf-8") == json.dumps(damaged)
+    singleton = {"schema": 1, "run_id": "read", **damaged["runs"]["read"]}
+    assert checkpoints.run_view(singleton, "read")["pending_wake"] == {}
+    for _cold_return in range(2):
+        receipts = recovery.adopt_handoff(ctx, task)["holders"]
+        assert {receipt["run_id"]: receipt.get("wake") for receipt in receipts} == {"read": None, "unread": unread}
+    saved = json.loads(path.read_text(encoding="utf-8"))["runs"]
+    assert (saved["read"]["status"], saved["read"]["pending_wake"]) == ("awake", {})
+    assert saved["read"]["last_acknowledged_wake"]["wake_id"] == first["supervision_wake_id"]
+    assert saved["unread"]["pending_wake"]["wake_id"] == unread["supervision_wake_id"]
+    path.write_text(json.dumps(damaged), encoding="utf-8")
+    replay = next(holder["pending_wake"] for holder in reserve(tmp_path, task)["holders"] if holder["run_id"] == "read")
+    assert replay.get("replayed_wake_id") == first["supervision_wake_id"] != replay["wake_id"], "its transcript died"
 
 
 def test_wrong_holder_proof_does_not_adopt_it_or_discard_its_sibling(tmp_path):

@@ -705,8 +705,7 @@ def get_tools() -> List[ToolEntry]:
                     "items": {"type": "string"},
                     "description": (
                         "Argv as an array, one word per element: [\"git\", \"log\", \"-10\"]. No shell reads it: a pipe, &&, "
-                        "a glob, $VAR or a builtin (cd, export) needs [\"sh\", \"-c\", \"cd x && a | b\"]. For a folder "
-                        "alone there is cwd."
+                        "a glob, $VAR or a builtin (cd, export) needs [\"sh\", \"-c\", \"cd x && a | b\"]."
                     ),
                 },
 	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. task_drive, artifact_store, user_files and authorized absolute cwd forms are accepted, including Docker backend aliases inside active_workspace."},
@@ -727,8 +726,8 @@ def get_tools() -> List[ToolEntry]:
 	                    "description": (
 	                        (
     'Throwaway files for a check, inside a cwd that is in a Git worktree: new untracked ones, or untracked ones '
-    'this task made earlier (declaring them again is safe). They are not results: no artifact, not in the workspace '
-    'patch, no note about undeclared files. A tracked file or a directory is refused.'
+    'this task made earlier. No artifact, not in the workspace patch, no note about undeclared files. A tracked file '
+    'or a directory is refused.'
 )
 	                    ),
 	                },

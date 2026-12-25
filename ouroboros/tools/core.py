@@ -658,8 +658,9 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("write_file", {
             "name": "write_file",
             "description": (
-                "Create, overwrite or append UTF-8 files: path+content, or files=[...]. Before replacing a person's own "
-                "bytes every file tool keeps them, unless Git has them; the result names the copy."
+                "Create, overwrite or append UTF-8 files: path+content, or files=[...]. Results go to root=artifact_store; "
+                "its folder appears with the first file. Before replacing a person's own bytes every file tool keeps "
+                "them, unless Git has them; the result names the copy."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},

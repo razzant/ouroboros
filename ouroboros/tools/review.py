@@ -581,7 +581,8 @@ def _review_preflight(ctx, commit_message, preflight_staged, target_repo, layer,
     if preflight_err:
         ctx._last_review_block_reason = (
             "infra_failure" if preflight_evidence_unavailable(preflight_err) else "preflight")
-        _handle_review_block_or_warning(ctx, preflight_err, "Preflight warning (it does not stop the commit): ")
+        refuses = " (commit_reviewed refuses until this check passes)" if same_parent else ""  # a commit reads no folder's HEAD
+        _handle_review_block_or_warning(ctx, preflight_err, f"Preflight warning{refuses}: ")
         ctx._preflight_execution = with_preparation_finding(getattr(ctx, "_preflight_execution", None), preflight_err,
             continued_under="Cyber Pro" if cyber_review_authority() else "the author's decision")
     return same_parent
