@@ -67,8 +67,8 @@ STEPS: Dict[str, str] = {
     "retry_ollama_window": ("If this chat follows Main and the model supports that size, set Context window in Settings › "
                             "Models › Main and send the request again; Ollama may reload the model and use more memory. "
                             "Otherwise, choose a model with a larger window."),
-    "required_book": ("Choose a route with a larger window, change the Context mode, or start a new task without this "
-                      "requirement."),
+    "required_book": ("Start a new task without this requirement: it reads only the chapters it needs. Or choose a "
+                      "route with a larger window, or change the Context mode."),
     "restore_kept_changes": "Put your local changes back with the Git command that comes with this message.",
     "inspect_then_restore_kept_changes": ("The automatic restore was interrupted: check the current files first, then put "
                                           "your local changes back with the Git command that comes with this message."),

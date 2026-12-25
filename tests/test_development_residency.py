@@ -17,6 +17,8 @@ from ouroboros import context
 from ouroboros.context_input_selection import development_required
 from ouroboros.contracts.task_contract import build_task_contract
 from ouroboros.memory import Memory
+from ouroboros.utils import estimate_tokens
+from tests._governance_docs_shared import development_text
 
 KEY = "context_requires_development"
 HANDBOOK_RULE = "Full engineering discipline."
@@ -149,9 +151,12 @@ def test_the_public_schema_says_what_true_costs_and_a_subject_caller_omits_it():
     # start_task reaches the custom codec without parameter descriptions: the lead it sends carries the conditions, once.
     wire = project_function_tools_to_openai_custom([{"type": "function", "function": schema}]).wire_tools()[0]
     lead = (wire.get("custom") or wire)["description"].split("\n")[0]
-    clause = ("Set context_requires_development=true only when the task itself needs the whole development handbook in "
-              "every mode, never for its subject; a route too small for it refuses the task.")
+    clause = ("Set context_requires_development=true only when the task itself needs the whole development handbook, about "
+              "120,000 tokens, in every mode, never for its subject; a route too small for it refuses the task.")
     assert clause in lead and lead.count("context_requires_development") == 1
+    # What true costs is the book's own size, to a fifth: on 25.12.2026 it grew from 47 to 122 thousand in a day, and
+    # a route that had held it refused the task. A book that outgrows the number states it anew here.
+    assert abs(estimate_tokens(development_text()) - 120_000) <= 24_000
     assert "default" not in schema["parameters"]["properties"][KEY] and KEY not in schema["parameters"]["required"]
     self_body = schema["parameters"]["properties"]["context_requires_self_body_docs"]["description"]
     assert "It preloads no manual" in self_body and "full development handbook" not in self_body
