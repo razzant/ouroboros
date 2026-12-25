@@ -253,6 +253,19 @@ def _inherited_cognition(ctx: Any, settings: dict) -> dict:
     })
 
 
+def supervision_route_and_billing(task: Any, ctx: Any) -> tuple[str, str]:
+    """The route a scheduled session's supervising child gets when no row is named, and how it bills: the route this
+    work is on; while an emergency fallback answers in its place, the one ``_inherited_cognition`` hands down."""
+    from ouroboros.subagent_runtime import (cognitive_route_billing_basis, current_cognitive_route_and_billing,
+                                            runtime_subagent_settings)
+
+    choice = getattr(ctx, "route_choice", None)
+    if not (isinstance(choice, dict) and choice.get("source") == "fallback"):
+        return current_cognitive_route_and_billing(task, ctx=ctx)
+    route = _inherited_cognition(ctx, runtime_subagent_settings())
+    return cognitive_route_billing_basis(route["model"], use_local=route["use_local_model"], ctx=ctx)
+
+
 def work_tier(ctx: Any, settings: dict) -> str | None:
     """The tier a new helper without one of its own takes (owner 13.11, 17:22): the work's own carrier, else what
     the work's calls ask by the default resolution (Main's tier for a work that follows Main, a helper's own run

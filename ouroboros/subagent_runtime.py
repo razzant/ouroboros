@@ -529,16 +529,14 @@ def subagent_supervision_fact_line(
     task: Optional[Mapping[str, Any]] = None, *, ctx: Any = None, catalog: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Dynamic-tier fact for nanny supervision when the visible catalog has an Agent-session row."""
+    from ouroboros.supervisor_route import supervision_route_and_billing
     try:
         visible = current_model_visible_subagent_catalog() if catalog is None else catalog
-        rows = visible.get("rows") if isinstance(visible, Mapping) else None
-        if not isinstance(rows, list) or not any(
-            isinstance(row, Mapping) and row.get("route_class") == "Agent session" for row in rows
-        ):
+        if not any(row.get("route_class") == "Agent session" for row in visible["rows"]):
             return ""
-        route_label, billing = current_cognitive_route_and_billing(task, ctx=ctx)
+        route_label, billing = supervision_route_and_billing(task, ctx)
         return (
-            f"An Agent-session row also creates a supervising child on {route_label}; "
+            f"Scheduled, an Agent-session row creates a supervising child on {route_label}; "
             f"its calls bill as {billing}; the row named as supervisor replaces that route."
         )
     except Exception:

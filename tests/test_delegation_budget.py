@@ -61,7 +61,8 @@ def test_compose_subagent_text_surfaces_budget():
     for none_left in ({"depth_remaining": 0}, {"may_delegate": False}):
         spent = said(may_mutate=True, may_fan_out=True, max_children=3, **none_left)
         assert spent.endswith("\nYou may not delegate further via schedule_subagent."), spent
-        assert "still available to you" not in spent, spent
+        assert "still available to you" not in spent and "elegation is allowed" not in spent, spent
+    assert "Nested readonly delegation is allowed" in one
 
     # no budget -> no section (back-compat with callers that don't pass one)
     txt2 = _compose_subagent_text("obj", role="r", expected_output="out", constraints="", context="")

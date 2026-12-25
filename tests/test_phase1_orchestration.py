@@ -190,6 +190,16 @@ def test_constraint_release_addresses_the_emitter_even_when_display_label_and_id
     assert ledger.open_delegation_constraints("root") == []
 
 
+def test_a_new_hold_on_a_lane_is_not_offered_and_a_saved_one_still_holds():
+    """No field of schedule_subagent picks a lane: a new such hold could only stop every helper until it is released."""
+    from ouroboros.task_tree_ledger import DELEGATION_CONSTRAINT_DIRECTIVES
+    from ouroboros.tools.task_tree import get_tools
+
+    [note] = [entry.schema for entry in get_tools() if entry.name == "tree_note"]
+    offered = note["parameters"]["properties"]["payload"]["properties"]["directive"]["enum"]
+    assert {*DELEGATION_CONSTRAINT_DIRECTIVES} - {*offered} == {"require_lane"}
+
+
 def test_effective_delegation_budget_honors_require_lane_and_scope():
     from ouroboros.tools.control_delegation import effective_delegation_budget
 

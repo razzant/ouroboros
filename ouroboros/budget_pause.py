@@ -863,7 +863,7 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
                         ctx._budget_pausing, ctx._model_sleep = False, None
                         usage.pop("budget_pause_hold", None)
                         limit_ctx.messages.append({"role": "user", "content": "[SYSTEM NOTICE]\nThe background "
-                            f"handoff was not taken: {exc}. You stay awake. Retry the handoff once the blockers clear."})
+                            f"handoff was not taken: {exc}. You stay awake."})
                         return
                 except ColdSleepWritersUnsettled as exc:
                     hold = _hold_row(HOLD_COLD_WRITERS_UNSETTLED, exc=exc)

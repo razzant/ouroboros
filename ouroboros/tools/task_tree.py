@@ -178,7 +178,9 @@ def get_tools() -> List[ToolEntry]:
                         "constraint_id": {"type": "string"},
                         "evidence_ref": {"type": "string"},
                         "evidence_sha256": {"type": "string"},
-                        "directive": {"type": "string", "enum": list(DELEGATION_CONSTRAINT_DIRECTIVES)},
+                        # require_lane is history, still read and releasable: no field of schedule_subagent picks a lane, so a new one
+                        # could only hold every helper until it is released.
+                        "directive": {"type": "string", "enum": [d for d in DELEGATION_CONSTRAINT_DIRECTIVES if d != "require_lane"]},
                         "scope": {},
                         "rationale": {"type": "string"},
                         "created_by": {"type": "string", "description": "Display label. The host records the emitting task."},
