@@ -857,13 +857,15 @@ def _resume_continuation(tools: Any, carriers: tuple, messages: list, trace: dic
 def _load_working_recovery(ctx: Any, messages: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Load this start's frozen checkpoint; disclose unusable sources without changing retry eligibility. The source it
     replaces retires once restored (``run_llm_loop``), never before."""
-    from ouroboros.working_checkpoint import load_recovery
+    from ouroboros.working_checkpoint import SavedWorkUnreadable, load_recovery
 
     try:
         state = load_recovery(ctx)
         if not state and getattr(ctx, "working_recovery", None) is not None:
             raise ValueError("working recovery locator is unusable")
         return state
+    except SavedWorkUnreadable:
+        raise
     except Exception as exc:
         log.warning("Working recovery source unusable for %s", getattr(ctx, "task_id", ""), exc_info=True)
         ctx.working_recovery = None  # a lost source still precedes this start

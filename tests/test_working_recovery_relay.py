@@ -61,7 +61,9 @@ def test_real_crash_retry_carries_original_source_across_two_lost_receivers(
     for key in ("source_ref", "source_task_id", "from_attempt", "seq"):
         assert relay[key] == original[key]
     assert read_actor_source_bytes(host.root, "held", relay["source_ref"]) == exact
-    assert wc.recovery_source_for_task(host.root, retry)["messages"]
+    assert wc.recovery_source_for_task(host.root, retry)
+    ctx = SimpleNamespace(task_id=target_id, drive_root=host.root)
+    assert wc.load_recovery(ctx, relay)["messages"][-1]["content"] == "done a", "the relayed work is read, not only named"
     changed = {**retry, "_attempt": 4}
     assert not wc.recovery_source_for_task(host.root, changed), "a relay names one exact receiver"
     sent = worker(host, monkeypatch)
@@ -71,16 +73,12 @@ def test_real_crash_retry_carries_original_source_across_two_lost_receivers(
     assert load_task_result(host.root, target_id)["admitted_dispatch_attempt"] == 3
 
 
-@pytest.mark.parametrize(("restart", "later_body"), [(False, False), (True, False), (False, True)],
-                         ids=["quit", "acknowledged-restart", "after-a-rollback"])
+@pytest.mark.parametrize("restart", [False, True], ids=["quit", "acknowledged-restart"])
 def test_real_stop_restores_a_dispatched_receiver_without_its_first_checkpoint(
-    host, tmp_path, monkeypatch, restart, later_body,  # noqa: F811
+    host, tmp_path, monkeypatch, restart,  # noqa: F811
 ):
     from supervisor.restart_retention import prepare_restart_returns
-    from tests.test_working_checkpoint_shared import freezes_the_file_itself
 
-    if later_body:  # the source a rolled-back body froze: its receiver has no save of its own yet (#4507)
-        freezes_the_file_itself(monkeypatch)
     receiver, original = _first_receiver(host, tmp_path, monkeypatch, "project")
     monkeypatch.setattr(workers, "WORKERS", {})
     if restart:

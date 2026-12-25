@@ -605,7 +605,7 @@ def _working_after_consumed_resume(root: Any, task_id: str, attempt: int, *,
         pause = budget_pause_row(result_root, task_id)
         if (pause.get("state") == STATE_RESUMED and (pause.get("grant") or {}).get("consumed_at")
                 and int(pause.get("task_attempt") or 0) == attempt):
-            working = prepare_recovery(result_root, task_id, from_attempt=attempt, cause="worker_crash",
+            working = prepare_recovery(result_root, task_id, from_attempt=attempt, cause="worker_crash", whole=True,
                                        retain_unavailable=retain_unavailable)
             if working:
                 return working, pause

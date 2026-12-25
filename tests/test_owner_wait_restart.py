@@ -327,7 +327,9 @@ def test_preserved_question_parent_keeps_its_saved_running_child(restart_case, m
     if child_survives:
         child = rows["saved-child"]
         assert child["_attempt"] == 2 and child["parent_task_id"] == case.task_id
-        source = working_checkpoint.recovery_source_for_task(case.root, child)
+        assert working_checkpoint.recovery_source_for_task(case.root, child)
+        source = working_checkpoint.load_recovery(SimpleNamespace(task_id="saved-child", drive_root=case.root),
+                                                  child["_working_recovery"])
         assert source["messages"][-1]["content"] == "done a"
     if control in {"unacknowledged", "panic"}:
         assert all(budget_hold_fact(row)["reason"] == HOLD_SAVED_WORK for row in rows.values())

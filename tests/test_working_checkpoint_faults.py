@@ -15,7 +15,9 @@ from tests.test_loop_transport_wait import _loop_kwargs
 from tests.test_working_checkpoint import _registry
 
 
-def test_sqlite_busy_for_the_only_copy_keeps_the_exact_rolling_source(tmp_path, monkeypatch):
+def test_a_held_call_container_delays_no_freeze_and_a_digest_that_waits_for_it_keeps_waiting(tmp_path, monkeypatch):
+    """The parts' only copy cannot be read now (#3814, #4507). A freeze copies the file without it; one that is asked for
+    the proof, or that a digest already waits for, keeps the exact digest; a start that needs them does not start over."""
     import contextlib
     import hashlib
     import sqlite3
@@ -31,20 +33,26 @@ def test_sqlite_busy_for_the_only_copy_keeps_the_exact_rolling_source(tmp_path, 
     rolling = wc.checkpoint_path(tmp_path, task_id, 1)
     digest = hashlib.sha256(rolling.read_bytes()).hexdigest()
     container = task_source_store.call_container_path(tmp_path, task_id)
-    original, _ = wc.read_working(tmp_path, task_id, 1)
+    whole, original = wc.read_working(tmp_path, task_id, 1)
+    freeze = lambda **asked: wc.prepare_recovery(tmp_path, task_id, from_attempt=1, cause="restart", **asked)  # noqa: E731
+    start = SimpleNamespace(task_id=task_id, drive_root=tmp_path)
     with contextlib.closing(sqlite3.connect(container, timeout=0)) as blocker, store.acquisition_budget(0):
         assert blocker.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
         blocker.execute("BEGIN EXCLUSIVE")
         with pytest.raises(evidence_packs.EvidenceUnavailable) as raised:
             wc.read_working(tmp_path, task_id, 1)
         assert raised.value.reason == "busy" and store.busy(raised.value.__cause__, exact=True)
-        task = {"id": task_id}
-        assert wc.attach_recovery(tmp_path, task, source_task_id=task_id, from_attempt=1, cause="restart",
-                                  retain_unavailable=True)
-        pending = task["_working_recovery"]
-        assert pending["pending_rolling_sha256"] == digest and "source_ref" not in pending
-    frozen = wc.prepare_recovery(tmp_path, task_id, from_attempt=1, cause="restart", expected_sha256=digest)
-    assert read_actor_source_bytes(tmp_path, task_id, frozen["source_ref"]) == original
+        frozen = freeze()
+        assert read_actor_source_bytes(tmp_path, task_id, frozen["source_ref"]) == rolling.read_bytes()
+        assert wc.recovery_source_for_task(tmp_path, {"id": task_id, "_attempt": 2, "_working_recovery": frozen})
+        for asked in ({"whole": True}, {"expected_sha256": digest}):
+            pending = freeze(retain_unavailable=True, **asked)
+            assert pending["pending_rolling_sha256"] == digest and "source_ref" not in pending, asked
+        with pytest.raises(wc.SavedWorkUnreadable, match="It was not started over"):
+            wc.load_recovery(start, frozen)
+    loaded = wc.load_recovery(start, frozen)
+    assert loaded["messages"] == original["messages"] and loaded["trace"] == original["trace"]
+    assert read_actor_source_bytes(tmp_path, task_id, freeze(expected_sha256=digest)["source_ref"]) == whole
 
     def unrelated_error(*_args, **_kwargs):
         raise sqlite3.OperationalError("no such table: locked")
@@ -53,6 +61,25 @@ def test_sqlite_busy_for_the_only_copy_keeps_the_exact_rolling_source(tmp_path, 
     monkeypatch.setattr("ouroboros.observability.container_parts", lambda _r, _t, ds: ({}, len(ds)))
     with pytest.raises(sqlite3.OperationalError, match="no such table"):
         wc.read_working(tmp_path, task_id, 1, retain_unavailable=True)
+
+
+def test_a_start_that_cannot_read_a_part_of_its_saved_work_ends_without_a_send(tmp_path, monkeypatch):
+    """Some work may not be asked again at all: past a spent Resume, a schedule's possible handoff, a repeat already
+    paid for. The file says that work was saved, so no start falls back to the original request (#4507)."""
+    from ouroboros import loop
+    from tests.test_working_checkpoint import _saved_working_state
+    from tests.test_working_checkpoint_shared import _lose_part, _manifest
+
+    handoff = _saved_working_state(tmp_path, monkeypatch, "t-wait")
+    _lose_part(tmp_path, _manifest(tmp_path, "t-wait")["shared_parts"][0]["sha256"], "t-wait")
+    registry = _registry(tmp_path, monkeypatch, "t-wait", 2)
+    registry._ctx.working_recovery = handoff
+    monkeypatch.setattr("ouroboros.llm.LLMClient.chat", lambda *a, **k: pytest.fail("no provider call"))
+    monkeypatch.setattr(loop, "_dispatch_round_model", lambda *a, **k: pytest.fail("no send without the saved work"))
+    kwargs = _loop_kwargs(tmp_path, registry, [])
+    with pytest.raises(wc.SavedWorkUnreadable, match="SharedValueMissing"):
+        loop.run_llm_loop(**kwargs)
+    assert len(kwargs["messages"]) == 1 and wc.checkpoint_path(tmp_path, "t-wait", 1).exists(), "the saved work stays"
 
 
 @pytest.mark.parametrize("fault", ["compaction", "checkpoint_write"])

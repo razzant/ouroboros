@@ -130,9 +130,10 @@ def test_direct_spawn_returns_saved_work_and_runnable_queue_once(direct_restart,
     assert set(rows) == {"saved-root", "queued"}
     assert all(budget_hold_fact(row) is None for row in rows.values())
     assert rows["saved-root"]["_working_recovery"]["cause"] == "restart"
-    from ouroboros.working_checkpoint import recovery_source_for_task
+    from ouroboros.working_checkpoint import load_recovery, recovery_source_for_task
 
-    saved = recovery_source_for_task(case.root, rows["saved-root"])
+    assert recovery_source_for_task(case.root, rows["saved-root"]), "bound to this very successor"
+    saved = load_recovery(SimpleNamespace(task_id="saved-root", drive_root=case.root), rows["saved-root"]["_working_recovery"])
     assert saved["messages"][-1] == {"role": "tool", "tool_call_id": "call_a", "content": "done a"}
     tx = dr._read_restart_transaction(case.root, "direct-return")
     assert tx["supervisor_pid"] == case.parent != case.pid
@@ -333,7 +334,7 @@ def test_restart_before_acknowledgement_lends_nothing_to_the_next_generation(dir
 @pytest.mark.parametrize("fault", ["wrong-pid", "recycled-pid", "stale-preparation", "legacy-recycled-pid"])
 def test_acknowledged_spawn_cannot_lend_its_return_to_a_later_process(direct_restart, monkeypatch, fault):
     from ouroboros.work_stop import current_stop
-    from ouroboros.working_checkpoint import recovery_source_for_task
+    from ouroboros.working_checkpoint import load_recovery, recovery_source_for_task
     from supervisor.events_budget import HOLD_OWNER_RESTART
 
     case = direct_restart
@@ -366,6 +367,7 @@ def test_acknowledged_spawn_cannot_lend_its_return_to_a_later_process(direct_res
     assert budget_hold_fact(rows["queued"])["reason"] == (
         HOLD_OWNER_RESTART if fault == "stale-preparation" else HOLD_SAVED_WORK)
     assert all(current_stop(row)["release"] == "resume" for row in rows.values())
-    saved = recovery_source_for_task(case.root, rows["saved-root"])
+    assert recovery_source_for_task(case.root, rows["saved-root"]), "bound to this very successor"
+    saved = load_recovery(SimpleNamespace(task_id="saved-root", drive_root=case.root), rows["saved-root"]["_working_recovery"])
     assert saved["messages"][-1] == {"role": "tool", "tool_call_id": "call_a", "content": "done a"}
     assert not dr._read_restart_transaction(case.root, "direct-return").get("returns_restored_at")

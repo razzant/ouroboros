@@ -225,7 +225,7 @@ def test_a_resumed_owner_pause_returns_at_the_next_stop_from_its_newer_work(tmp_
     assert returned["_attempt"] == 2
     source = returned["_working_recovery"]
     assert source["source_kind"] == working_checkpoint.SOURCE_WORKING
-    frozen = json.loads(read_actor_source_bytes(tmp_path, "saved-warm", source["source_ref"]))
+    frozen = working_checkpoint.load_recovery(SimpleNamespace(task_id="saved-warm", drive_root=tmp_path), source)
     assert frozen["messages"][-1]["content"] == "[owner] work after the Resume"
     hold = budget_hold_fact(returned)
     assert hold is None if ack else hold["reason"] == "saved_work_hold"

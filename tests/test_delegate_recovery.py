@@ -319,10 +319,10 @@ def test_planned_saved_task_crosses_startup_admission_bootstrap_and_real_loop(
     source = case.host.pending[0]["_working_recovery"]
     assert source["from_attempt"] == case.handoff["old_attempt"]
     assert source["source_task_id"] == "child1" and source["cause"] == "restart"
-    from ouroboros.working_checkpoint import read_working
+    from ouroboros.working_checkpoint import checkpoint_path
 
-    assert read_actor_source_bytes(root, "child1", source["source_ref"]) == read_working(
-        root, "child1", case.handoff["old_attempt"])[0]
+    assert read_actor_source_bytes(root, "child1", source["source_ref"]) == checkpoint_path(
+        root, "child1", case.handoff["old_attempt"]).read_bytes()
     def no_engine(*_args, **_kwargs):
         pytest.fail("startup cannot admit the leaf before restoring its owner")
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", no_engine)

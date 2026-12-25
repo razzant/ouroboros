@@ -672,7 +672,7 @@ def test_real_loop_measures_sends_and_checkpoints_adoption_without_editing_recov
     saved = SimpleNamespace(tools=registry, messages=messages, llm_trace={}, accumulated_usage={},
                             round_idx=2, tool_schemas=frozen, owner_msg_seen=set())
     wc.save_round(saved, "post_batch")
-    exact = wc.read_working(tmp_path, ctx.task_id, 1)[0]
+    exact = wc.checkpoint_path(tmp_path, ctx.task_id, 1).read_bytes()
     task = {"id": ctx.task_id}
     assert wc.attach_recovery(tmp_path, task, source_task_id=ctx.task_id, from_attempt=1, cause="worker_crash")
     handoff = task["_working_recovery"]

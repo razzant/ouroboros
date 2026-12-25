@@ -42,6 +42,8 @@ def test_saved_accepted_work_returns_through_real_assignment(host, tmp_path, mon
     from supervisor.restart_retention import prepare_restart_returns
 
     original = _running(host, tmp_path, monkeypatch, scope)
+    # #4507: neither the stop, the boot, the Resume nor the assignment expands the state; its next start does.
+    monkeypatch.setattr(wc, "expand_working", lambda *_a, **_k: pytest.fail("the queue opened a part of the saved work"))
     if stop == "restart":
         assert prepare_restart_returns(host.root, workers.RUNNING, workers.PENDING,
                                        transaction_id="working-return") == {"held"}
