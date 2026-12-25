@@ -48,8 +48,17 @@ SELECTOR_CONFLICT = "persistent_selector_conflict"  # explicit arguments that ca
 def persistent_parameter() -> Dict[str, Any]:
     """The one ``persistent`` property ``delegate_start`` and ``schedule_subagent`` share."""
     return {"type": "string", "description": (
-        "My human's exact words choosing Persistent for this task, or their row address. One concrete Auto-effort agent-session model; "
-        "ask or agent, omit effort.")}
+        "My human's exact words choosing Persistent for this task, or their row address. The row is an agent session with one "
+        "concrete model and its effort on auto; the mode is ask or agent, and effort is left out. A continuation keeps it by itself.")}
+
+
+def effort_parameter(whose: str) -> Dict[str, Any]:
+    """The one ``effort`` property of the same two tools; ``whose`` closes it with what each of them adds."""
+    from ouroboros.settings_scales import EFFORT_SCALE
+
+    return {"type": "string", "enum": ["auto", *EFFORT_SCALE], "default": "auto", "description": (
+        "auto or omitted: the level my human pinned on the row, else my own working level. Pins, bounds and a level in the "
+        "model's name can change the one I ask for. " + whose)}
 
 
 def persistent_fact(origin: str, basis: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:

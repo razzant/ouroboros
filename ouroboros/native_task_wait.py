@@ -45,8 +45,8 @@ log = logging.getLogger(__name__)
 
 SLEEP_MODES = ("in_slot", "warm", "cold")
 # What each named mode keeps, in the one wording every sleep_mode says (the task waits below, ``delegate_wait``).
-SLEEP_MODE_WORDS = ("in_slot keeps the call, yielding acting capacity. warm keeps your process; cold saves "
-                    "your continuation and releases it (non-transferable work refuses it). ")
+SLEEP_MODE_WORDS = ("in_slot waits inside the call. warm keeps the process. cold saves the work and releases the process; it is "
+                    "refused where another process could not take the work over. Each gives the place among working tasks free.")
 # What a sleep's own hour asks of the computer, said by every tool that takes one (its answer comes after the sleep).
 KEEP_AWAKE_PARAM = {"type": "boolean", "description": (
     "By default a wake time asks a supported computer to stay awake until then (on mains; warn your human of a long one). "
@@ -55,7 +55,7 @@ KEEP_AWAKE_PARAM = {"type": "boolean", "description": (
 SLEEP_PARAMS: Dict[str, Dict[str, Any]] = {
     "sleep_mode": {"type": "string", "enum": list(SLEEP_MODES), "description": (
         "Omitted: you sleep and your process is released once nothing live keeps it (what does is named). "
-        + SLEEP_MODE_WORDS + "You wake on this wait's condition, a waited child's attention beacon, addressed mail, owner "
+        + SLEEP_MODE_WORDS + " You wake on this wait's condition, a waited child's attention beacon, addressed mail, owner "
         "input or a question of your executor; your next request gets its result. A lost task record wakes you as "
         "unknown, never success.")},
     "wake_after_sec": {"type": "integer", "minimum": 1, "description": (
