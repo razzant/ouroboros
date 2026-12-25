@@ -81,8 +81,8 @@ fits your editing workflow.
 
 ```yaml
 ---
-name: weather                       # required, alnum/underscore/dash, ≤64 chars
-title: Weather                      # optional human title on Skills; name remains the technical id
+name: weather                       # shown where there is no title; the technical id is the folder's name (letters, digits, _ - ., ≤64 chars)
+title: Weather                      # optional human title on Skills
 description: Live weather widget    # required, short summary
 version: 0.2.1                      # required, free-form (semver recommended)
 type: extension                     # instruction | script | extension
