@@ -1071,6 +1071,26 @@ def test_a_panic_its_host_service_does_not_answer_reaches_the_process_it_runs_in
                     [words["panic_unconfirmed"], words["before_panic"]])
 
 
+def test_a_closed_door_is_known_before_a_panic_stops_waiting_for_it(tmp_path, monkeypatch):
+    """Windows refuses a closed port after two seconds, the whole time a Panic waits for its answer. Taken for a silent
+    door, that Panic was dropped with "will not be retried"; a closed one asked nobody, so it is asked again."""
+    plugin, _, _ = _load()
+    _saved, api = _state(tmp_path)
+
+    class ClosedOnWindows(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            limit = request.extensions["timeout"]["connect"]
+            await asyncio.sleep(min(limit, 2.03))
+            raise (httpx.ConnectTimeout if limit < 2.03 else httpx.ConnectError)("fixture: a closed port", request=request)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real(**kwargs, transport=ClosedOnWindows()))
+    monkeypatch.setattr("supervisor.message_bus.try_get_bridge", lambda: None)
+    with pytest.raises(plugin.InjectNotAccepted):
+        asyncio.run(plugin._handle_owner_message(
+            api, types.SimpleNamespace(bot_id="1"), {"update_id": 1, **_owner_message("/panic")}, 1, "all", "en"))
+
+
 def test_words_the_host_was_not_there_to_take_are_delivered_when_it_is(tmp_path, monkeypatch):
     """An ordinary restart closes the host's door before this reader stops: a refused connection carried nothing."""
     plugin, _, _ = _load()

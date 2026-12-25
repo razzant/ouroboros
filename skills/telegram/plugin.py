@@ -338,7 +338,9 @@ async def _host_post(api, path: str, payload: Dict[str, Any] | None,
         raise RuntimeError("Host Service port is invalid.") from None
     if not 1 <= port <= 65535:
         raise RuntimeError("Host Service port is invalid.")
-    async with httpx.AsyncClient(timeout=60, trust_env=False, follow_redirects=False) as client:
+    # An open door of this computer takes a connection at once. Windows refuses a closed one only after two seconds, as long
+    # as a Panic waits for its whole answer: by then nobody could tell it from a door that was asked and stayed silent.
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=1), trust_env=False, follow_redirects=False) as client:
         url = f"http://127.0.0.1:{port}{path}"
         try:
             response = await (client.get(url, headers=_host_headers(api)) if method == "GET" else
