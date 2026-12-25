@@ -1,0 +1,146 @@
+{
+ "schema_version": 1,
+ "created_at": "2026-12-24T15:03:05.059708+00:00",
+ "status": "ready_with_changes",
+ "workspace_root": "/old/repo",
+ "patch_name": "workspace.patch",
+ "manifest_name": "workspace_patch.json",
+ "base_provenance": "capture_head",
+ "base_explanation": "Current workspace comparison at capture time; no original admission basis was recorded. It may include later unrelated changes and does not attribute authorship.",
+ "comparison_note": "No auxiliary comparison target was selected. Use vcs_read(action=diff, base=..., head=...) for two trees, or base only for the current worktree.",
+ "current_branch": "master",
+ "tracking_upstream": "",
+ "base_ref": "d1ab7efaaa4174055501f36a6d59efc0fbddb6b8",
+ "base_head": "d1ab7efaaa4174055501f36a6d59efc0fbddb6b8",
+ "base_is_empty_tree": false,
+ "current_head": "d1ab7efaaa4174055501f36a6d59efc0fbddb6b8",
+ "patch_size": 145,
+ "sha256": "81f3547889a9cd77541b59e0b68586889b0da218613ea2f53d21857bf8413449",
+ "diffstat": "",
+ "counts": {
+  "tracked_changed": 0,
+  "tracked_excluded": 0,
+  "untracked_included": 1,
+  "untracked_excluded": 14,
+  "sensitive_blocked": 3
+ },
+ "file_outputs": [],
+ "file_output_changes": [],
+ "tracked_changed": [],
+ "tracked_excluded": [],
+ "untracked_included": [
+  "src/feature.py"
+ ],
+ "untracked_excluded": [
+  {
+   "path": "env/production.yaml",
+   "reason": "top-level env/cache directory: env"
+  },
+  {
+   "path": "node_modules/pkg00/index.js",
+   "reason": "env/cache directory segment: node_modules"
+  },
+  {
+   "path": "node_modules/pkg01/index.js",
+   "reason": "env/cache directory segment: node_modules"
+  },
+  {
+   "path": "node_modules/pkg02/index.js",
+   "reason": "env/cache directory segment: node_modules"
+  },
+  {
+   "path": "node_modules/pkg03/index.js",
+   "reason": "env/cache directory segment: node_modules"
+  },
+  {
+   "path": "node_modules/pkg04/index.js",
+   "reason": "env/cache directory segment: node_modules"
+  },
+  {
+   "path": "node_modules/pkg05/index.js",
+   "reason": "env/cache directory segment: node_modules"
+  },
+  {
+   "path": "node_modules/pkg06/index.js",
+   "reason": "env/cache directory segment: node_modules"
+  },
+  {
+   "path": "node_modules/pkg07/index.js",
+   "reason": "env/cache directory segment: node_modules"
+  },
+  {
+   "path": "node_modules/pkg08/index.js",
+   "reason": "env/cache directory segment: node_modules"
+  },
+  {
+   "path": "node_modules/pkg09/index.js",
+   "reason": "env/cache directory segment: node_modules"
+  },
+  {
+   "path": "node_modules/pkg10/index.js",
+   "reason": "env/cache directory segment: node_modules"
+  },
+  {
+   "path": "node_modules/pkg11/index.js",
+   "reason": "env/cache directory segment: node_modules"
+  },
+  {
+   "path": "notes.tmp",
+   "reason": "junk artifact: notes.tmp"
+  }
+ ],
+ "sensitive_blocked": [
+  {
+   "path": ".env",
+   "reason": "dotenv secret"
+  },
+  {
+   "path": ".envoy.yaml",
+   "reason": "dotenv secret"
+  },
+  {
+   "path": "app.env.ts",
+   "reason": "dotenv secret"
+  }
+ ],
+ "exclude_rules_version": 4,
+ "diagnostics": [
+  {
+   "command": [
+    "git",
+    "diff",
+    "--binary",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "d1ab7efaaa4174055501f36a6d59efc0fbddb6b8",
+    "--"
+   ],
+   "returncode": 0,
+   "bytes": 0
+  },
+  {
+   "command": [
+    "git",
+    "-c",
+    "core.filemode=true",
+    "-c",
+    "core.sparseCheckout=false",
+    "-c",
+    "core.splitIndex=false",
+    "diff",
+    "--ita-invisible-in-index",
+    "--no-renames",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--binary",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color"
+   ],
+   "returncode": 0,
+   "bytes": 145
+  }
+ ],
+ "errors": []
+}

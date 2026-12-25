@@ -1938,9 +1938,9 @@ def test_language_results_say_only_what_the_session_reported():
     from skills.live_conversation.call_setup import NEXT_CONNECTION, RECONNECTING, languages_result
     several = ('ru-RU', 'en-US')
     retry = languages_result(several, None)
-    assert 'saved' in retry and 'reconnection at the next pause applies it' in retry and 'expects' not in retry
+    assert 'reconnection at the next pause applies it, and later calls start with the list' in retry and 'expects' not in retry
     assert languages_result(('ru-RU',), ('ru-RU',)) == (
-        'Recorded: ru-RU. The engine accepted ru-RU for speech recognition now; later calls start with it.')
+        'Recorded: ru-RU. The engine accepted ru-RU for speech recognition now; later calls start with the list.')
     detection = languages_result(several, ())
     assert 'takes one language at a time' in detection and 'detects the language of each utterance' in detection
     refused = languages_result(('ru-RU',), ())  # #4446: the engine did not take the one recorded code
@@ -1949,7 +1949,7 @@ def test_language_results_say_only_what_the_session_reported():
     assert 'detects the language of each utterance' in languages_result((), ())
     assert 'reconnects now' in languages_result(several, RECONNECTING)
     assert 'only when it starts a fresh connection' in languages_result(several, NEXT_CONNECTION)
-    assert languages_result(several, 'unchanged') == 'Recorded: unchanged (ru-RU, en-US); later calls start with it.'
+    assert languages_result(several, 'unchanged') == 'Recorded: unchanged (ru-RU, en-US); later calls start with the list.'
 
 
 def test_one_recorded_language_its_engine_did_not_take_leaves_this_call_detecting(tmp_path, providers):

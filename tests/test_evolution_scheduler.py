@@ -79,6 +79,37 @@ def test_scheduler_disables_a_bare_flag_without_campaign(tmp_path, monkeypatch):
     assert event["type"] == "evolution_authority_missing"
 
 
+def test_a_campaign_that_was_not_read_turns_nothing_off(tmp_path, monkeypatch):
+    """One failed open at a tick: Evolution stayed off until somebody started it again, and was said to have no campaign."""
+    from pathlib import Path
+
+    from supervisor import evolution_lifecycle, queue, state
+
+    state.init(tmp_path)
+    queue.init(tmp_path)
+    queue.init_queue_refs([], {}, {"value": 0})
+    state.save_state({**state.load_state(), "owner_chat_id": 1})
+    assert evolution_lifecycle.start_evolution_campaign("Improve", source="owner")
+    state.update_state(lambda live: live.update(evolution_mode_enabled=True, evolution_owner_stopped=False,
+                                                post_task_autostop=True))
+    sent, stored, real = [], evolution_lifecycle._evolution_campaign_path(), Path.read_text
+    monkeypatch.setattr(queue, "send_with_budget", lambda *args, **kwargs: sent.append(args[1]))
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == stored else real(self, *a, **k))
+        queue.enqueue_evolution_task_if_needed()
+    live = state.load_state()
+    assert (live["evolution_mode_enabled"], live["post_task_autostop"], sent) == (True, True, [])
+    assert evolution_lifecycle._read_evolution_campaign()["status"] == "active"
+    stored.write_text('{"id": "cut', encoding="utf-8")  # damaged for good: off once, and the way out that works is said
+    for _ in range(2):
+        queue.enqueue_evolution_task_if_needed()
+    assert state.load_state()["evolution_mode_enabled"] is False and len(sent) == 1
+    assert "state/evolution_campaign.json" in sent[0] and not evolution_lifecycle.start_evolution_campaign("Again", source="owner")
+    stored.unlink()
+    assert evolution_lifecycle.start_evolution_campaign("Again", source="owner")
+
+
 def test_scheduler_refuses_active_campaign_without_source(tmp_path, monkeypatch):
     from supervisor import evolution_lifecycle, queue, state
 

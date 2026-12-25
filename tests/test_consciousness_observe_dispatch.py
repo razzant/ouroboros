@@ -81,6 +81,11 @@ def test_every_level_below_full_lists_skill_sources_and_changes_none(tmp_path, m
             refused = reg.execute("skill_sources", {"action": action, **extra})
             assert "RESOURCE_CONSTRAINT_BLOCKED" in refused and "Full" in refused, (level, action, refused[:200])
 
+    # The default root a model spells out is the omitted one; a payload root or a write access is refused as before.
+    observes = _wake_task("observe")["metadata"]
+    for arguments, admitted in (({}, True), ({"root": "active_workspace"}, True), ({"root": "active_workspace", "access": "readonly"}, True),
+                                ({"root": "skill_payload"}, False), ({"root": "active_workspace", "access": "workspace_write"}, False)):
+        assert (ca.observe_argument_refusal(observes, "delegate_start", arguments) == "") is admitted, arguments
     assert ca.observe_argument_refusal(_wake_task("full")["metadata"], "skill_sources", {"action": "add", "path": str(folder)}) == ""
     assert ca.observe_argument_refusal(_wake_task("observe")["metadata"], "skill_sources", {"action": "list"}) == ""
 

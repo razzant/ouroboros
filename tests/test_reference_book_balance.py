@@ -595,8 +595,9 @@ def test_bible_system_and_the_other_prompts_each_have_their_line(tmp_path):
     moved = _by_id(book_balances(tmp_path, ["prompts/SYSTEM.md", "prompts/SAFETY.md"]))
     assert [(moved[key].size, moved[key].vs_head, moved[key].vs_upstream, moved[key].grown) for key in ("system", "prompts")] == [
         (7, -6, -6, 0), (13, 6, 6, 6)]
-    quiet = book_balance_note(tmp_path, ["prompts/SYSTEM.md"])
-    assert quiet.startswith("ℹ️ Text growth: SYSTEM.md 7 B: -6 B vs HEAD") and quiet.endswith(f"{IN_REQUEST}.")
+    for edited in ("prompts/SYSTEM.md", "prompts/SAFETY.md"):  # an edit names one file, and the note shows both sides
+        note = book_balance_note(tmp_path, [edited])
+        assert "SYSTEM.md 7 B: -6 B vs HEAD" in note and "Other prompts 13 B: +6 B vs HEAD" in note and note.endswith(SIZE_RULE)
     # A new prompt file and a longer BIBLE are growth, and the note states the rule.
     (tmp_path / "prompts/NEW.md").write_text("new\n", encoding="utf-8", newline="\n")
     (tmp_path / "BIBLE.md").write_text("# BIBLE\n\nP0. P1.\n", encoding="utf-8", newline="\n")

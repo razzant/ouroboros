@@ -27,11 +27,14 @@ _OFFLINE_GIT = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
 _PASS_THROUGH_ENV = ("PATH", "SYSTEMROOT", "COMSPEC", "WINDIR", "PATHEXT", "TMP", "TEMP", "TMPDIR", "TERM")
 
 _MEASURE_SCRIPT = r'''
-import datetime, importlib, json, os, pathlib, subprocess, sys
+import datetime, importlib.machinery, json, os, pathlib, subprocess, sys
 from types import SimpleNamespace
 
 repo_dir = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(repo_dir))
+# Python's own search and no other: an editable install of a checkout (the full CI run has one) lends a revision the
+# modules it lacks, and it would be measured with another's code.
+sys.meta_path[:] = [importlib.machinery.BuiltinImporter, importlib.machinery.FrozenImporter, importlib.machinery.PathFinder]
 
 def measure(tmp_root):
     data_dir = tmp_root / "data"
@@ -238,7 +241,8 @@ def request_parts(text: str) -> dict[str, int]:
     for tool in request["tools"]:
         described = tool.get("function") or tool
         parts[f"tool {described.get('name')}"] += len(json.dumps(tool, ensure_ascii=False, sort_keys=True).encode("utf-8"))
-    return {**parts, "JSON (line breaks, quotes, brackets)": len(text.encode("utf-8")) - sum(parts.values())}
+    parts["JSON (line breaks, quotes, brackets)"] += len(text.encode("utf-8")) - sum(parts.values())
+    return dict(parts)
 
 
 def first_difference(one: str, other: str) -> str:
