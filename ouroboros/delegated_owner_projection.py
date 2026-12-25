@@ -544,6 +544,21 @@ def reply_coverage(row, target, identity):
     return "reply:" + frame_version(row, {"ref": target["ref"]}, identity=identity)
 
 
+def answered_in_brief(found):
+    """``found``, one chat row's rows (``owner_words._chat_words``), for a reader that a global mark alone brings them to:
+    my human's words stay whole, for a mark quotes a part and the condition can stand in the rest. The message or card
+    they answered, most often my own and about other work, stands by its author, address, opening and length."""
+    from ouroboros.chat_references import _preview
+    from ouroboros.dialogue_provenance import relation_text
+
+    kept, answered = found[0], found[1:]
+    if answered and not kept.get("reply_citation"):  # a selected passage names its message and quotes it already
+        target = answered[0]
+        kept = {**kept, "reply_beside": relation_text({"reply_to": {
+            "address": target["ref"], "author_label": target.get("author"), **_preview(target["text"])}}, model=True)}
+    return [kept]
+
+
 def reply_context(found, reference, block, asker):
     """``found``, one chat row's rows (``owner_words._chat_words``), with what that row's own record gives of the message
     it answers: beside the words, a work card as acceptance captured it (its address and preview: no task is read and

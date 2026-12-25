@@ -492,6 +492,7 @@ def _chat_send_command(args: argparse.Namespace) -> int:
         if not text:
             raise CLIError("chat send requires text")
         _print_json(_client(args).request("POST", "/api/command", {"cmd": text}))
+        print("Recorded as the owner's own words. A program signs its note: chat send --from-agent LABEL.", file=sys.stderr)
         return 0
     label = labels[0]
     if not label.strip():

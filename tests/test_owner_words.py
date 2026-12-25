@@ -436,6 +436,38 @@ def test_governing_capture_keeps_a_held_replys_author_and_unresolved_memberships
     assert all(s.get("read_gap") and "read" not in s for s in by_ref.values())
 
 
+@pytest.mark.parametrize("scope", ["global", "room"])
+def test_a_global_mark_brings_a_helper_their_words_whole_and_only_the_opening_of_what_they_answered(tmp_path, scope):
+    """A mark quotes a part, so the condition in the rest of my human's message must reach the helper and the session.
+    My own old message about another work must not: a real order carried a hundred thousand characters of such. A mark of
+    this very room keeps the message it answers whole, and so do reviewers, who are given marks without quotes."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.owner_relay import task_words_text
+
+    room = _project(tmp_path)
+    mine = {**_in_row("I could publish the notes myself. " + "A detail of another work. " * 40 + "MY_LAST_LINE", "mine"),
+            "direction": "out"}
+    asked = format_address(row_address(mine))
+    _chat(tmp_path, mine,
+          _in_row("Publish them yourself. But never write to customers.", "theirs", ts=_at(2), reply_to={"address": asked}),
+          _in_row("Words in this project", "here", ts=_at(3), chat_id=room))
+    theirs = row_address(ds.accepted_row(tmp_path, 1, "theirs").row)
+    assert ChronicleStore(tmp_path).mark(theirs, "I publish notes", MIND, room_id=str(room if scope == "room" else 1),
+                                         scope=scope, quote="Publish them yourself.").ok
+    child = {"id": "helper", "parent_task_id": ROOT, "root_task_id": ROOT, "metadata": {"delegation_role": "subagent"}}
+    ctx = _ctx(tmp_path, metadata={"root_task_id": ROOT}, directives=[{"source": "initial_user", "content": "Fix it"}])
+    order = ow.governing_words_for_schedule(ctx, session=True)
+    for told in (task_words_text(tmp_path, child), ow.render_owner_words(order[ow.ROOM_FIELD], audience="session")):
+        assert "Publish them yourself. But never write to customers." in told and "Words in this project" in told
+        assert asked in told and "I could publish the notes myself." in told
+        assert ("MY_LAST_LINE" in told) is (scope == "room")
+        assert (f"[Reply to Ouroboros {asked} (message): I could publish" in told and f"[{len(mine['text'])} chars in full]" in told
+                ) is (scope == "global")
+    assert "MY_LAST_LINE" in ow.work_words_text(ctx)  # a reviewer's, and what memory_read(owner_words=true) prints
+
+
 def test_carried_coordinates_do_not_enter_the_shared_governing_field_or_its_fallback(tmp_path):
     from ouroboros import memory_view as mv
     from ouroboros.owner_relay import task_words_text

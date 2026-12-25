@@ -12,6 +12,7 @@ import contextlib
 import logging
 import pathlib
 from functools import partial
+from itertools import chain
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.answer_facts import (
@@ -26,7 +27,7 @@ from ouroboros.answer_facts import (
 from ouroboros.chat_references import accepted_work_card, reply_target as reply_target, selected_reply_target
 from ouroboros.chat_uploads import retained_attachments_note as attachments_line
 from ouroboros.delegated_owner_projection import (AUTHORED_SOURCE, CARD_FACTS, COPY_EVENT, COPY_WORDS, PEER_BODY_POINTER, REPLY_ADDRESS, REPLY_FACTS,
-                                                  SPOKEN, WORK_CARD_REPLY, captured_reply_author, copy_facts, named_by_adjacency, named_parts, reply_context,
+                                                  SPOKEN, WORK_CARD_REPLY, answered_in_brief, captured_reply_author, copy_facts, named_by_adjacency, named_parts, reply_context,
                                                   same_passage, unconfirmed_words, _carried_selection, _reply_bodies, _reply_body_key)
 from ouroboros.store import StoreError
 from ouroboros.owner_source import (
@@ -824,14 +825,14 @@ def _later_recognitions(drive_root: Any, row: Any):
         yield kept[0].row
 
 
-def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
-                addressed: bool = False, targets: bool = True) -> Tuple[List[Dict[str, Any]], List[str]]:
+def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *, addressed: bool = False,
+                targets: bool = True, brief: bool = False) -> Tuple[List[Dict[str, Any]], List[str]]:
     """``(rows, gap lines)`` read live at a handoff: my human's rows of the bound Project room (carrier ``room``),
     Project origins, then active marks (this room or Main outside Projects, plus global). Supplied ``marks`` reuse the
     birth capture; otherwise read the store. Name failed reads, missing targets and ``room_appearances.read_gaps``;
     keep readable rows. Name a failed place account read once if needed here (tree rows use ``tree_gaps``).
     ``project_words`` asks for chat addresses (``addressed``) and skips reply targets except selected passages
-    (``targets=False``, see ``_chat_words``)."""
+    (``targets=False``, see ``_chat_words``). ``brief``, for a helper and a session: ``answered_in_brief`` at global marks."""
     from ouroboros.chat_chain import address_text, format_address, resolve_row, room_rows, row_address
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
@@ -839,14 +840,14 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
     from ouroboros.project_dialogue import opening_words, project_origin_rows
     from ouroboros.room_appearances import GAP_DETAILS
 
-    def words(row: Any, carrier: str, source: str) -> List[Dict[str, Any]]:
+    def words(row: Any, carrier: str, source: str, shorter: bool = False) -> List[Dict[str, Any]]:
         if recognized_speech(row) != "call_transcript_revision" and not quotable_owner_row(row, drive_root, accounts=_noting(accounts, refused)):
             return []
         found = _chat_words(row, key=format_address(row_address(row)), carrier=carrier, source=source,
                             root=drive_root, addressed=addressed, targets=targets)
         if addressed and carrier == "room":  # only this row passed room_rows; its quoted target did not
             found[0]["room_id"] = str(room)
-        return found
+        return answered_in_brief(found) if shorter else found
 
     def unread(why: Any, what: str, reader: str = "") -> None:  # what cannot be read: a named gap, never a withheld set
         log.warning("owner words: %s unreadable at a handoff (%r)", what, why)
@@ -898,10 +899,9 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
                 if row is None:
                     unread(found["status"], what)
                     continue
-                rows += words(row, "marked", "marked_message")
-                what = f"a later recognition of {marked}"  # of a call's speech; the room pass meets them as its own rows
-                for said in _later_recognitions(drive_root, row):
-                    rows += words(said, "marked", "marked_message")
+                for said in chain([row], _later_recognitions(drive_root, row)):
+                    rows += words(said, "marked", "marked_message", brief and mark.get("scope") == "global")
+                    what = f"a later recognition of {marked}"  # of a call's speech; the room pass meets them as its own rows
             except Exception as exc:
                 unread(exc, what)
     except Exception as exc:  # unreadable marks hide no row the tree or the room already gave
@@ -990,7 +990,7 @@ def governing_words_for_schedule(ctx: Any, *, session: bool = False) -> Dict[str
     if session:
         root, metadata, task_id = _data_root(ctx), _ctx_metadata(ctx), str(getattr(ctx, "task_id", "") or "")
         facts[ROOM_FIELD], facts[ROOM_GAPS_FIELD] = ([], []) if root is None else _live_words(root, _room_of(
-            root, task_id, metadata.get("parent_task_id"), metadata.get("root_task_id")), accounts)
+            root, task_id, metadata.get("parent_task_id"), metadata.get("root_task_id")), accounts, brief=True)
     return facts
 
 
