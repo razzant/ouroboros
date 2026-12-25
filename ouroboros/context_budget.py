@@ -351,8 +351,8 @@ BOOK_YIELD_PASSES = (("book_yield:1",), ("book_yield:2",), ("book_yield:3",))
 # A physical unfit of a directly required handbook is its owner's or caller's to resolve; the host switches nothing.
 # ``{}`` takes "; a Continue keeps it" exactly where that terminal's cause offers Continue (``owner_continue``).
 REQUIRED_BOOK_CHOICES = ("The choices are a route with a larger window, the owner's Context mode, or a new task "
-                         "without this requirement{}. A task without it reads the chapters it needs at the addresses in "
-                         "its body map.")
+                         "without this requirement{}. The new task reads the chapters it needs at the addresses in its "
+                         "body map.")
 #: A round's size refusal on a known window that holds the view without the required handbook (``context_renewal``).
 REQUIRED_BOOK_UNFIT_KEY = "_context_required_book_unfit"
 
