@@ -979,10 +979,9 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
         if (onScreen()) void refresh();
         else cancelRead();
     };
-    // Every listener the tab adds, in one table that destroy() removes the same way.
-    const listeners = [[measureButton, 'click', onClick], [stopButton, 'click', onClick], [door, 'click', onTrayClick], [regions.tray, 'click', onTrayClick],
-        [regions.tray, 'change', onTrayChange], [regions.tray, 'toggle', onTrayToggle, true], [regions.places, 'click', onPlacesClick], [document, 'visibilitychange', onShown],
-        [window, 'ouro:language-changed', paint]];  // the lines said here follow the language
+    // Every listener the tab adds, in one table that destroy() removes the same way. The lines said here follow the language.
+    const listeners = [[measureButton, 'click', onClick], [stopButton, 'click', onClick], [door, 'click', onTrayClick], [regions.tray, 'click', onTrayClick], [regions.tray, 'change', onTrayChange],
+        [regions.tray, 'toggle', onTrayToggle, true], [regions.places, 'click', onPlacesClick], [document, 'visibilitychange', onShown], [window, 'ouro:language-changed', paint]];
     for (const [node, type, handler, capture] of listeners) node.addEventListener(type, handler, capture);
     const offShown = watchLivePage('storage', state, { shown: onShown, hidden: cancelRead });
 
