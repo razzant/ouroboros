@@ -141,7 +141,7 @@ def runner_alive(row: Dict[str, Any]) -> Optional[bool]:
     neither (no runner on the row, a birth that cannot be read): unknown is never life and never an end."""
     from ouroboros.platform_layer import pid_provably_gone
     from ouroboros.process_containment import pid_is_zombie
-    from ouroboros.process_identity import process_kernel_birth, process_zombie, same_birth
+    from ouroboros.process_identity import process_kernel_birth, same_birth
 
     runner = row.get("runner")
     pid = runner.get("pid") if isinstance(runner, dict) else None
@@ -152,10 +152,7 @@ def runner_alive(row: Dict[str, Any]) -> Optional[bool]:
     same = same_birth(runner.get("birth"), process_kernel_birth(pid))
     if not same:
         return same
-    zombie = process_zombie(pid)  # macOS answers from the kernel record; elsewhere the platform's own probe
-    if zombie is None:
-        zombie = pid_is_zombie(pid)
-    return not (zombie or pid_provably_gone(pid))
+    return not (pid_is_zombie(pid) or pid_provably_gone(pid))
 
 
 def is_done(root: Any, name: str) -> bool:
@@ -165,7 +162,7 @@ def is_done(root: Any, name: str) -> bool:
 
 # ---- a retirer pass's facts: what it released and what it holds, one shape for every retirer -------------
 #
-# The server's five retirers (drive settlement, private copies, review checkouts, session scratch, engine
+# The five retirers (drive settlement, private copies, review checkouts, session scratch, engine
 # program copies) and the engine's own retention pass report one shape, the engine's ``GcLastPass`` holds
 # (``packages/schema/src/control-gc.ts``): ``{released, holds: [{class, count, example, since}], errors}``.
 # A hold is a typed fact about what the pass kept and why (``class``: the retirer's own reason, such as
@@ -173,7 +170,8 @@ def is_done(root: Any, name: str) -> bool:
 # and the moment the class was first held in an unbroken run of passes (``since``, carried over while the
 # class stays held). Age waits are not holds: a folder inside the retention term is the rule, not a keep.
 # The row is written only when the pass is evidence: something released, an error, a hold set that
-# differs from the row's, the job's first pass (so a tidy plane never reads "not run") or the first pass
+# differs from the row's (by a class, its count or the date its retirer gives it), the job's first pass (so
+# a tidy plane never reads "not run") or the first pass
 # to return after one threw (``last_error``, which the retirer's wrapper wrote); an unchanged pass writes
 # nothing (the rest law, tests/test_cost_contract.py B7), a pass that rested (listed nothing) leaves the row
 # as it stands, and a ``partial`` pass (it judged only part of its plane) keeps the row's holds.
@@ -182,21 +180,24 @@ HOLD_EXAMPLE_CHARS = 160  # the engine's bound on a hold's example
 
 
 class Holds:
-    """What one pass kept, by class: ``note(class, example)`` per kept item; ``rows()`` the hold list, ONE live
-    list kept sorted by class, so a report that holds it at its start carries every later note (a pass that
-    returns early still reports what it had judged)."""
+    """What one pass kept, by class: ``note(class, example)`` per kept item, with its own date (``since``) where the
+    retirer knows one, of which the class keeps the oldest; ``rows()`` the hold list, ONE live list kept sorted by
+    class, so a report that holds it at its start carries every later note (a pass that returns early still reports
+    what it had judged)."""
 
     def __init__(self, rows: Iterable[Dict[str, Any]] = ()) -> None:  # ROWS: what the lap's passes before it kept
         self._rows: List[Dict[str, Any]] = [dict(row) for row in rows]
 
-    def note(self, hold_class: Any, example: Any = "") -> None:
+    def note(self, hold_class: Any, example: Any = "", since: str = "") -> None:
         key = str(hold_class or "other")
-        for row in self._rows:
-            if row["class"] == key:
-                row["count"] += 1
-                return
-        self._rows.append({"class": key, "count": 1, "example": str(example or "")[:HOLD_EXAMPLE_CHARS]})
-        self._rows.sort(key=lambda row: row["class"])
+        row = next((row for row in self._rows if row["class"] == key), None)
+        if row is None:
+            row = {"class": key, "count": 0, "example": str(example or "")[:HOLD_EXAMPLE_CHARS]}
+            self._rows.append(row)
+            self._rows.sort(key=lambda row: row["class"])
+        row["count"] += 1
+        if since:
+            row["since"] = min(since, row.get("since") or since)
 
     def rows(self) -> List[Dict[str, Any]]:
         return self._rows
@@ -221,7 +222,8 @@ def _with_since(holds: List[Dict[str, Any]], previous: Any, now: str) -> List[Di
 
 
 def _hold_set(holds: Any) -> List[tuple]:
-    return sorted((str(row.get("class")), int(row.get("count") or 0)) for row in (holds or ()) if isinstance(row, dict))
+    return sorted((str(row.get("class")), int(row.get("count") or 0), str(row.get("since") or ""))
+                  for row in (holds or ()) if isinstance(row, dict))
 
 
 def record_threw(root: Any, name: str, error: BaseException) -> None:
@@ -243,7 +245,7 @@ def record_pass(root: Any, name: str, report: Dict[str, Any], *, event: Optional
     A written pass clears ``last_error``. ``event`` names the events.jsonl row written beside the job row,
     with the same facts (the retirer pass's evidence of what moved and what holds) and the report as the
     retirer passes it. The drive settlement passes its layouts' reports with their young drives counted, not
-    named (``server_maintenance._young_counted``): which drives were young on a pass is logged nowhere."""
+    named (``drive_pass._young_counted``): which drives were young on a pass is logged nowhere."""
     if report.get("rested"):
         return None
     current = job(root, name) or {}
@@ -251,12 +253,11 @@ def record_pass(root: Any, name: str, report: Dict[str, Any], *, event: Optional
     released_count = len(released) if isinstance(released, (list, tuple, set)) else int(released or 0)
     first, recovered = current.get("state") is None, "last_error" in current
     judged = current.get("holds") if report.get("partial") and not first else report.get("holds")
-    changed = _hold_set(judged) != _hold_set(current.get("holds"))
-    mailbox_removed = bool((report.get("mailboxes") or {}).get("removed"))
-    if not (released_count or report.get("errors") or changed or mailbox_removed or first or recovered):
-        return None
     now = utc_now_iso()
     holds = _with_since(judged or [], current.get("holds"), now)
+    changed = _hold_set(holds) != _hold_set(current.get("holds"))
+    if not (released_count or report.get("errors") or changed or first or recovered):
+        return None
     with store.open_store(pathlib.Path(root), write=True) as txn:
         row = record_in(txn, name, state="done", released=released_count, holds=holds,
                         held=sum(int(hold["count"]) for hold in holds),

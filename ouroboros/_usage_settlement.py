@@ -155,17 +155,19 @@ def _billed_tokens(usage: Mapping[str, Any]) -> Tuple[Optional[Tuple[int, int, i
 
 
 def _pinned_attempt(reservation) -> Tuple[Dict[str, Any], str]:
-    """The reserved row's own pinned evidence and its dispatch instant: the carrier every settler shares."""
+    """The reserved row's own pinned evidence and its dispatch instant: the carrier every settler shares. An unread row
+    is not an unpinned one: it raises, so the settlement cannot write the pin away."""
     from ouroboros import usage_store
+    from ouroboros._usage_wait import once_more
 
-    try:
+    def read():
         with usage_store.read(reservation.drive_root) as txn:
-            record = txn.conn.execute("SELECT ts_dispatched, extra FROM attempts WHERE attempt_id=?",
-                                      (str(reservation.attempt_id),)).fetchone()
-        evidence = json.loads(record["extra"]).get("cost_evidence") if record is not None else None
-        return (copy.deepcopy(evidence) if isinstance(evidence, dict) else {}), str(record["ts_dispatched"] or "")
-    except Exception:
-        return {}, ""
+            return txn.conn.execute("SELECT ts_dispatched, extra FROM attempts WHERE attempt_id=?",
+                                    (str(reservation.attempt_id),)).fetchone()
+    if (record := once_more(read)) is None:
+        return {}, ""  # no row yet: a receipt recorded whole (``record_received_attempt``)
+    evidence = json.loads(record["extra"]).get("cost_evidence")
+    return (evidence if isinstance(evidence, dict) else {}), str(record["ts_dispatched"] or "")
 
 
 def _pinned_price(evidence: Mapping[str, Any], usage: Mapping[str, Any],
@@ -865,8 +867,9 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
     if reservation.provider == "openrouter":
         evidence.pop("cache_write_ttl", None)  # only the measured send below can supply this source
     pinned = str(reservation.provider or "").lower() == "deepseek"
+    billed_itself = pinned and provider_cost_value(cost_usd) is not None  # it needs no tariff: its row keeps the pin unread
     if pinned:  # the reserved row's pin stays the attempt's evidence; a reply's own price claims are not
-        own, dispatched_at = _pinned_attempt(reservation)
+        own, dispatched_at = ({}, "") if billed_itself else _pinned_attempt(reservation)
         for key in ("tariff_quote", "account_currency", "tariff_pricing"):
             evidence.pop(key, None)
         evidence.update(own)
@@ -976,7 +979,7 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
         cost_usd=cost,
         cost_final=bool(cost_final and cost is not None),
         cost_estimated=cost is not None and not cost_final,
-        cost_evidence=evidence,
+        **({} if billed_itself else {"cost_evidence": evidence}),
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         cached_tokens=cached_tokens,

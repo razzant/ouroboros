@@ -998,6 +998,58 @@ def test_skill_review_ui_projection_is_group_scoped_bounded_and_sanitized(tmp_pa
     assert projection["history_omitted"] == 2
 
 
+def test_a_review_job_record_that_was_not_read_starts_no_second_review_and_costs_only_its_own_skill(tmp_path, monkeypatch):
+    """Not read: another process may be paying for that very review. A damaged record names nobody, so a review can
+    still start; an end nobody could record says why; and the other skills' dead jobs are settled all the same."""
+    import json
+    from pathlib import Path
+
+    from ouroboros import skill_review_runner as runner
+    from ouroboros.skill_lifecycle_queue import LifecycleJob
+    from ouroboros.utils import atomic_write_json
+
+    monkeypatch.setattr(runner, "_pid_alive", lambda _pid: False)
+    paths = {skill: runner.review_job_state_path(tmp_path, skill) for skill in ("alpha", "beta")}
+    for skill, path in paths.items():
+        atomic_write_json(path, {"status": "running", "skill": skill, "content_hash": "h", "job_id": f"{skill}-dead", "pid": 1})
+    before, real = paths["alpha"].read_bytes(), Path.read_text
+    provenance = {"group_id": "manual:alpha", "source": "skills", "task_id": "t", "root_task_id": "", "chat_id": 0}
+    job, clock = LifecycleJob(id="new-job", kind="review", target="alpha"), {}
+    job.status = "running"
+
+    def events():
+        return [json.loads(line) for line in (tmp_path / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def not_read(patch):
+        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == paths["alpha"] else real(self, *a, **k))
+
+    with monkeypatch.context() as patch:
+        not_read(patch)
+        with pytest.raises(OSError, match="injected"):
+            runner._on_started(tmp_path, "alpha", "h", clock, provenance)(job)
+        assert paths["alpha"].read_bytes() == before
+        runner.reconcile_stale_review_jobs(tmp_path)
+    assert json.loads(paths["beta"].read_bytes())["status"] == "interrupted"
+    paths["alpha"].write_text('{"status": "runn', encoding="utf-8")
+    runner._on_started(tmp_path, "alpha", "h", clock, provenance)(job)
+    assert json.loads(paths["alpha"].read_bytes())["job_id"] == "new-job"
+    assert runner._can_persist_review_outcome(tmp_path, "alpha", "h", expected_job_id="new-job")
+    with monkeypatch.context() as patch:
+        not_read(patch)  # another job may own these bytes by now: no verdict and no grant on a guess
+        assert not runner._can_persist_review_outcome(tmp_path, "alpha", "h", expected_job_id="new-job")
+    whole = paths["alpha"].read_bytes()
+    paths["alpha"].write_bytes(whole[:20])  # nor on a record that no longer says
+    assert not runner._can_persist_review_outcome(tmp_path, "alpha", "h", expected_job_id="new-job")
+    paths["alpha"].write_bytes(whole)
+    with monkeypatch.context() as patch:
+        not_read(patch)
+        job.status = "completed"
+        runner._on_finished(tmp_path, "alpha", "h", clock)(job, None, None)
+    said = [row["reason"] for row in events() if row["type"] == "skill_review_finish_skipped"]
+    assert len(said) == 1 and "could not be updated: injected" in said[0]
+
+
 def test_cancel_and_timeout_each_write_one_idempotent_terminal_row(tmp_path):
     import asyncio
     import json

@@ -17,7 +17,7 @@ from ouroboros.loop_round_limits import _drain_incoming_messages
 from ouroboros.owner_mailbox import drain_owner_entries
 from ouroboros.owner_relay import retain_owner_message
 from ouroboros.projects_registry import bind_task_to_project, create_project, update_project
-from ouroboros.promotion_intent import claim_promotion_intent, prepare_promotion_intent, reconcile_promotion_intents
+from ouroboros.promotion_intent import claim_promotion_intent, prepare_promotion_intent, reconcile_promotion_intents, sender_name
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.control_relay import _tell_task
 from ouroboros.tools.control_routing import _start_task
@@ -26,7 +26,6 @@ from ouroboros.utils import utc_now_iso
 from supervisor import queue, steering, workers
 from supervisor.events import EVENT_HANDLERS
 from supervisor.worker_chat_lane import admit_owner_turn  # the real door, taken before the host fixture closes the lane
-from tests._shared import write_queue_document
 from tests._swarm_host import host  # noqa: F401 -- the real queue, pool and admission of one supervisor
 
 TARGET, TELLER = "example-target", "example-teller"
@@ -1178,11 +1177,6 @@ def test_the_door_refuses_only_what_the_targets_own_record_already_says(desk, mo
     assert refused.startswith("TELL_REJECTED: ended: target_finished. Nothing was delivered. Recorded about it:"), refused
     assert "TELL_REJECTED: helper: subagent_target. Nothing was delivered." in _tell_task(ctx, "helper", "Hello.")
     assert ctx._active_builtin_tool_result.meta["operation_outcome"] == "completed_no_effect"
-    place = desk.teller("place-turn", presence={"binding_id": "example-place"})
-    desk.work(TARGET)
-    write_queue_document(desk.root / "state" / "queue_snapshot.json",
-                         {"running": [{"id": TARGET, "task": desk.running[TARGET]["task"]}], "pending": []})
-    assert "presence_work_not_related" in _tell_task(place, TARGET, "Hello.")
     assert desk.lane == [] and desk.owed() == {}
 
     def unreadable(*_args, **_kwargs):
@@ -1199,27 +1193,28 @@ def test_the_door_refuses_only_what_the_targets_own_record_already_says(desk, mo
     assert "get_task_result" not in absent, "nothing is recorded there to read"
 
 
-def test_a_place_learns_no_title_of_a_work_that_is_not_its_own(desk):
-    """A place's turn talks to people outside: the answer, the refusal and the landing name the id it gave, nothing more."""
+def test_a_place_is_answered_like_anyone_since_its_start_lists_these_works(desk):
+    """The answer, the landing and a refusal's letter name the work to a place's turn too; where it began refuses nothing."""
     here = {"presence": {"binding_id": "example-place"}}
     desk.work("place-turn", title="What the visitor asked", metadata=here)
     place = desk.teller("place-turn", chat=1 << 40, **here)
-    desk.work("owner-turn", title="Sell the moth collection")
-    desk.work("elsewhere", title="The other visitor's order", metadata={"presence": {"binding_id": "another-place"}})
-    desk.work("own-root", title="Count the moths", metadata={"presence_binding_authority": {"binding_id": "example-place"}})
-    for target in ("owner-turn", "elsewhere", "own-root"):
-        assert _tell_task(place, target, "Hello.").startswith(f"Queued for delivery to {target}; relay_id=")
+    works = {"owner-turn": ("Sell the moth collection", {}), "elsewhere": ("Another order", {"presence": {"binding_id": "another-place"}})}
+    for target, (title, metadata) in works.items():
+        desk.work(target, title=title, metadata=metadata)
+        assert _tell_task(place, target, "Hello.").startswith(f'Queued for delivery to "{title}" ({target}); relay_id=')
     desk.catch_up()
-    refused = [row["text"] for row in letters(desk.mail("place-turn"))]
-    assert [text.split(", sent ")[0] for text in refused] == ["Note from place-turn to owner-turn", "Note from place-turn to elsewhere"]
+    assert [[row["text"] for row in desk.mail(target)] for target in works] == [["Hello."]] * 2 and not letters(desk.mail("place-turn"))
     _shown, [row] = boundary(desk, place)
-    assert "steer_task → own-root: delivered" in row["content"], row["content"]
-    write_queue_document(desk.root / "state" / "queue_snapshot.json",
-                         {"running": [{"id": "owner-turn", "task": desk.running["owner-turn"]["task"]}], "pending": []})
-    at_the_door = _tell_task(place, "owner-turn", "Hello.")
-    assert at_the_door == "TELL_REJECTED: owner-turn: presence_work_not_related. Nothing was delivered."
-    for told in (*refused, row["content"], at_the_door):
-        assert not any(word in told for word in ("moth", "order", "visitor", "get_task_result")), told
+    assert all(f"steer_task → {title} ({target}): delivered" in row["content"] for target, (title, _m) in works.items()), row["content"]
+    assert "Queued for" in _tell_task(place, "elsewhere", "Once more.")
+    desk.end("elsewhere")
+    desk.catch_up()
+    [letter] = letters(desk.mail("place-turn"))
+    assert letter["text"].startswith('Note from "What the visitor asked" (place-turn) to "Another order" (elsewhere), sent ')
+    ended = _tell_task(place, "elsewhere", "Are you there?")
+    assert ended.startswith("TELL_REJECTED: elsewhere: target_finished. Nothing was delivered. Recorded about it:"), ended
+    write_task_result(desk.root, "untitled", "running", objective="Give me a discount", metadata=here, delegation_role="root")
+    assert sender_name(desk.root, "untitled") == "untitled", "a visitor's words are no name of the turn that heard them"
 
 
 def test_a_note_nobody_could_verify_comes_back_with_its_words(desk, monkeypatch):
@@ -1342,15 +1337,14 @@ def test_a_queued_act_is_a_work_this_owner_turn_may_reply_about(desk):
     assert "about_work" in completion_request(ctx, {"action": "finish", "answer": "x", "about_work": "never-sent"})[1]
 
 
-@pytest.mark.parametrize("act", ["note", "a_places_note", "start", "start_the_boot_settled", "start_an_older_boot_settled"])
+@pytest.mark.parametrize("act", ["note", "start", "start_the_boot_settled", "start_an_older_boot_settled"])
 def test_an_act_in_a_wait_saved_before_letters_tells_its_refusal_once(desk, act):
-    """The version that saved the wait wrote no letter for it, so the resumed turn reads the recorded refusal itself; a
-    place reads the foreign work it named by its id, though the old receipt names its title."""
+    """The version that saved the wait wrote no letter for it, so the resumed turn reads the recorded refusal itself."""
     from ouroboros.owner_wait import continuation_state, restore_continuation_state
     from ouroboros.project_dialogue import append_chat_annotation
 
     desk.work(TELLER)
-    note = act.endswith("note")
+    note = act == "note"
     asked = desk.teller()
     asked.unconfirmed_routing_acts = [{"action": "steer_task" if note else "promote_chat_to_task", "target": TARGET,
                                        "client_message_id": "agent-steer:old" if note else "", "routing_token": "old"}]
@@ -1372,7 +1366,7 @@ def test_an_act_in_a_wait_saved_before_letters_tells_its_refusal_once(desk, act)
                          if key != "letter"}
             write_task_result(desk.root, TARGET, "failed", promotion_admission=admission)
             obligations.remove(desk.root, obligations.SENT_NOTES, "old")
-    resumed = desk.teller(**({"presence": {"binding_id": "example-place"}} if act == "a_places_note" else {}))
+    resumed = desk.teller()
     restore_continuation_state(SimpleNamespace(_ctx=resumed), state, [], {}, {}, set())
     shown, messages = boundary(desk, resumed)
     desk.tick()
@@ -1380,7 +1374,6 @@ def test_an_act_in_a_wait_saved_before_letters_tells_its_refusal_once(desk, act)
         assert not shown and len(letters(desk.mail(TELLER))) == 1, "its letter alone tells it"
         return
     named, outcome = {"note": (f"Moths ({TARGET})", "needs_manual_target (target_finished)"),
-                      "a_places_note": (TARGET, "needs_manual_target (target_finished)"),
                       "start": (TARGET, "rejected (worker_pool_unavailable)")}.get(act, (TARGET, "not_started"))
     assert shown and f"→ {named}: {outcome}" in messages[0]["content"], messages
     assert boundary(desk, resumed, messages)[0] is False and not letters(desk.mail(TELLER))

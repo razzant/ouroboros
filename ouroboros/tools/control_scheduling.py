@@ -57,7 +57,7 @@ from ouroboros.tools.control_delegation import (
     profile_from_task_constraint,
     record_depth_limit_refusal,
     resolve_cooperative_write_root,
-    schedule_delegation_refusal,
+    schedule_delegation_refusal, writer_folder_refusal,
 )
 from ouroboros.tools.control_events import _SCHEDULE_EMIT_LOCK, _emit_control_event
 from ouroboros.tools.control_subagent_spec import (
@@ -492,6 +492,9 @@ def _build_acting_constraint(
             "⚠️ TOOL_ARG_ERROR (schedule_subagent): write_surface=external_workspace "
             "requires write_root (the external project directory) or a parent workspace."
         )
+    source = {"external_workspace": resolved_write_root, "self_worktree": parent_workspace_root}.get(write_surface)
+    if refusal := writer_folder_refusal(ctx, source, copy=write_surface == "self_worktree"):
+        return refusal
     return {
         "mode": ACTING_SUBAGENT_MODE,
         "surface": write_surface,

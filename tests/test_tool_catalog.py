@@ -85,7 +85,7 @@ def test_tool_catalog_is_immutable_and_reports_both_duplicate_origins():
     catalog = ToolCatalog([("alpha.get_tools[0]", first)])
 
     assert catalog.entries["same"] is first
-    assert catalog.origin_for("same") == "alpha.get_tools[0]"
+    assert catalog.origins["same"] == "alpha.get_tools[0]"
     with pytest.raises(TypeError):
         catalog.entries["new"] = _entry("new")
     with pytest.raises(DuplicateToolNameError) as caught:
@@ -165,7 +165,6 @@ def test_handler_override_is_an_overlay_not_a_base_catalog_mutation(
     first.override_handler("read_file", replacement)
 
     assert first._entries["read_file"].handler is replacement
-    assert first._handler_overrides["read_file"] is replacement
     assert first._base_catalog.entries["read_file"] is base_entry
     assert base_entry.handler is not replacement
     assert second._entries["read_file"].handler is not replacement

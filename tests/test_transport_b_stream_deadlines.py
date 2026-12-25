@@ -1128,8 +1128,8 @@ def native_events(tool_fragments=('{"q":', '"yes"}')):
     return events, {**body, "content": blocks, "stop_reason": "tool_use", "usage": {**body["usage"], **usage}}
 
 
-@pytest.mark.parametrize("no_proxy", [False, True])
-def test_native_sse_private_receipt_and_json_parity(isolated, monkeypatch, no_proxy):
+@pytest.mark.parametrize("forked", [False, True])
+def test_native_sse_private_receipt_and_json_parity(isolated, monkeypatch, forked):
     import requests
     from ouroboros.anthropic_native_custody import anthropic_replay_scope, native_content_for_replay, public_custody_projection
     events, expected = native_events()
@@ -1140,9 +1140,9 @@ def test_native_sse_private_receipt_and_json_parity(isolated, monkeypatch, no_pr
         return response
     monkeypatch.setattr(requests, "post", post)
     monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setenv("OUROBOROS_PROXY_LOOKUP_FORBIDDEN", str(int(forked)))
     client = LLMClient()
-    msg, usage = client._chat_anthropic(target("anthropic"), MESSAGES, TOOLS, "high", 1024, "auto",
-                                      no_proxy=no_proxy, stream=True)
+    msg, usage = client._chat_anthropic(target("anthropic"), MESSAGES, TOOLS, "high", 1024, "auto", stream=True)
     json_msg, json_usage = client._normalize_anthropic_response(expected, target("anthropic"),
                                                              prompt_cache_ttl=usage.get("prompt_cache_ttl"))
     usage.pop("stream_receipt")
@@ -1370,8 +1370,8 @@ def test_cancelled_control_during_recovery_keeps_paid_custody(isolated):
     assert [row["state"] for row in rows(isolated)] == ["unresolved"]
 
 
-@pytest.mark.parametrize("no_proxy", [False, True])
-def test_native_recovery_rereads_execution_deadline(isolated, monkeypatch, no_proxy):
+@pytest.mark.parametrize("forked", [False, True])
+def test_native_recovery_rereads_execution_deadline(isolated, monkeypatch, forked):
     import requests
     now = [100]
     monkeypatch.setattr(model_wait, "monotonic_now", lambda slot=None: now[0])
@@ -1384,9 +1384,9 @@ def test_native_recovery_rereads_execution_deadline(isolated, monkeypatch, no_pr
         return SimpleNamespace(status_code=200, json=lambda: native_events()[1])
     monkeypatch.setattr(requests, "post", post)
     monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setenv("OUROBOROS_PROXY_LOOKUP_FORBIDDEN", str(int(forked)))
     with model_wait.execution_deadline_scope(110):
-        LLMClient()._chat_anthropic(target("anthropic"), MESSAGES, TOOLS, "high", 1024, "auto",
-                                   temperature=0.2, no_proxy=no_proxy)
+        LLMClient()._chat_anthropic(target("anthropic"), MESSAGES, TOOLS, "high", 1024, "auto", temperature=0.2)
     assert [kw["timeout"] for kw in seen] == [10, 7]
     assert seen[0]["json"]["max_tokens"] == seen[1]["json"]["max_tokens"] == 1024
 

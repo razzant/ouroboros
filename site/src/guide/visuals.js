@@ -446,7 +446,7 @@ export const VISUALS = {
     card: { w: 5, art: [windowArt("dashb/updates")] },
     v: [
       screen("dashb/updates", { ring: "text:Check again" }),
-      screen("dashb/updates", { ring: "text:Update to 7.14.8" }),
+      screen("dashb/updates", { ring: "#btn-update-primary" }),
       screen("dashb/updates", { at: "text:Recovery", top: 330, ring: "text:Recovery" }),
     ],
   },

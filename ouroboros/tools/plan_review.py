@@ -523,6 +523,12 @@ def _room_facts(participant: Mapping[str, Any]) -> str:
     return f" [room: {'; '.join(facts)}]" if facts else ""
 
 
+def _books_facts(participant: Mapping[str, Any]) -> str:
+    """The parts of the reference books chosen for this plan that this seat's window had no room for."""
+    lacking = participant.get("books_left_out")
+    return f" [did not get, for room: {'; '.join(lacking)}]" if lacking else ""
+
+
 _EVIDENCE_GROUPS = ((("whole", "part", "attached_unknown"), "evidence attached (prepared for the participants)"),
                     (("not_attached",), "evidence not attached"),
                     (("unknown",), "evidence declared, whether it attached not recorded"))
@@ -599,7 +605,7 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
             elif p.get("settlement_deferred"):
                 tag = "returned — settlement deferred; plan_task() collects at $0"
             tag += p.get("earlier_report_hint") or ""
-            parts.append(f"{plan_reply_name(p)}{'' if p.get('owner_marked') else ' [added]'}: {tag}{_room_facts(p)}")
+            parts.append(f"{plan_reply_name(p)}{'' if p.get('owner_marked') else ' [added]'}: {tag}{_room_facts(p)}{_books_facts(p)}")
         lines.append(f"- ask {ask['ask_id']} on {plan_record.ask_subject(ask['revision'])}"
                      + (f" — «{ask['message']}»" if ask.get("message") else "") + ": " + "; ".join(parts))
         lines.extend(_evidence_lines(stored))

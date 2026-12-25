@@ -48,13 +48,13 @@ def in_worker_process() -> bool:
     return os.environ.get(WORKER_PROCESS_ENV) == "1"
 
 
-# The spawner's transport policy for a child: "1" forbids OS proxy resolution (``trust_env=False`` /
-# ``ProxyHandler({})``) on every HTTP client the child creates. It is the fork-safety rule — the macOS
-# ``_scproxy.get_proxies`` -> ``SCDynamicStoreCopyProxies`` lookup crashes (SIGSEGV) on the child side
-# of a multi-threaded fork — stated by the parent for the start method it used; a spawned or
-# forkserver child keeps the server's own policy, so a conversation carried by a worker reaches the
-# model the way the server would (owner decision 1A, trap 1).
-TRANSPORT_NO_PROXY_ENV = "OUROBOROS_TRANSPORT_NO_PROXY"
+# The spawner's transport policy for a child: "1" forbids asking the OS for proxies, on every HTTP client the child
+# creates; it takes the environment's alone. It is the fork-safety rule — the macOS
+# ``_scproxy.get_proxies`` -> ``SCDynamicStoreCopyProxies`` lookup crashes (SIGSEGV) on the child side of a
+# multi-threaded fork — stated by the parent for a child it forked on macOS; every other child keeps the server's own
+# policy, so a conversation carried by a worker reaches the model the way the server would (owner decision 1A, trap 1).
+# Its name must not end in ``_PROXY``: Python takes such a variable for a proxy and then never asks the system for one.
+TRANSPORT_NO_PROXY_ENV = "OUROBOROS_PROXY_LOOKUP_FORBIDDEN"
 
 
 def transport_no_proxy() -> bool:
@@ -263,8 +263,9 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
     (`sweep_stale_temp_files`) reclaims an orphaned temp. Shared SSOT for every full-file
     overwrite.
 
-    The existing file's permission bits are PRESERVED across the replace (os.replace
-    creates a new inode, so without this a tracked executable script would lose its +x);
+    The existing file's permission bits and owner are PRESERVED across the replace (os.replace
+    creates a new inode, so without this a tracked executable script would lose its +x, and a
+    container that runs as root would take a person's 0600 file away from them);
     a brand-new file defaults to the platform mode (0644 minus umask).
 
     Note: a symlink at ``path`` is REPLACED with a regular file (os.replace acts on the
@@ -273,20 +274,23 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
     inside ``path``'s directory rather than wherever a link points.
 
     The pytest live-data guard here covers every caller (RES-14b)."""
+    from ouroboros.temp_sweep import atomic_temp_path
     path = pathlib.Path(path)
     assert_test_data_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        # 0o7777 keeps the special bits (setuid/setgid/sticky) too, not just rwx.
-        existing_mode = os.stat(path).st_mode & 0o7777
+        existing = os.stat(path)
     except OSError:
-        existing_mode = None  # new file -> keep the platform default
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
+        existing = None  # new file -> keep the platform default
+    tmp = atomic_temp_path(path)
     try:
         write_temp(tmp)
-        if existing_mode is not None:
-            with contextlib.suppress(OSError):
-                os.chmod(tmp, existing_mode)
+        if existing is not None:
+            with contextlib.suppress(OSError, AttributeError):  # Windows has no chown; only root gives a file to another,
+                os.chown(tmp, -1, existing.st_gid)              # a member keeps it with its group
+                os.chown(tmp, existing.st_uid, -1)
+            with contextlib.suppress(OSError):  # after the owner, whose change clears the special bits 0o7777 keeps
+                os.chmod(tmp, existing.st_mode & 0o7777)
         staged = None
         if attest:
             with contextlib.suppress(OSError):
@@ -294,6 +298,8 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
         replace_atomic(tmp, path, **({"publication": publication} if publication else {}))
         return staged
     except Exception:
+        with contextlib.suppress(OSError):  # Windows deletes no read-only file, and it may have taken that mode above
+            os.chmod(tmp, 0o600)
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise
@@ -439,21 +445,41 @@ def atomic_write_json(path: pathlib.Path, payload: Any, *, trailing_newline: boo
     write_text_atomic(pathlib.Path(path), content, fsync=fsync)
 
 
-def read_json_dict(path: pathlib.Path) -> Optional[Dict[str, Any]]:
-    """Return a JSON object from ``path`` or ``None`` when absent/invalid.
+class JsonDamaged(OSError, ValueError):
+    """An existing file was read and holds no JSON object: cut, edited by hand, or emptied by a power loss. Both kinds
+    of error, so a caller's handler for a store it cannot use and its handler for a wrong document each meet it."""
 
-    ``None`` covers absent, unreadable, invalid and non-object alike; callers
-    wanting a fresh store collapse it to ``{}`` themselves.
-    """
-    path = pathlib.Path(path)
-    if not path.is_file():
+
+def read_json_strict(path: pathlib.Path, *, anew: bool = False) -> Optional[Dict[str, Any]]:
+    """The JSON object in ``path``, read afresh; None only where there is proven to be no file: a link whose volume is
+    away is one that was not read. A read that fails raises its own ``OSError``: the file may be whole, and the next try
+    may read it. A file that holds no object raises ``JsonDamaged``; for a record that then starts ``anew`` it is none."""
+    try:  # only Windows refuses a reader during a replace; elsewhere a refusal is an answer, and waiting changes nothing
+        data = json.loads(read_text_across_replace(path) if os.name == "nt" else pathlib.Path(path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"a JSON {type(data).__name__}, not an object")
+        return data
+    except FileNotFoundError:
+        from ouroboros.installation_stop import confirm_absent
+
+        confirm_absent(path)
         return None
+    except ValueError as exc:  # neither UTF-8 nor JSON nor an object
+        damaged = JsonDamaged(f"{path} is damaged: {exc}")
+        if not anew:
+            raise damaged from exc
+        log.warning("%s; it starts anew", damaged)
+        return None
+
+
+def read_json_dict(path: pathlib.Path) -> Optional[Dict[str, Any]]:
+    """``read_json_strict`` for a reader that only shows: ``None`` covers absent and unreadable alike, so nothing
+    is decided by it and nothing written from it."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return read_json_strict(path)
+    except OSError:
         log.warning("Failed to parse JSON file %s", path, exc_info=True)
         return None
-    return data if isinstance(data, dict) else None
 
 
 # path -> (file identity, object, parse error, its bytes while racy): one entry per path in use
@@ -480,9 +506,10 @@ def json_snapshot(path: pathlib.Path, *, strict: bool = False) -> Optional[Dict[
     """The JSON object at ``path``, parsed once per file identity and shared: no reader mutates it.
 
     For read-mostly state its writers replace by rename (``atomic_write_json``); a writer reads
-    its own fresh copy (``read_json_dict``). ``None`` when absent. A malformed or non-object
+    its own fresh copy (``read_json_strict``). ``None`` when absent. A malformed or non-object
     document is ``None``, with ``strict`` a ``ValueError`` (also once a lenient read remembered
-    it); an unreadable file is ``None``, with ``strict`` its ``OSError``, never remembered.
+    it); an unreadable file, a link whose volume is away among them, is ``None``, with ``strict``
+    its ``OSError``, never remembered.
     A file changed within ``_RACY_NS`` of its read is read again and parsed only if its bytes moved.
     """
     key = str(path)
@@ -506,6 +533,10 @@ def json_snapshot(path: pathlib.Path, *, strict: bool = False) -> Optional[Dict[
             racy = max(info.st_mtime_ns, info.st_ctime_ns) >= started - _RACY_NS
             held = _JSON_SNAPSHOTS[key] = (file_identity(info), data, error, raw if racy else None)
     except FileNotFoundError:
+        if strict:
+            from ouroboros.installation_stop import confirm_absent
+
+            confirm_absent(path)
         return None
     except OSError:
         if strict:
@@ -546,7 +577,7 @@ def update_json_locked(
     *,
     timeout_sec: float = 4.0,
     stale_sec: float = 90.0,
-    strict_existing_dict: bool = False,
+    strict_existing_dict: bool = True,
     reject_existing_empty_dict: bool = False,
     after_write: Any = None,
     publication: Any = None,
@@ -562,26 +593,18 @@ def update_json_locked(
 
     Raises ``TimeoutError`` on lock timeout — proceeding unlocked would
     silently reintroduce the exact lost-update class this helper removes.
-    When ``strict_existing_dict`` is true, an existing malformed/non-object
-    JSON file raises ``ValueError`` instead of being mistaken for a new file.
-    ``reject_existing_empty_dict`` additionally distinguishes an absent store
-    from an existing empty object for schema-bearing callers: only absence may
-    initialize a new schema.
+    Nor is anything written after a read that failed: only an absent store is new, else
+    ``read_json_strict``'s error comes before the mutator and the bytes stay.
+    ``strict_existing_dict=False``: a record whose next entry is worth more than a damaged past
+    starts anew when it is damaged, never when it was merely not read.
+    ``reject_existing_empty_dict``: only absence may initialize a new schema, an empty object not.
     """
     path = pathlib.Path(path)
     with json_update_lock(path, timeout_sec=timeout_sec, stale_sec=stale_sec):
-        existed = path.exists()
-        current = read_json_dict(path)
-        if current is None:
-            if strict_existing_dict and path.exists():
-                raise ValueError(
-                    "update_json_locked: existing JSON is malformed or is not an object"
-                )
-            current = {}
+        current = read_json_strict(path, anew=not strict_existing_dict)
+        existed, current = current is not None, current or {}
         if reject_existing_empty_dict and existed and not current:
-            raise ValueError(
-                "update_json_locked: existing empty JSON object has no schema"
-            )
+            raise ValueError("update_json_locked: existing empty JSON object has no schema")
         updated = mutator(current)
         if updated is None:
             return current
@@ -1052,20 +1075,6 @@ def jsonl_chain_handles(
         else:
             yield [pair for pair in (opened(index, stack) for index in range(first, stop)) if pair]
 
-def iter_jsonl_chain_objects(
-    path: pathlib.Path,
-    dict_only: bool = True,
-) -> Iterator[Any]:
-    """``iter_jsonl_objects`` across the rotated archive chain + live file.
-
-    Full-history readers that must not lose early rows to rotation use this
-    instead of a single-file read; bounded/tail readers keep their own
-    windows.
-    """
-    with jsonl_chain_handles(pathlib.Path(path)) as handles:
-        for segment, handle in handles:
-            yield from iter_jsonl_objects(segment, dict_only=dict_only, _handle=handle)
-
 
 # ---------------------------------------------------------------------------
 # Path safety
@@ -1097,6 +1106,12 @@ def truncate_for_log(s: str, max_chars: int = 4000) -> str:
     if len(s) <= max_chars:
         return s
     return s[: max_chars // 2] + "\n...\n" + s[-max_chars // 2:]
+
+
+def error_fields(exc: Any, tb: str, max_chars: int = 2000) -> Dict[str, str]:
+    """``error`` and ``traceback`` of a log row about ``exc``: masked as the text logs mask it, before the cut."""
+    return {"error": sanitize_tool_result_for_log(repr(exc)),
+            "traceback": truncate_for_log(sanitize_tool_result_for_log(tb), max_chars)}
 
 
 def short(s: Any, n: int = 120) -> str:
@@ -1465,16 +1480,13 @@ def sanitize_tool_result_for_log(result: str, *, walk=None, strict: bool = False
 
     ``strict`` is the durable diagnostic caller's own choice, not a mode of the rules: a projection that errors or does
     not answer with a text raises ``secret_masking.MaskingFailed`` (which carries a fixed sentence, never the text or
-    its cause) instead of returning what the last completed step produced, and the short-text cutoff below does not
-    apply — a mask that cannot complete withholds rather than passes anything on. With no ``walk`` and no failure this
-    is the same rule sequence, byte for byte."""
+    its cause) instead of returning what the last completed step produced — a mask that cannot complete withholds
+    rather than passes anything on. With no ``walk`` and no failure this is the same rule sequence, byte for byte."""
     if not isinstance(result, str):
         if strict:
             from ouroboros.secret_masking import MaskingFailed
 
             raise MaskingFailed("the conventional redactor was handed a non-text")
-        return result
-    if not strict and len(result) < 20:
         return result
     from ouroboros.secret_masking import MaskingFailed, redact_pem_private_keys
 

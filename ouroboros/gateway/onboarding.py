@@ -360,6 +360,8 @@ def verified_harness_discoveries(
     profiles = _profile_index(roster.get("profiles"))
     wanted = [h for h in PRESET_HARNESSES if h in routable]
     if not wanted:
+        if (snapshot.get("reads") or {}).get("accounts") != "ok":  # nobody was counted: not "no account"
+            return (), PresetFailure("daemon_unavailable", "The agent engine is running, but its accounts were not read just now. Try again in a moment.")
         detail = "; ".join(f"{harness}: {reason}" for harness, reason in sorted(refused.items()))
         return (), PresetFailure(
             "no_verified_account",
@@ -858,18 +860,18 @@ def _tiers_refusal(body: Mapping[str, Any], settings: Mapping[str, Any], stored:
     return None
 
 
-def _setup_read(*, strict: bool = True) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def _setup_read() -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """``(settings, document)``: ONE read of the saved settings, as a skill reads them (operator variables,
     never our mirrors) and as authored, from the same bytes (``settings_read_view``). The preview takes its guard, the
     install's own catalog, where each agent runs and the settings it judges a draft on from it; completion takes its
     deciding read. So no second, lenient read can show a saved roster as the automatic one or drop its computers while
     the guard still vouches for them. Only an absent document is new: one that cannot be read raises
-    ``SettingsDocumentUnreadable`` (``409 settings_unreadable``) except for the display-only bootstrap."""
+    ``SettingsDocumentUnreadable`` (``409 settings_unreadable``)."""
     from ouroboros.gateway.owner_settings import settings_read_view
     from ouroboros.settings_integrity import settings_read_environ
 
     with settings_read_environ(skill_environ()):
-        return settings_read_view(strict=strict, snapshot_out=None if strict else {})  # bootstrap still distinguishes an unreadable file
+        return settings_read_view(strict=True)
 
 
 def install_catalog_kept(document: Mapping[str, Any]) -> bool:

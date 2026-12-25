@@ -1,0 +1,375 @@
+{
+  "open": "/onboarding",
+  "ready": "#root .step-title",
+  "theme": "system",
+  "size": {"desk": [920, 624]},
+  "answers": {
+    "/api/claudexor/maintenance/harnesses": {"harnesses": []},
+    "/api/claudexor/status": {
+      "daemon": {"state": "running", "engine_version": "4.8.1"},
+      "runtime": {},
+      "unified_accounts": true,
+      "reads": {"catalog": "ok", "accounts": "ok", "quota": "ok"},
+      "harnesses": [
+        {"id": "codex", "display_name": "Codex", "enabled": true, "status": "ok", "models": [{"id": "gpt-6.3-astra"}, {"id": "gpt-6.2-sol"}]},
+        {"id": "claude", "display_name": "Claude Code", "enabled": true, "status": "ok", "models": []},
+        {"id": "cursor", "display_name": "Cursor", "enabled": true, "status": "ok", "models": []},
+        {"id": "agy", "display_name": "Antigravity", "enabled": true, "status": "ok", "models": []}
+      ],
+      "profiles": {
+        "harnessAccounts": [],
+        "profiles": [
+          {
+            "profile": {"profile_id": "acme-demo", "display_name": "you@example.com", "harness_id": "codex", "enabled": true},
+            "status": {"verification": "passed", "availability": "available", "last_verified_at": "2026-12-16T08:17:00Z"},
+            "identity": {"plan": "pro"}
+          }
+        ],
+        "accountPools": []
+      },
+      "quota": [
+        {
+          "subject": {"harness": "codex", "subject_id": "acme-demo"},
+          "freshness": "fresh",
+          "availability": {"state": "available"},
+          "constraints": [{"id": "primary", "label": "5-hour window", "used_ratio": 0.42, "resets_at": "2026-12-16T11:20:00Z"}]
+        }
+      ],
+      "quota_absences": []
+    },
+    "/api/model-catalog": {
+      "model_sources": [{"id": "codex", "label": "Codex", "credentialHarness": "codex"}],
+      "items": [
+        {
+          "id": "gpt-6.3-astra",
+          "value": "claudexor::codex=gpt-6.3-astra",
+          "name": "GPT-6.3 Astra",
+          "label": "GPT-6.3 Astra",
+          "source_id": "codex",
+          "credential_profile_id": "acme-demo",
+          "context_window": 272000,
+          "max_context_window": 872000,
+          "is_default": true,
+          "provenance": "engine",
+          "supported_options": ["reasoning_effort"]
+        },
+        {
+          "id": "gpt-6.2-sol",
+          "value": "claudexor::codex=gpt-6.2-sol",
+          "name": "GPT-6.2 Sol",
+          "label": "GPT-6.2 Sol",
+          "source_id": "codex",
+          "credential_profile_id": "acme-demo",
+          "context_window": 272000,
+          "max_context_window": 872000,
+          "is_default": false,
+          "provenance": "engine",
+          "supported_options": ["reasoning_effort"]
+        }
+      ],
+      "errors": []
+    },
+    "/api/onboarding/starter-skills": {
+      "groups": [
+        {
+          "category": "messaging",
+          "label": "Messaging",
+          "items": [
+            {
+              "id": "builtin/telegram",
+              "name": "telegram",
+              "title": "Telegram",
+              "pitch": "Chat with Ouroboros from your phone",
+              "needs": "Needs a Telegram bot token",
+              "description": "Message your own Ouroboros from Telegram: text, photos, files and the Mini App.",
+              "builtin": true,
+              "recommended": true,
+              "needs_keys": ["TELEGRAM_BOT_TOKEN"],
+              "connection": {
+                "skill": "telegram",
+                "token": "botToken",
+                "title": "Phone via Telegram",
+                "pitch": "Chat with Ouroboros anywhere",
+                "steps": [
+                  {"text": "Open @BotFather in Telegram", "link": "https://t.me/BotFather", "action": "Open @BotFather"},
+                  {"text": "Send /newbot, then choose a name and a username ending in “bot”"},
+                  {}
+                ],
+                "pairing": {
+                  "link": "https://t.me/{username}?start={code}",
+                  "hint": "Scan it with your phone’s camera, then press Start in Telegram.",
+                  "note": "You can finish setup now; the bot answers Connected once Ouroboros starts."
+                },
+                "options": [{"key": "TELEGRAM_NOTIFY_TASKS", "label": "Send results and errors of work here", "on": "on", "off": "off", "new_connection": true}],
+                "needs_allow": true
+              }
+            },
+            {
+              "id": "ouroboros/slack-bridge",
+              "name": "slack-bridge",
+              "description": "Ouroboros talks with people in Slack: threads, replies, files.",
+              "builtin": false,
+              "recommended": false,
+              "needs_keys": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"]
+            }
+          ]
+        },
+        {
+          "category": "computer",
+          "label": "Computer control",
+          "items": [
+            {
+              "id": "builtin/unix_computer_use",
+              "name": "unix_computer_use",
+              "description": "Desktop control: screenshots, clicks, typing. Turn it on when you need it.",
+              "builtin": true,
+              "recommended": false,
+              "needs_keys": []
+            }
+          ]
+        },
+        {
+          "category": "documents",
+          "label": "Documents",
+          "items": [
+            {
+              "id": "ouroboros/pdf_tools",
+              "name": "pdf_tools",
+              "title": "PDF files",
+              "pitch": "Read PDFs page by page and create new ones",
+              "needs": "",
+              "description": "Read PDF files and make new ones.",
+              "builtin": false,
+              "recommended": true,
+              "needs_keys": []
+            },
+            {
+              "id": "ouroboros/word_tools",
+              "name": "word_tools",
+              "title": "Word documents",
+              "pitch": "Read Word files and create new documents",
+              "needs": "",
+              "description": "Read Word documents and make new ones.",
+              "builtin": false,
+              "recommended": true,
+              "needs_keys": []
+            }
+          ]
+        },
+        {
+          "category": "search",
+          "label": "Search & research",
+          "items": [
+            {
+              "id": "ouroboros/duckduckgo",
+              "name": "duckduckgo",
+              "title": "Web search",
+              "pitch": "Search the web with DuckDuckGo, free and without a key",
+              "needs": "",
+              "description": "Web search. No key needed.",
+              "builtin": false,
+              "recommended": true,
+              "needs_keys": []
+            },
+            {
+              "id": "ouroboros/keenable",
+              "name": "keenable",
+              "title": "Source search",
+              "pitch": "Find sources, read pages and check facts",
+              "needs": "",
+              "description": "Focused web search and page reading, with site and date filters.",
+              "builtin": false,
+              "recommended": false,
+              "needs_keys": ["KEENABLE_API_KEY"]
+            },
+            {
+              "id": "ouroboros/perplexity",
+              "name": "perplexity",
+              "description": "Deep web research with cited sources.",
+              "builtin": false,
+              "recommended": false,
+              "needs_keys": ["OPENROUTER_API_KEY"]
+            }
+          ]
+        },
+        {
+          "category": "ouroboros",
+          "label": "About Ouroboros",
+          "items": [
+            {
+              "id": "ouroboros/memory-atlas",
+              "name": "memory-atlas",
+              "title": "Memory browser",
+              "pitch": "Browse what Ouroboros remembers, room by room",
+              "needs": "",
+              "description": "Browse Ouroboros's memory and see where each fact came from.",
+              "builtin": false,
+              "recommended": true,
+              "needs_keys": []
+            }
+          ]
+        },
+        {
+          "category": "writing",
+          "label": "Writing & review",
+          "items": [
+            {
+              "id": "ouroboros/anti-slop",
+              "name": "anti-slop",
+              "title": "Better writing",
+              "pitch": "Plain, specific prose that keeps your voice",
+              "needs": "",
+              "description": "Helps Ouroboros write clear, honest text in your voice.",
+              "builtin": false,
+              "recommended": true,
+              "needs_keys": []
+            }
+          ]
+        }
+      ],
+      "hub_rows": [
+        {"id": "ouroboros", "name": "Ouroboros", "trust": "trusted", "part": "official"},
+        {"id": "ouroboros-community", "name": "Ouroboros Community", "trust": "review", "part": "community"}
+      ],
+      "sources": [
+        {"id": "builtin", "kind": "builtin", "state": "ready"},
+        {"id": "ouroboros", "kind": "hub", "state": "ready"},
+        {"id": "ouroboros-community", "kind": "hub", "state": "ready"}
+      ]
+    },
+    "/api/settings": {},
+    "/api/ui/i18n": {"language": "en", "english": true, "entries": {}},
+    "POST /api/onboarding/connection/identity": {"ok": true, "username": "your_ouroboros_bot"},
+    "POST /api/onboarding/subagents/preview": {
+      "source": "onboarding_default",
+      "available_subagents": {"enabled": true, "items": []},
+      "known_spend_gaps": [],
+      "partly_counted_spend": [],
+      "model_settings": {
+        "OUROBOROS_MODEL": "claudexor::codex=gpt-6.3-astra",
+        "OUROBOROS_MODEL_LIGHT": "claudexor::codex=gpt-6.2-sol",
+        "OUROBOROS_MODEL_SAFETY": "",
+        "OUROBOROS_MODEL_VISION": "",
+        "OUROBOROS_MODEL_CONSCIOUSNESS": "",
+        "OUROBOROS_MODEL_FALLBACKS": ""
+      }
+    }
+  },
+  "screens": {
+    "access": {"do": [["tap", "#next-btn"], ["tap", "#next-btn"]]},
+    "accounts": {
+      "answers": {
+        "POST /api/onboarding/subagents/preview": {
+          "source": "onboarding_default",
+          "available_subagents": {"enabled": true, "items": []},
+          "known_spend_gaps": [],
+          "partly_counted_spend": [],
+          "model_settings": {
+            "OUROBOROS_MODEL": "google/gemini-4-hydrogen",
+            "OUROBOROS_MODEL_LIGHT": "openai/gpt-6-luna",
+            "OUROBOROS_MODEL_SAFETY": "",
+            "OUROBOROS_MODEL_VISION": "",
+            "OUROBOROS_MODEL_CONSCIOUSNESS": "",
+            "OUROBOROS_MODEL_FALLBACKS": "openai/gpt-6.1-terra"
+          }
+        },
+        "/api/claudexor/status": {
+          "daemon": {"state": "running", "engine_version": "4.8.1"},
+          "runtime": {},
+          "unified_accounts": true,
+          "reads": {"catalog": "ok", "accounts": "ok", "quota": "ok"},
+          "harnesses": [
+            {"id": "codex", "display_name": "Codex", "enabled": true, "status": "ok", "models": [{"id": "gpt-6.3-astra"}, {"id": "gpt-6.2-sol"}]},
+            {"id": "claude", "display_name": "Claude Code", "enabled": true, "status": "ok", "models": []},
+            {"id": "cursor", "display_name": "Cursor", "enabled": true, "status": "ok", "models": []},
+            {"id": "agy", "display_name": "Antigravity", "enabled": true, "status": "ok", "models": []}
+          ],
+          "profiles": {"harnessAccounts": [], "profiles": [], "accountPools": []},
+          "quota": [],
+          "quota_absences": []
+        }
+      },
+      "do": []
+    },
+    "consciousness": {"do": [["tap", "#next-btn"], ["tap", "#next-btn"], ["tap", "#next-btn"]]},
+    "limits": {
+      "do": [
+        ["tap", "#next-btn"],
+        ["tap", "#next-btn"],
+        ["tap", "#next-btn"],
+        ["tap", "#next-btn"],
+        ["tap", "[data-connection-toggle]"],
+        ["fill", "[data-connection-token]", "000000000:AAAA-acme-demo-not-a-token"],
+        ["tap", "[data-connection-check]"],
+        ["tap", "#next-btn"]
+      ]
+    },
+    "models": {"do": [["tap", "#next-btn"]]},
+    "qr": {
+      "do": [
+        ["tap", "#next-btn"],
+        ["tap", "#next-btn"],
+        ["tap", "#next-btn"],
+        ["tap", "#next-btn"],
+        ["tap", "[data-connection-toggle]"],
+        ["fill", "[data-connection-token]", "000000000:AAAA-acme-demo-not-a-token"],
+        ["tap", "[data-connection-check]"]
+      ]
+    },
+    "review": {
+      "do": [
+        ["tap", "#next-btn"],
+        ["tap", "#next-btn"],
+        ["tap", "#next-btn"],
+        ["tap", "#next-btn"],
+        ["tap", "[data-connection-toggle]"],
+        ["fill", "[data-connection-token]", "000000000:AAAA-acme-demo-not-a-token"],
+        ["tap", "[data-connection-check]"],
+        ["tap", "#next-btn"],
+        ["tap", "#next-btn"]
+      ]
+    },
+    "server": {
+      "like": "accounts",
+      "do": [
+        ["tap", "[data-collapse='api-access'] > summary"],
+        ["tap", "[data-connection-add=\"openai-compatible\"]"],
+        ["fill", "[data-uid=\"compatible-1\"] [data-connection-label]", "My server"],
+        ["fill", "[data-uid=\"compatible-1\"] [data-connection-field=\"base_url\"]", "https://llm.example.com/v1"],
+        ["fill", "[data-uid=\"compatible-1\"] [data-connection-field=\"api_key\"]", "demo-key-000000"],
+        ["top", "[data-provider-card=\"compatible\"]"]
+      ]
+    },
+    "signed": {
+      "answers": {
+        "POST /api/onboarding/subagents/preview": {
+          "source": "onboarding_default",
+          "available_subagents": {"enabled": true, "items": []},
+          "known_spend_gaps": [],
+          "partly_counted_spend": [],
+          "model_settings": {
+            "OUROBOROS_MODEL": "google/gemini-4-hydrogen",
+            "OUROBOROS_MODEL_LIGHT": "openai/gpt-6-luna",
+            "OUROBOROS_MODEL_SAFETY": "",
+            "OUROBOROS_MODEL_VISION": "",
+            "OUROBOROS_MODEL_CONSCIOUSNESS": "",
+            "OUROBOROS_MODEL_FALLBACKS": "openai/gpt-6.1-terra"
+          }
+        }
+      },
+      "do": []
+    },
+    "skills": {"do": [["tap", "#next-btn"], ["tap", "#next-btn"], ["tap", "#next-btn"], ["tap", "#next-btn"]]},
+    "token": {
+      "focus": true,
+      "do": [
+        ["tap", "#next-btn"],
+        ["tap", "#next-btn"],
+        ["tap", "#next-btn"],
+        ["tap", "#next-btn"],
+        ["tap", "[data-connection-toggle]"],
+        ["fill", "[data-connection-token]", "000000000:AAAA-acme-demo-not-a-token"]
+      ]
+    }
+  }
+}

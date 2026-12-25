@@ -506,13 +506,14 @@ flowchart LR
   rebuilds it; until then the skill's Python is refused, never swapped for another interpreter. Creating or replacing a
   host venv invalidates its old dependency fingerprint before changing the venv, so a retry still installs the packages
   if interrupted after creation or pip seeding.
-  In-process extension scopes are non-reentrant: no-dependency handlers of
-  DIFFERENT skills share a read lease and overlap, the handlers of ONE skill
-  run one at a time (your callbacks stay sequential, as under the old
-  exclusive lock), and a dependency-bearing handler owns an exclusive lease
-  through import, handler waits and cleanup. The async form polls
-  cooperatively, so it never blocks the ASGI loop; nested scopes and
-  unwrapped child work remain unsupported rather than inheriting a lease.
+  Within one process the handlers of ONE skill run one at a time (your callbacks
+  stay sequential); handlers of different skills overlap. A skill with packages of
+  its own gets a process per call, and such calls can overlap: guard the files they
+  share. The async form polls cooperatively, so it never blocks the ASGI loop. The
+  turn is not re-entrant, and work a handler leaves running behind it holds none.
+  A live conversation session (`register_live_conversation`) lasts minutes and, like a
+  supervised task, is not one of these handlers: your routes answer while it runs, and
+  a second call can run beside it, so guard state that both sessions write.
 - **Enable** flips `enabled.json` after the files are admitted and [blocking grants](#grants-for-protected-keys-and-host-permissions) are in place, installing
   the declared packages itself when they are missing, failed or stale (idempotent: Enable on an
   enabled skill repairs it; a refusal is typed, `code` + one sentence + `detail`). The
@@ -671,7 +672,10 @@ returned zero. Manual dependencies do not acquire a new universal probe gate.
 
 For `type: extension`, any reviewed isolated dependency env is kept out of
 `server.py`: `plugin.py` cataloging and tool/route/WS handlers run in a
-short-lived child process with the skill's payload and isolated env. Child
+short-lived child process with the skill's payload and isolated env. Its packages
+are loaded once and stay for that call: what one of them remembers in `register()` is
+still there in the handler, a streamed answer and `on_unload`. Libraries the program
+itself loaded before your plugin (`starlette`, `anyio`, `yaml`) stay the program's. Child
 crashes surface as tool errors, HTTP 502 responses, or WebSocket log messages;
 the server and WebSocket stay alive. Opaque native files shipped directly in the
 payload are still review-sensitive; if such a marker exists, the runtime also
@@ -1129,10 +1133,12 @@ stays an ordinary row.
 Some settings keys are protected: the provider, GitHub and network keys of `FORBIDDEN_SKILL_SETTINGS`
 (`ouroboros/contracts/plugin_api.py`) and `TELEGRAM_BOT_TOKEN`. These keys are NEVER
 forwarded to a skill by default, even when listed in
-`env_from_settings`. Custom secret keys stored in Settings → Accounts and keys
+`env_from_settings`. Custom secret keys stored in Settings → Accounts and keys, and `MCP_SERVERS`, whose rows hold
+the owner's tokens and sign-in headers,
 are treated the same way; such a key joins a skill's request once it is saved, so a newly saved key is missing
 until the owner grants it, while the skill keeps its other approvals for the same bytes. If the current files are
-accepted, a custom key the last grant decision did not cover is not passed and does not block by itself. Readiness
+accepted, such a key the last grant decision did not cover is not passed and does not block by itself; `MCP_SERVERS`
+does not then block whatever the state of the files. Readiness
 names it in `notes`, shown in Installed Skills and `list_skills` without the value. A key the
 decision covered and did not grant still stops it, and so does a new key of a version awaiting its check (a built-in
 re-seed, an update before its review or Skip). A granted key is read as currently saved: each
@@ -1755,8 +1761,9 @@ final-drain admission lock. After that author ends, normal late-answer intake
 starts an unrestricted Main owner turn with the source snapshot, current child
 work and exact owner words. Roots that turn starts, and their Continue, are the
 owner's ordinary work related to the source binding: they keep the owner's tools and
-admission, and the place lists, reads, tells and cancels them. A place's `tell_task`
-arrives as a task's words, context the work judges, never an owner directive; nothing
+admission, and the place lists, reads and cancels them. A place's `tell_task` reaches any
+running work as a task's words, signed with the place and who opened the turn it comes from:
+context the work judges, never an owner directive. Nothing
 gives this work an automatic external-final route. Inline `wait_for_answer=true`
 uses the narrow Presence continuation park: idle custody lends conversation and
 active slot, then reacquires both before reentry; otherwise it waits holding
@@ -2179,8 +2186,9 @@ skill mirrors it (in `telegram_only` mode too, to the pinned Chat ID), a running
 client with notifications on rings it under "Messages Ouroboros sends you while it
 works, its reminders, and skill notices" (titled `Notice from <skill>`, the
 sentence only with message text on), and
-Ouroboros reads it on its next turn as `📋 [skill_notice]`, so it
-knows what you told the owner. No model turn starts.
+Ouroboros reads it on its next turn as a host row of type `skill_notice`,
+signature line included, so it knows what you told the owner. No model turn
+starts.
 
 `text` is required, plain, at most 400 characters. `200 {ok, ts, chat_id}`: the
 row is written. `400`: not one plain sentence. `403`: no live grant (a disabled
@@ -3659,7 +3667,10 @@ scanner output.
 ClawHub is the broader OpenClaw registry. Publishing requires an
 OpenClaw publisher account; once your skill is on the registry, a search in
 Browse finds it and installs it via the `adapt_openclaw_skill`
-translation pipeline. The adapter
+translation pipeline. Several authors can publish one name there, so an
+install keeps yours beside it (`<author>/<name>`), and updates follow only
+that author. The folder is the name alone; where another skill holds it,
+`<name>-<author>`. The adapter
 preserves the original `SKILL.openclaw.md` next to the translated
 `SKILL.md` so reviewers can cross-check both manifests.
 

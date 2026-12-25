@@ -18,7 +18,7 @@ from tests._sent_acts import returned
 from tests.frozen_presence_capabilities import PresenceToolTarget
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.registry import ToolContext, ToolRegistry
-from ouroboros.utils import append_jsonl, atomic_write_json
+from ouroboros.utils import atomic_write_json
 from tests._store_shared import unavailable_store
 
 BINDING = "a" * 32
@@ -272,7 +272,7 @@ def test_old_frozen_ceilings_keep_their_digest_and_gain_nothing(tmp_path):
     assert "presence_cancel_work" in names  # the intrinsic control is unchanged
 
 
-# --- steering: task-authored, own binding only, pending included ------------------
+# --- steering: task-authored, any listed work, pending included -------------------
 
 def _supervisor(root, *, pending=(), running=()):
     return types.SimpleNamespace(
@@ -297,7 +297,7 @@ def _steering_turn(root, supervisor_ctx, emitted):
     )
 
 
-def test_presence_steer_reaches_pending_and_running_own_work_as_task_authored_text(tmp_path, monkeypatch):
+def test_presence_steer_reaches_pending_and_running_work_of_any_room_as_task_authored_text(tmp_path, monkeypatch):
     import supervisor.queue as queue
     from ouroboros.owner_mailbox import drain_owner_entries
     from ouroboros.tools.control import _tell_task
@@ -310,37 +310,23 @@ def test_presence_steer_reaches_pending_and_running_own_work_as_task_authored_te
     foreign = {"id": "foreign-work", "delegation_role": "root", "chat_id": 79,
                "metadata": {"presence": _presence(OTHER)}}
     owner = {"id": "owner-work", "delegation_role": "root", "chat_id": 1, "metadata": {}}
-    # The work that leads this thread: another binding's root with a delivery receipt in the sender's conversation.
-    leads = {"id": "thread-leader", "delegation_role": "root", "chat_id": 80, "metadata": {"presence": _presence(OTHER)}}
-    append_jsonl(tmp_path / "logs" / "chat.jsonl", {"task_id": "thread-leader", "type": "presence_delivery", "text": "root post",
-                 "transport": {"conversation_key": HERE, "delivery": {"state": "delivered", "delivery_id": "d", "part_id": "0"}}})
     fence = {"root_task_id": "running-work", "status": "active", "owner_message_generation": 3}
     monkeypatch.setitem(queue.ACCEPTANCE_FENCES, "running-work", fence)
     emitted = []
-    turn = _steering_turn(tmp_path, _supervisor(tmp_path, pending=[queued, foreign, leads], running=[running, owner]),
-                          emitted)
+    turn = _steering_turn(tmp_path, _supervisor(tmp_path, pending=[queued, foreign], running=[running, owner]), emitted)
 
     exact = "Alex says: use the March figures, not February."
-    for target in ("queued-work", "running-work"):
+    for target in ("queued-work", "running-work", "foreign-work", "owner-work"):  # where a work began refuses nothing
         out = _tell_task(turn, target, exact)
         assert "Queued for" in out
         [entry] = drain_owner_entries(tmp_path, target)
         assert entry["text"] == exact
         assert (entry["kind"], entry["source_task_id"]) == ("relay_entry", "presence-turn-1")
-        # The run's origin rides beside the words; it is never offered as their author.
-        assert entry["sender_origin"] == {"provider": "slack", "account_id": "T1", "conversation_id": "D1",
-                                          "source_event_id": "evt-D1-0"}
+        # How the run began rides beside the words; it is never offered as their author (tests/test_note_signature.py).
+        assert (entry["sender_origin"]["form"], entry["sender_origin"]["opened"]) == ("turn", "unknown")  # its fixture names no actor
         assert not entry["owner_rows"] and entry["relay"]["quotes"] == []
     assert fence["owner_message_generation"] == 3  # a task's words supersede no reviewed answer
-    assert all(evt["presence_binding_id"] == BINDING for evt in emitted)
-    assert all(evt["issuer"]["kind"] == "task" for evt in emitted)
-
-    for target in ("foreign-work", "owner-work"):
-        refused = _tell_task(turn, target, "stop")
-        assert "Queued for" in refused and "presence_work_not_related" in returned(tmp_path, turn.task_id)[-1]
-        assert drain_owner_entries(tmp_path, target) == []
-    assert "Queued for" in _tell_task(turn, "thread-leader", exact)  # owner 06.11, 4=A: a note to the thread's work
-    assert [entry["text"] for entry in drain_owner_entries(tmp_path, "thread-leader")] == [exact]
+    assert returned(tmp_path, turn.task_id) == [] and all(evt["issuer"]["kind"] == "task" for evt in emitted)
 
 
 def test_an_ordinary_task_still_messages_any_listed_root(tmp_path, monkeypatch):
@@ -356,9 +342,9 @@ def test_an_ordinary_task_still_messages_any_listed_root(tmp_path, monkeypatch):
     turn.task_id = "managed-root"
 
     assert "Queued for" in _tell_task(turn, "owner-work", "status please")
-    assert "presence_binding_id" not in emitted[0] and "sender_origin" not in emitted[0]
     [entry] = drain_owner_entries(tmp_path, "owner-work")
-    assert entry["kind"] == "relay_entry" and "sender_origin" not in entry
+    assert entry["kind"] == "relay_entry" and entry["sender_origin"] == emitted[0]["sender_origin"]
+    assert entry["sender_origin"].get("opened") != "unknown" and "home" not in entry["sender_origin"], "no place is behind it, so none is named"
 
 
 # --- cancellation: request receipts, own binding only, before any intent -----------
@@ -790,12 +776,12 @@ def _child_turn(root, row, supervisor_ctx, emitted):
     return turn
 
 
-def test_a_presence_child_steers_only_its_bindings_work_through_the_supervisor(tmp_path, monkeypatch):
+def test_a_presence_child_messages_any_listed_work_signed_as_a_helper(tmp_path, monkeypatch):
+    """A helper of a place's work writes like any helper, its frozen ceiling included: that contract never scoped the note."""
     import supervisor.queue as queue
+    from ouroboros.note_signature import note_head
     from ouroboros.owner_mailbox import drain_owner_entries
-    from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
     from ouroboros.tools.control import _tell_task
-    from supervisor.events import _handle_steer_task
 
     monkeypatch.setattr(queue, "DRIVE_ROOT", str(tmp_path))
     _evt, child = _admitted_child(tmp_path, monkeypatch, _parent(tmp_path, {"presence": _presence()}))
@@ -811,41 +797,18 @@ def test_a_presence_child_steers_only_its_bindings_work_through_the_supervisor(t
     emitted = []
     turn = _child_turn(tmp_path, child, supervisor_ctx, emitted)
 
-    for target in ("queued-work", "running-work"):  # own binding, pending and live (owner Q2)
-        out = _tell_task(turn, target, "The March figures are confirmed.")
-        assert "Queued for" in out
+    for target in ("queued-work", "running-work", "foreign-work", "owner-work"):
+        assert "Queued for" in _tell_task(turn, target, "The March figures are confirmed.")
         [entry] = drain_owner_entries(tmp_path, target)
         assert (entry["kind"], entry["source_task_id"]) == ("relay_entry", child["id"])
-        assert "sender_origin" not in entry  # the child's run started from its parent, not a room
+        assert note_head(child["id"], entry["sender_origin"]).startswith(
+            f"[Note from another work of mine: helper {child['id']} of my work presence-turn-1")
         assert not entry["owner_rows"] and entry["relay"]["quotes"] == []
-    for target in ("foreign-work", "owner-work"):
-        refused = _tell_task(turn, target, "stop")
-        assert "Queued for" in refused
-        assert "presence_work_not_related" in returned(child.get("child_drive_root") or tmp_path, child["id"])[-1]
-        assert drain_owner_entries(tmp_path, target) == []
-    assert all(evt["presence_binding_id"] == BINDING and evt["issuer"]["kind"] == "task" for evt in emitted)
+    assert returned(child.get("child_drive_root") or tmp_path, child["id"]) == []
+    assert all(evt["issuer"]["kind"] == "task" for evt in emitted)
 
-    # The supervisor fences the child by its own live row even when an event carries no stamp.
-    def unstamped(issuer, target):
-        _handle_steer_task({
-            "type": "steer_task", "routing_token": f"tok-{issuer}", "target_task_id": target,
-            "message": "unstamped", "chat_id": 4242, "client_message_id": f"{AGENT_RECEIPT_ID_PREFIX}{issuer}",
-            "issuer": {"kind": "task", "task_id": issuer, "root_task_id": issuer},
-        }, supervisor_ctx)
-        return drain_owner_entries(tmp_path, target)
-
-    assert unstamped(child["id"], "foreign-work") == []
-    # A legacy/torn live row without its carrier must not widen the Presence ceiling.
-    supervisor_ctx.RUNNING[child["id"]]["task"] = {**child, "metadata": {}}
-    assert unstamped(child["id"], "foreign-work") == []
-    supervisor_ctx.RUNNING[child["id"]]["task"] = child
-    assert [entry["text"] for entry in unstamped(plain["id"], "foreign-work")] == ["unstamped"]
-
-    # An ordinary child still messages any listed root, with no Presence stamp at all.
-    plain_emitted = []
-    plain_turn = _child_turn(tmp_path, plain, supervisor_ctx, plain_emitted)
-    assert "Queued for" in _tell_task(plain_turn, "owner-work", "status please")
-    assert "presence_binding_id" not in plain_emitted[0]
+    # An ordinary child still messages any listed root.
+    assert "Queued for" in _tell_task(_child_turn(tmp_path, plain, supervisor_ctx, []), "owner-work", "status please")
 
 
 def test_a_presence_child_reads_its_own_tree_and_bindings_work_and_nothing_else(tmp_path, monkeypatch):
@@ -940,11 +903,10 @@ def test_a_cyber_acting_presence_child_steers_and_answers_its_parent_through_the
                                events, task, text, usage, trace, 0.0, tmp_path / "logs", ctx=ctx)
 
     results = {row["tool_call_id"]: row["content"] for row in calls[-1] if row.get("role") == "tool"}
-    assert "Queued for" in results["steer-foreign-work"]
-    assert "presence_work_not_related" in returned(child.get("child_drive_root") or tmp_path, child["id"])[-1]
-    assert "Queued for" in results["steer-running-work"]
-    assert drain_owner_entries(tmp_path, "foreign-work") == []
-    assert [entry["source_task_id"] for entry in drain_owner_entries(tmp_path, "running-work")] == [child["id"]]
+    for target in ("foreign-work", "running-work"):
+        assert "Queued for" in results[f"steer-{target}"]
+        assert [entry["source_task_id"] for entry in drain_owner_entries(tmp_path, target)] == [child["id"]]
+    assert returned(child.get("child_drive_root") or tmp_path, child["id"]) == []
     assert text == "Findings: the figures are confirmed."
     assert "[PRESENCE_DELIVERY]" not in json.dumps(calls)
     assert not [event for event in events if event["type"] == "presence_result"]  # it answers its parent

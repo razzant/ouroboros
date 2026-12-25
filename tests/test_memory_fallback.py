@@ -114,6 +114,16 @@ def _shortage(room, newest_pos, root, *, steps=None):
         "pointer_records": []}}}
 
 
+def _ann(minute, text):
+    """Another person's words in a messenger chat: people's words Light reads, not my human's, which are the mind's to tell."""
+    return shared.msg(f"2026-09-03T00:{minute}:00+00:00", text, chat_id=777, source="presence:telegram",
+                      transport={"provider": "telegram", "actor": {"display_name": "Ann"}})
+
+
+def _to_ann(minute, text):
+    return shared.msg(f"2026-09-03T00:{minute}:00+00:00", text, chat_id=777, direction="out", task_id="t9", source="presence:telegram")
+
+
 # --- when the writer works --------------------------------------------------------------------------
 
 def test_consciousness_on_makes_no_call_and_writes_nothing(tmp_path, monkeypatch, light):
@@ -230,52 +240,49 @@ def test_an_open_rows_shortage_drafts_the_rooms_oldest_open_stretch_even_after_a
     assert run.outcome == "published" and run.unit.kind == "page" and run.unit.key.startswith("open:1:")
     [draft] = _drafts(tmp_path)
     addresses = _addresses(tmp_path)
-    # Contiguous from the first open row of Main to the newest addressed one, people's words inside.
-    assert draft["covers"]["rows"] == [addresses[pos]["row_sha256"] for pos in (10, 11, 12)]
-    assert "next please" in llm.prompts[0] and "a long reply" in llm.prompts[0]
-    assert "and more" not in llm.prompts[0]  # later rows of the room are not taken: the matter may be open
-    assert [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "1")] == [15, 16, 18, 19]
+    # From the first open row of Main to the newest addressed one; my human's words between them stay open.
+    assert draft["covers"]["rows"] == [addresses[pos]["row_sha256"] for pos in (10, 12)]
+    assert "next please" not in llm.prompts[0] and "a long reply" in llm.prompts[0]
+    assert "Could not start" not in llm.prompts[0]  # later rows of the room are not taken: the matter may be open
+    assert [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "1")] == [11, 15, 16, 18, 19]
 
 
 def test_rows_given_only_by_address_stay_open_and_people_stay_verbatim(tmp_path, monkeypatch, light):
     shared.world(tmp_path)
     _consciousness(monkeypatch, False)
     giant = "x" * 60_000
-    shared.append(tmp_path / "logs" / "chat.jsonl",
-                  shared.msg("2026-09-03T00:10:00+00:00", giant, direction="out", task_id="t9"),
-                  shared.msg("2026-09-03T00:11:00+00:00", "the owner's last word", client_message_id="m9"))
+    shared.append(tmp_path / "logs" / "chat.jsonl", _ann(10, "Ann asks first"), _to_ann(11, giant), _ann(12, "Ann's last word"))
     light.window = mf.ANSWER_RESERVE_TOKENS + 6_000
     llm = _Light()
-    run = _run(tmp_path, llm, trace=_shortage("1", 21, tmp_path))
+    run = _run(tmp_path, llm, trace=_shortage("777", 22, tmp_path))
     assert run.outcome == "published", run
     [draft] = _drafts(tmp_path)
-    big = _addresses(tmp_path)[20]
+    big = _addresses(tmp_path)[21]
     assert giant not in llm.prompts[0] and "read by address" in llm.prompts[0]
-    assert "the owner's last word" in llm.prompts[0] and "next please" in llm.prompts[0]
+    assert "Ann's last word" in llm.prompts[0] and "Ann asks first" in llm.prompts[0]
     assert draft["metadata"]["addressed_rows"] == [chat_chain.format_address(big)]
     assert big["row_sha256"] not in draft["covers"]["rows"]
-    assert _addresses(tmp_path)[21]["row_sha256"] in draft["covers"]["rows"]
-    assert [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "1")] == [20]  # a row seen only by address is not covered
+    assert _addresses(tmp_path)[22]["row_sha256"] in draft["covers"]["rows"]
+    assert [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "777")] == [21]  # a row seen only by address is not covered
     # With a window that holds everything nothing is addressed (the other side).
     light.window = 1_000_000
     ChronicleStore(tmp_path).decide(draft["id"], False, shared.MIND, "redo it whole")
     llm = _Light()
-    assert _run(tmp_path, llm, trace=_shortage("1", 21, tmp_path)).outcome == "published"
+    assert _run(tmp_path, llm, trace=_shortage("777", 22, tmp_path)).outcome == "published"
     assert giant in llm.prompts[0] and _drafts(tmp_path)[-1]["metadata"]["addressed_rows"] == []
 
 
 def test_a_window_too_short_for_peoples_words_keeps_a_prefix_and_leaves_the_rest_open(tmp_path, monkeypatch, light):
     shared.world(tmp_path)
     _consciousness(monkeypatch, False)
-    shared.append(tmp_path / "logs" / "chat.jsonl",
-                  shared.msg("2026-09-03T00:10:00+00:00", "y" * 60_000, client_message_id="m9"))
+    shared.append(tmp_path / "logs" / "chat.jsonl", _ann(10, "Ann asks first"), _ann(11, "y" * 60_000))
     light.window = mf.ANSWER_RESERVE_TOKENS + 6_000
-    run = _run(tmp_path, _Light(), trace=_shortage("1", 20, tmp_path))
+    run = _run(tmp_path, _Light(), trace=_shortage("777", 21, tmp_path))
     assert run.outcome == "published", run
     [draft] = _drafts(tmp_path)
     assert draft["metadata"]["addressed_rows"] == []  # people's words are never addressed: the unit is shorter
-    assert draft["covers"]["stream_span"][1] < 20
-    assert 20 in [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "1")]
+    assert draft["covers"]["stream_span"][1] == 20
+    assert [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "777")] == [21]
 
 
 def test_the_input_holds_the_owners_words_behind_the_units_tasks_and_the_minds_guidance(tmp_path, monkeypatch, light):
@@ -330,24 +337,21 @@ def test_an_unreadable_oldest_stretch_lets_the_next_open_stretch_be_drafted(tmp_
     shared.world(tmp_path)
     _consciousness(monkeypatch, False)
     chat = tmp_path / "logs" / "chat.jsonl"
-    shared.append(chat, shared.msg("2026-09-03T00:10:00+00:00", "owner before the giant", client_message_id="m8"),
-                  shared.msg("2026-09-03T00:11:00+00:00", "x" * 60_000, direction="out", task_id="t9"),
-                  shared.msg("2026-09-03T00:12:00+00:00", "owner after the giant", client_message_id="m9"))
+    shared.append(chat, _ann(10, "Ann before the giant"), _to_ann(11, "x" * 60_000), _ann(12, "Ann after the giant"))
     light.window = mf.ANSWER_RESERVE_TOKENS + 6_000
-    assert _run(tmp_path, _Light(), direct=True, trace=_shortage("1", 22, tmp_path)).outcome == "published"
-    assert [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "1")] == [21]  # the giant alone, addressed
-    shared.append(chat, shared.msg("2026-09-03T00:20:00+00:00", "a new owner question", client_message_id="m10"),
-                  shared.msg("2026-09-03T00:21:00+00:00", "a new short reply", direction="out", task_id="t10"))
+    assert _run(tmp_path, _Light(), direct=True, trace=_shortage("777", 22, tmp_path)).outcome == "published"
+    assert [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "777")] == [21]  # the giant alone, addressed
+    shared.append(chat, _ann(20, "a new question of Ann's"), _to_ann(21, "a new short reply"))
     llm = _Light()
-    run = _run(tmp_path, llm, direct=True, trace=_shortage("1", 24, tmp_path))
+    run = _run(tmp_path, llm, direct=True, trace=_shortage("777", 24, tmp_path))
     assert run.outcome == "published" and len(llm.prompts) == 1, run
-    assert "a new owner question" in llm.prompts[0] and "x" * 1_000 not in llm.prompts[0]
+    assert "a new question of Ann's" in llm.prompts[0] and "x" * 1_000 not in llm.prompts[0]
     addresses = _addresses(tmp_path)
     assert _drafts(tmp_path)[-1]["covers"]["rows"] == [addresses[pos]["row_sha256"] for pos in (23, 24)]
     # The island alone stays open and unpaid: the helper cannot read it, the mind can (the other side).
-    assert [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "1")] == [21]
+    assert [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "777")] == [21]
     llm = _Light()
-    assert _run(tmp_path, llm, direct=True, trace=_shortage("1", 24, tmp_path)).outcome == "nothing"
+    assert _run(tmp_path, llm, direct=True, trace=_shortage("777", 24, tmp_path)).outcome == "nothing"
     assert llm.prompts == []
 
 
@@ -965,6 +969,8 @@ def test_a_story_record_the_writer_cannot_fold_does_not_hide_the_room_it_can(tmp
     it can fold, goes first as before."""
     beta, store = str(shared.world(tmp_path)["beta"]), ChronicleStore(tmp_path)
     _consciousness(monkeypatch, False)
+    shared.append(tmp_path / "logs" / "chat.jsonl",  # a word of mine there: my human's own are not Light's to tell
+                  shared.msg("2026-09-03T00:10:00+00:00", "beta is done", chat_id=int(beta), direction="out", task_id="t9"))
     if kind == "page":
         ident = _mind_page(tmp_path, "1", 10, 12)["id"]
     else:
@@ -977,7 +983,7 @@ def test_a_story_record_the_writer_cannot_fold_does_not_hide_the_room_it_can(tmp
     shortage = mi.shortage_from_trace(trace)
     assert (shortage.kind, shortage.pointer_records) == ("narrative", (ident,))  # the trace is read whole
     units = [(unit.kind, unit.room_id) for unit in mf.candidate_units(tmp_path, store, shortage, allow_legacy=False)]
-    assert units and set(units) == {("part", "1") if kind == "page" else ("page", beta)}
+    assert units == [*([("part", "1")] if kind == "page" else []), ("page", beta)]
     if kind != "page":
         run = _run(tmp_path, _Light(), direct=True, trace=trace)
         assert run.outcome == "published" and [draft["room_id"] for draft in _drafts(tmp_path)] == [beta]
@@ -992,6 +998,8 @@ def test_a_folded_other_conversation_is_drafted_only_where_consciousness_is_off(
     on, or nothing folded, it drafts nothing (a direct turn takes no old periods)."""
     rooms = shared.world(tmp_path)
     beta = str(rooms["beta"])
+    shared.append(tmp_path / "logs" / "chat.jsonl",
+                  shared.msg("2026-09-03T00:10:00+00:00", "beta is done", chat_id=int(beta), direction="out", task_id="t9"))
     _consciousness(monkeypatch, switch)
     trace = {mi.VIEW_TRACE_KEY: {"role": "integrator", "room_id": "1", "floor": {
         "steps": {"F6w": 2} if folded else {"F1": 1}, "window_tokens": 272_000, "mode": "max", "by_budget": 0,
@@ -1005,4 +1013,151 @@ def test_a_folded_other_conversation_is_drafted_only_where_consciousness_is_off(
         return
     assert run.outcome == "published" and run.unit.room_id == beta and run.unit.key.startswith(f"open:{beta}:")
     [draft] = _drafts(tmp_path)
-    assert draft["room_id"] == beta and draft["covers"]["rows"] == [entry[0]["row_sha256"] for entry in oldest.rows]
+    mine = [entry[0]["row_sha256"] for entry in oldest.rows if entry[1].get("direction") == "out"]
+    assert draft["room_id"] == beta and draft["covers"]["rows"] == mine and len(mine) < len(oldest.rows)
+
+
+# --- my human's messages are the mind's to tell (``memory_coverage.owner_words``) -------------------------------------
+
+def test_their_messages_leave_before_the_call_and_stand_beside_the_draft(tmp_path, monkeypatch, light):
+    """Light is neither paid to read them nor stopped by one its window cannot hold: the rows after it are drafted."""
+    shared.world(tmp_path)
+    _consciousness(monkeypatch, False)
+    giant = "y" * 60_000
+    shared.append(tmp_path / "logs" / "chat.jsonl",
+                  shared.msg("2026-09-03T00:10:00+00:00", giant, client_message_id="m9"),
+                  shared.msg("2026-09-03T00:11:00+00:00", "a reply after the giant", direction="out", task_id="t9"))
+    light.window = mf.ANSWER_RESERVE_TOKENS + 6_000
+    llm = _Light()
+    assert _run(tmp_path, llm, direct=True, trace=_shortage("1", 21, tmp_path)).outcome == "published"
+    [prompt], [draft], addresses = llm.prompts, _drafts(tmp_path), _addresses(tmp_path)
+    assert "a reply after the giant" in prompt and not any(words in prompt for words in ("next please", "and more", "y" * 1_000))
+    assert addresses[21]["row_sha256"] in draft["covers"]["rows"]
+    assert [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "1")] == [11, 19, 20]
+    first, last = (chat_chain.format_address(addresses[pos]) for pos in (11, 20))
+    assert draft["metadata"]["told"] == {"open": {"1": {"count": 3, "from": first, "to": last}}}
+
+
+def test_a_room_of_their_words_alone_sends_the_writer_on_to_old_narrative_and_to_another_room(tmp_path, monkeypatch, light):
+    alpha, beta = (str(room) for room in shared.world(tmp_path).values())
+    _consciousness(monkeypatch, False)
+    shared.append(tmp_path / "logs" / "chat.jsonl",
+                  shared.msg("2026-09-03T00:10:00+00:00", "alpha once more", chat_id=int(alpha), client_message_id="a9"),
+                  shared.msg("2026-09-03T00:11:00+00:00", "beta is done", chat_id=int(beta), direction="out", task_id="t9"))
+    for entry in mi.open_room_rows(tmp_path, alpha):  # the host's rows of alpha are told: its open rows are theirs alone
+        if entry[1].get("direction") != "in":
+            _mind_page(tmp_path, alpha, entry[2], entry[2])
+
+    def trace(**floor):
+        fact = _shortage(alpha, 20, tmp_path, steps={"F7": 1, "F5": 1, "F6g": 1})
+        fact[mi.VIEW_TRACE_KEY]["floor"].update(floor)
+        return fact
+
+    llm = _Light()
+    with monkeypatch.context() as counted:  # runs of theirs alone are passed over on one read of the accounts, no input built
+        counted.setattr(mf, "_page_input", lambda *_a: pytest.fail("an input was built"))
+        assert _run(tmp_path, llm, direct=True, trace=trace()).outcome == "nothing" and llm.prompts == []
+    other = _run(tmp_path, llm, direct=True, trace=trace(folded_rooms=[alpha, beta]))  # the first folded room gives nothing
+    assert other.outcome == "published" and other.unit.room_id == beta
+    narrative = _run(tmp_path, llm, direct=True, trace=trace(folded_rooms=[beta], pointer_records=["legacy-b00-r1", "legacy-b01-r1"]))
+    assert narrative.outcome == "published" and narrative.unit.kind == "part"
+    assert len(llm.prompts) == 2 and not any("alpha once more" in prompt for prompt in llm.prompts)
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_a_sender_confirmed_as_my_human_while_light_writes_keeps_the_message_open(tmp_path, monkeypatch, light, held):
+    from ouroboros import places
+
+    shared.world(tmp_path)
+    _consciousness(monkeypatch, False)
+    asked = {**_ann(10, "cancel the courier"), "place_id": "p"}
+    asked["transport"]["actor"]["platform_actor_id"] = "17"
+    shared.append(tmp_path / "logs" / "chat.jsonl", asked, _to_ann(11, "Cancelled."))
+    accounts = places.OwnerAccounts({"p": (places.OwnerAccount("17", "Ann", ""),)})
+    def meanwhile():
+        monkeypatch.setattr(places, "place_owner_accounts", lambda _root: accounts)
+        if held:  # and another record holds the message now: it may let go before the draft is saved
+            _mind_page(tmp_path, "777", 20, 20)
+
+    llm = _Light(during=meanwhile)
+    run = _run(tmp_path, llm, direct=True, trace=_shortage("777", 21, tmp_path))
+    assert (run.outcome, run.kind) == ("conflict", "revision_conflict") and _drafts(tmp_path) == []
+    if held:
+        return
+    # Asked again, it drafts my reply alone and leaves the message with the mind.
+    assert "cancel the courier" in llm.prompts[0] and _run(tmp_path, llm, direct=True, trace=_shortage("777", 21, tmp_path)).outcome == "published"
+    assert "cancel the courier" not in llm.prompts[1] and [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "777")] == [20]
+
+
+def test_replies_that_fit_together_only_by_address_are_drafted_from_the_one_that_fits_whole(tmp_path):
+    shared.world(tmp_path)
+    store, chat = ChronicleStore(tmp_path), tmp_path / "logs" / "chat.jsonl"
+
+    def draft(newest, budget):
+        shortage = mi.shortage_from_trace(_shortage("778", newest, tmp_path))
+        unit = next(mf.candidate_units(tmp_path, store, shortage, allow_legacy=False))
+        return mf.build_writer_input(tmp_path, store, unit, budget_tokens=budget)
+
+    reports = [{**_to_ann(10 + n, f"{n}. " + "a long report " * 1_100), "chat_id": 778} for n in range(4)]  # mine alone there
+    shared.append(chat, reports[0])
+    whole = mf._chars_measure(draft(20, None).prompt)  # a window that holds this one and not one address more
+    shared.append(chat, *reports[1:])
+    assert draft(23, whole).covers["rows"] == [_addresses(tmp_path)[20]["row_sha256"]]
+
+
+def test_a_reply_that_fits_whole_beside_one_address_is_not_passed_over(tmp_path):
+    """The first and the third fit nowhere; the second fits beside the first one's address and not beside two."""
+    shared.world(tmp_path)
+    store, chat = ChronicleStore(tmp_path), tmp_path / "logs" / "chat.jsonl"
+
+    def draft(newest, budget):
+        unit = next(mf.candidate_units(tmp_path, store, mi.shortage_from_trace(_shortage("778", newest, tmp_path)), allow_legacy=False))
+        return mf.build_writer_input(tmp_path, store, unit, budget_tokens=budget)
+
+    reports = [{**_to_ann(10 + n, f"{n}. " + "a long report " * size), "chat_id": 778} for n, size in enumerate((2_000, 900, 2_000))]
+    shared.append(chat, *reports[:2])
+    second = [_addresses(tmp_path)[21]["row_sha256"]]
+    roomy = draft(21, 5_000)
+    assert roomy.covers["rows"] == second
+    shared.append(chat, reports[2])
+    assert draft(22, mf._chars_measure(roomy.prompt) + 5).covers["rows"] == second  # less than one more address line
+
+
+def test_a_part_over_parts_reads_the_quotes_they_keep(tmp_path, monkeypatch, light):
+    from ouroboros.tools.chronicle import publish_covered_page
+
+    store, his = ChronicleStore(tmp_path), shared.msg("2026-09-03T00:10:00+00:00", "keep a path across the site", client_message_id="m9")
+    shared.world(tmp_path)
+    shared.append(tmp_path / "logs" / "chat.jsonl", his)
+    address = chat_chain.format_address(chat_chain.row_address(his))
+    page = publish_covered_page(tmp_path, store, shared.MIND, "1", "The road.", {"from": address, "to": address},
+                                quotes=[{"address": address, "text": his["text"], "speaker": "human"}])[0].record["id"]
+    for _level in range(2):
+        [unit] = mf._narrative_units(store, (page,))
+        draft = mf.build_writer_input(tmp_path, store, unit, budget_tokens=None)
+        assert his["text"] in draft.prompt
+        page = mf._publish(tmp_path, store, unit, draft, {"text": "The detour.", "quotes": []}, {}, {}).record["id"]
+
+
+@pytest.mark.parametrize("first", ["refused", "withdrawn"])
+def test_a_run_left_with_their_message_alone_does_not_stop_the_writer_before_the_next_room(tmp_path, monkeypatch, light, first):
+    """After a refused or withdrawn draft of my reply only my human's message is left of the run: nothing left, nothing to write."""
+    alpha, beta = (str(room) for room in shared.world(tmp_path).values())
+    _consciousness(monkeypatch, False)
+    store = ChronicleStore(tmp_path)
+    for room in (alpha, beta):  # what the world holds there is told
+        for entry in mi.open_room_rows(tmp_path, room):
+            _mind_page(tmp_path, room, entry[2], entry[2])
+    shared.append(tmp_path / "logs" / "chat.jsonl",
+                  shared.msg("2026-09-03T00:10:00+00:00", "I look after the gate", chat_id=int(alpha), direction="out", task_id="t9"),
+                  shared.msg("2026-09-03T00:11:00+00:00", "leave it shut", chat_id=int(alpha), client_message_id="a9"),
+                  shared.msg("2026-09-03T00:12:00+00:00", "beta is done", chat_id=int(beta), direction="out", task_id="t9"))
+    trace = _shortage("1", 0, tmp_path, steps={"F6g": 2})
+    trace[mi.VIEW_TRACE_KEY]["floor"].update(folded_rooms=[alpha, beta], newest_addressed_row=None)
+    run = _run(tmp_path, _Light("not json" if first == "refused" else ANSWER), direct=True, trace=trace)
+    assert run.unit.room_id == alpha and run.outcome == ("refused" if first == "refused" else "published")
+    if first == "withdrawn":
+        assert store.decide(run.record_id, False, shared.MIND, "not so").ok
+    llm = _Light()
+    again = _run(tmp_path, llm, direct=True, trace=trace)
+    assert (again.outcome, again.unit.room_id) == ("published", beta) and "leave it shut" not in llm.prompts[0]
