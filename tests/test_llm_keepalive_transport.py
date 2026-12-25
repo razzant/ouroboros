@@ -568,6 +568,7 @@ def test_windows_own_reading_is_the_corrected_one(monkeypatch):
     import winreg
 
     settings = {"ProxyEnable": 1, "ProxyServer": "socks=127.0.0.1:1080"}
+    monkeypatch.setattr(winreg, "OpenKey", lambda *_: types.SimpleNamespace(Close=lambda: None))
     monkeypatch.setattr(winreg, "QueryValueEx", lambda _key, name: (settings[name], 1))
     assert urllib.request.getproxies_registry()["https"] == "socks5h://127.0.0.1:1080"
 

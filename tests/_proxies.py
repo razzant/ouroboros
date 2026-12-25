@@ -48,9 +48,8 @@ def behind_a_proxy(monkeypatch, proxy=PROXY, *, forked=False, exceptions="", sch
 def windows_settings(monkeypatch, server):
     """``ProxyServer`` = ``server`` in Windows' settings, on any platform: Python's own Windows half, read from its source
     over a pretended registry, corrected as ``net_transport`` corrects it where it finds one."""
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.lower(), raising=False)
+    for name in [name for name in os.environ if name.lower().endswith("_proxy")]:  # any one hides the settings
+        monkeypatch.delenv(name)
     monkeypatch.setenv("OUROBOROS_PROXY_LOOKUP_FORBIDDEN", "0")
     registry = {"ProxyEnable": 1, "ProxyServer": server, "ProxyOverride": "<local>"}
     monkeypatch.setitem(sys.modules, "winreg", types.SimpleNamespace(
