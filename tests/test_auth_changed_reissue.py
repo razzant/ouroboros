@@ -96,7 +96,7 @@ def test_only_a_released_typed_auth_change_is_asked_again(setup, monkeypatch, ca
     if case == "unknown_dispatch":
         dispatch = "unknown"
     if case == "unreleased":
-        monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_: False)
+        monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_, **_kw: False)
     if case == "other_code":
         value["problem"] = {**AUTH, "code": "auth_unavailable"}
     gateway.results, gateway.dispatch = [value, result()], [dispatch, "response_received"]
@@ -185,7 +185,7 @@ def test_legacy_resume_reissues_only_its_unstarted_auth_operation(setup, monkeyp
     elif case == "text_only":
         value = {**unsent, "problem": {"message": "auth_changed"}}
     elif case == "unreleased":
-        monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_: False)
+        monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_, **_kw: False)
     elif case == "different_attempt":
         record_capture = ua._record_attempt_capture
 

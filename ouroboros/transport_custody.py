@@ -754,7 +754,8 @@ def changed_repeat_handover(error: BaseException, blocked: Any) -> Any:
     raise error
 
 
-def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expected_revision: int | None = None) -> bool:
+def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expected_revision: int | None = None,
+                                 expected_seq: int | None = None) -> bool:
     """Release on typed no-dispatch proof; a lost CAS is not success unless already released."""
     if not is_pre_dispatch_transport_failure(exc):
         return False
@@ -766,6 +767,7 @@ def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expect
             "released",
             _allow_dispatched_release=True,
             _expected_revision=expected_revision,
+            _expected_seq=expected_seq,
             reason=f"before_dispatch_failed:{type(exc).__name__}",
         )
     except Exception:

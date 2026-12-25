@@ -900,7 +900,7 @@ def test_unresolved_dual_continuation_refusal_preserves_the_slot(setup, turn_eng
     failure = result(outcome="failed" if dispatch == "not_started" else "unknown",
                      problem={"code": "invalid_continuation", "message": "refused"})
     gateway.results, gateway.dispatch = [failure], [dispatch]
-    monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_: False)
+    monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_, **_kw: False)
     slot = transport.ModelTurnState(deepcopy(EARLIER))
     messages = [result()["message"]]
     original = deepcopy(messages)
@@ -1286,7 +1286,7 @@ def test_unreleased_attempt_cannot_authorize_continuation_repair(setup, monkeypa
     changed = {**ROUTE, "credentialProfileId": "account-b"}
     gateway.results = [result(outcome="failed", route=changed, problem={"code": "invalid_continuation", "message": "different account"})]
     gateway.dispatch = ["not_started"]
-    monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_: False)
+    monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_, **_kw: False)
     with pytest.raises(transport.ClaudexorModelNotDispatched) as raised:
         client.chat([result()["message"]], MODEL)
     assert raised.value.physical_attempt_capture.state == "unresolved"

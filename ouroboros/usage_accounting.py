@@ -28,7 +28,8 @@ from ouroboros._usage_response import (
 )
 from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
 from ouroboros.transport_custody import (
-    ProcessingNotStarted, YieldedToOwnerTurn, release_pre_dispatch_attempt, report_attempt_end, single_send_claim)
+    ProcessingNotStarted, YieldedToOwnerTurn, is_pre_dispatch_transport_failure, release_pre_dispatch_attempt,
+    report_attempt_end, single_send_claim)
 from ouroboros.usage_ledger import (  # noqa: F401 — re-exported substrate
     HTTP_REFUSED, QUARANTINE_REL, BillingAuthorityUnavailable, ControlAuthorityUnavailable, UsageAccountingError,
     UsageLedgerCorrupt, UsageLockUnavailable, _drive_root, _number,
@@ -1277,8 +1278,10 @@ def _return_physical_claim(attempt_id: str) -> None:
 
 
 def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseException,
-                                request: Optional[AttemptRequest] = None) -> str:
-    """Route a raised provider send to its honest terminal ledger state."""
+                                request: Optional[AttemptRequest] = None, *, dispatch_seq: Optional[int] = None) -> str:
+    """Route a raised provider send to its honest terminal ledger state. ``dispatch_seq``: the row a live sender
+    dispatched, the only one its proof that nothing was sent may close; a late sender's (owner Pause) names none, so
+    its proof still corrects an uncertain row."""
     if getattr(exc, "receiver_abandoned", False):  # owner Pause: the sender settles it late; still dispatched
         return "dispatched"
     if isinstance(exc, YieldedToOwnerTurn):  # cut by the host for a turn the owner awaits: known end, request goes again
@@ -1292,9 +1295,14 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         from ouroboros.video_order_receipts import settle_raised_create
 
         return settle_raised_create(reservation, exc, _transition, _settlement_fields, _return_physical_claim)
+    if dispatch_seq is not None and is_pre_dispatch_transport_failure(exc):
+        with contextlib.suppress(UsageLockUnavailable), usage_store.read(reservation.drive_root) as view:
+            row = view.attempt(reservation.attempt_id)  # a busy store ends nothing: the release compares too
+            if row["seq"] != dispatch_seq:  # another writer closed it meanwhile: its state, money and evidence stand
+                return row["state"]
     payload = _retain_physical_failure(reservation, exc=exc, request=request)
     tier_conflict = getattr(exc, "processing_refusal_conflict", False)
-    if release_pre_dispatch_attempt(reservation, exc):
+    if release_pre_dispatch_attempt(reservation, exc, expected_seq=dispatch_seq):
         _return_physical_claim(reservation.attempt_id)
         return "released"
     from ouroboros.route_health import observe_attempt_outcome
@@ -1445,8 +1453,9 @@ def execute_physical_attempt(
         prepared_capture = _record_attempt_capture(reservation, request, "reserved", candidate_manifest_ref=manifest_ref)
         if (claim := single_send_claim()) is not None:
             claim(reservation)
-        request = with_dispatch_stamp(request, mark_dispatched(reservation, candidate_manifest_ref=manifest_ref,
-                                                               local_answer_owner_pid=os.getpid(), task_receiver=task_receiver))
+        dispatch_stamp = mark_dispatched(reservation, candidate_manifest_ref=manifest_ref,
+                                         local_answer_owner_pid=os.getpid(), task_receiver=task_receiver)
+        request = with_dispatch_stamp(request, dispatch_stamp)
         dispatch_capture = replace(prepared_capture, state="dispatched", physical_context=request.physical_context)
         _LAST_PHYSICAL_ATTEMPT.set(dispatch_capture)
     except BaseException as exc:
@@ -1463,7 +1472,7 @@ def execute_physical_attempt(
     except BaseException as exc:
         terminal_state = "dispatched"
         try:
-            terminal_state = _terminalize_failed_attempt(reservation, exc, request)
+            terminal_state = _terminalize_failed_attempt(reservation, exc, request, dispatch_seq=dispatch_stamp[0])
         except Exception:
             log.exception("Failed to mark provider attempt unresolved: %s", reservation.attempt_id)
         _record_attempt_capture(
