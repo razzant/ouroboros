@@ -9,7 +9,7 @@ import { syncResultFilesItem } from './result_files.js';
 import { syncReviewGateItem } from './review_gate_card.js';
 import { boundActivityPreview, cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, readCandidateRemainder, renderLiveCardMeta,
     TERMINAL_SUBAGENT_EVENTS, TERMINAL_TASK_STATUSES } from './chat_activity.js';
-import { anchorCard, referencesTaskOnly } from './chat_row_placement.js';
+import { anchorCard, placedAttempt, referencesTaskOnly } from './chat_row_placement.js';
 import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
 import { awaitsNamedWait, noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
 import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskFellShort, taskTerminalPhase } from './log_events.js';
@@ -267,17 +267,21 @@ function noteChildFailure(record, evt, summary) {
     }
 }
 
-/** Whether the child's own answer on its card stands for this attempt: one that names no other does. */
-const answeredBy = (record, attempt) => Boolean(record.answerRow) && (attemptOf(record.answerRow) ?? attempt) === attempt;
+/** Whether the child's own answer on its card stands for this attempt: one that names no other, nor was placed under it. */
+const answeredBy = (record, attempt) => {
+    const answer = record.answerRow, placed = placedAttempt(answer);
+    return Boolean(answer) && ((placed == null ? attemptOf(answer) : attemptOf(answer, true) ?? placed) ?? attempt) === attempt;
+};
 const reportedBy = (record, attempt) => record.childReport === attempt || answeredBy(record, attempt);
 
-/** An older frame of the attempt whose wordless ending stands: its report or error is what the card's line was missing.
- *  Answers whether the line now says it. */
+/** The ending that stands says no more than that no cause was recorded: an older frame or a read of the same attempt lends
+ *  the card's line the report or the error it brings. Answers whether the line now says it. */
 function lendEarlierWords(record, { report, childFailure: failure, phase, activityPreview, activityLead }, attempt) {
-    const held = record.childFailure?.attempt === attempt ? record.childFailure : null;
-    if (!report || held?.priority || reportedBy(record, attempt) || record.phaseEl?.dataset.phase !== phase) return false;
-    if (report.result || report.trace) record.childReport = attempt;
-    if (failure) record.childFailure = { attempt, priority: failure.priority, source: failure.source };
+    const selected = selectedChildAttempt(record), held = record.childFailure;
+    if (!report || (attempt ?? -1) !== selected || held?.attempt !== selected || held.priority !== 0
+            || reportedBy(record, selected) || record.phaseEl?.dataset.phase !== phase) return false;
+    if (report.result || report.trace) record.childReport = selected;
+    if (failure?.priority) record.childFailure = { attempt: selected, priority: failure.priority, source: failure.source };
     Object.assign(record, { collapsedActivity: boundActivityPreview(activityPreview || ''), collapsedActivityLead: activityLead || '' });
     return true;
 }
@@ -327,7 +331,7 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
         if (slot.lentCause) summary = summarizeSubagentCardFrame(evt, childId, { ...facts, ...slot.lentCause }, rawTs);
         Object.assign(summary, slot, slot.childCauseTs && { report: undefined, fullOutput: '', truncated: false });
         if (slot.timelineOnly) {
-            if (current) summary.lent = lendEarlierWords(record, summary, attempt);
+            summary.lent = lendEarlierWords(record, summary, attempt);
             return Boolean(summary.report && queueTaskLiveUpdate(summary, childId, rawTs));
         }
         if (summary.terminal) subagentTerminalChildren.add(childId);

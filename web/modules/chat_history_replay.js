@@ -395,10 +395,12 @@ export function timelineReadFields(summary, previous = {}) {
     const stated = summary.childCause, before = previous.childCause;
     const cause = stated ? mergeChildCause(stated, before) : stated;
     const output = stated && before && !summary.fullOutput ? previous : summary;
-    const { report, finalKey } = output, held = previous.report;
-    // The very row the line stands for: told again it may leave its attempt out, and it is still where that row was read.
+    const { report } = output, held = previous.report;
+    // The very row the line stands for: told again it may leave its attempt or its delivery out, and it is still where that
+    // row was read.
     const sameRow = Boolean(summary.replyAddress) && summary.replyAddress === previous.replyAddress;
     const same = sameReport(report, held) || sameRow && Boolean(report && held) && report.attempt == null && sameReport({ ...report, attempt: held.attempt }, held);
+    const finalKey = output.finalKey || (same && sameRow ? previous.finalKey : undefined);
     const read = {
         fullRef: summary.fullRef || previous.fullRef || '',
         fullField: summary.fullField || previous.fullField,

@@ -1828,6 +1828,32 @@ for (const saved of [false, true]) test(`a failed child's own words stay its ans
     } finally { fx.close(); }
 });
 
+test('an echo of the saved answer that names neither its attempt nor its delivery brings back no second copy', async () => {
+    for (const saved of [false, true]) {
+        const fx = await reportCard([answerRow(), noticeRow()], {saved});
+        try {
+            await fx.open();
+            const answer = fx.replyTo(answerRow());
+            fx.say(answerRow({task_attempt: undefined, delivery_id: undefined}));
+            assert.deepEqual(fx.saying(REPORT), [answer], `saved ${saved}: the report is still said once, with its Reply`);
+            assert.doesNotMatch(fx.host().textContent, /Show full/);
+        } finally { fx.close(); }
+    }
+});
+
+test('a report that only the saved task holds takes the place of "no cause was recorded"', async () => {
+    const fx = await reportCard([]);
+    try {
+        const outcome_axes = {lifecycle: {status: 'failed'}};
+        fx.log({type: 'task_done', task_id: 'child', status: 'failed', task_attempt: 1, ts: '2026-12-22T10:01:00Z', outcome_axes});
+        assert.match(fx.header()[1], /no cause was recorded/);
+        fx.details.child = {task_id: 'child', task_attempt: 1, status: 'failed', result: REPORT, outcome_axes, updated_at: '2026-12-22T10:02:00Z'};
+        await fx.hydrate();
+        assert.equal(fx.header()[1], REPORT);
+        assert.deepEqual(fx.chip('child')[0], '1');
+    } finally { fx.close(); }
+});
+
 for (const cut of ['trace_summary_truncated', 'error_truncated']) for (const saved of [false, true]) {
     test(`Show full of a notice beside its answer reads the rest and repeats no report: ${cut} (${saved ? 'history' : 'live'})`, async () => {
         const fx = await reportCard([answerRow(), noticeRow({...failure, [cut]: true})], {saved, details: {child: 'missing'}});

@@ -261,6 +261,9 @@ export function bindLiveChildAnswer(record, evt, attemptOf, previousAttempt) {
     record.answerRow = { ...row, [reportPlacement]: attempt };
 }
 
+/** The attempt an answer was placed under, where its row names none (`takeChildAnswer`, `bindLiveChildAnswer`). */
+export const placedAttempt = answer => answer?.[reportPlacement];
+
 const savedWordLine = (record, id) => id && record.items.find(item => item.historyId === id);
 const compatibleAttempt = (a, b) => a == null || b == null || a === b;
 // With no exact saved match, use the address or live occurrence. Neither equates two different saved ids or attempts.

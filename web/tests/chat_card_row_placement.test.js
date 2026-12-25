@@ -1037,8 +1037,14 @@ const readerReport = (n, offset) => ({ chat_id: 1, role: 'assistant', is_progres
     history_position: { source: 'chat', offset } });
 
 // A child card's lines without its lifecycle line: each line of its words by its row, and its answer by the row it shows.
-const wordLines = (card, id) => timelineLines(card).filter((line) => !String(line.dataset.liveLineKey).startsWith(`terminal-subagent-lifecycle-${id}-`))
-    .map((line) => (line.dataset.sourceHistoryId ? `answer ${line.dataset.sourceHistoryId}` : line.dataset.liveLineKey));
+// Each attempt ends on one line at most (#6276).
+const endingOf = (key, id) => String(key).match(new RegExp(`^terminal-subagent-lifecycle-${id}-([^-]+)-`))?.[1];
+const wordLines = (card, id) => {
+    const lines = timelineLines(card), endings = lines.map((line) => endingOf(line.dataset.liveLineKey, id)).filter(Boolean);
+    assert.equal(new Set(endings).size, endings.length, `one ending line per attempt (${endings})`);
+    return lines.filter((line) => !endingOf(line.dataset.liveLineKey, id))
+        .map((line) => (line.dataset.sourceHistoryId ? `answer ${line.dataset.sourceHistoryId}` : line.dataset.liveLineKey));
+};
 
 test('a settled child\'s report below the floor is its own card, never a bubble; its parent on an older page nests it (#4549)', async () => {
     const digest = { chat_id: 1, role: 'assistant', is_progress: false, system_type: '', markdown: false, text: 'ROOT_DIGEST',
@@ -1600,7 +1606,7 @@ test('unmarked final words stay the answer beside a numbered terminal notice or 
     }
 });
 
-test('an end that names no attempt changes nothing on a card its numbered attempt has closed (#4549, #6276)', async () => {
+test('an end that names no attempt leaves the phase and the report of a card its numbered attempt has closed (#4549, #6276)', async () => {
     await kidRoom(() => ({ messages: [kidRow(20, 'KID_REPORT_SAME_ATTEMPT', { ...ENDED, task_attempt: 1 })] }), async (room) => {
         await room.refresh();
         assert.equal(room.phase(), 'done');
@@ -1650,6 +1656,36 @@ test('that no cause was recorded is said last: of an attempt that left neither a
         room.live(frame(30, { ...words.report[0], task_attempt: 1 }));
         room.log({ type: 'task_done', task_id: 'kid', status: 'failed', ts: AT(50), task_attempt: 2, outcome_axes: { lifecycle: { status: 'failed' } } });
         assert.equal(collapsedOf(room), UNRECORDED);
+    });
+});
+
+test('a stop keeps its own words when an older notice of its attempt brings a partial report or an error', async () => {
+    const note = kidRow(10, 'Reading the second source.', { is_progress: true, narration: true, task_attempt: 1 });
+    const notice = (event, extra) => kidRow(30, 'Subagent reader', { role: 'system', is_progress: true, system_type: 'subagent_terminal_notice',
+        subagent_event: event, status: event, task_attempt: 1, ...extra });
+    for (const late of [notice('cancelled', { result: 'Half of the first source.' }), notice('failed', { error: 'The socket closed.' }),
+        notice('cancelled', { trace_summary: 'Opened one source.' })]) await kidRoom(() => ({ messages: [note] }), async (room) => {
+        await room.refresh();
+        room.log({ type: 'task_done', task_id: 'kid', status: 'cancelled', ts: AT(40), task_attempt: 1, cancel_origin: { source: 'http_single' },
+            outcome_axes: { lifecycle: { status: 'cancelled' } } });
+        const stopped = collapsedOf(room);
+        assert.match(stopped, /^Stopped from the app/);
+        room.live(late);
+        assert.equal(collapsedOf(room), stopped, JSON.stringify(late.result || late.error || late.trace_summary));
+    });
+});
+
+test('the first attempt\'s report never speaks for the second, whose own late report does', async () => {
+    const notice = (offset, attempt, extra = {}) => kidRow(offset, 'Subagent reader', { role: 'system', is_progress: true,
+        system_type: 'subagent_terminal_notice', subagent_event: 'failed', status: 'failed', task_attempt: attempt, ...extra });
+    // The saved final names no attempt; its page's notice places it under the first.
+    await kidRoom(() => ({ messages: [kidRow(20, 'KID_FIRST_REPORT'), { ...NOTICE, task_attempt: 1 }] }), async (room) => {
+        await room.refresh();
+        assert.equal(collapsedOf(room), 'KID_FIRST_REPORT');
+        room.live(notice(50, 2));
+        assert.match(collapsedOf(room), /no cause was recorded/, 'the second ended without a word');
+        room.live(notice(45, 2, { result: 'The second attempt read one source.' }));
+        assert.equal(collapsedOf(room), 'The second attempt read one source.');
     });
 });
 
@@ -1977,7 +2013,7 @@ test('a saved #4549 report keeps its placement across a wordless retry, live ech
     };
     // Each attempt's ending is a line of its own (#6276): a saved one is known by its key, a live one is named by the caller.
     const lines = (room, ...liveEndings) => mountedRows(room)
-        .filter(({ key }) => !key.startsWith('terminal-subagent-lifecycle-kid-') && !liveEndings.includes(key))
+        .filter(({ key }) => !endingOf(key, 'kid') && !liveEndings.includes(key))
         .map(({ key, html }) => {
             const opening = html.split('>', 1)[0];
             assert.ok(opening, `renderer output for mounted line ${key}`);
