@@ -297,8 +297,8 @@ colours. Keeping the choice through a desktop quit needs an app (launcher) from
 7.2.0, whose WebView storage persists; in-app updates replace the core, never that
 app, so Settings → Appearance names an older app by its version and says its choices
 reset at restart. Only a full quit and relaunch proves survival, never a server
-restart. Mechanism and deployment limits: ARCHITECTURE §3 “Theme, frames and
-alerts”.
+restart. Mechanism: ARCHITECTURE §3 “Theme, frames and alerts”; the desktop
+window and a restart of the app: §3 “Navigation and shared UI contracts”.
 
 ---
 
