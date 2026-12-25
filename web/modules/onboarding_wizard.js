@@ -365,9 +365,6 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         return Boolean(validateCurrentStep());
     }
 
-    // The setup's error line (`state.error`) after a failed preview: the server's words as they came, else the page's own.
-    const previewSaid = (otherwise) => (agentsStep?.previewError ? { raw: agentsStep.previewError } : otherwise);
-
     // The limits step's line: what the last answered preview of this draft could not count; none while a preview failed.
     const gapsShown = () => (agentsStep?.previewError ? '' : spendGapsWords(state.spendGaps, state.partlyCounted));
 
@@ -884,7 +881,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const ready = await agentsStep.refreshSubagentsPreview({ force: true });
         if (state.currentStep !== originStep) return;
         if (!ready) {
-            state.error = previewSaid('Setup suggestions could not be prepared. Try again or choose your models manually.');
+            state.error = agentsStep.previewSaid || 'Setup suggestions could not be prepared. Try again or choose your models manually.';
             syncCurrentStepActionState(); return;
         }
         state.quickStarted = true;
@@ -1021,7 +1018,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         }
 
     function refreshSummary() {
-        if (state.error === waitingForPreview && !agentsStep?.previewPending) state.error = previewSaid('');
+        if (state.error === waitingForPreview && !agentsStep?.previewPending) state.error = agentsStep?.previewSaid || '';
         summary.refresh(root);
         syncCurrentStepActionState();
     }
@@ -1472,7 +1469,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const ready = await agentsStep?.setSkipPresets(true, { replaceReviewers: true });
         if (disposed) return;
         Object.assign(state, { preparingRecovery: false, recoveryPrepared: Boolean(ready) });
-        state.error = ready ? '' : previewSaid('Reviewer assignments could not be prepared. Retry before saving.');
+        state.error = ready ? '' : agentsStep?.previewSaid || 'Reviewer assignments could not be prepared. Retry before saving.';
         if (ready) state.recoveryMain = mainBinding();
         else { // a failed recovery must not latch the wizard (no reload in the desktop setup window): keep Finish and the Skip agent defaults retry
             state.skipSubscriptionPresets = false;
@@ -1488,11 +1485,10 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const budgetError = validateBudgetStep();
         agentsStep?.noteSaveAttempt?.();
         const needsPreview = agentsStep && !agentsStep.generatedPreviewReady;
-        const previewError = needsPreview
-            ? fmt(`Available subagents could not be refreshed from your latest setup choices${agentsStep.previewError ? ': {error}' : '.'}`, { error: agentsStep.previewError }) : '';
         state.error = (state.skipSubscriptionPresets && !state.recoveryPrepared ? 'Press Skip agent defaults to prepare the reviewer assignments before saving.' : '')
             || providersError || modelsError || budgetError
-            || (needsPreview && agentsStep.previewPending ? waitingForPreview : agentsStep?.validateSubagents?.()?.[0] || previewError);
+            || (needsPreview && agentsStep.previewPending ? waitingForPreview : agentsStep?.validateSubagents?.()?.[0]) || (needsPreview
+                ? fmt(`Available subagents could not be refreshed from your latest setup choices${agentsStep.previewError ? ': {error}' : '.'}`, { error: agentsStep.previewError }) : '');
         if (state.error) return syncCurrentStepActionState();
         state.saving = true;
         state.error = '';
@@ -1519,7 +1515,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const ready = await agentsStep?.reloadSavedAgents();
         if (disposed) return;
         Object.assign(state, { assignmentsMoved: !ready, recoveryPrepared: false, recoveryMain: '',
-            error: ready ? 'Saved agents reloaded. Check them under Models → Available subagents, then start.' : previewSaid('') });
+            error: ready ? 'Saved agents reloaded. Check them under Models → Available subagents, then start.' : agentsStep?.previewSaid || '' });
         render();
     }
 

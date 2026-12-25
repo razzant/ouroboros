@@ -984,6 +984,7 @@ export function createAgentsStep({
         },
         get previewPending() { return state.previewPending; },
         get previewError() { return state.previewFailure?.detail || ''; },
+        get previewSaid() { return this.previewError && { raw: this.previewError }; },  // for a line that shows it as it came
         get previewFailure() { return state.previewFailure; },
         validateSubagents() { return subagents.validate(); },
         // Finish is the wizard's commit: the roster then shows its own errors
