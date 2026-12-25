@@ -11,6 +11,7 @@ imports a writer.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import Counter
 from pathlib import Path
@@ -19,7 +20,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.chronicle_quotes import QuoteResolver, QuoteSource
-from ouroboros.chronicle_store import ChronicleStore, PublishResult, source_time_span, verify_quotes
+from ouroboros.chronicle_store import ChronicleStore, ChronicleWriteUnconfirmed, PublishResult, source_time_span, verify_quotes
 from ouroboros.chronicle_task_coverage import task_rows
 from ouroboros.dialogue_provenance import quote_parts, row_author
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
@@ -327,6 +328,30 @@ def host_stamp(root: Any, task_ids: Iterable[Any], *, rows: Iterable[Any] = ()) 
     from ouroboros.terminal_projection import stamp_facts  # D15->D17 is lazy-only
 
     return {"tasks": list(stamp_facts(root, task_ids, rows=rows).values()), "computed_at": utc_now_iso()}
+
+
+def _source_bytes(ctx: Any, root: Path, ref: Any) -> Tuple[bytes, str]:
+    """A retained source's exact bytes and its header facts; a chat row's address reads the context recorded
+    with that row (``chat_chain.recorded_context``), its provider thread whole. Reads and quote checks
+    share source admission; a reference grants no rights."""
+    from ouroboros.tools.recent_tasks import read_scoped_actor_source  # D15->D05 is lazy-only
+
+    if not isinstance(ref, dict):
+        raise ValueError("source_ref is a retained source reference object")
+    if ref.get("kind") == "chat_row":
+        address, raw = chat_chain.recorded_context(root, ref)
+        return raw, (f"[source {chat_chain.format_address(address)}; recorded with this chat row; {len(raw)} bytes; "
+                     f"sha256 {hashlib.sha256(raw).hexdigest()[:12]}]")
+    raw = read_scoped_actor_source(ctx, root, ref)
+    location = f"; location {ref['location']}" if ref.get("location") else ""
+    return raw, (f"[source {ref.get('path')}; task {ref.get('task_id')}; {len(raw)} bytes; "
+                 f"sha256 {str(ref.get('sha256') or '')[:12]}{location}]")
+
+
+def _unconfirmed_write(ctx: Any, operation: str, exc: ChronicleWriteUnconfirmed, **fields: Any) -> str:
+    return _reply(ctx, {"ok": False, "operation": operation, "reason": "write_unconfirmed", "detail": str(exc),
+                        "record_ids": exc.record_ids, **fields}, code="TOOL_REPORTED_FAILURE",
+                  meta={"operation_outcome": "unknown"})
 
 
 def _quote_resolver(root: Path, lineage: Dict[str, Any],
