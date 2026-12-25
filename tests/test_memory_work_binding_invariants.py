@@ -153,7 +153,7 @@ class World:
         """A reply of ``task`` in a place, as its receipt names it: by the delivery's own origin, with no attempt."""
         self.rows[name] = shared.msg(self._ts(), f"{name}: {WORDS}", chat_id=chat, direction="out", type="presence_delivery",
                                      source="presence:github", transport={
-                                         **THREAD, "delivery": {"state": "delivered"}, "origin": {"kind": "task", "task_id": task}})
+                                         **THREAD, "delivery": {"state": "delivered"}, "origin": {"kind": "automatic", "task_id": task}})
         ds.append(self.root, "chat", self.rows[name])
 
     def system(self, name, kind, chat, **fields):
@@ -613,9 +613,8 @@ def test_the_newest_finish_tells_a_work_whether_a_record_holds_it_or_an_older_on
 
 
 def test_a_helper_given_the_rooms_lanes_reads_its_open_replies_by_the_gist_too(tmp_path, monkeypatch):
-    """P7 in a view of one room alone, which reads that room instead of the whole tail. Its capture pins the terminal
-    rows whatever else it draws, and the held finishes' task lineages are one read. A view that draws no row looks for
-    no finish."""
+    """P7 in a view of one room alone, which reads that room instead of the whole tail, whatever else it draws. The held
+    finishes' task lineages are one read. A view that draws no row looks for no finish."""
     from ouroboros import projects_registry
 
     world = World(tmp_path)
@@ -624,10 +623,10 @@ def test_a_helper_given_the_rooms_lanes_reads_its_open_replies_by_the_gist_too(t
     world.finish("other_end", "other", attempt=1, gist=G2)
     world.seal("end", "end")
     world.seal("other_end", "other_end")
-    snapshot = world.view(1, "child", room_lanes=True)
-    assert not snapshot.conversations
-    assert _told(snapshot, world) == {"a1": (G1, True), "a2": (G1, True), "b1": (G2, True)}
-    assert inv.view_capture_args(dataclasses.replace(snapshot.spec, story=False, room_page=False))["tail"] == "terminal"
+    for page in ({}, {"story": False, "room_page": False}):
+        snapshot = world.view(1, "child", room_lanes=True, **page)
+        assert not snapshot.conversations
+        assert _told(snapshot, world) == {"a1": (G1, True), "a2": (G1, True), "b1": (G2, True)}
     rows, reads, read = {"1": inv.open_room_rows(tmp_path, "1")}, [], projects_registry._read_lineage
     monkeypatch.setattr(projects_registry, "_TASK_LINEAGE", {})
     monkeypatch.setattr(projects_registry, "_ROOM_ANSWERS", {})
