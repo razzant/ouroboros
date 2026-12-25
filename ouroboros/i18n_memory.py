@@ -806,12 +806,10 @@ def looks_volatile(text: object) -> bool:
     """Shape, not meaning: strings that can never translate (ids, paths, timestamps,
     bare numbers) are refused before the queue so they cannot buy a model call."""
     value = str(text or "").strip()
-    if not value or len(value) > MAX_KEY_CHARS:
+    if not value or len(value) > MAX_KEY_CHARS or _VOLATILE_RE.search(value):
         return True
-    if _VOLATILE_RE.search(value):
-        return True
-    letters = sum(1 for ch in value if ch.isalpha())
-    return letters < 2
+    words = _BRACE_RE.sub("", value)  # as looksVolatile in i18n_keys.js: a slot's name is no word, and English has a Latin letter
+    return not re.search("[A-Za-z]", words) or sum(ch.isalpha() for ch in words) < (2 if words == value else 1)
 
 
 def _subject(key: str, row: Dict[str, Any]) -> str:
