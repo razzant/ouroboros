@@ -111,7 +111,7 @@ def reservation_race(tmp_path, monkeypatch, request):
     return held, acquisitions, request.param
 
 
-@pytest.mark.parametrize(("provider_fails", "asynchronous"), [(False, False), (True, True)])
+@pytest.mark.parametrize(("provider_fails", "asynchronous"), [(False, False), (True, False), (True, True)])
 def test_reservation_race_keeps_one_physical_send(tmp_path, monkeypatch, reservation_race, asynchronous, provider_fails):
     held, _, revoke_on = reservation_race
     waits, prepared, sent = [], [], []

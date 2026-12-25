@@ -16,6 +16,7 @@ from ouroboros.presence_bindings import conversation_key
 from ouroboros.presence_runner import PresenceTurnEvent, _build_task, capture_presence_event
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.tool_context import ToolContext
+from ouroboros.utils import utc_now_iso
 
 MINE = {"platform_actor_id": "11", "display_name": "Alex"}  # the account ``place`` confirms as my human's
 KATE = {"platform_actor_id": "77", "display_name": "Kate"}
@@ -66,15 +67,23 @@ def place(root, *, owner="11", label="Admin", provider="telegram", conversation=
     return made
 
 
-def place_turn(desk, actor, *, sid="e-1", provider="telegram", conversation="-100", title="Admin chat", connector="bridge"):
-    """The turn one captured event of a connected place opens (``capture_presence_event``, ``_build_task``)."""
+def heard(root, actor, *, sid="e-1", provider="telegram", account="bot-1", conversation="-100", title="Admin chat", connector="bridge",
+          text="hello", files=(), **message):
+    """One event of a connected place as its room keeps it (``capture_presence_event``): ``(admission, event)``."""
     from ouroboros.presence_admission import admit_presence_turn
 
-    event = PresenceTurnEvent(sid, provider, "bot-1", conversation, "", conversation_key(provider, "bot-1", conversation, ""), actor,
-                              {"title": title, "chat_type": "supergroup"}, {"message_id": sid}, "hello", facts=("mention",))
-    admission = admit_presence_turn(drive_root=desk.root, authenticated_transport_skill=connector, provider=provider, account_id="bot-1",
+    event = PresenceTurnEvent(sid, provider, account, conversation, "", conversation_key(provider, account, conversation, ""), actor,
+                              {"title": title, "chat_type": "supergroup"}, {"message_id": sid, "sent_at": utc_now_iso(), **message}, text,
+                              facts=("mention",))
+    admission = admit_presence_turn(drive_root=root, authenticated_transport_skill=connector, provider=provider, account_id=account,
                                     conversation_id=conversation)
-    capture_presence_event(admission, event, drive_root=desk.root)  # the room hears it first, as the door does
+    capture_presence_event(admission, event, drive_root=root, staged_files=files)
+    return admission, event
+
+
+def place_turn(desk, actor, **said):
+    """The turn one captured event (``heard``) of a connected place opens (``_build_task``)."""
+    admission, event = heard(desk.root, actor, **said)  # the room hears it first, as the door does
     allowed = replace(admission, allowance={"status": "available", "remaining_usd": 2})
     return begin(desk, _build_task(allowed, event, drive_root=desk.root, staged_files=()))
 

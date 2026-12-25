@@ -56,40 +56,41 @@ def _exception(error):
     return rejected
 
 
-@pytest.mark.parametrize(("requested", "error", "applied", "body_error", "asynchronous"), [
-    pytest.param("ultra", _error(), "max", True, True, id='downward-True-True'),
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("requested", "error", "applied", "body_error"), [
+    pytest.param("ultra", _error(), "max", True, id='downward'),
     pytest.param("none", _error(
         "Reasoning is mandatory and cannot be disabled", param="reasoning.effort",
-        enum=["high", "medium"]), "medium", True, True, id='mandatory-structured-True-True'),
+        enum=["high", "medium"]), "medium", True, id='mandatory-structured'),
     pytest.param("none", _error(
-        'reasoning.effort is mandatory: supported values are "high", "medium"'), "medium", False, False, id='mandatory-text-False-False'),
+        'reasoning.effort is mandatory: supported values are "high", "medium"'), "medium", False, id='mandatory-text'),
     pytest.param("low", _error(
-        "Invalid option", param="reasoning.effort", allowed_values=["high", "medium"]), "medium", True, True, id='all-higher-structured-True-True'),
-    pytest.param("low", _error('reasoning.effort: expected one of "high"|"medium"'), "medium", False, False, id='all-higher-text-False-False'),
+        "Invalid option", param="reasoning.effort", allowed_values=["high", "medium"]), "medium", True, id='all-higher-structured'),
+    pytest.param("low", _error('reasoning.effort: expected one of "high"|"medium"'), "medium", False, id='all-higher-text'),
     pytest.param("medium", _error(
-        "Invalid option", param="reasoning.effort", allowed_values=["minimal", "ultra"]), "minimal", True, True, id='advertised-minimal-below-True-True'),
+        "Invalid option", param="reasoning.effort", allowed_values=["minimal", "ultra"]), "minimal", True, id='advertised-minimal-below'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. "
-                                 "Supported values are: 'low', 'medium', or 'high'."), "high", False, False, id='serial-or-conjunction-False-False'),
+                                 "Supported values are: 'low', 'medium', or 'high'."), "high", False, id='serial-or-conjunction'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. "
-                                 "Supported values are: 'low', 'medium', and 'high'."), "high", True, True, id='serial-and-conjunction-True-True'),
+                                 "Supported values are: 'low', 'medium', and 'high'."), "high", True, id='serial-and-conjunction'),
     pytest.param("ultra", _error("reasoning.effort: Input should be 'low', 'medium' or 'high' "
-                                 "and xhigh requires a pro plan"), "high", False, False, id='conjunction-stops-at-prose-False-False'),
+                                 "and xhigh requires a pro plan"), "high", False, id='conjunction-stops-at-prose'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. Supported values are "
-                                 "low, medium, or high and xhigh requires a pro plan"), "high", True, True, id='bare-second-conjunction-is-prose-True-True'),
+                                 "low, medium, or high and xhigh requires a pro plan"), "high", True, id='bare-second-conjunction-is-prose'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. Supported values are "
-                                 "'low', 'medium', or 'high' and 'xhigh' is not supported"), "high", False, False, id='quoted-second-conjunction-is-prose-False-False'),
+                                 "'low', 'medium', or 'high' and 'xhigh' is not supported"), "high", False, id='quoted-second-conjunction-is-prose'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. Supported values are "
-                                 "low, medium, high and xhigh is not supported"), "high", True, True, id='first-conjunction-negative-prose-True-True'),
+                                 "low, medium, high and xhigh is not supported"), "high", True, id='first-conjunction-negative-prose'),
     pytest.param("xhigh", _error("reasoning.effort value 'xhigh' is not supported. Supported values are "
-                                 "low, medium, high and xhigh is not supported"), "high", False, False, id='negative-prose-does-not-suppress-retry-False-False'),
+                                 "low, medium, high and xhigh is not supported"), "high", False, id='negative-prose-does-not-suppress-retry'),
     pytest.param("xhigh", _error("reasoning.effort value 'xhigh' is not supported. Supported values are "
-                                 "low, medium, high and xhigh is unsupported"), "high", True, True, id='copula-negative-prose-does-not-suppress-retry-True-True'),
+                                 "low, medium, high and xhigh is unsupported"), "high", True, id='copula-negative-prose-does-not-suppress-retry'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. Supported values are "
-                                 "low, medium, high, xhigh requires a pro plan"), "high", False, False, id='bare-comma-negative-prose-False-False'),
+                                 "low, medium, high, xhigh requires a pro plan"), "high", False, id='bare-comma-negative-prose'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. Supported values are "
-                                 "low or medium or high"), "high", False, False, id='chained-conjunctions-False-False'),
+                                 "low or medium or high"), "high", False, id='chained-conjunctions'),
     pytest.param("xhigh", _error("reasoning.effort value 'xhigh' is not supported. Supported values are "
-                                 "low, medium, or high and xhigh requires a pro plan"), "high", True, True, id='prose-tier-does-not-suppress-resend-True-True'),
+                                 "low, medium, or high and xhigh requires a pro plan"), "high", True, id='prose-tier-does-not-suppress-resend'),
 ])
 def test_enum_without_scalar_echo_reaches_driver_and_learns_only_after_success(
     evidence_root, tmp_path, asynchronous, body_error, requested, error, applied,
@@ -421,7 +422,8 @@ def test_logical_input_binding_survives_preparation_but_rejects_changed_input(ev
         assert payload_effort(retry) == "max"
 
 
-@pytest.mark.parametrize(("nano", "body_error", "asynchronous"), [(False, False, False), (True, True, True)])
+@pytest.mark.parametrize(("nano", "body_error", "asynchronous"), [
+    (False, False, False), (True, True, False), (True, True, True)])
 def test_real_driver_recovery_binds_timeout_capsule_and_clock(evidence_root, tmp_path, asynchronous, body_error, nano):
     from ouroboros.send_clock import MainSendClock, SendClockPolicy
 
@@ -739,7 +741,8 @@ def test_learned_drop_applicability_preserves_other_actions(evidence_root, carri
             assert "temperature" not in sent and "top_p" not in sent
 
 
-@pytest.mark.parametrize(("carrier", "body_error", "asynchronous"), [("nested", False, False), ("top", True, True)])
+@pytest.mark.parametrize(("carrier", "body_error", "asynchronous"), [
+    ("nested", False, False), ("top", True, False), ("top", True, True)])
 def test_chat_driver_recovers_after_inapplicable_learned_drop(
     evidence_root, tmp_path, asynchronous, body_error, carrier,
 ):

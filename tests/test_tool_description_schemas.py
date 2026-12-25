@@ -39,9 +39,9 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
     assert "answer" in lead and "answer_sha256" in lead and "summary" in lead
     assert "\n\n" + expected + "\n\n" in schema["function"]["description"]
     field = schema["function"]["parameters"]["properties"]["summary"]
-    assert field["description"].startswith("The gist, as this tool's description says; a held cause takes precedence.")
+    assert field["description"] == "The gist, as said above."
     # Fresh owner-source selection is explained at the held-draft offer, not on every request.
-    selector = {"type": "string", "description": "Exact offered retained or whole held response hash."}
+    selector = {"type": "string", "description": "The hash the host named for a whole reply of mine it keeps."}
     assert schema["function"]["parameters"]["properties"]["answer_sha256"] == selector
     if dialect == "openai_function":
         projected = LLMClient._sanitize_chat_completion_tools([schema])[0]["function"]
@@ -200,6 +200,27 @@ def _without_prose(value):
         return {key: _without_prose(item) for key, item in value.items()
                 if not (key == "description" and isinstance(item, str))}
     return [_without_prose(item) for item in value] if isinstance(value, list) else value
+
+
+@pytest.mark.parametrize("profile", ["readonly", "acting"])
+def test_a_helpers_finish_offers_only_what_its_ending_has(tmp_path, profile):
+    """A helper reports to its parent. Silence, a gist for my human, folded words, a review's choice and whose work the
+    final is about belong to a root's ending: the helper's form shows none of them, in no field and no sentence. A call
+    that sends one all the same is answered by the tool as before, never refused as an unknown argument."""
+    from ouroboros.tools.control import GIST_RULE
+
+    registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
+    whole = registry.get_schema_by_name("finish_task")["function"]
+    registry._ctx.task_constraint = _PROFILES[profile]
+    form = registry.get_schema_by_name("finish_task")["function"]
+    assert set(whole["parameters"]["properties"]) - set(form["parameters"]["properties"]) == {
+        "pending_review", "about_work", "silent", "summary", "fold_read"}
+    assert "silent" in whole["description"] and GIST_RULE in whole["description"]
+    said = json.dumps(form)
+    assert not [word for word in ("silent", "summary", "gist", "visible", "Continue", "escalate", "\\n\\n\\n") if word in said], said
+    assert "The complete reply to my parent" in said and "stop: a step is still open" in said
+    result = registry.execute_result("finish_task", {"action": "finish", "answer": "Done.", "summary": "What it did."})
+    assert "unsupported argument" not in result.text, result.text
 
 
 @pytest.mark.parametrize("profile", sorted(_PROFILES))

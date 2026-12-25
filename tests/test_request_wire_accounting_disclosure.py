@@ -191,6 +191,7 @@ def _settlement_failure(monkeypatch, active, *, fail_unresolved):
 @pytest.mark.parametrize(("asynchronous", "settlement"), [
     pytest.param(False, "settled", id='sync-settled'),
     pytest.param(False, "dispatched", id='sync-dispatched'),
+    pytest.param(False, "unresolved", id='sync-unresolved'),
     pytest.param(True, "unresolved", id='async-unresolved'),
 ])
 def test_returned_response_discloses_its_exact_wire_candidate(

@@ -206,7 +206,6 @@ def test_exit_tail_arms_only_with_the_stop_owners_confirmation(scene, monkeypatc
     census = {"value": EXITED}
     monkeypatch.setattr(workers, "kill_workers", lambda **kw: True)  # the bool is about cleanup, not readers
     monkeypatch.setattr(workers, "last_worker_exit_census", lambda: census["value"])
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda _port: None)
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda: None)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     monkeypatch.setattr(server, "_stop_owned_daemon_for_new_pin", lambda: None)

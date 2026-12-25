@@ -280,6 +280,7 @@ def test_a_library_client_without_its_http_clients_is_reported_and_a_stand_in_is
 
 @pytest.mark.parametrize(("override", "asynchronous"), [
     pytest.param(33.0, False, id='override-sync'),
+    pytest.param(None, False, id='client-default-sync'),
     pytest.param(None, True, id='client-default-async'),
 ])
 def test_local_send_narrows_its_timeout_to_the_window_left_after_preparation(env, monkeypatch, asynchronous,

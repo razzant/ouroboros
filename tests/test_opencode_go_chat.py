@@ -186,9 +186,10 @@ def test_auxiliary_role_without_a_bound_conversation_gets_fresh_sessions(monkeyp
 
     client = client_for(monkeypatch, peer)
     with ua.usage_scope(isolated):
-        client.chat([MESSAGE], MODEL, model_role=role, max_tokens=32)
+        for _ in range(2):
+            client.chat([MESSAGE], MODEL, model_role=role, max_tokens=32)
         asyncio.run(client.chat_async([MESSAGE], MODEL, model_role=role, max_tokens=32))
-    assert len(set(sent)) == 2
+    assert len(set(sent)) == 3
 
 
 @pytest.mark.parametrize("last_cash,subtotal,partial,estimated,measured", [

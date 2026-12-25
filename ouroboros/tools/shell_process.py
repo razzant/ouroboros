@@ -29,21 +29,14 @@ import weakref
 from contextlib import contextmanager, nullcontext, suppress
 from typing import Any, Callable, Mapping, Optional
 
-from ouroboros.platform_layer import kill_process_tree, request_process_tree_kill, scrub_repo_from_pythonpath, subprocess_new_group_kwargs
 from ouroboros.process_identity import process_kernel_birth
 from ouroboros.process_containment import (
     STOP_POLL_SEC, awaited_remains, consumed_on_a_fresh_sample, seconds_left, settled_remains,
 )
 from ouroboros.platform_layer import (
-    IS_WINDOWS,
-    WINDOWS_CREATE_SUSPENDED,
-    assign_pid_to_job,
-    close_job,
-    create_kill_on_close_job,
-    job_has_running_member,
-    observe_child_exit,
-    retained_child_group,
-    resume_process,
+    IS_WINDOWS, WINDOWS_CREATE_SUSPENDED, _proc_start_ticks, assign_pid_to_job, close_job, create_kill_on_close_job, job_has_running_member,
+    kill_process_tree, observe_child_exit, request_process_tree_kill, resume_process, retained_child_group,
+    scrub_repo_from_pythonpath, subprocess_new_group_kwargs,
 )
 from ouroboros.config import SETTINGS_DEFAULTS, load_settings, runtime_environ
 from ouroboros.owned_shutdown import stop_begun, stop_deadline
@@ -504,7 +497,8 @@ class _RetainedPopen(subprocess.Popen):
         self._ouroboros_group_held = False
         self._ouroboros_group_birth = ""
         super().__init__(*args, **kwargs)
-        self._ouroboros_group_birth = process_kernel_birth(self.pid)
+        # An unreaped child needs no boot beside its ticks: some systems (Android) show the ticks alone.
+        self._ouroboros_group_birth = process_kernel_birth(self.pid) or str(_proc_start_ticks(self.pid) or "")
         self._ouroboros_group_held = True  # contained_popen supplied start_new_session
         self._ouroboros_pgid = self.pid
 
@@ -556,16 +550,17 @@ class _RetainedPopen(subprocess.Popen):
 
 class _ContainedPopen(subprocess.Popen):
     """A Windows tracked child born into its own Job (``contained_popen``): created suspended, assigned to a Job
-    that refuses breakaway and does not kill on close, then resumed, so nothing it starts runs outside that Job,
-    whatever its parent chain. An MSYS2/Cygwin exec ends the Windows process that started the next program, which
-    a ``taskkill /T`` walk cannot pass, and every MSYS2 spawn breaks away from a Job that permits it (ARCHITECTURE
-    §1). A child its Job cannot hold still runs, its tree's end unknown (``_tree_remains``); one that cannot be
-    resumed never runs: its end is requested (or disclosed unconfirmed) and its start refused."""
+    that refuses breakaway, then resumed, so nothing it starts runs outside that Job, whatever its parent chain.
+    An MSYS2/Cygwin exec ends the Windows process that started the next program, which a ``taskkill /T`` walk cannot
+    pass, and every MSYS2 spawn breaks away from a Job that permits it (ARCHITECTURE §1). A child its Job cannot hold
+    still runs, its tree's end unknown (``_tree_remains``); one that cannot be resumed is ended, its start refused."""
+
+    _ouroboros_kill_on_close = False  # leftovers outlive the command, as a group's do
 
     def _execute_child(self, *args, **kwargs):
         super()._execute_child(*args, **kwargs)
         self._ouroboros_containment_attempted = True
-        job = create_kill_on_close_job(kill_on_close=False)  # leftovers outlive the command, as a group's do
+        job = create_kill_on_close_job(kill_on_close=self._ouroboros_kill_on_close)
         if job is not None and assign_pid_to_job(job, self.pid):
             self._ouroboros_job = job
             weakref.finalize(self, close_job, job)
@@ -585,18 +580,23 @@ class _ContainedPopen(subprocess.Popen):
             raise error
 
 
-def contained_popen(popen_cls, *args, **kwargs):
+class _ClosingPopen(_ContainedPopen):
+    _ouroboros_kill_on_close = True  # its Job ends with this process (``contained_popen``)
+
+
+def contained_popen(popen_cls, *args, kill_on_close=False, **kwargs):
     """Start a tracked child: ``popen_cls(*args, **kwargs)``, born contained on Windows (``_ContainedPopen``):
-    CREATE_SUSPENDED alone joins the producer's own flags, so no process group or console changes with it. POSIX
-    retains the new session leader with WNOWAIT until its tree settles. Both platforms pass patched classes
-    through unchanged; test doubles must supply an explicit containment measurement."""
+    CREATE_SUSPENDED alone joins the producer's own flags. A command's leftovers outlive this process, as a group's do;
+    ``kill_on_close`` ends them with it on Windows. POSIX retains the new session leader with WNOWAIT until its tree
+    settles. Both pass patched classes through unchanged; test doubles must supply a containment measurement."""
     if popen_cls is not _GENUINE_POPEN:
         return popen_cls(*args, **kwargs)
     if not IS_WINDOWS:
         if not kwargs.get("start_new_session"):
             raise ValueError("tracked POSIX children require their own session")
         return _RetainedPopen(*args, **kwargs)
-    return _ContainedPopen(*args, **{**kwargs, "creationflags": kwargs.get("creationflags", 0) | WINDOWS_CREATE_SUSPENDED})
+    return (_ClosingPopen if kill_on_close else _ContainedPopen)(
+        *args, **{**kwargs, "creationflags": kwargs.get("creationflags", 0) | WINDOWS_CREATE_SUSPENDED})
 
 
 def _request_group_kill(proc, *, busy=None, deadline=None, wait=0.0) -> bool:

@@ -142,4 +142,4 @@ def test_the_descriptions_name_the_reader_without_changing_the_shapes():
 
     finish = _tool_schema(control, "finish_task")["parameters"]
     assert finish["required"] == ["action"]
-    assert "The owner reads it on the task row" in finish["properties"]["rationale"]["description"]
+    assert "My human sees it on the task row" in finish["properties"]["rationale"]["description"]

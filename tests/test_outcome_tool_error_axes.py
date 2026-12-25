@@ -249,6 +249,8 @@ def test_a_held_call_is_identified_by_its_recorded_address_and_complete_argument
     gh = {"tool": "github_write", "args": {"method": "comment", "repo": "example/demo", "target": 12, "body": "Reviewed."}}
     assert recovered(gh, gh)
     assert not recovered(gh, {**gh, "args": {**gh["args"], "body": "A different comment."}})
+    for tool, args in (("send_file", {"file_path": "/r.pdf"}), ("pr_merge", {"number": 12, "method": "merge"})):
+        assert recovered({"tool": tool, "args": args}, {"tool": tool, "args": args})
 
     name = extension_surface_name("example", "announce")
     declaration = {"skill": "example", "extension_generation": "one", "tool": {
@@ -396,6 +398,199 @@ def test_outcomes_recovery_uses_typed_artifact_flag():
     recovered, unregistered = classify(True), classify(False)
     assert recovered["recovered"] and not recovered["unresolved"]
     assert unregistered["unresolved"] and not unregistered["recovered"]
+
+
+def _call(tool, status="ok", *, meta=None, registered=False, exit_code=None, declared=None, **args):
+    row = {"tool": tool, "status": status, "is_error": status != "ok", "args": args}
+    return {**row, **({"tool_result_meta": meta} if meta else {}), **({"artifact_registered": True} if registered else {}),
+            **({"exit_code": exit_code} if exit_code else {}), **({"bound_declaration": declared} if declared else {})}
+
+
+def _patch(*files):
+    return "*** Begin Patch\n" + "".join(f"*** Update File: {name}\n@@\n-a\n+b\n" for name in files) + "*** End Patch"
+
+
+_POST = {"skill": "slack", "extension_generation": "g", "tool": {"name": "post", "effect": "message", "target": "channel"}}
+_LOOK = {"skill": "slack", "extension_generation": "g", "tool": {"name": "post", "effect": "read"}}
+_WROTE_A = {"changed_paths": ["a.py"], "resolved_root": "/work"}
+_ABC = [{"path": "a.py"}, {"path": "b.py"}, {"path": "c.py"}]
+_MAKE = {"cmd": ["make"], "cwd": "app"}
+
+
+@pytest.mark.parametrize(("failed", "later", "reading"), [
+    # Beside each stranger's success, which clears nothing, the success that does.
+    pytest.param(_call("github_write", "error", method="comment", target=12, body="a"),
+                 [_call("github_write", method="comment", target=15, body="b")], "loud", id="another-issue"),
+    pytest.param(_call("github_write", "error", method="comment", target=12, body="a"),
+                 [_call("github_write", method="comment", target=12, body="b")], "recovered", id="same-issue-corrected-text"),
+    # Two reviewers asked on one pull request: an answer to one is none to the other.
+    pytest.param(_call("github_write", "error", method="comment", target=12, reply_to=107, body="a"),
+                 [_call("github_write", method="comment", target=12, reply_to=205, body="b")], "details", id="another-thread"),
+    pytest.param(_call("github_write", "error", method="comment", target=12, reply_to=107, body="a"),
+                 [_call("github_write", method="comment", target=12, reply_to=107, body="b")], "recovered", id="same-thread"),
+    pytest.param(_call("delegate_answer", "error", run_id="R", interaction_id="q1", answers=["a"]),
+                 [_call("delegate_answer", run_id="R", interaction_id="q2", answers=["b"])], "details", id="another-question"),
+    pytest.param(_call("start_task", "error", project_id="P", title="a"), [_call("start_task", project_id="P", title="b")],
+                 "details", id="another-task-in-one-project"),
+    # One tool, several acts on one thing: the comment that says a close was refused is no close.
+    pytest.param(_call("github_write", "error", method="update", target=12, state="closed"),
+                 [_call("github_write", method="comment", target=12, body="b")], "details", id="refused-close-then-a-comment"),
+    pytest.param(_call("manage_schedules", "error", action="delete", schedule_id="S"),
+                 [_call("manage_schedules", action="get", schedule_id="S")], "details", id="refused-deletion-then-a-look"),
+    pytest.param(_call("pr_merge", "error", number=12, method="squash"),
+                 [_call("pr_merge", number=12, method="merge")], "details", id="same-merge-another-way"),
+    pytest.param(_call("commit_reviewed", "error", paths=["a.py"], message="m"),
+                 [_call("commit_reviewed", paths=["a.py", "b.py"], message="m")], "details", id="wider-commit"),
+    pytest.param(_call("github_write", "error", method="comment", target=12, repo="a/b"),
+                 [_call("github_write", method="comment", target=12, repo="c/d")], "loud", id="same-number-another-repository"),
+    pytest.param(_call("github_write", "error", method="create_issue", title="x"),
+                 [_call("github_write", method="comment", target=15, body="b")], "loud", id="creation-then-a-comment"),
+    # A call that makes something new is known by what it makes, whoever is sent and whatever the words.
+    pytest.param(_call("github_write", "error", method="create_issue", title="x", body="a"),
+                 [_call("github_write", method="create_issue", title="x", body="b")], "recovered", id="same-new-issue"),
+    pytest.param(_call("github_write", "error", method="create_issue", title="x"),
+                 [_call("github_write", method="create_issue", title="y")], "loud", id="another-new-issue"),
+    pytest.param(_call("schedule_subagent", "error", subagent_id="one", objective="read the log"),
+                 [_call("schedule_subagent", subagent_id="two", objective="read the log")], "details", id="same-help-another-helper"),
+    pytest.param(_call("schedule_subagent", "error", subagent_id="one", objective="read the log"),
+                 [_call("schedule_subagent", subagent_id="one", objective="write the page")], "loud", id="another-help"),
+    pytest.param(_call("tell_task", "error", task_id="A", note="x"), [_call("tell_task", task_id="B", note="x")],
+                 "loud", id="another-task"),
+    pytest.param(_call("tell_task", "error", task_id="A", note="x"), [_call("tell_task", task_id="A", note="y")],
+                 "recovered", id="same-task-corrected-text"),
+    pytest.param(_call("github_write", "error", method="update", target=12, labels=["ready"]),
+                 [_call("github_write", method="update", target=12, body="y")], "details", id="same-issue-another-field"),
+    pytest.param(_call("github_write", "error", method="update", target=12, body="x"),
+                 [_call("github_write", method="update", target=12, body="y")], "recovered", id="same-issue-same-field"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1", text="x"),
+                 [_call("ext_7_r_slack_post", declared=_POST, channel="C2", text="x")], "loud", id="skill-another-channel"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1", text="x"),
+                 [_call("ext_7_r_slack_post", declared=_POST, channel="C1", text="y")], "recovered", id="skill-same-channel"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1", outputs=["r.pdf"]),
+                 [_call("write_file", path="r.pdf")], "loud", id="skill-whose-own-argument-is-called-outputs"),
+    pytest.param(_call("send_file", "error", file_path="a.pdf"), [_call("send_file", file_path="b.pdf")], "loud", id="another-file-sent"),
+    pytest.param(_call("send_file", "argument_error", file_path="a.pdf"), [_call("send_file", file_path="out/a.pdf")],
+                 "details", id="a-missing-file-then-its-right-path"),
+    # Files: by name, whichever editor wrote them and in however many steps.
+    pytest.param(_call("edit_batch", "error", edits=_ABC[:1]), [_call("edit_batch", edits=_ABC[1:])], "loud", id="batch-other-files"),
+    pytest.param(_call("write_file", "error", root="user_files", files=_ABC[:1]),
+                 [_call("write_file", root="user_files", files=_ABC[1:])], "loud", id="write-other-files-same-root"),
+    pytest.param(_call("apply_patch", "error", patch=_patch("a.py")), [_call("apply_patch", patch=_patch("b.py"))],
+                 "loud", id="patch-other-file"),
+    pytest.param(_call("apply_patch", "error", patch=_patch("a.py")), [_call("apply_patch", patch=_patch("b.py", "a.py"))],
+                 "recovered", id="patch-covers-the-file"),
+    pytest.param(_call("apply_patch", "error", patch="<TRUNCATED:patch:9000ch:sha=1>"),
+                 [_call("apply_patch", patch=_patch("b.py"))], "loud", id="patch-the-log-cut"),
+    pytest.param(_call("write_file", "error", path="a.py"), [_call("edit_text", path="./a.py")], "recovered", id="another-editor"),
+    pytest.param(_call("write_file", "error", path="/work/a.py"), [_call("apply_patch", patch=_patch("a.py"), meta=_WROTE_A)],
+                 "recovered", id="another-spelling"),
+    pytest.param(_call("write_file", "error", path="a.py", root="user_files"), [_call("write_file", path="a.py")],
+                 "loud", id="same-name-another-root"),
+    pytest.param(_call("write_file", "error", root="skill_payload", skill_name="one", path="SKILL.md"),
+                 [_call("write_file", root="skill_payload", skill_name="two", path="SKILL.md")], "loud", id="same-name-another-skill"),
+    pytest.param(_call("edit_batch", "error", meta=_WROTE_A, edits=_ABC),
+                 [_call("edit_text", path="b.py"), _call("write_file", path="c.py")], "recovered", id="partly-landed-then-the-rest"),
+    pytest.param(_call("edit_batch", "error", meta=_WROTE_A, edits=_ABC), [_call("edit_text", path="b.py")],
+                 "loud", id="partly-landed-one-still-missing"),
+    # Commands: a shared folder is no shared file.
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], **_MAKE),
+                 [_call("run_command", registered=True, cmd=["x"], cwd="app", outputs=["z.pdf"])], "loud", id="another-output"),
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], **_MAKE),
+                 [_call("run_script", registered=True, script="cp", cwd="app", outputs=["./r.pdf"])], "recovered",
+                 id="same-output-registered"),
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], **_MAKE),
+                 [_call("run_command", registered=True, cmd=["make"], cwd="site", outputs=["r.pdf"])], "loud",
+                 id="same-output-name-in-another-folder"),
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], cmd=["make"], cwd="user_files/out"),
+                 [_call("write_file", registered=True, root="user_files", path="out/r.pdf")], "recovered",
+                 id="same-output-by-an-editor"),
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["a.csv", "b.csv"], meta={"outputs_saved": [0]}, **_MAKE),
+                 [_call("run_command", registered=True, outputs=["b.csv"], cmd=["x"], cwd="app", meta={"outputs_saved": [0]})],
+                 "recovered", id="one-of-two-outputs-then-the-other"),
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["site"], meta={"outputs_saved": []}, **_MAKE),
+                 [_call("run_command", registered=True, outputs=["site", "b.csv"], cmd=["x"], cwd="app", meta={"outputs_saved": [1]})],
+                 "loud", id="still-empty-beside-one-that-was-saved"),
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], cmd=["make"], cwd="user_files"),
+                 [_call("write_file", registered=True, root="user_files", path="r.pdf")], "recovered", id="same-deliverable-by-an-editor"),
+    *(pytest.param(_call("run_command", "artifact_output_error", outputs=[one], cmd=["make"], cwd="user_files"),
+                   [_call("run_command", registered=True, outputs=[other], cmd=["cp"], cwd=where)], "loud",
+                   id=f"in-the-deliverables-and-at-home-{number}")
+      for number, (one, other, where) in enumerate((("out/r.pdf", "r.pdf", "user_files/out"), ("site", ".", "user_files/site"),
+                                                    ("r.pdf", "r.pdf", "user_files/."), ("r.pdf", "../r.pdf", "user_files")))),
+    pytest.param(_call("run_command", "non_zero_exit", registered=True, outputs=["r.csv"], exit_code=-9, **_MAKE),
+                 [_call("run_command", registered=True, outputs=["r.csv"], cmd=["x"], cwd="app", meta={"outputs_saved": [0]})],
+                 "recovered", id="killed-halfway-then-made-by-another-command"),
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["a", {"_truncated": "... 1 more items"}], cmd=["x"]),
+                 [_call("run_command", registered=True, outputs=["a"], cmd=["y"])], "loud", id="outputs-the-log-cut"),
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], **_MAKE),
+                 [_call("write_file", path="r.pdf")], "loud", id="same-output-only-written"),
+    pytest.param(_call("run_command", "non_zero_exit", exit_code=-9, **_MAKE),
+                 [_call("run_script", registered=True, script="y", cwd="app", outputs=["q"])], "loud", id="stranger-in-the-same-folder"),
+    pytest.param(_call("run_command", "non_zero_exit", exit_code=-9, **_MAKE), [_call("run_command", timeout_sec=900, **_MAKE)],
+                 "recovered", id="same-command-more-time"),
+    # Nobody says where it went: an identical call is the same act, any other is neither its repair nor a warning.
+    pytest.param(_call("mcp_x__post", "mcp_error", channel="C1"), [_call("mcp_x__post", channel="C1")], "recovered", id="mcp-same-call"),
+    pytest.param(_call("mcp_x__post", "mcp_error", channel="C1"), [_call("mcp_x__post", channel="C2")], "details", id="mcp-other-call"),
+    pytest.param(_call("mcp_x__post", "mcp_error", channel="C1"), [_call("mcp_y__post", channel="C1")], "loud", id="mcp-another-tool"),
+    pytest.param(_call("browser_action", "error", action="click", selector="#a"),
+                 [_call("browser_action", action="click", selector="#b")], "details", id="browser-another-step"),
+    pytest.param(_call("send_user_message", "error", text="a"), [_call("send_user_message", text="b")],
+                 "details", id="another-message-to-my-human"),
+    pytest.param(_call("mcp_x__post", "mcp_error", channel="C1", token="*** REDACTED ***"),
+                 [_call("mcp_x__post", channel="C1", token="*** REDACTED ***")], "details", id="mcp-same-but-masked"),
+    # Known reads: a built-in one, and one its own declaration says.
+    pytest.param(_call("peek_task", "error", task_id="A"), [_call("peek_task", task_id="B")], "details", id="built-in-read"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_LOOK), [], "details", id="declared-read"),
+])
+def test_only_success_with_the_same_file_or_address_clears_an_error(failed, later, reading):
+    """Someone else's success is no repair: an error is recovered by the same file (whichever editor wrote it, in
+    however many steps), the same call again, or the same address with other words, and stays in the record otherwise.
+    The card warns where the later success went elsewhere, or nothing succeeded; not where nobody can tell."""
+    from ouroboros.outcomes import _classify_tool_errors, warns_without_review
+
+    found = _classify_tool_errors({"tool_calls": [failed, *later]})
+    left = [*found["unresolved"], *found["cosmetic"]]
+    assert ("recovered" if found["recovered"] and not left else "loud" if warns_without_review(left) else "details") == reading
+    assert len(found["recovered"]) + len(left) == 1
+    if reading == "recovered":
+        assert found["recovered"][0]["recovered_by_call_index"] == 1 + len(later)
+
+
+def test_what_a_failed_command_left_repairs_nothing():
+    """It opened the report, wrote half of it and crashed: a report that never came is still to be named."""
+    from ouroboros.outcomes import _classify_tool_errors, warns_without_review
+
+    missing = _call("run_command", "artifact_output_error", outputs=["r.pdf"], meta={"outputs_saved": []}, **_MAKE)
+    crashed = _call("run_command", "non_zero_exit", registered=True, outputs=["r.pdf"], cmd=["x"], cwd="app", exit_code=1)
+    found = _classify_tool_errors({"tool_calls": [missing, crashed]})
+    assert not found["recovered"] and warns_without_review(found["unresolved"])
+
+
+def test_a_repair_is_credited_to_the_call_that_made_it():
+    """The second batch failed on another file, but what the first still owed landed with it, not with the read after."""
+    first = _call("edit_batch", "error", meta={"changed_paths": ["a.py"]}, edits=_ABC[:2])
+    second = _call("edit_batch", "error", meta={"changed_paths": ["b.py"]}, edits=_ABC[1:])
+    for tail in ([], [_call("query_data", sql="select 1")]):
+        axis = derive_loop_outcome("Done.", {}, {"tool_calls": [first, second, *tail]})["outcome_axes"]["execution"]
+        assert [row["recovered_by_call_index"] for row in axis["recoveries"]] == [2], axis
+        assert len(axis["unresolved_tool_errors"]) == 1
+
+
+@pytest.mark.parametrize("wrong", [{"edits": 1}, {"files": 3}, {"files": ["a.py"]}, {"outputs": 5}])
+def test_a_refused_call_with_a_wrong_argument_breaks_no_record(wrong):
+    from ouroboros.post_task_synthesis import build_trace_summary
+
+    tool = "run_command" if "outputs" in wrong else "write_file" if "files" in wrong else "edit_batch"
+    for status in ("argument_error", "root_required_user_files"):
+        trace = {"tool_calls": [_call(tool, status, **wrong), _call("query_data", sql="select 1")]}
+        assert derive_loop_outcome("Done.", {}, trace)["outcome_axes"] and build_trace_summary(trace)
+
+
+def test_a_long_tail_of_failed_reads_never_hides_the_error_the_card_names():
+    reads = [_call("query_data", "error", sql=f"select {n}") for n in range(30)]
+    axes = derive_loop_outcome("Delivered.", {}, {"tool_calls": [*reads, _call("write_file", "error", path="a.py")]})["outcome_axes"]
+    kept = axes["execution"]["unresolved_tool_errors"]
+    assert len(kept) == 20 and kept[0]["tool"] == "write_file" and axes["objective"]["warning"]
 
 
 @pytest.mark.parametrize("answered", [

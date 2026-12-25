@@ -989,8 +989,9 @@ def _move_to_project(ctx: ToolContext, project_name: str = "", project_id: str =
     _mode, receipt = _emit_and_wait_for_routing(ctx, evt)
     status = str(receipt.get("status") or "unconfirmed")
     if status == "delivered":
-        actual = str(receipt.get("target") or pid)
-        return (f"OK: this work ({tid}) lives in project '{actual}'. "
+        actual, label = str(receipt.get("target") or pid), str(receipt.get("target_label") or "")
+        address = f", room:{receipt['project_chat_id']}" if receipt.get("project_chat_id") else ""
+        return (f"OK: this work ({tid}) lives in project '{label or actual}' ({actual}{address}). "
                 "Its routing, journal and knowledge now use that room; folder and writer lease "
                 "change at its next execution boundary. Knowledge is not automatically reloaded.")
     if status in {"rejected", "needs_manual_target"}:

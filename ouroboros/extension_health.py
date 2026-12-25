@@ -367,19 +367,21 @@ def record_companion_restart_exhausted(
     restart_failed: bool = False,
     restart_attempted_at: str = "",
     started_at: str = "",
+    cause: str = "",
 ) -> Dict[str, Any]:
-    """Journal an exhausted budget or failed restart; open it only while this start is still current."""
+    """Journal an exhausted budget or failed restart; open it only while this start is still current.
+    ``cause``: a whole sentence for the person, said before the exit itself."""
     return _record_companion_failure(
         drive_root, skill_name, companion_name, returncode=returncode, observed_at=observed_at or utc_now_iso(),
         still_current=still_current, retained=retained, kind="restart_failed" if restart_failed else "exhausted",
         details={**({"restart_failed": True} if restart_failed else {}),
                  **({"restart_attempted_at": restart_attempted_at} if restart_attempted_at else {})},
-        started_at=started_at,
+        started_at=started_at, cause=cause,
     )
 
 
 def _record_companion_failure(drive_root, skill_name, companion_name, *, returncode, observed_at,
-                              still_current, retained, kind, details, started_at=""):
+                              still_current, retained, kind, details, started_at="", cause=""):
     """One history row per observed exit; only its still-current owner may open health under the record lock.
 
     A failed health write retries on the monitor thread, never on a lock holder. Do not journal twice.
@@ -396,6 +398,7 @@ def _record_companion_failure(drive_root, skill_name, companion_name, *, returnc
         "exhausted": " after exhausting its restart budget",
         "exited": "",
     }[kind]
+    words = f"{cause} ({words})" if cause else words
     closed: Dict[str, Any] = {}
 
     def _open(failures: Dict[str, Dict[str, Any]], recovered: Dict[str, Any], _ts: str) -> bool:
@@ -510,15 +513,15 @@ def clear_companion_restart_exhausted(
 
 def record_companion_exit(drive_root: pathlib.Path, skill_name: str, companion_name: str, *, returncode: int,
                           observed_at: str, still_current: Optional[Callable[[], bool]] = None,
-                          retained: Optional[_RetainedCompanions] = None, started_at: str = "") -> None:
-    """Journal an unexpected exit; if still current without a replacement, keep its failure open too."""
+                          retained: Optional[_RetainedCompanions] = None, started_at: str = "", cause: str = "") -> None:
+    """Journal an unexpected exit; if still current without a replacement, keep its failure open too (``cause``: as above)."""
     if still_current is None:
         _journal(drive_root, "extension_companion_exited", skill_name, str(companion_name or "").strip(),
                  returncode=int(returncode), ts=observed_at)
     else:
         _record_companion_failure(drive_root, skill_name, companion_name, returncode=returncode,
                                   observed_at=observed_at, still_current=still_current, retained=retained,
-                                  kind="exited", details={"exited": True}, started_at=started_at)
+                                  kind="exited", details={"exited": True}, started_at=started_at, cause=cause)
 
 
 def _show_companion_failures(state: Dict[str, Any], failures: Dict[str, Dict[str, Any]], *,

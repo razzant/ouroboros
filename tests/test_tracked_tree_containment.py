@@ -743,14 +743,14 @@ def windows(monkeypatch):
     return calls
 
 
-def _born(monkeypatch, windows, pid):
+def _born(monkeypatch, windows, pid, kind=shell_process._ContainedPopen):
     """``_ContainedPopen``'s own birth over a faked CreateProcess, which here only names the new child."""
     def create_process(self, *args, **kwargs):
         windows.events.append(("spawn", args, kwargs))
         self.pid = pid
 
     monkeypatch.setattr(subprocess.Popen, "_execute_child", create_process)
-    child = object.__new__(shell_process._ContainedPopen)  # Popen.__init__ refuses creationflags off Windows
+    child = object.__new__(kind)  # Popen.__init__ refuses creationflags off Windows
     child._execute_child("argv", creationflags=0x4)
     return child
 
@@ -764,6 +764,16 @@ def test_windows_a_tracked_child_is_born_suspended_into_its_own_job_then_resumed
     del child
     gc.collect()
     assert windows.closed == ["job"], "its Job handle closes with its Popen"
+
+
+def test_windows_a_child_asked_to_close_with_this_process_is_born_into_a_job_that_does(windows, monkeypatch):
+    """A skill's helper ends with its server; a command's leftovers do not."""
+    _born(monkeypatch, windows, 9150, shell_process._ClosingPopen)
+    assert windows.events[1] == ("create", {"kill_on_close": True})
+    asked = []
+    monkeypatch.setattr(shell_process, "_ClosingPopen", lambda *args, **kwargs: asked.append((args, kwargs)))
+    shell_process.contained_popen(subprocess.Popen, ["cmd"], kill_on_close=True)
+    assert asked == [((["cmd"],), {"creationflags": 0x4})]
 
 
 @pytest.mark.parametrize("failure", ["no Job", "assignment refused"])

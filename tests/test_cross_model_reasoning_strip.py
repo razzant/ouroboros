@@ -358,8 +358,10 @@ def _signed_turn_kwargs(client, target):
 
 @pytest.mark.parametrize(("scenario", "asynchronous"), [
     ("answered", False),
+    ("refused_then_answered", False),
     ("refused_then_answered", True),
     ("refused_twice", False),
+    ("refused_then_error_body", False),
     ("refused_then_error_body", True),
 ])
 def test_only_an_answered_send_without_the_replayed_reasoning_notes_the_omission(monkeypatch, asynchronous, scenario):

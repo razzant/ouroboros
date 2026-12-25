@@ -12,7 +12,7 @@ def test_multi_model_review_async_uses_llm_client_chat_async(monkeypatch, tmp_pa
         def __init__(self, *args, **kwargs):
             pass
 
-        async def chat_async(self, **kwargs):
+        def chat(self, **kwargs):
             calls.append(kwargs)
             return (
                 {"content": '[{"item":"check","verdict":"PASS","severity":"advisory","reason":"ok"}]'},
@@ -68,7 +68,7 @@ def test_multi_model_review_async_works_without_openrouter_for_official_openai(m
         def __init__(self, *args, **kwargs):
             pass
 
-        async def chat_async(self, **kwargs):
+        def chat(self, **kwargs):
             calls.append(kwargs)
             return (
                 {"content": '[{"item":"check","verdict":"PASS","severity":"advisory","reason":"ok"}]'},

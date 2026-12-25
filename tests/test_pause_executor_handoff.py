@@ -139,26 +139,33 @@ def test_async_cancel_during_accounting_joins_and_retains_exact_answer(tmp_path,
     assert [row["state"] for row in rows] == ["settled"]
 
 
-def test_handed_sender_still_obeys_stop(tmp_path, monkeypatch):
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_handed_sender_still_obeys_stop(tmp_path, monkeypatch, asynchronous):
     from ouroboros.model_wait import task_model_wait_scope
     scope = setup_call(tmp_path, monkeypatch)
-    stop = []
+    stop, accepted = [], threading.Event()
     original = owner_pause.submit_model
-    def submitted(*args):
-        future = original(*args)
+    def submitted(reservation, submit, function):
+        # An ordinary sender's thread may start at once: Stop still lands between its acceptance and its entry.
+        future = original(reservation, submit, function if asynchronous else lambda: accepted.wait(5) and function())
         stop.append(True)
+        accepted.set()
         return future
     monkeypatch.setattr(owner_pause, "submit_model", submitted)
-    async def send():
+    def send():
         require_physical_dispatch_window()
         pytest.fail("Stop must still refuse physical entry")
-    async def call():
-        with ua.usage_scope(scope), task_model_wait_scope(task={"id": "root", "_attempt": 1},
-                drive_root=tmp_path, event_queue=None, worker_slot_held=False,
-                owner_control=lambda: "cancelled" if stop else None):
-            with pytest.raises(Exception, match="cancelled"):
-                await ua.execute_physical_attempt_async(request(), send)
-    asyncio.run(call())
+    async def send_async():
+        send()
+    with ua.usage_scope(scope), ua.physical_attempt_limit(1), task_model_wait_scope(task={"id": "root", "_attempt": 1},
+            drive_root=tmp_path, event_queue=None, worker_slot_held=False,
+            owner_control=lambda: "cancelled" if stop else None):
+        with pytest.raises(Exception, match="cancelled"):
+            if asynchronous:
+                asyncio.run(ua.execute_physical_attempt_async(request(), send_async))
+            else:
+                ua.execute_physical_attempt(request(), send)
+        assert ua._PHYSICAL_LIMIT.get().used == 0, "an unentered send gives its claim back"
     assert attempt_rows_in_start_order(tmp_path)[0]["state"] == "released"
 
 
