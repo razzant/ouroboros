@@ -415,7 +415,7 @@ def _chat_history(
     # thread (main + projects). The project-task working FOCUS is applied to the
     # passive default context only, never to this deliberate recall tool.
     if query is not None:
-        return dialogue_recall.words_history(mem, query, room=room, voice=voice, order=order, count=count,
+        return dialogue_recall.words_history(mem, query, ctx=ctx, room=room, voice=voice, order=order, count=count,
                                              offset=offset, snapshot=snapshot, filters=filters)
     return mem.chat_history(
         count=count, offset=offset, search=search, snapshot=snapshot, **filters,

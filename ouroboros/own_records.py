@@ -211,6 +211,7 @@ def _note_hits(root: Path, query: dw.WordQuery, bound: Optional[Bound], gaps: Li
     from ouroboros.knowledge import _shelf_addresses, read_knowledge_note
 
     maybe, found, outside, unread = _maybe(query), [], 0, 0
+    since = bound_of({"date_from": bound.first}) if bound is not None and bound.first else None
     for shelf in _shelves(root):
         skipped: List[Any] = []
         try:
@@ -227,7 +228,7 @@ def _note_hits(root: Path, query: dw.WordQuery, bound: Optional[Bound], gaps: Li
                 if not held:
                     continue
                 written = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
-                if bound is not None and bound.first and not Bound(bound_of({"date_from": bound.first}).has, "", "").has(written):
+                if since is not None and not since.has(written):
                     outside += 1
                     continue
                 found.append(NoteHit(address.scope, topic, note.revision, written, note.state == "archived", held))
