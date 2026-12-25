@@ -641,8 +641,8 @@ def test_an_act_that_digests_a_room_never_makes_the_replies_it_left_stand_whole_
     ctx = ctx_for(tmp_path, "wake0001")
     ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot, level.addressed).context_fit_plan, "max"
     reading.note_view(ctx, None, [{"role": "system", "content": shown}])
-    text, upto = "Three halls were asked for and counted.", {"to": _addr(finishes[-1])}
-    done = tell(ctx, text=text, over=[upto]) if kind == "telling" else old(ctx, "page", text=text, covers=upto)
+    text, upto, told = "Three halls were asked for and counted.", {"to": _addr(finishes[-1])}, tag(*asked)
+    done = tell(ctx, text=text, over=[upto], told=told) if kind == "telling" else old(ctx, "page", text=text, covers=upto, told=told)
     assert done["ok"] and store.get(done["node_id"])["over" if kind == "telling" else "covers"]["through_gist"] == {
         "count": 3, "task_ids": ["hall0000", "hall0001", "hall0002"]}
     sealed = store.sealed_row_refs("1")
