@@ -667,7 +667,7 @@ async def test_initialization_notice_can_follow_admission_and_history_settles_wi
     # gateway/ws.py:_accept_chat_after uses this untyped frame even when dispatch began and then raised
     # (test_ingress_undispatched_boundary.py::test_a_web_dispatch_that_was_entered_then_raised_is_unknown).
     notice = {"type": "chat", "chat_id": 1, "role": "system", "system_type": "initialization_notice",
-              "client_message_id": cmid, "content": "⚠️ Ouroboros could not confirm that this message was saved (OSError). Sending it again will not double it."}
+              "client_message_id": cmid, "content": "⚠️ Ouroboros could not confirm that this message was saved (OSError). \"Send again\" will not double it."}
     session.receive(notice)
     assert view.sends[cmid].state == "unknown" and cmid in view.recoveries
     gateway.history = page(after="after-read")

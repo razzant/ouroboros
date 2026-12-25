@@ -481,7 +481,7 @@ async def _dispatch_extension_message(
 # browser projects them. The receive loop never touches language settings or memory: even a passive read can
 # block on disk before the next /panic. The warning marks stay in the original content for older readers.
 WS_NOTICE_TEMPLATES = {
-    "ws_unconfirmed": "Ouroboros could not confirm that this message was saved ({cause}). Sending it again will not double it.",
+    "ws_unconfirmed": "Ouroboros could not confirm that this message was saved ({cause}). \"Send again\" will not double it.",
     "ws_unconfirmed_command": "Ouroboros could not confirm that this command was accepted ({cause}).",
     "ws_store_busy": "Your message was not saved: the dialogue store is busy. Please send it again.",
     "ws_quote_unavailable": "The quoted message is unavailable. Retry or clear the quote.",
