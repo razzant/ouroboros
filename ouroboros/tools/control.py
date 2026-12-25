@@ -395,7 +395,7 @@ def _switch_model_entry() -> ToolEntry:
     return ToolEntry("switch_model", {
         "name": "switch_model",
         "description": (
-            "Switch model or effort next round. No args lists models. "
+            "Switch model or effort next round. No args names the roads. "
             "Models beyond Main/Light need your human's word (owner_words, scope) or, in Cyber Pro, primary='set'."
         ),
         "parameters": {"type": "object", "properties": {
@@ -405,21 +405,21 @@ def _switch_model_entry() -> ToolEntry:
             "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
                       "description": "With owner_words: this work's primary, its room's model, the default of new Main work and rooms, or Main's role. In Cyber Pro the settings writer makes your own room/Main changes."},
             "project_id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
-                           "description": "Scope room: a room id, a list, or '*' (all active); omit for this work's room."},
+                           "description": "Scope room: id, list or '*' (all active); omit for this work's room."},
             "match_model": {"type": "string",
                             "description": "Room filter for a batch (project_id='*' or list): a pinned model or route/connection prefix (openrouter@name, claudexor::codex, local); Main-following rooms stay."},
             "effort": {"type": "string", "enum": list(EFFORT_SCALE),
-                       "description": "Next-round effort inside human's range. Main keeps its level outside Cyber Pro (delegate deeper thinking via schedule_subagent(effort=…)); a pinned/model-named focus keeps its own."},
+                       "description": "Next-round effort inside human's range. Main keeps its level outside Cyber Pro (delegate deeper thinking via schedule_subagent(effort=…)); child/evolution/wake moves in range; a pinned/model-named focus keeps its own."},
             "primary": {"type": "string", "enum": ["return", "wait", "set"],
                         "description": (
                             "After host fallback, 'return'|'wait': back to this turn's primary route with its account and "
-                            "wait choice; effort stays; no model. If it refuses, 'return' retries configured routes, 'wait' waits "
+                            "wait choice; effort stays. If it refuses, 'return' retries configured routes, 'wait' waits "
                             "where allowed instead of paid fallbacks (after content-filter stop, ends interrupted). Next real send tests it. "
                             "'set' with model, Cyber Pro: this work's own by your decision, lasting, named on its card, never over your human's choice."
                         )},
             "route_options": {"type": "object", "description": "OpenRouter routing object (only/ignore/order/sort/quantizations/max_price/preferred_*/allow_fallbacks/zdr/data_collection); {} clears caller's layer. Inspect via inspect_route."},
             "route_scope": {"type": "string", "enum": ["work", "standing"], "default": "work",
-                            "description": "With route_options: 'work' for this task; 'standing' saves it for every call on that route (integrating foci / Full Consciousness)."},
+                            "description": "With route_options: 'work' for this task; 'standing' saves it for every call on that route (integrating foci only)."},
             "route": {"type": "string", "description": "With route_options + standing: the exact route, without switching the acting model."},
             "why": {"type": "string", "description": "Reason kept with a standing preference."},
         }, "required": []},

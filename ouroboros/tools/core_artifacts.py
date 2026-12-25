@@ -384,7 +384,7 @@ ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
             'The card is read alone, later: explain the work, the fork, who raised it and its consequences in ordinary '
             'words, never bare IDs or names. Quote available words verbatim, name missing wording, label my '
             'interpretation. Offer real alternatives: my proposal and, at its strongest, any substantive position I or a '
-            'helper set aside, with its cost and why; I mark my recommendation. By default I work on under my stated '
+            'helper set aside, with its cost and why; I mark my recommendation. By default I work on under my '
             'assumption; I wait only when the next step is irreversible, costly to redo or blocked. A clarification in my '
             'plain reply ends this turn; a waited question keeps it live. One card frames a shared cause for all affected '
             "works, named; another work's open card may already ask this. An applicable answer in view, a no included, needs "

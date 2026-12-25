@@ -218,7 +218,7 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # what breaks their premise or was not named is still asked; the fields of switch_model pay for it, so the first
     # request does not grow; 0 structure drift (41f213d1... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "af245fa8636f1f201adcc635edb3c7fc22e6dede46a9002a4d2add379046f46c"
+        "be37cb5915126d20be0a12ed3675084cde6dec9b257133d565e64baf47abde9e"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
