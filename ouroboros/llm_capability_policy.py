@@ -134,13 +134,11 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
                                          name="includeModelLimits", value="true"):
                 hint["include_model_limits"] = True
         from ouroboros import claudexor_model_source as claude
-        from ouroboros.gateways.claudexor_metadata import serving_build
 
-        build = serving_build(engine) if source == claude.SOURCE_ID else None
-        catalog = gateway.list_source_models(source, credential_profile_id, **hint, **budget())
-        if build:
-            claude.remember_cache_options(engine, build, catalog)
-        return catalog
+        def read_catalog():
+            return gateway.list_source_models(source, credential_profile_id, **hint, **budget())
+
+        return claude.catalog_with_cache_options(engine, read_catalog) if source == claude.SOURCE_ID else read_catalog()
     finally:
         gateway.close()
 

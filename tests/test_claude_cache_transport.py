@@ -367,11 +367,14 @@ def test_fit_catalog_supplies_both_options_without_another_read(setup, connected
     assert engine.requests[0]["options"][LIFETIME] == "1h"
 
 
-@pytest.mark.parametrize("replaced", [False, True])
+@pytest.mark.parametrize("replaced", [False, True, "then_back"])
 @pytest.mark.parametrize("connection", ["", "vps"])
 def test_a_catalog_is_kept_only_for_the_build_that_answered_it(connected, monkeypatch, connection, replaced):
-    """The fit's read, on This Mac's engine and a remote one: a build replaced while it answers keeps nothing."""
+    """The fit's read, on This Mac's engine and a remote one. Another build of the same version that took over during the
+    read is asked for its own options and is lent none of the earlier one's. Nor is that read kept for the earlier build:
+    back before the next call, it is asked again."""
     engine, path = _Engine(), "/v2/model-sources/claude/models"
+    first, offers = engine.build, engine.selected
     asked, answer = connected(engine), engine[path]
     monkeypatch.setattr(remote_engines, "gateway", lambda _name, **_kw: connected.open())
     monkeypatch.setattr(remote_engines, "published", lambda name: {
@@ -379,15 +382,37 @@ def test_a_catalog_is_kept_only_for_the_build_that_answered_it(connected, monkey
         "engine_version": engine.build[0], "engine_build_sha": engine.build[1]})
 
     def read(request):
+        response = answer(request)
         if replaced:
-            engine.build = ("7.2.1", "build-two")
+            engine.build = (first[0], "build-two")
+            engine.selected = {"source": "claude", "models": [{**ROW, "supportedOptions": [LIFETIME]}]}
+        return response
+
+    engine[path] = read
+    assert model_catalog("claude", requested_model=LISTED, engine=connection)["models"] == [ROW]
+    engine[path] = answer
+    if replaced == "then_back":
+        engine.build, engine.selected = first, offers
+    target = {"source": "claude", "resolved_model": LISTED, "connection": connection}
+    offered = transport.prepare_processing_target(target)[source.CACHE_OPTIONS_KEY]
+    assert offered == ([LIFETIME] if replaced is True else list(BOTH))
+    assert sum("model-sources" in p for p in asked) == 1 + bool(replaced)  # whichever build serves now is asked for its own
+
+
+def test_a_catalog_read_before_the_build_is_known_is_returned_but_not_kept(connected):
+    """No handshake had proven the build when the fit's read began. The fit still gets its catalog, and the build that is
+    known afterwards is asked for its own options."""
+    engine, path = _Engine(), "/v2/model-sources/claude/models"
+    known, engine.build = engine.build, None
+    asked, answer = connected(engine), engine[path]
+
+    def read(request):
+        engine.build = known
         return answer(request)
 
     engine[path] = read
-    model_catalog("claude", requested_model=LISTED, engine=connection)
-    target = {"source": "claude", "resolved_model": LISTED, "connection": connection}
-    assert transport.prepare_processing_target(target)[source.CACHE_OPTIONS_KEY] == list(BOTH)
-    assert sum("model-sources" in p for p in asked) == 1 + replaced  # the new build is asked for its own
+    assert model_catalog("claude", requested_model=LISTED)["models"] == [ROW]
+    assert _offered() == BOTH and sum("model-sources" in p for p in asked) == 2
 
 
 def test_a_build_is_asked_once_and_one_without_the_options_again_later(connected, monkeypatch):
