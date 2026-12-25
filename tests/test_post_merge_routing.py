@@ -56,6 +56,34 @@ def _repo_github(*args, **kwargs):
     return github
 
 
+@pytest.mark.parametrize("last_page,allowed", [
+    ([], True), (["unlabeled"], False), (["unlabeled", "labeled"], True), (None, False),
+], ids=["nothing after it", "removed later", "added again", "unreadable"])
+def test_the_owners_label_is_judged_by_its_last_event_across_pages(monkeypatch, capsys, last_page, allowed):
+    """The owner added the label on the first page of the events; what the last page says decides."""
+    import io
+    import json
+
+    pulls, first, second = (f"https://api.github.com/repos/{REPO}/{path}" for path in (
+        f"commits/{OLD}/pulls?per_page=100", "issues/7/events?per_page=100", "issues/7/events?per_page=100&page=2"))
+    landed = {**_pr(7, OLD), "base": {"ref": "ouroboros", "repo": {"full_name": REPO}}}
+    events = [{"event": event, "actor": {"login": "razzant"}, "label": {"name": "book-growth"}}
+              for event in ("labeled", *(last_page or ()))]
+    pages = {pulls: ([landed], ""), first: (events[:1], f'<{second}>; rel="next"'), second: (events[1:], f'<{first}>; rel="first"')}
+
+    def urlopen(request, timeout):
+        if last_page is None and request.full_url == second:
+            raise OSError("unavailable")
+        items, link = pages[request.full_url]
+        response = io.BytesIO(json.dumps(items).encode())
+        response.headers = {"Link": link}
+        return response
+
+    monkeypatch.setattr(routing.urllib.request, "urlopen", urlopen)
+    assert routing.growth_allowed(routing.GitHub(REPO, ""), OLD, "razzant") is allowed
+    assert ("label of #7 could not be read" in capsys.readouterr().out) is (last_page is None)
+
+
 def test_a_culprit_gets_one_new_issue_and_no_pr_comment():
     culprit = "c" * 40
     github = FakeGitHub(prs={culprit: [_pr(2066, "d" * 40), _pr(2067, culprit, login="author")]})

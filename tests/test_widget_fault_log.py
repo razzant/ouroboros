@@ -223,6 +223,7 @@ def test_two_confirmed_widget_faults_stay_readable_after_a_torn_post(tmp_path, c
         return write(fd, data, path)
 
     monkeypatch.setattr(utils, "_write_fd_fully", break_first_post)
+    monkeypatch.setattr(utils, "_blank_half_row", lambda *_args: None)  # a power cut: nobody is left to blank it
     assert client.post("/api/widgets/fault", json={**FAULT, "message": "torn report"}).status_code == 503
     for message in ("first complete report", "second complete report"):
         response = client.post("/api/widgets/fault", json={**FAULT, "message": message})

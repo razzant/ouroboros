@@ -144,6 +144,13 @@ def publish_panic_input(data_dir=None, *, again: bool = False) -> None:
         publication.finish(False)
 
 
+def panic_input_stands(data_dir=None) -> None:
+    """The name already holds this Panic's input, as another process saved it: the stop here writes none in its place."""
+    with _PANIC_PUBLISHED:
+        publication = _PANIC_INPUTS.setdefault(panic_root(data_dir), _PanicInput())
+    publication.place()
+
+
 def panic_input_written(timeout: float, data_dir=None) -> bool:
     """Whether this process's Panic input for ``data_dir`` was saved and flushed, waiting at most ``timeout``,
     also for a publication a concurrent acceptance is about to start (a second press of the same door)."""

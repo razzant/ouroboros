@@ -1441,7 +1441,7 @@ def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]]
         detail = "Global budget exhausted: no new cycle starts until the limit allows one. The campaign stays on."
     elif enabled and (PENDING or project):
         status = "waiting_for_idle"
-        detail = "Waiting for active tasks to finish before the next evolution cycle."
+        detail = "The next cycle starts once no other task is left, paused ones included. Activity lists them."
     elif enabled:
         status = "idle_ready"
         detail = "Idle and ready to queue the next evolution cycle."
