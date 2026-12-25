@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import extension_companion, platform_layer, process_custody
-from ouroboros.extension_companion import CompanionDescriptor, CompanionPortRefused, CompanionSupervisor
+from ouroboros.extension_companion import CompanionDescriptor, CompanionRefused, CompanionSupervisor
 from tests._extension_dispatch_harness import _restore_server_pid  # noqa: F401 (autouse fixture)
 
 _NAMES_LISTENERS = sys.platform == "win32" or shutil.which("lsof")  # a slim Linux may have nothing that tells
@@ -304,12 +304,16 @@ def test_a_crash_ends_the_leftover_child_before_the_helper_starts_again(helper):
     assert _gone(successor)
 
 
-@pytest.mark.parametrize("end", ["turned_off", "turned_off_and_on", "by_itself"])
-def test_a_helper_that_left_its_work_to_a_child_runs_while_that_child_does(helper, end):
+@pytest.mark.parametrize("end", ["turned_off", "turned_off_and_on", "by_itself", "first_look_failed"])
+def test_a_helper_that_left_its_work_to_a_child_runs_while_that_child_does(helper, monkeypatch, end):
     """A command that starts a daemon and exits cleanly: its daemon goes on, turning the skill off ends it, and one that
-    ended by itself is not called running."""
+    ended by itself is not called running. A look at the group that could not tell once ends nobody."""
     supervisor = helper.supervisor()
     _root, child = helper.start(supervisor)
+    if end == "first_look_failed":
+        read, looks = extension_companion._tree_remains, []
+        monkeypatch.setattr(extension_companion, "_tree_remains",
+                            lambda proc, **kw: looks.append(proc) if not looks else read(proc, **kw))
     helper.end_root(0)
     _until(lambda: supervisor._runtimes["skill:bridge"].lingers, "the child's work was not seen to go on")
     assert not _gone(child) and supervisor.companion_ownership("skill", ["bridge"]) == ([], {})
@@ -372,7 +376,7 @@ def test_the_next_server_replaces_its_own_proven_leftover_and_names_an_unproven_
         assert root.pid != left.pid and successor != child and _gone(left.pid) and _gone(child)
         return
     monkeypatch.setattr(extension_companion, "port_listeners", _told)
-    with pytest.raises(CompanionPortRefused) as refused:
+    with pytest.raises(CompanionRefused) as refused:
         supervisor.start(helper.descriptor())
     assert f"left running, not proven this installation's own: companion:skill:bridge pid={left.pid}" in caplog.text
     said = str(refused.value)
@@ -480,7 +484,7 @@ def test_a_port_another_skill_of_this_server_uses_is_said_to_be_that_skills(help
     helper.start(supervisor)
     other = helper.descriptor()
     other.skill_name = "other"
-    with pytest.raises(CompanionPortRefused, match=f"^Port {helper.port} is in use by the skill skill. Turn one"):
+    with pytest.raises(CompanionRefused, match=f"^Port {helper.port} is in use by the skill skill. Turn one"):
         supervisor.start(other)
 
 

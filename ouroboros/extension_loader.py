@@ -30,7 +30,7 @@ from ouroboros.contracts.plugin_api import (
 from ouroboros.deployment_extensions import change_refusal, discloses_failure, failure_words
 from ouroboros.event_bus import get_global_event_bus
 from ouroboros.extension_contributions import stage_contributions
-from ouroboros.extension_companion import CompanionDescriptor, CompanionPortRefused, get_global_supervisor, is_server_process  # noqa: F401
+from ouroboros.extension_companion import CompanionDescriptor, CompanionRefused, get_global_supervisor, is_server_process  # noqa: F401
 from ouroboros.extension_ui_validation import (
     _assert_ws_message_type,  # noqa: F401
     WIDGET_FRAME_MAX_HEIGHT,  # noqa: F401
@@ -572,8 +572,8 @@ def ensure_companions_running(
 
 
 def _load_failure(name: str, exc: BaseException, what: str = "load") -> str:
-    """The words a failed load is recorded with; a companion's refused port is already the sentence its card shows."""
-    plain = isinstance(exc, CompanionPortRefused)
+    """The words a failed load is recorded with; a companion's refused start is already the sentence its card shows."""
+    plain = isinstance(exc, CompanionRefused)
     return ("" if plain else f"skill {name!r} {what} failure: ") + failure_words(name, exc, typed=not plain)
 
 

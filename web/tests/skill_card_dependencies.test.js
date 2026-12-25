@@ -37,13 +37,15 @@ test('a retained companion warns on a loaded skill alongside any independent fai
     assert.ok(!traysOf(renderInstalledSkillCard(live)).includes(warning));
 });
 
-test('a port another program holds leaves the switch for the next try; any other failed start asks for a repair first', () => {
+test('a port another program holds, or an earlier process still ending, leaves the switch; any other failed start asks for a repair', () => {
     const off = (load_error) => onExtension({ enabled: false, load_error });
     const taken = 'Port 4321 is in use by node (process 812). Ouroboros can\'t tell whether it started that program, '
         + 'so it left it running. Close it or ask Ouroboros in chat, then start this skill again.';
     assert.equal(installedSkillModel(off(taken)).lockReason, '');
     const card = traysOf(renderInstalledSkillCard(off(taken)));
     assert.ok(card.includes('process 812') && card.includes('then start this skill again.') && !card.includes('data-skill-action="repair"'));
+    const earlier = 'The process daemon that this skill started before has not ended yet. Turn the skill on again once it has.';
+    assert.equal(installedSkillModel(off(earlier)).lockReason, '');
     assert.equal(installedSkillModel(off('skill \'demo\' load failure: ImportError: boom')).lockReason, 'Ask Ouroboros to fix it first.');
 });
 

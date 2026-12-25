@@ -365,6 +365,7 @@ def _run_skill_subprocess(
                 raise  # its kill and wait used this command's allowance; a Stop says below that no end was seen
         for reader in (stdout_thread, stderr_thread):
             reader.join(timeout=2 if stop_by is None else min(2, seconds_left(stop_by)))
+        lost = overflow_flag["stdout"] or overflow_flag["stderr"]  # also what the last block brought after the exit
     except BaseException:
         _stop_failed_skill_start(proc, launch, confirmed, stop_by=stop_by, readers=(stdout_thread, stderr_thread))
         raise
@@ -387,7 +388,7 @@ def _run_skill_subprocess(
 
         raise WorkDomainUnsettled("The script's container process group has not been confirmed ended; its executor "
                                   "record is kept. Effects may have happened; do not repeat the operation blindly.",
-                                  (proc.returncode, bytes(stdout_buf), bytes(stderr_buf), overflowed))
+                                  (proc.returncode, bytes(stdout_buf), bytes(stderr_buf), lost))
     if stopped:
         raise CommandStopped(cmd, _stream_text(stdout_buf), _stream_text(stderr_buf), exit_observed=exited)
     if timed_out:
@@ -397,7 +398,7 @@ def _run_skill_subprocess(
             output=bytes(stdout_buf),
             stderr=bytes(stderr_buf),
         )
-    return proc.returncode or 0, bytes(stdout_buf), bytes(stderr_buf), overflowed
+    return proc.returncode or 0, bytes(stdout_buf), bytes(stderr_buf), lost
 
 
 def _deno_permission_args(ctx: ToolContext, permissions: List[str], state_dir: pathlib.Path,
@@ -602,7 +603,7 @@ def _render_skill_exec_result(
             header = (
                 f"⚠️ SKILL_EXEC_OVERFLOW: skill {skill_name!r} script {script_rel!r} "
                 f"exceeded stdout/stderr byte caps (stdout<={_MAX_STDOUT_BYTES}B, "
-                f"stderr<={_MAX_STDERR_BYTES}B) and was killed."
+                f"stderr<={_MAX_STDERR_BYTES}B). The rest of its output is lost; one that still ran was killed."
             )
         else:
             header = (

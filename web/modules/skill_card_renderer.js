@@ -136,14 +136,14 @@ function repairableSource(skill) {
         && /^skills\/(external|clawhub|ouroboroshub)\//.test(payloadRoot);
 }
 
-// A port another program holds is freed outside the skill: no repair of its files, and the switch stays for the next try.
-const portRefused = (skill) => /^Port \d+ /.test(String(skill.load_error || ''));
+// Another program's port, or the skill's own earlier process, ends outside its files: nothing to repair, the switch stays.
+const startRefused = (skill) => /^(Port \d+|The process .+ that this skill started before) /.test(String(skill.load_error || ''));
 
 function repairReady(skill) {
     return repairableSource(skill)
         && (skill.review_status === 'blockers'
             || preflightFailed(skill)
-            || (Boolean(skill.load_error) && !missingGrantLoadError(skill) && !packagesInstallable(skill) && !portRefused(skill)));
+            || (Boolean(skill.load_error) && !missingGrantLoadError(skill) && !packagesInstallable(skill) && !startRefused(skill)));
 }
 
 function skillConflictReason(skill) {
