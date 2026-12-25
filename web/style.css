@@ -3408,7 +3408,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 /* The task status chip (DESIGN "Status marks"): a flat tint with the shared status mark first and the chip's words,
    in its explicit pair. Its body tone is the view's (task_phase_chip.js writes data-chip-tone): the live word crimson
    (white on the garnet), the owner's move amber, a known outcome in its tone (Done with warnings succeeds, Stopped is
-   neutral, Failed on dark the one white plate), anything else the neutral chip above. The mark takes the chip's ink, a
+   neutral, Failed on the garnet the one white plate), anything else the neutral chip above. The mark takes the chip's ink, a
    live one Ouroboros's; only its moving dots loop. */
 .chat-live-phase {
     gap: calc(var(--space-1) * 1.5);

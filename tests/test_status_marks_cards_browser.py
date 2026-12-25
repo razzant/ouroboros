@@ -237,11 +237,18 @@ def test_cards_activity_logs_and_budget_speak_the_status_marks(tmp_path, engine)
                         assert chip["markColor"] == (chip["color"] if hue == "ink" else tokens[HUE_INK[hue]]), (name, chip)
                         moving = shape == "moving" and motion != "reduce"
                         assert (chip["animation"] != "none") == moving, (name, motion, chip)
-                    # On dark a failure is the one white plate among the chips; light keeps its red pair.
-                    white = {name for name, chip in chips.items() if chip["body"] == "rgb(255, 255, 255)"}
-                    assert white == ({"failed"} if theme == "dark" else set()), chips
-                    assert theme == "dark" or (chips["failed"]["color"], chips["failed"]["body"]) == (
+                    # On a page a failure wears its own pair in both themes; in a garnet card it is the one white plate.
+                    assert (chips["failed"]["color"], chips["failed"]["body"]) == (
                         tokens["--status-error-fg"], tokens["--status-error-bg"]), chips["failed"]
+                    white = page.evaluate("""() => {
+                        const sheet = document.getElementById('sheet'), card = document.createElement('div');
+                        card.className = 'chat-live-card'; card.append(sheet.cloneNode(true)); document.body.append(card);
+                        const plates = [sheet, card].map((host) => [...host.querySelectorAll('[data-row]')]
+                            .filter((chip) => getComputedStyle(chip).backgroundColor === 'rgb(255, 255, 255)').map((chip) => chip.dataset.row));
+                        card.remove();
+                        return plates;
+                    }""")
+                    assert white == [[], ["failed"] if theme == "dark" else []], white
                     # A live chip keeps the moving dots' width in the owner's hue too: Working stays put.
                     assert abs(chips["parent"]["width"] - chips["working"]["width"]) <= 0.5, (chips["parent"], chips["working"])
                     # The unconfirmed ring is faint.

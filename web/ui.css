@@ -136,9 +136,9 @@
        ink on light. */
     --status-live-fg: var(--accent-light);
     --status-live-bg: var(--accent-10);
-    /* A failed work's chip: on dark the one white plate, so a failure is no red among the reds; light keeps its triple. */
-    --tone-failed: #ffffff;
-    --tone-failed-ink: #511425;
+    /* A failed work's chip: the failure's pair; inside the dark Ouroboros voice the one white plate (its materials). */
+    --tone-failed: var(--status-error-bg);
+    --tone-failed-ink: var(--status-error-fg);
     /* A reached limit's bar and the sentence under it (Costs): on dark light and plain, so amber stays with the mark and
        the words `Limit reached`. */
     --limit-reached: rgba(var(--neutral-rgb), 0.82);
@@ -512,8 +512,6 @@
     --status-ok-bg: var(--green-dim);
     --status-warn-word: initial;
     --status-error-word: initial;
-    --tone-failed: var(--status-error-bg);
-    --tone-failed-ink: var(--status-error-fg);
     --limit-reached: var(--amber);
     --limit-reached-ink: var(--status-warn-fg);
     --project-08: rgba(232, 121, 249, 0.08);
@@ -585,8 +583,10 @@
     --project-12: var(--surface-capsule-hover);
     --project-18: var(--surface-capsule-hover);
     --status-info-fg: #c0e0ff;
-    /* A failure's red sinks into the garnet, so its mark is a white dot with a red middle, wide enough to show both,
-       and a map's bud, too small for that, stands in a white ring. */
+    /* A failure's red sinks into the garnet, so its chip is the one white plate, its mark a white dot with a red middle,
+       wide enough to show both, and a map's bud, too small for that, stands in a white ring. */
+    --tone-failed: #ffffff;
+    --tone-failed-ink: #511425;
     --mark-failed: radial-gradient(circle closest-side, var(--tone-crimson) 33%, var(--tone-crimson-ink) 47%);
     --mark-failed-size: 9px;
     --mark-failed-ring: 0 0 0 1px var(--tone-crimson-ink);
