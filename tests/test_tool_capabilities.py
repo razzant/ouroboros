@@ -756,8 +756,8 @@ def test_burst_absorb_clause_states_the_prefix_write_cost():
     registry = ToolRegistry(repo_dir=tmp, drive_root=tmp)
     descriptions = {s["function"]["name"]: s["function"]["description"] for s in initial_tool_schemas(registry)}
     description = descriptions["schedule_subagent"]
-    assert "Same-round starts overlap" in description
-    assert "Either input risks a full cold prefix write" in description
+    assert "Helpers started in one round work at the same time" in description
+    assert "each may have to pay for its whole first request" in description
     assert "With mode=any_terminal it returns as soon as the FIRST child finishes" in descriptions["wait_tasks"]
 
 

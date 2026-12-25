@@ -31,91 +31,78 @@ def schedule_subagent_properties() -> Dict[str, Any]:
     a returned schema cannot corrupt every later `get_tools()`."""
     from ouroboros.tool_access import SUBAGENT_CAPABILITIES
     from ouroboros.configured_subagents import SESSION_ACCESS_LOWERING
+    from ouroboros.delegate_directory import run_folder_parameters
     from ouroboros.delegate_documents import attachment_parameters
     from ouroboros.delegate_readonly_inputs import input_files_parameter
+    from ouroboros.persistent_reasoning import effort_parameter
     from ouroboros.remote_placement import computer_request_parameters
-    from ouroboros.settings_scales import EFFORT_SCALE
     from ouroboros.subagent_work_order import knowledge_notes_parameter
 
     return {
         "mode": {"type": "string", "enum": ["ask", "plan", "agent"], "description":
-            "Agent-session execution mode. Omit for access-derived behavior; ask and plan run read-only. Plan questions return as artifacts for the starter."},
+            "For an agent session. ask answers and plan writes a plan, both only reading; agent does the work. Omitted: ask "
+            "where its access is readonly, else agent, also without a write_surface. The questions of a plan come back as files."},
         "subagent_id": {
             "type": "string",
             "description": (
-                "Exact actor id from Available subagents. The child freezes that row against later Settings edits."
+                "The exact id of a row in Available subagents. The helper keeps that row as it is now, whatever Settings say later."
             ),
         },
         **computer_request_parameters(),
         "supervisor": {
             "type": "string",
             "description": (
-                "Session-only supervisor: enabled API-model id from Available subagents (subscriptions too). "
-                "Captures model, effort, account and processing preference. Omitted: the model this work is set to, never a "
-                "temporary fallback; in my human's live voice call, the room's own where it has one."
+                "For an agent session: the API-model row (one on a subscription too) that watches it as nanny, with its model, "
+                "effort, account and tier. Omitted: the model this work is set to, never a temporary fallback; in my human's "
+                "live voice call, the room's own where it has one."
             ),
         },
         "access": {"type": "string", "enum": ["inherit", *SESSION_ACCESS_LOWERING], "default": "inherit", "description":
             (
-                'inherit (default) keeps owner-selected session access; readonly/workspace_write may only lower it. '
-                'API rows ignore it with disclosure. Select readonly for read-only session execution. write_surface '
-                'controls native child/nanny authority. With no task or product-write authority, an evidence-only '
-                'private checking copy owes no apply: do not call integrate_delegated_patch to apply or reject its '
-                'changes.'
+                "For an agent session: what it may do on the computer. inherit keeps what its row allows, the others only lower "
+                "it, and with readonly it just reads. Whether its changes are ever applied is write_surface's matter: without one "
+                "a writing session works in a private copy that is kept as evidence, with nothing to apply or reject. An API "
+                "helper ignores this field."
             )},
-        "objective": {"type": "string", "description": "Focused OUTCOME and scope, not steps. A session child forwards it to its run; a script can read as native orders."},
-        "expected_output": {"type": "string", "description": "Child's concrete handoff."},
-        "role": {"type": "string", "description": "Freeform lineage/UI role, e.g. architecture-reviewer; omit for none."},
-        "context": {"type": "string", "description": "Optional reference context, not instructions: purpose, prior decisions, material paths, recipes and details. For sessions it goes in the work order. See input_sources for what the host adds; it does not attach the whole conversation."},
+        "objective": {"type": "string", "description": "The outcome and its bounds, not the steps: a nanny passes these words on to its session, and would take steps for orders to itself. Whom to tell on the way, and when to stop, belongs here too; an API helper or a nanny can write to any task of this tree."},
+        "expected_output": {"type": "string", "description": "What the helper hands back: its content and its form."},
+        "role": {"type": "string", "description": "A short label such as architecture-reviewer: the helper reads it, and my human sees it as its name. Omit for none."},
+        "context": {"type": "string", "description": "Background, not instructions: purpose, earlier decisions, paths, recipes, details; a session reads it in its order. The helper does not see this conversation: input_sources says what the host adds."},
         "input_sources": {
             "type": "string", "enum": ["shared", "declared"],
             "description": (
-                (
-                    "Every child starts with my human's words for the work verbatim and dated, the marks in force and "
-                    'the knowledge outline and task authority. Native children/nannies get full SYSTEM/BIBLE '
-                    'and the body map. Omit or shared: normal work. Native adds '
-                    "room-claiming and linked note heads, my identity, life's top-level account (except nannies), room "
-                    'page, full assignment and eligible attachments. Sessions get the order and those heads. '
-                    "Starts and Continues may repeat eligible linked sources' complete rows from recorded link "
-                    "positions, including others' words (fit: delegate_start). declared: only for "
-                    'an independent first position or blind judge. Supply '
-                    'objective/context/constraints without automatically loaded note heads or other shared memory '
-                    '(identity, life account, room page), dialogue, inherited parent context or attachments in the brief. '
-                    "Give the question and common sources without my or peers' answers. Either choice can select "
-                    'knowledge_notes. Other knowledge stays one read away. A declared parent passes declared and refuses shared. '
-                    'Selection lasts this task and isolates no access. The assignment defines retention/collaboration; results/mail may broaden input.'
-                )
+                "What a helper knows at its start beside this assignment and my human's words for the work, the marks in force "
+                "and the knowledge outline, which every helper gets. shared (default) adds the opening texts of the notes held "
+                "for this room and of those they link. A session also gets what was said in a linked conversation since the link, "
+                "again at each start. An API helper or a nanny also gets my identity, the page of the room and the files that came "
+                "with the work; an API helper my story too (memory_view). "
+                "declared adds nothing but knowledge_notes and the files I name: for a blind judge or an independent first "
+                "position. The question and the common sources then go into objective and context, without my answer or a "
+                "peer's. A helper with declared input can only pass declared on. It is no wall: an API helper or a nanny can "
+                "still open my memory, and results and mail tell it more. That it writes a first position down before it reads "
+                "those of others, only the assignment can ask."
             ),
         },
-        "constraints": {"type": "string", "description": (
-            (
-                'Optional constraints/non-goals limit effects (writes, running reviewed code, services, '
-                'publication). Shell-reading harnesses such as Codex may retain scoped, granted read-only commands '
-                'for files and diffs.'
-            ))},
+        "constraints": {"type": "string", "description": "What the helper must leave alone: writes, running the code under review, services, publication."},
         "memory_view": {
             "type": "object",
             "description": (
-                "Omit for the role default. Widen by field: {\"knowledge\": true} gives the whole knowledge base, "
-                "not its outline. Fields: story, room_page, room_lanes, origin_words, other_conversations, "
-                "marks (all|room_and_global), knowledge, owner_words. An API child gets my story at the level my memory "
-                "fits at now, whole if I hold none, shortened records by address. story true sends it whole, false "
-                "omits it; room_page false omits the room's page. My human's words and active marks can be turned on, never off. "
-                "Other fields, owner_words false and marks none are refused here. Unknown values at child start: "
-                "refusal, role default, one event."),
+                "For an API helper or a nanny: more or less of my memory than its role gives, by field: story, room_page, "
+                "room_lanes, origin_words, other_conversations, knowledge as true or false, owner_words as true, marks as all or "
+                "room_and_global. An API helper gets my story at the level my memory fits at now, whole if I hold no such level; "
+                "story true sends it whole, false none. room_page false omits the room's page. knowledge true gives every note "
+                "whole instead of the outline. My human's words and the marks in force cannot be taken away. Any other value "
+                "stops nothing: the helper then starts with the view of its role."),
         },
         "memory_mode": {
             "type": "string",
             "enum": sorted(VALID_SUBTASK_MEMORY_MODES),
             "description": (
-                (
-                    'Execution-drive seed. forked (default) copies stable identity/WORLD/registry/knowledge; Project '
-                    'children skip copying knowledge. empty seeds that drive with nothing, not a blank context: canonical '
-                    'governance (BIBLE/SYSTEM/reference books) and shared data-root memory remain. shared is disabled for live local '
-                    'subagents. input_sources=declared is independent.'
-                )),
+                "What lies in the helper's own data folder at its start. forked (default): copies of my identity, world map, "
+                "list of data sources and, outside a Project, knowledge. empty: none of them. It changes no view: what the "
+                "helper is shown is input_sources and memory_view."),
         },
-        "workspace_root": {"type": "string", "description": "Existing start folder I can read (default: mine). A reader may start in a Git subfolder; self_worktree copies this folder, so it names a Git worktree root. Grants no access."},
+        "workspace_root": {"type": "string", "description": "An existing folder that I can read, for the helper to start in; a relative name is read from my folder. Omitted: my folder. It gives no right to write. self_worktree copies this folder, so there it is the root of a Git worktree; a reader may start in a subfolder. genesis takes none."},
         "write_surface": {
             "type": "string",
             # No empty-string member: Google Gemini's function-calling validator
@@ -126,92 +113,68 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             # self_worktree (the trap behind the read-only-audit cancel-storm). It is NOT
             # an acting VALID_WRITE_SURFACES member — it normalizes to the omit path.
             "enum": ["read_only", "self_worktree", "external_workspace", "genesis"],
-            "description": "read_only (default) keeps native child/nanny read-only. Which acting surfaces are allowed now for my own folder stands in Runtime context (mutative_subagent_surfaces); for another folder self_worktree can differ.",
+            "description": "Omitted or read_only: the helper changes no file. Which of the others I may grant now for my own folder stands in Runtime context (mutative_subagent_surfaces); for another folder self_worktree can differ.",
         },
-        "write_root": {"type": "string", "description": "Folder whose files an external_workspace child writes directly, shared: an ordinary folder, or inside Git the worktree root (a subfolder is refused: name it in objective). Omitted: workspace_root, else my own folder, else the work's one Git tree, made once. Never runtime data, including installed skills. Other surfaces ignore it."},
-        "directory_strategy": {
-            "type": "string", "enum": ["direct", "copy"],
-            "description": "Acting Agent sessions on ordinary folders: direct (default) edits the source; copy stages scope_paths and returns changes for apply. Omit both for read-only, Ask or Plan (direct without scope equals omission).",
-        },
-        "workspace": {
-            "type": "string", "enum": ["copy", "in_place"],
-            "description": "Acting Agent sessions on Git: copy (default) returns a private diff, rejectable as a whole; in_place writes in the child's own root (under self_worktree already its private copy) with no capture. Undo through Git; writers can mix edits. Omit for Ask or Plan.",
-        },
-        "scope_paths": {
-            "type": "array", "items": {"type": "string"},
-            "description": "Agent-session ordinary folders: relative inputs for copy (nonempty required), or direct capture footprint including future outputs. ['.'] selects the whole folder. Native children declare outputs on file/process tools.",
-        },
+        "write_root": {"type": "string", "description": "Folder whose files an external_workspace child writes directly, shared with whoever else works there: an ordinary folder, or inside Git the root of the worktree (a subfolder is refused: name it in objective). A relative name is read from my folder. Omitted: workspace_root, else my own folder, else the work's one Git tree, made once. The other surfaces ignore it."},
+        **run_folder_parameters("With a write_surface, for an agent session"),
         **attachment_parameters(
-            "Session children only (API children refuse both). First work-order start imports selected retained "
-            "inputs (parent manifest or owner_text mail, listed in the work order). Later starts, continuations and "
-            "replacements reselect. With declared inputs only these enter the scheduled manifest. Automatic folderless "
-            "lineage copies can include other files unless replaced by nonempty input_files. Read rights stay."),
+            "Only for an agent session's first start; a later start names its own. Files of my human's later mail (owner_text) "
+            "count too, and the order lists them all. Under declared input no other file comes with the assignment, but a "
+            "session without a folder still gets this tree's files unless input_files names some."),
         "inherited_attachment_paths": {
             "type": "array", "items": {"type": "string"},
-            "description": "Shared only: omit for default initial copies, [] for none, or list up to 32 distinct staged "
-            "attachments/<name> paths (images allowed) from initial inputs or owner_text mail (routed late answers "
-            "included, live quiz_answer excluded). The cutoff is at scheduling, even for unread mail. "
-            "Read rights and later addressed files stay. "
-            "attachment_paths imports within this set.",
+            "description": "Under shared input: which files of this work the helper gets with its assignment, by 'attachments/<name>', "
+            "at most 32, images too. Omitted: the usual ones. []: none. A file counts if it came with the work or in my human's mail "
+            "(owner_text, late answers too) before this call, read or not; the answer to a live question card does not. The helper can still open the "
+            "others, and later files addressed to it still come. attachment_paths chooses among these.",
         },
         **input_files_parameter(
-            "Omit write_surface or use read_only. Checks caller and child before queueing. [] gives an empty receipt. "
-            "API children use read_file. The first session start verifies retained bytes unless it replaces the selection."),
+            "Only for a helper without a write_surface. An API helper opens them with read_file."),
         **knowledge_notes_parameter(
-            "Checked before queueing. The first session start uses these whole current notes unless it selects its own. "
-            "Continuations and replacements reselect. An API child receives only the addresses. "
-            "Explicit selections work with declared input. Omit or [] for none."),
-        "protected_paths_grant": {"type": "boolean", "default": False, "description": "Allow the child to modify protected paths in its self_worktree, directly or by applying its own children's patches. Pro runtime mode needs it, Cyber Pro does not, lower modes refuse either way; I still re-check at integration."},
-        "external_tool_grants": {"type": "array", "items": {"type": "string"}, "description": "Optional extension/MCP tool names to grant this mutative child. Denied by default."},
+            "They go into the first start of a session; a later start names its own. An API helper gets the addresses and opens "
+            "them itself. Omitted or []: none."),
+        "protected_paths_grant": {"type": "boolean", "default": False, "description": "The helper may change protected files in its self_worktree, itself or by applying its own helpers' patches. Pro needs this grant, Cyber Pro does not, lower modes refuse either way. I check such files again when I integrate."},
+        "external_tool_grants": {"type": "array", "items": {"type": "string"}, "description": "Names of extension or MCP tools for a helper with a write_surface. Without this it has none, except in Cyber Pro."},
         "allowed_origins": {
             "type": "array", "items": {"type": "string"},
-            "description": "Exact HTTP(S) origins for assigned private-service browser work, e.g. http://192.168.1.20:5173; no paths, credentials or wildcards. Ordinary root/Main may name task-authorized services; delegated/external Presence callers may only select inherited origins. Omit to inherit, [] to remove. Other resource/control-plane boundaries remain.",
+            "description": "Private services that the helper's browser may open, as exact HTTP(S) origins such as http://192.168.1.20:5173, without paths or credentials. A root names those the task calls for; a helper and an outside chat only pass on what they were given. Omitted: mine. []: none. Other limits stay.",
         },
-        "delegation_intent": {"type": "string", "description": "Whether/how this child should delegate further, including children/grandchildren. Propagates through its delegation budget and prompt; defaults to the parent's intent."},
-        "may_mutate": {"type": "boolean", "default": False, "description": "Intent to allow this child acting descendants; ordinary mutative-subagent gating and depth/active caps still apply."},
-        "may_fan_out": {"type": "boolean", "default": True, "description": "Whether this child may have more than one direct child: false allows one admitted in its whole lifetime, a finished one included. The per-root active cap still applies."},
-        "max_children": {"type": "integer", "default": 0, "description": "Cap on the direct children this child may ever start, finished ones included; a start past it is refused (0 = inherit my cap; never above it)."},
+        "delegation_intent": {"type": "string", "description": "Whether and how the helper should ask helpers of its own, at every level below it. Omitted: the instruction I was given myself."},
+        "may_mutate": {"type": "boolean", "default": False, "description": "The helper may start helpers that write, as far as the switches and limits for that allow."},
+        "may_fan_out": {"type": "boolean", "default": True, "description": "false: the helper may start one helper in its whole lifetime, a finished one included."},
+        "max_children": {"type": "integer", "default": 0, "description": "How many helpers it may ever start, finished ones included. 0 (default) does not forbid them: my own limit holds, which no number raises."},
         "requested_depth": {
             "type": "integer", "default": 0,
-            "description": "Intended absolute nesting depth from root=0 (child=1, grandchild=2). Recorded as my request; never changes configured caps. 0/omitted: no request.",
+            "description": "How deep I mean this tree to go, counted from the root as 0: a helper of the root is 1, its own helper 2. It is only recorded and changes no limit. 0: nothing said.",
         },
         "required_capabilities": {
             "type": "array",
             "items": {"type": "string", "enum": list(SUBAGENT_CAPABILITIES)},
-            "description": "Required capabilities (e.g. shell/write); select by enum, not prose. Checked against the selected profile before spawning.",
+            "description": "What the work cannot do without. If the rights given here do not cover it, the call is refused before a helper exists.",
         },
-        "effort": {
-            "type": "string", "enum": ["auto", *EFFORT_SCALE], "default": "auto",
-            # `auto` is the provider-safe spelling of omission (a strict schema may fill it).
-            "description": (
-                "Model-named effort wins. Otherwise Cyber Pro applies an explicit request as asked; other modes honor the "
-                "owner pin or clamp to helper bounds. auto/omitted keeps the pin or inherits my working level within bounds. "
-                "The receipt says so; for sessions this is the delegated run's effort."
-            ),
-        },
+        "effort": effort_parameter("The helper's result tells of such a change. For an agent session it is the session's effort, "
+                                   "not its nanny's."),
         "persistent": persistent_parameter(),
         "deadline_at": {
             "type": "string",
-            "description": "ISO-8601 UTC instant after which this child's work is no longer useful. NARROWING ONLY: the earlier of this and the parent's deadline wins; omission inherits the parent's.",
+            "description": "ISO-8601 UTC time after which the helper's work is no longer useful. It only shortens: the earlier of this and my own deadline holds. Omitted: mine.",
         },
         "acceptance_claims": {
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "Checkable done claims as strings; omit unless I can name real checks. "
-                "Contract acceptance_claims assigns IDs claim_1..N in order. "
-                "verify_and_record links receipts by criterion_id for per-claim support at absorption. Parent claims are NEVER inherited. "
-                "Omitted, empty or blank means no claims."
+                "What must be true for the work to be done, as sentences somebody can check. They become claim_1, claim_2 and so "
+                "on in this order, and verify_and_record links a receipt to one by that id. Mine are not handed down. Omitted or "
+                "empty: none."
             ),
         },
         "route_options": {
             "type": "object",
             "description": (
-                "OpenRouter serving preferences for this child alone from its first send (only, ignore, order, sort, "
-                "quantizations, allow_fallbacks, max_price...; inspect_route first). Omit to inherit my standing "
-                "choice for its exact route; {} drops only that standing choice (Settings, my human's words and host "
-                "pins still bind), and the result says so. On another lane {} changes nothing and other options are "
-                "refused before any start. Its descendants never inherit them."
+                "OpenRouter choices for this child alone, from its first request on: only, ignore, order, sort, quantizations, "
+                "allow_fallbacks, max_price and others (inspect_route shows what the route offers). Omitted: my standing choice for "
+                "that exact route. {}: without that choice, while Settings, my human's words and the host's pins still hold. On a "
+                "route outside OpenRouter {} changes nothing, and anything else refuses the start. Its descendants never inherit them."
             ),
         },
     }

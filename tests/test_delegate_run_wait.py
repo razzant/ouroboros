@@ -663,8 +663,7 @@ def test_a_hold_resumed_on_owner_words_after_its_park_sleeps_again_on_its_next_l
 def test_the_frozen_delegate_wait_contract_says_its_result_is_owed_to_the_next_request(tmp_path):
     """Frozen ABI: the five delegate verbs, delegate_wait's arguments and its str publisher are unchanged; the meaning of
     its result changed and the description says so (a signature equality alone would not show that). What each mode
-    keeps is said in the tool's own lead, in wait_task's words: the custom-tool wire drops parameter descriptions; the
-    parameter says it in the one wording the task waits splice in."""
+    keeps is said by the parameter, in the one wording the task waits splice in; it arrives on the narrowest wire too."""
     import inspect
 
     from ouroboros.delegate_supervision import delegate_wait_entry
@@ -681,23 +680,20 @@ def test_the_frozen_delegate_wait_contract_says_its_result_is_owed_to_the_next_r
     assert set(properties["sleep_mode"]["enum"]) == set(SLEEP_MODES), "the task waits' modes, no other"
     held = properties["sleep_mode"]["description"]
     assert SLEEP_MODE_WORDS in held and SLEEP_MODE_WORDS in SLEEP_PARAMS["sleep_mode"]["description"], "one wording"
-    assert "with no continuation owner it waits in this call" in held
+    assert "released once my state is saved, unless something live keeps it (the answer names it)" in held
+    assert "a task that cannot be saved waits inside the call, and warm and cold are refused there" in held
     assert not any(character.isdigit() for character in held), "what stays held, in words and no numbers"
     assert list(inspect.signature(wait.handler).parameters) == list(inspect.signature(delegate_wait_entry).parameters)
     assert wait.handler.__wrapped__ is delegate_wait_entry, "the one ToolResult->str publisher wraps the entry"
     text = " ".join(wait.schema["description"].split())
-    modes = "Explicit in_slot keeps the process and same-call result while yielding acting capacity; warm/cold choose"
     wire = project_function_tools_to_openai_custom([{"type": "function", "function": wait.schema}]).wire_tools()
-    lead = wire[0]["custom"]["description"]  # some providers see only this projection: it must say what each mode does
-    no_owner = "Without a continuation owner an omitted or in_slot mode waits in-process on the same sources, and warm"
-    for said in (modes, "(warm keeps your process, cold releases it)", no_owner):
-        assert said in text and said in lead, said
-    assert "this wait's result is then owed to your next model request" in text
-    assert "Otherwise a sleep returns sleep_armed" in text and "it returns sleep_armed" not in text
-    assert "unless named live custody or a conversation turn keeps it warm" in text
-    assert "yields acting capacity" in text and "with no further call" in text
-    assert "Each wake is delivered once and counts as shown only when shown whole" in text
-    assert "a wait_sec an old transcript passes is accepted and sizes nothing" in text
+    assert held in wire[0]["custom"]["description"], "some providers see only this projection: it must say what each mode does"
+    for said in ("What is already there answers at once: a run that has ended, a new question, an earlier wake I have not read",
+                 "Otherwise the sleep begins after this batch of calls", "there is no other time limit",
+                 "What woke me reaches my next request by itself, with no further call",
+                 "a count missing from observed_activity was not reported and is not zero",
+                 "leaf_live_input says when the route can take words in, not that the run is alive"):
+        assert said in text, said
     assert "wait_sec" in inspect.signature(delegate_wait_entry).parameters, "accepted, though the schema offers none"
 
 

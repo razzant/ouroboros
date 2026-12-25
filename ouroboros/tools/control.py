@@ -22,7 +22,6 @@ from ouroboros.config import (
     load_settings,  # noqa: F401
     save_settings,  # noqa: F401
 )
-from ouroboros.delegate_git_range import STAGED_INDEX
 from ouroboros.depth_evidence import parse_task_depth  # noqa: F401
 from ouroboros.memory_texts import edit_properties
 from ouroboros.headless import prepare_task_drive, task_state_dir  # noqa: F401
@@ -179,25 +178,20 @@ _START_CHOICE_PARAMS = {
 # Facts SYSTEM holds in every mode, Nano included, stay there: the depth cap ("Depth bounds how DEEP delegation
 # goes") and "Runtime `data/` is never a `write_surface`"; genesis as the deliverable also has its own carriers.
 _SCHEDULE_SUBAGENT_DESCRIPTION = (
-    "One objective; read the handoff (task_id). Writes own knowledge notes, memory marks, "
-    "chronicle drafts; no commits, tool self-grants or identity/scratchpad. "
-    # The default child reads; only a write_surface value below makes it acting. Both words stay in this lead,
-    # which is all a custom projection without parameter prose shows of that choice.
-    "Default native READ-ONLY: repo/data/history, web/browser; no other writes or shell/review/runtime/skills. "
-    "workspace_root: existing (default mine; omit for genesis). "
-    f"Owner picks computer. input_files: read-only file/git_range {STAGED_INDEX}. "
-    "ACTING write_surface: self_worktree (Git only) isolates eligible files incl. uncommitted (integrate_subagent_patch); "
-    "external_workspace shares write_root or workspace_root (match if both), else my folder, else one Git tree, made once; "
-    "in Git both take the worktree root, never a subfolder; "
-    "genesis: own empty durable Git repo. Harness copies: integrate_delegated_patch. "
-    "Non-acting sessions: private evidence-only copies, configured access or access='readonly'. "
-    # The input choice stays here for the same reason: the ordinary choice first, then the deliberate exception.
-    "Omit input_sources: shared room or inherited declared (blind only). "
-    "Shared: inherited_attachment_paths=[] skips opening copies; sessions/Continue may carry whole eligible linked rows. "
-    "First session start: persistent=owner's verbatim opt-in; whole knowledge_notes even declared. "
-    "API: knowledge_read addresses. Reselect; []/omit for none. "
-    "Cyber: bounded review/skill/runtime. Same-round starts overlap. Either input risks a full cold prefix write. "
-    "Native: message any task in-tree; set interim reports, recipients, when to stop."
+    "Give a helper one objective: a task of this work with a view of its own, whose result I read by the returned task_id "
+    "(wait_tasks, get_task_result). Helpers started in one round work at the same time, and each may have to pay for its whole "
+    "first request. "
+    # The default child reads; only a write_surface value below makes it acting.
+    "By default a helper only reads: repository, data, history, web and browser. It has no shell, no reviews and no hand in the "
+    "runtime or in skills, and writes only knowledge notes, memory marks and chronicle drafts in its own name. With "
+    "write_surface it changes files, runs commands and can ask for a review, but it cannot commit, grant itself tools or "
+    "change my identity or scratchpad; in Cyber Pro only its contract and each tool's own checks bind it. "
+    "self_worktree: in a private copy of a Git folder, uncommitted files included, ignored ones not; I apply the result with "
+    "integrate_subagent_patch. external_workspace: the files of a folder themselves, which helpers can share. genesis: in a "
+    "new, empty Git repository of its own. What a helper's agent session writes in a private copy the helper takes over with "
+    "integrate_delegated_patch. "
+    "A session can also be sent, whole, what was said in conversations linked in this work's notes, other people's words included. "
+    "input_sources='declared' keeps that, my memory and my view out of a start, for a blind judge or an independent first position."
 )
 
 
