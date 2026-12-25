@@ -39,10 +39,8 @@ def _drain(tmp_path, messages, ctx=None, *texts):
     return messages
 
 
-def _unit_id(messages, index):
-    from ouroboros import context_compaction as cc
-
-    return next(unit.unit_id for unit in cc.context_units(messages, scope="dialogue") if unit.start == index)
+def _name(note):
+    return next(block["_context_capsule"]["unit_id"] for block in note["content"] if "_context_capsule" in block)
 
 
 def test_an_arrival_names_the_notes_in_view_and_changes_no_earlier_message(tmp_path):
@@ -53,8 +51,8 @@ def test_an_arrival_names_the_notes_in_view_and_changes_no_earlier_message(tmp_p
     _drain(tmp_path, view)
     assert json.dumps(view[:4], sort_keys=True) == before  # append only: earlier messages keep their bytes
     assert view[-1]["content"] == (
-        f"[Message from my human]: {WORDS}\n[Host fact: your working-view notes in view now: {_unit_id(view, 1)}, "
-        f"written not recorded, «Goal: keep the reply short.»; {_unit_id(view, 2)}, written 2026-11-13 19:40 UTC, "
+        f"[Message from my human]: {WORDS}\n[Host fact: your working-view notes in view now: {_name(goal)}, "
+        f"written not recorded, «Goal: keep the reply short.»; {_name(dated)}, written 2026-11-13 19:40 UTC, "
         "«Decided: send on Friday.»]")
 
 

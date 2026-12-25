@@ -928,7 +928,8 @@ def test_a_note_saved_as_my_turn_returns_as_input_after_its_queued_fold_settles(
     label) and a fold it queued on that very view, naming the first. The next request applies that fold on the view
     it was chosen on (the role change would move the note's positional id), then carries the second note as the host's
     input with its text and metadata unchanged (``context_renewal.notes_as_input``); a later fold can name it."""
-    from ouroboros.tools.compact_context import _compact_context, record_context_view, view_notes
+    from ouroboros.context_compaction import context_units
+    from ouroboros.tools.compact_context import _compact_context, record_context_view
     from tests._working_notes import _note, _undated
 
     f = main_loop
@@ -937,7 +938,7 @@ def test_a_note_saved_as_my_turn_returns_as_input_after_its_queued_fold_settles(
     assert older["role"] == newer["role"] == "assistant"
     f.messages = [*f.messages, older, newer]
     record_context_view(f.ctx, f.messages, [])  # the saved work's last observed view
-    named = next(note["id"] for note in view_notes(f.messages) if note["first_line"] == "First legacy finding.")
+    named = next(unit.unit_id for unit in context_units(f.messages, scope="dialogue") if f.messages[unit.start] is older)
     assert "Working view requested" in _compact_context(f.ctx, working_note="The first finding stands.",
                                                         replace_note_ids=[named])
     receipts = []

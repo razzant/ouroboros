@@ -407,9 +407,16 @@ def residue_by_kind(messages: list) -> dict:
     return {kind: {"units": units_, "tokens": tokens} for kind, (units_, tokens) in sorted(residue.items())}
 
 
+def note_name(meta: dict | None, unit_id: str) -> str:
+    """The name a note keeps: the ``view:…`` id its own fold gave it, which no later fold moves; a note without one
+    (written before those ids, or by a helper) has only the unit id of its place. ``replace_note_ids`` takes both."""
+    given = str((meta or {}).get("unit_id") or "")
+    return given if given.startswith("view:") else unit_id
+
+
 def view_notes(messages: list, *, own: bool = False) -> list:
     """The working-view notes in ``messages``, in transcript order: ``{id, written, first_line}`` for every capsule
-    except a host source view, under the unit id inspect shows and ``replace_note_ids`` takes; ``own``: only the notes
+    except a host source view, under the name it keeps (``note_name``), which ``replace_note_ids`` takes; ``own``: only the notes
     the mind authored (``authorship`` actor, as the round facts count its own notes), never a helper's or one whose
     author is not recorded. ``written`` is ``context_compaction.note_written``: the note's own write time, or "not
     recorded" for a note older than that. The one reader of notes for a fold receipt and an arrival line."""
@@ -422,7 +429,7 @@ def view_notes(messages: list, *, own: bool = False) -> list:
             continue
         unit = _unit_from_slice(messages, index, index, trace_refs_by_tool_call_id={}, capsule_meta=meta)
         if unit is not None:
-            notes.append({"id": unit.unit_id, "written": note_written(meta), "first_line": _first_line(message)})
+            notes.append({"id": note_name(meta, unit.unit_id), "written": note_written(meta), "first_line": _first_line(message)})
     return notes
 
 
@@ -973,7 +980,8 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         if kind == "capsule":
             meta = _capsule_metadata(messages[unit.start])[1]
             row.update(authorship=meta.get("authorship") or "unrecorded", first_line=_first_line(messages[unit.start]),
-                       **({} if meta.get("retention") == "source_view" else {"written": note_written(meta)}))
+                       **({} if meta.get("retention") == "source_view" else {
+                           "written": note_written(meta), "note_id": note_name(meta, unit.unit_id)}))
         elif kind == "tool":  # one model turn: how many calls it made, of which tools (fold_last_n counts turns)
             names = turn_calls(messages, unit.start)
             row.update(calls=len(names), tools=turn_shape(names))
@@ -1023,7 +1031,7 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         # Every note standing in the view in one place, whichever page its unit row lands on (a host source view
         # is no note), and where the observed send's cache read ended among the listed units: facts, no advice.
         "notes": {"count": len(notes), "tokens": sum(row["tokens"] for row in notes),
-                  "listed": [{key: row[key] for key in ("unit_id", "tokens", "written")} for row in notes]},
+                  "listed": [{key: row[key] for key in ("note_id", "tokens", "written")} for row in notes]},
         "cached_prefix": cached_prefix(observed, units),
         "origin_totals": origin,
         "schema_names": [s["function"]["name"] for s in observed["tool_schemas"]],
@@ -1041,7 +1049,7 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
                  "one. A large menu lists counts and sample addresses. "
                  "Select complete unit IDs to keep and write a local working_note; "
                  "a restore_unit_refs entry is {checkpoint_ref: restore_checkpoint, unit_id, raw_sha256}. Earlier notes "
-                 "stay unless replace_note_ids names them (notes lists every note in view by unit_id, tokens and when "
+                 "stay unless replace_note_ids names them (notes lists every note in view by note_id, tokens and when "
                  "it was written; capsule rows add authorship and first_line). cached_prefix is the provider's count of "
                  "the observed send's input and cache read and, by host estimate, the first listed unit that read did "
                  "not hold whole; unknown where this view holds no such counts, its place also where the cached count "
@@ -1187,12 +1195,13 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
     review_notes = resolve_observed_review_notes(review_notes or [], observed)
     named = list(replace_note_ids or ())
     if named or any(unit_id.startswith("view:") for unit_id in keep_unit_ids or ()):
-        # Each note by inspect's unit id and by the view:... id its own fold's receipt gave, which no later fold moves (a
-        # restored note keeps its source's unit id there: that name stays the source's).
-        own = {unit.unit_id: str((_note_meta(observed["messages"][unit.start]) or {}).get("unit_id") or "")
+        # Each note by inspect's unit id and by the name it keeps (``note_name``); a copy restored beside it is a source
+        # view, whatever its record holds: the name stays the note's.
+        own = {unit.unit_id: _note_meta(observed["messages"][unit.start]) or {}
                for unit in context_units(observed["messages"], scope="dialogue")
                if unit_kind(observed["messages"], unit) == "capsule"}
-        notes = {**{given: unit_id for unit_id, given in own.items() if given.startswith("view:")}, **{key: key for key in own}}
+        notes = {**{note_name(meta, unit_id): unit_id for unit_id, meta in own.items() if meta.get("retention") != "source_view"},
+                 **{key: key for key in own}}
         unknown = [unit_id for unit_id in named if unit_id not in notes]
         named = list(dict.fromkeys(notes.get(unit_id, unit_id) for unit_id in named))
         keep_unit_ids = None if keep_unit_ids is None else [notes.get(unit_id, unit_id) for unit_id in keep_unit_ids]
