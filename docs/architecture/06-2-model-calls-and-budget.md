@@ -1,6 +1,6 @@
 # 6.2 Agent Core — Model Calls, Usage & Budget
 
-I choose my model with `switch_model`, a helper's with `schedule_subagent`; `inspect_route` reads a route. A spent limit of money refuses calls.
+I choose my model with `switch_model`, a helper's with `schedule_subagent`; `inspect_route` reads a route. A spent limit refuses calls.
 
 The words used here are explained in §10 "Words used here". A **route** is a provider with its address, key and model; my routes go through an API, a local server or a subscription. The **engine** is Claudexor, the program that holds my human's subscriptions and runs coding agents. Waiting, pausing, sleeping and going on after an interruption are covered in §6.8, my human's own servers, Kimi, Z.ai and proxies in §6.16, and Safety and the mode Cyber Pro in §6.1. The context modes Max, Low and Nano are in §6.6, and the queue with its lock `Q` is in §5. Only a real request shows whether a route answers now; what a read of quota proves is in [PASSIVE_QUOTA_READ](../PASSIVE_QUOTA_READ.md). An unknown price refuses nothing while money is left; at a spent total budget an API call without a known price is refused like a paid one.
 
