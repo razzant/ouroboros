@@ -255,6 +255,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         **capture_schema_choices(ctx),
         "seen": sorted(seen), "owner_directives": getattr(ctx, "_owner_directives", []), "owner_evidence": list(getattr(ctx, "_owner_evidence", None) or ()),
         "sleep_interaction_seen": dict(getattr(ctx, "_sleep_interaction_seen", None) or {}),
+        "shown_wakes": dict(getattr(ctx, "_shown_wakes", None) or {}),  # each run's last wake shown whole, its ACK saved or not
         "held_dependencies_seen": dict(getattr(ctx, "_held_dependencies_seen", None) or {}),
         "held_dependencies_order": dict(getattr(ctx, "_held_dependencies_order", None) or {}),
         "held_dependency_sources": dict(getattr(ctx, "_held_dependency_sources", None) or {}),
@@ -1279,6 +1280,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     if same:
         ctx.unconfirmed_routing_acts += [{"about_work": work, "told": True} for work in state.get("confirmed_reply_works") or ()
                                          if isinstance(work, str) and work]
+    ctx._shown_wakes = dict(state.get("shown_wakes") or {}) if same else {}  # for ``delegate_hold``; a legacy state names none
     restart = state.get("restart") or {}
     request = restart.get("request") or {}
     # Cold Pause/Resume keeps the requester's obligation without sending again.
