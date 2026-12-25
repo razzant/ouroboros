@@ -258,11 +258,13 @@ def test_stop_during_project_hold_wins_recovery(host, tmp_path, monkeypatch):  #
 
     accepted(host, tmp_path)
     path, original = restore_unreadable(host)
-    request_cancel(host.root, "held", reason="owner stopped")
     path.write_bytes(original)
     sent = worker(host, monkeypatch)
-    workers.assign_tasks()
-    assert not sent and [row["id"] for row in host.pending] == ["held"]  # its Stop's own custody ends it, not this pass
+    resume_after_app_stop(host, "held")
+    request_cancel(host.root, "held", reason="owner stopped")
+    for _pass in range(2):  # they start a resumed row (the test above); only its Stop keeps this one back
+        workers.assign_tasks()
+    assert not sent and [row["id"] for row in host.pending] == ["held"]
     queue.drive_cancel_intent_scope("held")
     assert not sent and not host.pending
     assert load_task_result(host.root, "held")["status"] == "cancelled"

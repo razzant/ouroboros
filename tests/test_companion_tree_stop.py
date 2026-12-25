@@ -525,14 +525,20 @@ def test_a_port_another_skill_of_this_server_uses_is_said_to_be_that_skills(help
     assert card_says(str(taken.value))
 
 
-def test_a_port_that_comes_free_a_moment_later_is_taken_and_nobody_is_asked(helper):
+@pytest.mark.parametrize("off_meanwhile", [False, True])
+def test_a_port_that_comes_free_a_moment_later_is_taken_and_nobody_is_asked(helper, off_meanwhile):
     """Windows frees a port a moment after the process that listened there has ended. Off and On, a changed setting or a new
-    server's first start then met the port of the skill's own ended helper, and its card asked the person to close it."""
+    server's first start then met the port of the skill's own ended helper, and its card asked the person to close it. A
+    skill turned off in that moment stays off."""
     supervisor = helper.supervisor()
     leaving = socket.create_server(("127.0.0.1", helper.port))
     try:
         threading.Timer(0.5, leaving.close).start()
-        helper.start(supervisor)
+        if off_meanwhile:
+            assert not supervisor.start(helper.descriptor(), only_if=lambda: leaving.fileno() != -1)
+            assert leaving.fileno() == -1 and supervisor.snapshot() == {}
+        else:
+            helper.start(supervisor)
     finally:
         leaving.close()
 
