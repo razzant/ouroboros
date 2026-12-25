@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from ouroboros.contracts.realtime import RealtimeSetupError
+from ouroboros.contracts.realtime import RealtimeControl
 from ouroboros.store import StoreBusy, StoreError
 from tests._live_world import host_world as host_world
 
@@ -47,7 +47,7 @@ def test_control_wait_keeps_typed_stops_budget_disable_and_other_errors(host_wor
                 raise StoreBusy('fixture contention', reason='contention')
             return stop
         monkeypatch.setattr(owner, 'control_reason', probe)
-        with pytest.raises(RealtimeSetupError, match=stop):
+        with pytest.raises(RealtimeControl, match=stop):
             asyncio.run(host.check())
         assert probes == [True, True]
     def busy(*, strict_current):
@@ -58,13 +58,13 @@ def test_control_wait_keeps_typed_stops_budget_disable_and_other_errors(host_wor
         raise usage_accounting.BudgetExceeded('fixture shared limit')
     with monkeypatch.context() as patch:
         patch.setattr(live_usage, 'check_live_budget', exhausted)
-        with pytest.raises(RealtimeSetupError, match='budget_exhausted'):
+        with pytest.raises(RealtimeControl, match='budget_exhausted'):
             asyncio.run(host.check())
     async def disable():
         pending = asyncio.create_task(host.check())
         await asyncio.sleep(.01)
         host._end_reason = ('calls_disabled', 'Calls (beta) are off.')
-        with pytest.raises(RealtimeSetupError, match='calls_disabled'):
+        with pytest.raises(RealtimeControl, match='calls_disabled'):
             await pending
     asyncio.run(disable())
     host._end_reason = None
@@ -142,7 +142,7 @@ def test_usage_read_contention_rechecks_controls_and_money_before_an_effect(host
         asyncio.run(batch)
         assert len(probes) >= 2 and effects == ["ran"]
     else:
-        with pytest.raises(RealtimeSetupError, match=after):
+        with pytest.raises(RealtimeControl, match=after):
             asyncio.run(batch)
         assert not effects
     assert not any(probes)

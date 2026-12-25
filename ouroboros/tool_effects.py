@@ -160,6 +160,18 @@ def bound_declaration(ext_tool: Any) -> Mapping[str, Any] | None:
     return None
 
 
+_SAYS_CHARS = 600  # what one tool's sentence may take of every check's request
+
+
+def tool_says(ext_tool: Any) -> dict[str, Any]:
+    """What a skill's reviewed manifest row says its tool does and where it acts (``description``, its first
+    ``_SAYS_CHARS`` characters), for a reader who sees only the call's name and arguments: its author's words, never my
+    human's. ``{}`` for a row that says nothing and for a tool that is no skill's."""
+    said = " ".join(str(((bound_declaration(ext_tool) or {}).get("tool") or {}).get("description") or "").split())
+    said = said if len(said) <= _SAYS_CHARS else said[:_SAYS_CHARS] + " … [cut]"
+    return {"tool_says": {"author": "the skill's author, in its manifest; not the owner's words", "text": said}} if said else {}
+
+
 def bound_tool_installation(ext_tool: Any) -> str:
     """The installation the host read with this descriptor, if proven at publication."""
     return str((bound_declaration(ext_tool) or {}).get("installation") or "")
@@ -320,6 +332,12 @@ def _declared_send(row: Mapping[str, Any], args: Any) -> bool:
                 or not all(isinstance(value, str) for value in values) or argument_value(args, selector) not in values):
             return False
     return True
+
+
+def delivers_words(name: str) -> bool:
+    """Whether the tool's published declaration lets a call of it deliver words: a ``message``, or one its ``sends`` selects."""
+    row, _api = _published_declaration(name, None)
+    return row.get("effect") == EFFECT_MESSAGE or isinstance(row.get("sends"), Mapping)
 
 
 def effect_of(name: str, *, ext_tool: Any = None, is_mcp: bool = False, ctx: Any = None, args: Any = None) -> ToolEffect:

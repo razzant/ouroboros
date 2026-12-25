@@ -161,9 +161,8 @@ def test_compressible_input_keeps_the_guarded_answer_and_raw_usage(install_http)
     assert post["messages"] == history and post["truncate"] is post["shift"] is False
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("tail", [[], [{"error": "failed after output"}]], ids=["eof", "error-after-output"])
-def test_stream_without_terminal_receipt_is_not_a_complete_answer(install_http, monkeypatch, asynchronous, tail):
+def test_stream_without_terminal_receipt_is_not_a_complete_answer(install_http, monkeypatch, tail):
     from ouroboros import observability
     from ouroboros.llm_stream import IncompleteProviderStream
     from ouroboros.loop_llm_call import classify_llm_exception
@@ -179,7 +178,7 @@ def test_stream_without_terminal_receipt_is_not_a_complete_answer(install_http, 
         return write(root, value, **options)
     monkeypatch.setattr(observability, "write_blob", capture)
     with pytest.raises(IncompleteProviderStream) as caught:
-        chat(asynchronous=asynchronous, stream=True)
+        chat(stream=True)
     error = caught.value
     assert classify_llm_exception(error).kind == "provider_outcome_unknown"
     retained = saved[0] if saved else error.stream_evidence
@@ -332,8 +331,7 @@ def test_main_admits_native_pixels_and_attributes_refusal_to_the_sent_attachment
     assert len(density) == int(tokenizer_confirmed)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_caption_order_and_tool_identity_survive_mixed_history(install_http, asynchronous):
+def test_caption_order_and_tool_identity_survive_mixed_history(install_http):
     server = install_http(OllamaHTTP())
     call = {"id": "call-7", "type": "function", "function": {"name": "read_pair", "arguments": "{}"}}
     history = [{"role": "assistant", "tool_calls": [call]}, {"role": "tool", "tool_call_id": "call-7", "content": [
@@ -341,7 +339,7 @@ def test_caption_order_and_tool_identity_survive_mixed_history(install_http, asy
         {"type": "text", "text": "After:"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,Qg=="}},
     ]}]
     original = copy.deepcopy(history)
-    chat(asynchronous=asynchronous, messages=history)
+    chat(messages=history)
     assert history == original
     identity = {"role": "tool", "tool_name": "read_pair", "tool_call_id": "call-7"}
     assert server.posts[-1]["messages"][1:] == [
@@ -350,13 +348,12 @@ def test_caption_order_and_tool_identity_survive_mixed_history(install_http, asy
     ]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("prompt,output,reason", [(80_042, 1, "length"), (79_818, 310, "stop")])
-def test_padding_keeps_valid_answer_and_counts_without_learning_capacity(install_http, asynchronous, stream, prompt, output, reason):
+def test_padding_keeps_valid_answer_and_counts_without_learning_capacity(install_http, stream, prompt, output, reason):
     from ouroboros import capability_evidence as ce
     server = install_http(OllamaHTTP(completed(prompt_eval_count=prompt, eval_count=output, done_reason=reason)))
-    message, usage = chat(asynchronous=asynchronous, stream=stream, window=80_000)
+    message, usage = chat(stream=stream, window=80_000)
     assert message["content"] == "391" and len(server.posts) == 1
     assert usage["prompt_tokens"] == prompt and usage["completion_tokens"] == output
     assert usage["ollama_context"]["exceeded_by"] == prompt + output - 80_000
@@ -383,67 +380,6 @@ def test_native_acceptance_uses_only_known_buffers(install_http, requested, load
     assert (usage["prompt_tokens"], usage["cached_tokens"], usage["capacity_input_tokens"]) == (80042, 40021, accepted)
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_cancel_during_optional_ps_retains_original_paid_response(install_http, tmp_path, stream):
-    import asyncio
-    from ouroboros import usage_accounting as ua
-    from ouroboros.llm_ollama import chat_ollama_async
-    from ouroboros.observability import read_call_payload
-    from tests._usage_store_testing import attempt_rows_in_start_order
-
-    server = OllamaHTTP(completed(prompt_eval_cached_count=7))
-
-    async def exercise():
-        enriching = asyncio.Event()
-
-        class PendingMetadata(httpx.AsyncByteStream):
-            async def __aiter__(self):
-                enriching.set()
-                await asyncio.Future()  # only the caller's cancellation can end the read
-                yield b""
-
-        def handle(request):
-            if request.url.path == "/api/ps" and server.posts:
-                return httpx.Response(200, stream=PendingMetadata())
-            return server(request)
-
-        install_http(handle)
-        caught_in_receiver = []
-
-        async def receiver():
-            try:
-                await chat_ollama_async(dict(TARGET), MESSAGES, None, "high", 2048, "auto", stream=stream)
-            except asyncio.CancelledError as error:
-                caught_in_receiver.append(error)
-                raise
-
-        running = asyncio.create_task(receiver())
-        try:
-            await asyncio.wait_for(enriching.wait(), 5)
-        finally:
-            running.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await running
-        assert running.cancelled()
-        [error] = caught_in_receiver  # An outer Task await may synthesize a new exception.
-        return error
-
-    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="cancel", root_task_id="cancel")):
-        cancelled = asyncio.run(exercise())
-    [row] = attempt_rows_in_start_order(tmp_path)
-    assert len(server.posts) == 1 and row["state"] == "settled"
-    assert cancelled.physical_attempt_capture.attempt_id == row["attempt_id"]
-    assert cancelled.response["choices"][0]["message"]["content"] == "391"
-    manifest, payload, ref = read_call_payload(
-        tmp_path, task_id="cancel", call_id=f'physical_{row["attempt_id"]}_response')
-    assert cancelled.response_manifest_ref == ref["manifest_ref"]
-    assert manifest["control_reason"] == "caller_cancelled"
-    assert payload["response"] == cancelled.response
-    assert payload["physical_attempt_capture"]["attempt_id"] == row["attempt_id"]
-    assert payload["physical_attempt_capture"]["state"] == "settled"
-    assert (row["prompt_tokens"], row["cached_tokens"], row["completion_tokens"]) == (25, 7, 4)
-
-
 def test_replayed_thinking_is_preserved_when_the_template_counts_visible_text_only(install_http):
     content = "a short visible question " * 40
     thinking = "a long private chain of earlier reasoning " * 1500
@@ -457,182 +393,25 @@ def test_replayed_thinking_is_preserved_when_the_template_counts_visible_text_on
     assert server.posts[-1]["messages"][1]["thinking"] == thinking, "thinking is still sent"
 
 
-@pytest.mark.parametrize("stream", [False, True], ids=["nonstream-before-eof", "ndjson-during-close"])
-def test_cancel_over_a_complete_terminal_reply_keeps_the_one_paid_answer(install_http, tmp_path, stream):
-    """A Pause between the complete terminal reply and the transport's EOF (nonstream)
-    or during the async response close (NDJSON) settles exactly that paid answer:
-    usage on the attempt, the response on the cancellation, one POST ever, and the
-    caller's cancellation still propagates promptly."""
-    import asyncio
-    from ouroboros import usage_accounting as ua
-    from ouroboros.llm_ollama import chat_ollama_async
-    from ouroboros.observability import read_call_payload
-    from tests._usage_store_testing import attempt_rows_in_start_order
-
-    server = OllamaHTTP()
-    body = json.dumps(completed(prompt_eval_cached_count=7)).encode()
-    posts = []
-
-    async def exercise():
-        terminal = asyncio.Event()
-
-        class HeldEOF(httpx.AsyncByteStream):
-            """The complete terminal bytes arrive; EOF (nonstream) or the response
-            close (NDJSON) never completes: only the caller's cancellation ends it."""
-            async def __aiter__(self):
-                yield body + (b"\n" if stream else b"")
-                if not stream:
-                    terminal.set()
-                    await asyncio.Future()
-                yield b""
-
-            async def aclose(self):
-                if stream:
-                    terminal.set()
-                    await asyncio.Future()
-
-        def handle(request):
-            if request.url.path == "/api/chat":
-                posts.append(json.loads(request.content))
-                return httpx.Response(200, stream=HeldEOF(),
-                                      headers={"Content-Type": "application/x-ndjson"})
-            return server(request)
-
-        install_http(handle)
-        caught_in_receiver = []
-
-        async def receiver():
-            try:
-                await chat_ollama_async(dict(TARGET), MESSAGES, None, "high", 2048, "auto", stream=stream)
-            except asyncio.CancelledError as error:
-                caught_in_receiver.append(error)
-                raise
-
-        running = asyncio.create_task(receiver())
-        try:
-            await asyncio.wait_for(terminal.wait(), 5)
-        finally:
-            running.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await running
-        assert running.cancelled()
-        [error] = caught_in_receiver  # An outer Task await may synthesize a new exception.
-        return error
-
-    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="cancel", root_task_id="cancel")):
-        cancelled = asyncio.run(exercise())
-    [row] = attempt_rows_in_start_order(tmp_path)
-    assert len(posts) == 1 and row["state"] == "settled"
-    assert cancelled.physical_attempt_capture.attempt_id == row["attempt_id"]
-    assert cancelled.response["choices"][0]["message"]["content"] == "391"
-    manifest, payload, ref = read_call_payload(
-        tmp_path, task_id="cancel", call_id=f'physical_{row["attempt_id"]}_response')
-    assert cancelled.response_manifest_ref == ref["manifest_ref"]
-    assert manifest["control_reason"] == "caller_cancelled"
-    assert payload["response"] == cancelled.response
-    assert (row["prompt_tokens"], row["cached_tokens"], row["completion_tokens"]) == (25, 7, 4)
-    # The wire receipt proves the complete terminal reply; nothing is ever re-sent to recover it.
-    receipt = cancelled.response["_stream_receipt"]
-    assert receipt["complete"] is True
-    assert row["cost_evidence"]["stream_receipt"] == receipt["manifest_ref"]
-
-
-@pytest.mark.parametrize("stream", [False, True], ids=["nonstream-prefix", "ndjson-prefix"])
-def test_cancel_over_a_partial_prefix_stays_uncertain(install_http, tmp_path, stream, monkeypatch):
-    """A genuinely partial byte prefix is never dressed as the paid answer: the
-    attempt stays under unknown-outcome custody with its exact bytes retained,
-    the cancellation carries no response, and nothing is re-sent."""
-    import asyncio
-    import base64
-    from ouroboros import observability, usage_accounting as ua
-    from ouroboros.llm_ollama import chat_ollama_async
-    from tests._usage_store_testing import attempt_rows_in_start_order
-
-    server = OllamaHTTP()
-    if stream:
-        prefix = (json.dumps({"message": {"role": "assistant", "content": "39"}, "done": False}).encode()
-                  + b"\n" + b'{"message": {"content": "1"')
-    else:
-        prefix = b'{"message": {"role": "assistant", "content": "391"}, "done": tr'
-    posts, saved = [], []
-    write = observability.write_blob
-    def capture(root, value, **options):
-        if isinstance(value, dict) and "partial_assembly" in value:
-            saved.append(value)
-        return write(root, value, **options)
-
-    async def exercise():
-        delivered = asyncio.Event()
-
-        class HeldPrefix(httpx.AsyncByteStream):
-            async def __aiter__(self):
-                yield prefix
-                delivered.set()
-                await asyncio.Future()  # only the caller's cancellation can end the read
-                yield b""
-
-        def handle(request):
-            if request.url.path == "/api/chat":
-                posts.append(json.loads(request.content))
-                return httpx.Response(200, stream=HeldPrefix(),
-                                      headers={"Content-Type": "application/x-ndjson"})
-            return server(request)
-
-        install_http(handle)
-        caught_in_receiver = []
-
-        async def receiver():
-            try:
-                await chat_ollama_async(dict(TARGET), MESSAGES, None, "high", 2048, "auto", stream=stream)
-            except asyncio.CancelledError as error:
-                caught_in_receiver.append(error)
-                raise
-
-        running = asyncio.create_task(receiver())
-        try:
-            await asyncio.wait_for(delivered.wait(), 5)
-        finally:
-            running.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await running
-        [error] = caught_in_receiver
-        return error
-
-    monkeypatch.setattr(observability, "write_blob", capture)
-    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="cancel", root_task_id="cancel")):
-        cancelled = asyncio.run(exercise())
-    [row] = attempt_rows_in_start_order(tmp_path)
-    assert len(posts) == 1 and row["state"] == "unresolved"
-    assert cancelled.physical_attempt_capture.attempt_id == row["attempt_id"]
-    assert not hasattr(cancelled, "response")  # no paid answer was invented
-    retained = saved[0]
-    assert retained["complete"] is False and retained["model_output_received"]
-    assert base64.b64decode(retained["wire_base64"]) == prefix
-
-
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("arguments", ['{"broken":', '{"x": NaN,'])
-def test_malformed_replayed_arguments_are_terminal_before_dispatch(install_http, asynchronous, arguments):
+def test_malformed_replayed_arguments_are_terminal_before_dispatch(install_http, arguments):
     from ouroboros.llm_ollama_wire import OllamaUnsupportedRequest
     from ouroboros.loop_llm_call import classify_llm_exception
     server = install_http(OllamaHTTP())
     messages = [{"role": "assistant", "content": "", "tool_calls": [
         {"id": "call1", "type": "function", "function": {"name": "get_value", "arguments": arguments}}]}]
     with pytest.raises(OllamaUnsupportedRequest) as raised:
-        chat(asynchronous=asynchronous, messages=messages)
+        chat(messages=messages)
     assert not server.posts
     assert classify_llm_exception(raised.value).retry_same_request is False
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(("arguments", "expected"), [
     ('{"broken":', {"raw": '{"broken":'}),
     ('{"x": NaN}', {"raw": '{"x": NaN}'}),
     ('[1, 2]', {"value": [1, 2]}),
 ])
-def test_paired_malformed_and_nondict_replayed_arguments_normalize_before_dispatch(
-    install_http, asynchronous, arguments, expected,
-):
+def test_paired_malformed_and_nondict_replayed_arguments_normalize_before_dispatch(install_http, arguments, expected):
     """D2-A: a paired historical tool episode (assistant call + tool result) normalizes malformed/NaN/non-dict
     arguments to a strict JSON object before Ollama dispatch while unpaired calls still fail closed above."""
     server = install_http(OllamaHTTP())
@@ -643,7 +422,7 @@ def test_paired_malformed_and_nondict_replayed_arguments_normalize_before_dispat
         {"role": "tool", "tool_call_id": "call1", "content": "TOOL_ARG_ERROR"},
     ]
     before = copy.deepcopy(messages)
-    message, _usage = chat(asynchronous=asynchronous, messages=messages)
+    message, _usage = chat(messages=messages)
     assert message["content"] == "391" and len(server.posts) == 1
     sent_call = server.posts[0]["messages"][1]["tool_calls"][0]
     assert sent_call["function"]["arguments"] == expected
@@ -659,7 +438,7 @@ def test_unpaired_overflow_or_nonfinite_arguments_stay_terminal_in_ollama(instal
     unpaired = [{"role": "assistant", "content": "", "tool_calls": [
         {"id": "call1", "type": "function", "function": {"name": "get_value", "arguments": bad_args}}]}]
     with pytest.raises(OllamaUnsupportedRequest):
-        chat(asynchronous=False, messages=unpaired)
+        chat(messages=unpaired)
     assert not server.posts
 
     dup = [
@@ -670,7 +449,7 @@ def test_unpaired_overflow_or_nonfinite_arguments_stay_terminal_in_ollama(instal
         {"role": "tool", "tool_call_id": "dup", "content": "ok"},
     ]
     with pytest.raises(OllamaUnsupportedRequest):
-        chat(asynchronous=False, messages=dup)
+        chat(messages=dup)
     assert not server.posts
 
     dup_results = [
@@ -681,27 +460,25 @@ def test_unpaired_overflow_or_nonfinite_arguments_stay_terminal_in_ollama(instal
         {"role": "tool", "tool_call_id": "c1", "content": "r2"},
     ]
     with pytest.raises(OllamaUnsupportedRequest):
-        chat(asynchronous=False, messages=dup_results)
+        chat(messages=dup_results)
     assert not server.posts
 
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("frame", [None, [], "invalid", 3])
-def test_non_object_response_is_terminal_integrity_failure(install_http, asynchronous, stream, frame):
+def test_non_object_response_is_terminal_integrity_failure(install_http, stream, frame):
     from ouroboros.llm_ollama_wire import OllamaIntegrityError
     from ouroboros.loop_llm_call import classify_llm_exception
     server = install_http(OllamaHTTP(reply=lambda body: [frame] if body.get("stream") else httpx.Response(200, content=json.dumps(frame))))
     with pytest.raises(OllamaIntegrityError) as raised:
-        chat(asynchronous=asynchronous, stream=stream)
+        chat(stream=stream)
     assert len(server.posts) == 1
     assert classify_llm_exception(raised.value).retry_same_request is False
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("frame", ["unfinished", "done-with-newline", "done-without-newline"])
 @pytest.mark.parametrize("stream", [False, True])
-def test_reset_preserves_the_original_native_attempt(install_http, tmp_path, asynchronous, frame, stream):
+def test_reset_preserves_the_original_native_attempt(install_http, tmp_path, frame, stream):
     import base64
     from ouroboros import usage_accounting as ua
     from ouroboros.llm_stream import IncompleteProviderStream
@@ -713,24 +490,21 @@ def test_reset_preserves_the_original_native_attempt(install_http, tmp_path, asy
     if frame == "done-with-newline":
         wire += b"\n"
     tail_reads = []
-    class Stream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    class Stream(httpx.SyncByteStream):
         def __iter__(self):
             yield wire
             tail_reads.append(True)
             raise httpx.ReadError("reset")
-        async def __aiter__(self):
-            for chunk in self:
-                yield chunk
 
     server = install_http(OllamaHTTP(lambda body: httpx.Response(200, stream=Stream())))
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="wire", root_task_id="wire")):
         if terminal:
-            message, usage = chat(stream=stream, asynchronous=asynchronous)
+            message, usage = chat(stream=stream)
             assert message["content"] == "391" and usage["cost"] is None
             receipt = usage["stream_receipt"]
         else:
             with pytest.raises(IncompleteProviderStream) as caught:
-                chat(stream=stream, asynchronous=asynchronous)
+                chat(stream=stream)
             from ouroboros.loop_llm_call import classify_llm_exception
             verdict = classify_llm_exception(caught.value)
             assert verdict.kind == "provider_outcome_unknown" and not verdict.retry_same_request

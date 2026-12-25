@@ -303,8 +303,6 @@ APPROVED_DELTAS: Mapping[str, Delta] = MappingProxyType({
     "FOCUS_PROJECTION_UNAVAILABLE": Delta(True, "error", True, "unavailable", "A.25", "a direct focus projection the host cannot accept is unavailable, not a generic execution error"),
     "FOCUS_TASK_NOT_LIVE": Delta(False, "ok", True, "unavailable", "A.25", "a focus update for a settled task has no live publication target"),
     "FOCUS_STALE": Delta(False, "ok", True, "blocked", "A.25", "a newer focus wins the CAS and blocks the stale publication"),
-    "FOCUS_SOURCE_UNRESOLVED": Delta(False, "ok", True, "unavailable", "A.25", "a focus source the named reader refused or cannot answer is unavailable evidence, not a published focus"),
-    "FOCUS_SOURCE_UNRETAINED": Delta(False, "ok", True, "unavailable", "A.25", "a focus whose source answer could not be stored has no retained evidence to publish"),
     "TOOL_FORBIDDEN": Delta(True, "error", True, "blocked", "A.25", "an unauthorized project/focus operation is a policy denial, not a generic tool failure"),
     # Owner's recovered transport WORK-ORDER B7 / #744: these producers now
     # publish existing codes for known refusals. No text-adapter policy changed.
@@ -378,6 +376,13 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     "ARCHIVE_UNAVAILABLE": (True, "unavailable"),
     "ARCHIVE_MEMBER_UNAVAILABLE": (True, "unavailable"),
     "ARCHIVE_READ_FAILED": (True, "error"),
+    # edit_text, edit_batch and apply_patch whose first write the disk refused: nothing of the call landed. An execution
+    # failure like its sibling EDIT_OPS_PARTIAL_WRITE_FAILED, never a refusal of the arguments.
+    "EDIT_OPS_WRITE_FAILED": (True, "error"),
+    # previous_versions.py: what a person's file held could not be kept, so the file tool changed nothing (the disk's
+    # answer again); on Cyber Pro and for a command the work went on, and a line in its result says so.
+    "PREVIOUS_VERSION_ERROR": (True, "error"),
+    "PREVIOUS_VERSION_NOT_KEPT": (False, "ok"),
     # mcp_oauth: a remote MCP server that needs the owner's sign-in ran nothing; the substrate cannot serve the call yet.
     "MCP_AUTH_REQUIRED": (True, "unavailable"),
     # start_task / schedule_followup / manage_schedules: owner_words not found verbatim in my human's words that reached
@@ -386,6 +391,9 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     "native:TOOL_ARG_ERROR:OWNER_WORDS_UNVERIFIED": (True, "argument_error"),
     # A readable diff with escaped Git output is still successful; the original Git failure, if any, keeps its own code.
     "OUTPUT_NOT_UTF8": (False, "ok"),
+    # registry_core: a helper with no grant for a protected path is refused before any effect; the native code says what
+    # the words say, as the older refusals of a protected path do by their words alone.
+    "CORE_PROTECTION_BLOCKED": (True, "protected_blocked"),
     # Staging was refused before any effect; the producer must publish that refusal, not a successful warning.
     "GIT_INDEX_OUTSIDE_SELECTION_BLOCKED": (True, "blocked"),
     # #5180: a new wave over staged entries whose working files differ is refused at $0 before any effect; the

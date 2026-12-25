@@ -141,6 +141,7 @@ def work(tmp_path, monkeypatch, request):
                                          body="Its facts in detail. " * 48, ratio=1)
     f.ctx.task_id, f.ctx.task_attempt, f.ctx.budget_drive_root = TASK, 1, f.ctx.drive_root
     f.schemas, f.sent, f.refused, f.dispatch, f.rotate, f.handled = [], [], [], {}, {}, []
+    f.tokens = lambda _kwargs: 100  # the input an answer reports: by default no count of these bytes, so no anchor
 
     def plan_on(model, preferred="max"):  # a new capture: its start fit has seen no choice of mine
         return replace(build(WINDOWS[model], preferred=preferred, tool_schemas=[]), model=model, provider="openrouter",
@@ -178,8 +179,8 @@ def work(tmp_path, monkeypatch, request):
         replies, first = iter(replies), len(f.sent)
 
         class Provider:
-            def default_model(self):
-                return registry._ctx.context_fit_plan.model
+            def default_model(self):  # Main as Settings name it, whatever model acts
+                return "primary"
 
             def chat(self, **kwargs):
                 ua.adopt_physical_attempt_capture(None)
@@ -217,11 +218,18 @@ def work(tmp_path, monkeypatch, request):
                                               profile=fit.profile, account=getattr(fit, "dispatch_account", ""),
                                               rows=rows, system=rows[0], text=json.dumps(rows[1:], ensure_ascii=False),
                                               told=told))
-                reply = next(replies)
-                message = reply(kwargs) if callable(reply) else deepcopy(reply)
-                ua.adopt_physical_attempt_capture(ua.PhysicalAttemptCapture(
-                    attempt, request.model, request.provider, "settled", "canonical_json_v1", **facts))
-                return message, {"prompt_tokens": 100, "completion_tokens": 10, "cost": 0.0, "provider": "openai"}
+                reply, state = next(replies), "settled"
+                try:
+                    message = reply(kwargs) if callable(reply) else deepcopy(reply)
+                except Exception as error:  # a request that never left, or whose answer was lost, says so itself
+                    state = getattr(error, "attempt_state", state)
+                    error.physical_attempt_capture = ua.PhysicalAttemptCapture(
+                        attempt, request.model, request.provider, state, "canonical_json_v1", **facts)
+                    raise
+                finally:  # an answer and a refusal both settle their attempt, as the ledger does
+                    ua.adopt_physical_attempt_capture(ua.PhysicalAttemptCapture(
+                        attempt, request.model, request.provider, state, "canonical_json_v1", **facts))
+                return message, {"prompt_tokens": f.tokens(kwargs), "completion_tokens": 10, "cost": 0.0, "provider": "openai"}
 
         loop.run_llm_loop(messages=messages, tools=registry, llm=Provider(), initial_effort="medium",
                           drive_logs=registry._ctx.drive_root / "logs", drive_root=registry._ctx.drive_root,
@@ -918,7 +926,7 @@ def test_voluntary_max_preserves_both_limits_with_the_same_recipient(monkeypatch
 
 
 # The engine build whose contract a ``codex.responses.v1`` row's binding was read at (``llm_substitution._BOUND_FORMS``).
-BOUND_ENGINE = ("6.7.0", "2d782c92c866ea97c81f02e1620c2c214a7a689b")
+BOUND_ENGINE = ("6.10.0", "df63fb4ed0cc400bb1b82af2881e2d21830d7cce")
 
 
 def test_a_row_binds_on_the_shipped_build_its_contract_was_read_at_and_on_no_other(monkeypatch):
@@ -1138,7 +1146,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     monkeypatch.setattr(llm_claudexor, "_attempt_request", late_size)
     monkeypatch.setattr(llm_claudexor, "model_sources", lambda **_kw: {
         "sources": [{"id": "codex", "processingPreferences": ["standard", "economy"]}]})
-    monkeypatch.setattr(model_slots, "send_processing_options", lambda *_a, **_kw: {"processing_preference": "economy"})
+    monkeypatch.setenv(model_slots.MODEL_PROCESSING_PREFERENCES_KEY, '{"main":"economy"}')
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **kw: (plan, kw["start_mode"]))
     monkeypatch.setattr(loop, "_measure_round_main_fit", lambda *_a, **_kw: measured)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda *_a: None)

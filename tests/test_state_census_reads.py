@@ -309,22 +309,21 @@ def test_a_payer_with_a_pending_import_is_unknown_beside_a_healthy_payer(tmp_pat
     assert history.read_bytes() == before and not (pending / usage_store.STORE_REL).exists()
 
 
-def test_member_custody_of_a_sent_request_shares_the_display_deadline(tmp_path, monkeypatch):
-    """Real contention: time spent acquiring a tree's revision is unavailable to its next member-store read."""
+def test_the_sends_retirements_are_one_read_under_the_display_deadline(tmp_path, monkeypatch):
+    """Real contention: the time the send read spent is unavailable to the one read of every send's retirement."""
     from contextlib import closing
     from types import SimpleNamespace
 
-    from ouroboros import store_access
+    from ouroboros import owner_pause, store_access
     from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
     from supervisor import tree_census
     from tests._store_journal_shared import exclusive_hold
 
     _owners(tmp_path, {"sent": {}, "other": {}, "quiet": {}})
     _seed_attempts(tmp_path, ("sent", "sent", "dispatched", "{}"), ("other", "other", "unresolved", "{}"))
-    clock, member, grants = None, None, {}
+    clock, grants = None, []
     spent = USAGE_DISPLAY_LOCK_TIMEOUT_SEC / 2
-    deadline, bounded = store.acquisition_deadline, store.bounded_wait
-    facts, revision = tree_census.writer_facts, tree_census.read_revision
+    deadline, bounded, sends = store.acquisition_deadline, store.bounded_wait, owner_pause.trees_model_requests
 
     def start_clock(seconds):
         nonlocal clock
@@ -333,25 +332,18 @@ def test_member_custody_of_a_sent_request_shares_the_display_deadline(tmp_path, 
             clock = end - seconds
         return end
 
-    def member_facts(root, tree, **kwargs):
-        nonlocal member
-        member = tree
-        try:
-            return facts(root, tree, **kwargs)
-        finally:
-            member = None
-
-    def read_revision(*args):
+    def read_sends(*args, **kwargs):
         nonlocal clock
         try:
-            return revision(*args)
+            return sends(*args, **kwargs)
         finally:
-            clock += spent  # advance only after the actual acquisition attempt
+            clock += spent
+            grants.clear()
 
     def sampled(seconds):
         granted = bounded(seconds)
-        if member is not None and seconds == store.STORE_WAIT_SEC:
-            grants.setdefault(member, []).append(granted)
+        if seconds == store.STORE_WAIT_SEC:
+            grants.append(granted)
         return granted
 
     with closing(exclusive_hold(tmp_path / "state/current.sqlite")) as lock:
@@ -359,18 +351,14 @@ def test_member_custody_of_a_sent_request_shares_the_display_deadline(tmp_path, 
             patch.setattr(store_access, "time", SimpleNamespace(monotonic=lambda: clock), raising=False)
             patch.setattr(store, "acquisition_deadline", start_clock)
             patch.setattr(store, "bounded_wait", sampled)
-            patch.setattr(tree_census, "writer_facts", member_facts)
-            patch.setattr(tree_census, "read_revision", read_revision)
+            patch.setattr(owner_pause, "trees_model_requests", read_sends)
             answers = tree_census.trees_model_handoffs(tmp_path, ["sent", "other", "quiet"])
             assert store_access.bounded_wait(10) == 10, "no short budget outlives the display read"
         lock.rollback()
-    assert answers["quiet"] == []
+    assert answers["quiet"] == [], "a tree that sent nothing needs no second read"
     for tree in ("sent", "other"):
         assert [row["kind"] for row in answers[tree]] == ["attempt_custody_unreadable"]
-    assert list(grants) == ["sent", "other"]
-    first, second, body, *_ = grants["sent"]
-    assert (first, second, body, grants["other"][0]) == pytest.approx((
-        USAGE_DISPLAY_LOCK_TIMEOUT_SEC, spent, spent, spent))
+    assert grants == pytest.approx([spent]), "one acquisition for both trees"
     recovered = tree_census.trees_model_handoffs(tmp_path, ["sent", "other"])
     assert [recovered[tree][0]["attempt_id"] for tree in ("sent", "other")] == ["send-sent", "send-other"]
     assert all("revision_covered" not in row for rows in answers.values() for row in rows)

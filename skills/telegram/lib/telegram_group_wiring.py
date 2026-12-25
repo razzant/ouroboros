@@ -186,19 +186,19 @@ def allowed_updates(period: Optional[dict]) -> Optional[list[str]]:
     return list(ALLOWED_UPDATES) if period is not None else None
 
 
-async def get_updates(bridge: FeedBridge, client, offset: int) -> tuple[list, Optional[dict]]:
+async def get_updates(bridge: FeedBridge, client, offset: int, **options) -> tuple[list, Optional[dict]]:
     """getUpdates and the consent record its batch is received under, read once before the request: as before while
     groups are off or no owner is bound (no selection named, nothing of the batch kept)."""
     period = await asyncio.to_thread(bridge.intake, client.bot_id)
     selection = allowed_updates(period)
     if selection is None:
-        return await client.get_updates(offset), period
+        return await client.get_updates(offset, **options), period
     if bridge.accepted_poll != period:
         # Establish the new subscription without a second full idle poll. The offset and the single reader stay put.
         updates = await client.get_updates(offset, allowed_updates=selection, poll_timeout=0)
         bridge.accepted_poll = period
         return updates, period
-    return await client.get_updates(offset, allowed_updates=selection), period
+    return await client.get_updates(offset, allowed_updates=selection, **options), period
 
 
 def on_group(api, bridge: FeedBridge, client, period: Optional[dict] = None, *, cursor=None):

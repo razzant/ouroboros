@@ -134,8 +134,10 @@ def _profile_refusal(route: RouteParts, rows: tuple[dict, ...]) -> str:
     return ""
 
 
-def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> bool:
-    """Whether the connection carries its credential/endpoint, enabled or not."""
+def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...], *, launch: bool = True) -> bool:
+    """Whether the connection carries its credential/endpoint, enabled or not. The built-in GigaChat also has the launch
+    token its client would send with (``credential_refusal``: the one rule both ask), which is no setting:
+    ``launch=False`` asks what ``read`` alone holds."""
     if _profile_refusal(route, rows):
         return False
     if route.connection:
@@ -144,7 +146,11 @@ def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> 
     if route.kind == "openai-compatible":  # the built-in pair keeps the legacy OPENAI_* derivation
         return compatible_endpoint_configured(lambda key: _text(read(key, "")))
     spec = PROVIDER_KINDS[route.kind]
-    return _ready(route.kind, lambda field: read(spec.flat_key(field), ""))
+    if _ready(route.kind, lambda field: read(spec.flat_key(field), "")):
+        return True
+    from ouroboros.credential_refusal import gigachat_auth_ready
+
+    return launch and route.kind == "gigachat" and gigachat_auth_ready({})
 
 
 def require_connection_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> None:
@@ -159,8 +165,10 @@ def require_connection_credential(route: RouteParts, read: Reader, rows: tuple[d
     raise unavailable(route, refusal or "missing")
 
 
-def connection_configured(route: RouteParts, read: Reader, rows: Iterable[Mapping[str, Any]]) -> bool:
-    """Whether the connection ``route`` names can serve now: enabled, with its credential/endpoint."""
+def connection_configured(route: RouteParts, read: Reader, rows: Iterable[Mapping[str, Any]], *,
+                          launch: bool = True) -> bool:
+    """Whether the connection ``route`` names can serve now: enabled, with its credential/endpoint (``launch``:
+    ``_has_credential``)."""
     from ouroboros.llm_attempt import ConnectionUnavailable
 
     rows = tuple(rows)
@@ -168,7 +176,7 @@ def connection_configured(route: RouteParts, read: Reader, rows: Iterable[Mappin
         connection_values(route, read, rows)
     except ConnectionUnavailable:
         return False
-    return _has_credential(route, read, rows)
+    return _has_credential(route, read, rows, launch=launch)
 
 
 def connection_routes(rows: Iterable[Mapping[str, Any]]) -> list[RouteParts]:
@@ -187,10 +195,24 @@ def connection_routes(rows: Iterable[Mapping[str, Any]]) -> list[RouteParts]:
 
 
 def configured_connections(settings: Mapping[str, Any] | None = None) -> list[tuple[str, str]]:
-    """``(kind, name)`` of every connection that can serve now, in owner order (``name`` '' = built-in)."""
-    read, rows = settings_view(settings)
-    return [(route.kind, route.connection) for route in connection_routes(rows)
-            if connection_configured(route, read, rows)]
+    """``(kind, name)`` of every connection that can serve now, in owner order (``name`` '' = built-in). GigaChat's
+    launch token is access, not a choice: it stands here where nothing else serves, no key, built-in or named, saved or
+    in that same environment, and no Main on this computer; beside one it takes no role by itself (a model that names
+    GigaChat still runs on it)."""
+    from ouroboros.settings_integrity import read_environ
+
+    def serving(read: Reader, rows: tuple[dict, ...], launch: bool) -> list[tuple[str, str]]:
+        return [(route.kind, route.connection) for route in connection_routes(rows)
+                if connection_configured(route, read, rows, launch=launch)]
+
+    (read, rows), environ = settings_view(settings), read_environ()
+
+    def merged(key: str, default: Any = "") -> Any:  # the environment's, which a document's reader merges in later
+        return environ.get(key, default) if (value := read(key, None)) in (None, "") else value
+
+    beside = (_text(merged("USE_LOCAL_MAIN")).lower() in {"1", "true", "yes", "on"}
+              or serving(merged, (*rows, *connection_rows(environ.get(CONNECTIONS_KEY))), False))
+    return serving(read, rows, not beside)
 
 
 def model_connection_profile(model: str, settings: Mapping[str, Any] | None = None,
@@ -216,10 +238,11 @@ def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any],
                      launched: Iterable[str] = ()) -> list[dict]:
     """``GET /api/settings`` ``_meta.connections``: every connection as the picker shows it.
 
-    ``source`` says where its credential is read from now: the saved document,
-    the environment (a key the document leaves unset), or nowhere yet. A compatible
+    ``source`` says where its credential is read from now: the saved document, the environment (a key the
+    document leaves unset, GigaChat's launch token), or nowhere yet. A compatible
     endpoint that refused prompt-cache hints and was learned without them carries
-    ``cache_hints: {refused, learned_at}`` (``request_wire_contract.endpoint_cache_hint_refusal``);
+    ``cache_hints: {refused, learned_at}`` for the connection's repair namespace
+    (``request_wire_contract.endpoint_cache_hint_refusal``);
     a private one carries ``unidentified``: its ``/v1`` admission at the endpoint it has (``consent``, ``prior``
     or none), the Ollama read at its address and what its own last check identified there
     (``llm_ollama_guard.connection_facts``). A named row whose id is in ``launched`` (``launch_connection_ids``)
@@ -234,7 +257,7 @@ def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any],
         row = find_row(rows, route.kind, name or BUILTIN_CONNECTION) or {}
         configured = _has_credential(route, read, rows)
         in_document = (find_row(saved_rows, route.kind, name) is not None if name
-                       else _has_credential(route, saved_read, saved_rows))
+                       else _has_credential(route, saved_read, saved_rows, launch=False))
         label = _text(row.get("label")) if name else ""
         out.append({
             "kind": route.kind, "name": name, "label": label, "builtin": not name, "enabled": _enabled(row),
@@ -375,7 +398,7 @@ def _compatible_facts(route: RouteParts, read: Reader, row: Mapping[str, Any]) -
 
     get = row.get if route.connection else lambda field: read(PROVIDER_KINDS[route.kind].flat_key(field), "")
     base_url = _compatible_address(route, read, row)
-    learned = endpoint_cache_hint_refusal(route.kind, base_url)
+    learned = endpoint_cache_hint_refusal(route.kind, base_url, profile=profile_of(row))
     return {**({"cache_hints": {"refused": True, "learned_at": learned}} if learned else {}),
             **connection_facts(connection_id(route.kind, route.connection), base_url, get(CONSENT_FIELD))}
 
@@ -442,11 +465,17 @@ def connection_references(settings: Mapping[str, Any]) -> list[dict]:
     return out
 
 
+def routing_rule_error(what: str, value: Any) -> str:
+    """Why this value of ``what`` is not saved as an OpenRouter provider rule: it would be none, and nobody would say so."""
+    from ouroboros.llm_route_options import ROUTING_RULE_SHAPE, routing_rule
+
+    return f"{what} {ROUTING_RULE_SHAPE}" if routing_rule(value) is None else ""
+
+
 def normalize_connections(raw: Any) -> tuple[list[dict], str]:
     """``(rows, error)`` for a saved ``OUROBOROS_CONNECTIONS``: the shape every reader
     relies on, or the first problem as one owner-facing sentence (nothing saved)."""
     from ouroboros.llm_ollama_guard import CONSENT_FIELD, consent_token
-    from ouroboros.llm_routing import _OR_PROVIDER_PRESETS
 
     if isinstance(raw, str):
         try:
@@ -484,24 +513,14 @@ def normalize_connections(raw: Any) -> tuple[list[dict], str]:
                 return [], f"{where}: {field} must be text."
             if error := choice_error(kind, field, row.get(field)):
                 return [], f"{where}: {field} {error}."
-        routing = row.get("provider_routing")
-        if routing not in (None, "") and not isinstance(routing, dict) and not (
-                isinstance(routing, str) and (routing.strip().lower() in _OR_PROVIDER_PRESETS
-                                              or isinstance(_json_object(routing), dict))):
-            return [], f"{where}: provider_routing must be a preset ({', '.join(_OR_PROVIDER_PRESETS)}) or a JSON object."
+        if error := routing_rule_error(f"{where}: provider_routing", row.get("provider_routing")):
+            return [], error
         if "profile" in row and (error := row_error({**row, "kind": kind})):
             return [], f"{where}: {error}."
         # A consent is saved as the id of the endpoint it names, never that URL.
         consent = {CONSENT_FIELD: consent_token(row[CONSENT_FIELD])} if _text(row.get(CONSENT_FIELD)) else {}
         rows.append(canonical_row({**row, **consent, "kind": kind, "name": name}))
     return rows, ""
-
-
-def _json_object(text: str) -> Any:
-    try:
-        return json.loads(text)
-    except ValueError:
-        return None
 
 
 # --- the saved connection an attempt dispatched on -----------------------------------------------------------------

@@ -18,7 +18,7 @@ Pause/Resume, owner waits, task detail and the WebSocket are the product's own.
   A direct turn asks a waited question (``escalate``) and waits. The row offers View question;
   it lands on the question itself (no answer field focus, no decision POST), and Back to reading
   returns. With the question outside the loaded history (the history read is filtered in the
-  browser) the reveal reads the real task detail and must prove Main's room by its chat id.
+  browser) the reveal reads the question's own record and must prove Main's room by its chat id.
 
 ``test_project_shade_lists_only_its_room_and_survives_disconnect``
   A Project direct turn runs held. Its Shade lists it and Main does not; an outside press on the
@@ -441,7 +441,7 @@ def test_main_view_question_goes_to_the_exact_waited_question(direct_server_with
 
                 view_question("loaded")
                 # The question outside the loaded history: the history read is filtered in the browser, so the
-                # reveal reads the real task detail and must prove Main's room by its chat id.
+                # reveal reads the question's own record and must prove Main's room by its chat id.
                 def drop_question(route):
                     response = route.fetch()
                     body = response.json()
@@ -454,10 +454,10 @@ def test_main_view_question_goes_to_the_exact_waited_question(direct_server_with
                 _open_chat(page, url)
                 page.wait_for_timeout(1500)
                 assert card.count() == 0, "the question is outside the loaded history"
-                reads = len([1 for method, u in log["requests"] if method == "GET" and u.endswith(f"/api/tasks/{task_id}")])
+                reads = len([1 for method, u in log["requests"] if method == "GET" and f"/api/tasks/{task_id}?quiz_id=" in u])
                 view_question("evicted")
                 assert len([1 for method, u in log["requests"] if method == "GET"
-                            and u.endswith(f"/api/tasks/{task_id}")]) > reads, "the reveal read the real detail"
+                            and f"/api/tasks/{task_id}?quiz_id=" in u]) > reads, "the reveal read the real question"
                 assert _decision_posts(log) == [], "View question answers nothing"
                 assert _waiting_turn(url)["activity_id"] == task_id, "the turn still waits for the owner"
                 assert log["pageerrors"].unexpected() == [], log["pageerrors"]

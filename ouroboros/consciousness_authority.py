@@ -3,7 +3,7 @@
 Three autonomy levels (owner decision В10', PLAN 5.4): ``observe`` researches,
 keeps internal notes and may read or stop/restore existing schedules while remaining
 resource-narrowed, ``act`` (the default) starts and steers work but may not evolve,
-restart, change settings (including Main/room models) or touch its own alarm.
+restart, change settings (including Main/room models) or switch its own alarm.
 ``full`` is an owner turn in everything the install's runtime mode allows. A wake carries the level it
 started under as ``metadata.consciousness_autonomy`` beside its origin label
 ``metadata.initiator = "consciousness"``; both are inherited by everything the
@@ -38,7 +38,7 @@ LEVELS = CONSCIOUSNESS_AUTONOMY_LEVELS
 LEVEL_OBSERVE, LEVEL_ACT, LEVEL_FULL = LEVELS
 
 # Act withholds the runtime's own posture: evolution, restart, the one
-# settings writer and its own alarm clock. Place configuration is withheld on
+# settings writer and its own alarm's switch. Place configuration is withheld on
 # the ARGUMENTS instead (``PLACE_READ_ACTIONS``): its reads are reads.
 ACT_DISABLED: tuple[str, ...] = (
     "toggle_evolution", "request_restart", "set_tool_timeout",
@@ -178,14 +178,15 @@ def consciousness_origin_metadata(parent_metadata: Any, *, started_root: bool = 
 
     Children keep the root's kind/cause; independent roots use ``started``. A root a consciousness
     focus starts is its own work unless ``owner_basis`` is the host-verified cite of my human's words
-    (``owner_words.cited_owner_basis``): no host flag and no argument mint owner kind. The focus
-    itself remains consciousness.
+    (``owner_words.cited_owner_basis``): no host flag and no argument mint owner kind. Such a root names the wake or
+    own work it began in (``origin_wake_task_id``), so the Off notice can list it. The focus itself remains consciousness.
     """
     from copy import deepcopy
 
     source = parent_metadata if isinstance(parent_metadata, Mapping) else {}
     kind = work_kind(source)
-    if started_root and is_consciousness_origin(source) and isinstance(owner_basis, Mapping) and owner_basis.get("basis") == "cited":
+    cited = started_root and is_consciousness_origin(source) and isinstance(owner_basis, Mapping) and owner_basis.get("basis") == "cited"
+    if cited:
         kind = WORK_KIND_OWNER
     inherited = {"work_kind": kind}
     # Work a letter began keeps its link and agent author in all it starts (``peer_letters.CARRIED``).
@@ -201,7 +202,7 @@ def consciousness_origin_metadata(parent_metadata: Any, *, started_root: bool = 
         inherited[FOCUS_TRANSPORT_KEY] = deepcopy(transport)
     if "focus" in inherited:
         inherited["focus"] = focus_evidence(focus)
-    if wake_cause(source):
+    if wake_cause(source) or cited and not inherited.get("origin_wake_task_id"):
         inherited["origin_wake_task_id"] = str(source.get("task_id") or source.get("origin_wake_task_id") or "")
     if kind == WORK_KIND_OWNER:
         return inherited
@@ -430,6 +431,16 @@ def effective_runtime_mode(install_mode: str, task_metadata: Any) -> str:
     return str(install_mode)
 
 
+def task_runtime_mode(ctx: Any) -> str:
+    """The mode the running work acts under: the install's, narrowed by the work's own cap.
+
+    What this work may CHANGE of Ouroboros asks here. How far the install's file tools reach, what they read and the
+    guards against a slip of the hand follow the install and ask ``get_runtime_mode()``."""
+    from ouroboros.config import get_runtime_mode
+
+    return effective_runtime_mode(get_runtime_mode(), getattr(ctx, "task_metadata", None))
+
+
 def is_observe_origin(task_metadata: Any) -> bool:
     """Whether this task runs under a consciousness wake at the Observe level.
 
@@ -516,11 +527,13 @@ def observe_argument_refusal(task_metadata: Any, name: str, args: Mapping[str, A
             )
     elif tool == "delegate_start":
         # An omitted access is the READ-ONLY shape here (``_derive_authority``
-        # pins it), so only an explicit write request is refused.
-        if str(values.get("root") or "").strip() or str(values.get("access") or "").strip().lower() == "workspace_write":
+        # pins it), so only an explicit write request is refused; the default
+        # root spelled out is the omitted one.
+        if (str(values.get("root") or "").strip() not in {"", "active_workspace"}
+                or str(values.get("access") or "").strip().lower() == "workspace_write"):
             return (
                 "⚠️ RESOURCE_CONSTRAINT_BLOCKED: Observe may start a delegated read-only "
-                "research session only; omit root and leave access readonly."
+                "research session only; leave root active_workspace and access readonly."
             )
     elif tool == "manage_schedules":
         if str(values.get("action") or "list").strip().lower() == "update":

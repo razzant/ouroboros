@@ -472,20 +472,16 @@ def _split_progress(host_lines, narrated):
     return lambda text, **meta: (narrated if meta.get("narration") else host_lines).append(text)
 
 
-def _assert_one_handoff_trace_note(trace, authored, narrated, host_lines, nanny):
-    """Beside the fixture's authored answers and the narration, the trace keeps one note: the handoff's. A parent
-    shows that same note once as a host progress line; a nanny writes it into no chat. Its English is no contract."""
+def _assert_one_handoff_trace_note(trace, authored, narrated, host_lines):
+    """Beside the fixture's authored answers and the narration, the trace keeps one note, the handoff's, and no chat
+    gets it: what the host told the mind is no news to a person. Its English is no contract."""
     host_notes = [note for note in trace["reasoning_notes"] if note not in authored and note not in narrated]
     assert len(host_notes) == 1, host_notes
-    handoff = host_notes[0]
-    assert trace["reasoning_notes"].count(handoff) == 1
-    assert host_lines.count(handoff) == (0 if nanny else 1), host_lines
+    assert host_notes[0] not in host_lines, host_lines
 
 
-@pytest.mark.parametrize("nanny", [False, True])
 @pytest.mark.parametrize("explicit", [False, True])
-def test_run_llm_loop_injects_subagent_handoff_before_final_text(tmp_path, monkeypatch, explicit, nanny):
-    """A nanny's handoff writes no progress line into the owner's chat; everything else at the door is the same."""
+def test_run_llm_loop_injects_subagent_handoff_before_final_text(tmp_path, monkeypatch, explicit):
     from ouroboros.task_results import STATUS_COMPLETED, write_task_result
     from ouroboros.tools.registry import ToolRegistry
     from tests._delivery_candidate_shared import write_confirmed_disposition_fixture
@@ -526,7 +522,6 @@ def test_run_llm_loop_injects_subagent_handoff_before_final_text(tmp_path, monke
 
     monkeypatch.setattr(loop_mod, "call_llm_with_retry", fake_call_llm_with_retry)
     tools = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
-    tools._ctx._nanny_route_dispatched = nanny
 
     result, _usage, trace = run_llm_loop(
         messages=messages,
@@ -541,7 +536,7 @@ def test_run_llm_loop_injects_subagent_handoff_before_final_text(tmp_path, monke
 
     assert result == "final after handoff"
     assert calls["count"] == 2
-    _assert_one_handoff_trace_note(trace, {"premature final", "final after handoff"}, narrated, progress, nanny)
+    _assert_one_handoff_trace_note(trace, {"premature final", "final after handoff"}, narrated, progress)
     second_text = "\n".join(str(item.get("content") or "") for item in seen_second_request["messages"])
     # C3.4: the parent now ABSORBS the child's FULL authored result before
     # finalizing (not just a 240-char preview), with a durable get_task_result pointer.
@@ -552,7 +547,7 @@ def test_run_llm_loop_injects_subagent_handoff_before_final_text(tmp_path, monke
     assert sum(row.get("role") == "assistant" and row.get("content") == "premature final"
                for row in seen_second_request["messages"]) == 1
     # One-shot finish facts leave the next answer fresh: it is delivered as written, no selection is demanded.
-    assert "Your next answer is delivered as written, so make it the whole answer." in second_text
+    assert "Your next answer needs no separate selection: write the whole answer." in second_text
     assert "Selected completion was held" not in second_text and "No completion selection was made" not in second_text
 
 def test_run_llm_loop_appends_orphan_note_when_finalizing_with_unhandled_child(tmp_path, monkeypatch):
@@ -607,18 +602,18 @@ def test_run_llm_loop_appends_orphan_note_when_finalizing_with_unhandled_child(t
 
     # The handoff holds once (the running child named inside it); the next finish is delivered.
     assert calls["count"] == 2
-    assert sum(1 for item in progress if "Subagent handoff status refreshed" in item) == 1
+    # What the host told the mind is kept in its trail and is no news to a person.
+    assert not any("Subagent handoff status refreshed" in item for item in progress)
+    assert sum(1 for item in _trace["reasoning_notes"] if "Subagent handoff status refreshed" in item) == 1
     assert not _usage.get("_best_effort_extracted")
     # The selected partial answer is preserved beside the host-authored child notice.
     assert result.startswith("Best effort: child1 is still running.")
     assert "child1" in result and "NOTE: finalized" in _usage["terminal_host_notice"]
 
-@pytest.mark.parametrize("nanny", [False, True])
-def test_a_parent_finishing_beside_a_running_child_is_told_once_inside_the_one_handoff(tmp_path, monkeypatch, nanny):
+def test_a_parent_finishing_beside_a_running_child_is_told_once_inside_the_one_handoff(tmp_path, monkeypatch):
     """Audit 11.11, item 18: a parent finishing while a direct child still runs is told so once, at the door where
     the subagent handoff fires, inside that one message (one return, not two); its second finish is accepted, and
-    the record keeps what an unfinished stop already wrote: the orphan note and a degraded execution. A nanny is
-    told the same and writes no progress line into the owner's chat."""
+    the record keeps what an unfinished stop already wrote: the orphan note and a degraded execution."""
     from ouroboros.loop_nudges import _pre_delivery_facts
     from ouroboros.outcomes import derive_loop_outcome
     from ouroboros.task_results import STATUS_RUNNING, write_task_result
@@ -636,14 +631,13 @@ def test_a_parent_finishing_beside_a_running_child_is_told_once_inside_the_one_h
 
     monkeypatch.setattr(loop_mod, "call_llm_with_retry", fake_call_llm_with_retry)
     tools, progress, narrated = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path), [], []
-    tools._ctx._nanny_route_dispatched = nanny
     result, usage, trace = run_llm_loop(
         messages=[{"role": "user", "content": "inspect"}], tools=tools,
         llm=SimpleNamespace(default_model=lambda: "test-model"), drive_logs=tmp_path / "logs",
         emit_progress=_split_progress(progress, narrated), incoming_messages=queue.Queue(), task_id="parent1",
         drive_root=tmp_path)
 
-    _assert_one_handoff_trace_note(trace, {"Partial: child1 is still running."}, narrated, progress, nanny)
+    _assert_one_handoff_trace_note(trace, {"Partial: child1 is still running."}, narrated, progress)
     notice = _pre_delivery_facts(tools, tmp_path, "parent1", trace, [])[0]
     assert sum("child1" in line for line in notice.splitlines()) == 1, "one line names the running child"
     assert result == "Partial: child1 is still running." and len(requests) == 2, "the second finish is accepted"

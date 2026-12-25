@@ -5,7 +5,8 @@ cancelling a running check, holds exactly the permissions its hand-over needs, u
 the workflow token, pins every third-party action by commit and installs no project into the
 environment its probe worktrees share. Two legs run the same affected tests: Linux on the shipped
 interpreter (WAL) and Windows on setup-python's (PERSIST, as installs updated in place); only the
-Linux leg runs what does not depend on the system (ruff F, the size check, the cost contract).
+Linux leg runs what does not depend on the system (ruff F, the size check, the cost contract). A
+selection too wide for one Windows machine is shared by several, which decide nothing (#6252).
 """
 from __future__ import annotations
 
@@ -19,32 +20,34 @@ TEXT = (ROOT / ".github/workflows/post-merge.yml").read_text(encoding="utf-8")
 WORKFLOW = yaml.safe_load(TEXT)
 WINDOW = WORKFLOW["jobs"]["window"]
 JOB = WORKFLOW["jobs"]["post-merge"]
+WINDOWS = WORKFLOW["jobs"]["post-merge-windows"]
+PART = WORKFLOW["jobs"]["windows-part"]
 STEPS = {step.get("id") or step.get("uses") or step["name"]: step for step in JOB["steps"]}
-LEGS = {leg["leg"]: leg for leg in JOB["strategy"]["matrix"]["include"]}
-BROWSER_TEXT = (ROOT / ".github/workflows/post-merge-browser.yml").read_text(encoding="utf-8")
-BROWSER = yaml.safe_load(BROWSER_TEXT)
+LEGS = {leg["leg"]: leg for job in (JOB, WINDOWS) for leg in job["strategy"]["matrix"]["include"]}
+OFFICIAL = "github.repository == 'razzant/ouroboros' && github.ref == 'refs/heads/ouroboros'"
 # GitHub's own limit on one job of a GitHub-hosted runner: six hours, after which it ends the job without a summary.
 HOSTED_JOB_MINUTES = 360
-# The whole default battery on one Windows runner with the leg's four workers, estimated from ci.yml's eight Windows
-# shards of full-test-runs: their parallel and serial passes took 214m54s + 29m37s together in run 47461787621
-# (5 December 2026), and a post-merge leg spends a few minutes more before its parallel pass starts. An estimate, not a
-# measurement of one unsharded leg, and not a policy: it grows with the battery.
-WHOLE_BATTERY_ON_ONE_WINDOWS_RUNNER = 245
+# The slowest hosted Windows machine on record (AMD family 25, three checks of 24 December 2026, #6252): minutes a megabyte
+# of test source in the parallel pass on four workers, and the most that all else of the test step took there. Measurements,
+# not a policy: a slower generation of machines needs a smaller share (scripts/run_tests.py MACHINE_BYTES).
+SLOWEST_MINUTES_A_MEGABYTE, REST_OF_THE_STEP = 7.2, 17
 
 
 def test_it_runs_after_pushes_to_ouroboros_only_and_in_the_official_repository_only():
     triggers = WORKFLOW.get("on", WORKFLOW.get(True))  # PyYAML's YAML 1.1 spelling of "on"
     assert set(triggers) == {"push", "workflow_dispatch"} and triggers["push"] == {"branches": ["ouroboros"]}
     assert triggers["workflow_dispatch"]["inputs"]["base"]["required"] is True
-    # The browser check is a workflow of its own (post-merge-browser.yml; tests/test_post_merge_browser.py), which
-    # the `browser-dispatch` job only starts.
-    assert set(WORKFLOW["jobs"]) == {"window", "post-merge", "browser-dispatch"}
-    assert WINDOW["if"] == JOB["if"] == "github.repository == 'razzant/ouroboros' && github.ref == 'refs/heads/ouroboros'"
+    assert set(WORKFLOW["jobs"]) == {"window", "post-merge", "windows-part", "post-merge-windows"}
+    assert WINDOW["if"] == JOB["if"] == OFFICIAL and all(OFFICIAL in " ".join(job["if"].split()) for job in (PART, WINDOWS))
     assert JOB["runs-on"] == "${{ matrix.os }}" and JOB["timeout-minutes"] <= HOSTED_JOB_MINUTES
 
 
 def test_a_linux_and_a_windows_leg_run_the_journal_modes_fresh_and_updated_installs_run():
-    assert JOB["strategy"]["fail-fast"] is False and set(JOB["strategy"]["matrix"]) == {"include"}
+    # One job written twice, so that only the Windows leg waits for the machines that help it: Linux waits for none.
+    assert JOB["needs"] == "window" and WINDOWS["needs"] == ["window", "windows-part"]
+    own = {"needs", "if", "strategy"}
+    assert {key: value for key, value in JOB.items() if key not in own} == {key: value for key, value in WINDOWS.items() if key not in own}
+    assert all(set(job["strategy"]["matrix"]) == {"include"} for job in (JOB, WINDOWS))
     assert LEGS == {
         "linux": {"os": "ubuntu-latest", "leg": "linux", "interpreter": "shipped", "journal": "WAL",
                   "gates": "--lint --size"},
@@ -77,8 +80,9 @@ def test_the_windows_leg_is_set_up_as_ci_yml_sets_up_the_same_tests_on_windows()
     selected = STEPS["selected"]
     assert "steps.select_posix_tools.outcome == 'success'" in selected["if"] and "steps.setup_node.outcome" in selected["if"]
     # A full escalation on Windows is deferred to the release matrix, which ci.yml runs in eight shards.
-    assert selected["env"]["DEFER_FULL"] == "${{ runner.os == 'Windows' && '--defer-full' || '' }}"
-    assert "--keep-going $DEFER_FULL --evidence-dir" in selected["run"]
+    # A test that reaches its limit there ends the pass, so a slow machine gets three times the usual one.
+    assert selected["env"]["ON_WINDOWS"] == "${{ runner.os == 'Windows' && '--defer-full --test-seconds 900' || '' }}"
+    assert "--keep-going $ON_WINDOWS " in selected["run"]
 
 
 def test_merges_coalesce_behind_a_running_check_that_is_never_cancelled():
@@ -87,17 +91,23 @@ def test_merges_coalesce_behind_a_running_check_that_is_never_cancelled():
 
 
 def test_the_matrix_uses_one_shared_base_and_keeps_the_same_receipt_on_both_systems():
-    assert JOB["needs"] == "window" and WINDOW["steps"][0]["with"] == {"fetch-depth": 0}
+    assert WINDOW["steps"][0]["with"] == {"fetch-depth": 0}
     [choose] = [step for step in WINDOW["steps"] if step.get("id") == "base"]
     assert choose["run"] == 'python3 scripts/post_merge_check.py base --evidence-dir "$RUNNER_TEMP/post-merge-window"'
     assert choose["env"]["BEFORE"] == "${{ github.event.before }}"
     assert choose["env"]["INITIAL_BASE"] == "${{ inputs.base }}"
-    assert WINDOW["steps"][-1]["name"] == (
+    # The receipts come before the count of machines, which may fail: the check is one machine's then, and says so.
+    *_, receipt, plan, silent = WINDOW["steps"]
+    assert receipt["name"] == (
         "Post-merge ${{ fromJSON(steps.base.outputs.window).continuous && 'confirmed' || 'provisional' }} "
         "base ${{ steps.base.outputs.base }}")
+    assert plan["id"] == "plan" and plan["continue-on-error"] is True and plan["timeout-minutes"] <= 10
+    assert silent["if"] == "${{ !cancelled() && steps.plan.outcome == 'failure' }}" and "::warning title=" in silent["run"]
+    # A checkout without a limit hung here, and every later check waited behind it (run 51790282301).
+    assert all(step.get("timeout-minutes") for step in WINDOW["steps"] if "uses" in step or "scripts/" in step["run"])
     assert WINDOW["outputs"] == {"window": "${{ steps.base.outputs.window }}",
-                                 "browser": "${{ steps.browser_scope.outputs.applicable }}",
-                                 "browser_base": "${{ steps.base.outputs.base }}"}
+                                 "parts": "${{ steps.plan.outputs.parts || '[]' }}",
+                                 "machines": "${{ steps.plan.outputs.machines || '0' }}"}
     assert JOB["env"]["BASE"] == "${{ fromJSON(needs.window.outputs.window).base }}"
     assert STEPS["base"]["env"] == {"WINDOW": "${{ needs.window.outputs.window }}"}
     assert '"$WINDOW" > "$RUNNER_TEMP/$EVIDENCE_NAME/base.json"' in STEPS["base"]["run"]
@@ -133,17 +143,28 @@ def test_the_evidence_upload_leaves_the_raw_selection_payloads_on_the_runner():
     ]
 
 
-def test_the_window_job_starts_the_check_on_the_runners_bare_interpreter():
-    """The window job installs nothing before `python3 scripts/post_merge_check.py base`: every module that script
-    imports must stay stdlib-only, or no leg runs. A real interpreter without site-packages (-S) and the environment
-    (-I) starts it as that job does."""
+def test_the_window_job_starts_the_check_on_the_runners_bare_interpreter(tmp_path):
+    """The window job installs nothing before `python3 scripts/post_merge_check.py base` and the plan of the Windows
+    machines: every module they reach must stay stdlib-only, or no leg runs and a wide window gets one machine. A real
+    interpreter without site-packages (-S) and the environment (-I) starts them as that job does."""
     import subprocess
     import sys
 
+    from ouroboros.test_selection import FLOOR_TESTS
+    from tests.test_preflight_runner import _make_repo
+
     assert not any("setup-python" in str(step.get("uses", "")) for step in WINDOW["steps"])
-    done = subprocess.run([sys.executable, "-I", "-S", str(ROOT / "scripts" / "post_merge_check.py"), "base", "--help"],
-                          cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=60)
-    assert done.returncode == 0 and "--evidence-dir" in done.stdout, done.stdout + done.stderr
+    repo = _make_repo(tmp_path, {path: "def test_ok(): pass\n" for path in (*FLOOR_TESTS, "tests/conftest.py")})
+    (repo / "server.py").write_text("changed = 1\n", encoding="utf-8")  # asks for the whole suite, which is deferred
+    (repo / "tests/test_changed.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    plan = ("import pathlib, runpy, sys; main = runpy.run_path(sys.argv[1])['main']; "
+            "main.__globals__['REPO'] = pathlib.Path(sys.argv[2]); sys.exit(main(sys.argv[3:]))")
+    for command, said in (([str(ROOT / "scripts/post_merge_check.py"), "base", "--help"], "--evidence-dir"),
+                          (["-c", plan, str(ROOT / "scripts/run_tests.py"), str(repo), *WINDOW["steps"][-2]["run"].replace(
+                              '"$BASE"', "HEAD").split()[2:]], f"=== {len(FLOOR_TESTS) + 1} modules, 0.0 MB of tests: one machine is enough")):
+        done = subprocess.run([sys.executable, "-I", "-S", *command], cwd=ROOT, capture_output=True, text=True,
+                              encoding="utf-8", timeout=120)
+        assert done.returncode == 0 and said in done.stdout, done.stdout + done.stderr
 
 
 def test_it_holds_exactly_the_permissions_of_its_hand_over_and_no_secret():
@@ -151,84 +172,19 @@ def test_it_holds_exactly_the_permissions_of_its_hand_over_and_no_secret():
                                        "pull-requests": "write"}
     assert "permissions" not in JOB
     assert WINDOW["permissions"] == {"contents": "read", "actions": "read"}
-    # actions: write starts the browser check (post-merge-browser.yml), in a job that checks out and runs no code.
-    dispatch_job = WORKFLOW["jobs"]["browser-dispatch"]
-    assert dispatch_job["permissions"] == {"actions": "write"} and dispatch_job["continue-on-error"] is True
-    assert not any("uses" in step for step in dispatch_job["steps"])
     assert "secrets." not in TEXT and "secrets:" not in TEXT
-    steps = WINDOW["steps"] + JOB["steps"] + dispatch_job["steps"]
+    steps = WINDOW["steps"] + JOB["steps"]
     tokens = {name: value for step in steps for name, value in (step.get("env") or {}).items()
               if "TOKEN" in name}
     assert tokens == {"GH_TOKEN": "${{ github.token }}"}  # base, growth and route read GitHub, nothing else does
-    assert [step["id"] for step in steps if "GH_TOKEN" in (step.get("env") or {})] == [
-        "base", "growth", "route", "browser_dispatch"]
-    [dispatch] = dispatch_job["steps"]
-    assert "\ngh workflow run post-merge-browser.yml " in dispatch["run"]
+    assert [step["id"] for step in steps if "GH_TOKEN" in (step.get("env") or {})] == ["base", "growth", "route"]
 
 
 def test_every_action_is_pinned_by_commit_or_local():
-    uses = [step["uses"] for step in WINDOW["steps"] + JOB["steps"] if "uses" in step]
+    uses = [step["uses"] for step in WINDOW["steps"] + JOB["steps"] + PART["steps"][-1:] if "uses" in step]
     assert uses and all(re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", use) or use.startswith("./.github/actions/")
                         for use in uses), uses
     assert sum(use.startswith("./.github/actions/") for use in uses) == 1
-    browser = [step for job in BROWSER["jobs"].values() for step in job["steps"]]
-    assert all(re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", step["uses"]) or step["uses"].startswith(
-        "./.github/actions/") for step in browser if "uses" in step)
-    # No checkout of the browser check keeps the token on disk for the tests it runs.
-    checkouts = [step for step in browser if step.get("uses", "").startswith("actions/checkout@")]
-    assert len(checkouts) == 3 and all(step["with"]["persist-credentials"] is False for step in checkouts)
-    assert not any("uses" in step for step in WORKFLOW["jobs"]["browser-dispatch"]["steps"])
-
-
-def test_the_browser_check_is_a_workflow_of_its_own_that_the_post_merge_readers_never_see():
-    """post-merge-browser.yml (owner choice 1, 2026-11-25): started by the window job, it holds no post-merge group,
-    and the update letter and the window read post-merge.yml's runs by that file, title and leg names alone."""
-    from ouroboros import update_qualification
-
-    triggers = BROWSER.get("on", BROWSER.get(True))
-    assert set(triggers) == {"workflow_dispatch", "push"}
-    assert {name: value["required"] for name, value in triggers["workflow_dispatch"]["inputs"].items()} == {
-        "base": True, "head": True, "budget": False}
-    # A push only where this file changes: GitHub then knows the workflow before it reaches the default branch.
-    assert triggers["push"] == {"branches": ["ouroboros"], "paths": [".github/workflows/post-merge-browser.yml"]}
-    assert update_qualification.POST_MERGE_RUNS == "actions/workflows/post-merge.yml/runs"
-    assert not BROWSER["run-name"].startswith(update_qualification.RANGE_TITLE)
-    run = {"display_title": BROWSER["run-name"], "head_branch": "ouroboros", "event": "workflow_dispatch",
-           "status": "completed", "conclusion": "failure", "head_sha": "a" * 40, "id": 1, "run_attempt": 1}
-    assert update_qualification.range_candidate(run) is False
-    assert not any(update_qualification._LEG.fullmatch(job.get("name") or "") for job in BROWSER["jobs"].values())
-    # One runner (decision 1): a branch's windows wait in one group, FIFO, up to 100 pending (`queue: max`), so a
-    # window's pending run is never replaced; the one writer is the one running window's route job.
-    assert BROWSER["concurrency"]["queue"] == "max" and BROWSER["concurrency"]["cancel-in-progress"] is False
-    assert BROWSER["concurrency"]["group"] == (
-        "${{ github.event_name == 'push' && format('post-merge-browser-register-{0}', github.sha) "
-        "|| format('post-merge-browser-{0}', github.ref_name) }}")  # a register push never shares the windows' line
-    assert not any("concurrency" in job for job in BROWSER["jobs"].values())
-
-
-def test_the_browser_check_writes_issues_only_from_its_route_job_on_ouroboros():
-    jobs = BROWSER["jobs"]
-    assert BROWSER["permissions"] == {}
-    assert jobs["check"]["permissions"] == {"contents": "read", "issues": "read", "actions": "read"}
-    assert jobs["route"]["permissions"] == {"contents": "read", "issues": "write", "pull-requests": "write"}
-    assert jobs["route-trial"]["permissions"] == {"contents": "read", "issues": "read", "pull-requests": "read"}
-    assert "github.ref == 'refs/heads/ouroboros'" in jobs["route"]["if"]
-    assert "github.ref != 'refs/heads/ouroboros'" in jobs["route-trial"]["if"]
-    assert "secrets." not in BROWSER_TEXT
-    tokens = {(name, step.get("id")) for name, job in jobs.items() for step in job["steps"]
-              if "GH_TOKEN" in (step.get("env") or {})}
-    assert tokens == {("check", "weights"), ("check", "run"), ("check", "recheck"), ("route", "route"),
-                      ("route-trial", "route")}
-    # A push only registers the workflow: no window is checked over it (finding 17).
-    assert jobs["register"] == {**jobs["register"], "if": "github.event_name == 'push'", "permissions": {}}
-    assert not any("uses" in step for step in jobs["register"]["steps"])
-    assert "github.event_name == 'workflow_dispatch'" in jobs["check"]["if"]
-    # The writer runs this workflow's own revision, never the head's code, and writes only after it verified that
-    # base and head lie on ouroboros's first-parent chain (decision 2).
-    route = jobs["route"]["steps"]
-    assert "ref" not in route[0]["with"] and [step.get("id") for step in route[1:3]] == ["trusted", "route"]
-    assert route[2]["if"] == "steps.trusted.outputs.trusted == 'true'"
-    assert "git rev-list --first-parent origin/ouroboros" in route[1]["run"] and "git checkout" not in route[1]["run"]
 
 
 def test_probes_import_their_own_tree_because_no_project_is_installed():
@@ -258,24 +214,72 @@ def test_the_steps_check_retry_attribute_hand_over_and_report_in_order():
     publish = STEPS["publish"]
     assert publish["run"].startswith("python scripts/post_merge_check.py summary ")
     assert publish["if"] == "${{ !cancelled() }}" and "continue-on-error" not in publish
-    # Every step, the job timeout included, ends before GitHub would cancel the run.
-    assert sum(step.get("timeout-minutes", 0) for step in JOB["steps"]) < JOB["timeout-minutes"] <= HOSTED_JOB_MINUTES
+    # Every step, the job timeout included, ends before GitHub would cancel the run: on each system, its own steps together.
+    for system, others in (("Linux", ("runner.os == 'Windows'",)), ("Windows", ("runner.os == 'Linux'", "'--size'"))):
+        own = [step for step in JOB["steps"] if not any(other in step.get("if", "") for other in others)]
+        assert sum(step.get("timeout-minutes", 0) for step in own) < JOB["timeout-minutes"] <= HOSTED_JOB_MINUTES, system
 
 
-def test_one_leg_can_finish_the_widest_window_it_may_be_asked_to_measure():
+def test_every_machine_can_finish_what_the_widest_window_gives_it():
     """The base moves only after one attempt measured its window on both systems (scripts/post_merge_window.py), and
     every merge the held window spans adds what it selects (--each-commit), up to the whole default battery. A test
-    step that cannot finish that battery on one runner therefore holds the base for good once a window outgrows it:
-    from 25 November 2026 nearly every Windows leg (98 of 103) stopped at its 95-minute limit partway through a window
-    that only grew (#4863). The step's limit covers the whole battery on one Windows runner, and the later steps keep
-    their own limits inside GitHub's cap on the job."""
+    step that cannot finish therefore holds the base for good once a window outgrows it: at the 95-minute limit of
+    November (#4863), and on the slowest of the Windows machines GitHub hands out (#6252). One Linux runner finishes the
+    whole battery in about half of the limit. A Windows machine gets a share the slowest on record finishes, with all else
+    of the leg's step beside it: the leg may have to run a share that its own machine did not finish."""
+    from scripts.run_tests import MACHINE_BYTES
+
     selected = STEPS["selected"]
-    assert type(selected["timeout-minutes"]) is int and selected["timeout-minutes"] > WHOLE_BATTERY_ON_ONE_WINDOWS_RUNNER
+    [work] = [step for step in PART["steps"] if "--part " in step.get("run", "")]
+    assert MACHINE_BYTES / 1e6 * SLOWEST_MINUTES_A_MEGABYTE + REST_OF_THE_STEP < min(selected["timeout-minutes"], work["timeout-minutes"])
+    # A part cut by the limit of a step still hands over what it saw. Cut with its whole job it would not, and GitHub would
+    # call the run `cancelled`, tolerated or not (run 51722502290): a measurement that no installed reader accepts.
+    limits = [step.get("timeout-minutes") for step in PART["steps"] if "uses" in step or "scripts/" in step["run"]]
+    assert work["continue-on-error"] is True and all(limits) and sum(limits) + 30 < PART["timeout-minutes"] <= HOSTED_JOB_MINUTES
     later = [STEPS[name] for name in ("classify", "attribute", "route", "cost_contract")]
     assert all(type(step["timeout-minutes"]) is int and step["timeout-minutes"] > 0 for step in later)
-    # One number for both legs: the Linux leg selects the whole battery too and also stopped at the old limit.
     assert selected["timeout-minutes"] + sum(step["timeout-minutes"] for step in [STEPS["growth"], *later]) < (
         JOB["timeout-minutes"]) <= HOSTED_JOB_MINUTES
+
+
+def test_the_machines_that_share_a_wide_window_decide_nothing_and_look_like_no_leg():
+    from ouroboros.update_qualification import _LEG
+
+    named = PART["name"].replace("${{ matrix.part }}", "1").replace("${{ strategy.job-total }}", "4").replace(
+        "${{ fromJSON(needs.window.outputs.window).base }}", "a" * 40)
+    assert named == "windows part 1 of 4 from " + "a" * 40 and not _LEG.fullmatch(named)
+    # GitHub refuses a matrix without rows and asks the condition first. A small window skips these, and the leg still runs:
+    # after skipped, red, cut or lost ones alike, never without a window or in a cancelled run.
+    assert PART["if"] == OFFICIAL + " && needs.window.outputs.parts != '[]'" and PART["needs"] == "window"
+    assert " ".join(WINDOWS["if"].split()) == "${{ !cancelled() && needs.window.result == 'success' && " + OFFICIAL + " }}"
+    assert PART["strategy"] == {"fail-fast": False, "matrix": {
+        "part": "${{ fromJSON(needs.window.outputs.parts) }}", "include": [LEGS["windows"]]}}
+    assert PART["continue-on-error"] is True  # the run's conclusion, which every install reads, is the legs'
+    assert PART["permissions"] == {"contents": "read"} and "github.token" not in str(PART)
+    # The same machine as the leg's: its steps up to the window's record, without what is Linux's or a notice of the leg's.
+    setup = [step for step in JOB["steps"][:JOB["steps"].index(STEPS["base"])]
+             if "'Linux'" not in step.get("if", "") and step.get("name") != "The stores run ${{ matrix.journal }} here"]
+    *prepared, work, upload = PART["steps"]
+    assert prepared == setup and (PART["env"], PART["defaults"]) == (JOB["env"], JOB["defaults"])
+    # The plan, the parts and the leg ask for one selection.
+    options = '--selected --base "$BASE" --each-commit '
+    assert WINDOW["steps"][-2]["run"] == f"python3 scripts/run_tests.py {options}--defer-full --plan"
+    assert work["run"] == (f"python scripts/run_tests.py {options}--keep-going --defer-full --test-seconds 900 --part "
+                           '${{ matrix.part }}/${{ strategy.job-total }} --evidence-dir "$RUNNER_TEMP/part"')
+    selected = STEPS["selected"]
+    assert f"python scripts/run_tests.py {options}" in selected["run"]
+    assert '--parts "$PARTS" --parts-from "$RUNNER_TEMP/post-merge-parts"' in selected["run"]
+    assert selected["env"]["PARTS"] == "${{ runner.os == 'Windows' && needs.window.outputs.machines || '0' }}"
+    # What a machine leaves reaches the leg from every attempt of this run and no other run; a failed download leaves the leg the work.
+    fetch = STEPS["actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"]
+    assert upload["if"] == "${{ !cancelled() }}" and upload["with"]["name"] == (
+        "post-merge-part-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}")
+    assert fetch["with"] == {"pattern": "post-merge-part-*-${{ github.run_id }}-*", "path": "${{ runner.temp }}/post-merge-parts"}
+    assert fetch["continue-on-error"] is True and fetch["if"] == (
+        "${{ !cancelled() && runner.os == 'Windows' && needs.window.outputs.parts != '[]' }}")
+    assert JOB["steps"].index(fetch) + 1 == JOB["steps"].index(selected)
+    # Only what the leg reads leaves the machine: the raw journal and the plugins of the pass stay on it.
+    assert upload["with"]["path"].split() == ["${{", "runner.temp", "}}/part/selection.json", "${{", "runner.temp", "}}/part/parallel*/"]
 
 
 def test_the_system_independent_gates_and_the_cost_contract_run_on_the_linux_leg_only():

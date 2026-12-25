@@ -59,8 +59,8 @@ test('Activity retains a surviving queue row’s painted chip when a preceding t
     await draw(['survivor'], true);
     assert.equal(chip(), keptChip);
     assert.equal(chip().lastChild, words);
-    assert.equal(words.data, 'Failed');
-    assert.match(chip().getAttribute('aria-label'), /Failed/);
+    assert.equal(words.data, 'Stopped');
+    assert.match(chip().getAttribute('aria-label'), /Stopped/);
 });
 
 test('Costs retains a route’s row, text and control across another route’s edit and Clear', async (t) => {
@@ -113,4 +113,36 @@ test('Costs retains a route’s row, text and control across another route’s e
     assert.equal(row(neighbour.route), undefined);
     assertSurvivor();
     assert.equal(exactSummary.textContent, 'only: First/Exact, Second-Provider');
+});
+
+test('Costs says why saved preferences were not read and asks before it starts them anew', async (t) => {
+    let costs;
+    t.after(() => costs?.destroy());
+    const { mount, routes, ws } = setup(t);
+    costs = initCosts({ mount, state: { activePage: 'dashboard' }, ws });
+    const card = mount.querySelector('#costs-route-prefs');
+    const list = card.querySelector('[data-costs-route-prefs]');
+    routes.set('/api/cost-breakdown', response({ route_preferences: [], route_preferences_error: 'Nothing is sent. Repair the file.',
+        total_calls: 0, accounting: { available: true, settled_usd: 0, confirmed_usd: 0, estimated_usd: 0, reserved_usd: 0,
+            unresolved_upper_bound_usd: 0, unknown_unmetered: 0 } }));
+    ws.emit('ui_preferences_changed', { keys: ['route_preferences'] });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(card.hidden, false);
+    assert.equal(list.children[0].querySelector('.costs-pref-summary').textContent, 'Nothing is sent. Repair the file.');
+    const clear = list.children[0].querySelector('[data-clear-route]');
+    assert.equal(clear.textContent, 'Clear all');
+    let asked = '';
+    routes.set('/api/route-preferences?route=*', (url) => { asked = url; return response({ route_preferences: [] }); });
+    for (const answer of ['[data-confirm-cancel]', '[data-confirm-ok]']) {
+        const pending = card.fire('click', { target: clear });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(asked, '', 'one press deletes nothing');
+        const button = document.body.querySelector(answer);
+        const dialog = button.closest('[role="dialog"]');
+        assert.match(dialog.textContent, /messages through OpenRouter may go to any provider/);
+        await dialog.parentElement.fire('click', { target: button });
+        await pending;
+    }
+    assert.equal(asked, '/api/route-preferences?route=*');
+    assert.equal(card.hidden, true);
 });

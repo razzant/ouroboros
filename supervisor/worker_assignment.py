@@ -164,7 +164,8 @@ def _mirror_assigned_running_status(task: Dict[str, Any], *, defer: bool = False
         from supervisor.conversation_lane import resumes_on_lane
 
         root = task.get("budget_drive_root") or _pool().DRIVE_ROOT
-        task["_execution_owner"] = ({**execution_owner_record(root, task, "direct"), "lane": LANE_CONVERSATION,
+        origin = "presence" if task.get("_presence_turn") else "direct"
+        task["_execution_owner"] = ({**execution_owner_record(root, task, origin), "lane": LANE_CONVERSATION,
                                      "executor": EXECUTOR_WORKER} if resumes_on_lane(task)
                                     else execution_owner_record(root, task, "pooled"))
         if not str(task.get("drive_root") or ""):
@@ -970,7 +971,8 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     task_id = str(candidate.get("id") or "")
     root_task_id = str(candidate.get("root_task_id") or "").strip()
     claim = candidate.get(_LAUNCH_CLAIM) or {}
-    if (task_id in refused or task_id in selected or placement_blocked(queue.DRIVE_ROOT, candidate)
+    if (task_id in refused or task_id in selected or task_id in _pool().STOP_OWED
+            or placement_blocked(queue.DRIVE_ROOT, candidate)
             or candidate.get("_owner_hold")
             or candidate.get("_project_admission_restore_hold") or candidate.get(ADMISSION_RECEIPT_HOLD)
             or isinstance(expiry := candidate.get("_terminalization_retry"), dict) and expiry.get("unsubmitted_launch")
@@ -1030,7 +1032,7 @@ def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
     placement, the launch's store gates, C2 and its repair), the launch and its revalidation, without what binds the
     project pool alone: its fence, the owner's cap and the folder lane. A dispatchable turn left without an idle
     carrier is the lane's to start one for. False: the chooser blocked. The caller holds no lock."""
-    from supervisor.conversation_lane import note_returns_waiting, ready_idle_carrier, resumes_on_lane
+    from supervisor.conversation_lane import note_returns_waiting, owner_turn, ready_idle_carrier, resumes_on_lane
     from supervisor.dispatch_choice import choose
 
     waiting, refused, deferred = set(), set(), set()
@@ -1047,7 +1049,7 @@ def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
         with ExitStack() as off_q, queue.bindings_before_q(), _queue_lock:
             if not any(row is task for row in _pool().PENDING):
                 continue  # settled since the choice: the next look decides
-            carrier = ready_idle_carrier(for_owner=True)
+            carrier = ready_idle_carrier(for_owner=owner_turn(task))
             if carrier is None:
                 waiting.add(str(task.get("id") or ""))
                 continue
@@ -1088,10 +1090,46 @@ def assign_tasks() -> None:
         _WORKER_LIFECYCLE_LOCK.release()
 
 
+def _a_stop_ends_it(task: Dict[str, Any]) -> bool:
+    """Whether a Stop owns a queued row's end: the row's own, or a cascade over the tree above it that has not reached the
+    row yet (a Wrap up's too: it stops the helpers at once). Its custody saves what the work left, which nobody does
+    after an end. A Stop that cannot be read now counts as one: the row waits for the next pass."""
+    from ouroboros.cancel_intents import ancestor_stop_pending, read_active_intents, strict_parent_reader
+
+    task_id, parent = str(task.get("id") or ""), str(task.get("parent_task_id") or "").strip()
+    (intents, unseen), stored = read_active_intents(_pool().DRIVE_ROOT), strict_parent_reader(_pool().DRIVE_ROOT)
+    try:
+        return task_id in intents or task_id in _pool().STOP_OWED or ancestor_stop_pending(
+            task_id, str(task.get("root_task_id") or task_id), intents, unseen,
+            lambda above: parent if above == task_id else stored(above), wrap_up=True)
+    except Exception:
+        log.debug("Whether a Stop covers queued task %s cannot be read now", task_id, exc_info=True)
+        return True
+
+
+def _end_unless_stopped(task: Dict[str, Any], result_root: pathlib.Path, **fields: Any) -> bool:
+    """Write the end of a queued row that ran, and nothing where a Stop owns it. The look and the write hold the Stops'
+    own lock, so none is accepted between them; a lock or a store that is busy leaves the row to the next pass."""
+    from ouroboros.cancel_intents import cancellation_projection_lock
+    from ouroboros.store import acquisition_budget
+    from ouroboros.task_results import STATUS_FAILED, write_task_result
+
+    stopped = [True]
+
+    def publish(write, *args, wait, **kwargs):
+        with cancellation_projection_lock(_pool().DRIVE_ROOT, wait=False), acquisition_budget(0):
+            stopped[0] = _a_stop_ends_it(task)
+            return write(*args, **kwargs)
+
+    write_task_result(result_root, str(task.get("id") or ""), STATUS_FAILED, _publication=publish,
+                      _field_projector=lambda _current, end: None if stopped[0] else end, **fields)
+    return not stopped[0]
+
+
 def _assign_before_capacity():
     """Return None to stop the tick, _CONVERSATION_ONLY for the project fence, else the project pass."""
     from ouroboros.store_hot_facts import statuses_ahead
-    from ouroboros.task_results import (STATUS_CANCELLED, STATUS_FAILED, STATUS_SCHEDULED,
+    from ouroboros.task_results import (STATUS_CANCELLED, STATUS_SCHEDULED,
                                         observed_cancel_axes, write_task_result)
     from supervisor import queue
     from supervisor.conversation_lane import note_returns_waiting, resumes_on_lane
@@ -1140,7 +1178,8 @@ def _assign_before_capacity():
             for task in _pool().PENDING:
                 if fenced and not resumes_on_lane(task) or _pool()._invalid_depth_deferred(task, unresolved_invalid_id_set):
                     continue  # (a fenced pool's own rows wait for Restart)
-                if not _asked(task, remaining) or _PAID_AT_LIMIT.get(str(task.get("id") or "")) is not True:
+                task_id = str(task.get("id") or "")
+                if not _asked(task, remaining) or _PAID_AT_LIMIT.get(task_id) is not True:
                     continue  # owner 2A: $0 work is neither paused nor stripped of its grant; undecided waits a tick
                 if isinstance(task.get("_budget_pause_resume"), dict):
                     # Money vanished between the grant and this dispatch: the
@@ -1151,20 +1190,25 @@ def _assign_before_capacity():
                     revoke_exact_budget_resume(task, "budget_exhausted_before_dispatch")
                     queue.persist_queue_snapshot(reason="budget_exact_resume_revoked")
                     continue
-                task_id = str(task.get("id") or "")
                 cost_fields = _pool().reconstruct_task_cost(task_id, fields=True, drive_root=_payer(task))
                 if cost_fields.get("cost_accounting_status") != "available":
                     log.error("Budget pause blocked: task attempt history unavailable for %s", task_id)
                     return None
                 from supervisor.restart_retention import returned_before_body
+                from supervisor.restart_returns import its_places_alone
 
-                seed = bool((returned_before_body(task) or {}).get("seed_return"))  # D5: its given-back attempt never put
+                returned = returned_before_body(task)
+                if returned is None:
+                    continue  # unreadable this once: it proves nothing, and the row waits for the next pass
+                seed = bool(returned.get("seed_return"))  # D5: its given-back attempt never put
                 retry_lineage = bool(
                     int(task.get("_attempt") or 1) > 1 and not seed
                     or task.get("original_task_id") or task.get("timeout_retry_from")
                 )
-                replay_safe = (
-                    (task.get("admitted_dispatch") == "none" or _unsent(task) is not None or seed)  # never put here
+                ends = its_places_alone(task, _pool().DRIVE_ROOT)  # nobody could press Resume there: it ends, as at its start
+                replay_safe = not ends and (
+                    (task.get("admitted_dispatch") == "none" or _unsent(task) is not None or seed  # never put here
+                     or "dispatch_mark" in returned)  # or its one body called no model before the limit
                     and int(cost_fields.get("total_rounds") or 0) == 0
                     and not bool(cost_fields.get("ledger_integrity_degraded"))
                     and not retry_lineage
@@ -1172,7 +1216,7 @@ def _assign_before_capacity():
                 # Owner 4A: a row that already dispatched is HELD, nonterminal, when it carries saved work to
                 # continue (its Resume and launch revalidate that source). Holding grants no replay: a row with
                 # nothing saved keeps the honest terminal below.
-                held = not replay_safe and "_working_recovery" in task
+                held = not ends and not replay_safe and "_working_recovery" in task
                 pause = {
                     "status": "paused_before_dispatch" if replay_safe or held else "resource_limited",
                     "scope": "global",
@@ -1206,13 +1250,9 @@ def _assign_before_capacity():
                                     "explicit Resume continues the same task."),
                             **cost_fields,
                         )
-                    else:
-                        write_task_result(
-                            result_root, task_id, STATUS_FAILED,
-                            reason_code="budget_exhausted", resource_limit=pause,
-                            result="Budget exhausted after prior dispatch; cancel or start a new run.",
-                            **cost_fields,
-                        )
+                    elif _end_unless_stopped(
+                            task, result_root, reason_code="budget_exhausted", resource_limit=pause,
+                            result="Budget exhausted after prior dispatch; cancel or start a new run.", **cost_fields):
                         _pool()._emit_task_done_terminal(
                             task, task_id, "failed", reason_code="budget_exhausted",
                             cost_fields=cost_fields,
@@ -1262,7 +1302,7 @@ def _assign_before_capacity():
                 try:
                     write_task_result(_pool().DRIVE_ROOT, tid, STATUS_CANCELLED, _cancel_observed=True,
                                       reason_code=STATUS_CANCELLED, _field_projector=light_mode_cancel,
-                                      result="Evolution is disabled in light runtime mode.")
+                                      result="Evolution is off while Access is Light.")
                 except Exception:
                     log.debug("Failed to cancel light-mode evolution task %s", tid, exc_info=True)
             if st.get("owner_chat_id"):

@@ -121,7 +121,7 @@ def test_programbench_preflight_respects_settings_precedence(monkeypatch, tmp_pa
     direct_only = env_rows is None or reject
     saved = {"OUROBOROS_MODEL": main, "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_WEBSEARCH_BACKEND": "ddgs",
              "OPENAI_API_KEY": "FAKE-official-key", "OUROBOROS_CONNECTIONS": saved_rows,
-             "OUROBOROS_SUBAGENTS": single_model_subagents_setting(main)}
+             "OUROBOROS_SUBAGENTS": single_model_subagents_setting(main, review_delivery="packet")}
     if direct_only:
         saved["OPENROUTER_API_KEY"] = "FAKE-disabled-router"
     path = tmp_path / "settings.json"
@@ -577,7 +577,7 @@ def test_legacy_fallback_spelling_is_declared_as_the_runtime_reads_it(monkeypatc
     slots = {key: value for key, value in _isolated_slots(main).items()
              if not key.startswith("OUROBOROS_MODEL_FALLBACK")}
     saved = {**slots, "OPENROUTER_API_KEY": "FAKE-router-key",
-             "OUROBOROS_SUBAGENTS": single_model_subagents_setting(main), **fields}
+             "OUROBOROS_SUBAGENTS": single_model_subagents_setting(main, review_delivery="packet"), **fields}
     launch = {"ANTHROPIC_API_KEY": "FAKE-launch-anthropic"}
     declared = bool(fallback)
     assert declared_settings_view(saved, launch).get("OUROBOROS_MODEL_FALLBACKS") == fallback

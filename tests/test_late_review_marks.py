@@ -977,7 +977,7 @@ def _sweep(root, monkeypatch):
     monkeypatch.setattr(maintenance, "DATA_DIR", root)
     monkeypatch.setattr(maintenance, "_run_reconcile_prunes", lambda *_a: None)
     monkeypatch.setattr(maintenance, "_periodic_zombie_reconcile", lambda **_kw: None)
-    monkeypatch.setattr(maintenance, "_run_drive_custody_pass", lambda *_a: None)
+    monkeypatch.setattr(maintenance, "_sweep_settled_mailboxes", lambda *_a: None)
     monkeypatch.setattr(preparation, "recover_interrupted_preparations", lambda *_a, **_kw: None)
     monkeypatch.setattr(maintenance_child, "tick", lambda *_a, **_kw: None)
     maintenance._run_periodic_reconcile_sweep([0], latch=SimpleNamespace(release=lambda: None))
@@ -1594,6 +1594,9 @@ def test_while_its_author_runs_the_asks_settled_frame_reaches_its_mailbox_and_no
 @pytest.mark.parametrize("raw,lines", [
     (_reply("Split the migration.", objections=[("o2", "Run the backfill first."), ("o3", "Keep the old\nreader.")]),
      ["Prose: Split the migration.", "- objection o2: Run the backfill first.", "- objection o3: Keep the old reader."]),
+    ('{"prose": "Call it with id="" here", "objections": [{"id": "o2", "text": "Two locks."}], "withdrawn": []}',
+     ['Prose: {"prose": "Call it with id="" here", "objections": [{"id": "o2", "text": "Two locks."}], "withdrawn": []}',
+      "- objection o2: Two locks.", "- not taken: withdrawn (the reply object is broken; read its text)"]),
     ("I think this is fine, but no JSON here.",
      ["Its reply could not be read as the reply object; the full text is in its retained source."]),
     ("", None),  # a failed seat: no paid words to keep, so no mark

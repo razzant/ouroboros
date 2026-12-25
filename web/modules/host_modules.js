@@ -161,9 +161,23 @@ export function createHostModules({ store, draft = null, win = globalThis.window
             signal: controller.signal,
             providers: Object.freeze({ register: (kind, impl) => registerProvider(rec, kind, impl) }),
             notice(text) {
-                if (live(rec)) notice(`${item.skill_label || item.skill}: ${boundedText(String(text ?? ''), 300)}`, 'info');
+                if (live(rec)) notice(fmt('{name}: {text}', { name: item.skill_label || item.skill, text: boundedText(String(text ?? ''), 300) }), 'info');
             },
             draft: Object.freeze({ insert: (text) => live(rec) && Boolean(draft?.insert(String(text ?? ''))) }),
+            // The skill's own stylesheet, named beside the module as an import is: on the page with it, gone with it.
+            style(path) {
+                const module = new URL(item.render.url, win.location.href).href, href = new URL(String(path), module).href;
+                const folder = module.match(/^.*?\/ui\/[^/]+\/ui\//)?.[0];  // this revision's own: …/<skill>/ui/<revision>/ui/
+                if (!folder || !href.startsWith(folder)) throw new Error(`${path} is not a file of this skill's ui folder`);
+                return new Promise((resolve, reject) => {
+                    const end = (why) => { link.remove(); reject(new Error(why)); };  // whatever ends it, no start waits for it
+                    const link = Object.assign(doc.createElement('link'), { rel: 'stylesheet', href, onload: () => resolve(),
+                        onerror: () => end(`${path} did not load`) });
+                    if (!live(rec)) { end('the module was let go'); return; }
+                    controller.signal.addEventListener('abort', () => end('the module was let go'), { once: true });
+                    doc.head.append(link);
+                });
+            },
             theme: Object.freeze({
                 get dark() { return root?.dataset?.theme !== 'light'; },
                 get reducedMotion() {

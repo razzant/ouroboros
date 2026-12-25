@@ -97,7 +97,7 @@ def _started(world, turn, *starts, before=None):
         for arguments in starts:
             quote = {"owner_quote": handle} if arguments["destination"] == "owner" else {}
             out = ctx._consumer_tools.execute("start_task", {**arguments, **quote})
-            assert out.startswith("OK: task"), out
+            assert out.startswith("Queued to start: separate task"), out
         build_presence_result_event(task, "On it.", ctx, terminal_origin="model_final")
 
     assert _run(turn, during).outcome == "silent"

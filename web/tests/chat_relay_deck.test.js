@@ -294,7 +294,24 @@ test('the sender reads by room: Main from a work\'s room, Another Main work insi
         const named = f.note('named', { sender: { name: 'Claudexor 478', chat_id: 52601710 } });
         f.row('break');
         const old = f.note('old', { sender: { task_id: 'missing-task' }, source: { chat_id: 42 } });
+        f.row('break');
+        // A place's work names its chat and who opened its turn: `you` by the host's flag alone, a chosen name quoted.
+        const opened = (opener, chat = 1167918579300) => f.note('from a chat', { sender: { name: 'Telegram · Admin', chat_id: chat, opener } });
+        const cards = [{ owner: true, label: 'Someone' }, { owner: 'yes', label: 'Kate' }, { label: 'you' }, undefined].map((who) => opened(who));
         await settle();
+        const openerOf = (el) => el.querySelector('.chat-relay-opener');
+        assert.deepEqual(cards.map((el) => [f.from(el).textContent, openerOf(el)?.textContent]),
+            [['Telegram · Admin', '· you'], ['Telegram · Admin', '· “Kate”'], ['Telegram · Admin', '· “you”'], ['Telegram · Admin', undefined]]);
+        const front = opened({ label: 'Lee' });
+        await settle();
+        assert.equal(openerOf(front).hidden, true, 'a closed stack begun by several people names none of them as its opener');
+        f.act(front).click();
+        await settle();
+        assert.deepEqual([openerOf(cards[1]), openerOf(front)].map((el) => el.hidden), [false, false]);
+        f.row('break');
+        const pair = [opened({ label: 'Kate' }), opened({ label: 'Kate' }, 1167918579301)];
+        await settle();
+        assert.equal(openerOf(pair[1]).hidden, false, 'one person behind the whole stack is named, whatever the rooms');
         assert.equal(f.from(main).textContent, 'Main');
         assert.equal(main.dataset.kind, 'main');
         assert.equal(f.from(unknown).textContent, 'Another work', 'never an invented room');
@@ -628,304 +645,85 @@ test('disposing a room aborts a pending sender lookup and prevents a late DOM wr
 });
 
 
-test('Main stacks clean completed background work cards beside relay notes as "{n} updates", preserves blue owner-words mark, respects open Details and surfaces nested lines', async () => {
-    let older = true;
-    const f = fixture({ chatId: 1, hasOlderHistory: () => older });
-    const { el } = f.env;
-    const bgCard = (id, title, { expanded = false } = {}) => {
-        const card = el('div', { className: 'chat-live-card',
-            dataset: { taskId: id, finished: '1', bgFoldable: '1', expanded: expanded ? '1' : '0' } },
-        el('div', { className: 'chat-live-summary-button' },
-            el('div', { className: 'chat-live-summary' },
-                el('span', { className: 'chat-live-phase done', text: 'Done' }),
-                el('span', { className: 'chat-live-title', text: title }),
-                el('div', { className: 'chat-live-doors' }, el('button', { className: 'chat-live-summary-side', text: 'Details' })))),
-        el('div', { className: 'chat-live-foot' },
-            el('div', { className: 'chat-live-meta', text: 'meta' }),
-            el('div', { className: 'chat-live-foot-end' })),
-        el('div', { className: 'chat-live-timeline' },
-            el('div', { className: 'chat-live-line', dataset: { rowAddress: `row:${id}@t#1` }, text: 'nested line' })));
-        f.feed.append(card);
-        f.decks.schedule();
-        return card;
-    };
-    // In Main the group heading replaces `Show less` inside the first card.
-    const headOf = (member) => {
-        for (let at = member; at; at = at.previousElementSibling) {
-            const head = at.querySelector?.(':scope > .chat-deck-head');
-            if (head) return head;
-        }
-        return null;
-    };
+test('in Main an older note joining an open group takes its head with the keyboard; a jump into a tucked note opens it', async () => {
+    const f = fixture({ chatId: 1 });
     try {
-        // Real SPA always prepends a visible .chat-load-older pager when older history exists!
-        const pager = el('div', { className: 'chat-load-older' }, el('button', { text: 'Load more history' }));
-        f.feed.append(pager);
-
-        const r1 = f.note('relay body', { summary: 'Quoted note', quote: 'owner words here' });
-        const c1 = bgCard('bg-1', 'Telegram chat reply');
-        const c2 = bgCard('bg-2', 'Quiet morning wake');
+        const notes = ['First', 'Second', 'Third'].map((summary) => f.note(summary, { summary }));
         await settle();
-
-        assert.equal(r1.dataset.deckTucked, '1');
-        assert.equal(c1.dataset.deckTucked, '1');
-        assert.equal(c2.dataset.deck, 'closed');
-        assert.equal(c2.dataset.deckEdges, '2');
-        assert.equal(f.act(c2).textContent, '3+ updates', 'topmost background stack shows + past visible .chat-load-older');
-        assert.equal(f.act(c2).getAttribute('aria-label'), 'Show at least 3 updates');
-        assert.equal(f.mark(c2)?.textContent, 'Your words in 1 earlier note', 'blue mark surfaces on closed .chat-live-card front');
-
-        f.act(c2).click();
-        const edgeHead = headOf(c2);
-        assert.equal(edgeHead.querySelector('.chat-deck-head-count').textContent, '3+ updates');
-        edgeHead.focus();
-        const olderRow = f.note('older page joins this group', { summary: 'First note' });
-        f.feed.insertBefore(olderRow, r1);
+        f.act(notes[2]).click();
+        const head = f.feed.querySelector('.chat-deck-head'), count = () => head.querySelector('.chat-deck-head-count').textContent;
+        assert.equal(head.parentElement, notes[0], 'the head lies in the group\'s first card, not as a row of the feed');
+        assert.equal(head.getAttribute('aria-expanded'), 'true');
+        assert.equal(f.act(notes[0]).hidden, true, 'no Show less in Main: the head folds the group');
+        head.focus();
+        const older = f.note('older', { summary: 'Older' });
+        f.feed.insertBefore(older, notes[0]);
         // Model browsers that reset activeElement on a focus-bearing DOM move.
-        const prepend = olderRow.prepend.bind(olderRow);
-        olderRow.prepend = (...nodes) => {
-            if (nodes.includes(edgeHead)) globalThis.document.activeElement = globalThis.document.body;
+        const prepend = older.prepend.bind(older);
+        older.prepend = (...nodes) => {
+            if (nodes.includes(head)) globalThis.document.activeElement = globalThis.document.body;
             prepend(...nodes);
         };
         await settle();
-        assert.equal(edgeHead.parentElement, olderRow);
-        assert.equal(globalThis.document.activeElement, edgeHead);
-        assert.equal(edgeHead.querySelector('.chat-deck-head-count').textContent, '4+ updates');
-        olderRow.remove();
-        f.decks.schedule();
-        await settle();
-        edgeHead.click();
-
-        // Putting an anchor message above removes the top-edge + marker.
-        const anchor = el('div', { className: 'chat-bubble user', text: 'Hello' });
-        f.feed.insertBefore(anchor, r1);
-        f.decks.schedule();
-        await settle();
-        assert.equal(f.act(c2).textContent, '3 updates');
-        assert.equal(f.act(c2).getAttribute('aria-label'), 'Show 3 updates');
-
-        // Surfacing a nested line inside a tucked background card opens the whole deck in place.
-        const nested = c1.querySelector('.chat-live-line');
-        assert.equal(f.decks.surface(nested), nested);
-        assert.equal(c1.dataset.deck, 'open');
-        assert.equal(c1.dataset.deckTucked, undefined);
-        assert.equal(f.act(r1).hidden, true, 'no Show less in Main: the group\'s head folds it');
-        assert.equal(headOf(c2)?.querySelector('.chat-deck-head-count')?.textContent, '3 updates');
-        assert.equal(headOf(c2).getAttribute('aria-expanded'), 'true');
-        assert.equal(headOf(c2).parentElement, r1, 'the head lies in the group\'s first card, not as a row of the feed');
-        assert.ok(![...f.feed.children].some((row) => row.classList.contains('chat-deck-head')));
-
-        // Doors vs. Containers: clicking an open card body does not toggle the deck.
-        c2.emit('click', { target: c2.querySelector('.chat-live-title') });
-        assert.equal(c2.dataset.deck, 'open');
-
-        // Folding via the group's head works; reader protection holds on BOTH a singleton AND a closed stack's visible front card!
-        headOf(r1).click();
-        assert.equal(c2.dataset.deck, 'closed');
-        c2.dataset.expanded = '1';
-        const c3 = bgCard('bg-3', 'New arrival while front card Details are open');
-        await settle();
-        assert.equal(c2.dataset.deck, 'open', 'busy front card in closed stack must not be tucked when a new card arrives');
-        assert.equal(c2.dataset.deckTucked, undefined);
-        assert.equal(c3.dataset.deck, 'open');
-        // The head still folds it cleanly.
-        headOf(r1).click();
-        assert.equal(c3.dataset.deck, 'closed');
-        assert.equal(c2.dataset.deckTucked, '1');
-
-        // Open desktop row menu on a closed stack's front card also prevents auto-tucking on arrival.
-        c3.dataset.rowMenuOpen = '1';
-        const c4 = bgCard('bg-4', 'Arrival during open row menu');
-        await settle();
-        assert.equal(c3.dataset.deck, 'open');
-        assert.equal(c4.dataset.deck, 'open');
-        delete c3.dataset.rowMenuOpen;
-        headOf(r1).click();
-
-        // Singleton with open Details joining a second card opens immediately.
-        f.row('break');
-        const reading = bgCard('bg-open', 'Reading details', { expanded: true });
-        await settle();
-        assert.equal(reading.dataset.deck, undefined, 'singleton has no deck chrome');
-        const joined = bgCard('bg-next', 'Next wake');
-        await settle();
-        assert.equal(joined.dataset.deck, 'open', 'open Details keeps joined deck open instead of tucking under the reader');
-
-        // Mixed stack ending in a relay note preserves extraRooms across its relay notes AND protects
-        // the exposed relay front while actively read (more/raw, row menu, focus, or selection).
-        f.row('break2');
-        const bgMix = bgCard('bg-mix', 'Mixed bg');
-        f.note('from room A', { sender: { name: 'Alpha', chat_id: 10 }, summary: 'Alpha note' });
-        const frontNote = f.note('from room B', { sender: { name: 'Beta', chat_id: 20 }, summary: 'Beta note' });
-        await settle();
-        assert.equal(f.act(frontNote).textContent, '3 updates');
-        assert.equal(frontNote.querySelector('.chat-relay-rooms')?.hidden, false);
-        assert.equal(frontNote.querySelector('.chat-relay-rooms')?.textContent, 'and 1 more room');
-
-        // 1. Open full text (more) on exposed relay front -> arriving bg card opens deck instead of tucking it.
-        f.more(frontNote).click();
-        assert.equal(frontNote.dataset.raw, '1');
-        const join1 = bgCard('bg-mix-join-1', 'Arrival while relay raw is open');
-        await settle();
-        assert.equal(frontNote.dataset.deck, 'open');
-        assert.equal(frontNote.dataset.deckTucked, undefined);
-        assert.equal(join1.dataset.deck, 'open');
-        // Explicit Show less closes cleanly.
-        headOf(bgMix).click();
-        assert.equal(join1.dataset.deck, 'closed');
-
-        // 2. Open row menu on exposed relay front -> arriving bg card opens deck instead of tucking it.
-        f.row('break3');
-        bgCard('bg-mix-2', 'Mixed bg 2');
-        const menuNote = f.note('menu note', { sender: { name: 'Gamma', chat_id: 30 }, summary: 'Gamma note' });
-        await settle();
-        assert.equal(menuNote.dataset.deck, 'closed');
-        menuNote.dataset.rowMenuOpen = '1';
-        bgCard('bg-mix-2-join', 'Arrival while relay row menu is open');
-        await settle();
-        assert.equal(menuNote.dataset.deck, 'open');
-        assert.equal(menuNote.dataset.deckTucked, undefined);
-        delete menuNote.dataset.rowMenuOpen;
-        headOf(f.feed.querySelector('[data-task-id="bg-mix-2"]')).click();
-
-        // 3. Keyboard focus on exposed relay front's More button -> arriving bg card opens deck instead of tucking it.
-        f.row('break4');
-        bgCard('bg-mix-3', 'Mixed bg 3');
-        const focusNote = f.note('focus note', { sender: { name: 'Delta', chat_id: 40 }, summary: 'Delta note' });
-        await settle();
-        assert.equal(focusNote.dataset.deck, 'closed');
-        f.more(focusNote).focus();
-        bgCard('bg-mix-3-join', 'Arrival while relay More has focus');
-        await settle();
-        assert.equal(focusNote.dataset.deck, 'open');
-        assert.equal(focusNote.dataset.deckTucked, undefined);
-
-        // 4. Cross-row selection starting outside the exposed card and ending inside it (focusNode inside)
-        //    AND selection spanning across the whole card (intersectsNode) both prevent auto-tucking!
-        const prevOwner = f.row('owner-before-sel');
-        const selCard = bgCard('bg-sel-1', 'Card with cross-row selection');
-        await settle();
-        const origSel = globalThis.document.getSelection;
-        globalThis.document.getSelection = () => ({
-            isCollapsed: false,
-            anchorNode: prevOwner,
-            focusNode: selCard.querySelector('.chat-live-summary'),
-            rangeCount: 0,
-        });
-        const selJoin = bgCard('bg-sel-2', 'Arrival during cross-row selection');
-        await settle();
-        assert.equal(selCard.dataset.deck, 'open', 'cross-row selection ending inside card must not be tucked');
-        assert.equal(selCard.dataset.deckTucked, undefined);
-        assert.equal(selJoin.dataset.deck, 'open');
-
-        // Selection spanning completely across an exposed card via range.intersectsNode(el):
-        const afterOwner = f.row('owner-after-sel');
-        const spanCard = bgCard('bg-span-1', 'Card spanned by selection');
-        await settle();
-        globalThis.document.getSelection = () => ({
-            isCollapsed: false,
-            anchorNode: prevOwner,
-            focusNode: afterOwner,
-            rangeCount: 1,
-            getRangeAt: () => ({ intersectsNode: (target) => target === spanCard }),
-        });
-        const spanJoin = bgCard('bg-span-2', 'Arrival during spanning selection');
-        await settle();
-        assert.equal(spanCard.dataset.deck, 'open', 'selection spanning across card must not be tucked');
-        assert.equal(spanCard.dataset.deckTucked, undefined);
-        assert.equal(spanJoin.dataset.deck, 'open');
-        globalThis.document.getSelection = origSel;
+        assert.deepEqual([head.parentElement === older, globalThis.document.activeElement === head, count()], [true, true, '4 notes']);
+        head.click();
+        assert.equal(notes[0].dataset.deckTucked, '1');
+        const words = notes[0].querySelector('.message');
+        assert.equal(f.decks.surface(words), words);
+        assert.deepEqual([notes[0].dataset.deck, notes[0].dataset.deckTucked], ['open', undefined]);
     } finally { f.close(); }
 });
 
-test('a card that leaves Main\'s open group loses its joined spacing; the head stays with the rest, and leaves with the last of them', async () => {
+test('a later note never tucks the front note a reader holds: its full text, its menu, the keyboard, a selection', async () => {
     const f = fixture({ chatId: 1 });
-    const { el } = f.env;
-    const bgCard = (id) => {
-        const card = el('div', { className: 'chat-live-card', dataset: { taskId: id, finished: '1', bgFoldable: '1', expanded: '0' } },
-            el('div', { className: 'chat-live-summary-button' }, el('div', { className: 'chat-live-summary' },
-                el('span', { className: 'chat-live-title', text: id }))),
-            el('div', { className: 'chat-live-foot' }, el('div', { className: 'chat-live-foot-end' })));
-        f.feed.append(card);
-        f.decks.schedule();
-        return card;
-    };
+    const selection = globalThis.document.getSelection;
+    const select = (range) => { globalThis.document.getSelection = () => ({ isCollapsed: false, rangeCount: 0, ...range }); };
+    try {
+        for (const hold of [
+            (note) => f.more(note).click(),
+            (note) => { note.dataset.rowMenuOpen = '1'; },
+            (note) => f.more(note).focus(),
+            (note, before) => select({ anchorNode: before, focusNode: note.querySelector('.message') }),
+            (note, before) => select({ anchorNode: before, focusNode: before, rangeCount: 1,
+                getRangeAt: () => ({ intersectsNode: (node) => node === note }) }),
+        ]) {
+            const before = f.row('An owner message');
+            f.note('first', { summary: 'First' });
+            const front = f.note('front', { summary: 'Front' });
+            await settle();
+            assert.equal(front.dataset.deck, 'closed');
+            hold(front, before);
+            const later = f.note('later', { summary: 'Later' });
+            await settle();
+            assert.deepEqual([front.dataset.deck, front.dataset.deckTucked, later.dataset.deck], ['open', undefined, 'open'], String(hold));
+            globalThis.document.getSelection = selection;
+            globalThis.document.activeElement = null;
+            f.feed.querySelector('.chat-deck-head').click();
+            assert.equal(later.dataset.deck, 'closed', 'the group\'s head still folds it');
+        }
+    } finally { globalThis.document.getSelection = selection; f.close(); }
+});
+
+test('a note taken out of Main\'s open group leaves its head with the rest, and the last of them takes it away', async () => {
+    const f = fixture({ chatId: 1 });
     const head = () => f.feed.querySelector('.chat-deck-head');
     try {
         f.row('Hello');
-        const r1 = f.note('first', { summary: 'First' });
-        const c1 = bgCard('bg-1');
-        const c2 = bgCard('bg-2');
+        const [first, second, third] = ['First', 'Second', 'Third'].map((summary) => f.note(summary, { summary }));
         await settle();
-        f.act(c2).click();
-        await settle();
+        f.act(third).click();
         const shared = head();
-        assert.equal(shared.parentElement, r1);
-        assert.equal(c2.dataset.deckJoin, 'last');
-
-        // The last card now asks for attention: it leaves the group, which keeps its head and closes ranks.
-        c2.dataset.bgFoldable = 'false';
+        assert.equal(third.dataset.deckJoin, 'last');
+        third.remove();
         f.decks.schedule();
         await settle();
-        assert.equal(c2.dataset.deckJoin, undefined, 'no joined spacing before a card that left the group');
-        assert.equal(c2.__deckHead, null);
         assert.equal(head(), shared, 'the same head serves the group that remains');
-        assert.equal(shared.querySelector('.chat-deck-head-count').textContent, '2 updates');
-        assert.equal(c1.dataset.deckJoin, 'last');
-
-        // Every member taken out of the feed at once: the head goes with them, not kept for a group that is gone.
-        for (const row of [r1, c1, c2]) row.remove();
+        assert.equal(shared.querySelector('.chat-deck-head-count').textContent, '2 notes');
+        assert.equal(second.dataset.deckJoin, 'last');
+        for (const row of [first, second]) row.remove();
         f.decks.schedule();
         await settle();
-        assert.equal(r1.querySelector('.chat-deck-head'), null);
-    } finally {
-        f.close();
-    }
-});
-
-test('pure relay stack at top edge with older history stays "{n} notes" without a plus sign', async () => {
-    const f = fixture({ chatId: 1, hasOlderHistory: () => true });
-    try {
-        f.feed.append(f.env.el('div', { className: 'chat-load-older' }));
-        f.note('first relay', { summary: 'First' });
-        const second = f.note('second relay', { summary: 'Second' });
-        await settle();
-        assert.equal(f.act(second).textContent, '2 notes');
-        assert.equal(f.act(second).getAttribute('aria-label'), 'Show 2 notes');
-    } finally { f.close(); }
-});
-
-test('hidden Continue predecessor card with data-bg-foldable is transparent and never inflates stack count', async () => {
-    const f = fixture({ chatId: 1 });
-    try {
-        const makeBg = (id, hidden = false) => {
-            const card = f.env.el('div', { className: 'chat-live-card' });
-            card.dataset.taskId = id;
-            card.dataset.finished = '1';
-            card.dataset.bgFoldable = '1';
-            card.hidden = hidden;
-            const head = f.env.el('div', { className: 'chat-live-summary-button' });
-            const when = f.env.el('span', { className: 'chat-live-when', text: '10:00' });
-            when.dataset.liveWhen = '';
-            head.append(when);
-            const foot = f.env.el('div', { className: 'chat-live-foot' });
-            const end = f.env.el('div', { className: 'chat-live-foot-end' });
-            foot.append(end);
-            card.append(head, foot);
-            f.feed.append(card);
-            f.decks.schedule();
-            return card;
-        };
-        const hiddenPred = makeBg('bg-hidden-pred', true);
-        const visibleOne = makeBg('bg-vis-1', false);
-        await settle();
-        // Only 1 visible card: hidden predecessor must NOT trigger a 2-card stack!
-        assert.equal(visibleOne.dataset.deck, undefined);
-        assert.equal(hiddenPred.dataset.deck, undefined);
-        const visibleTwo = makeBg('bg-vis-2', false);
-        await settle();
-        assert.equal(visibleTwo.dataset.deck, 'closed');
-        assert.equal(f.act(visibleTwo).textContent, '2 updates');
+        assert.equal(first.querySelector('.chat-deck-head'), null, 'not kept for a group that is gone');
     } finally { f.close(); }
 });
 
@@ -1187,6 +985,99 @@ test('Escape leaves a Main group open while a full note in it is drawn, and fold
     } finally { f.close(); }
 });
 
+// What else stands open in Main's feed (a work's earlier message, earlier_words.js), as the deck sees it.
+const guestIn = (f, folds) => {
+    const row = f.row('an earlier message'), other = f.row('another');
+    row.append(f.env.el('button', { className: 'chat-earlier-line', attrs: { 'aria-expanded': 'true' } }));  // its own caret
+    let open = null;
+    const show = (guest) => { open = { row: guest, fold: (keep) => { folds.push([guest, keep]); open = null; } }; };
+    return { row, other, show, standing: () => open };
+};
+
+test('the press outside and the Escape that fold a Main group fold what else stands open in the feed, without a group too', async () => {
+    const folds = [];
+    let guest = null;
+    const f = fixture({ chatId: 1, beside: () => guest?.standing() || null });
+    const { el, doc } = f.env;
+    try {
+        guest = guestIn(f, folds);
+        const { row, other, show } = guest, inner = el('button', { text: 'its own reference' }), quote = el('button', { className: 'chat-quote-main' });
+        row.append(inner);
+        other.append(quote);
+        const composer = el('div', { className: 'chat-input-area' });
+        doc.body.append(composer);
+        await settle();
+        show(row);
+        for (const [target, name] of [[row, 'the message itself'], [inner, 'a control in it'], [quote, 'a jump: its own landing decides']]) {
+            pressOn(target);
+            await settle();
+            assert.deepEqual(folds, [], name);
+        }
+        for (const [target, keep] of [[other, other], [composer, null]]) {
+            show(row);
+            pressOn(target);
+            await settle();
+            assert.deepEqual(folds.splice(0), [[row, keep]], 'it hears the row pressed, which holds its place');
+        }
+        // The press that opens another one is not a press outside that one.
+        show(row);
+        const swap = () => show(other);
+        other.addEventListener('click', swap);
+        pressOn(other);
+        await settle();
+        assert.deepEqual([folds, guest.standing().row], [[], other]);
+        other.removeEventListener('click', swap);
+        // What holds a group open against both holds it too.
+        other.dataset.rowMenuOpen = '1';
+        pressOn(row);
+        doc.emit('keydown', { key: 'Escape' });
+        await settle();
+        assert.deepEqual(folds, []);
+        delete other.dataset.rowMenuOpen;
+        assert.equal(doc.emit('keydown', { key: 'Escape' }).defaultPrevented, true);
+        assert.deepEqual(folds.splice(0), [[other, undefined]]);
+        assert.notEqual(doc.emit('keydown', { key: 'Escape' }).defaultPrevented, true, 'nothing stands open: the key is left alone');
+    } finally { f.close(); }
+});
+
+test('one press folds a Main group and what else stands open; Escape folds a group only with the keyboard in it or alone', async () => {
+    const folds = [];
+    let guest = null;
+    const f = fixture({ chatId: 1, beside: () => guest?.standing() || null });
+    const escape = () => f.env.doc.emit('keydown', { key: 'Escape' });
+    try {
+        f.note('a1', { summary: 'A1' });
+        const a = f.note('a2', { summary: 'A2' });
+        guest = guestIn(f, folds);
+        const { row, other, show } = guest;
+        f.note('b1', { summary: 'B1' });
+        const b = f.note('b2', { summary: 'B2' });
+        await settle();
+        const open = async (front) => { f.act(front).click(); await settle(); };
+        await open(a);
+        show(row);
+        pressOn(other);
+        await settle();
+        assert.deepEqual([a.dataset.deck, folds.splice(0)], ['closed', [[row, other]]]);
+        // The click's own gesture takes the group's fold into its write; the message still folds after it.
+        await open(a);
+        show(row);
+        pressOn(f.act(b));
+        await settle();
+        assert.deepEqual([a.dataset.deck, b.dataset.deck, folds.splice(0).length], ['closed', 'open', 1]);
+        show(row);
+        f.feed.querySelector('.chat-deck-head').focus();
+        escape();
+        assert.deepEqual([b.dataset.deck, folds.length], ['closed', 0], 'the keyboard is in the group');
+        await open(b);
+        f.env.doc.activeElement = f.env.doc.body;
+        escape();
+        assert.deepEqual([b.dataset.deck, folds.splice(0).length], ['open', 1], 'one press, one thing');
+        escape();
+        assert.equal(b.dataset.deck, 'closed');
+    } finally { f.close(); }
+});
+
 test('a press that takes Main off the screen folds its open groups without searching hidden history or moving focus', async () => {
     const calls = [];
     let generation = 0, awayReads = 0, writes = 0, away = false, retained = false;
@@ -1240,18 +1131,17 @@ test('a visibly retained Main cannot open or fold a deck by direct click once it
     let suspended = false, writes = 0, reads = 0;
     const f = fixture({ chatId: 1, present: () => !suspended,
         onDomWrite: (write) => { writes += 1; return write(); } });
-    const { el, doc } = f.env;
+    const { doc } = f.env;
     try {
         const measure = f.feed.getBoundingClientRect.bind(f.feed);
         f.feed.getBoundingClientRect = () => { if (suspended) reads += 1; return measure(); };
         f.note('first', { summary: 'First' });
         const note = f.note('second', { summary: 'Second' });
         f.row('A reply between groups');
-        f.note('before background update', { summary: 'Third' });
-        const card = el('div', { className: 'chat-live-card', dataset: { bgFoldable: '1' }, text: 'Background update' });
-        f.feed.append(card);
+        f.note('third', { summary: 'Third' });
+        const other = f.note('fourth', { summary: 'Fourth' });
         await settle();
-        for (const front of [note, card]) {
+        for (const front of [note, other]) {
             // Cold Project handover: leave already ran while Main is still drawn and not yet inert.
             suspended = true;
             assert.ok(f.feed.getClientRects().length > 0 && front.getClientRects().length > 0);

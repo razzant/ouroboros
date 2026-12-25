@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -119,11 +121,30 @@ def test_numbered_release_needs_a_surviving_staged_readme(candidate, reader, del
         assert not message
 
 
-def test_unicode_worktree_discovery_is_not_locale_decoded(candidate):
+def test_worktree_discovery_reads_the_names_git_holds(candidate):
+    """Never Git's display spelling (octal digits and quotes for a Cyrillic name or a space, ``old -> new``); an
+    untracked folder stays one row, and a status Git refuses is no empty worktree for a strict reader."""
     repo = candidate.repo_dir
-    _git(repo, "config", "core.quotepath", "false")
+    _git(repo, "config", "core.quotepath", "true")
+    _git(repo, "config", "status.showUntrackedFiles", "no")  # a repository's own setting hides no new file
     (repo / "А.py").write_text("value = 1\n", encoding="utf-8")
-    assert "А.py" in admission.changed_worktree_paths(repo, strict=True)
+    (repo / "две заметки.md").write_text("one\n", encoding="utf-8")
+    (repo / "папка").mkdir()
+    (repo / "папка" / "a.py").write_text("value = 1\n", encoding="utf-8")
+    _git(repo, "mv", "README.md", "ЧИТАЙ -> МЕНЯ.md" if os.name != "nt" else "ЧИТАЙ.md")
+    changed = set(admission.changed_worktree_paths(repo, strict=True))
+    moved = {name for name in changed if name.startswith("ЧИТАЙ")}
+    assert {"А.py", "две заметки.md", "папка/"} <= changed and "README.md" not in changed
+    assert moved == {"ЧИТАЙ -> МЕНЯ.md" if os.name != "nt" else "ЧИТАЙ.md"}
+    if os.name != "nt" and sys.platform != "darwin":  # a name only Linux file systems hold; it stays writable text
+        with open(os.fsencode(repo) + b"/\xff.py", "wb"):
+            pass
+        assert "\ufffd.py" in admission.changed_worktree_paths(repo, strict=True)
+    nowhere = repo / "папка" / ".git"
+    nowhere.write_text("gitdir: missing\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="git status failed"):
+        admission.changed_worktree_paths(nowhere.parent, strict=True)
+    assert admission.changed_worktree_paths(nowhere.parent) == []
 
 
 def _broken(repo):
@@ -150,7 +171,7 @@ def _diagnose(ctx, source, **kwargs):
 def test_diagnostic_has_no_effects_even_with_pending_managed_review(candidate, monkeypatch, source, outcome):
     ctx = candidate
     # Exercise the real book helper too, including remote and merge-base reads.
-    _write(ctx.repo_dir, {"ouroboros/reference_books.py": "# book contract\ndef body_map(): ...\n"})
+    _write(ctx.repo_dir, {"ouroboros/reference_books.py": "# book contract\n"})
     _git(ctx.repo_dir, "remote", "add", "canonical", "https://github.com/razzant/ouroboros.git")
     _git(ctx.repo_dir, "update-ref", "refs/remotes/canonical/ouroboros", "HEAD")
     if outcome == "blocked":
@@ -214,7 +235,7 @@ def test_free_tool_json_reports_cumulative_books_with_an_explicit_byte_source(ca
     repo = ctx.repo_dir
     chapter = "docs/architecture/01-one.md"
     body = "# One\n\nAn authored introduction.\n"
-    _write(repo, {"ouroboros/reference_books.py": "# book contract\ndef body_map(): ...\n", chapter: body,
+    _write(repo, {"ouroboros/reference_books.py": "# book contract\n", chapter: body,
                   "docs/ARCHITECTURE.md": "# Architecture\n\nThe map.\n\n## Chapters\n\n"
                                           "- [One](architecture/01-one.md)\n"})
     _git(repo, "add", ".")
@@ -238,7 +259,7 @@ def test_free_tool_json_reports_cumulative_books_with_an_explicit_byte_source(ca
     clean = _diagnose(ctx, source)
     note = clean["book_balance"]["note"]
     assert "+0 B vs HEAD" in note and "+18 B vs refs/remotes/official-renamed/ouroboros" in note
-    assert base in note and "nothing owed" not in note
+    assert base in note
     # Index and worktree deliberately carry different book growth.
     _write(repo, {chapter: body + "Committed growth.\nStaged.\n"})
     _git(repo, "add", chapter)
@@ -251,18 +272,18 @@ def test_free_tool_json_reports_cumulative_books_with_an_explicit_byte_source(ca
     assert result["source"] == source and result["book_balance"]["source"] == "worktree"
     note = result["book_balance"]["note"]
     assert "+18 B vs HEAD" in note and "+36 B vs refs/remotes/official-renamed/ouroboros" in note
-    # The grown lines stand in the chapter's opening, which the resident Body Map carries: the Map is a ruled text,
-    # so its growth states the rule. The book itself is a stated fact under no size rule.
+    # The grown lines stand in the chapter's opening, which the Body Map carries into the first request, so the note
+    # states the rule. The book itself is read on demand.
     assert "Body Map" in note and "local commits are not blocked" in note
-    assert "Architecture book" in note and "under no size rule" in note
+    assert "Architecture book" in note and "[read on demand]" in note
     assert _diagnose(ctx, source, paths=["change.py"])["book_balance"]["note"] == ""
 
 
 @pytest.mark.parametrize("source", ["worktree", "index"])
 def test_free_diagnostic_without_paths_measures_bible_and_the_prompts(candidate, source):
-    """Omitted paths mean every book and ruled text, so a grown prompt is never 'nothing owed'."""
+    """Omitted paths mean every book and ruled text, so a grown prompt is named and the rule stated."""
     repo = candidate.repo_dir
-    _write(repo, {"ouroboros/reference_books.py": "# book contract\ndef body_map(): ...\n", "BIBLE.md": "# BIBLE\n",
+    _write(repo, {"ouroboros/reference_books.py": "# book contract\n", "BIBLE.md": "# BIBLE\n",
                   "prompts/SYSTEM.md": "system\n"})
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "texts")
@@ -270,21 +291,20 @@ def test_free_diagnostic_without_paths_measures_bible_and_the_prompts(candidate,
     _git(repo, "update-ref", "refs/remotes/official/ouroboros", "HEAD")
     _write(repo, {"prompts/SYSTEM.md": "system, grown\n"})
     note = _diagnose(candidate, source)["book_balance"]["note"]
-    assert "Prompts 14 B: +7 B vs HEAD" in note and "BIBLE.md 8 B: +0 B vs HEAD" in note
-    assert "nothing owed" not in note and "local commits are not blocked" in note
+    assert "SYSTEM.md 14 B: +7 B vs HEAD" in note and "BIBLE.md 8 B: +0 B vs HEAD" in note
+    assert "local commits are not blocked" in note
 
 
 @pytest.mark.parametrize("source", ["worktree", "index"])
 def test_free_book_diagnostic_distinguishes_foreign_and_unknown_baseline(candidate, source):
     # A foreign project can have the same docs paths without the body contract.
     assert _diagnose(candidate, source)["book_balance"]["note"] == ""
-    _write(candidate.repo_dir, {"ouroboros/reference_books.py": "# book contract\ndef body_map(): ...\n"})
+    _write(candidate.repo_dir, {"ouroboros/reference_books.py": "# book contract\n"})
     _git(candidate.repo_dir, "add", ".")
     _git(candidate.repo_dir, "commit", "-qm", "body contract")
     result = _diagnose(candidate, source)
     assert result["status"] == "not_applicable"
     assert "contribution unknown" in result["book_balance"]["note"]
-    assert "nothing owed" not in result["book_balance"]["note"]
 
 
 @pytest.mark.parametrize("source", ["worktree", "index"])
@@ -637,7 +657,9 @@ def test_missing_required_readme_is_unavailable_while_optional_older_carriers_ar
     ("ouroboros/new.py", "value = 1\n", "no module docstring"),
     ("tests/conftest.py", "def test_misplaced(): pass\n", "contains test functions"),
 ])
-def test_author_formatter_also_preserves_non_release_staged_checks(candidate, path, content, expected):
+def test_author_formatter_also_preserves_non_release_staged_checks(candidate, monkeypatch, path, content, expected):
+    """The second call refuses for these, and the first one before a panel is paid; a review without a commit goes on."""
+    from ouroboros.tools import git
     from ouroboros.tools.commit_gate import bind_author_commit_candidate
 
     candidate._author_commit_source = SimpleNamespace(block_reason="critical_findings", status="reviewed")
@@ -649,6 +671,11 @@ def test_author_formatter_also_preserves_non_release_staged_checks(candidate, pa
     _git(candidate.repo_dir, "add", ".")
     result = bind_author_commit_candidate(candidate, "candidate", {"fingerprint": "current"})
     assert expected in result
+    monkeypatch.setattr("ouroboros.tools.review_helpers.check_worktree_readiness", lambda *a, **kw: [])
+    candidate._author_commit_source = None
+    first, look = (git._preflight_and_tests_gate(candidate, "candidate", 0, classification_paths=[path], skip_tests=True,
+                                                 review_only=review_only) for review_only in (False, True))
+    assert first["message"] == result and first["block_reason"] == "preflight" and look is None
 
 
 @pytest.mark.parametrize("message,reason", [

@@ -3,9 +3,9 @@
 The mint (``request_cancel``) reads the projection strictly: a malformed file
 refuses the mutation with a typed ``CancelIntentProjectionCorrupt`` and keeps
 the bytes (pinned by ``tests/test_gate_round3_fixes.py``). This module pins the
-six NON-minting mutators — ``mark_finalize_control_drained``,
-``mark_intent_scope``, ``claim_intent``, ``release_claim``, ``settle_intent``,
-``withdraw_intent`` — and the watchdog's enforcement read over the same corrupt file.
+five NON-minting mutators — ``mark_finalize_control_drained``, ``claim_intent``,
+``release_claim``, ``settle_intent``, ``withdraw_intent`` — and the watchdog's
+enforcement read over the same corrupt file.
 
 The distinction being characterized is the one the module already draws in
 prose: reading-for-behaviour (fail-soft with disclosure) versus
@@ -59,9 +59,9 @@ def _corrupt_after_mint(tmp_path, payload: str) -> dict:
 def test_c1_non_minting_mutators_fail_closed_on_a_corrupt_projection(tmp_path, payload):
     """C1/O1: every mutator that AUTHORS a record refuses a corrupt projection.
 
-    Pre-fix the first five returned the absent-intent answer (``None``/``False``)
+    Pre-fix the first four returned the absent-intent answer (``None``/``False``)
     without raising, which is indistinguishable from "no cancel was ever
-    requested" — the shape that drops the claim-first fence. All six now raise the
+    requested" — the shape that drops the claim-first fence. All five now raise the
     same typed error the mint raises, and the bytes are still never rewritten.
     """
     intent = _corrupt_after_mint(tmp_path, payload)
@@ -81,8 +81,6 @@ def test_c1_non_minting_mutators_fail_closed_on_a_corrupt_projection(tmp_path, p
             request_id=str(intent.get("request_id") or ""),
         )
     with pytest.raises(ci.CancelIntentProjectionCorrupt):
-        ci.mark_intent_scope(tmp_path, "victim", ci.SCOPE_CASCADE)
-    with pytest.raises(ci.CancelIntentProjectionCorrupt):
         ci.mark_finalize_control_drained(tmp_path, "victim")
     with pytest.raises(ci.CancelIntentProjectionCorrupt):
         ci.withdraw_intent(
@@ -97,7 +95,7 @@ def test_c1_non_minting_mutators_fail_closed_on_a_corrupt_projection(tmp_path, p
         if row.get("event") == "projection_corrupt_refused"
     ]
     assert {row.get("op") for row in refusals} == {
-        "claim_intent", "settle_intent", "release_claim", "mark_intent_scope",
+        "claim_intent", "settle_intent", "release_claim",
         "mark_finalize_control_drained", "withdraw_intent",
     }, "each refusal is disclosed with the operation that was refused"
 
@@ -110,7 +108,6 @@ def test_c1_a_healthy_projection_without_the_row_is_not_corruption(tmp_path):
     assert ci.claim_intent(tmp_path, "victim", owner="custody") is None
     assert ci.settle_intent(tmp_path, "victim", outcome="cancelled") is None
     assert ci.release_claim(tmp_path, "victim", error="") is False
-    assert ci.mark_intent_scope(tmp_path, "victim", ci.SCOPE_CASCADE) is False
     assert ci.mark_finalize_control_drained(tmp_path, "victim") is False
     assert ci.withdraw_intent(tmp_path, "victim", withdrawable=lambda row: True) is None
     assert list(ci.active_intents(tmp_path)) == ["other"], "the live row is untouched"

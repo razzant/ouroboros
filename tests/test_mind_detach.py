@@ -38,7 +38,7 @@ def test_ready_detach_arms_then_parks_same_id_and_sleep_grant_is_single_use(tmp_
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
     ctx, limit, result = _arm(tmp_path, monkeypatch)
     assert result["ok"] and result["status"] == "detach_armed"
-    assert "browser" in result["note"] and "REPL" in result["note"]
+    assert "browser session" in result["note"] and "task-session connections" in result["note"]
     assert ctx._model_sleep["intent"] == "continue_in_background"
     _fast_hold(monkeypatch, budget_pause)
     _quiet_external(monkeypatch, budget_pause)
@@ -100,6 +100,42 @@ def test_ready_detach_arms_then_parks_same_id_and_sleep_grant_is_single_use(tmp_
             assert q.resume_budget_paused_task("head")["ok"], "explicit owner Resume can release the retained sleep"
 
 
+def test_a_turn_taken_to_the_background_still_names_the_folder_it_writes_in(tmp_path, monkeypatch):
+    """The real row, parked by the supervisor and restored from the saved queue, keeps the next work out as it runs, and
+    the next turn taken to the background from that room."""
+    from ouroboros import budget_pause, project_lease
+    from ouroboros.project_admission import project_admission_basis
+    from ouroboros.project_lease import candidate_is_leasable, lane_holders
+    from ouroboros.projects_registry import create_project
+    from supervisor import dispatch_choice, message_bus
+    from tests.conversation_carrier_support import lane_row, park_lane_pause
+
+    q, _state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: SimpleNamespace(push_log=lambda *_a: None))
+    (tmp_path / "site").mkdir()
+    room = create_project(tmp_path, "site", working_dir=str(tmp_path / "site"))
+    _ctx, limit, _result = _arm(tmp_path, monkeypatch)
+    _fast_hold(monkeypatch, budget_pause)
+    _quiet_external(monkeypatch, budget_pause)
+    with pytest.raises(budget_pause.BudgetPauseRequested) as raised:
+        budget_pause.enter_cold_sleep(limit)
+    task = {"id": "head", "type": "task", "chat_id": 0, "_is_direct_chat": True, "_attempt": 1, "project_id": room["id"],
+            "_project_admission": project_admission_basis(room["id"], room, frozen=True)}
+    slot = lane_row(workers, task)
+    work = {"id": "work", "root_task_id": "work", "workspace_root": room["working_dir"], "workspace_mode": "external"}
+    assert lane_holders(workers.RUNNING.values(), [work]) == {}, "in its chat it answers beside the room's work"
+    park_lane_pause(budget_pause.pause_event(task, raised.value.pause), worker_id=slot.wid)
+    budget_pause.end_dispatch_fence("head")
+    assert q.persist_queue_snapshot(reason="detached")
+    workers.PENDING[:] = []
+    assert q.restore_pending_from_snapshot() == 1
+    [parked] = workers.PENDING
+    for later in (work, {**parked, "id": "next", "root_task_id": "next"}):
+        assert not candidate_is_leasable(later, lane_holders([{"task": parked}], [later]))
+    monkeypatch.setattr(project_lease, "_SERVING_BODY", [str(tmp_path / "app")])  # an install whose body is no Git tree
+    assert dispatch_choice._folder_answers(parked), "its card can say behind whom it waits"
+
+
 @pytest.mark.parametrize("kind", ["service", "delegated_run", "custody_unreadable"])
 def test_detach_refuses_blocker_list_without_arming(tmp_path, monkeypatch, kind):
     from ouroboros import model_sleep
@@ -109,6 +145,13 @@ def test_detach_refuses_blocker_list_without_arming(tmp_path, monkeypatch, kind)
     ctx, _limit, result = _arm(tmp_path, monkeypatch)
     assert result == {"ok": False, "error": "detach_blocked", "blockers": blockers}
     assert not getattr(ctx, "_model_sleep", None)
+    # The tool's words name what keeps the work here, and never running children: those go on by themselves.
+    from ouroboros.tools.control_mind import mind_tool_entries
+
+    words = next(entry for entry in mind_tool_entries() if entry.name == "continue_in_background").schema["description"]
+    keeps = words.split("Running children go on by themselves;")[1].split(" keeps the work here")[0]
+    assert {"service": "A live service", "delegated_run": "a run whose outcome or custody",
+            "custody_unreadable": "custody is unknown"}[kind] in keeps, words
 
 
 def test_unreadable_custody_root_is_an_explicit_detach_blocker(tmp_path, monkeypatch):
@@ -189,6 +232,7 @@ def test_the_final_census_withdraws_a_handoff_awake_where_it_holds_a_sleep(tmp_p
     assert "background handoff was not taken" in notice and "'service'" in notice and "'late'" in notice
     assert "process_exit_unconfirmed" in notice and "45678" in notice
     assert "process exit has not been confirmed" in notice and "stop" not in notice.lower()
+    assert notice.endswith(". You stay awake."), "what holds it is named; whether and when to try again is the mind's"
     ctx._model_sleep = {"sleep_id": "s1", "mode": "cold"}
     fault = {}  # the caller's own diagnostic dict: the census refuses before any save, so no stage is named
     with pytest.raises(budget_pause.ColdSleepWritersUnsettled, match="'late'"):

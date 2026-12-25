@@ -16,7 +16,7 @@ import inspect
 import logging
 import pathlib
 from dataclasses import replace
-from typing import Any, Callable, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 import ouroboros.tools.extension_dispatch as extension_dispatch
 import ouroboros.tools.registry_guard_process as registry_guard_process
@@ -24,9 +24,6 @@ import ouroboros.tools.registry_guards as registry_guards
 import ouroboros.tools.shell_guards as shell_guards
 import ouroboros.tools.tool_resolution as tool_resolution
 from ouroboros.runtime_mode_policy import (
-    PROTECTED_RUNTIME_PATHS,
-    core_patch_notice,
-    mode_allows_protected_write,
     mode_has_unrestricted_agency,
     protected_paths_in,
     protected_write_block_message,
@@ -47,6 +44,7 @@ from ouroboros.tool_access import (
     shell_cwd_block_message,
     workspace_mode_block_reason,
 )
+from ouroboros.tools.arg_feedback import argument_type_refusal
 from ouroboros.tools.tool_catalog import (
     DuplicateToolNameError as _DuplicateToolNameError,
     ToolCatalog as _ToolCatalog,
@@ -181,7 +179,7 @@ def _presence_binding_allowed(ctx: Any, binding: Any) -> bool:
                                for item in items)
 
 
-def _presence_bound_args(ctx: Any, name: str, args: Any) -> tuple[dict[str, Any], str]:
+def _presence_bound_args(ctx: Any, name: str, args: Any, *, bound_search: bool = False) -> tuple[dict[str, Any], str]:
     try:
         from ouroboros.presence_authority import apply_presence_argument_bindings, presence_ceiling_from_context
 
@@ -197,9 +195,10 @@ def _presence_bound_args(ctx: Any, name: str, args: Any) -> tuple[dict[str, Any]
                         "requires the presence's host-selected repo argument binding."
                     )
         bound = apply_presence_argument_bindings(ctx, name, dict(args or {}))
-        if not _presence_tool_allowed(ctx, name):  # a name that is no bare token is not repeated; its form is said
-            return {}, (f"⚠️ PRESENCE_CAPABILITY_BLOCKED: {miss_label(name)} is outside this presence task's "
-                        f"positive capability ceiling.{miss_form(name)}")
+        admission = "web_search" if bound_search else name
+        if not _presence_tool_allowed(ctx, admission):
+            return {}, (f"⚠️ PRESENCE_CAPABILITY_BLOCKED: {miss_label(admission)} is outside this presence task's "
+                        f"positive capability ceiling.{miss_form(admission)}")
         if ceiling is not None and name == "forward_to_worker":
             # A selected forward keeps its own tree and reaches only this binding's work.
             from ouroboros.presence_authority import presence_work_refusal
@@ -275,28 +274,6 @@ def _protected_write_block_result(*, path: str, runtime_mode: str, action: str) 
     )
 
 
-def _append_shell_core_notice(
-    result: str | ToolResult, raw_cmd: Any, *, paths: list[str] | None = None,
-) -> str | ToolResult:
-    """Attach the same protected-change notice used by editor writes.
-
-    The shell guard deliberately returns ``None`` for Pro/Cyber rewrites, so
-    the post-execution path records that a protected surface was attempted
-    without turning the mode-aware allowance into an unreviewed success claim.
-    """
-    text = (" ".join(str(part) for part in raw_cmd)
-            if isinstance(raw_cmd, list) else str(raw_cmd or "")).replace("\\", "/").lower()
-    paths = list(paths or [path for path in sorted(PROTECTED_RUNTIME_PATHS) if path.lower() in text])
-    if not paths:
-        return result
-    notice = core_patch_notice(paths)
-    if isinstance(result, ToolResult):
-        if result.status == "blocked":
-            return result
-        return _replace_tool_result(result, text=result.text + "\n\n" + notice)
-    return str(result) + "\n\n" + notice
-
-
 def _stamp_safety_override(name: str, res: str | ToolResult, safety_msg: Any) -> str | ToolResult:
     """Preserve ``safety_overridden`` on early/environment error returns after a released DANGEROUS call."""
     if not getattr(safety_msg, "overridden", False):
@@ -341,7 +318,6 @@ class ToolRegistry:
         self._entries.update(self._base_catalog.entries)
         self._entry_origins = dict(self._base_catalog.origins)
         self._scoped_entries: Dict[str, ToolEntry] = {}
-        self._handler_overrides: Dict[str, Callable] = {}
 
     _FROZEN_TOOL_MODULES = [
         "browser", "compact_context", "control",
@@ -431,7 +407,7 @@ class ToolRegistry:
         view = copy.copy(self)
         view._ctx = ctx
         view._entries, view._scoped_entries = dict(self._entries), dict(self._scoped_entries)
-        view._entry_origins, view._handler_overrides = dict(self._entry_origins), dict(self._handler_overrides)
+        view._entry_origins = dict(self._entry_origins)
         return view
 
     def register(self, entry: ToolEntry, *, origin: str = "") -> None:
@@ -578,9 +554,9 @@ class ToolRegistry:
     def _schema_for_entry(self, entry: ToolEntry) -> Dict[str, Any]:
         schema = entry.schema
         if entry.name == "finish_task" and (self._is_local_readonly_subagent() or self._is_acting_subagent()):
-            schema = copy.deepcopy(schema)
-            for field in ("pending_review", "about_work"):
-                schema["parameters"]["properties"].pop(field, None)
+            from ouroboros.tools.control import helper_finish_schema
+
+            schema = helper_finish_schema(schema)
         if self._is_local_readonly_subagent():
             if entry.name == "verify_and_record" and self._readonly_tool_allowed(entry.name):
                 # The read-only actor is allowed to mint exactly one kind of
@@ -687,9 +663,6 @@ class ToolRegistry:
                 if decide_tool_access(profile=active_tool_profile(self._ctx), root=root,
                                       operation=operation).allow]
         return schema
-
-    def _schemas_for_entry(self, entry: ToolEntry) -> List[Dict[str, Any]]:
-        return [self._schema_for_entry(entry)]
 
     def _visible_dynamic_tools(
         self, surface: str, tools: List[Dict[str, Any]],
@@ -821,10 +794,9 @@ class ToolRegistry:
         unavailable_tools = {name: (reason, detail) for name, (available, reason, detail) in availability.items()
                              if not available and name not in disabled_tools}
         built_in = [
-            schema
+            self._schema_for_entry(entry)
             for entry in self._entries.values()
             if self._builtin_hidden(entry, view, availability[entry.name]) is None
-            for schema in self._schemas_for_entry(entry)
         ]
         if disabled_tools:
             self._capability_omissions.append({"surface": "tools", "reason": "disabled_by_contract", "tools": sorted(disabled_tools)})
@@ -943,7 +915,7 @@ class ToolRegistry:
                 ext_tool, _unavailable = extension_dispatch._extension_dispatch_candidate(self._ctx, name)
             except Exception:
                 ext_tool = None
-            if ext_tool:
+            if ext_tool and not ext_tool.get("internal_search_adapter"):
                 return note_schema_origin(self._ctx, _dynamic_tool_schema(ext_tool), 'extension')
         try:
             from ouroboros.mcp_client import (
@@ -1165,7 +1137,7 @@ class ToolRegistry:
                 except (OwnerPauseRefused, ModelWaitInterrupted, UsageAccountingError):
                     raise
                 except TypeError as e:
-                    return f"⚠️ TOOL_ERROR ({name}): {e}", None
+                    return f"⚠️ TOOL_ERROR ({name}): {str(e) or type(e).__name__}", None
                 except Exception as e:
                     from ouroboros.body_candidate import CandidateRefused
                     from ouroboros.store import StoreError
@@ -1174,7 +1146,7 @@ class ToolRegistry:
                         raise  # the invocation owner retains its actual entry phase
                     if isinstance(e, CandidateRefused):  # e.g. a process inside the candidate without its isolation
                         return ToolResult(status="blocked", code=e.code, text=f"⚠️ {e.code}: {e.text}"), None
-                    return f"⚠️ TOOL_ERROR ({name}): {e}", None
+                    return f"⚠️ TOOL_ERROR ({name}): {str(e) or type(e).__name__}", None
         finally:
             if observed_skill is not None:
                 from ouroboros.skill_repair_admission import advance_repair_expected_hash
@@ -1198,13 +1170,13 @@ class ToolRegistry:
             if entry.mutates_worktree:
                 self._invalidate_advisory_if_worktree_changed(name, worktree_before)
 
-    def _execute_legacy_text(self, name: str, args: Dict[str, Any]) -> str | ToolResult:
+    def _execute_legacy_text(self, name: str, args: Dict[str, Any], check_types: bool = False) -> str | ToolResult:
         from ouroboros.owner_pause import OwnerPauseRefused, tool_handoff
         from ouroboros.store import StoreError
 
         try:
             with tool_handoff(self._ctx, str(name or "")) as handoff:
-                result = self._execute_admitted_text(name, args, handoff)
+                result = self._execute_admitted_text(name, args, handoff, check_types)
                 typed = result if isinstance(result, ToolResult) else LegacyTextResultAdapter.from_text(name, result)
                 # Host unwind/transport owners settle local execution. Business status and
                 # tool-authored metadata cannot create or negate a join, nor can this fold: a held
@@ -1222,16 +1194,20 @@ class ToolRegistry:
                 return launch_refusal_result(exc)
             raise  # preserve the outer executor's post-entry error handling
 
-    def _execute_admitted_text(self, name: str, args: Dict[str, Any],
-                               handoff: Optional[Dict[str, Any]] = None) -> str | ToolResult:
+    def _execute_admitted_text(self, name: str, args: Dict[str, Any], handoff: Optional[Dict[str, Any]] = None,
+                               check_types: bool = False) -> str | ToolResult:
         name = str(name or "").strip()
         if name == "presence_finish" and (getattr(self._ctx, "_schedule_door", None) or self._retry_schedule_door()):
             from ouroboros.loop_completion_schema import fixed_refusal
             if (refusal := fixed_refusal(self._ctx)) is not None:  # a frozen outcome is applied below, never refused
                 return refusal
-        args, presence_arg_error = _presence_bound_args(self._ctx, name, args)
+        bound_search = extension_dispatch.bound_search_adapter(self._ctx, name)
+        args, presence_arg_error = _presence_bound_args(self._ctx, name, args, bound_search=bound_search)
         if presence_arg_error:
             return presence_arg_error
+        # Admission may canonicalize top-level values in place. Judge the bound JSON values,
+        # but keep admission and dispatch on their existing, shared argument mapping.
+        type_args = dict(args) if check_types else args
         _route_note = ""
         task_constraint = normalize_task_constraint(getattr(self._ctx, "task_constraint", None))
         local_readonly_subagent = self._is_local_readonly_subagent()
@@ -1250,22 +1226,19 @@ class ToolRegistry:
             is_mcp = is_mcp_tool_name(name)
         else:
             is_mcp = False
-        _resource_gate = registry_guards._capability_resource_guard_result(
-            self._ctx, name, args, ext_tool, is_mcp)
-        if _resource_gate is not None:
+        if (_resource_gate := registry_guards._capability_resource_guard_result(
+            self._ctx, name, args, ext_tool, is_mcp)) is not None:
             return _resource_gate
         # Cover the full repo-mutating surface explicitly (CODE_TOOLS ∪ _REPO_MUTATION_TOOLS):
         # write_file/edit_text AND shell/process tools (run_command/run_script/
         # start_service) are all is_code_tool=True, but gating on the union makes the
         # "no OTHER task writes the repo while a merge is staged" contract robust to flag drift.
-        _gate = registry_guards._subagent_and_update_guard_result(
+        if (_gate := registry_guards._subagent_and_update_guard_result(
             self, name, entry, ext_tool, is_mcp, local_readonly_subagent,
             acting_subagent, acting_tool_grants,
-            entry is not None and (name in self.CODE_TOOLS or name in _REPO_MUTATION_TOOLS),
-        )
-        if _gate is not None:
+            entry is not None and (name in self.CODE_TOOLS or name in _REPO_MUTATION_TOOLS), bound_search=bound_search,
+        )) is not None:
             return _gate
-        workspace_block_reason = ""
         try:
             workspace_block_reason = workspace_mode_block_reason(self._ctx)
         except Exception as exc:
@@ -1277,8 +1250,8 @@ class ToolRegistry:
                 "Ouroboros repo, runtime data, or control plane."
             ))
         if entry is not None:
-            public_arg_error = tool_resolution._prepare_public_builtin_args(entry, args, ctx=self._ctx, registry=self)
-            if public_arg_error:
+            if public_arg_error := tool_resolution._prepare_public_builtin_args(entry, args, ctx=self._ctx, registry=self) or (
+                    check_types and argument_type_refusal(self, name, type_args)):
                 return public_arg_error
             # Normalize the public target first. Candidate binding must observe the
             # same canonical path/root that the guard and handler will consume.
@@ -1294,7 +1267,6 @@ class ToolRegistry:
             if isinstance(seam, body_candidate.CandidateRefused):
                 return ToolResult(status="blocked", code=seam.code, text=f"⚠️ {seam.code}: {seam.text}")
             _route_note = "\n\n".join(part for part in (_route_note, seam) if part)
-        selected_skill = bool(task_constraint and task_constraint.has_selected_skill)
         workspace_mode = bool(getattr(self._ctx, "is_workspace_mode", lambda: False)())
         effective_constraint = task_constraint
         if entry is not None and not (skip_binding := _configured_delegate_selector(self._ctx, name, args)):
@@ -1353,32 +1325,22 @@ class ToolRegistry:
         # Act/Observe, В21=A) can only NARROW the install mode: every light gate below
         # (repo mutation, protected writes, start_service, the shell write block) reads
         # the stricter of the two through this one local; get_runtime_mode() is unchanged.
-        from ouroboros.consciousness_authority import effective_runtime_mode as _effective_runtime_mode
+        from ouroboros.consciousness_authority import (effective_runtime_mode as _effective_runtime_mode,
+                                                       task_mode_capped_light as _task_mode_capped_light)
         _runtime_mode = _effective_runtime_mode(_runtime_mode, getattr(self._ctx, "task_metadata", None))
-        if is_mcp:  # the exact catalog lookup precedes the paid safety check
-            miss = self._mcp_name_miss(name)
-            if miss is not None:
-                return miss
-            return extension_dispatch._dispatch_mcp_tool_result(self._ctx, name, args)
+        if is_mcp:  # the exact catalog lookup precedes the paid safety check; types wait for the tool the manager sends
+            return self._mcp_name_miss(name) or extension_dispatch._dispatch_mcp_tool_result(
+                self._ctx, name, args, **({"check_types": True} if check_types else {}))
         if entry is None:
             if ext_tool and callable(ext_tool.get("handler")):
-                return extension_dispatch._dispatch_extension_tool_result(self._ctx, name, ext_tool, args, handoff=handoff)
+                refused = check_types and argument_type_refusal(self, name, type_args, ext_tool)
+                return refused or extension_dispatch._dispatch_extension_tool_result(self._ctx, name, ext_tool, args, handoff=handoff)
             return self._name_miss_result(name, extension_unavailable=extension_unavailable)
         args, interpreter_resolution, interpreter_block = tool_resolution._resolve_python_predispatch(
             self, name, args, _runtime_mode, effective_constraint, resolved_binding, targets_system_repo,
         )
         if interpreter_block is not None:
             return interpreter_block
-        allow_short_relative = bool(
-            effective_constraint and effective_constraint.has_selected_skill
-        )
-        light_skill_scoped_str_replace = resolved_binding is None and (
-            registry_guards._light_mode_payload_mutation_allowed(
-                ctx=self._ctx, tool_name=name, args=args, runtime_mode=_runtime_mode,
-                effective_constraint=effective_constraint,
-                implicit_skill_cwd_allowed=selected_skill,
-                allow_short_relative=allow_short_relative,
-            ))
         if name in _REPO_MUTATION_TOOLS and (managed := tool_resolution.serving_body_refusal(
                 self._ctx, resolved_binding, intrinsic=name in _SYSTEM_INTRINSIC_REPO_MUTATION_TOOLS)):
             return ToolResult(status="blocked", code="MANAGED_BY_DEPLOYMENT", text=(
@@ -1387,24 +1349,20 @@ class ToolRegistry:
         if name in tool_resolution._ROOT_ARG_REPO_WRITE_TOOLS and (
                 managed := tool_resolution.required_extension_refusal(resolved_binding)):
             return ToolResult(status="blocked", code="MANAGED_BY_DEPLOYMENT", text=f"⚠️ MANAGED_BY_DEPLOYMENT: {managed}")
-        if name in _SYSTEM_INTRINSIC_REPO_MUTATION_TOOLS:
-            light_targets_system = True
-        elif resolved_binding is not None:
-            # The light gate reads the RESOLVED target, not the root label,
-            # exactly as it does for direct shell writes: a cyber_pro install
-            # resolves user_files to the whole host, so a repository path
-            # reached under THAT root is still Ouroboros self-modification.
-            light_targets_system = (
-                _binding_set_is_light_restricted(self._ctx, resolved_binding) or acting_system_worktree
-                or _user_files_binding_reaches_repo(self._ctx, resolved_binding)
-            )
-        else:
-            light_targets_system = not workspace_mode or acting_system_worktree
+        # The light gate reads the RESOLVED target, not the root label,
+        # exactly as it does for direct shell writes: a cyber_pro install
+        # resolves user_files to the whole host, so a repository path
+        # reached under THAT root is still Ouroboros self-modification.
+        # A mutating tool that bound no target would stay closed.
+        light_targets_system = (
+            resolved_binding is None or name in _SYSTEM_INTRINSIC_REPO_MUTATION_TOOLS or acting_system_worktree
+            or _binding_set_is_light_restricted(self._ctx, resolved_binding)
+            or _user_files_binding_reaches_repo(self._ctx, resolved_binding)
+        )
         if (
             _runtime_mode == "light"
             and name in _REPO_MUTATION_TOOLS
             and light_targets_system
-            and not light_skill_scoped_str_replace
             and not registry_guards._authorized_managed_update_resolver(self._ctx)
         ):
             light_redirect = light_cognitive_or_root_redirect(name, args)
@@ -1421,18 +1379,24 @@ class ToolRegistry:
                     "for scratch. Skill payload edits remain allowed only through "
                     "root=skill_payload with bucket and skill_name "
                     "(data/skills/<bucket>/<skill>/) or skill_repair constraints. "
-                    "Switch to advanced/pro only for reviewed Ouroboros self-modification."
+                    + ("This work's level holds it to light in every installation mode; a change of Ouroboros itself "
+                       "is started from your human's conversation." if _task_mode_capped_light(getattr(self._ctx, "task_metadata", None))
+                       else "Switch to advanced/pro only for reviewed Ouroboros self-modification.")
                 ),
             )
         if name in tool_resolution._ROOT_ARG_REPO_WRITE_TOOLS:
             protected_matches = protected_paths_in(tool_resolution.protected_repo_write_paths(
-                self._ctx, name, args, resolved_binding,
-                workspace_mode=workspace_mode, acting_system_worktree=acting_system_worktree))
+                self._ctx, resolved_binding, acting_system_worktree=acting_system_worktree))
             # The one protected-path rule, shared with the three integration doors (owner decision 6A).
             allow_protected = registry_guards._authorized_managed_update_resolver(self._ctx) or protected_write_admitted(
                 _runtime_mode, acting=acting_subagent, grant=acting_protected_grant)
             if protected_matches and not allow_protected:
                 first = protected_matches[0]
+                if acting_subagent and protected_write_admitted(_runtime_mode, acting=False, grant=False):  # the grant is missing, not the mode
+                    return ToolResult(status="blocked", code="CORE_PROTECTION_BLOCKED", text=(
+                        f"⚠️ CORE_PROTECTION_BLOCKED: {first.path} is a protected path, and this helper has no grant for it. "
+                        "Its parent gives one at the start (schedule_subagent protected_paths_grant=true); the change can also "
+                        "go back as a proposal."))
                 return _protected_write_block_result(
                     path=first.path,
                     runtime_mode=_runtime_mode,
@@ -1514,18 +1478,12 @@ class ToolRegistry:
             result = checked
         elif early_error is not None:
             return _stamp_safety_override(name, early_error, safety_msg)
-        if (name in _PROCESS_COMMAND_TOOLS and mode_allows_protected_write(_runtime_mode)
-                and targets_system_repo and getattr(self._ctx, "_protected_shell_notice_paths", None)):
-            result = _append_shell_core_notice(
-                result, args.get("cmd", args.get("command", "")),
-                paths=getattr(self._ctx, "_protected_shell_notice_paths", None),
-            )
-
         return _compose_execute_result_result(name, result, _route_note, safety_msg) if _route_note or safety_msg else result
 
-    def execute_result(self, name: str, args: Dict[str, Any]) -> ToolResult:
-        """Dispatch once and adapt only producers that still return legacy text."""
-        result = self._execute_legacy_text(name, args)
+    def execute_result(self, name: str, args: Dict[str, Any], *, check_types: bool = False) -> ToolResult:
+        """Dispatch once and adapt only producers that still return legacy text. ``check_types`` is asked by the
+        executor of a reply whose route leaves its calls' JSON types to the caller; no nested or host call inherits it."""
+        result = self._execute_legacy_text(name, args, **({"check_types": True} if check_types else {}))
         if isinstance(result, ToolResult):
             return result
         return LegacyTextResultAdapter.from_text(name, result)
@@ -1567,7 +1525,6 @@ class ToolRegistry:
         entry = self._entries.get(name)
         if entry:
             projected = replace(entry, handler=handler)
-            self._handler_overrides[name] = handler
             self._entries[name] = projected
             if name in self._scoped_entries:
                 self._scoped_entries[name] = projected

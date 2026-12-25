@@ -18,6 +18,7 @@ import logging
 import pathlib
 import re
 import stat
+import sys
 import time
 from itertools import chain
 from typing import Any, Dict, List, Literal, NamedTuple, Optional, TypedDict
@@ -40,21 +41,18 @@ class LaunchCustody(NamedTuple):
 
 
 def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = False, watch=None,
-                 ledger_reads=None, checkpoint=None, pid_versions=None) -> LaunchCustody:
+                 ledger_reads=None, checkpoint=None, pid_versions=None, owners=None) -> LaunchCustody:
     """A launch's row is its own drive's latest (one read per drive) or, once that is gone, its ownership copy's; what
     the copy names beside it comes with it (``process_custody._launch_target``). Rows are as stored, so a sweep's
     survivors still match its ledger. Without ``every_drive`` a launch of another drive stays out: a sweep compacts
     only this drive's ledger. What cannot be read makes its launch ``unknown``; what no row can attribute (a damaged
-    copy of a launch nothing else names, an unreadable set) makes the selection ``blind`` for every owner.
-    ``watch`` sees the exact carriers before each read (shared or a launch's own ledger)."""
-    from ouroboros.owned_shutdown import (
-        PENDING_DIRNAME, _ledgered_launch, installation_root, owned_processes_path, owned_records,
-    )
+    copy of a launch nothing else names, an unreadable set) makes the selection ``blind`` for every owner. ``watch`` sees
+    each carrier (shared, or a launch's own ledger) before its read; ``owners`` takes other works' launches as their copies say."""
+    from ouroboros.owned_shutdown import PENDING_DIRNAME, _ledgered_launch, installation_root, owned_processes_path, owned_records
 
     here = pathlib.Path(drive_root).resolve(strict=False)
     if watch is not None:
-        install = installation_root(here)
-        owner_set = owned_processes_path(install)
+        owner_set = owned_processes_path(installation_root(here))
         watch(pc.ledger_path(here), owner_set, owner_set.with_name(PENDING_DIRNAME), shared=True)
     readable, stored, previous = pc._read_ledger_records(pathlib.Path(drive_root), strict=strict)
     rows = list(stored)
@@ -68,7 +66,7 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
         records = owned_records(drive_root, strict=True, only=set(), damaged=damaged, pid_versions=pid_versions)
     except Exception as exc:
         log.warning("ownership set of %s could not be read: %s", drive_root, exc)
-        blind = "the ownership set cannot be read: it may name more launches"
+        blind = "the ownership set cannot be read: state/owned_processes.json, or a copy waiting beside it, may name more launches, and a restart does not repair it"
         unknown.update(id(row) for row in rows if pc.custody_key(row)[0] == "launch")
     for record in records:
         if checkpoint is not None:
@@ -78,7 +76,9 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
         copy = record["ledger_entry"]
         key = pc.custody_key(copy)
         local = key in ledgers[here][1]
-        home = here if local else pathlib.Path(record.get("drive_root") or here).resolve(strict=False)
+        owner = str(copy.get("owner_task") or record.get("owner_task") or record.get("task_id") or "")
+        others = every_drive and owners is not None and owner and owner not in owners  # its copy tells whose a damaged one is
+        home = here if local or others else pathlib.Path(record.get("drive_root") or here).resolve(strict=False)
         if home != here and not every_drive:
             continue
         if home not in ledgers:
@@ -307,7 +307,6 @@ def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody:
     after its leader died, and a reused leader PID is not the launch. What could not be read leaves no launch settled.
     The writer census has already separated singleton helpers. Other rows keep their PID or group. A caller sharing
     ``read_spared_roots`` may use the result only to retain custody, not as proof of settlement."""
-    from ouroboros.platform_layer import pid_is_alive as alive  # the readers' own call-time lookup, as before
     from ouroboros.process_scope import observe_owned_processes
 
     launches = [entry for entry in entries if pc._owned_service_row(entry)]
@@ -322,7 +321,7 @@ def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody:
         if id(entry) in states:
             if states[id(entry)] != "settled":
                 found.append((entry, states[id(entry)]))
-        elif alive(int(entry.get("pid") or 0)) or pc._service_group_survives_leader(entry):
+        elif pc.recorded_alive(entry):  # a PID given to another process since is not this row's
             found.append((entry, "live"))
     return found
 
@@ -800,16 +799,15 @@ def panic_stop_kept(drive_root: Any) -> Dict[str, Any]:
     joined past Panic's deadline. ``completed``: every target's exit confirmed by a strict re-read of the set;
     ``unconfirmed`` names what stays recorded; ``unknown`` adds ``note``: a store, a leader or a stamp it could not
     read or write."""
-    from ouroboros import workspace_executor as executor
     from ouroboros.owned_shutdown import _stamp, _stop_records, installation_root, owned_records
     from ouroboros.process_census import launch_id
-    from ouroboros.tools import services
 
     root = installation_root(drive_root)
     rows, indexed, unknown, gaps = _kept_launches(root)
-    held = {launch_id(record.scope_marker) for record in services._SERVICES.copy().values()}
-    held |= {launch_id(record.scope_marker) for record in executor._SERVICES.copy().values()
-             if record.local_proc is not None}
+    tables = [getattr(sys.modules.get(name), "_SERVICES", {}).copy().values()  # one never loaded here holds none
+              for name in ("ouroboros.tools.services", "ouroboros.workspace_executor")]
+    held = {launch_id(record.scope_marker) for record in tables[0]}
+    held |= {launch_id(record.scope_marker) for record in tables[1] if record.local_proc is not None}
     wanted = indexed - held
     rows = [row for row in rows if "kernel_birth" in row and pc.custody_record_id(row) in wanted]
     leaders = _kept_leaders(rows)

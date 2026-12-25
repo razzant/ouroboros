@@ -16,7 +16,7 @@ def validate_authority_selection(fields: Any, source_only: Any, digest: Any) -> 
     """New explicit selectors never change the legacy None/omitted path."""
     if fields is not None and (not isinstance(fields, list)
             or any(not isinstance(key, str) for key in fields) or len(set(fields)) != len(fields)):
-        raise ValueError("authority_fields must be an array of distinct exact top-level field names")
+        raise ValueError("authority_fields must be a list of distinct top-level field names; [] lists those the record has")
     if type(source_only) is not bool:
         raise ValueError("source_only must be a boolean")
     if not isinstance(digest, str) or digest and (len(digest) != 64 or digest.strip("0123456789abcdef")):
@@ -41,39 +41,42 @@ def validate_result_selectors(selectors: Mapping[str, Any]) -> tuple[str, bool]:
         "focus_source_sha256", "review_source_sha256", "delegated_output_sha256", "presence_reentry_sha256",
     )) or selectors["presence_reentry_offset"] is not None
     other_source = bool(sources or call_id or manifest)
+    sent = ", ".join(key for key in (
+        "include_authority", "authority_fields", "authority_projection_sha256", "source_only",
+        "include_work_order_source", "include_completion_source", "include_focus_source", "focus_source_sha256",
+        "review_source_sha256", "delegated_output_sha256", "presence_reentry_sha256", "presence_reentry_offset",
+        "call_id", "manifest_sha256", "source_start_char", "source_end_char",
+    ) if selectors[key] is not None and selectors[key] is not False and selectors[key] != "")
     if selected and other_source:
-        raise ValueError("authority_fields/authority_projection_sha256 cannot be combined with another source selector")
+        raise ValueError(f"one call reads fields of the record or one other source, not both (sent: {sent})")
     if digest and fields is None and not (source_only and include):
         raise ValueError("authority_projection_sha256 requires authority_fields or source_only with include_authority")
     if source_only and (not (fields is not None or include or other_source)
             or selectors["focus_source_sha256"] and not selectors["include_focus_source"]
             or selectors["presence_reentry_offset"] is not None and not selectors["presence_reentry_sha256"]):
-        raise ValueError("source_only requires an authority or complete source selector")
+        raise ValueError(f"source_only needs the source it is about (sent: {sent}): authority_fields, include_authority or "
+                         "one of the other sources with all of its fields")
     if call_id or manifest:
         if (not isinstance(call_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", call_id)
                 or call_id in {".", ".."} or not isinstance(manifest, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", manifest)):
             raise ValueError("call_id and a lowercase 64-character manifest_sha256 are required together")
         if include or sources:
-            raise ValueError("call_id cannot be combined with another authority/source selector")
+            raise ValueError(f"a saved call is read alone (sent: {sent}): drop the other selectors")
     view = validate_result_view(selectors["view"])
     source_request = (include or other_source or selected or source_only
                       or selectors["source_start_char"] is not None or selectors["source_end_char"] is not None)
-    if view not in {"", "full"} and source_request:
-        sent = ", ".join(key for key in (
-            "include_authority", "authority_fields", "authority_projection_sha256", "source_only",
-            "include_work_order_source", "include_completion_source", "include_focus_source", "focus_source_sha256",
-            "review_source_sha256", "delegated_output_sha256", "presence_reentry_sha256", "presence_reentry_offset",
-            "call_id", "manifest_sha256", "source_start_char", "source_end_char",
-        ) if selectors[key] is not None and selectors[key] is not False and selectors[key] != "")
+    # A short view and an explicit field list are two readings of one record: the view then carries the selection.
+    if view not in {"", "full"} and source_request and (fields is None or source_only):
         raise ValueError(f"view={view} is incompatible with authority/source selectors (sent: {sent}): omit view or "
                          f"send view=full to read that source, or drop {sent} to get the {view} view")
     return view, other_source
 
 
 def authority_selection_response(ctx: Any, data: Dict[str, Any], drive_root: Any,
-                                 selectors: Mapping[str, Any]) -> str:
-    """Render exact fields only after the reader has admitted the selected task."""
+                                 selectors: Mapping[str, Any]) -> tuple[str, Dict[str, Any] | None]:
+    """``(answer, selection)`` of exact fields, only after the reader has admitted the selected task; a refused
+    argument answers without a selection a short view could carry."""
     from ouroboros.agent_startup_checks import task_result_authority_projection
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 
@@ -83,11 +86,11 @@ def authority_selection_response(ctx: Any, data: Dict[str, Any], drive_root: Any
             digest=selectors["authority_projection_sha256"], start=selectors["source_start_char"],
             end=selectors["source_end_char"], presence_scope=str(selectors["presence_scope"] or ""))
     except ValueError as exc:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=str(exc)))
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=str(exc))), None
     text = json_dumps_utf8(payload, ensure_ascii=False, sort_keys=True)
     if payload.get("authority_source", {}).get("reason") == "source_range_invalid":
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=text))
-    return text
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=text)), None
+    return text, payload
 
 
 def authority_selection(authority: Dict[str, Any], task_id: str, fields: Any, *, source_only: bool,
@@ -325,8 +328,10 @@ def render_result_view(
     data: Mapping[str, Any], *, task_id: str, view: str, known_result_sha256: Any,
     child_result_sha256: str, outcome_summary: str, capability_delta: Mapping[str, Any],
     effort: Mapping[str, str], presence_scope: str = "", holds: Mapping[str, Any] | None = None,
+    selection: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render a short view without projecting the stored envelope itself.
+    """Render a short view without projecting the stored envelope itself; ``selection`` is the exact
+    ``authority_fields`` reading asked for in the same call, carried last as ``authority_selection``.
 
     ``known_result_sha256`` is the child-result identity in every view.  Summary
     and evidence are always rebuilt because cost/custody/retry/authority facts
@@ -338,6 +343,7 @@ def render_result_view(
     """
     from ouroboros.outcomes import normalize_outcome_axes
     from ouroboros.owner_continue import offer_view
+    from ouroboros.promotion_intent import promotion_intent_notice
     from ouroboros.task_finalization import terminal_host_notice_text
 
     answer = str(data.get("result") or "")
@@ -356,6 +362,14 @@ def render_result_view(
         **{key: dict(fact) for key, fact in (holds or {}).items() if fact},
         **({"continuation_offer": offer} if offer is not None else {}),
     }
+
+    def rendered() -> str:
+        if selection is not None:
+            payload["authority_selection"] = selection
+        return json_dumps_utf8(payload, ensure_ascii=False, indent=2, default=str)
+
+    if waiting := promotion_intent_notice(task_id, dict(data)):  # the reader's whole answer when no fields are asked
+        payload["start_notice"] = waiting
     notice = terminal_host_notice_text(dict(data))
     if notice:
         payload["nonclean_terminal_host_notice"] = notice
@@ -408,7 +422,7 @@ def render_result_view(
             payload["result_source"] = current_answer
         else:
             payload["answer"] = answer
-        return json_dumps_utf8(payload, ensure_ascii=False, indent=2, default=str)
+        return rendered()
 
     # Dynamic views deliberately do not take the unchanged-body branch.
     payload["known_result_matches"] = bool(
@@ -417,7 +431,7 @@ def render_result_view(
     summary = _add_dynamic_summary(payload, data, outcome_summary)
     if view == "summary":
         payload["answer_source"] = current_answer
-        return json_dumps_utf8(payload, ensure_ascii=False, indent=2, default=str)
+        return rendered()
 
     # Evidence layers current authorized recipes on the same dynamic summary;
     # no trace_refs, manifest paths, or copied stored rows.  Both recipes stay
@@ -435,7 +449,7 @@ def render_result_view(
             "coverage": "current_authorized_projection_only",
         },
     ]
-    return json_dumps_utf8(payload, ensure_ascii=False, indent=2, default=str)
+    return rendered()
 
 
 __all__ = ["RESULT_VIEWS", "render_result_view", "validate_result_view"]

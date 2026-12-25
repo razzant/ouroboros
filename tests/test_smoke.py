@@ -452,7 +452,7 @@ def test_size_ratchet_manifest_matches_live_tree():
 def test_size_ratchet_transition_against_explicit_base():
     """Official CI enforces the pairwise base-vs-tip shrink-only transition.
 
-    CI exports ``OURO_SIZE_RATCHET_BASE_REF`` (PR base SHA / push
+    CI exports ``OURO_SIZE_RATCHET_BASE_REF`` (a push's
     ``event.before``); without it the check degrades to the tip's parent
     manifest — the merge-aware local semantics. An all-zeros base (new-branch /
     tag push) degrades the same way (never a skip), while the manifest matching
@@ -490,16 +490,15 @@ def test_js_module_gate_buckets_and_grandfathering(tmp_path):
     assert "web/vendor/qrcodegen/qr_wrapper.js" in oversized
     assert "web/vendor/qrcodegen/qrcodegen.js" not in oversized | grandfathered
     assert "web/modules/qrcodegen.js" in oversized
-    # The full-repository review pack reads the same way: the vendored copy is omitted, its namesake is reviewed.
-    from ouroboros.tools.review_file_pack import iter_repo_pack_entries
+    # A reviewer's repository index reads the same way: the vendored copy is counted in its folder, its namesake has its row.
+    from ouroboros.tools.review_context_atlas import repository_index
 
     pair = ["web/vendor/qrcodegen/qrcodegen.js", "web/modules/qrcodegen.js"]
     for rel in pair:
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text("export const qr = 1;\n", encoding="utf-8")
-    entries, omitted = iter_repo_pack_entries(tmp_path, tracked_paths=pair)
-    assert [entry[0] for entry in entries] == ["web/modules/qrcodegen.js"]
-    assert omitted == ["web/vendor/qrcodegen/qrcodegen.js (vendored/minified)"]
+    index = repository_index(tmp_path, touched_paths=[], tracked_paths=pair)[0].splitlines()
+    assert "web/modules/qrcodegen.js" in index and "vendored_minified\tweb/vendor/qrcodegen/ (1 files)" in index
     assert "web/app.js" in oversized
     assert "web/modules/chat.js" in grandfathered
     assert "web/modules/chat.js" not in oversized
@@ -615,34 +614,28 @@ class TestPrePushGate:
         from ouroboros.tools.git import _git_commit_with_tests
         assert callable(_git_commit_with_tests)
 
-    def test_pre_push_tests_timeout_is_sufficient(self):
-        """A bounded run's default budget must be >= 180s.
+    def test_a_test_run_has_no_total_budget_but_the_owners(self):
+        """The gate names no total time of its own; an owner's setting bounds a selected run.
 
-        Since v6.88.0 this is the TOTAL budget across the node test lane AND both
+        Since v6.88.0 it is the TOTAL budget across the node test lane AND both
         preflight passes (the xdist ``not exclusive`` pass, then ``serial("exclusive")``,
-        which gets the remainder) — not a per-pass one. It bounds a selected run or an
-        explicit pytest argv; the full suite has no total budget (owner 5A, 2026-11-05:
-        each test's own 300 s bound, containment and Stop end it). The budget is owned by
-        ``run_hermetic_pytest`` (default + ``OUROBOROS_PREFLIGHT_TIMEOUT_SEC`` for a
+        which gets the remainder) — not a per-pass one. No run has one of its own: how long a
+        suite or a selection honestly takes is each computer's (owner 5A, 2026-11-05 for the
+        full suite; each test's own 300 s bound, containment and Stop end a run). The budget
+        is owned by ``run_hermetic_pytest`` (``OUROBOROS_PREFLIGHT_TIMEOUT_SEC`` for a
         bounded run) so callers do not re-pin a stale literal — this guard anchors on
         that single source of truth.
         """
-        from ouroboros.preflight_runner import (
-            _DEFAULT_PREFLIGHT_TIMEOUT_SEC,
-            _resolve_preflight_timeout,
-        )
+        from ouroboros.preflight_runner import _resolve_preflight_timeout
 
-        assert _DEFAULT_PREFLIGHT_TIMEOUT_SEC >= 180, (
-            f"preflight default timeout is {_DEFAULT_PREFLIGHT_TIMEOUT_SEC}s — 180s is a "
-            "FLOOR against a caller re-pinning a tiny literal, never a claim about how "
-            "long the suite takes; the real budget must cover a whole loaded-host run."
-        )
-        # The env override is honoured for a bounded run so operators can raise it on slow hosts.
+        # The env override is honoured for a bounded run, for an owner who wants one.
         import os as _os
         prev = _os.environ.get("OUROBOROS_PREFLIGHT_TIMEOUT_SEC")
         try:
+            _os.environ.pop("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", None)
+            assert _resolve_preflight_timeout() is None
             _os.environ["OUROBOROS_PREFLIGHT_TIMEOUT_SEC"] = "600"
-            assert _resolve_preflight_timeout(_DEFAULT_PREFLIGHT_TIMEOUT_SEC) == 600
+            assert _resolve_preflight_timeout() == 600 and _resolve_preflight_timeout(unbounded=True) is None
         finally:
             if prev is None:
                 _os.environ.pop("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", None)

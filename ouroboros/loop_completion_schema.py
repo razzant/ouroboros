@@ -39,10 +39,26 @@ _SCHEMA = {"name": SCHEDULE_DOOR, "description": (
         "action": {"type": "string", "enum": ["finish", "stop"], "default": "finish"},
         "rationale": {"type": "string", "description": "For stop, what remains unfinished and why you end now; for "
                                                        "a finish with pending_review=finish, why you accept it now."},
-        "pending_review": {"type": "string", "enum": ["wait", "finish"]},
-        "acceptance_subject": {"type": "object", "properties": {"owner_source_sha256": {"type": "string"},
-            "effective_criteria": {"type": "string"}, "material_tool_indices": {"type": "array", "items": {"type": "integer"}},
-        }, "required": ["owner_source_sha256"]}}}}
+        "pending_review": {"type": "string", "enum": ["wait", "finish"]}}}}
+
+
+def answer_in_finish_call(message: Any) -> str | None:
+    """The answer a model's message gives through ``finish_task``: "" without one, None where it chose to say nothing
+    (``silent``), whose words are a record and nobody's message. An answer stands in the call's arguments, and the prose
+    beside it is an aside: a task stopped before that answer went out still has it."""
+    finishes = []
+    for call in (message.get("tool_calls") if isinstance(message, dict) else None) or []:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict) or function.get("name") != "finish_task":
+            continue
+        try:
+            given = json.loads(function.get("arguments") or "{}")
+        except (TypeError, ValueError):  # a call the model did not finish writing
+            continue
+        finishes += [given] if isinstance(given, dict) else []
+    if any(given.get("silent") for given in finishes):
+        return None
+    return next((given["answer"].strip() for given in reversed(finishes) if isinstance(given.get("answer"), str)), "")
 
 
 def completion_schema(tools: Any, schemas: list | None = None) -> str:
@@ -259,138 +275,6 @@ def resolve_completion_selection(tools: Any, limit_ctx: Any, content: Any, *, em
                                                         emit_progress=emit_progress)
 
 
-def _draft_hold_cause(ctx: Any, request: dict, error: str, *, source_moved: bool, subject_refused: bool) -> str:
-    """A hold for dialogue, not just the loss or movement of a completion fence."""
-    from ouroboros.loop_messages import ACK_OWNER_INPUT_UNREAD, ACK_OWNER_SOURCE_CHANGED
-    from ouroboros.owner_mailbox import KIND_OWNER_TEXT, KIND_TASK_MESSAGE
-    from ouroboros.owner_words import OWNER_WORD_SOURCES
-    from ouroboros.safety_evidence import stamp_voice
-
-    observation = request.get("observation") or {}
-    if source_moved:
-        cause = "owner_input_changed"
-    elif subject_refused:
-        ack = getattr(ctx, "_acceptance_source_ack", None)
-        if ack is None or not error.startswith(ack.cause + " "):
-            return ""
-        if ack.cause == ACK_OWNER_INPUT_UNREAD:
-            dialogue = {"direct_incoming", KIND_OWNER_TEXT, f"{KIND_TASK_MESSAGE}:ancestor_task"}
-            if dialogue.intersection(ack.facts.get("pending_kinds") or ()):
-                return ack.cause
-            # A quiz answer's kind alone cannot tell a comment from a bare press: the typed snapshot does.
-            return ack.cause if ack.facts.get("pending_quiz_comment") else ""
-        if ack.cause != ACK_OWNER_SOURCE_CHANGED:
-            return ""
-        observation, cause = observation.get("subject") or {}, ack.cause
-    else:
-        return ""
-    # A corpus comparison can also differ after a press, read receipt, or generation-only change.
-    # Look only at addressed words actually added since the observation; old snapshots offer nothing new.
-    count = observation.get("owner_row_count")
-    if type(count) is not int or count < 0:
-        return ""
-    rows = (getattr(ctx, "_owner_directives", None) or [])[count:]
-    return cause if any(isinstance(row, dict) and not row.get("carried") and (
-        row.get("source") == "principal_task_message"
-        or row.get("source") in OWNER_WORD_SOURCES and stamp_voice(row) == "owner"
-    ) for row in rows) else ""
-
-
-def acceptance_subject_error(subject: Any, count: int, default_indices: Any) -> str:
-    """Validate a subject's arguments without recording any acknowledgement."""
-    if not isinstance(subject, dict) or getattr(subject, "duplicate_keys", set()) or set(subject) - {
-        "owner_source_sha256", "effective_criteria", "material_tool_indices",
-    }:
-        return "acceptance_subject requires an exact owner source and optional criteria/tool indices"
-    if "effective_criteria" in subject and (not isinstance(subject["effective_criteria"], str)
-                                            or not subject["effective_criteria"].strip()):
-        return "effective_criteria must state the complete current requirements"
-    indices = subject.get("material_tool_indices", default_indices)
-    if not isinstance(indices, (list, tuple)) or any(type(i) is not int or not 0 <= i < count for i in indices):
-        return "material_tool_indices must address tool results available to this Main turn"
-    if not isinstance(subject.get("owner_source_sha256"), str):
-        return "acceptance_subject.owner_source_sha256 must be the observed selector's sha256 string"
-    return ""
-
-
-def offer_refused_answer(ctx: Any, request: dict, text: str | None, error: str, conflict: Any, *,
-                         source_moved: bool, subject_refused: bool) -> str:
-    """Keep the whole answer a ``finish_task`` call offered when new owner-authority input held it (#4469), and name it.
-
-    The fence stays: these bytes are not selected, retained, published or shown, and an earlier candidate keeps its
-    bytes, revision, control and silence. After reading the input the author's next explicit selection may name them
-    by ``answer_sha256`` (``offered_selection``) and passes every check a selection passes; a later refusal of this
-    kind offers its own call's bytes instead, and an accepted selection ends the offer. Returns the sentence the hold
-    notice adds, or "" where the call offered no whole answer of its own (a hash selection, silence without words,
-    contradictory or unknown sibling requests) or another cause held it, leaving an earlier offer as it was."""
-    if (conflict is not False or request.get("source") != "finish_task" or request.get("action") != "finish"
-            or "answer" not in request or not isinstance(text, str) or not text.strip()):
-        return ""
-    # A corpus move is checked before the ordinary acknowledgement. It cannot turn an independently
-    # invalid subject into an eligible literal draft.
-    observed = (request.get("observation") or {}).get("subject") or {}
-    subject = request.get("acceptance_subject")
-    if subject is not None and (acceptance_subject_error(
-            subject, int(observed.get("tool_count") or 0), getattr(ctx, "_delivery_material_tool_indices", ()))
-            or subject["owner_source_sha256"] != observed.get("owner_source_sha256")):
-        return ""
-    if not (code := _draft_hold_cause(ctx, request, error, source_moved=source_moved, subject_refused=subject_refused)):
-        return ""
-    sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    # ``author``: the send that wrote it, alone able to repair it once chosen (``mermaid_repair.authoring_route``);
-    # ``attempt``: the attempt whose call wrote these bytes, when known (``delivery_facts.note_author``)
-    ctx._completion_offered = {"answer_sha256": sha256, "answer": text, "refusal": code,
-                               "author": request.get("_answer_route", {}),
-                               **({"attempt": staged} if (staged := written_by(ctx, request, "answer")) is not None
-                                  else {})}
-    return ("; the whole answer this call offered is kept unselected as answer_sha256=" + sha256
-            + ": after reading the new input, select it by that hash with the fresh owner-source selector, "
-              "or supply complete bytes")
-
-
-def offered_selection(offered: Any, selector: Any) -> tuple[str, str] | None:
-    """``(bytes, "")`` when ``selector`` names the unselected answer a held call offered (``offer_refused_answer``)."""
-    text = offered.get("answer") if isinstance(offered, dict) else None
-    if (selector and isinstance(text, str) and offered.get("answer_sha256") == selector
-            and hashlib.sha256(text.encode("utf-8")).hexdigest() == selector):
-        return text, ""
-    return None
-
-
-def completion_offer_selection(ctx: Any, request: dict) -> tuple[str | None, str] | None:
-    """Resolve the offered bytes, not their authority. Both rails must still validate the subject."""
-    if request.get("source", "finish_task") != "finish_task" or request.get("action") != "finish":
-        return None
-    if offered := offered_selection(getattr(ctx, "_completion_offered", None), request.get("answer_sha256")):
-        return offered if request.get("acceptance_subject") is not None else (
-            None, "selection_requires_source: use the fresh acceptance_subject.owner_source_sha256 with this draft")
-    return None
-
-
-def apply_forced_completion_subject(live: Any, ctx: Any, trace: dict | None, parsed: Any, candidate: Any) -> bool:
-    """An offered hash requires fresh ingress acknowledgement even on a hard rail.
-
-    An acknowledgement alone leaves a retained hash bound to its earlier material; the final sample checks it.
-    A refused subject still degrades a literal or retained selection's binding."""
-    from ouroboros.loop_delivery import DeliveryCandidate, _forced_unaccepted_binding, apply_delivery_subject_decision
-    from ouroboros.outcomes import REASON_DELIVERY_CONTROL_DEGRADED
-
-    if not isinstance(parsed, dict) or (subject := parsed.get("acceptance_subject")) is None:
-        return True
-    applied, error = (apply_delivery_subject_decision(ctx.tools, ctx, trace, subject)
-                      if ctx is not None and trace is not None else
-                      (False, "forced subject has no current source observation context"))
-    if trace is not None:
-        trace["forced_acceptance_subject"] = {"applied": applied, "reason": error}
-    if not applied:
-        verdict = getattr(live, "_forced_completion", None) or {}
-        if (verdict.get("request") or {}).get("_requires_offered_source"):
-            live._forced_completion = {"request": None, "error": error}
-        elif ctx is not None and trace is not None and isinstance(candidate, DeliveryCandidate):
-            candidate.acceptance_binding = _forced_unaccepted_binding(ctx.tools, candidate, REASON_DELIVERY_CONTROL_DEGRADED)
-    return applied
-
-
 def selected_completion_text(request: dict, candidate: Any, messages: list,
                              held_sha256: str = "") -> tuple[str | None, str]:
     """Resolve exact literal, retained, or whole held prose bytes on the ordinary and forced paths."""
@@ -414,78 +298,113 @@ def record_stopped_completion(trace: dict, request: dict, candidate: DeliveryCan
         "answer_sha256": candidate.content_sha256, "source": request.get("source", "finish_task")}
 
 
-def hold_selection_for_context(tools: Any, ctx: Any, *, origin: str, control: str = "awaiting_control") -> None:
-    """A ready selection meets context a drain just showed (an agent's note, my human's files decided now): one model
-    round reads it before any final and selects again, as the closing drain's ``agent_note`` hold asks."""
-    from ouroboros.loop_delivery import _arm_delivery_control, _void_presence_completion, observe_completion_hold
+def _void_selection(live: Any, messages: list) -> None:
+    """The kept answer waits for a new choice: nothing selected before may end the work, nor lend another answer its
+    decision to finish over a running review."""
+    from ouroboros.loop_delivery import _void_presence_completion
+
+    live._completion_request = live._completion_selected = None
+    live._acceptance_pending_review_choice = ""
+    live._completion_conflict = live._presence_completion_accepted = False
+    _void_presence_completion(live, messages)
+
+
+def tell_held(tools: Any, messages: list, cause: str, then: str = "") -> None:
+    """Say to the author that its answer did not go out, and why. An author nobody tells answers only what came after it,
+    and a finished answer is lost without anyone having seen it."""
     from ouroboros.loop_messages import _append_or_merge_user_message
 
-    live = tools._ctx
-    live._completion_request = live._completion_selected = None
-    live._completion_conflict = live._presence_completion_accepted = False
-    _void_presence_completion(live, ctx.messages)
-    _append_or_merge_user_message(ctx.messages, "[SYSTEM NOTICE] Completion held: context arrived after this answer "
-                                  "was selected (shown above). Read it before selecting an answer again.", slot=live)
-    _arm_delivery_control(tools, ctx, ctx.llm_trace, control=control)
-    observe_completion_hold(tools, ctx, origin, "agent_note")
+    text = getattr(getattr(tools._ctx, "_delivery_candidate", None), "full_text", "")
+    _append_or_merge_user_message(messages, f"[SYSTEM NOTICE] Completion held: {cause} after this answer was prepared"
+                                  f"{' (shown above)' if text.strip() else ''}. The answer was not sent.{then}", slot=tools._ctx)
+
+
+def owe_revision(tools: Any, ctx: Any, trace: dict, *, sealed: bool = False, last_call: bool = False) -> None:
+    """New words for this work reached its kept answer: one round reads them before any answer leaves. Inside a control
+    episode, or at a root whose admission was sealed, that round selects; otherwise its plain prose is the next answer
+    (``last_call``: a Wrap up's own prompt says how that call answers)."""
+    from ouroboros.delivery_facts import FACTS_NOTED_LINE
+    from ouroboros.loop_delivery import DeliveryCandidate, _arm_delivery_control
+
+    candidate = getattr(tools._ctx, "_delivery_candidate", None)
+    if not isinstance(candidate, DeliveryCandidate):
+        return
+    candidate.finalization_control = "owner_revision_required"
+    tools._ctx._delivery_control_required = selects = bool(candidate.control_episode_seen or sealed)
+    tell_held(tools, ctx.messages, "new words for this work arrived", "" if selects else
+              f" It is kept as answer_sha256={candidate.content_sha256}." + ("" if last_call else " " + FACTS_NOTED_LINE))
+    if selects:
+        _arm_delivery_control(tools, ctx, trace, control="owner_revision_required")
+
+
+def hold_selection_for_context(tools: Any, ctx: Any, *, origin: str, words: tuple = (), arm: bool = True) -> None:
+    """A ready answer meets what a drain just showed and no round has read: new words for this work (``words``: the
+    hold's typed codes), an agent's note or my human's files decided now. One model round reads it before any final and
+    answers again, as the closing drain's holds ask (``loop_delivery._no_tool_final_answer``). ``arm``: that answer is
+    a selection; without it prose will do, and the kept answer is named for whoever still wants it."""
+    from ouroboros.loop_delivery import _arm_delivery_control, observe_completion_hold
+
+    _void_selection(tools._ctx, ctx.messages)
+    candidate = getattr(tools._ctx, "_delivery_candidate", None)
+    kept = getattr(candidate, "content_sha256", "")
+    tell_held(tools, ctx.messages, ("new words for this work" if words else "context") + " arrived",
+              f" It is kept as answer_sha256={kept}." if kept and not arm else "")
+    if arm:
+        _arm_delivery_control(tools, ctx, ctx.llm_trace, control="owner_revision_required" if words else "awaiting_control")
+    elif candidate is not None:  # no selection was asked for, and a second restart asks for none either
+        candidate.finalization_control = "owner_revision_required" if words else "candidate"
+    observe_completion_hold(tools, ctx, origin, *(words or ("agent_note",)))
+
+
+def _show_prepared(live: Any, messages: list) -> Any:
+    """A prose answer that a restart cut stands in the saved candidate alone. Its author reads it where it was written,
+    before whatever came since; the row, or None where the transcript holds the answer already."""
+    kept = getattr(live, "_delivery_candidate", None)
+    text = "" if kept is None or kept.quiet or getattr(live, "_completion_selected", None) else kept.full_text
+    if not text.strip() or any(row.get("role") == "assistant" and row.get("content") == text for row in messages):
+        return None
+    messages.append({"role": "assistant", "content": text})
+    return messages[-1]
 
 
 def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, drain=None) -> dict:
-    """Round-top mail comes before either a retained prose answer or its saved tool tail."""
-    from ouroboros.delivery_seal import _release_for_owner_followup
-    from ouroboros.loop_delivery import _arm_delivery_control, _void_presence_completion, observe_completion_hold
-    from ouroboros.loop_messages import _append_or_merge_user_message
+    """Round-top mail comes before either a retained prose answer or its saved tool tail.
+
+    A batch takes its own finish at once (``loop_delivery.finish_completed_stop``); one still staged here was cut by a
+    restart. It is taken first, as that batch would have: its answer is the kept one, and the words read below hold it.
+    Its author never saw it chosen, so what it writes next may be plain prose."""
+    from ouroboros.delivery_seal import _owner_generation_changed, _release_for_owner_followup
+    from ouroboros.loop_delivery import consume_completion_request
     from ouroboros.loop_round_limits import _drain_incoming_messages
 
     live = tools._ctx
-    staged = getattr(live, "_completion_request", None)
-    selected = getattr(live, "_completion_selected", None)
+    chosen = getattr(live, "_completion_selected", None)
+    consume_completion_request(tools, ctx, ctx.llm_trace, emit_progress=getattr(ctx, "emit_progress", None))
+    prepared = _show_prepared(live, ctx.messages) if pending_candidate else None
     controls = (drain or _drain_incoming_messages)(ctx.messages, ctx.incoming_messages, ctx.drive_root, ctx.task_id,
         ctx.event_queue, ctx.owner_msg_seen, owner_ctx=live, defer_content_ack=True, place_live_runs=True)
-    candidate = getattr(live, "_delivery_candidate", None)
-    if pending_candidate and controls.get("owner_carried_addressed") and candidate is not None:
-        candidate.finalization_control = "owner_revision_required"
-    ready = selected or (staged if isinstance(staged, dict) and not staged.get("reply_later") else None)
-    # Read before the loop's tail closes the selection: the one-shot control is spent, no later drain repeats it. A
-    # stop waits for my human's files alone; an owner revision keeps its own branch below.
-    if (ready and controls.get("agent_note") and not controls.get("restored_owner_input_changed")
-            and (controls.get("files_decided") or ready.get("action") != "stop")):
-        hold_selection_for_context(tools, ctx, origin="resume" if pending_candidate else "selection",
-            control="owner_revision_required" if controls.get("owner_carried_addressed") else "awaiting_control")
-        return controls
-    if not controls.get("restored_owner_input_changed") or not (
-            pending_candidate or selected or isinstance(staged, dict) and not staged.get("reply_later")):
-        if controls.get("restored_owner_input_changed") and candidate is None:
-            live._restored_owner_revision = None  # nothing prepared waits to be revised (``ends_before_revision``)
-        return controls
-
-    offer = ""
-    if isinstance(staged, dict) and not selected:
-        from ouroboros.tool_capabilities import completion_observation_calls
-
-        observation = staged.get("observation") or {}
-        calls = (ctx.llm_trace.get("tool_calls") or [])[int(observation.get("tool_count") or 0):]
-        if observation.get("owner_source_sha256") and not completion_observation_calls(calls):
-            offer = offer_refused_answer(live, staged, staged.get("answer"), "owner_input_changed",
-                                        getattr(live, "_completion_conflict", None),
-                                        source_moved=True, subject_refused=False)
-    live._completion_request = live._completion_selected = None
-    live._completion_conflict = live._presence_completion_accepted = False
-    _void_presence_completion(live, ctx.messages)
-    if offer:
-        _append_or_merge_user_message(ctx.messages, "[SYSTEM NOTICE] Completion held: My human wrote after this "
-                                      "answer was prepared. Consider their update before selecting an answer again."
-                                      + offer, slot=live)
-    if candidate is not None:
-        candidate.finalization_control = "owner_revision_required"
-    if not pending_candidate or controls.get("agent_note"):  # neither reaches the restored candidate's hold in the loop
-        _release_for_owner_followup(live, ctx.llm_trace)
-        if selected or getattr(candidate, "control_episode_seen", False):
-            _arm_delivery_control(tools, ctx, ctx.llm_trace, control="owner_revision_required")
-        elif not offer:
-            _append_or_merge_user_message(ctx.messages, "[SYSTEM NOTICE] Completion held: My human wrote after this "
-                "answer was prepared. Consider their update before selecting an answer again.", slot=live)
-        observe_completion_hold(tools, ctx, "resume" if pending_candidate else "selection", "owner_input_changed")
+    if prepared is not None and ctx.messages[-1] is prepared:
+        ctx.messages.pop()  # nothing came since: the answer goes, as at its closing drain
+    if returned := bool(getattr(live, "_presence_returned", False)):  # a restart cut this conversation
+        live._presence_returned = False  # (``presence_carrier``, whose note names the unsent answer): what came since
+        controls["agent_note"] = controls["files_decided"] = True  # is read before anything ready ends it, a stop too
+    selected, candidate = getattr(live, "_completion_selected", None), getattr(live, "_delivery_candidate", None)
+    note, restored = controls.get("agent_note"), controls.get("restored_owner_input_changed")
+    words = ("owner_input_changed",) if restored or selected and _owner_generation_changed(live) else (
+        ("owner_followup", "owner_carried") if controls.get("owner_carried_addressed") else ())
+    if restored and candidate is None:
+        live._restored_owner_revision = None  # nothing prepared waits to be revised (``ends_before_revision``)
+    if words and pending_candidate and not note:  # the loop's own hold of a resumed answer reads them
+        _void_selection(live, ctx.messages)
+        owe_revision(tools, ctx, ctx.llm_trace, last_call=bool(controls.get("finalize_now")))
+    # Held here, before the loop's tail closes the selection: this drain is spent, and no later one repeats it. An
+    # agent's note alone does not hold a stop.
+    elif (selected or pending_candidate and (restored or not returned)) and (
+            words or note and (controls.get("files_decided") or (selected or {}).get("action") != "stop")):
+        if restored:
+            _release_for_owner_followup(live, ctx.llm_trace)
+        hold_selection_for_context(tools, ctx, origin="resume" if pending_candidate else "selection", words=words,
+                                   arm=bool(chosen or getattr(candidate, "control_episode_seen", False)))
     return controls
 
 
@@ -567,15 +486,14 @@ def fixed_refusal(ctx: Any) -> Any:
 
 
 def schedule_finish(ctx: Any, outcome: str = "", message: str = "", action: str = "finish", rationale: str = "",
-                    answer_sha256: str = "", pending_review: str | None = None,
-                    acceptance_subject: dict | None = None) -> str:
+                    answer_sha256: str = "", pending_review: str | None = None, acceptance_subject: object = None) -> str:
     """Stage the ordinary completion request of the bound run: the selected report, as its quiet record.
 
     The author's own literal or offered hash is the selection: an argument the frozen ceiling fixes refuses instead
     of choosing or changing it. Outcome words are the older call's and change no audience. The staged ``wake_silent``
     is this door's own host-set quiet (a planned report is a record), never the model's explicit silence, so the
     explicit-silence fact does not follow from it. Without a reply carrier the quiet Presence completion is staged
-    here too, so no ending makes the record speech."""
+    here too, so no ending makes the record speech. ``acceptance_subject`` as in ``control_runtime._finish_task``."""
     from ouroboros.place_reply import reply_carrier
     from ouroboros.tools.control_runtime import stage_completion_request
     from ouroboros.tools.presence import PRESENCE_OUTCOMES
@@ -592,13 +510,16 @@ def schedule_finish(ctx: Any, outcome: str = "", message: str = "", action: str 
         return _publish_tool_result(ctx, refusal)
     staged = stage_completion_request(ctx, {
         "action": action, "answer": message or None, "answer_sha256": answer_sha256 or None, "rationale": rationale,
-        "pending_review": pending_review, "acceptance_subject": acceptance_subject, "wake_silent": True,
+        "pending_review": pending_review, "wake_silent": True,
     }, source=SCHEDULE_DOOR)
     request = getattr(ctx, "_completion_request", None)
     if (isinstance(request, dict) and request.get("source") == SCHEDULE_DOOR and not getattr(ctx, "_completion_conflict", False)
             and not reply_carrier(getattr(ctx, "task_metadata", None) or {})):
         ctx._presence_completion, ctx._presence_completion_accepted = {"outcome": "silent", "message": "", "quiet": True}, False
     return staged
+
+
+schedule_finish._hidden_legacy_params = ("acceptance_subject",)  # an older transcript still asks for it
 
 
 def refused_door_end(tools: Any, limit_ctx: Any, *, after_tools: bool = False) -> tuple | None:

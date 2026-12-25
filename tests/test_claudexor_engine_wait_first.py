@@ -199,8 +199,8 @@ def test_an_answer_after_the_owner_moved_the_route_claims_no_recovered_engine(en
     assert not any("answered again" in note or "same model" in note for note in notes), notes
 
 
-def test_an_inline_presence_turn_waits_too_under_its_existing_bound(env, tmp_path, monkeypatch):
-    """Presence has no queue rails: its episode carries the existing idle bound from entry, with no new threshold."""
+def test_an_inline_presence_turn_waits_too(env, tmp_path, monkeypatch):
+    """A correspondent's turn waits for the silent daemon as any work does, in the same words."""
     saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=PRIMARY, OUROBOROS_MODEL_FALLBACKS=F1, OPENAI_API_KEY="key")
     entered = []
     real = loop_transport.reconcile_transport_wait
@@ -208,22 +208,21 @@ def test_an_inline_presence_turn_waits_too_under_its_existing_bound(env, tmp_pat
     def spy(*args, **kwargs):
         episode = real(*args, **kwargs)
         if episode is not None and not entered:
-            entered.append((episode.interactive, episode.wait_bound_sec, episode.engine_unanswered))
+            entered.append(episode.engine_unanswered)
         return episode
 
     monkeypatch.setattr(loop_mod, "_reconcile_transport_wait", spy)
     llm, notes = _Routes(env.root, {PRIMARY: [_prepare_failure] * 4 + [None]}), []
     text, _usage, _registry = _run(tmp_path, llm, notes, task_type="presence")
     assert text == f"answer from {PRIMARY}" and F1 not in llm.sent
-    from ouroboros.config import get_task_idle_timeout_sec
-    assert entered == [(True, float(get_task_idle_timeout_sec()), True)]
-    assert not any(note.endswith("Stop cancels.") for note in notes)  # interactive notes promise no cancellation
+    assert entered == [True] and any(note.endswith("Stop cancels.") for note in notes)
 
 
 @pytest.mark.parametrize("failure", [
     _receipt,  # the engine answered with its not-delivered receipt: it is alive, the configured routes stay open
     lambda: _receipt(code="credential_pool_exhausted"),  # a live engine's undated pool refusal
     lambda: _receipt(code="daemon_unreachable"),  # an accepted operation is not prepare
+    lambda: _prepare_failure(code="daemon_spawn_failed"),  # an engine whose start died is not a silent one
     _typed_transport_exc,  # another provider's host connect failure
 ])
 def test_a_live_engine_or_another_providers_failure_still_walks(env, tmp_path, monkeypatch, failure):
@@ -321,7 +320,7 @@ def test_periodic_note_words_the_unsent_request_and_the_kept_model(tmp_path, mon
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda _sec, _wake: False)
     usage, notes = {"_last_llm_error_kind": "transport_unavailable", "_last_llm_failure": _daemon_row()}, []
     now = time.monotonic()  # no defined zero (on a fresh Linux VM, its uptime): the last note lies long before now
-    episode = TransportWaitEpisode(started_monotonic=now - 180, last_note_monotonic=now - 10_000.0,
+    episode = TransportWaitEpisode(started_monotonic=now - 180, note_due=True,
                                    engine_unanswered=True, redials=4)
     assert _step(tmp_path, episode, usage, notes) is True
     assert notes == ["🌐 Still waiting for the local Claudexor engine — 3 min elapsed, 4 retries; the latest request "
@@ -366,13 +365,10 @@ def test_a_later_dispatch_or_refusal_clears_the_engine_words(tmp_path, monkeypat
     if later == "dispatched_unknown":  # the unknown rail's own custody and words
         assert episode.outcome_custody["operation_id"] == "op-1"
         assert notes[-1].startswith("🌐 Provider connection was lost after dispatch.")
-    episode.last_note_monotonic = time.monotonic() - 10_000.0  # force a periodic note, whatever the host's uptime
+    episode.note_due = True
     assert _step(tmp_path, episode, usage, notes, error_kind=kind) is True
     waiting_for = "a provider connection" if later == "dispatched_unknown" else "the primary provider"
     assert notes[-1] == f"🌐 Still waiting for {waiting_for} — 0 min elapsed, 0 redials; will resume automatically."
-    episode.interactive, episode.wait_bound_sec, episode.started_monotonic = True, 60.0, time.monotonic() - 120
-    assert _step(tmp_path, episode, usage, notes, error_kind=kind) is False
-    assert notes[-1] == f"🌐 Stopped waiting for {waiting_for} after 2.0 min — this turn ends as an outage."
 
 
 def test_a_granted_continuation_met_by_the_silent_daemon_takes_the_engine_words(tmp_path):
@@ -423,36 +419,20 @@ def test_an_engine_terminal_after_an_earlier_walk_claims_no_untried_model(env, t
     assert llm.sent == [PRIMARY] * 3 + [F1, PRIMARY]  # the receipt's walk; the silent daemon's redial walks no more
     assert any(note.startswith("⚡ Fallback: ") for note in notes)
     assert text.startswith("⚠️ The local Claudexor engine did not answer: the last request was not sent ($0 for it), "
-                           "and the task ended after ")
+                           "and the work ended after ")
     assert "no other model" not in text and "selected model" not in text
 
 
-def test_interactive_idle_bound_ends_the_turn_with_engine_words(tmp_path):
-    usage, notes = {"_last_llm_error_kind": "transport_unavailable", "_last_llm_failure": _daemon_row(),
-                    "_last_llm_provider_code": "daemon_unreachable"}, []
-    episode = TransportWaitEpisode(started_monotonic=time.monotonic() - 960, interactive=True, wait_bound_sec=900.0,
-                                   engine_unanswered=True, wait_iterations=3)
-    assert _step(tmp_path, episode, usage, notes) is False  # the existing bound: no new threshold
-    assert notes == ["🌐 Stopped waiting for the local Claudexor engine after 16.0 min — its last request was not "
-                     "sent, and this turn ends without an answer."]
-    rows = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert rows[-1]["detail"] == "interactive_wait_window_exhausted"
-    text = provider_terminal_fallback_text(usage, is_context_overflow=False, is_transport_wait=True, waited_sec=960.0,
-                                   interactive=True, is_deadline_exhausted=False)
-    assert text == ("⚠️ The local Claudexor engine did not answer: the last request was not sent ($0 for it), and "
-                    "this turn ended after 16.0 min of waiting without completing. Last reported code: daemon_unreachable.")
-
-
-def test_owner_deadline_ends_a_managed_wait_with_engine_words(tmp_path):
+def test_an_owner_deadline_ends_the_wait_with_engine_words(tmp_path):
     usage, notes = {"_last_llm_error_kind": "transport_unavailable", "_last_llm_failure": _daemon_row()}, []
     past = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)).isoformat()
     episode = TransportWaitEpisode(started_monotonic=time.monotonic() - 60, engine_unanswered=True, wait_iterations=1)
-    assert _step(tmp_path, episode, usage, notes, deadline_at=past) is False and notes == []  # a managed terminal
+    assert _step(tmp_path, episode, usage, notes, deadline_at=past) is False and notes == []  # the terminal says it
     text = provider_terminal_fallback_text(usage, is_context_overflow=False, is_transport_wait=True, waited_sec=0.0,
-                                   interactive=False, is_deadline_exhausted=False)
+                                   is_deadline_exhausted=False)
     assert text.startswith("⚠️ The local Claudexor engine did not answer: the last request was not sent ($0 for it), "
-                           "and the task ended without completing.")
-    assert "Any files written so far are preserved in the workspace." in text
+                           "and the work ended without completing.")
+    assert "Any files written so far are preserved." in text
 
 
 @pytest.mark.parametrize("control", ["stop", "wrap_up"])

@@ -27,6 +27,14 @@ from ouroboros.utils import utc_now_iso
 log = logging.getLogger(__name__)
 _LOCK = threading.Lock()
 
+# What a return of saved or parked work says the same way at every door: a Pause, a restart, a crash, a saved wait, a cold
+# sleep. A door joins the ones true of it and adds what it alone knows; none of them tells the mind what to do about it.
+COUNTERS_STAND = "Cumulative spend, rounds and elapsed execution time were NOT reset."
+EFFECTS_STAND = "What the calls above returned stands as recorded; none was run again, and repeating one may repeat its effects."
+TOOLS_ENDED = ("The earlier browser, task-session connections and task-local services ended or are out of reach: what they "
+               "returned above tells what was, not what runs now.")
+FILES_MAY_DIFFER = "Files may have changed since: what was read above tells what they held then."
+
 
 @contextmanager
 def observe_pause_save(fault: dict, stage: str):

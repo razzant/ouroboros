@@ -1754,26 +1754,39 @@ def test_memory_rows_keep_and_name_their_stored_order_in_a_room_read_by_time(roo
     other = _a_room_without_imports(room)
     assert _room_texts(room.root, CHAT) == ["LIVE-100", "LIVE-EDIT-100", "ARCHIVE-101", "LIVE-102"]  # the room's order
     ctx = ToolContext(repo_dir=room.root, drive_root=room.root, task_id="reader", current_chat_id=1)
-    whole = chronicle._memory_read(ctx, room_id=str(CHAT), rows=True).split("\n")
-    assert whole[:2] == [f"room {CHAT}; rows", "complete: no further rows (stored order)"], whole
-    widest = max(len(line) for line in whole[2:])  # a page holds the head with its from= bound and a whole row
-    monkeypatch.setattr(chronicle, "tool_result_limit", lambda _tool: len(whole[0]) + 242 + widest)
+    done = "complete: no further rows (stored order)"
+
+    def split_rows(text):  # The edit's later-version note belongs to that row, even across a blank line.
+        return re.split(r"\n(?=\[[^\n]*; row:)", text)
+
+    def said(printed):
+        return [row.split("] ", 1)[1] for row in printed]
+
+    head, ending, body = chronicle._memory_read(ctx, room_id=str(CHAT), rows=True).split("\n", 2)
+    assert (head, ending) == (f"room {CHAT}; rows", done)
+    whole = split_rows(body)
+    first, last, edit, archive = said(whole)
+    words, note = edit.split("\n\n")
+    assert [first, last, words, archive] == ["LIVE-100", "LIVE-102", "LIVE-EDIT-100", "ARCHIVE-101"]
+    assert note.startswith("[A later version of") and SECOND.isoformat() in note and len(note.splitlines()) == 1
+    widest = max(map(len, whole))  # a page holds the head with its from= bound and a whole row
+    monkeypatch.setattr(chronicle, "tool_result_limit", lambda _tool: len(head) + 242 + widest)
 
     def paged(chat):
         seen, start, pages = [], {}, 0
         while True:
-            page = chronicle._memory_read(ctx, room_id=str(chat), rows=True, **start).split("\n")
+            page = chronicle._memory_read(ctx, room_id=str(chat), rows=True, **start).split("\n", 2)
             pages += 1
-            assert len(page) > 2 and "(chars " not in page[2], page  # whole rows, never a character window
-            seen += [line.split("] ", 1)[1] for line in page[2:]]
-            if page[1] == "complete: no further rows (stored order)":
+            assert len(page) == 3 and "(chars " not in page[2], page  # whole rows, never a character window
+            seen += split_rows(page[2])
+            if page[1] == done:
                 return seen, pages
             found = re.fullmatch(r"next: from=(\S+) \(same room and filters; stored order\)", page[1])
             assert found, page
             start = {"from": found.group(1)}
-    texts, pages = paged(CHAT)
-    assert texts == ["LIVE-100", "LIVE-102", "LIVE-EDIT-100", "ARCHIVE-101"] and pages > 1
-    assert paged(other)[0] == ["OTHER-1", "OTHER-2"]
+    printed, pages = paged(CHAT)
+    assert printed == whole and pages > 1  # every header, message and note, once and intact
+    assert said(paged(other)[0]) == ["OTHER-1", "OTHER-2"]
     schema = next(entry.schema for entry in chronicle.chronicle_tools() if entry.name == "memory_read")
     rows_doc = schema["parameters"]["properties"]["rows"]["description"]
-    assert "stored order" in schema["description"] and "stored order" in rows_doc and "chat_history" in rows_doc
+    assert "stored order" in rows_doc and "chat_history" in rows_doc  # said where rows are asked for

@@ -129,8 +129,11 @@ def test_post_batch_cold_checkpoint_keeps_words_without_resending(main_loop):
     assert f.events.qsize() == events_before
 
 
-@pytest.mark.parametrize("live", [True, False])
-def test_budget_abort_after_real_outward_send_preserves_pending_speech_on_restore(main_loop, monkeypatch, live):
+@pytest.mark.parametrize("live,recorded", [(True, True), (False, True), (True, False)])
+def test_words_sent_before_a_spent_limit_survive_its_pause_once(main_loop, monkeypatch, live, recorded):
+    """A limit met by one call pauses the work after the results of its batch, so what was said is in the history at once.
+    Where the results could not be recorded, the words wait beside the history, as those of a send that landed after its
+    batch do; the saved pause keeps them, and they stand once, behind the closed batch."""
     from ouroboros.loop_tool_execution import handle_tool_calls, StatefulToolExecutor
     from ouroboros.usage_accounting import BudgetExceeded
 
@@ -138,14 +141,16 @@ def test_budget_abort_after_real_outward_send_preserves_pending_speech_on_restor
     f.ctx.task_id, f.ctx.current_chat_id = "dialogue-abort", 1
     f.ctx.messages = f.messages
     f.ctx.event_queue = f.events if live else None
-    # The first real handler sends; the second handler aborts the batch before
-    # process_tool_results can adopt its remembered speech.
+    # The first real handler sends; the second meets the limit.
     execute = f.registry.execute_result
     def execute_or_refuse(name, args):
         if name == "read_file":
             assert pending_owner_dialogue(f.ctx), "The outward send must precede the refusal"
             raise BudgetExceeded("test: budget admission refused")
         return execute(name, args)
+
+    def unmeasured(*_a):
+        raise RuntimeError("test: measurement interrupted")
 
     monkeypatch.setattr(f.registry, "execute_result", execute_or_refuse)
     batch = _batch()
@@ -154,11 +159,14 @@ def test_budget_abort_after_real_outward_send_preserves_pending_speech_on_restor
     try:
         with pytest.raises(BudgetExceeded):
             handle_tool_calls(batch["tool_calls"], f.registry, f.ctx.drive_root / "logs", f.ctx.task_id,
-                              executor, f.messages, {"tool_calls": []}, lambda *_a, **_kw: None)
+                              executor, f.messages, {"tool_calls": []}, lambda *_a, **_kw: None,
+                              **({} if recorded else {"fit_candidate": unmeasured}))
     finally:
         executor.shutdown()
-    pending = pending_owner_dialogue(f.ctx)
-    assert len(pending) == 1 and not _dialogue(f.messages)
+    [said] = _dialogue(f.messages) if recorded else pending_owner_dialogue(f.ctx)
+    assert len([*_dialogue(f.messages), *pending_owner_dialogue(f.ctx)]) == 1
+    deliver_owner_event(f.ctx, {"type": "send_message", "chat_id": 1, "text": "Sent by a call whose batch had ended."})
+    late = pending_owner_dialogue(f.ctx)[-1]
     state = continuation_state(f.ctx, f.messages, {}, {}, 1, [], set())
     ref = store_continuation_source(f.ctx, state, "after-budget-abort")
     saved = json.loads(read_actor_source_bytes(f.ctx.drive_root, f.ctx.task_id, ref))
@@ -169,14 +177,14 @@ def test_budget_abort_after_real_outward_send_preserves_pending_speech_on_restor
     from ouroboros.loop_round_limits import _run_round_compaction
     from tests.test_context_view_tool import _context
     restored = _run_round_compaction(restored, _context(f.ctx.drive_root, f.ctx, [], monkeypatch))
-    assert closed == ["say", "large"]
-    assert _dialogue(restored) == pending and not pending_owner_dialogue(f.ctx)
+    assert not closed  # each call of the batch had its answer before the pause
+    assert _dialogue(restored) == [said, late] and not pending_owner_dialogue(f.ctx)
     assert f.events.qsize() == count  # restoring words never dispatches a send
-    position = restored.index(pending[0])
+    position = restored.index(said)
     assert [r.get("tool_call_id") for r in restored[position-2:position]] == ["say", "large"]
-    facts = _facts(restored[position])
-    assert facts["transport_mode"] == ("live" if live else "deferred")
-    assert facts["delivery_confirmation"] == facts["read_confirmation"] == "unknown"
+    for facts in map(_facts, (said, late)):
+        assert facts["transport_mode"] == ("live" if live else "deferred")
+        assert facts["delivery_confirmation"] == facts["read_confirmation"] == "unknown"
 
 
 def test_progress_and_child_or_host_authorship_are_not_protected_dialogue(tmp_path):

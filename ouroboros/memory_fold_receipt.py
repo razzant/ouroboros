@@ -31,18 +31,42 @@ UNMARKED = ("written without a verified lead mark: the host could not verify tha
 
 
 def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
-    """A page's, part's or note's fact line when it carries no ``metadata.lead_rule`` (``chronicle_lead``), and a
-    telling's that can stand as its first sentence: one within a single conversation, and a helper's draft whatever
-    its scope (``memory_view_telling.kept_whole``: mine across conversations has no shorter form). Else none."""
+    """The fact line of a record that can stand as its first sentence (a telling, page, part, note or account) and
+    carries no ``metadata.lead_rule`` (``chronicle_lead``). Else none."""
     meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-    if "lead_rule" in meta:
-        return []
-    if record.get("kind") == "telling":
-        from ouroboros.memory_view_telling import scope_of
+    can = record.get("kind") in ("telling", "page", "part", "note", "account")
+    return [UNMARKED] if can and "lead_rule" not in meta else []
 
-        helper = (record.get("author") or {}).get("kind") == "helper"
-        return [UNMARKED] if helper or scope_of(record) == "conversation" else []
-    return [UNMARKED] if record.get("kind") in ("page", "part", "note") else []
+
+def owner_lines(standing: Iterable[Any], record: Mapping[str, Any]) -> List[str]:
+    """What ``record`` made of my human's messages, by its own fact (``memory_coverage.owner_words``), then those its
+    write left ``standing``, newest first, each by address, size and opening, in a quarter of the tool's answer."""
+    from ouroboros.chat_chain import format_address
+    from ouroboros.dialogue_provenance import render_row_text
+    from ouroboros.tool_capabilities import tool_result_limit
+
+    fact = (record.get("metadata") or {}).get("told") or {}
+    rows, ignored = {entry[0]["row_sha256"]: entry for _room, entry in standing}, fact.get("ignored", {})
+    where = "; ".join(f"room {room}: {span['count']}" + f", {span['from']} to {span['to']}" * (not rows)
+                      for room, span in fact.get("open", {}).items())
+    lines = [line for line, said in (
+        (f"my human's messages: {fact.get('quoted', 0)} quoted whole, {len(fact.get('named', ()))} named as told"
+         + f"; open in their own words, the ordinary outcome: {where}" * bool(where), fact.keys() & {"quoted", "named", "open"}),
+        (f"rows of people not confirmed as my human, taken as any row is: {fact.get('others')}", "others" in fact),
+        ("the list of my human's accounts could not be read: every person's messenger row stays open", "unsure" in fact),
+        *((f"names that closed nothing ({len(names)}), {why}: " + ", ".join(names[:5]) + ", …" * (len(names) > 5), names)
+          for why in dict.fromkeys(ignored.values()) for names in [[name for name, said in ignored.items() if said == why]]),
+        ("messages whose last quote in view held only a part: " + ", ".join(fact.get("partial", ())), "partial" in fact)) if said]
+    shown, space = 0, tool_result_limit("chronicle_write") // 4
+    for shown, (address, row, _pos) in enumerate(sorted(rows.values(), key=lambda entry: -entry[2]), 1):
+        text = render_row_text(row).strip()
+        lines.append(f"- {format_address(address)} ({len(text)} chars): {text.partition(chr(10))[0][:120]}")
+        space -= len(lines[-1])
+        if space < 0:
+            break
+    later = ("to tell one later, wherever it stands: chronicle_write(kind='telling', text=…, told=['row:…']), without over"
+             if record["author"]["kind"] == "mind" else "the integrating mind tells these; a helper's draft names none")
+    return [*lines, *[f"- and {len(rows) - shown} older"] * (len(rows) > shown), *[later] * bool(rows)]
 
 
 def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]],
@@ -148,7 +172,7 @@ def part_lines(store: Any, record: Mapping[str, Any], action: str = "this part f
             + "; their lead sentences alone: " + (
                 f"{sum(lead or 0 for lead in leads):,} tokens" + (f", {unread} size not read" if unread else "")
                 + f"; {sum(lead is None for lead in leads)} of {len(leads)}{' read' * bool(unread)} carry no lead mark"
-                if leads else "size not read")]
+                if leads else "size not read"), *owner_lines((), record)]
 
 
 OFFERED = ("This offer takes nothing until the integrating mind accepts it: it seals no row and holds no record, and my "
@@ -203,10 +227,7 @@ def telling_lines(record: Mapping[str, Any]) -> List[str]:
     lines += _left_lines(over.get("left") or {})
     if facts:
         waiting = facts.get("last_human") or ()
-        lines.append(f"my human's rows among the rows taken: {facts.get('human_rows', 0)}, {facts.get('human_rows_quoted', 0)} "
-                     f"quoted here; human quotes kept on the records taken: {facts.get('record_human_quotes', 0)}, "
-                     f"{facts.get('record_human_quotes_carried', 0)} carried here; marks whose target is under it: "
-                     f"{facts.get('marks', 0)} (they stay in view)"
+        lines.append(f"marks whose target is under it: {facts.get('marks', 0)} (they stay in view)"
                      + (f"; rooms whose last taken row is my human's with no reply of mine after it: {', '.join(waiting)}"
                         if waiting else ""))
         unsized = facts.get("unsized", 0)
@@ -249,7 +270,7 @@ def selection_lines(store: Any, selection: Mapping[str, Any], back: Mapping[str,
         return [head]
     record = store.interpret([store.get(account)], sources=False)[0]
     read = _read(store, [(str(src["id"]), src.get("revision")) for src in record.get("sources") or ()])
-    return [head, _own_size(record, "source", read)]
+    return [head, _own_size(record, "source", read), *owner_lines((), selection)]
 
 
 def selection_receipt(store: Any, selection: Mapping[str, Any],

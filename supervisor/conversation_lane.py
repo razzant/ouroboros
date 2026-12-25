@@ -638,22 +638,36 @@ def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any], *, placemen
 
 def resumes_on_lane(task: Any) -> bool:
     """A queued row this lane carries again: an owner or agent-note room turn, returned by a stop door, a Resume
-    or its own sleep (owner choice of 9 November 2026: the conversation path survives every permitted return).
+    or its own sleep (owner choice of 9 November 2026: the conversation path survives every permitted return), or a
+    correspondent's turn a stop door returned (``presence_carrier.adopt_saved_records`` stamps this lane on it).
 
     The facts the host stamped, as ``conversation_lease.owner_conversation_key`` reads them for Main: the direct
     origin with the owner door's ingress or the host's admission author (neither a wake nor an auto-resume),
-    this lane as its recorded carrier, any executor but a live call's. A Presence turn, a turn the mind sent to the
-    pool (``detached_at``) and pooled work keep their project slot."""
+    this lane as its recorded carrier, any executor but a live call's. A Presence turn moved to a Project, a turn the
+    mind sent to the pool (``detached_at``) and pooled work keep their project slot."""
     from ouroboros.dialogue_provenance import admission_note, is_presence_task, run_origin
+    from ouroboros.presence_carrier import text_turn
     from ouroboros.task_carrier import EXECUTOR_INLINE_CALL, carrier_executor, execution_kind, execution_owner
 
     if not isinstance(task, dict):
         return False
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-    return bool(execution_kind(task) == "direct" and execution_owner(task).get("lane") == LANE_CONVERSATION
+    presence = is_presence_task(task)
+    return bool(execution_kind(task) == ("presence" if presence else "direct")
+                and execution_owner(task).get("lane") == LANE_CONVERSATION
                 and carrier_executor(task) != EXECUTOR_INLINE_CALL
-                and (run_origin(task)["owner_ingress"] or admission_note(task))
-                and not is_presence_task(task) and not (task.get("detached_at") or metadata.get("detached_at")))
+                and (text_turn(metadata) if presence else run_origin(task)["owner_ingress"] or admission_note(task))
+                and not (task.get("detached_at") or metadata.get("detached_at")))
+
+
+def saved_opening(task: Any) -> bool:
+    """My human's words a closed update or Restart door saved, their first step still owed: that turn reads the next
+    words of its chat too, as an admitted one awaiting its carrier does (one author per conversation). A deferred card
+    answer is its own (``update_quiz_turn``): a body that cannot read its interval keeps it held."""
+    from ouroboros.answer_facts import WAITING_ANSWER_SEQ
+
+    return (isinstance(task, dict) and bool(task.get(PREPARE_KEY)) and not task.get("admission_author")
+            and WAITING_ANSWER_SEQ not in (task.get("metadata") or {}) and resumes_on_lane(task))
 
 
 def saved_carrier(task: Dict[str, Any], drive_root: Any) -> Dict[str, Any]:
@@ -725,6 +739,7 @@ def hand_to_carrier(meta: Dict[str, Any], slot: Any) -> bool:
     it. A put that raises leaves the row awaiting the next ready carrier.
     """
     from supervisor import queue
+    from supervisor.restart_returns import note_update_carrier
 
     task = meta["task"]
     if _placement_waiting(meta):
@@ -750,6 +765,7 @@ def hand_to_carrier(meta: Dict[str, Any], slot: Any) -> bool:
         return False
     slot.busy_task_id = str(task["id"])
     meta["worker_id"] = slot.wid
+    note_update_carrier(meta, slot)
     meta["dispatched_at"] = time.time()
     queue.persist_queue_snapshot(reason="conversation_turn_dispatched")
     return True

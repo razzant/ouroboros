@@ -53,15 +53,20 @@ test('the rows\' answers say both kinds by their own names, and the owner\'s mov
     assert.equal(installedAnswer({ installed: null }), null);
     assert.deepEqual(installedAnswer({ installed: 9, needs: 2 }), { text: '9 installed · 2 need you', owner: true });
     assert.deepEqual(installedAnswer({ installed: 4, needs: 0 }), { text: '4 installed', owner: false });
-    const servers = [{ enabled: true, tool_count: 3 }, { enabled: true, tool_count: 0, sign_in: { state: 'needed' } }, { enabled: false }];
+    const servers = [{ enabled: true, tool_count: 3 }, { enabled: true, tool_count: 0, sign_in: { state: 'sign_in_required' } }, { enabled: false }];
     assert.deepEqual(mcpServersAnswer({ enabled: true, servers }), { text: '2 of 3 on · 1 needs sign-in', owner: true });
     servers.push({ enabled: true, tool_count: 0 }, { enabled: true, tool_count: 0, code: 'MCP_CONFIG_ERROR' },
         { enabled: true, tool_count: 0, code: 'MCP_ID_AMBIGUOUS', configured_count: 2 });
     const tools = { enabled: true, servers };
-    assert.deepEqual(mcpServersAnswer(tools), { text: '3 of 7 on · 1 needs sign-in', owner: true });
-    assert.deepEqual(homeAnswers({ tools })['page:skills'], { text: '3 of 7 MCP servers on', owner: true });
+    assert.deepEqual(mcpServersAnswer(tools), { text: '3 of 7 on · 1 needs sign-in · 2 failing', owner: true });
+    assert.deepEqual(homeAnswers({ tools })['page:skills'], { text: '3 of 7 MCP servers on · 2 failing', owner: true });
     assert.deepEqual(mcpServersAnswer({ enabled: false, servers }), { text: 'Off', owner: false });
     assert.deepEqual(mcpServersAnswer(null), { text: 'Not checked', owner: false });
+    // A failed listing and a call that got no answer are facts beside the count; signing out on purpose is no need.
+    const trouble = { enabled: true, servers: [{ enabled: true, tool_count: 0, last_error: 'HTTP 502' },
+        { enabled: true, tool_count: 2, latest_call: { ok: false, code: 'MCP_TIMEOUT', at: '2026-12-20T10:00:00Z' } },
+        { enabled: true, tool_count: 1, sign_in: { state: 'sign_in_required', reason: 'signed_out' } }] };
+    assert.deepEqual(mcpServersAnswer(trouble), { text: '3 of 3 on · 1 failing · 1 not answering', owner: false });
 });
 
 // Real page-navigation and section owners; only the DOM, geometry and page data are fixtures. Browser tests
@@ -287,7 +292,7 @@ test('a remembered landing and an explicit page request have separate meanings',
 
 test('a failed passive MCP read clears the Extensions count and dot; only the newest request paints', async t => {
     const w = sectionWorld(t, { wide: true });
-    const needed = { enabled: true, servers: [{ id: 'docs', enabled: true, tool_count: 0, sign_in: { state: 'needed' } }] };
+    const needed = { enabled: true, servers: [{ id: 'docs', enabled: true, tool_count: 0, sign_in: { state: 'sign_in_required' } }] };
     const reply = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
     w.env.routes.set('/api/mcp/status', () => reply(needed));
     await w.section.open('', { map: true }); await settle();
@@ -317,6 +322,50 @@ test('a failed passive MCP read clears the Extensions count and dot; only the ne
     await oldFailure;
     assert.deepEqual(view(), ['1 of 1 on · 1 needs sign-in', 'owner', false]);
     assert.deepEqual(w.env.calls.slice(before), Array(4).fill('/api/mcp/status'));
+    assert.deepEqual(w.posts, []);
+});
+
+test('a room\'s button opens one MCP server\'s page from Main with its first step; Back returns to the press, and the opening posts nothing', async t => {
+    const w = sectionWorld(t, { realTools: true });
+    const reply = (body) => ({ ok: true, status: 200, json: async () => body });
+    w.env.routes.set('/api/settings', () => reply({ MCP_ENABLED: true,
+        MCP_SERVERS: [{ id: 'notes', name: 'Notes', enabled: true, transport: 'streamable_http', url: 'https://mcp.example.test/notes' }] }));
+    w.env.routes.set('/api/mcp/status', () => reply({ enabled: true, sdk_available: true, servers: [{ id: 'notes', enabled: true,
+        tool_count: 0, sign_in_supported: true, sign_in: { state: 'sign_in_required', reason: 'expired' } }] }));
+    const opener = w.env.document.createElement('a');  // the room's button (chat_media.js)
+    w.env.document.body.appendChild(opener);
+    opener.focus();
+    assert.equal(w.state.activePage, 'chat');
+    assert.equal(await w.section.open('tools/notes', { opener }), true);  // what skills.js does with `ouro:open-skills`
+    await settle();
+    assert.equal(w.state.activePage, 'skills');
+    const card = w.section.page.querySelector('[data-mcp-card]');
+    assert.equal(card?.dataset.entryId, 'notes');
+    assert.equal(card.querySelectorAll('[data-mcp-sign-in-action]').find((node) => node.dataset.mcpSignInAction === 'begin')?.textContent, 'Sign in');
+    assert.equal(w.back().getAttribute('aria-label'), 'Back to Main');
+    assert.deepEqual(w.posts, []);
+    assert.deepEqual(w.env.calls.filter((url) => ['/api/mcp/sign-in', '/api/mcp/refresh', '/api/mcp/test'].includes(url)), []);
+    await w.close('button');
+    assert.equal(w.state.activePage, 'chat');
+    assert.equal(w.env.document.activeElement, opener, 'Back returns to the press');
+    // A previous answer still says Sign in. Neither it nor a flight that began before the press may offer that step.
+    const requests = [];
+    w.env.routes.set('/api/mcp/status', (_url, init) => new Promise(resolve => requests.push({ resolve, signal: init.signal })));
+    const old = refreshStatus();
+    await w.section.open('tools/notes', { opener });
+    await settle();
+    assert.equal(requests.length, 2);
+    const visible = () => w.section.page.querySelector('[data-mcp-card]')?.querySelectorAll('[data-mcp-sign-in-action]')
+        .some(button => !button.hidden && !button.closest('[data-mcp-sign-in]')?.hidden);
+    assert.equal(visible(), false);
+    requests[0].resolve(reply({ enabled: true, servers: [] }));
+    await old; await settle();
+    assert.equal(visible(), false);
+    requests[1].resolve(reply({ enabled: true, sdk_available: true, servers: [{ id: 'notes', enabled: true,
+        tool_count: 3, sign_in_supported: true, sign_in: { state: 'signed_in' } }] }));
+    await settle();
+    assert.equal(visible(), true);
+    assert.equal(w.section.page.querySelector('[data-mcp-card]').querySelector('[data-mcp-sign-in-action]').textContent, 'Sign in again');
     assert.deepEqual(w.posts, []);
 });
 
@@ -375,6 +424,123 @@ test('passive MCP mounts and reconnects share a fresh status request, never a pr
     await settle();
     assert.equal(answer(), '1 of 1 on');
     assert.deepEqual(w.posts, []);
+});
+
+test('the MCP card reached from Main keeps its visit across a socket reopen and a hidden provider reply, then forgets it on Back', async t => {
+    const w = sectionWorld(t, { realTools: true }), { document, routes, window } = w.env;
+    const reply = body => ({ ok: true, status: 200, json: async () => body });
+    const url = 'https://provider.example.test/authorize', redirect_uri = 'https://ouroboros.example.test/return';
+    const sent = [], opened = [];
+    window.open = address => opened.push(address);
+    let begun = false, reads = 0, finishBegin;
+    routes.set('/api/settings', () => reply({ MCP_ENABLED: true, _meta: { tokens: { MCP_SERVERS: 'fixture@1' } },
+        MCP_SERVERS: [{ id: 'fixture', name: 'Fixture', enabled: true, url: 'https://example.test/mcp' }] }));
+    routes.set('/api/mcp/status', () => {
+        reads++;
+        return reply({ enabled: true, sdk_available: true, server_list_token: 'fixture@1', servers: [{ id: 'fixture', enabled: true,
+            sign_in_supported: true, tool_count: 0, sign_in: { state: 'sign_in_required', pending: begun } }] });
+    });
+    routes.set('/api/mcp/refresh', () => { sent.push('refresh'); return reply({ ok: true, complete: true, published: true, tool_count: 0 }); });
+    routes.set('/api/mcp/sign-in', () => {
+        sent.push('sign-in');
+        return sent.length === 2 ? reply({ ok: false, reason: 'no_self_registration', redirect_uri })
+            : new Promise(resolve => { finishBegin = () => { begun = true; resolve(reply({ ok: true, url })); }; });
+    });
+    await w.section.open('tools/fixture');
+    await settle();
+    const find = selector => w.section.page.querySelector(selector);
+    const slot = () => find('[data-mcp-sign-in]');
+    const begin = () => slot().fire('click', { target: slot().querySelector('[data-mcp-sign-in-action="begin"]') });
+    const listed = () => find('[data-mcp-refresh-result]').textContent;
+    const signIn = () => find('[data-mcp-sign-in-result="begin"]').textContent;
+    const register = () => find('[data-mcp-sign-in-register]');
+    await find('[data-mcp-refresh]').fire('click');
+    await begin(); await settle();
+    const before = reads;
+    w.socketOpen(true);
+    await settle();
+    assert.ok(reads > before, 'the reconnect still reads');
+    assert.equal(listed(), 'Listed again. 0 tools discovered. No tool was called.');
+    assert.match(signIn(), /^Register an app with this provider/);
+    assert.equal(register().querySelector('code').textContent, redirect_uri);
+
+    await begin(); await settle();
+    assert.ok(finishBegin, 'the second Begin is waiting for its provider reply');
+    document.hidden = true;
+    document.dispatchEvent({ type: 'visibilitychange' });
+    finishBegin(); await settle();
+    assert.deepEqual(opened, [], 'no provider is opened over a hidden tab');
+    document.hidden = false;
+    document.dispatchEvent({ type: 'visibilitychange' });
+    await settle();
+    assert.match(signIn(), /^Finish signing in with the provider/);
+    assert.equal(slot().querySelector('[data-mcp-sign-in-link]').getAttribute('href'), url);
+    assert.match(listed(), /^Listed again/);
+
+    await w.close('button');
+    assert.equal(w.state.activePage, 'chat');
+    await w.section.open('tools/fixture'); await settle();
+    assert.deepEqual([signIn(), listed()], ['', '']);
+    assert.deepEqual(sent, ['refresh', 'sign-in', 'sign-in'], 'the three gestures are the only POSTs');
+});
+
+test('an MCP sign-in answered after Back opens no provider; its card opened again has the link to that same sign-in', async t => {
+    const w = sectionWorld(t, { realTools: true }), { routes, window } = w.env;
+    const reply = body => ({ ok: true, status: 200, json: async () => body });
+    const url = 'https://provider.example.test/authorize', sent = [], opened = [];
+    window.open = address => opened.push(address);
+    let begun = false, finishBegin;
+    routes.set('/api/settings', () => reply({ MCP_ENABLED: true, _meta: { tokens: { MCP_SERVERS: 'fixture@1' } },
+        MCP_SERVERS: [{ id: 'fixture', name: 'Fixture', enabled: true, url: 'https://example.test/mcp' }] }));
+    routes.set('/api/mcp/status', () => reply({ enabled: true, sdk_available: true, server_list_token: 'fixture@1', servers: [{ id: 'fixture',
+        enabled: true, sign_in_supported: true, tool_count: 0, sign_in: { state: 'sign_in_required', pending: begun } }] }));
+    routes.set('/api/mcp/sign-in', () => {
+        sent.push('sign-in');
+        return new Promise(resolve => { finishBegin = () => { begun = true; resolve(reply({ ok: true, url })); }; });
+    });
+    const find = selector => w.section.page.querySelector(selector);
+    const press = target => find('[data-mcp-sign-in]').fire('click', { target, preventDefault() {} });
+    await w.section.open('tools/fixture');
+    await settle();
+    await press(find('[data-mcp-sign-in-action="begin"]'));
+    await settle();
+    await w.close('button');
+    assert.equal(w.state.activePage, 'chat');
+    finishBegin();
+    await settle();
+    assert.deepEqual(opened, [], 'nothing opens over the room the owner went back to');
+
+    await w.section.open('tools/fixture');
+    await settle();
+    const link = find('[data-mcp-sign-in-link]');
+    assert.deepEqual([link.getAttribute('href'), link.hidden, find('[data-mcp-sign-in-result="begin"]').textContent], [url, false, '']);
+    await press(link);
+    await settle();
+    assert.deepEqual([opened, sent], [[url], ['sign-in']]);
+});
+
+test('the MCP list clears its own Contacting line after visiting a server, including when Begin answers later', async t => {
+    const w = sectionWorld(t, { realTools: true });
+    const reply = body => ({ ok: true, status: 200, json: async () => body });
+    const fixture = { id: 'fixture', enabled: true, url: 'https://example.test/mcp' };
+    w.env.routes.set('/api/settings', () => reply({ MCP_ENABLED: true, MCP_SERVERS: [fixture] }));
+    w.env.routes.set('/api/mcp/status', () => reply({ enabled: true, sdk_available: true, servers: [{ ...fixture, tool_count: 0,
+        sign_in_supported: true, sign_in: { state: 'sign_in_required' } }] }));
+    let finish, posts = 0;
+    w.env.routes.set('/api/mcp/sign-in', () => { posts++; return new Promise(resolve => { finish = resolve; }); });
+    await w.section.open('tools'); await settle();
+    const list = () => w.section.page.querySelector('[data-tools-add]').closest('.settings-page-body');
+    const result = () => list().querySelector('[data-entry-result]').textContent;
+    await list().fire('click', { target: list().querySelector('[data-entry-sign-in]') });
+    await settle();
+    try {
+        assert.equal(result(), 'Contacting the provider...');
+        w.section.go('tools/fixture'); await settle();
+        await w.close('button');
+        assert.equal(result(), '');
+    } finally { finish?.(reply({ ok: false, reason: 'no_self_registration' })); await settle(); }
+    assert.equal(result(), '');
+    assert.equal(posts, 1);
 });
 
 for (const draft of [false, true]) for (const wide of [false, true]) {
@@ -675,3 +841,13 @@ for (const [leg, before, away, expected] of [
         } finally { say('en'); await flushMisses(); }
     });
 }
+
+test('a page named after its server says that name as written in the head; a page of the section’s own keeps its label', async t => {
+    const w = sectionWorld(t, { wide: true });
+    const lead = () => w.section.page.querySelector('[data-extensions-lead-name]');
+    await w.section.open('tools', { map: true }); await settle();
+    assert.deepEqual([lead().textContent, lead().hasAttribute('data-i18n-authored')], ['MCP servers', false]);
+    await w.section.open('tools/settings'); await settle();
+    w.contexts.get('tools/settings').setLiteralTitle('Settings');
+    assert.deepEqual([lead().textContent, lead().hasAttribute('data-i18n-authored')], ['Settings', true]);
+});

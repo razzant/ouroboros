@@ -5,6 +5,7 @@ re-exported here: one import surface for settings knowledge.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -12,14 +13,14 @@ import os
 import pathlib
 import re
 import sys
-import time
 from typing import Any, Callable, Mapping, Optional, Sequence  # noqa: F401
 
+from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 from ouroboros.context_mode_compat import (
     VALID_CONTEXT_MODES, normalize_and_persist_context_mode_compat, normalize_context_mode, owner_declared_low,
 )
 from ouroboros.platform_layer import pid_lock_acquire as _compat_pid_lock_acquire, pid_lock_release as _compat_pid_lock_release
-from ouroboros.provider_models import compute_direct_review_models_fallback, fallback_candidate_targets, local_only_review_route_env, migrate_model_value, resolve_model_target, review_model_uses_local as review_model_uses_local  # noqa: F401
+from ouroboros.provider_models import fallback_candidate_targets, local_only_review_route_env, migrate_model_value, resolve_model_target, review_model_uses_local as review_model_uses_local  # noqa: F401
 from ouroboros.secret_masking import strip_masked_secrets
 from ouroboros.runtime_mode_policy import runtime_mode_at_least
 from ouroboros.settings_launch_inputs import LAUNCH_LIST_KEYS, layered_list, list_layer_key
@@ -47,7 +48,7 @@ from ouroboros.settings_scales import (
     EFFORT_SCALE, EFFORT_RANGE_KEYS, EFFORT_FORMAT_KEY, normalize_effort_document, OPTIONAL_BOUND_LEGACY, UNLIMITED,  # noqa: F401
     PROMPT_CACHE_TTL_SCALE, defaults_for_settings_document, optional_bound_value, OPTIONAL_VALUE_KEYS, document_optional_value, unchosen_saved_document,  # noqa: F401
     REVIEW_POOL_DEFAULT_EFFORT,  # noqa: F401
-    VALID_RUNTIME_MODES, VALID_SUBAGENTS_MODES, normalize_subagents_mode,  # noqa: F401
+    VALID_RUNTIME_MODES, VALID_SUBAGENTS_MODES, mode_word, normalize_subagents_mode, normalize_task_review_mode,  # noqa: F401
     VALID_SAFETY_MODES,  # noqa: F401
     _RUNTIME_MODE_RANK,  # noqa: F401
     _SAFETY_MODE_RANK,  # noqa: F401
@@ -110,7 +111,7 @@ from ouroboros.runtime_limits import (
     WAKE_DEFAULT_SEC,  # noqa: F401
     _bounded_positive_int_setting,  # noqa: F401
     _clamped_number_setting,  # noqa: F401
-    get_bg_wakeup_max_sec, get_bg_wakeup_min_sec,  # noqa: F401
+    WAKE_RETRY_MAX_SEC, get_bg_wakeup_max_sec, get_bg_wakeup_min_sec,  # noqa: F401
     get_claudexor_harness_install_timeout_sec,  # noqa: F401
     get_claudexor_quota_refresh_timeout_sec,  # noqa: F401
     get_consciousness_autonomy,  # noqa: F401
@@ -375,12 +376,11 @@ def get_deliverables_root() -> str:
 
 def get_task_review_mode() -> str:
     default_val = str(SETTINGS_DEFAULTS["OUROBOROS_TASK_REVIEW_MODE"])
-    raw = (runtime_setting("OUROBOROS_TASK_REVIEW_MODE", default_val) or default_val).strip().lower()
-    return raw if raw in {"off", "auto", "required"} else default_val
+    return normalize_task_review_mode(runtime_setting("OUROBOROS_TASK_REVIEW_MODE", "")) or default_val
 
 
 FLAG_SETTING_KEYS = ("OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS", "OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS",
-                     "OUROBOROS_STARTER_SKILLS_TURN_ON")  # read by ``_settings_flag_enabled``
+                     "OUROBOROS_STARTER_SKILLS_TURN_ON", "OUROBOROS_CLAUDE_MODEL_SOURCE")  # on/off, spelled as ``flag_value`` reads
 
 
 def flag_value(raw: Any) -> bool:
@@ -507,7 +507,7 @@ def _guard_context_mode_lowering(settings: dict, *, allow_context_lowering: bool
 def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str] = (),
         allow_context_lowering: bool = False, allow_safety_lowering: bool = False,
         judge: Optional[Callable[[dict], None]] = None, unset: Sequence[str] = (),
-        drive_root: Any = None, whole_document: bool = False) -> dict:
+        drive_root: Any = None, whole_document: bool = False, explicit_role_options: Optional[Mapping[str, str]] = None) -> dict:
     """Normalize settings writes under existing ratchets. Only the actual writer names authored_keys; a defaults
     merge preserves absent disk-owned intent, forwarded environment choices (an absent ``SAVED_CHOICE_SETTINGS``
     key stays absent) and install-time provenance. An unreadable pre-image refuses, as does deployment policy,
@@ -532,7 +532,8 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
         nonlocal tier_chosen
         prepared, tier_chosen = _prepare_settings_document(
             document, stored, authored_keys=authored_keys, unset=unset,
-            allow_context_lowering=allow_context_lowering, allow_safety_lowering=allow_safety_lowering)
+            allow_context_lowering=allow_context_lowering, allow_safety_lowering=allow_safety_lowering,
+            explicit_role_options=explicit_role_options)
         from ouroboros.settings_launch_inputs import without_unset
 
         return without_unset(prepared, unset) if unset else prepared
@@ -555,7 +556,7 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
 
 def _prepare_settings_document(settings: dict, stored: dict | None, *, authored_keys: Sequence[str],
                                unset: Sequence[str], allow_context_lowering: bool,
-                               allow_safety_lowering: bool) -> tuple[dict, bool]:
+                               allow_safety_lowering: bool, explicit_role_options: Optional[Mapping[str, str]]) -> tuple[dict, bool]:
     """Apply compatibility and the existing ratchets before the deciding read of the saved document."""
     authored = set(authored_keys or ())
     unauthored = unauthored_saved_choices(settings, stored, authored)
@@ -631,8 +632,8 @@ def _prepare_settings_document(settings: dict, stored: dict | None, *, authored_
     _guard_context_mode_lowering(prepared, allow_context_lowering=allow_context_lowering)
     _guard_safety_mode_lowering(prepared, allow_safety_lowering=allow_safety_lowering)
     from ouroboros import remote_recipients  # what goes to a server engine needs the owner's answer on this write
-    remote_recipients.judge_settings_write(stored if isinstance(stored, dict) else None, prepared, unset=unset, authority=(
-        allow_safety_lowering or runtime_mode_at_least(get_runtime_mode(), "cyber_pro")))  # the checker guard's own
+    remote_recipients.judge_settings_write(stored, prepared, unset=unset, explicit_options=explicit_role_options,
+        authority=allow_safety_lowering or runtime_mode_at_least(get_runtime_mode(), "cyber_pro"))  # the checker guard's own
     _guard_safety_configuration(prepared, stored=stored, owner_write=allow_safety_lowering, unset=unset)
     if runtime_mode_at_least(get_runtime_mode(), "cyber_pro") and prepared.get("OUROBOROS_CONTEXT_MODE") == "low":
         # Cyber may author Low. Keep that explicit choice distinct from retired auto-Low.
@@ -761,46 +762,32 @@ def _acquire_settings_lock(timeout: float = 2.0) -> Optional[int]:
     # "atomic" a claim the code does not keep. Only READS may proceed unlocked. Under the
     # integrity pin every read is verified and every writer refuses, so nothing is taken
     # (or created) beside a pinned file this process does not own.
-    if _settings_integrity.expected_settings_sha256():
-        return None
-    start = time.time()
     lock_path = _settings_lock_path()
-    while time.time() - start < timeout:
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            return fd
-        except FileExistsError:
-            try:
-                if time.time() - lock_path.stat().st_mtime > 10:
-                    lock_path.unlink()
-                    continue
-            except Exception:
-                pass
-            time.sleep(0.01)
-        except Exception:
-            break
+    if _settings_integrity.expected_settings_sha256() or not os.access(lock_path.parent, os.W_OK | os.X_OK):
+        return None  # nor in a folder that is missing or takes no new file: every try would be refused until the timeout
+    # A living holder keeps it however long it takes, a dead one frees it at once. ``stale_sec`` judges only an earlier
+    # version's lock, an empty file that names nobody: that version's own ten seconds.
+    with contextlib.suppress(OSError):  # the folder went away in between
+        return acquire_exclusive_file_lock(lock_path, timeout_sec=timeout, stale_sec=10.0, poll_sec=0.01, owner_aware_stale=True)
     return None
 
 
 def _release_settings_lock(fd: Optional[int]) -> None:
-    if fd is None:  # never acquired; a concurrent writer's lock must stay
-        return
-    try:
-        os.close(fd)
-    except Exception:
-        pass
-    try:
-        _settings_lock_path().unlink()
-    except Exception:
-        pass
+    release_exclusive_file_lock(_settings_lock_path(), fd)
 
 
 # Closed choices a read normalizes so all consumers see the enum: a text outside the set reads the key's default.
 _CLOSED_CHOICES = {
     "OUROBOROS_RUNTIME_MODE": normalize_runtime_mode, "OUROBOROS_UPDATE_CHANNEL": normalize_update_channel,
     "OUROBOROS_SUBAGENTS_MODE": normalize_subagents_mode, "OUROBOROS_CONTEXT_MODE": normalize_context_mode,
+    "OUROBOROS_TASK_REVIEW_MODE": normalize_task_review_mode,
 }
 _NO_VALUE = object()  # the fallback ``settings_of_document`` passes to tell a text read as written from a typo
+# Text settings whose blank is not the "no": it means Auto, the recommended list or what the launch environment says (the
+# switches among them that ship as "true" or "false" are known by that). Every other blank already is one: no model, no
+# password, no file. There a stored false stays nothing and never becomes a name.
+_BLANK_IS_NOT_NO = frozenset({"OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "GIGACHAT_PROFANITY_CHECK", "OUROBOROS_MAIN_WEB_SEARCH",
+                              "OUROBOROS_STARTER_SKILLS", "OUROBOROS_SKILL_SOURCES"})
 
 
 def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_bounds: bool = True):
@@ -808,7 +795,7 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
     closed choice that does not parse; an effort tier its range does not know) reads the key's own fallback, or
     ``fallback`` when given. An optional bound or cap reads a typo as its finite value by design, never refused."""
     default = SETTINGS_DEFAULTS.get(key)
-    if key == "OUROBOROS_MODEL_ROUTING":
+    if key in ("OUROBOROS_MODEL_ROUTING", "OUROBOROS_WEBSEARCH_APPROVAL"):
         return dict(value) if isinstance(value, dict) else default
     if key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         return normalize_model_role_options(key, value)[1]
@@ -816,9 +803,10 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if key in _CLOSED_CHOICES:
         choice = _CLOSED_CHOICES[key](value)
-        return choice if fallback is None or choice == str(value or "").strip().lower() else fallback
+        return choice if fallback is None or choice == mode_word(value) else fallback
     if key in OPTIONAL_VALUE_KEYS:  # a number, else "unlimited" or blank; a typo is finite
-        return document_optional_value(key, value)
+        value = document_optional_value(key, value)
+        return max(60, value) if clamp_wake_bounds and key == "OUROBOROS_BG_WAKEUP_MAX" and value != "" else value
     # Trim so whitespace-only config is not treated as a configured skills repo.
     if key == "OUROBOROS_SKILLS_REPO_PATH":
         return str(value or "").strip()
@@ -841,14 +829,18 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
             parsed = cast(value)
             if isinstance(parsed, float) and not math.isfinite(parsed):
                 return default if fallback is None else fallback
-            return max(60, parsed) if clamp_wake_bounds and key in {"OUROBOROS_BG_WAKEUP_MIN", "OUROBOROS_BG_WAKEUP_MAX"} else parsed
+            return max(60, parsed) if clamp_wake_bounds and key == "OUROBOROS_BG_WAKEUP_MIN" else parsed
         except (TypeError, ValueError, OverflowError):
             return default if fallback is None else fallback
     if fallback is not None and key in EFFORT_RANGE_KEYS and str(value or "").strip().lower() not in EFFORT_SCALE:
         return fallback  # its range reads an unknown tier as the default (``settings_scales.effort_range``)
-    if key == "OUROBOROS_STANDING_TOOLS" and isinstance(value, (list, tuple)):
-        return ", ".join(str(item or "").strip() for item in value if str(item or "").strip())
-    return str(value or "")
+    if value is None or not value and default not in ("true", "false") and key not in _BLANK_IS_NOT_NO:
+        return ""
+    if key in ("OUROBOROS_STANDING_TOOLS", "OUROBOROS_MODEL_FALLBACKS") and isinstance(value, (list, tuple)):  # comma lists
+        return ", ".join(text for item in value if (text := str(item or "").strip()))
+    if isinstance(value, (bool, list, tuple, dict)):  # as the JSON text its reader takes
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return str(value)
 
 
 def coerce_settings_raw(raw: Any, *, clamp_wake_bounds: bool = True) -> dict:
@@ -904,8 +896,8 @@ def normalize_settings_raw(raw: dict) -> dict:
     them, and the purge runs BEFORE the slot rename so a retired spelling is never promoted into a
     live key. Unknown keys pass through untouched — ``settings.json`` is the owner's document.
 
-    Pure — it reads no file, persists no document, and consults no environment, so a reader
-    can apply it and a read stays a read. It is the seam BECAUSE it was previously inline in
+    Pure — it reads no file, persists no document, and consults no environment but GigaChat's launch token (access, no
+    setting), so a reader can apply it and a read stays a read. It is the seam BECAUSE it was previously inline in
     ``load_settings``: the owner endpoints' reader merged defaults over the raw document
     instead, and then wrote that document back, turning a wrong read into a lost setting.
     The ONE disclosed effect is the retirement notice below: dropping a key the owner
@@ -1190,7 +1182,7 @@ def save_settings(
         from ouroboros.utils import write_text_atomic
         with _settings_integrity.settings_publication_boundary(DATA_DIR):
             try:
-                write_text_atomic(SETTINGS_PATH, serialize_settings(settings))
+                write_text_atomic(SETTINGS_PATH, serialize_settings(settings), fsync=True)  # a power loss must not empty it
             except OSError:  # a filesystem that cannot rename a sibling: write in place, same bytes
                 SETTINGS_PATH.write_bytes(serialize_settings(settings).encode("utf-8"))
     finally:
@@ -1210,6 +1202,8 @@ def get_mcp_tool_timeout_sec() -> int:
 
 def setting_env_text(key: str, value) -> Optional[str]:
     """How ``apply_settings_to_env`` writes one settings value into an environment; ``None`` removes the key."""
+    if isinstance(value, (bool, list, dict)) or value == 0 and isinstance(SETTINGS_DEFAULTS.get(key), str):
+        value = _coerce_setting_value(key, value)  # a save projects what it was sent: as the next read of the document types it
     if value == "" and (key in EXPLICIT_BLANK_KEYS or key in {"OUROBOROS_RETURN_REASONING", "OUROBOROS_MODEL_FALLBACKS"}):
         return ""  # an effective blank that means something stays present
     if value is None or value == "":
@@ -1247,6 +1241,10 @@ def apply_settings_to_env(settings: dict, *, environ=None, keys=None) -> None:
         # The note must see this tree's own injected default: labelled here, it drops with the mirror at a Reset;
         # unlabelled it would ride the drop as if the operator had supplied it.
         _settings_integrity.note_proposal_projection(environ, before, settings, keys=selected)
+    if environ is os.environ:
+        from ouroboros.redaction import saved_key_values
+
+        saved_key_values()  # this process's logs hide what it runs on from here
 
 
 # PID lock: platform_layer uses OS-released locks on Unix and Windows.

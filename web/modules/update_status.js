@@ -15,7 +15,7 @@
 import { apiClient, updateStrategyForPlan } from './api_client.js';
 import { SHELL_ICONS, fluentIcon } from './page_icons.js';
 import { errorWords } from './ui_primitives.js';
-import { fmt } from './i18n.js';
+import { fmt, tx as hostSentence, withPassiveLookups } from './i18n.js';
 import { durationLabel, formatBytes } from './storage_format.js';
 import { createUpdateAnnouncement, sayUnsavedCheck } from './update_announcement.js';
 
@@ -114,13 +114,12 @@ export function updatePillDetail(status = {}) {
     const currentSha = String(status.current_short_sha || status.current_sha || '').slice(0, 8);
     const latestSha = String(status.latest_short_sha || status.latest_sha || '').slice(0, 8);
     if (currentVersion && latestVersion && currentVersion === latestVersion) {
-        return currentSha && latestSha
-            ? `Update ${currentSha} → ${latestSha}`
-            : `Update available${latestSha ? ` · ${latestSha}` : ''}`;
+        return currentSha && latestSha ? fmt('Update {from} → {to}', { from: currentSha, to: latestSha })
+            : latestSha ? fmt('Update available · {commit}', { commit: latestSha }) : hostSentence('Update available');
     }
     const current = currentVersion || currentSha;
     const latest = latestVersion || latestSha;
-    return current && latest ? `Update ${current} → ${latest}` : 'Update available';
+    return current && latest ? fmt('Update {from} → {to}', { from: current, to: latest }) : hostSentence('Update available');
 }
 
 /** What an available update brings, in owner words (DESIGN principle 7): its versions, else its count of new changes;
@@ -165,18 +164,18 @@ const overrunWords = (overruns) => (overruns && typeof overruns === 'object' ? O
     .map(([duty, count]) => `${duty.replace(/[-_]/g, ' ')} ×${count}`).join(', ') || 'none' : '');
 
 function firstCallWords(direct) {
-    const task = direct?.task_id ? [`task ${direct.task_id}`] : [];
-    if (direct?.dispatch === 'response_only') return ['Response confirmed, send time unknown', ...task].join(' · ');
+    const task = direct?.task_id ? [fmt('task {id}', { id: direct.task_id })] : [];
+    if (direct?.dispatch === 'response_only') return [hostSentence('Response confirmed, send time unknown'), ...task].join(' · ');
     const seconds = direct?.seconds;
     const handler = Number.isFinite(seconds) && seconds >= 0 ? durationLabel(seconds) : '';
     if (!handler) return '';
     const wait = direct.owner_wait_sec;
     const owner = !direct.resumed && Number.isFinite(wait) && wait >= seconds ? durationLabel(wait) : '';
-    const from = !('owner_wait_sec' in direct) ? [] : [owner ? `${owner} from acceptance`
-        : direct.resumed ? 'resumed turn, wait from acceptance not measured' : 'wait from acceptance unknown'];
-    return [...from, `handler ${handler}`,
-        ...(direct.dispatch === 'unobserved_call_start' ? ["send not observed, timed to the call's start"] : []),
-        ...(direct.dispatch === 'engine_dispatch_observed' ? ['to observed engine dispatch start'] : []), ...task].join(' · ');
+    const from = !('owner_wait_sec' in direct) ? [] : [owner ? fmt('{wait} from acceptance', { wait: owner })
+        : hostSentence(direct.resumed ? 'resumed turn, wait from acceptance not measured' : 'wait from acceptance unknown')];
+    return [...from, fmt('handler {time}', { time: handler }),
+        ...(direct.dispatch === 'unobserved_call_start' ? [hostSentence("send not observed, timed to the call's start")] : []),
+        ...(direct.dispatch === 'engine_dispatch_observed' ? [hostSentence('to observed engine dispatch start')] : []), ...task].join(' · ');
 }
 
 function utcOffset(date) {
@@ -192,16 +191,16 @@ function sampleRows(sample) {
     const percent = measured(sample.cpu_percent, (value) => `${value.toFixed(1)} %`);
     const interval = measured(sample.cpu_interval_seconds, durationLabel);
     return [
-        { label: 'Source', value: sample.source_sha || 'unknown source' },
+        { label: 'Source', value: sample.source_sha || 'unknown source', authored: Boolean(sample.source_sha) },
         // The local minute to read; the exact recorded stamp is the raw record's.
         { label: 'Observed', value: when ? `${when} ${utcOffset(new Date(sample.observed_at))}` : sample.observed_at || 'unknown time' },
         { label: `RSS${sample.rss_measure === 'peak' ? ' peak' : ''}`, value: measured(sample.rss_bytes, formatBytes) },
         { label: 'CPU time, process lifetime', value: measured(sample.cpu_seconds, durationLabel) },
         // One measured half of the share still says which half is missing.
         { label: 'CPU share, sample interval',
-            value: percent || interval ? `${percent || 'unobserved'} over ${interval || 'unobserved'}` : '' },
+            value: percent || interval ? fmt('{share} over {interval}', { share: percent || hostSentence('unobserved'), interval: interval || hostSentence('unobserved') }) : '' },
         { label: 'Duty overruns', value: overrunWords(sample.duty_overruns) },
-        { label: 'Direct message to first model call', value: firstCallWords(sample.direct_message_first_dispatch) },
+        { label: 'Direct message to first model call', value: firstCallWords(sample.direct_message_first_dispatch), said: true },
     ].filter((row) => row.value);
 }
 
@@ -267,12 +266,12 @@ export function progressVerdict(data, base) {
     if (progress.result === 'restart_required') {
         return { ...base, state: 'restart_required', tone: 'warn',
             headline: 'The update needs a restart that could not be requested automatically.',
-            hint: progress.error || 'Restart Ouroboros to finish.',
+            hint: progress.error || 'Restart Ouroboros to finish.', reported: Boolean(progress.error),
             action: { id: 'restart', label: 'Restart now' } };
     }
     if (progress.result === 'failed' && progress.restart_required) {
         return { ...base, state: 'restart_needed', tone: 'error',
-            headline: 'The update did not complete.', hint: progress.error || 'Restart Ouroboros before trying again.',
+            headline: 'The update did not complete.', hint: progress.error || 'Restart Ouroboros before trying again.', reported: Boolean(progress.error),
             action: { id: 'restart', label: 'Restart now' } };
     }
     return null; // Retained conclusions do not hide the next explicitly requested action.
@@ -370,51 +369,52 @@ const REFUSALS = {
     replace_not_applied: 'Git refused the first checkout step.',
 };
 
-function attemptText(progress, recovery = false) {
+// Its sentences share a line with the record's names, branches and errors: each is said here, and the line keeps the overlay out.
+function attemptText(progress, recovery = false, saidAbove = '') {
     const blockers = Array.isArray(progress.blockers) ? progress.blockers.map(String) : [];
     // Only the drain refusal names active writers, and it returns before any handoff or teardown.
     const busy = blockers.length > 0 && blockers.every((item) => item.startsWith('active:'));
     const parts = [];
     if (progress.outcome === 'not_applied') {
-        parts.push(busy ? `Work was still finishing: ${blockers.map((item) => item.slice('active:'.length)).join(', ')}.`
-            : REFUSALS[progress.reason] || progress.error);
+        parts.push(busy ? fmt('Work was still finishing: {work}.', { work: blockers.map((item) => item.slice('active:'.length)).join(', ') })
+            : REFUSALS[progress.reason] ? hostSentence(REFUSALS[progress.reason]) : progress.error);
         // Owner 4A: only when that attempt's own executor proved it reached no teardown.
         if (busy && progress.work_stop === 'none' && progress.concluded_by === 'executor') {
-            parts.push('This attempt stopped no running work.');
+            parts.push(hostSentence('This attempt stopped no running work.'));
         }
-        if (busy) parts.push('Try again when it finishes.');
+        if (busy) parts.push(hostSentence('Try again when it finishes.'));
     } else if (progress.outcome === 'unknown') {
-        parts.push(UNKNOWN_REASONS[progress.reason]
-            || 'No completion record arrived; the running version alone does not establish the outcome.');
+        parts.push(hostSentence(UNKNOWN_REASONS[progress.reason]
+            || 'No completion record arrived; the running version alone does not establish the outcome.'));
     } else if (progress.outcome === 'applied') {
-        parts.push('The restarted server confirmed this update.');
+        parts.push(hostSentence('The restarted server confirmed this update.'));
     } else if (!recovery) {
         parts.push(progress.error);
     }
-    if (progress.work_stop === 'invoked') parts.push('Running work may have been interrupted.');
-    if (progress.restart_required && progress.current_generation !== false) {
-        parts.push('Ouroboros needs a restart before updates can continue.');
-    }
-    if (progress.keep_branch) parts.push(`Your local commits are kept on branch ${progress.keep_branch}.`);
+    // A refused stop's own sentence, once shown, already says what became of the work and whether to restart.
+    const told = progress.reason === 'update_writer_fence_blocked' && progress.error && parts.includes(progress.error);
+    if (progress.work_stop === 'invoked' && !told) parts.push(hostSentence('Running work may have been interrupted.'));
+    if (progress.restart_required && progress.current_generation !== false && !told) parts.push(hostSentence('Ouroboros needs a restart before updates can continue.'));
+    if (progress.keep_branch) parts.push(fmt('Your local commits are kept on branch {branch}.', { branch: progress.keep_branch }));
     if (progress.stash_note && !recovery) parts.push(progress.stash_note);
-    return parts.filter(Boolean).join(' ');
+    return parts.filter((part) => part && part !== saidAbove).join(' ');
 }
 
 function attemptDetails(progress, outcome) {
     const rows = [];
-    const add = (label, value) => {
-        if (value) rows.push({ label, value: String(value) });
+    const add = (label, value, authored = false) => {  // `authored`: an id, a branch, an error, not a word of the page
+        if (value) rows.push({ label, value: String(value), ...(authored && { authored }) });
     };
-    add('Base', String(progress.base_sha || '').slice(0, 12));
-    add('Target', String(progress.target_sha || '').slice(0, 12));
+    add('Base', String(progress.base_sha || '').slice(0, 12), true);
+    add('Target', String(progress.target_sha || '').slice(0, 12), true);
     // The executor's stage in its own words (the progress label without its ellipsis); an unknown stage keeps its name.
     add('Stage', progress.stage ? (UPDATE_STAGE_LABELS[progress.stage] || progress.stage).replace(/…$/, '') : (outcome ? 'not started' : ''));
     add('Outcome', outcome);
     add('Reason', progress.reason);
-    add('Blocked by', (Array.isArray(progress.blockers) ? progress.blockers : []).join(', '));
-    add('Error', progress.error);
-    if (outcome === 'failed' && FAILED_REASONS[progress.reason]) add('Recovery note', progress.stash_note);
-    add('Saved local work', progress.keep_branch);
+    add('Blocked by', (Array.isArray(progress.blockers) ? progress.blockers : []).join(', '), true);
+    add('Error', progress.error, true);
+    if (outcome === 'failed' && FAILED_REASONS[progress.reason]) add('Recovery note', progress.stash_note, true);
+    add('Saved local work', progress.keep_branch, true);
     add('Concluded by', { executor: 'this update', boot: 'the restarted server' }[progress.concluded_by]);
     return rows;
 }
@@ -422,9 +422,9 @@ function attemptDetails(progress, outcome) {
 /**
  * One reading of the retained attempt for the pill and the panel: the stage while it runs, then the
  * server's conclusion or its named uncertainty. `tx` is the same status read's `update_tx`. `null` when
- * there is no attempt to show.
+ * there is no attempt to show. `saidAbove`: the panel's own hint, which this server's refusal may already be.
  */
-export function updateAttemptView(progress, tx = null, { showRecoveryInstruction = true, bootWaiting = '', checkoutUnverified = false } = {}) {
+export function updateAttemptView(progress, tx = null, { showRecoveryInstruction = true, saidAbove = '', bootWaiting = '', checkoutUnverified = false } = {}) {
     if (!progress || typeof progress !== 'object' || !progress.operation_id) return null;
     const key = attemptOutcome(progress);
     const base = {
@@ -435,8 +435,7 @@ export function updateAttemptView(progress, tx = null, { showRecoveryInstruction
         when: String(progress.outcome_at || progress.stage_started_at || progress.started_at || ''),
         details: attemptDetails(progress, key),
     };
-    const retention = progress.retention_unconfirmed
-        ? 'This observation could not be saved and may be unavailable after restart.' : '';
+    const retention = progress.retention_unconfirmed ? hostSentence('This observation could not be saved and may be unavailable after restart.') : '';
     const outcome = OUTCOMES[key];
     const bound = boundUpdateTx(progress, tx);
     const bootWait = checkoutUnverified ? null : assistedBootWait(bound, bootWaiting);
@@ -446,10 +445,10 @@ export function updateAttemptView(progress, tx = null, { showRecoveryInstruction
         const named = recovery && bound?.phase !== COMPLETION_RECORDED_PHASE ? recovery : outcome;
         // Exact diagnostics stay in Details, including an older note's retry wording. The current action is said once:
         // here, unless the panel gives it. A live assisted wait of this transaction takes the reopen retry's place.
-        const instruction = showRecoveryInstruction && unfinishedRecovery(progress, tx) ? (bootWait?.hint ?? RECOVERY_RETRY) : '';
+        const instruction = showRecoveryInstruction && unfinishedRecovery(progress, tx) ? hostSentence(bootWait?.hint ?? RECOVERY_RETRY) : '';
         return { ...base, terminal: true, tone: outcome.tone, pill: named.pill, headline: named.headline, says: 'outcome',
             restoreTarget: key === 'applied' ? String(progress.base_sha || '') : '',
-            text: [attemptText({ ...progress, outcome: key }, Boolean(recovery)), instruction, retention].filter(Boolean).join(' '),
+            text: [attemptText({ ...progress, outcome: key }, Boolean(recovery), saidAbove), instruction, retention].filter(Boolean).join(' '),
             ...(recovery && bootWait ? { bootWaiting } : {}) };
     }
     // Not concluded: this server's stage, a restart it needs, a reviewed resolution, or a later server's checks.
@@ -491,13 +490,13 @@ export function updateAttemptView(progress, tx = null, { showRecoveryInstruction
     const says = held || bootWait ? 'unresolved'
         : ready || restart ? 'restart' : assisted && !resolving && !checking && !waiting ? 'unresolved' : 'stage';
     return { ...base, terminal: false, tone: 'neutral', pill, headline,
-        text: [showRecoveryInstruction && bootWait?.hint, retention].filter(Boolean).join(' '), says,
+        text: [showRecoveryInstruction && bootWait && hostSentence(bootWait.hint), retention].filter(Boolean).join(' '), says,
         ...(waiting || bootWait ? { bootWaiting } : {}) };
 }
 
 /** A request that never reached Ouroboros in owner words (errorWords); the server's own words are kept as they are. */
 export const failureWords = (err) => (err instanceof TypeError && err.response === undefined
-    ? errorWords(err).text : String(err?.message || err));
+    ? hostSentence(errorWords(err).text) : String(err?.message || err));
 
 export function attemptTime(value) {
     const date = new Date(value);
@@ -554,9 +553,9 @@ export function dismissUpdateAttempt(id) {
  * placeholder — a request that never reached Ouroboros keeps its owner words, and a readable answer its own
  * warnings. Each surface keeps its own presentation of the reason; this is the interpretation alone. */
 export function checkFailureReason(answer, error = null) {
-    if (error?.unreadable) return 'the response to the update check could not be read';
+    if (error?.unreadable) return hostSentence('the response to the update check could not be read');
     if (error) return failureWords(error);
-    return (Array.isArray(answer?.warnings) ? answer.warnings : []).join(', ') || 'the check did not complete';
+    return (Array.isArray(answer?.warnings) ? answer.warnings : []).join(', ') || hostSentence('the check did not complete');
 }
 
 // `checked_at` is minted once per completed check (the update contract), so on one channel a strictly newer stamp
@@ -755,7 +754,7 @@ export function shareLocalRestart(verdict, phase) {
     const local = restartPhase(phase) && restartPhase(verdict?.state), wait = verdict?.state === 'restarting';
     globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:update-local-restart', { detail: local ? {
         pill: wait ? PILL_STAGES.restart_requested : 'Restart needed', says: wait ? 'stage' : 'restart', wait,
-        headline: verdict.headline, text: wait ? '' : verdict.hint, tone: 'neutral', terminal: false } : null }));
+        headline: verdict.headline, text: wait ? '' : verdict.reported ? verdict.hint : hostSentence(verdict.hint), tone: 'neutral', terminal: false } : null }));
 }
 // Whether an accepted save (`ouro:settings-updated`'s detail) is of the update channel's row.
 export const channelRowSaved = (detail = {}) => detail.source === 'settings-row'
@@ -1089,6 +1088,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         checker.append(word, version, slot);
         said = Object.assign(document.createElement('span'), { id: 'nav-check-said', className: 'nav-check-said' });
         said.setAttribute('role', 'status');
+        said.setAttribute('data-i18n-skip', '');  // each of its sentences is said here (syncSaid)
         row.append(said);
         checker.addEventListener('click', press);
     }
@@ -1314,7 +1314,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         pill.classList.toggle('has-close', Boolean(hideable));
         if (shown) {
             paintPill(pill, attempt.pill, attempt.says);
-            pill.title = [attempt.headline, attempt.text].filter(Boolean).join(' ');
+            pill.title = [hostSentence(attempt.headline), attempt.text].filter(Boolean).join(' ');
             pill.dataset.tone = attempt.tone;
         } else {
             delete pill.dataset.tone;
@@ -1323,6 +1323,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
                 pill.title = updatePillDetail(status);
             }
         }
+        pill.toggleAttribute?.('data-i18n-skip-attrs', shown);  // an attempt's title is said whole
         pill.hidden = !shown && !available;
         if (ownedNotice) {
             ownedNotice.hidden = pill.hidden;
@@ -1359,8 +1360,8 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         say(pill && !pill.hidden ? (pill.title || pill.textContent)
             : updateCheckoutUnverified(latest) ? checkFailure(checkFailureReason(latest))
             : outcome?.kind === 'failed' ? checkFailure(outcome.reason)
-            : outcome?.kind === 'current' ? 'Up to date'
-            : latest && !updatesOffered(latest) ? unofferedWords(latest) : '');
+            : outcome?.kind === 'current' ? hostSentence('Up to date')
+            : latest && !updatesOffered(latest) ? hostSentence(unofferedWords(latest)) : '');
     }
 
     // A passive read's answer owns the row's live facts (its attempt record, its checkout observations — it fetched them now) but cannot revert a settled check: where the row holds
@@ -1456,7 +1457,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     listen('open', (event = {}) => {
         if (event.previouslyConnected === true) refresh();
     });
-    const onDismissed = () => renderPill();
+    const onDismissed = (event) => (event?.type === 'ouro:language-changed' ? withPassiveLookups(renderPill) : renderPill());
     // A channel saved while an old offer stands: the accepted save is settings_controls.js's `ouro:settings-updated`
     // naming this row (both entries of the setting — the Settings page and the Dashboard's own card — emit it). All the
     // old selection said (its check facts, offers, failures, warnings and answers — visible, ARIA and on the Dashboard's
@@ -1502,7 +1503,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         localRestart = detail || null;
         renderPill();
     };
-    window.addEventListener('ouro:update-attempt-dismissed', onDismissed);
+    for (const type of ['ouro:update-attempt-dismissed', 'ouro:language-changed']) window.addEventListener(type, onDismissed);  // the capsule's title is said here
     window.addEventListener('ouro:settings-updated', onSettingsUpdated);
     window.addEventListener('ouro:page-shown', onPageShown);
     window.addEventListener('ouro:update-status-read', onStatusRead);
@@ -1520,7 +1521,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         dispose() {
             disposed = true;
             disposers.splice(0).forEach((dispose) => dispose());
-            window.removeEventListener('ouro:update-attempt-dismissed', onDismissed);
+            for (const type of ['ouro:update-attempt-dismissed', 'ouro:language-changed']) window.removeEventListener(type, onDismissed);
             window.removeEventListener('ouro:settings-updated', onSettingsUpdated);
             window.removeEventListener('ouro:page-shown', onPageShown);
             window.removeEventListener('ouro:update-status-read', onStatusRead);

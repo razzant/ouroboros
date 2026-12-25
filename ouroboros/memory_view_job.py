@@ -11,13 +11,14 @@ history (``maintenance``'s rule), and what a long-lived interpreter allocates fo
 So a pool worker (``JOBS_SINCE``) has ``held_view`` capture in a child that lives for that one read: the same
 ``capture_memory_view``, its frames down a pipe of its own (nothing the child prints can enter it), nothing on disk.
 The child takes its task's record, says it is born, and reads once it is told to: one byte, sent under the owner's
-Pause's own exclusion with the grant the task's own row carries (a sleeper's return reads through its job; a Pause
-pressed meanwhile leaves the job told nothing). One that cannot be born (it could not start, this process's own source changed on
-disk since it started, a nested capture, the owner's Pause standing over the task's tree: no process starts under
-it) leaves the capture to this process, named in the log and on the build's receipt. A child that was told to read
-and did not deliver the whole view loses the attempt (``ViewJobFailed``, with the child's own reason): nothing it
-sent is used and no second capture follows, since what killed it would meet this process next. The server's inline
-turns, tools and tests capture in their own process. Emergency Stop reaches the job through ``stop_jobs``, and from
+Pause's own exclusion with the grant the task's own row carries: a start is built before its loop takes that grant, so
+the return of a sleeper and of a resumed task read through their job while their fence still stands, and a Pause without
+such a grant, or a new one pressed meanwhile, leaves the job told nothing. One that was told nothing or cannot be born
+(it could not start, this process's own source changed on disk since it started) leaves the capture to this process,
+named in the log and on the build's receipt; a nested capture is this process's own from the start. A child that was told to read and did not deliver the whole view
+loses the attempt (``ViewJobFailed``, with the child's own reason): nothing it sent is used and no second capture
+follows, since what killed it would meet this process next. The server's inline turns, tools and tests capture in
+their own process. Emergency Stop reaches the job through ``stop_jobs``, and from
 then on this process neither starts a job nor captures itself; every other door ends the job with its worker's tree,
 and the job ends itself on every platform once its worker's end of the pipe is gone.
 """
@@ -61,12 +62,15 @@ def joined(framed: Iterable[Frame]) -> Iterator[str]:
     listed, elements, fields = None, 0, 0
     for name, text in framed:
         if name == listed and text is not None:
-            yield ("," if elements else "") + text
+            if elements:
+                yield ","
+            yield text  # itself, never a joined copy: one conversation can be most of the view
             elements += 1
             continue
         head = ("]" if listed is not None else "") + ("," if fields else "{") + json.dumps(name) + ":"
         listed, elements, fields = (name if text is None else None), 0, fields + 1
-        yield head + ("[" if text is None else text)
+        yield head
+        yield "[" if text is None else text
     yield ("]" if listed is not None else "") + ("}" if fields else "{}")
 
 
@@ -206,7 +210,7 @@ def _captured(root: Any, task: dict, spec: mv.ViewSpec, rendered: Optional[list]
 
 def held_view(root: Any, task: dict, spec: mv.ViewSpec, *, rendered: Optional[list] = None) -> mv.MemoryViewSnapshot:
     """The view a plan holds for ``spec``, captured once: by a job where this process starts them, else here."""
-    why = _here(root, task)
+    why = _here(root)
     if why is None:
         try:
             return _from_job(root, task, spec, rendered)
@@ -227,7 +231,7 @@ def held_view(root: Any, task: dict, spec: mv.ViewSpec, *, rendered: Optional[li
     return view
 
 
-def _here(root: Any, task: dict) -> Optional[str]:
+def _here(root: Any) -> Optional[str]:
     """Why this process captures itself ("": it is no pool worker, or the capture is nested in another's state and
     reads that state); None where a job may."""
     from ouroboros.chronicle_store import ChronicleStore
@@ -243,7 +247,7 @@ def _here(root: Any, task: dict) -> Optional[str]:
                 return f"{name} changed on disk since this process started"
         except OSError:
             return f"{name} is no longer readable on disk"
-    return "the owner's Pause stands over its tree" if _paused(root, task) else None
+    return None
 
 
 def _member(root: Any, task: dict) -> Any:
@@ -254,18 +258,6 @@ def _member(root: Any, task: dict) -> Any:
     return SimpleNamespace(task_id=str(task.get("id") or ""), task_metadata=meta, drive_root=root,
                            root_task_id=str(task.get("root_task_id") or ""),
                            budget_drive_root=task.get("budget_drive_root"))
-
-
-def _paused(root: Any, task: dict) -> bool:
-    """Whether the owner's Pause stands over this task's tree, or cannot be read: a start built under it (a Resume's,
-    before its loop takes the grant) starts no process; its capture stays in the worker, as it always ran. A Pause
-    pressed after this look meets the job's command (``_from_job``: told to read under the Pause's own exclusion)."""
-    from ouroboros import owner_pause
-
-    try:
-        return bool(owner_pause.member_fence(_member(root, task)))
-    except Exception:
-        return True
 
 
 def _from_job(root: Any, task: dict, spec: mv.ViewSpec, rendered: Optional[list]) -> mv.MemoryViewSnapshot:
@@ -420,7 +412,8 @@ def main() -> None:
     request, rendered = json.loads(request), []
     def sent(snapshot: mv.MemoryViewSnapshot) -> Iterator[Frame]:
         for name, text in frames(snapshot):
-            out.write(name.encode("ascii") + (b"" if text is None else b"\t" + text.encode("utf-8")) + b"\n")
+            # Encoded before any of it is written: a text that has no bytes is named by its failure, not by a cut frame.
+            out.writelines((name.encode("ascii"), *((b"\t", text.encode("utf-8")) if text is not None else ()), b"\n"))
             yield name, text
 
     try:

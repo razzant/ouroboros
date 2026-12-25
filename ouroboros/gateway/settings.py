@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
+from ouroboros import search_sources
 from ouroboros.config import (
     DATA_DIR,
     SAVED_CHOICE_SETTINGS,
@@ -50,7 +51,7 @@ from ouroboros.onboarding_wizard import render_onboarding_html
 from ouroboros.platform_layer import is_container_env
 from ouroboros.provider_connections import (
     canonical_builtin_consent, connection_references, connections_meta, launch_connection_ids,
-    seed_new_api_surfaces,
+    routing_rule_error, seed_new_api_surfaces,
 )
 from ouroboros.remote_placement import PLACEMENT_KEYS, carry_legacy_computers, placement_save_error
 from ouroboros.provider_models import CONNECTIONS_KEY, normalize_builtin_choices
@@ -62,7 +63,7 @@ from ouroboros.gateway.secret_rows import (
 )
 from ouroboros.secret_masking import is_custom_secret_setting_key, looks_masked_settings_secret, mask_settings_secret
 from ouroboros.server_runtime import (
-    apply_runtime_provider_defaults, automatic_catalog, classify_runtime_provider_change, has_startup_ready_provider,
+    MODEL_SLOT_KEYS, apply_runtime_provider_defaults, automatic_catalog, has_startup_ready_provider,
     main_connection_choice, repropose_unedited_catalog, repropose_unedited_slots, settings_read_catalog,
 )
 from ouroboros.settings_launch_inputs import without_unset
@@ -109,7 +110,7 @@ def _build_network_meta(bind_host: str, bind_port: int) -> dict:
         # Use unbracketed form so URL construction can re-bracket IPv6 uniformly.
         lan_ip = unbracketed
 
-    auth_warning = get_network_auth_startup_warning(bind_host) or ""
+    auth_warning = get_network_auth_startup_warning(bind_host, shown=True) or ""
     if lan_ip:
         host_in_url = f"[{lan_ip}]" if ":" in lan_ip else lan_ip
         reachability = "lan_reachable"
@@ -262,6 +263,8 @@ def _merge_settings_payload(current: Dict[str, Any], body: Dict[str, Any],
         # Keep legacy blanks on disk; a newly chosen local/default mode must actually override the launch mode.
         if value is None or isinstance(value, str) and not value.strip():
             value = EXPLICIT_EMPTY_CHOICES.get(key, "" if key in EXPLICIT_BLANK_KEYS else value)
+        elif key == search_sources.SOURCE_KEY and isinstance(value, str) and search_sources.is_skill_source(source := value.strip()):
+            value = source
         choices[key] = value
     if "OUROBOROS_CONTEXT_MODE" in choices:
         choices["OUROBOROS_CONTEXT_MODE"] = normalize_context_mode(choices["OUROBOROS_CONTEXT_MODE"])
@@ -298,11 +301,9 @@ def _has_running_agent_tasks() -> bool:
     # can be invisible to one snapshot. The context-mode guard tolerates it —
     # the read races the supervisor thread with or without any settings lock.
     try:
-        from supervisor.workers import PENDING, RUNNING
-        from supervisor.active_activity import get_direct_activity_registry
-        if PENDING or RUNNING:
-            return True
-        return bool(get_direct_activity_registry().snapshot())
+        from supervisor.workers import PENDING
+
+        return bool(PENDING) or _has_started_agent_tasks()
     except Exception:
         return False
 
@@ -798,10 +799,10 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
                 expected_route_fp=str(body.get("route_fp") or ""))
             _owner_audit(request, "response_cap_ack", record)
             return JSONResponse({"ok": True, "ack": record})
+        except OSError as exc:  # a store that is busy, not read or not written: nothing saved or audited, said as JSON
+            return json_exception(exc)
         except (ValueError, TypeError) as exc:
             return json_error(str(exc), 400)
-        except OSError as exc:  # a busy or unwritable store: nothing saved or audited, said as JSON
-            return json_exception(exc)
     try:
         window_tokens = int(body.get("window_tokens", -1))
     except (TypeError, ValueError):
@@ -824,10 +825,8 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
                 window_tokens=window_tokens, note=str(body.get("note") or ""), expected_route_fp=fp)
         _owner_audit(request, "capability_ack", {"route_fp": record.get("route_fp"), "window_tokens": window_tokens, "model": model})
         return JSONResponse({"ok": True, "ack": record})
-    except ValueError as exc:
-        return json_error(str(exc), 400)
-    except Exception as exc:
-        return json_exception(exc)
+    except Exception as exc:  # the store's own refusal is an ``OSError`` before it is a ``ValueError``
+        return json_error(str(exc), 400) if isinstance(exc, ValueError) and not isinstance(exc, OSError) else json_exception(exc)
 
 
 async def api_review_pool(request: Request) -> JSONResponse:
@@ -898,7 +897,7 @@ def _settings_get_response(request: Request) -> JSONResponse:
     settings, _, _ = apply_runtime_provider_defaults(settings)
     if request.query_params.get("websearch_preview") == "1":
         from ouroboros.search_routes import resolve_web_search_route
-        return JSONResponse(resolve_web_search_route(settings=settings,
+        return JSONResponse(resolve_web_search_route(settings=settings, preview=True,
             backend=request.query_params.get("backend"), model=request.query_params.get("model")))
     if request.query_params.get("response_limit_preview") == "1":
         from ouroboros.response_limits import response_limit_preview
@@ -917,7 +916,8 @@ def _settings_get_response(request: Request) -> JSONResponse:
                 window_from=request.query_params.get("window_from", ""), window_account=request.query_params.get("window_account", "")))
         except ValueError as exc:
             return json_error(str(exc), 400)
-    safe = {k: v for k, v in settings.items() if k != "OUROBOROS_MODEL_ROUTING"}  # private routing approval record
+    safe = {k: v for k, v in settings.items() if k not in ("OUROBOROS_MODEL_ROUTING", search_sources.APPROVAL_KEY)}  # private approvals
+    safe["websearch_sources"] = search_sources.catalogue(settings.get("OUROBOROS_WEBSEARCH_BACKEND"))
     for key in SECRET_SETTING_KEYS:
         if safe.get(key):
             safe[key] = mask_settings_secret(key, safe[key])
@@ -926,15 +926,15 @@ def _settings_get_response(request: Request) -> JSONResponse:
     from ouroboros.deployment_policy import fixed_settings
     from ouroboros.secret_masking import CONFIGURED_SECRET_PLACEHOLDER
 
-    fixed = fixed_settings()
+    fixed, custom_secrets = fixed_settings(), []
     for key, value in list(safe.items()):
         if key in SECRET_SETTING_KEYS or key in _SETTINGS_DEFAULTS:
             continue
+        if custom_secret := value and is_custom_secret_setting_key(key, known_setting_keys=_SETTINGS_DEFAULTS):
+            custom_secrets.append(key)
         if key in fixed:  # the organization's value: not even a prefix of it is shown
             safe[key] = CONFIGURED_SECRET_PLACEHOLDER
-        elif is_custom_secret_setting_key(
-            key, known_setting_keys=_SETTINGS_DEFAULTS
-        ) and value:
+        elif custom_secret:
             safe[key] = mask_settings_secret(key, value)
     try:
         port = int(_port_file(request).read_text().strip()) if _port_file(request).exists() else _default_port(request)
@@ -956,20 +956,14 @@ def _settings_get_response(request: Request) -> JSONResponse:
             safe[key] = level
         else:
             safe.pop(key, None)
-    meta["custom_secret_keys"] = sorted(
-        key for key in settings
-        if key not in SECRET_SETTING_KEYS
-        and key not in _SETTINGS_DEFAULTS
-        and is_custom_secret_setting_key(key, known_setting_keys=_SETTINGS_DEFAULTS)
-        and settings.get(key)
-    )
+    meta["custom_secret_keys"] = sorted(custom_secrets)
     meta["effects"] = {key: setting_effect(key) for key in (*settings, LOCAL_FALLBACK_ONLY_KEY)}  # a Fallback Save may write it
     token_keys = tuple(key for key in settings if not (coverage_unknown and key in SUPERVISOR_AXES))
     from ouroboros.config import retained_tier_fact
     from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY,
                                        normalize_model_role_options)
     from ouroboros.gateway.owner_authorship import saved_role_entries
-    from ouroboros.settings_launch_inputs import has_role_map_layer
+    from ouroboros.settings_launch_inputs import has_role_map_layer, launch_seeded_flags
 
     raw, retained = snapshot.get("raw"), retained_tier_fact(document)
     meta["tokens"] = setting_tokens(document, token_keys, raw=raw, effective=settings, retained=retained)
@@ -980,11 +974,11 @@ def _settings_get_response(request: Request) -> JSONResponse:
             and normalize_model_role_options(tiers, raw[tiers])[1] == settings.get(tiers)):
         meta["role_tiers_saved"] = True  # the displayed map, not a launch, migrated or policy-projected substitute
     meta["role_options_saved"] = saved_role_entries(raw or {}, settings)
+    if not unreadable and "role_models_authored" in snapshot:
+        meta["role_models_authored"] = snapshot["role_models_authored"]
+    meta["from_environment"] = [] if unreadable else launch_seeded_flags(raw)  # an operator's variable decides these
     meta["setup_contract"] = build_setup_contract("web")
-    from ouroboros.configured_subagents import (
-        configured_subagents_dict,
-        resolve_settings_subagent_candidate,
-    )
+    from ouroboros.configured_subagents import configured_subagents_dict, resolve_settings_subagent_candidate
     # Pure API/local defaults only; the editor enriches a still-clean draft
     # with connected sessions through the read-only preview endpoint.
     subagents, candidate_diagnostics = resolve_settings_subagent_candidate(settings)
@@ -1036,10 +1030,8 @@ async def api_onboarding(request: Request) -> Response:
     if (refusal := onboarding_host._reset_interrupted_response(request)) is not None:
         return refusal
 
-    settings, bootstrap = onboarding_host._live_setup(request)
-    if has_startup_ready_provider(settings):
-        return Response(status_code=204)
-    return HTMLResponse(render_onboarding_html(bootstrap))
+    bootstrap = onboarding_host._due_setup(request)
+    return Response(status_code=204) if bootstrap is None else HTMLResponse(render_onboarding_html(bootstrap))
 
 
 def _apply_settings_save_side_effects(
@@ -1058,7 +1050,7 @@ def _apply_settings_save_side_effects(
     try:
         from ouroboros.mcp_client import MCPManager, configuration_changed
         if MCPManager._fingerprint(current) != MCPManager._fingerprint(old_effective_settings):
-            configuration_changed(current, reason="settings")
+            configuration_changed(reason="settings")
     except Exception as exc:
         log.warning("MCP reconfigure after settings change failed", exc_info=True)
         side_effect_warnings.append(
@@ -1160,7 +1152,7 @@ def _network_settings_error(request: Request, current: dict, old_settings: dict,
 
         trust_unauth = (_trust_nonlocal_bind_without_password_enabled()
                         or runtime_mode_at_least(get_runtime_mode(), "cyber_pro"))
-        allowed_saved_hosts = {"", "127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0", "::", "[::]"}
+        allowed_saved_hosts = {"", "127.0.0.1", "localhost", "0.0.0.0"}  # the main listener is IPv4: no other opens
         # A launch password can protect the running process without protecting a newly saved bind on a later boot.
         for before, after, written in ((document, proposed, True), (old_settings, current, False)):
             host = str(after.get(host_key) or "").strip()
@@ -1169,8 +1161,8 @@ def _network_settings_error(request: Request, current: dict, old_settings: dict,
                 return unsaved_error(
                     "Server Bind Host in Settings supports localhost or wildcard "
                     "binds only (127.0.0.1 or 0.0.0.0). Specific LAN IP binds "
-                    "are manual/env-only so the desktop launcher can keep using "
-                    "a reliable loopback health check.",
+                    "are manual/env-only: the desktop window opens Ouroboros at "
+                    "127.0.0.1, so it can only show such an address to copy.",
                     400,
                 )
             if (not trust_unauth and host and not is_loopback_host(host) and not has_password(after)
@@ -1318,6 +1310,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         unset = settings_unset_keys(body)
         body = dict(body)  # normalized in place below; the empty-pool confirmation is a request flag, never a setting
         allow_empty_pool = body.pop(ALLOW_EMPTY_REVIEW_POOL, None) is True
+        search_answer = body.pop("websearch_confirmation_token", search_sources.NO_CONFIRMATION)
         undo = body.pop(UNDO_FIELD, None)
         if UNDO_FIELD in original_body and (undo_error := undo_shape_error(undo, body)):
             return unsaved_error(undo_error, 400)  # Undo's proof of the change it reverses (#5233), a request field
@@ -1369,8 +1362,8 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 return unsaved_error(f"{bound_key} must be a positive integer or 'unlimited'.", 400)
             body[bound_key] = UNLIMITED if bound is None else bound
         body, effort_error = _effort_range_tiers(body)
-        if effort_error:
-            return unsaved_error(effort_error, 400)
+        if refused := effort_error or routing_rule_error("OUROBOROS_OR_PROVIDER", body.get("OUROBOROS_OR_PROVIDER")):
+            return unsaved_error(refused, 400)
         old_settings, document = settings_read_view(strict=True)
         if role_options:
             body = role_maps_in_force(old_settings, body, role_options)
@@ -1440,7 +1433,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         # Trim opaque path text so configured/empty state is deterministic.
         current["OUROBOROS_SKILLS_REPO_PATH"] = str(current.get("OUROBOROS_SKILLS_REPO_PATH") or "").strip()
         unauthored = repropose_unedited_slots(current, document, body, shown)
-        current, provider_defaults_changed, _ = apply_runtime_provider_defaults(current)
+        current, _, normalized_keys = apply_runtime_provider_defaults(current)
         fallback = _local_fallback_choice(current, document, body, shown, unset)  # the chain in force; what lands beside
         if role_options == "fallback":
             check_fallback_options(current, shown, authored)
@@ -1485,14 +1478,14 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         landing = {key: value for key, value in without_unset({**document, **written}, unset).items() if key not in dropped}
         if (network_error := _network_settings_error(request, current, old_settings, document=document, proposed=landing)) is not None:
             return network_error
-        if code_local:
-            written.update(local_code_fields())
+        approved = search_sources.approval_for_save(old_settings, current, search_answer, lambda: settings_in_place_of(landing))
+        code_fields = local_code_fields() if code_local else {}
         receipt_choices = tuple(key for key in SUPERVISOR_AXES if key in body) if current_runtime_mode == "cyber_pro" else ()
         if catalog_saved:
             dropped.add(REVIEW_LANES_KEY)
         if fallback_edited and LOCAL_FALLBACK_ONLY_KEY not in fallback:
             dropped.add(LOCAL_FALLBACK_ONLY_KEY)
-        changes = _owner_write_settings(DecidedSettings(written, dropped), boundary=boundary,
+        changes = _owner_write_settings(DecidedSettings({**written, **approved, **code_fields}, dropped), boundary=boundary,
                                         expected_digest=digest, if_unchanged=body.get("if_unchanged"), unset=unset,
                                         **({"role_options": role_options} if role_options else {}),
                                         **({"receipt_choices": receipt_choices} if receipt_choices else {}),
@@ -1518,7 +1511,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
 
         # Tolerate stubbed side effects returning None (test harnesses).
         warnings = list(side_effect_warnings or [])
-        if provider_defaults_changed and classify_runtime_provider_change(old_effective_settings, current) == "direct_normalize":
+        if set(normalized_keys) & set(MODEL_SLOT_KEYS):  # a route respelled, not the retired Heavy value cleared
             warnings.append(
                 "Normalized direct-provider routing because OpenRouter is not configured for the active provider."
             )
@@ -1553,7 +1546,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             resp["ignored_keys"] = {k: _ENDPOINT_WRITERS.get(k, OWNER_SETTING_WRITERS.get(k, "its own endpoint")) for k in ignored}
         if agent_task_running:
             resp["agent_task_running"] = True
-        if not all_changed and not code_local and not (role_options and changes):
+        if not (all_changed or code_local or approved or (role_options and changes)):
             resp["no_changes"] = True
         restart_state = _build_restart_state({**current, mode_key: pending_runtime_mode})
         resp["restart_state"] = restart_state
@@ -1591,7 +1584,8 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if type(e) is SettingsPreconditionFailed and retry:
             return _api_settings_post_locked(request, original_body, retry=False)
         from ouroboros.mcp_headers import MCPHeaderPlaceholderUnmatched
-        if isinstance(e, (MCPSecretIdentityAmbiguous, MCPHeaderPlaceholderUnmatched, ConnectionSecretIdentityAmbiguous)):
+        if isinstance(e, (MCPSecretIdentityAmbiguous, MCPHeaderPlaceholderUnmatched, ConnectionSecretIdentityAmbiguous,
+                          search_sources.SearchSourceRefused)):
             return unsaved_error(str(e), 409, code=e.code)
         if isinstance(e, InvalidSettingsList):
             return unsaved_error(str(e), 400, code=e.code)

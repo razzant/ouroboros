@@ -24,14 +24,23 @@ class ModelActRefused(ValueError):
 
 
 _PRIMARY_CHOICES = {"set", "follow", "keep"}
+_WORK_SOURCES = ("owner", *route_choice.CITED_LEAD_SOURCES)
 _MODEL_METADATA_KEYS = ("lead", "started_recipient")
 _ADDITIVE_IDENTITY_KEYS = ("model_role", "model", "use_local_model")
 _PROCESSING_METADATA_KEYS = (route_choice.PROCESSING_KEY,)
 
 
+def work_choice(lead: Mapping | None) -> bool:
+    """A lead my human chose for this very work: their model, one their words or press chose, or their own Follow of
+    Main. Only their next act changes it. A room's or Main's model the work merely inherited is none."""
+    return bool(lead) and (lead.get("source") in _WORK_SOURCES or lead.get("chosen") is True)
+
+
 def primary_choice_id(control: Mapping) -> str:
-    """Address the primary's explicit choice receipt, which Return/Wait leave intact."""
+    """Address the primary's explicit choice receipt, which Return/Wait leave intact; my own choice (``own``) is none."""
     action = control.get("action")
+    if control.get("own") is True:
+        return ""
     if action in _PRIMARY_CHOICES:
         request_id = control.get("request_id")
     elif action in ("return", "wait"):
@@ -194,8 +203,9 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
     Receipts live with the task. Even an older request repeated after a newer
     decision returns its original answer without rewriting either carrier.
     """
-    if source != "owner" and source not in route_choice.CITED_LEAD_SOURCES:
-        raise ValueError("A work model act requires an owner source")
+    mine = source == "mind"  # my own choice in Cyber Pro (``switch_model(primary="set")``): it answers for nobody's words
+    if source not in _WORK_SOURCES and not mine:
+        raise ValueError("A work model act requires an owner source or my own choice")
     from ouroboros.lead_fact import project_lead
     from ouroboros.route_rules import APPROVAL_KEY, INTENT_KEY, LOCAL_KEY, owner_chose
     from ouroboros.task_store import patch_document
@@ -220,6 +230,8 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
             from ouroboros import remote_recipients as recipients
             raw_lead = (row.get("metadata") or {}).get("lead")
             carrier = route_choice.lead_snapshot(raw_lead)
+            if mine and (refusal := _own_act_refusal(row, carrier, body)):
+                raise ModelActRefused(refusal)
             category = str(row.get("usage_category") or (row.get("metadata") or {}).get("usage_category") or "")
             kept = False  # set or keep: the start stamp names the very recipient the new lead reaches
             if action == "wait":
@@ -243,7 +255,7 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                         root, task_id, main_model, main_local, category,
                         own=False, role="main", task=row, durable=True, owner_facing=True):
                     raise recipients.RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, refusal)
-                carrier = {"source": "main"}
+                carrier = {"source": "main", "chosen": True}  # their own Follow, told apart from Main inherited
             elif action in {"set", "keep"}:
                 if action == "keep" and "_expected_keep" in body:
                     exp_model, exp_local = body["_expected_keep"]
@@ -251,9 +263,10 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                         raise ModelActRefused("model_action_state")
                 chosen = body if action == "set" else fact
                 carrier = {"source": source, "model": chosen["model"], "use_local": chosen.get("use_local", False)}
-                cited = source in route_choice.CITED_LEAD_SOURCES
-                if cited:
+                worded = source in route_choice.CITED_LEAD_SOURCES
+                if worded:
                     carrier["cited"] = body["cited"]
+                cited = worded or mine  # neither words nor a decision of mine confirm a recipient
                 if not cited and isinstance(body.get("recipient"), dict):
                     verified = recipients.verify_work_recipient(body["recipient"], carrier["model"], use_local=carrier["use_local"])
                     if verified is None:
@@ -274,9 +287,10 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                 metadata.pop(recipients.STARTED_KEY, None)
             prior_choice = "" if action in _PRIMARY_CHOICES else primary_choice_id(control)
             if action in _PRIMARY_CHOICES:
-                owner_chose(metadata)
                 metadata.pop(APPROVAL_KEY, None)
-                row = {key: value for key, value in row.items() if key != LOCAL_KEY}
+                if not mine:  # my own choice lifts nothing of their rules
+                    owner_chose(metadata)
+                    row = {key: value for key, value in row.items() if key != LOCAL_KEY}
             projected = project_lead(fact, {"metadata": metadata, "owner_model": {"request_id": request_id, "action": action}}, queued=not running)
             if not projected:
                 projected = project_lead(task={"metadata": metadata}, queued=True)
@@ -284,7 +298,8 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                        "decided_at": utc_now_iso(),  # the decision's own time: a later handover is dated by it
                        "lead": projected}
             return {**row, "metadata": metadata, "owner_model": {
-                "request_id": request_id, "action": action, "recent_recorded": action not in {"set", "keep"},
+                "request_id": request_id, "action": action, **({"own": True} if mine else {}),
+                "recent_recorded": mine or action not in {"set", "keep"},  # their picker lists their choices alone
                 **({"primary_request_id": prior_choice} if prior_choice else {}),
                 "receipts": {**receipts, request_id: receipt}}}
 
@@ -317,6 +332,23 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
     if q.persist_queue_snapshot(reason="owner_model") is False:
         raise ModelActRefused("model_queue_publish_failed", 503)
     return result, current, duplicate
+
+
+def _own_act_refusal(row: Mapping, carrier: Any, body: Mapping) -> str:
+    """Why the model I set myself may not land on this document as it stands now, "" when it may: the work's access has
+    left Cyber Pro since the call, my human's own choice for this work landed first, or its rules keep it on this
+    computer."""
+    from types import SimpleNamespace
+
+    from ouroboros.route_rules import keeps_local
+    from ouroboros.tools.control_models import cyber_pro
+
+    work = SimpleNamespace(task_metadata=row.get("metadata") or {})
+    if not cyber_pro(work):
+        return "own_model_choice_needs_cyber_pro"
+    if work_choice(carrier) or primary_choice_id(row.get("owner_model") or {}):  # a Follow from before the lead kept it
+        return "owner_choice_binds"
+    return "routing_rules_keep_local" if keeps_local(work, body["model"], bool(body.get("use_local")), row=row) else ""
 
 
 def request(task_id: str, body: Mapping, *, source: str = "owner") -> dict:
@@ -480,6 +512,7 @@ def apply_current(ctx: Any) -> bool:
     ctx.task_metadata.pop(APPROVAL_KEY, None)
     if carrier and carrier["source"] == SOURCE and APPROVAL_KEY in row_meta:
         ctx.task_metadata[APPROVAL_KEY] = row_meta[APPROVAL_KEY]
+    mine = control.get("own") is True
     if primary_choice_id(control):
         owner_chose(ctx.task_metadata)  # Return/Wait still keep the owner's preceding choice over the rules
     if "started_recipient" in row_meta:
@@ -512,9 +545,9 @@ def apply_current(ctx: Any) -> bool:
     else:
         primary_action(ctx, action)
     if ctx.active_model_override != getattr(ctx, "active_model", None):
-        # The same durable writer serves the card and the mind's work switch with a stamped cite.
-        cited_switch = action == "set" and carrier and carrier["source"] in route_choice.CITED_LEAD_SOURCES
-        ctx._pending_handover_reason = "mind_switch" if cited_switch else "owner_model"
+        # The same durable writer serves the card and the mind's work switch, with a stamped cite or its own.
+        by_tool = action == "set" and carrier and carrier["source"] in ("mind", *route_choice.CITED_LEAD_SOURCES)
+        ctx._pending_handover_reason = "mind_switch" if by_tool else "owner_model"
     ctx._owner_model_primary_changed = changed_primary
     ctx._owner_model_decided_at = (control.get("receipts") or {}).get(request_id, {}).get("decided_at")
     ctx._owner_model_request_id = request_id
@@ -523,8 +556,9 @@ def apply_current(ctx: Any) -> bool:
     told = getattr(ctx, "_owner_processing_notice", "") or ""
     pending = getattr(ctx, "_route_facts_pending", "") or ""
     tier_said = tier_words or (told if told and told in pending else "")  # a tier act told in an earlier drain
+    who = "I" if mine else "My human"
     ctx._route_facts_pending = " ".join(filter(None, [
-        f"[ROUTE FACTS] My human {words}: {local_lane_label(model, local)}.", tier_said]))
+        f"[ROUTE FACTS] {who} {words}: {local_lane_label(model, local)}.", tier_said]))
     return True
 
 

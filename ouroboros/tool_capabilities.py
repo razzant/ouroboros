@@ -9,21 +9,6 @@ OWNER_DELIVERY_TOOL_NAMES: frozenset[str] = frozenset({
     "send_user_message", "send_photo", "send_video", "send_file", "send_links", "show_card",
 })
 
-# One class: an actor's own memory. Reading and revising what I know about my
-# work and about the people I talk with is a cognitive capability of this mind,
-# not an authority over settings, delivery, or anything outside it. Every room
-# carries it — the main chat, a project room, and an admitted presence
-# conversation, whose ceiling compiles this set in
-# ouroboros/presence_authority.py::build_presence_capability_ceiling.
-# Reading the chronicle and marking what matters belong here; sealing
-# (chronicle_write) is in the core set of every integrating focus, a presence
-# turn included; a delegated child publishes drafts only (its sets below).
-COGNITIVE_MEMORY_TOOL_NAMES: frozenset[str] = frozenset({
-    "knowledge_read", "knowledge_write", "knowledge_list",
-    "update_scratchpad", "update_identity", "update_world", "chat_history",
-    "memory_read", "memory_mark",
-})
-
 # Meta-tools: always visible alongside standing tools
 META_TOOL_NAMES: frozenset[str] = frozenset({
     "list_available_tools", "enable_tools",
@@ -214,24 +199,6 @@ READ_ONLY_PARALLEL_TOOLS: frozenset[str] = frozenset({
     "get_task_result", "list_projects", "memory_read", "search_ui_translations",
 })
 
-# The known pure reads: a failed one stays in a card's details instead of warning that no review checked the result
-# (owner 06.11, A; _outcome_tool_errors.warns_without_review). Every parallel-safe read, plus reads that cannot run in
-# parallel. A tool not named here stays loud unless its leftover is details-only (a command that ran and failed, a call
-# refused before running: _outcome_tool_errors).
-# Note: inspect_route stays in PURE_READ_TOOLS (not INERT_READ_TOOLS / READ_ONLY_PARALLEL_TOOLS)
-# because refresh_catalog=True performs an outbound HTTP fetch to public OpenRouter /endpoints.
-PURE_READ_TOOLS: frozenset[str] = READ_ONLY_PARALLEL_TOOLS | frozenset({
-    "inspect_route", "browse_page", "view_image", "github_read", "knowledge_read", "youtube_transcript", "workpad_read",
-})
-
-# Enqueue-only tools safe to emit in parallel within one tool-call round.
-# schedule_subagent is fire-and-forget: it writes a `requested` task result and
-# does event_queue.put_nowait(...) with no blocking LLM/RPC on the parent path.
-# Parent-side shared ctx state touched during emission is guarded by
-# _SCHEDULE_EMIT_LOCK in tools/control.py; the supervisor still drains EVENT_Q
-# serially, so cap/dedup/enqueue remain single-threaded and safe.
-PARALLEL_SAFE_ENQUEUE_TOOLS: frozenset[str] = frozenset({"schedule_subagent"})
-
 # The legacy pool, frozen history and not a property of a tool: a response of more than one call, every one named
 # here, ran whole in the pool before calls ran in segments and still runs exactly so (``legacy_pool_response``);
 # naming a read in the sets above never changes which responses do.
@@ -256,6 +223,16 @@ INERT_READ_TOOLS: frozenset[str] = frozenset({
     "vcs_read", "get_task_result", "list_projects", "memory_read", "search_ui_translations", "inspect_subagent",
     "knowledge_read", "knowledge_list", "workpad_read", "journal_read", "tree_read", "peek_task", "live_roots",
     "memory_map", "list_skills", "youtube_transcript", "compare_subagent_patches",
+})
+
+# The known pure reads: a failed one stays in a card's details instead of warning that no review checked the result
+# (owner 06.11, A; _outcome_tool_errors.warns_without_review). Every parallel-safe and every inert read, plus reads that
+# are neither. A tool not named here stays loud unless its leftover is details-only (a command that ran and failed, a
+# call refused before running: _outcome_tool_errors).
+# Note: inspect_route is named here and in neither set above because refresh_catalog=True performs an outbound HTTP
+# fetch to public OpenRouter /endpoints.
+PURE_READ_TOOLS: frozenset[str] = READ_ONLY_PARALLEL_TOOLS | INERT_READ_TOOLS | frozenset({
+    "inspect_route", "browse_page", "view_image", "github_read",
 })
 
 
@@ -288,51 +265,6 @@ def call_segments(names: Iterable[str]) -> list[list[int]]:
 STATEFUL_BROWSER_TOOLS: frozenset[str] = frozenset({
     "browse_page", "browser_action",
 })
-
-# Results whose complete text is semantic (review verdicts, advisory findings,
-# status). CLASSIFICATION ONLY: the Main loop no longer exempts any tool name or
-# path from the measured first-show projection (`tool_result_delivery`) -- a
-# verdict the frame cannot hold is delivered head+tail with its exact source,
-# never silently whole. Readers of these sets are tests and documentation.
-UNTRUNCATED_TOOL_RESULTS: frozenset[str] = frozenset({
-    "commit_reviewed",
-    "vcs_commit_reviewed",
-    "plan_task",
-    "preflight_review",
-    "advisory_review",
-    "review_change",
-    "skill_review",
-    "skill_owner_action",
-    "review_status",
-    "get_task_result",
-    "wait_task",
-    "wait_tasks",
-    "await_messages",
-    # A short receipt (id, operation, room); it never echoes the mark's text.
-    "memory_mark",
-})
-
-# Governance sources, read whole: a tool READ of one is an ordinary result under
-# the measured frame (BIBLE.md also rides the system prompt; the books, the Body Map).
-UNTRUNCATED_REPO_READ_PATHS: frozenset[str] = frozenset({
-    "BIBLE.md",
-    "README.md",
-    "docs/ARCHITECTURE.md",
-    "docs/CHECKLISTS.md",
-    "docs/DEVELOPMENT.md",
-})
-
-# Whole DIRECTORIES of the same class: the runtime prompts and the two reference
-# books' chapters. A prefix rather than a list of the current chapter filenames,
-# because a hand-maintained population is exactly what goes stale when a book
-# gains, splits or renames a chapter. Several chapters exceed 80,000 chars; a
-# chapter read the frame cannot hold is a range with an exact source, which is
-# disclosed, not a silently capped source that reads like a complete one.
-UNTRUNCATED_REPO_READ_PREFIXES: tuple[str, ...] = (
-    "prompts/",
-    "docs/architecture/",
-    "docs/development/",
-)
 
 # Per-tool PRODUCER page sizes; omitted tools use DEFAULT_TOOL_RESULT_LIMIT.
 # These bound what a self-paging producer emits per call (JSON pages that must
@@ -371,8 +303,7 @@ TOOL_RESULT_LIMITS: dict[str, int] = {
     "edit_batch": 80_000,
     "write_file": 80_000,
     # memory_read pages itself at the source under this cap and names its
-    # continuation; it is never in UNTRUNCATED_TOOL_RESULTS (a whole room is
-    # millions of characters).
+    # continuation (a whole room is millions of characters).
     "memory_read": 80_000,
 }
 

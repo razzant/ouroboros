@@ -13,8 +13,10 @@ A chat row named by its short id becomes its full address here, before the tool 
 from __future__ import annotations
 
 import collections
+import functools
 import inspect
 import json
+import re
 import unicodedata
 from typing import Any, Collection, Iterable
 
@@ -390,3 +392,192 @@ def missing_public_params(handler: Any, parameters: Any, args: dict[str, Any]) -
             continue     # a name the call cannot pass by keyword
         missing.append(name)
     return tuple(missing)
+
+
+_JSON_TYPES = ("null", "boolean", "string", "object", "array", "integer", "number")
+
+
+def _json_type(validator: Any, value: Any) -> str:
+    return next((kind for kind in _JSON_TYPES if validator.is_type(value, kind)), "another type")
+
+
+def _type_faults(validator: Any, errors: Any) -> list[tuple[Any, list]]:
+    """What the errors of one schema check say of types: ``(error, kinds)``, the types declared for a value of another.
+
+    ``kinds`` is empty for a place nobody can read (``error.cause``) and for a literal of the value's own type that is
+    not this value: the handler judges that, and a union learns which branch was not meant. A literal declares its own
+    type unless a ``type`` stands beside it.
+    """
+    faults: list = []
+    for error in errors:
+        word, said = error.validator, error.validator_value
+        if error.cause:
+            faults.append((error, []))
+        elif word == "type":
+            faults.append((error, said if isinstance(said, list) else [said]))
+        elif word in ("const", "enum"):
+            kinds = [_json_type(validator, literal) for literal in (said if word == "enum" else [said])]
+            own = "type" in error.schema or any(validator.is_type(error.instance, kind) for kind in kinds)
+            faults.append((error, [] if own else kinds))  # a string stays a string whatever it spells
+        elif word in ("anyOf", "oneOf") and error.context:
+            branches: dict[Any, list] = {}
+            for nested in error.context:
+                branches.setdefault(nested.schema_path[0], []).append(nested)
+            judged = _union_branches(validator, error, branches.values())
+            if all(judged):
+                faults.extend(_union_faults(error, judged))
+    return faults
+
+
+def _rules_out_object_shape(error: Any) -> bool:
+    if error.cause or not (error.validator == "required" or (
+            error.validator == "additionalProperties" and error.validator_value is False)):
+        return False
+    # Skip the branch index and failing keyword. Walk only conjunctive paths;
+    # items is unindexed for homogeneous arrays and indexed for older tuples.
+    # additionalProperties adds no schema key; patternProperties adds the pattern.
+    path = collections.deque(list(error.schema_path)[1:-1])
+    while path:
+        word = path.popleft()
+        if word == "items":
+            if path and isinstance(path[0], int):
+                path.popleft()
+        elif word in ("properties", "patternProperties", "allOf", "prefixItems"):
+            index_type = str if word in ("properties", "patternProperties") else int
+            if not path or not isinstance(path.popleft(), index_type):
+                return False
+        elif word != "additionalProperties":
+            return False
+    return True
+
+
+def _union_branches(validator: Any, union: Any, branches: Iterable[list]) -> list[list]:
+    """Incompatible object shapes can narrow a type comparison, but never refuse a call on their own."""
+    judged = [(branch, _type_faults(validator, branch)) for branch in branches]
+    if isinstance(union.instance, (dict, list)):
+        compatible = [faults for branch, faults in judged if not any(map(_rules_out_object_shape, branch))]
+        # Do not report a different outer type just because no shape fits.
+        if any(not any((kinds or error.cause) and error.absolute_path == union.absolute_path
+                       for error, kinds in faults) for faults in compatible):
+            return compatible
+    return [faults for _, faults in judged]
+
+
+def _union_faults(union: Any, branches: list) -> list[tuple[Any, list]]:
+    """The faults of a union that has one in every branch. Meant are the branches that take the value's own type and,
+    where any does, hold its literals; they are told by their deepest. Where none takes that type, all are told as one."""
+    here = len(union.absolute_path)
+    refused = [[kind for error, kinds in branch if len(error.absolute_path) == here for kind in kinds]
+               for branch in branches]
+    others = [kind for kinds in refused for kind in kinds]
+    fitting = [branch for branch, kinds in zip(branches, refused) if not kinds]
+    meant = [branch for branch in fitting if _literals_fit(branch)]
+    if not fitting:
+        return [(union, others)]
+    for branch in meant or fitting:
+        if not any(kinds for _error, kinds in branch):  # its types fit, or nobody can say
+            return branch
+    leaves = [fault for branch in meant or fitting for fault in branch if fault[1]]
+    deepest = max(len(error.absolute_path) for error, _kinds in leaves)
+    return [fault for fault in leaves if len(fault[0].absolute_path) == deepest]
+
+
+def _literals_fit(branch: list) -> bool:
+    # A literal in the same schema cell as an unsatisfied explicit type repeats that type fault.
+    def cell(error):
+        return tuple(error.absolute_path), tuple(error.absolute_schema_path)[:-1]
+
+    wrong_types = {cell(error) for error, kinds in branch if kinds and error.validator == "type"}
+    return all(kinds or error.cause or (error.validator in ("enum", "const") and cell(error) in wrong_types)
+               for error, kinds in branch)
+
+
+@functools.cache
+def _type_reader(base: Any) -> Any:
+    """The jsonschema class ``base`` for reading types alone. A ``pattern`` says nothing of them and is left out, save
+    in an ``if``; a word nobody can read (another dialect's pattern, a reference not held) is an error at its place,
+    ``cause`` and all, so whatever does not need that word is still judged."""
+    from jsonschema import ValidationError, validators
+    from referencing.exceptions import Unresolvable
+
+    def readable(stock):
+        def word(validator, value, instance, schema):
+            try:
+                yield from stock(validator, value, instance, schema) or ()
+            except (re.error, Unresolvable) as exc:
+                yield ValidationError("", cause=exc)
+        return word
+
+    def if_(validator, condition, instance, schema):  # decided only where an outcome says something of types
+        told = {word: [*validator.descend(instance, schema[word], schema_path=word)]
+                for word in ("then", "else") if word in schema}
+        if any(kinds or error.cause for errors in told.values() for error, kinds in _type_faults(validator, errors)):
+            if isinstance(condition, dict):  # by every word: ``$schema`` takes this copy of the validator back to ``base``
+                condition = {**condition, "$schema": base.META_SCHEMA["$schema"]}
+            yield from told.get("then" if validator.evolve(schema=condition).is_valid(instance) else "else", ())
+
+    own = {"if": if_, "pattern": lambda *_: ()}
+    return validators.extend(base, {word: readable(own.get(word, stock)) for word, stock in base.VALIDATORS.items()})
+
+
+def json_type_refusal(name: str, schema: Any, args: dict[str, Any]) -> ToolResult | None:
+    """The ordinary argument refusal of a call that gives a value ``schema`` declares, at any depth, another JSON type,
+    else None.
+
+    Asked only for a call whose model route leaves the types to its caller
+    (``claudexor_model_source.leaves_argument_types``). A null is a type like any other. Every other word of the schema
+    stays with dispatch and the handlers, which run calls the schema alone would refuse: one ``path`` for all of
+    ``edit_batch``'s edits, a ``list_files`` depth over its maximum, a literal no list holds. Where nobody can say which
+    types a call needs (nothing is fetched), it is refused in those words.
+    """
+    from jsonschema import validators
+    from referencing import Registry
+
+    from ouroboros.utils import truncate_within_limit
+
+    declared: dict[str, list] = {}
+    given: dict[str, str] = {}
+    unread: dict[str, str] = {}
+    try:
+        base = validators.validator_for(schema)
+        base.check_schema(schema, format_checker=None)  # a pattern Python cannot read leaves the other words standing
+        validator = _type_reader(base)(schema, registry=Registry())
+        for error, kinds in _type_faults(validator, validator.iter_errors(args)):
+            path = "/".join(map(str, error.absolute_path)) or "arguments"
+            if kinds:
+                declared[path] = list(dict.fromkeys([*declared.get(path, []), *kinds]))
+                given[path] = _json_type(validator, error.instance)
+            elif error.cause:
+                unread[path] = ("a pattern Python cannot read" if isinstance(error.cause, re.error)
+                                else "a reference it does not hold, and nothing is fetched")
+    except Exception:  # a schema that breaks its own rules and one that never ends share no base
+        return ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            f"⚠️ TOOL_ARG_ERROR ({name}): this tool's own schema is invalid, so the call's arguments cannot be checked. "
+            "Nothing ran, and other arguments do not change that."))
+    if not declared and not unread:
+        return None
+    said = [f"{truncate_within_limit(path, 160)} must be {' or '.join(kinds)}, got {given[path]}"
+            for path, kinds in declared.items()] or [
+        f"the JSON type of {truncate_within_limit(path, 160)} cannot be established: this tool's schema leaves it to {what}"
+        for path, what in unread.items()]
+    more = f"; {len(said) - 3} more" if len(said) > 3 else ""
+    repair = "send the call again with the declared JSON types." if declared else (
+        "the same call will be refused again, one that does not need that part of the schema can run.")
+    null = " Leave an optional argument out instead of sending null." if "null" in given.values() else ""
+    return ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+        f"⚠️ TOOL_ARG_ERROR ({name}): {'; '.join(said[:3])}{more}. Nothing ran; {repair}{null}"))
+
+
+def argument_type_refusal(registry: Any, name: str, args: dict[str, Any], outside: Any = None) -> ToolResult | None:
+    """``json_type_refusal`` by the schema this registry shows for ``name``; ``outside`` is the descriptor an extension's
+    tool is dispatched by. The two doors answer for their envelope, a completion control for its own arguments."""
+    from ouroboros.tool_capabilities import GATEWAY_TOOL_NAMES, completion_control_call
+    from ouroboros.tools.tool_resolution import _normalize_tool_call_args, _shown_parameters
+
+    if name in GATEWAY_TOOL_NAMES or completion_control_call(name):
+        return None
+    if (entry := registry._entries.get(name)) is None:
+        return json_type_refusal(name, (outside or {}).get("schema") or {}, args)
+    args = dict(args)
+    _normalize_tool_call_args(entry, args)  # under the names the handler gets
+    return json_type_refusal(name, _shown_parameters(entry, registry), args)

@@ -950,6 +950,8 @@ def test_a_packet_only_wave_is_admitted_and_then_not_performed(gate, tmp_path, m
     assert sorted(llm.calls) == sorted(PACKET_MODELS)
     said = _returned(ctx, review_err)
     assert "NOT_PERFORMED" in said and "Part 2" in said
+    # The same panel would ask it of nobody again: that and its price are said, never "retry".
+    assert "would leave this question open again, at a new price" in said and "retry the commit" not in said
     assert block_reason == "coupling_not_performed" and coupling.status == "not_performed"
     assert ctx._last_review_verdict["per_question"] == {"change": "PASS", "coupling": "not_performed"}
     assert REVIEW_JSON_ARRAY_CONTRACT  # the packet seats answered contract A

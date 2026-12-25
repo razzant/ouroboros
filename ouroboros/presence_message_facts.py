@@ -155,12 +155,12 @@ def reply_word_field(reply: Mapping[str, Any]) -> str | None:
     return next((key for key in ("text", "caption") if isinstance(reply.get(key), str)), None)
 
 
-def reply_target(message: Any, *, source: str = "") -> dict[str, str] | None:
+def reply_target(message: Any, *, source: str = "", room: str = "this room") -> dict[str, str] | None:
     """A provider reply target for a carried owner corpus: exact supplied words, independently named author.
 
     The quote is only a fragment when no full reply was supplied; neither it nor the reply becomes owner speech.
     ``source`` (the event record's exact reader) joins the address of words carried, so a view that folds them
-    names where they stay whole; a platform id alone is no host address.
+    names where they stay whole; a platform id alone is no host address. ``room``: the chat as its reader must name it.
     """
     message = _mapping(message)
     reply = _mapping(message.get("reply_to_message"))
@@ -176,7 +176,7 @@ def reply_target(message: Any, *, source: str = "") -> dict[str, str] | None:
     words = reply[field] if field else None
     if words is None and isinstance(quote, str):
         words, author = quote, (author or "author not recorded") + " (quoted excerpt)"
-    address = f"platform message {_ident(ident)} in this room" if ident not in (None, "") else "replied message in this room (id not provided)"
+    address = f"platform message {_ident(ident)} in {room}" if ident not in (None, "") else f"replied message in {room} (id not provided)"
     if source and words:
         address += f"; the words as carried: {source}"
     return {"address": address, "author": author, "text": words if words is not None else ""}
@@ -283,6 +283,71 @@ def staged_attachment_facts(authority: Mapping[str, Any]) -> dict[str, Any]:
                 "view": "inline preview [start, end); the full manifest is not available to Safety",
                 "manifest": {key: ref[key] for key in ("kind", "root", "path", "sha256", "size") if key in ref}}
     return {"items": rows} if rows else {}
+
+
+DELETED = "message_deleted"
+REWRITES = frozenset({DELETED, "message_changed", "edited_message", "edited_channel_post"})
+
+
+def rewrites(message: Any, *, dated: bool = True) -> bool:
+    """Whether an event without words still says that a message's own words changed or are gone, by the connector's typed
+    facts: Slack's ``subtype``, the ``event_kind`` of Telegram and of any connector that reports deletions, an
+    ``edited_at`` (``dated``: alone, it is also a message first heard after its edit). Every other event without words
+    (assigned, closed, reacted to) leaves them."""
+    facts = _mapping(message)
+    return (dated and bool(facts.get("edited_at")) or facts.get("event_kind") == "edit"
+            or any(facts.get(key) in REWRITES for key in ("subtype", "event_kind") if isinstance(facts.get(key), str)))
+
+
+def deletes(message: Any) -> bool:
+    """Whether the event takes the message back, also when it repeats the words it took away."""
+    return DELETED in (_mapping(message).get("subtype"), _mapping(message).get("event_kind"))
+
+
+def revision_note(message: Any) -> str:
+    """One sentence for an event that changes or deletes a message sent before, else "". A provider sends either as an event of
+    its own, and its words alone read as said again, or as nothing said. Where the connector describes the change itself (a
+    ``state_change``), its own facts say it."""
+    message = _mapping(message)
+    if any(kind == STATE_CHANGE for kind, _description in non_text_items(message)):
+        return ""
+    of = f"the message sent {_token(message['sent_at'])}" if message.get("sent_at") else "an earlier message"
+    if deletes(message):
+        return f"The chat reports {of} deleted; who deleted it is not told."
+    if not (message.get("previous_source_event_id") or rewrites(message, dated=False)):
+        return ""
+    return f"A later version of {of}, " + (f"edited {_token(message['edited_at'])}." if message.get("edited_at") else
+                                            "changed at a time not given; a link's preview counts as a change too.")
+
+
+def place_revision_note(row: Mapping[str, Any]) -> str:
+    """``revision_note`` of an inbound place row as memory prints it, else "". Beside the words and not among the row's facts:
+    a repeat of the same words stays one (``memory_inventory``)."""
+    from ouroboros.dialogue_provenance import row_provenance
+
+    note = (revision_note(_mapping(row.get("transport")).get("message"))
+            if row.get("direction") == "in" and row_provenance(row) == "place" else "")
+    return note and f"[{note}]"
+
+
+def sent_by_program(row: Any) -> bool:
+    """Whether the connector names a program as this place row's author: a bot, a channel's automatic forward, or the event's
+    own fact ``from_bot``. A connector also falls back to that fact for an app's post by an account whose kind it does not
+    know; such a row says so itself (``posted_via_app``) and stays that account's, told as an app's."""
+    from ouroboros.places import FACT_FROM_BOT
+
+    transport = _mapping(_mapping(row).get("transport"))
+    return bool(_mapping(transport.get("message")).get("is_automatic_forward") or _mapping(transport.get("actor")).get("is_bot")
+                or FACT_FROM_BOT in (transport.get("facts") or ()) and not posted_via_app(row))
+
+
+def posted_via_app(row: Any) -> bool:
+    """Whether an app posted this place row's message for its account. That names the client, never who wrote it: a person
+    may have written through it, or a program did. A turn still hears such a post as its account's words (CREATING_SKILLS)."""
+    transport = _mapping(_mapping(row).get("transport"))
+    provider = _mapping(_mapping(transport.get("message")).get("provider_facts"))
+    # Before Slack Bridge 1.11.1 this was the app marker's name, not the users.info result (actor.is_bot).
+    return bool(provider.get("posted_via_app") or str(transport.get("provider")).casefold() == "slack" and provider.get("actor_is_bot"))
 
 
 def _message_facts(message: Mapping[str, Any]) -> dict[str, Any]:
@@ -523,7 +588,7 @@ def _late_message(row):
 
 
 def place_call_message(ctx, metadata, name, args, place, ext_tool):
-    """The one place message the proposed action addresses. Use the resolved route or a proved waking-message gesture.
+    """The one place message the proposed action addresses: by the resolved route, or as a tool that names no thread can.
 
     A connector tool supplies its message selector; an automatic reply instead uses the actual covered input.
     No event from another route is shown here, and an unrelated call gets no later context at all.
@@ -533,7 +598,7 @@ def place_call_message(ctx, metadata, name, args, place, ext_tool):
     from ouroboros.own_sends import message_identity
     from ouroboros.presence_continuation import covered_reply_event
     from ouroboros.place_reply import _gesture_on_waking_message
-    from ouroboros.tool_effects import EFFECT_GESTURE, argument_value, connector_of, effect_of
+    from ouroboros.tool_effects import EFFECT_GESTURE, EFFECT_READ, argument_value, connector_of, effect_of
 
     presence = _mapping(metadata.get("presence"))
     event = _mapping(presence.get("event"))
@@ -563,11 +628,13 @@ def place_call_message(ctx, metadata, name, args, place, ext_tool):
     if type(ident) not in (str, int) or not (identity := str(ident).strip()):
         return {}
     if (not same and route and not (place.get("problem") or place.get("places_unreadable"))
-            and effect.effect == EFFECT_GESTURE and not argument_value(args, effect.thread)
+            and effect.effect != EFFECT_READ and not argument_value(args, effect.thread)
             and (connector := connector_of(name, ext_tool)) and connector == presence.get("transport_skill")
-            and _gesture_on_waking_message(metadata, effect, args)):
-        # A threadless gesture can identify the exact waking message, but cannot borrow a different account or
-        # narrow a contradictory resolved route. With no matched place, the call must name the account itself.
+            and (_gesture_on_waking_message(metadata, effect, args) if effect.effect == EFFECT_GESTURE
+                 else str(argument_value(args, effect.conversation) or "") == route[2])):
+        # A threadless gesture can identify the exact waking message; a threadless edit or deletion one message of this
+        # conversation, whose ids name it in any thread. Neither can borrow a different account or narrow a
+        # contradictory resolved route. With no matched place, the call must name the account itself.
         untargeted_thread = (*route[:3], "")
         same = ((not routes or routes == {untargeted_thread})
                 and (str(args.get("account_id") or "") == route[1]
@@ -675,4 +742,4 @@ def _snapshot_target(event, message, identity):
         if selected is not None and selected != candidate:
             return {**field, "text_status": "ambiguous in the captured thread"}
         selected = candidate
-    return selected or {**field, "text_status": "not recorded"}
+    return selected or {**field, "text_status": "not among the messages this turn received"}

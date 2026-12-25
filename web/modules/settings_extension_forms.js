@@ -185,17 +185,16 @@ export async function renderExtensionSettingsSections(root, sections, {
                 </form>
             `;
         }
-        return `<div class="settings-inline-note">Unsupported extension settings component ${idx + 1}: ${escapeHtml(type || 'unknown')}</div>`;
+        return `<div class="settings-inline-note">${escapeHtml(fmt('Unsupported extension settings component {number}: {type}', { number: idx + 1, type: type || { own: 'unknown' } }))}</div>`;
     };
     host.innerHTML = items.map((section) => {
-        const title = escapeHtml(section.title || section.section_id || section.key || 'Extension settings');
-        const skill = escapeHtml(section.skill || '');
+        const id = section.title ? '' : section.section_id || section.key || '';  // its form's title translates, an id never
         const components = Array.isArray(section.render?.components) ? section.render.components : [];
         return `
             <article class="settings-extension-section">
                 <div class="settings-extension-section-head">
-                    <strong>${title}</strong>
-                    ${skill ? `<span class="settings-inline-note">from ${skill}</span>` : ''}
+                    <strong${id ? ' data-i18n-authored' : ''}>${escapeHtml(section.title || id || 'Extension settings')}</strong>
+                    ${section.skill ? `<span class="settings-inline-note">${escapeHtml(fmt('from {skill}', { skill: section.skill }))}</span>` : ''}
                 </div>
                 <div class="settings-extension-components">
                     ${components.length ? components.map((component, idx) => componentHtml(section, component, idx)).join('') : '<div class="muted">No declarative components.</div>'}
@@ -347,12 +346,13 @@ export const skillForms = () => [...FORMS.values()];
 
 const skillOf = (path) => { try { return decodeURIComponent(String(path).split('/')[1] || ''); } catch { return ''; } };
 
+const ownTitle = (form) => (form?.sections.length === 1 ? String(form.sections[0].title || '') : '');
+
 /** A skill page's title: its one section's own title, else the skill's name; the id until the skills are read. The
  *  page without a skill is the list of them. */
 export function skillFormTitle(path) {
     const form = FORMS.get(skillOf(path));
-    const titled = form?.sections.length === 1 ? String(form.sections[0].title || '') : '';
-    return titled || form?.name || skillOf(path) || 'Skill settings';
+    return ownTitle(form) || form?.name || skillOf(path) || 'Skill settings';
 }
 
 // `skill` alone: one door per skill that registered a form. A list that could not be read says so and claims nothing.
@@ -379,7 +379,11 @@ function mountSkillList(container, { path, ctx }) {
         container.innerHTML = `<section class="ui-card settings-card" data-skill-forms>${doors.length
             ? `<div class="settings-rows">${doors.map((row) => settingsRow(row)).join('')}</div>`
             : `<p class="${failure ? 'ui-result' : 'settings-card-lead'}">${failure ? '' : 'No installed skill has settings.'}</p>`}</section>`;
-        if (failure) setResult(container.querySelector('.ui-result'), errorWords(failure));
+        // A skill's name (the row's own, or the note under its form's title) stands as written, as its card shows it.
+        container.querySelectorAll('[data-setting-row]').forEach((node, at) => {
+            node.querySelector(doors[at].meta ? '[data-setting-meta]' : '.ui-row-title')?.setAttribute('data-i18n-authored', '');
+        });
+        if (failure) setResult(container.querySelector('.ui-result'), errorWords(failure, { authored: true }));
         rows = bindSettingRows(container, { rows: doors,
             openDoor: (row, opener) => ctx.openSettings(`skill/${encodeURIComponent(row.id.slice('skill:'.length))}`, { opener }) });
     };
@@ -409,6 +413,8 @@ function mountSkillForm(container, { path, ctx }) {
     let serial = 0;
     let filling = null;
     const edits = new Map();
+    // Titled by the skill's name where its form has no title of its own: the name stands as written.
+    const retitle = () => ctx?.setLiteralTitle?.(ownTitle(FORMS.get(skill)) ? undefined : skillFormTitle(path));
     // A field the owner is in, or has typed into, is not redrawn: not by a read that starts now and not by one that
     // was on its way when the owner began (a skill changed elsewhere starts such a read at any moment).
     const untouched = () => !edits.size && !(host.contains(document.activeElement) && host !== document.activeElement);
@@ -418,9 +424,10 @@ function mountSkillForm(container, { path, ctx }) {
         const run = ++serial;
         const current = () => alive && run === serial && host.parentElement === container && untouched() && stillShown(ctx, path);
         try { await readSkills(); } catch (err) {
-            if (current() && !host.innerHTML) setResult(host.appendChild(Object.assign(document.createElement('p'), { className: 'ui-result' })), errorWords(err));
+            if (current() && !host.innerHTML) setResult(host.appendChild(Object.assign(document.createElement('p'), { className: 'ui-result' })), errorWords(err, { authored: true }));
             return;
         }
+        if (alive) retitle();
         if (current()) await renderExtensionSettingsSections(container, FORMS.get(skill)?.sections || [], {
             isCurrent: current, edits, nextEdit: () => ++serial, scrollFades,
         });
@@ -438,6 +445,7 @@ function mountSkillForm(container, { path, ctx }) {
     window.addEventListener('ouro:settings-page-shown', onShown);
     window.addEventListener('ouro:language-changed', sayRefusals);
     const offLifecycle = getContributions().onLifecycle(() => { if (onScreen(ctx, path)) void fill(); });  // as the list above
+    retitle();
     return Promise.resolve(fill()).then(() => ({
         unsaved: () => edits.size > 0,
         unmount() {

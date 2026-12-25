@@ -217,6 +217,41 @@ def test_unavailable_remote_engine_refused_in_room_work_and_start_choice(compose
     assert local_lead["lead"]["model"] == HERE
 
 
+def test_a_places_start_is_judged_on_the_model_its_project_will_run_it_on(isolated_runtime):
+    """A messenger's start names no model: consent is asked of the route the work takes, its Project's own model (behind
+    the routing rules, the ordinary one), else Main's. Where only the Project's server engine is not confirmed for it, a
+    new Project's among them, the work runs on Main and its receipt says so; nothing is refused that Main may take."""
+    from ouroboros.composer_cognition import _update_room
+    from ouroboros.tools.control_models import start_choice
+
+    root = isolated_runtime
+    _write(_settings())
+    for pid, name in (("garden", "Garden Room"), ("atlas", "Atlas Room")):
+        projects.create_project(root, pid, name=name, origin="owner_ui")
+    ctx = types.SimpleNamespace(drive_root=root, budget_drive_root=root, task_metadata={}, task_contract={})
+
+    def start(project_id):
+        return start_choice(ctx, "", None, project_id, presence_carrier=True)
+
+    assert start("") == start("atlas") == start("not-registered-yet") == ({}, "")  # local routes ask nothing
+    _update_room(root, "garden", lambda row: row.update(
+        {"model_choice": {"kind": "model", "model": THERE, "use_local": False}, recipients.ROOM_KEY: [_who()]}))
+    server = {"kind": "model", "model": THERE, "use_local": False}
+    for choice in (server, {"kind": "rules", "fallback": server}):
+        _update_room(root, "garden", lambda row: row.update({"model_choice": choice}))
+        carried, said = start("garden")  # the room is confirmed, the place's talk is not
+        assert carried == {"lead": {"source": "main"}} and "for work from a messenger: this work runs on Main" in said
+    _write({**_settings(), "OUROBOROS_MAIN_CHAT_MODEL": THERE})  # a new room copies it and holds no consent yet
+    assert start("not-registered-yet")[0] == {"lead": {"source": "main"}}
+    _write(_settings(THERE))
+    assert route_choice.following_route("main") == (THERE, False)
+    with pytest.raises(ValueError, match="not confirmed for it"):  # Main's engine is not confirmed for it either
+        start("garden")
+    _write(_settings(THERE, grants=[_grant("main"), _grant("consciousness")]))
+    assert start("garden") == ({}, "")
+    assert start("atlas") == ({}, ""), "a Project on its own local model asks nothing of the server Main moved to"
+
+
 def test_a_start_stamp_speaks_for_its_work_only_in_the_room_it_started_in(isolated_runtime):
     from ouroboros.composer_cognition import _update_room
 
@@ -641,7 +676,7 @@ def test_a_works_own_card_confirmation_stays_with_a_new_choice_of_that_very_reci
         owner_model.admit(task_id, {"request_id": "key-1", "action": "set", "model": "openai::eye-small", "use_local": False})
     assert lead() == {"source": "owner", "model": "openai::eye-small", "use_local": False}, "no card follows it there"
     owner_model.admit(task_id, {"request_id": "follow-1", "action": "follow"})
-    assert lead() == {"source": "main"} and not sent(THERE), "following Main is another choice: the card stays behind"
+    assert lead() == {"source": "main", "chosen": True} and not sent(THERE), "following Main is another choice: the card stays behind"
 
 
 def test_choosing_again_the_recipient_a_works_own_stamp_speaks_for_keeps_that_stamp_and_follow_clears_it_everywhere(
@@ -697,6 +732,16 @@ def test_an_ordinary_root_speaking_for_a_place_is_stamped_for_the_role_it_sends_
     own = admitted("placed-4", project=_CONFIRMED, metadata=bound)
     assert own[recipients.STARTED_KEY] == _stamp("placed-4", scope="room", room="confirmed", place=True), "the room's grant"
     assert recipients.STARTED_KEY not in admitted("placed-5", project=_OWN, metadata=bound), "its room never confirmed it"
+    fell = admitted("placed-8", project={**_OWN, "processing_choice": "ultrafast"}, metadata={**bound, "lead": {"source": "main"}})
+    assert recipients.STARTED_KEY not in fell, "following Main there borrows no consent of Main's for that room"
+    assert route_choice.PROCESSING_KEY not in fell, "nor the tier chosen for the room's own model"
+    named = admitted("placed-9", project={**_FOLLOWS, recipients.ROOM_KEY: [_who()]}, metadata={
+        **bound, "lead": {"source": "owner_words", "model": THERE, "use_local": False, "cited": "that one"}})
+    assert named[recipients.STARTED_KEY] == _stamp("placed-9", scope="room", room="follows", place=True), (
+        "a model named for this work is judged by its room's own grant, though the room follows Main")
+    for later in ({"_attempt": 2}, {"metadata": {**bound, "continuation": {"predecessor": "placed-0"}}}):
+        assert "lead" not in admitted("placed-0", project=_CONFIRMED, **{"metadata": bound, **later}), (
+            "work begun on Main before its Project's model reached a place's work stays there")
     assert recipients.STARTED_KEY not in admitted("turn-9", _presence_turn=True, metadata={"presence": _PLACE})
     assert recipients.STARTED_KEY not in admitted("wake-9", metadata={"model_role": "consciousness", "presence": _PLACE})
     records.update({"placed-1": {"metadata": owner}, "placed-2": {"metadata": mind},

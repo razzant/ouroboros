@@ -80,9 +80,7 @@ def test_contributor_mixed_panel_keeps_packet_limit():
 
 
 def test_contributor_trust_boundary_covers_functional_review_dependencies():
-    from ouroboros.tools.review_helpers import CANONICAL_GOVERNANCE_DOCS
-
-    assert set(CANONICAL_GOVERNANCE_DOCS) <= _REVIEW_SUBSTRATE_PATHS and "docs/DESIGN.md" in CANONICAL_GOVERNANCE_DOCS
+    assert {"BIBLE.md", "docs/DEVELOPMENT.md", "docs/DESIGN.md", "docs/CHECKLISTS.md"} <= _REVIEW_SUBSTRATE_PATHS
     assert {
         "docs/ARCHITECTURE.md",
         "ouroboros/capability_evidence.py",
@@ -760,8 +758,6 @@ def test_a_pinned_fifty_row_panel_rides_no_environment_and_runs_as_it_was_resolv
 @pytest.mark.parametrize("source", ["environment", "keys_file", "mirrored", "saved", "mirrored_fallback",
                                     "saved_mirror", "saved_unhealthy", "missing"])
 def test_pinned_contributor_launch_keeps_operator_keys_but_not_cleared_mirrors(tmp_path, monkeypatch, source):
-    import asyncio
-
     import scripts.run_external_review as module
     from ouroboros import config as cfg
     from ouroboros.llm import LLMClient
@@ -811,7 +807,7 @@ def test_pinned_contributor_launch_keeps_operator_keys_but_not_cleared_mirrors(t
         raise StubTransportReached
 
     monkeypatch.setattr(module, "_openrouter_key_health", health)
-    monkeypatch.setattr(LLMClient, "_make_no_proxy_async_client", transport)
+    monkeypatch.setattr(LLMClient, "_make_no_proxy_client", transport)
     block_network_except_socketpair(monkeypatch, lambda *_a, **_kw: pytest.fail("unexpected network call"))
     args = SimpleNamespace(contributor=True, drive_root="", run_cap_usd=5, attach_host_engine=False,
                            base_ref="base", head_ref="proposal")
@@ -834,8 +830,7 @@ def test_pinned_contributor_launch_keeps_operator_keys_but_not_cleared_mirrors(t
     with task_settings_scope(launch), settings_read_environ(launch.environ), fresh_wave():
         assert probed == ([broken, backup] if expected == backup else [expected])
         with pytest.raises(StubTransportReached):
-            asyncio.run(LLMClient().chat_async(model=model, messages=[{"role": "user", "content": "fixture"}],
-                                               no_proxy=True))
+            LLMClient().chat(model=model, messages=[{"role": "user", "content": "fixture"}], no_proxy=True)
         assert sent == [("openrouter", "vendor/model-fixture", expected)]
         settings.write_text(json.dumps({key: "must-not-be-used-after-pin-drift"}), encoding="utf-8")
         assert runtime_setting(key, "") == ""  # an invalidated pin still refuses a credential at the live read

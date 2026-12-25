@@ -77,15 +77,16 @@ const ARCHIVES = {
     venv: { name: 'venv.zip', files: 0, size: 0, excluded: 1, available: false },
 };
 
-test('the Files row renders real links and a folder tooltip, never a nested file address', () => {
+test('the Files row renders real links and a folder that opens its list, never a nested file address', () => {
     const html = render(projectResultArtifacts(TASK, RECORDS, ARCHIVES));
     assert.match(html, /data-result-files/);
     assert.match(html, /<span class="chat-live-line-time">6 files<\/span>/);
     assert.match(html, /<a class="md-link" href="\/api\/tasks\/task-files\/artifacts\/report\.md" download="report\.md">report\.md<\/a> · 2\.1 KB/);
     assert.match(html, /notes\.md · 10 bytes · missing/);
     assert.match(html, /listed\.txt<\/a> · 5 bytes · unverified/);
-    assert.match(html, /<span title="repo\/README\.md\nrepo\/src\/app\.py"><a class="md-link" href="\/api\/tasks\/task-files\/artifacts\/repo\.zip\?archive=repo" download="repo\.zip">repo\/<\/a> · folder · 1 file · 500 bytes · 1 not archived<\/span>/);
-    assert.match(html, /<span title="venv\/lib\/json\.py">venv\/ · folder · 1 file · 1\.0 KB · no archive<\/span>/);
+    assert.match(html, /<summary><span><a class="md-link" href="\/api\/tasks\/task-files\/artifacts\/repo\.zip\?archive=repo" download="repo\.zip">repo\/<\/a> · folder · 1 file · 500 bytes · 1 not archived<\/span><\/summary><div><span class="md-li">• repo\/README\.md<\/span><span class="md-li">• repo\/src\/app\.py<\/span><\/div>/);
+    assert.match(html, /<summary><span>venv\/ · folder · 1 file · 1\.0 KB · no archive<\/span><\/summary><div><span class="md-li">• venv\/lib\/json\.py<\/span><\/div>/);
+    assert.doesNotMatch(html, /title=/, 'a phone has no hover');
     assert.equal((html.match(/href=/g) || []).length, 3);
     assert.doesNotMatch(html, /artifacts\/json\.py|artifacts\/README|relpath=/, 'no bare or nested member address');
 });
@@ -118,13 +119,13 @@ test('earlier capture members keep distinct exact addresses under one folder dis
     assert.doesNotMatch(html, /href="[^"]*\/(current|missing|released|pending|invalid)\.txt/);
 });
 
-test('the row bounds its length, escapes names and lists at most twenty tooltip paths', () => {
+test('the row bounds its length, escapes names and lists at most twenty files of a folder', () => {
     const many = Array.from({ length: 12 }, (_, index) => ({ name: `f${index}.txt`, size: 1, status: 'ready' }));
     const tree = Array.from({ length: 25 }, (_, index) => ({ name: `m${index}`, relpath: `tree/m${index}`, size: 1 }));
     const html = render(projectResultArtifacts(TASK, [...many, ...tree]));
     assert.equal((html.match(/class="md-li">•/g) || []).length, 8);
     assert.match(html, /\+29 more files/, 'four root files and the 25-file folder are counted, not dropped');
-    assert.match(render(projectResultArtifacts(TASK, tree)), /tree\/m19\n… 5 more"/);
+    assert.match(render(projectResultArtifacts(TASK, tree)), /• tree\/m19<\/span><span class="md-li">… 5 more<\/span><\/div>/);
     const hostile = render(projectResultArtifacts(TASK, [
         { name: '<img src=x onerror=1>.md', size: 1, status: 'missing' },
         { name: 'a', relpath: '"><b>/a', size: 1, status: 'ready' },
@@ -151,7 +152,7 @@ test('the Files row and material reader distinguish POSIX name bytes from litera
     assert.ok(html.includes(String.raw`fixture-\xff.txt · download unavailable`));
     assert.ok(html.includes(String.raw`fixture-\\xff.txt · download unavailable`));
     assert.ok(html.includes(String.raw`folder\x80/ · folder · 1 file · no archive`));
-    assert.ok(html.includes(`title="${String.raw`regular/fixture-\xff.txt`}\n${String.raw`regular/fixture-\\xff.txt`}"`));
+    assert.ok(html.includes(String.raw`• regular/fixture-\xff.txt</span><span class="md-li">• regular/fixture-\\xff.txt</span>`));
     assert.equal((html.match(/href=/g) || []).length, 1);
     assert.match(html, /файл🪶\.txt<\/a>/);
     assert.doesNotMatch(html, /[\uD800-\uDFFF]/u);
@@ -243,6 +244,18 @@ test('a retired capture source keeps Files openable even with no file rows', () 
     assert.deepEqual(record.items, []);
 });
 
+test('a stopped task says that its edits stayed in the folder; one that never ran says nothing', () => {
+    const record = { groupId: TASK, items: [] };
+    const said = ['The task was stopped while a session could still be writing in its folder, so the changes are not in the result. They are still in the folder.',
+        'The changes in the task\'s folder could not be saved when it was stopped.'];
+    const detail = { status: 'cancelled', artifact_status: 'missing', artifact_error: 'Task cancelled before workspace patch finalization.', artifacts: [] };
+    assert.equal(syncResultFilesItem(record, detail), false);
+    for (const artifact_error of said) {
+        assert.equal(syncResultFilesItem(record, { ...detail, artifact_error, workspace_capture_gap: 'not_saved_at_stop' }), true);
+        assert.ok(render(record.items[0].resultArtifacts).includes(artifact_error));
+    }
+});
+
 test('the typed capture gap keeps earlier rows out of the ordinary limit even without an error message', () => {
     const record = { groupId: TASK, items: [] };
     const ordinary = Array.from({ length: 12 }, (_, i) => ({ name: `report-${i}.txt`, status: 'ready' }));
@@ -271,6 +284,24 @@ test('the typed capture gap keeps earlier rows out of the ordinary limit even wi
     assert.equal(syncResultFilesItem(record, { ...detail,
         workspace_capture: { status: 'ready', manifest: 'captures/1/workspace_patch.json' } }), true);
     assert.doesNotMatch(render(record.items[0].resultArtifacts), /could not be linked|missing\.zip/);
+});
+
+test('a file left out of the result is named in the Files row', () => {
+    const record = { groupId: TASK, items: [] };
+    const manifest = { kind: 'workspace_patch_manifest', name: 'workspace_patch.json', size: 10, status: 'ready',
+        left_out: Array.from({ length: 9 }, (_, index) => ({ path: index ? `big${index}.bin` : 'a<b>.env', reason: index ? 'why' : 'dotenv secret',
+            ...(index === 1 && { files: 2 }) })), left_out_total: 12 };
+    assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [manifest] }), true);
+    const html = render(record.items[0].resultArtifacts);
+    assert.match(html, /<summary>Not included in the result: a&lt;b&gt;\.env, big1\.bin \(2 files\), .*big7\.bin, … 4 more<\/summary>/);
+    assert.match(html, /• a&lt;b&gt;\.env: may hold passwords or keys<.*• big8\.bin: why<.*does not delete it from the folder/);
+    const rare = { path: 'late.txt', reason: 'gone or unreadable when the patch was made' };
+    const alias = { path: 'LATE.txt', reason: 'same workspace entry as a recovery-only path' };
+    assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [{ ...manifest, left_out: [rare, alias], left_out_total: 2 }] }), true);
+    assert.match(render(record.items[0].resultArtifacts), /late\.txt: gone or unreadable when the result was saved<.*LATE\.txt: another name of a file that was kept separately/);
+    // A result that left nothing out, or was written before the fact was kept, says nothing of it.
+    assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [{ ...manifest, left_out: undefined }] }), true);
+    assert.doesNotMatch(render(record.items[0].resultArtifacts), /Not included/);
 });
 
 const SAVED = { name: 'work-saved-at-wrap-up-task-files.md', request_id: 'ci_1' };

@@ -748,7 +748,7 @@ def test_s12_sigkill_mid_run_restart_recovers_custody_without_orphans(
                     server.stop()
 
         # A crash is not an owner Stop and no wake: the sleeper stays parked and its
-        # healthy leaf live (ARCHITECTURE §6 "Durable custody"), observed by the new body.
+        # healthy leaf live (ARCHITECTURE §6.8 "A sleep holds only the task that sleeps"), observed by the new body.
         observed_before = len(daemon.calls("GET", f"/v2/runs/{run_id}"))
         with ScriptedStubModel([]) as stub_b:
             server_b = start_server(e2e_clone, root, keyless_settings(

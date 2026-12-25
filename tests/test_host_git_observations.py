@@ -194,6 +194,81 @@ def test_pr_integration_checks_content_before_writing(tmp_path, monkeypatch, cha
             assert _git(repo, "log", "-1", "--format=%s") == "feature"
 
 
+@pytest.mark.parametrize(("setting", "fate"), [
+    pytest.param((), "merged", id="no-setting"),
+    pytest.param(("diff.external", "echo"), "merged", id="own-diff-program"),
+    pytest.param(("color.ui", "always"), "merged", id="colour-always"),
+    pytest.param(("apply.whitespace", "fix"), "merged", id="whitespace-fixed-on-apply"),
+    pytest.param((), "renamed", id="a-rename-follows-the-target"),
+    pytest.param(("diff.external", "echo"), "conflict", id="own-diff-program-and-a-conflict"),
+    pytest.param(("diff.external", "echo"), "seed.txt", id="a-person-saves-the-adapted-file"),
+    pytest.param(("color.ui", "always"), "feature.txt", id="a-person-saves-a-file-of-the-branch"),
+    pytest.param((), "image.bin", id="a-program-makes-the-ignored-file-again"),
+])
+def test_a_staged_adaptation_reaches_the_merge_or_comes_back_whole(tmp_path, monkeypatch, setting, fate):
+    """The adaptation leaves the folder while the branches change. It ends staged on the merge, or staged again on the
+    integration branch, or the answer says that it is not back and names the command that shows it."""
+    from ouroboros.tools import git_pr
+    from ouroboros.tools.registry import ToolContext
+
+    repo = _repo(tmp_path)
+    ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "data", branch_dev="ouroboros")
+    seed = repo / "seed.txt"
+    (repo / ".gitignore").write_text("*.bin\n", encoding="utf-8")  # the adaptation takes image.bin out of this rule
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore")
+    _git(repo, "checkout", "-qb", "integrate/pr-1")
+    (repo / "feature.txt").write_text("incoming work\n", encoding="utf-8")
+    _git(repo, "add", "feature.txt")
+    _git(repo, "commit", "-qm", "feature")
+    if fate in {"conflict", "renamed"}:  # the merge itself is clean; the target changed the file the adaptation touches
+        _git(repo, "checkout", "-q", "ouroboros")
+        seed.write_text("the target's own seed\n", encoding="utf-8")
+        _git(repo, "commit", "-qam", "target")
+        _git(repo, "checkout", "-q", "integrate/pr-1")
+    if setting:
+        _git(repo, "config", *setting)
+    if fate == "renamed":
+        seed.rename(repo / "moved.txt")
+    else:
+        seed.write_text("adapted seed, two spaces kept  \n", encoding="utf-8")
+    (repo / ".gitignore").write_text("*.bin\n!image.bin\n", encoding="utf-8")
+    (repo / "image.bin").write_bytes(b"\0a picture")
+    assert git_pr._stage_adaptations(ctx).startswith("✅")
+    adapted, rows = _git(repo, "write-tree"), _git(repo, "ls-files", "-s", "--", "seed.txt", "image.bin")
+    original = git_pr._g
+
+    def saved_meanwhile(args, cwd, **kwargs):
+        result = original(args, cwd, **kwargs)
+        if args == ["checkout", "ouroboros"] and "." in fate:
+            (repo / fate).write_text("saved by a person\n", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(git_pr, "_g", saved_meanwhile)
+
+    result = git_pr._stage_pr_merge(ctx, "integrate/pr-1")
+
+    branch, staged = _git(repo, "rev-parse", "--abbrev-ref", "HEAD"), _git(repo, "write-tree")
+    if fate in {"merged", "renamed"}:
+        assert result.startswith("✅"), result
+        assert _git(repo, "ls-files", "-s", "--", "seed.txt", "image.bin") == rows
+        assert _git(repo, "rev-parse", "MERGE_HEAD") == _git(repo, "rev-parse", "integrate/pr-1")
+        if fate == "renamed":
+            assert (repo / "moved.txt").read_text(encoding="utf-8") == "the target's own seed\n"
+    elif fate == "conflict":
+        assert "re-apply failed" in result and result.endswith("Back on 'integrate/pr-1' with the staged adaptation."), result
+        assert (branch, staged) == ("integrate/pr-1", adapted)
+    else:  # what the person saved stays, nothing is staged beside it, and the command of the answer shows the adaptation
+        assert (repo / fate).read_text(encoding="utf-8") == "saved by a person\n"
+        there = "ouroboros" if fate == "feature.txt" else "integrate/pr-1"
+        said = "Not back on 'integrate/pr-1': " if fate == "feature.txt" else "Back on 'integrate/pr-1' without the staged adaptation: "
+        assert branch == there and f"\n{said}error: " in result, result
+        assert staged == _git(repo, "rev-parse", "HEAD^{tree}")
+        hint = result.partition("whole: git ")[2].removesuffix(" shows it.").split()
+        assert hint[-1] == adapted and "+adapted seed" in _git(repo, *hint), result
+    assert _git(repo, "diff", "--name-only") == ("seed.txt" if fate == "seed.txt" else "")  # the folder holds what is staged
+
+
 @pytest.mark.parametrize(("rename", "binary_metadata", "comparison"), [
     pytest.param("renamed file.txt", False, "worktree", id='portable-name-text-metadata-worktree'),  # binary, mode and rename changes on every host
     pytest.param("renamed file.txt", False, "tree", id='portable-name-text-metadata-tree'),  # binary, mode and rename changes on every host

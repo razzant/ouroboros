@@ -29,7 +29,7 @@ from ouroboros.extension_ui_validation import WIDGET_START_MODES
 from ouroboros.installation_stop import confirm_absent
 from ouroboros.store import StoreError
 from ouroboros.gateway._helpers import json_error, request_drive_root, request_json_or
-from ouroboros.utils import atomic_write_json, read_json_dict
+from ouroboros.utils import atomic_write_json, read_json_dict, read_json_strict
 
 log = logging.getLogger(__name__)
 _READ_HEADERS = {"Cache-Control": "private, no-store"}
@@ -444,6 +444,12 @@ def _stored_preferences(path: pathlib.Path) -> dict[str, Any]:
     return _preferences_of(read_json_dict(path))
 
 
+def _preferences_to_change(path: pathlib.Path) -> dict[str, Any]:
+    """What a write starts from. A read that failed raises its ``OSError``: from the defaults the write would keep its
+    own group and lose every other choice. A damaged file holds none of them, and starts anew."""
+    return _preferences_of(read_json_strict(path, anew=True))
+
+
 def _preferences_of(stored: dict[str, Any] | None) -> dict[str, Any]:
     """``welcome`` has no Settings control and is edited by hand, so
     a value the POST contract would refuse reads as the default instead of taking every
@@ -464,7 +470,7 @@ def record_model_recent(drive_root: Any, model: str, use_local: bool = False) ->
     route = {key: choice[key] for key in ("model", "use_local")}
     path = pathlib.Path(drive_root) / "state" / "ui_preferences.json"
     with _preferences_lock(path):
-        prefs = _stored_preferences(path)
+        prefs = _preferences_to_change(path)
         prefs["model_recents"] = [route, *(item for item in prefs["model_recents"] if item != route)][:_MAX_MODEL_RECENTS]
         atomic_write_json(path, prefs, trailing_newline=True)
 
@@ -533,7 +539,7 @@ async def api_ui_preferences_post(request: Request) -> JSONResponse:
         visibility = _contribution_visibility_ops(body)
         pins = _model_pin_ops(body)
         with _preferences_lock(path):
-            prefs = _stored_preferences(path)
+            prefs = _preferences_to_change(path)
             incoming = _normalize_preferences(body, fill_defaults=False)
             for group in ("voice", "contributions"):
                 if group in incoming:
@@ -598,7 +604,7 @@ async def api_ui_preferences_post(request: Request) -> JSONResponse:
             atomic_write_json(path, prefs, trailing_newline=True)
     except ValueError as exc:
         return json_error(str(exc), 400)
-    except TimeoutError as exc:
+    except OSError as exc:  # busy, not read or not written: nothing was saved
         return json_error(str(exc), 503)
     except StoreError as exc:
         return json_error(f"dialogue history unavailable: {exc}", 503)

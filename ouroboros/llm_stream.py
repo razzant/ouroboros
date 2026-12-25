@@ -162,29 +162,23 @@ def _index(value: Any) -> int:
 
 
 def _adjacent(last: Any, item: dict) -> bool:
-    """Continuation of the last record: ``type`` and ``id`` absent on either side or equal.
-
-    Unsigned text records must stay id-less-mergeable (the #856 fix itself); a signed
-    record is closed by its signature (``_closed_by_signature``). Opaque
-    ``reasoning.encrypted`` data stays discrete only by the provider's ``id``: it
-    usually carries one, and two id-less encrypted records in a row would fuse
-    (recorded without an id, never yet two in a row).
-    """
+    """Compatible neighbors: each of ``type`` and ``id`` is absent on either side or equal."""
     return isinstance(last, dict) and all(
         last.get(key) is None or item.get(key) is None or last.get(key) == item.get(key)
         for key in ("type", "id"))
 
 
-def _closed_by_signature(last: dict, item: dict) -> bool:
-    """A signature is the last fact of the record it signs: content after it opens the next one.
+def _starts_reasoning_record(last: dict, item: dict) -> bool:
+    """Content after a signature, or a second whole encrypted payload, opens a record.
 
-    OpenRouter streams the thinking blocks of one Anthropic answer id-less, each ending
-    in a signature-only delta (a signature arrives whole, in one delta), and their
-    ``index`` is a block ordinal there while Gemini repeats 0, so ``index`` cannot be
-    the boundary; a delta that adds nothing still joins the signed record. A record
-    fused from two blocks is refused on replay; OpenRouter's own SDK fuses them too
-    (keeping the first signature), so it is no reference for this boundary.
+    OpenRouter's id-less Anthropic text fragments join until a whole signature (#856).
+    Fusing signed blocks breaks replay. Gemini can repeat ``index`` or send the same
+    opaque ``data`` twice, once without an id and once bound to a tool call (#5972).
+    Empty and metadata-only tails still join a compatible record.
     """
+    if last.get("type") == "reasoning.encrypted" and all(
+            isinstance(row.get("data"), str) and row["data"] for row in (last, item)):
+        return True
     return (isinstance(last.get("signature"), str) and bool(last["signature"])
             and any(item.get(field) for field in ("text", "summary", "data", "signature")))
 
@@ -246,10 +240,9 @@ def _delta(target: dict, update: dict, note: Callable[[str], None], *,
 
 def _merge_list_item(key: str, current: list, item: Any, note: Callable[[str], None], *,
                      chat_path: tuple | None = None) -> None:
-    """List identity is a property of the wire field: ``reasoning_details`` records are
-    reassembled by type transition and closed by their signature (the ``index`` they
-    carry is no record key on every route); every other list keys on ``index``, and an
-    index-less tool-call fragment continues the last call."""
+    """``reasoning_details`` follows arrival order, adjacent identity and payload
+    boundaries; ``index`` is not a universal key there. Other lists key on
+    ``index``, and an index-less tool-call fragment continues the last call."""
     if not isinstance(item, dict):
         current.append(copy.deepcopy(item))
         return
@@ -257,7 +250,7 @@ def _merge_list_item(key: str, current: list, item: Any, note: Callable[[str], N
     if key == "reasoning_details":
         if "type" not in item:
             note(f"{key}: item without type")
-        if current and _adjacent(current[-1], item) and not _closed_by_signature(current[-1], item):
+        if current and _adjacent(current[-1], item) and not _starts_reasoning_record(current[-1], item):
             match = current[-1]
     else:
         index = item.get("index")
@@ -747,8 +740,8 @@ class _SSEFrames:
 
 
 class _StreamAssembly:
-    def __init__(self, response: Any, native: bool, expected_choices: int, *, defer_binding: bool = False,
-                 responses: bool = False, opencode_go: bool = False, started_mono: float | None = None):
+    def __init__(self, response: Any, native: bool, expected_choices: int, *, responses: bool = False,
+                 opencode_go: bool = False, started_mono: float | None = None):
         from ouroboros.usage_accounting import (
             AttemptReservation, current_physical_attempt_drive_root, last_physical_attempt_capture,
         )
@@ -757,8 +750,6 @@ class _StreamAssembly:
         self.reservation = (AttemptReservation(capture.attempt_id, root, capture.model, capture.provider, None)
                             if capture is not None and root is not None else None)
         self.cost_keys = ("cost",) if opencode_go else ("cost", "total_cost")
-        self.defer_binding = defer_binding
-        self.pending_generations = []
         self.generation_id = ""
         self.generation_conflict = False
         self.conflicting_generation_id = ""
@@ -785,21 +776,12 @@ class _StreamAssembly:
             self.conflicting_generation_id = generation_id
         else:
             self.generation_id = generation_id
-        self.pending_generations.append(generation_id)
         # The prior ID's write cannot certify a newly observed conflict.
-        # Parsing can raise before the async caller drains this pending write.
         self.generation_bound = False
-        if not self.defer_binding:
-            self.bind_pending_generations()
-
-    def bind_pending_generations(self) -> None:
-        """One transaction per newly observed ID; async callers join off-loop."""
-        pending, self.pending_generations = self.pending_generations, []
         try:
             from ouroboros.usage_accounting import bind_provider_generation
 
-            for generation_id in pending:
-                bind_provider_generation(generation_id, reservation=self.reservation)
+            bind_provider_generation(generation_id, reservation=self.reservation)
             self.generation_bound = bool(self.reservation) and not self.generation_binding_error
         except Exception as exc:
             # Evidence retention must not turn a usable answer into a retry.
@@ -963,38 +945,4 @@ def consume_stream(stream: Any, *, native: bool = False, expected_choices: int =
         raise exc
     finally:
         cancel_timers()
-    return assembly.completed_response(body)
-
-
-async def consume_stream_async(stream: Any, *, expected_choices: int = 1, responses: bool = False,
-                               opencode_go: bool = False, started_mono: float | None = None) -> AssembledResponse:
-    from ouroboros._usage_wait import presend_off_loop
-    from ouroboros.deadline_utils import next_stream_chunk_async
-
-    response = getattr(stream, "response", stream)
-    assembly = _StreamAssembly(response, False, expected_choices, defer_binding=True, responses=responses,
-                               opencode_go=opencode_go, started_mono=started_mono)
-    body = None
-    try:
-        if assembly.pending_generations:
-            await presend_off_loop(assembly.bind_pending_generations)
-        aiter = response.aiter_bytes().__aiter__()
-        while True:
-            ok, chunk = await next_stream_chunk_async(aiter)
-            if not ok:
-                break
-            done = assembly.feed(chunk)
-            if assembly.pending_generations:
-                await presend_off_loop(assembly.bind_pending_generations)
-            if done:
-                break
-        body = assembly.result()
-        if assembly.pending_generations:
-            await presend_off_loop(assembly.bind_pending_generations)
-        await response.aclose()
-    except BaseException as exc:
-        assembly.retain(complete=assembly.accumulator.done, error=exc, assembled=body)
-        with suppress(BaseException):  # Preserve the original stream/cancellation cause.
-            await response.aclose()
-        raise
     return assembly.completed_response(body)

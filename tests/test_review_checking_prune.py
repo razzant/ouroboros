@@ -11,12 +11,14 @@ import errno
 import json
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 from ouroboros import delegate_custody_current as current
+from ouroboros import maintenance_jobs
 from ouroboros import review_checking as rc
 from ouroboros import review_checking_prune as rp
 from ouroboros import review_continuation
@@ -190,6 +192,41 @@ def test_a_turn_prepared_before_the_pass_keeps_its_copy(tmp_path, monkeypatch):
     _custody(monkeypatch, settled=[area], started=turn_one_started)  # only turn 1's run, settled
     rp.prune_review_checkouts(root, set())
     assert (area / "turn-2.log").read_bytes() == LOG
+
+
+@pytest.mark.parametrize("found, asked, goes", [("turn-1", "2026-01-01T00:00:00+00:00", False), ("turn-1", "", True),
+                                                ("turn-2", "2026-01-01T00:00:00+00:00", True)],
+                         ids=["the_turn_before", "a_copy_handed_on_in_place", "its_own_start"])
+def test_a_run_found_late_proves_only_the_copy_it_worked_in(tmp_path, monkeypatch, found, asked, goes):
+    """A read that finds the run of a lost start dates it by the finding (#5843). Turn 1's says nothing about the copy
+    turn 2 took in the same folder before its own start was recorded; turn 2's own run ends that copy, and so does
+    turn 1's where the copy itself passed to turn 2, for that run was asked for after the copy was made."""
+    root, source = _frozen(tmp_path)
+    area = _thread(root, source, "turn-1")
+    _work(area)
+    assert rc.capture_seat_evidence(root, TASK, "turn-1")["status"] == "retained"
+    assert _thread(root, source, "turn-2") == area
+    (area / "turn-2.log").write_bytes(LOG)
+    _custody(monkeypatch, settled=[area])
+    for run in current.task_snapshot(root, TASK)["runs"].values():
+        run.window_started_at, run.request_event = "", {"operation_id": found, "ts": asked or utc_now_iso()}
+    rp.prune_review_checkouts(root, set())
+    assert area.exists() is not goes
+
+
+@pytest.mark.parametrize("found, goes", [("op-before", False), ("op-holder", True)])
+def test_a_one_shot_copy_handed_to_a_continuation_goes_by_its_holders_run(tmp_path, monkeypatch, found, goes):
+    """Such a copy keeps the operation it was made for and names its holder apart. Made again after both starts were asked
+    for, it is ended by the holder's run, found late, and not by the one it was handed on from."""
+    root, source = _frozen(tmp_path)
+    area = _seat(root, source, "op-before")
+    rc.terminal_seat_evidence(root, TASK, "op-before", {"summary": {"id": "run", "state": "interrupted"}}, hold=True)
+    review_continuation.transfer_checking_copy(root, TASK, "op-before", "op-holder")
+    _custody(monkeypatch, settled=[area])
+    for run in current.task_snapshot(root, TASK)["runs"].values():
+        run.window_started_at, run.request_event = "", {"operation_id": found, "ts": "2026-01-01T00:00:00+00:00"}
+    rp.prune_review_checkouts(root, set())
+    assert area.exists() is not goes
 
 
 def test_views_used_since_the_process_began_are_kept(tmp_path, monkeypatch):
@@ -423,6 +460,119 @@ def test_repeated_folder_reviews_leave_only_evidence(tmp_path, monkeypatch):
     checkouts = root / "state" / "review_checkouts"
     assert not (checkouts / "views").exists()
     assert sum(path.stat().st_size for path in checkouts.rglob("*") if path.is_file()) < 1024 * 1024
+
+def test_a_lap_goes_on_from_the_copy_the_last_pass_reached(tmp_path, monkeypatch):
+    """Every pass here has time for one copy. Only the one that judged the last ends the lap, and what a copy judged
+    passes ago needs stays then."""
+    root, source = _frozen(tmp_path)
+    kept = _seat(root, source, "op-kept")
+    other = directory_source(tmp_path / "subject", root)
+    (tmp_path / "subject" / "check.py").write_bytes(b"# another candidate\n")
+    done = [_seat(root, directory_source(tmp_path / "subject", root) if n else other, f"op-{n}") for n in range(3)]
+    views = {Path(json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))["source"]["view"]) for area in done}
+    _custody(monkeypatch, running=[kept], settled=done)
+    turn, reached = {"after": "", "lap": []}, []
+    for left in (3, 2, 1, 0):
+        report = rp.prune_review_checkouts(root, set(), views_since=time.time() + 1, now=time.time() + LATER,
+                                           enough=lambda: True, **turn)
+        turn = {"after": report["cursor"], "lap": json.loads(json.dumps(report["lap"]))}
+        reached.append(report["cursor"])
+        assert report["errors"] == [] and report.get("partial", False) is bool(left) is not ("views_done" in report)
+        assert Path(source["view"]).exists() and all(view.exists() for view in views) is bool(left)
+    assert reached == [*sorted(area.parent.name for area in (kept, *done))[:3], ""] and turn["lap"] == []
+    assert kept.is_dir() and not any(area.exists() for area in done)
+    assert report["holds"] == [{"class": "run_open", "count": 1, "example": kept.parent.name}], "of the whole lap"
+    assert rp.prune_review_checkouts(root, set(), **turn)["holds"] == report["holds"], "the next lap counts anew"
+
+
+def test_a_restart_does_not_begin_the_lap_again(tmp_path, monkeypatch):
+    root, source = _frozen(tmp_path)
+    areas = sorted((_seat(root, source, f"op-{n}") for n in range(4)), key=lambda area: area.parent.name)
+    _custody(monkeypatch, running=areas[:1], settled=areas[1:])
+    monkeypatch.setattr(sm, "DATA_DIR", root)
+    monkeypatch.setattr(sm, "_startup_live_task_ids", lambda _root, include_pending=False: set())
+    judged, copy_run_state = [], rp._copy_run_state
+    monkeypatch.setattr(rp, "_copy_run_state", lambda *args: judged.append(Path(args[2])) or copy_run_state(*args))
+
+    monkeypatch.setattr(sm, "CUSTODY_SWEEP_SEC", -1)  # a pass has time for one copy
+    sm._prune_review_checkouts()
+    monkeypatch.setattr(sm, "CUSTODY_SWEEP_SEC", 600)
+    stopping = threading.Event()
+    monkeypatch.setattr(rp, "_copy_present", lambda home: judged[-1:] == areas[1:2] and stopping.set() or home.is_dir())
+    sm._prune_review_checkouts(stop_event=stopping)
+    assert judged == areas[:2] and not areas[1].exists(), "the second pass went on, and a Restart ended it"
+    row = maintenance_jobs.job(root, "review_checkout_prune")
+    assert (row["cursor"], row["released"]) == (areas[1].parent.name, 1), "with what it released on record"
+    sm._prune_review_checkouts()
+    assert judged == areas and [area.is_dir() for area in areas] == [True, False, False, False]
+    row = maintenance_jobs.job(root, "review_checkout_prune")
+    assert row["cursor"] == "" and row["lap"] == [] and [(hold["class"], hold["count"]) for hold in row["holds"]] == [("run_open", 1)]
+
+
+def test_a_stop_among_the_checkouts_leaves_the_laps_end_to_the_next_pass(tmp_path, monkeypatch):
+    root, source = _frozen(tmp_path)
+    done, running = _seat(root, source, "op-done"), _seat(root, source, "op-running")
+    _custody(monkeypatch, settled=[done], running=[running])
+    for name in ("a-checkout", "b-checkout"):  # nobody recorded whose they are: each is held
+        (root / "state" / "review_checkouts" / name).mkdir()
+    stopping, hold, asked = threading.Event(), rp._checkout_hold, []
+    monkeypatch.setattr(rp, "_checkout_hold", lambda *args, **kw: (asked.append(args[1].name), stopping.set(), hold(*args, **kw))[2])
+    cut = rp.prune_review_checkouts(root, set(), stop=stopping.is_set)
+    assert (cut["cursor"], cut["released"], cut.get("rested")) == (max(done, running).parent.name, 1, None) and cut["partial"]
+    assert asked == ["a-checkout"] and _held(cut) == ["owner_unknown", "run_open"]
+    whole = rp.prune_review_checkouts(root, set(), after=cut["cursor"], lap=cut["lap"])
+    assert asked == ["a-checkout", "a-checkout", "b-checkout"] and whole["cursor"] == "" and not whole.get("partial")
+    assert [(hold["class"], hold["count"]) for hold in whole["holds"]] == [("owner_unknown", 2), ("run_open", 1)], "each once"
+
+
+@pytest.mark.parametrize("pointer", ["kept", "overwritten", "junction"])
+def test_git_takes_a_linked_copy_whole_in_its_own_process(tmp_path, monkeypatch, pointer):
+    """The server's threads share one interpreter: unlinked there, a copy of thousands of files took minutes."""
+    from ouroboros import subagent_worktrees
+
+    root, area, _ = _receipted_seat_with_cache_file(tmp_path, "op-1", gitlink=False)
+    marker = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))
+    if pointer == "overwritten":  # by the reviewer: Git refuses such a copy, and its files go here
+        (area / ".git").unlink()  # Git hides it on Windows, where a hidden file is not opened to be written over
+        (area / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+    if pointer == "junction":  # what ``Path.is_symlink`` does not see on Windows
+        monkeypatch.setattr(rc.delegate_named_evidence, "linked", lambda path: Path(path) == area)
+    here, remove = [], subagent_worktrees._force_rmtree
+    monkeypatch.setattr(subagent_worktrees, "_force_rmtree", lambda path: here.append(path) or remove(path))
+    assert rc._release_area(area, {}, marker["git"]) == {} and not area.exists()
+    assert here == ([] if pointer == "kept" else [area])
+    assert str(area) not in _git(tmp_path / "author", "worktree", "list", "--porcelain")
+
+
+def test_a_copy_replaced_by_a_link_never_takes_the_worktree_it_names(tmp_path):
+    root, area, _ = _receipted_seat_with_cache_file(tmp_path, "op-1", gitlink=False)
+    git, own = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))["git"], tmp_path / "own"
+    _git(tmp_path / "author", "worktree", "add", "-q", "--detach", str(own))
+    area.rename(tmp_path / "aside")
+    _git(tmp_path / "author", "worktree", "prune")  # now only the other worktree answers to that path
+    try:
+        area.symlink_to(own, target_is_directory=True)
+    except OSError:
+        pytest.skip("no link can be made here")
+    assert rc._release_area(area, {}, git) == {}
+    assert (own / "f.txt").is_file() and not area.is_symlink()
+
+
+def test_a_stop_among_the_homes_without_a_copy_leaves_a_whole_lap(tmp_path, monkeypatch):
+    root, source = _frozen(tmp_path)
+    running, done = (_seat(root, source, f"op-{name}") for name in ("running", "done"))
+    empty = rc.seat_dir(root, TASK, "op-empty")
+    empty.mkdir()
+    _custody(monkeypatch, running=[running], settled=[done])
+    monkeypatch.setattr(sm, "DATA_DIR", root)
+    monkeypatch.setattr(sm, "_startup_live_task_ids", lambda _root, include_pending=False: set())
+    stopping, locked = threading.Event(), rp._seat_locked
+    monkeypatch.setattr(rp, "_seat_locked", lambda home, **kw: (stopping.set() if home == empty else None, locked(home, **kw))[1])
+    monkeypatch.setattr(sm, "_REVIEW_VIEWS_OWED", [True])
+    sm._prune_review_checkouts(stop_event=stopping)
+    row = maintenance_jobs.job(root, "review_checkout_prune")
+    assert (row["released"], row["held"], row.get("cursor")) == (1, 1, None) and sm._REVIEW_VIEWS_OWED == [True]
+
 
 def test_the_review_copy_prune_owes_views_until_done(monkeypatch, tmp_path):
     calls, answers = [], [{"skipped": "views_busy"}, {"views_done": True}, {}]
@@ -926,10 +1076,11 @@ def _held(report):
 
 
 def _half_removed(monkeypatch, area, gone=("f.txt", "note.txt")):
-    """A removal of AREA that stops after some of its files went (a file a process still holds)."""
+    """A removal of AREA that stops after some of its files went (a file a process still holds): Git's own, then ours."""
     from ouroboros import subagent_worktrees as sw
 
-    real = sw._force_rmtree
+    real, worktree = sw._force_rmtree, rc._worktree
+    monkeypatch.setattr(rc, "_worktree", lambda common, *args: False if args[-1] == str(area) else worktree(common, *args))
     monkeypatch.setattr(sw, "_force_rmtree", lambda path: [(area / name).unlink() for name in gone]
                         if Path(path) == area else real(path))
 
@@ -1019,7 +1170,7 @@ def test_a_save_that_does_not_read_back_keeps_the_copy_and_is_never_overwritten(
 
 @pytest.mark.parametrize("obstacle, reason", [
     ("owner_live", "capture_unproven"), ("start_pending_elsewhere", "run_open"), ("run_open_elsewhere", "run_open"),
-    ("run_closed_without_a_terminal", "run_open"), ("pseudo_owner", "capture_unproven"), ("remote_seat", "capture_unproven"),
+    ("run_closed_without_a_terminal", "run_fate_unknown"), ("pseudo_owner", "capture_unproven"), ("remote_seat", "capture_unproven"),
     ("no_frozen_tree", "capture_unproven"), ("no_operation_named", "capture_unproven"),
     ("unfinished_materialization", "capture_unproven"), ("held_for_continuation", "capture_unproven"),
     ("inside_the_term", "younger_than_retention"), ("owner_keep", "owner_keep")])
@@ -1107,6 +1258,51 @@ def test_the_start_that_could_still_bind_a_run_is_recorded_under_the_copys_own_t
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
 
 
+@pytest.mark.parametrize("fate", ["accepted", "unknown", "task_lives", "review_runs_on"])
+def test_an_ended_reviews_copy_follows_what_became_of_its_lost_start(tmp_path, monkeypatch, fate):
+    """The server's pass over real custody (#5843). The engine is asked about a start that lost its answer once its task
+    and every review operation of it are over. An accepted run is bound, the sweep settles it, and its copy goes, saved.
+    What the engine does not know keeps the copy whatever its age, counted apart with the oldest such start's date."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import delegate_custody_reconcile as reconcile
+    from tests._delegated_transport_shared import Engine
+    from tests.test_review_checkout_retirement import _alive_controller
+
+    root, area, operation = _kept_copy(tmp_path)
+    engine, request = Engine(tmp_path), {"prompt": "review", "mode": "ask", "access": "readonly"}
+    monkeypatch.setattr(reconcile, "attach_only_gateway", engine.gateway)
+    for token, asked_by in (("inv-1", operation), ("inv-2", "op-another")):
+        assert custody.record_start_requested(
+            root, run_id="", task_id=TASK, invocation_id=token, idempotency_key=token, operation_id=asked_by,
+            request=request, execution_root=str(area), surface="plan_review", slot_id="seat", route="some-route",
+            source="review_substrate", handshake_store_id=engine.store, store_identity_unproven=True)
+        if fate != "unknown":
+            engine.accept(token, request, state="succeeded")
+    running = {"review_operations": {"op": {"state": "dispatched", "controller": _alive_controller()}}}
+    seed_result(root, TASK, {"status": "completed", **(running if fate == "review_runs_on" else {})})
+
+    def server_pass():
+        live = {TASK} if fate == "task_lives" else set()
+        return rp.prune_in_turns(root, lambda: live, 600, now=time.time() + LATER)
+
+    first, asked = server_pass(), len(engine.lookups)
+    assert (first["released"], first["errors"], engine.creates) == (0, [], []) and (area / "note.txt").is_file()
+    custody.reconcile_orphaned_runs(root, set(), gateway_factory=engine.gateway)  # the custody pass's part
+    second = server_pass()
+    assert len(engine.lookups) == asked == (2 if fate in ("accepted", "unknown") else 0)
+    if fate == "accepted":
+        assert _held(first) == ["run_open"] and second["released"] == 1 and not area.exists()
+        receipt = rc._receipt(root, TASK, operation)
+        assert receipt["status"] == "retained" and "auto_captured" not in receipt, "the capture any finished run gets"
+        assert b"+a new file" in (Path(receipt["evidence_dir"]) / "delta.patch").read_bytes()
+        return
+    oldest = custody.invocation_record(root, "inv-1")["requested_at"]
+    assert first["holds"] == second["holds"] == [{
+        "class": "run_fate_unknown", "count": 1, "example": area.parent.name, "since": oldest} if fate == "unknown" else {
+        "class": "run_open", "count": 1, "example": area.parent.name}]
+    assert {row["invocation_id"] for row in custody.pending_invocations(root)} == {"inv-1", "inv-2"} and area.is_dir()
+
+
 @pytest.mark.parametrize("obstacle, reason", [
     ("nested_repository", "nested_repository"), ("symlinked_git", "capture_unproven"), ("busy_store", "capture_unproven")])
 def test_an_ended_tasks_copy_its_capture_refuses_stays_whole(tmp_path, monkeypatch, obstacle, reason):
@@ -1145,6 +1341,8 @@ def test_an_ended_tasks_copy_its_capture_refuses_stays_whole(tmp_path, monkeypat
         (area / ".git").unlink()
         (area / ".git").write_text(pointer, encoding="utf-8")
     elif obstacle == "nested_repository":
+        for path in (area / "fixture.log").rglob("*"):
+            path.chmod(0o700)  # Git writes its objects read-only, and Windows removes no such file
         shutil.rmtree(area / "fixture.log")
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
     assert _saved(root, rc._receipt(root, TASK, operation))[0]["note.txt"] == b"a new file\n"

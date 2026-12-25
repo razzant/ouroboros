@@ -1,5 +1,7 @@
 """The deterministic minimum and author widening on candidate-owned source."""
+from fnmatch import fnmatch
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -344,6 +346,16 @@ def test_a_release_bump_alone_stays_selected_but_other_carrier_edits_run_full(re
     assert replay.tier == "full" and ("pyproject.toml", "verification apparatus changed") in replay.reasons
 
 
+def test_the_whole_suites_list_is_every_test_module_pytest_finds_in_this_checkout(pytestconfig):
+    """A long run starts in parts made of this list alone (`preflight_inventory.parts`). A module behind a linked folder is
+    not in it, and every part would skip it in silence; on Windows one named in capitals would run in every part."""
+    root = Path(selection.__file__).resolve().parents[1]
+    found = {Path(folder, name).relative_to(root).as_posix() for folder, _, names in os.walk(root / "tests", followlinks=True)
+             for name in names if fnmatch(name.lower(), "test_*.py")}
+    assert found == set(selection.select_from_paths(root, [], base="HEAD", full_tests=True, test_reason="its list").files)
+    assert pytestconfig.getini("python_files") == ["test_*.py"]  # a module of another pattern would run in every part
+
+
 def test_floor_exists_in_this_checkout():
     root = Path(__file__).resolve().parents[1]
     assert all((root / path).is_file() and invariant for path, invariant in selection.FLOOR_TESTS.items())
@@ -368,11 +380,12 @@ def test_a_change_an_inventory_reads_as_data_runs_its_pin_and_stays_selected():
         assert result.node_tests == node, change
 
 
-def test_the_book_and_domain_witnesses_exist_in_this_checkout():
+def test_the_named_witnesses_exist_in_this_checkout():
     """A renamed witness would silently stop running (absent ones are skipped for synthetic trees); the Node floor's
     own check is tests/test_node_floor_static.py."""
     root = Path(__file__).resolve().parents[1]
-    assert all((root / path).is_file() for path in (*selection.BOOK_WITNESSES, *selection.DOMAIN_WITNESSES))
+    assert all((root / path).is_file() for path in (*selection.BOOK_WITNESSES, *selection.DOMAIN_WITNESSES,
+                                                      selection.BOOT_WITNESS))
 
 
 NODE_FLOOR = tuple(sorted(selection.NODE_FLOOR_TESTS))
@@ -563,12 +576,100 @@ def test_a_bound_candidates_post_commit_and_forced_runs_stay_selected_with_its_q
     monkeypatch.setattr(body_candidate, "qualification_request", lambda c, r: dict(scoped))
     monkeypatch.setattr(body_candidate, "is_bound", lambda c: False)
     assert selection.commit_test_options(ctx, post_commit=True) == {"selected": True, **request}
-    assert selection.commit_test_options(ctx, force=True, post_commit=True) == {}  # serving evolution, managed
+    assert selection.commit_test_options(ctx, force=True, post_commit=True) == {}  # serving evolution
     monkeypatch.setattr(body_candidate, "is_bound", lambda c: True)
     assert selection.commit_test_options(ctx) == {"selected": True, **request}  # pre-commit: review admission
     assert selection.commit_test_options(ctx, post_commit=True) == {"selected": True, **scoped}
     assert selection.commit_test_options(ctx, force=True, post_commit=True) == {"selected": True, **scoped}
     assert selection.commit_test_options(SimpleNamespace(), force=True, post_commit=True) == {}  # never requested
+
+
+def test_an_official_updates_resolution_stays_selected_whoever_forces_its_tests(monkeypatch):
+    from types import SimpleNamespace
+    from ouroboros.tools import registry_guards
+
+    request = {"extra_tests": ("tests/test_indirect.py",), "full_tests": False, "test_reason": "runtime lookup"}
+    for resolving, forced in ((True, {"selected": True, **request}), (False, {})):
+        monkeypatch.setattr(registry_guards, "_authorized_managed_update_resolver", lambda ctx, answer=resolving: answer)
+        for post_commit in (False, True):
+            ctx = SimpleNamespace(_commit_test_request=dict(request))
+            assert selection.commit_test_options(ctx, force=True, post_commit=post_commit) == forced
+            assert selection.commit_test_options(SimpleNamespace(), force=True, post_commit=post_commit) == (
+                {"selected": True} if resolving else {})  # never requested: a run before any commit call
+
+
+def test_an_official_update_is_measured_from_the_version_it_merges_and_no_file_asks_for_the_whole_suite(repo):
+    """Owner's choice A, 23.12.2026: what this installation has apart from the official version, plus the floor. A file that
+    gives an ordinary change the whole suite is one more changed file there, and the record says so."""
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True).stdout.decode().strip()
+
+    for path in ("server.py", "official.py"):
+        write(repo, path, "value = 1\n")
+    write(repo, "tests/test_server.py", "import server\n")
+    write(repo, "tests/test_official.py", "import official\n")
+    write(repo, selection.BOOT_WITNESS)
+    git("init", "-q")
+    git("config", "user.email", "selection@example.invalid")
+    git("config", "user.name", "Selection tests")
+    git("add", ".")
+    git("commit", "-qm", "the version both started from")
+    trunk = git("symbolic-ref", "--short", "HEAD")
+    git("checkout", "-qb", "official")
+    write(repo, "official.py", "value = 2\n")
+    git("commit", "-qam", "official")
+    official = git("rev-parse", "HEAD")
+    git("checkout", "-q", trunk)
+    for path in ("server.py", "ouroboros/leaf.py", "tests/conftest.py"):
+        write(repo, path, "value = 3\n")
+    git("add", ".")
+    git("commit", "-qm", "mine")
+    git("merge", "-q", "--no-commit", "official")
+
+    own = {"server.py", "ouroboros/leaf.py", "tests/conftest.py"}
+    chosen = selection.select_tests(repo, base=official, official=True)
+    assert (chosen.tier, set(chosen.changed)) == ("selected", own)
+    assert set(chosen.files) == {"tests/test_floor.py", "tests/test_server.py", "tests/test_direct.py", "tests/test_nested.py",
+                                 selection.BOOT_WITNESS}  # what would undo a body that does not start starts with it
+    spared = {path: reason for path, reason in chosen.reasons if reason.endswith("does not ask for the whole suite here")}
+    assert set(spared) == {"server.py", "tests/conftest.py"} and "cutover" in spared["server.py"]
+    record = chosen.record()
+    assert record["rule"].startswith(selection.OFFICIAL_RULE + "a real start of the server + floor") and record["official"] is True
+    assert record["rule"].endswith(selection.NOT_CHOSEN) and not chosen.unstarted
+    assert selection.refresh_selection(repo, chosen) == chosen
+    assert chosen.scope()["policy"] not in ("", selection.policy_digest())  # no adoption takes it for its own selected run
+    # A tree that has no such test is told apart: the installed version named it, and a later one may call it otherwise.
+    (repo / selection.BOOT_WITNESS).unlink()
+    blind = selection.select_tests(repo, base=official, official=True)
+    assert blind.unstarted and f"NO proof that the server starts, for this tree lacks {selection.BOOT_WITNESS}" in blind.record()["rule"]
+    assert selection.select_tests(repo, base=official, official=True, full_tests=True, test_reason="x").unstarted
+    write(repo, selection.BOOT_WITNESS)
+    # The person's own line would run what the update brought instead, and an ordinary change of these files everything.
+    assert set(selection.select_tests(repo).changed) == {"official.py"}
+    ordinary = selection.select_tests(repo, base=official)
+    assert ordinary.tier == "full" and ordinary.record()["rule"] == selection.SELECTION_RULE and ordinary != chosen
+    assert selection.BOOT_WITNESS not in selection.select_tests(repo).files
+    # The resolver still widens to everything where it judges the impact broad.
+    asked = selection.select_tests(repo, base=official, official=True, full_tests=True, test_reason="both rewrote the loop")
+    assert asked.tier == "full" and ("*", "author requested full: both rewrote the loop") in asked.reasons
+    assert not [reason for _path, reason in asked.reasons if "does not ask" in reason]  # everything ran
+    wider = selection.select_tests(repo, base=official, official=True, extra_tests=["tests/test_official.py"], test_reason="x")
+    for held, request, covered in ((chosen, None, True), (chosen, {"extra_tests": ["tests/test_official.py"]}, False), (
+            wider, {"extra_tests": ["tests/test_official.py"]}, True), (wider, {"full_tests": True}, False), (
+            asked, {"full_tests": True}, True), (None, {"full_tests": True}, True)):
+        assert selection.covers_request(held, request) is covered, (held and held.tier, request)
+
+
+def test_a_floor_module_the_official_version_retired_is_not_owed_by_its_update(repo, monkeypatch):
+    """The body that resolves an update still holds the older floor. A module both versions lack stops no update; one the
+    resolution itself drops still does."""
+    monkeypatch.setattr(selection, "FLOOR_TESTS", {**selection.FLOOR_TESTS, "tests/test_retired.py": "an older witness"})
+    kept = selection.select_from_paths(repo, ["ouroboros/leaf.py"], base="b", escalate=False)
+    assert "tests/test_floor.py" in kept.files and "tests/test_retired.py" not in kept.files
+    assert "not owed" in dict(kept.reasons)["tests/test_retired.py"]
+    for paths, escalate in ((["ouroboros/leaf.py"], True), (["tests/test_retired.py"], False)):
+        with pytest.raises(ValueError, match="floor is missing: tests/test_retired.py"):
+            selection.select_from_paths(repo, paths, base="b", escalate=escalate)
 
 
 def test_extra_tests_the_preflight_cannot_run_are_skipped_with_a_note_not_a_refusal(repo):

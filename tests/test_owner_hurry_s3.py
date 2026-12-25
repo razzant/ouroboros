@@ -328,8 +328,8 @@ def test_drain_routes_hurry_structurally_and_never_as_owner_prose(tmp_path, monk
         messages, _q.Queue(), tmp_path, "t-drain",
         SimpleNamespace(put_nowait=events.append), set(), owner_ctx=ctx,
     )
-    # The typed control is returned, never injected.
-    assert controls == {"hurry": "hurry:rq"}
+    # The typed control is returned, never injected; the words beside it add one key of their own.
+    assert controls == {"hurry": "hurry:rq", "asks_this_work": True}
     joined = json.dumps(messages, ensure_ascii=False)
     assert "keep going please" in joined
     assert "owner_hurry" not in joined

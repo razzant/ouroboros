@@ -9,10 +9,12 @@
  * A masked value is kept only while its row keeps the saved header name
  * (case aside) and its server keeps its saved canonical identity. ***set*** is
  * the Settings "keep" marker: typed as a value it is a field error, never a literal.
+ * The fields a transport uses, the saved flags and the canonical identity mirror the loader here too.
  */
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindSecretReveal } from './settings_secrets.js';
 import { revealNewRow } from './ui_helpers.js';
+import { fmt } from './i18n.js';
 
 export const HEADER_PLACEHOLDER = '***set***';
 const rowsByServer = new WeakMap();
@@ -137,10 +139,10 @@ function untouchedLegacy(row) {
 function keptValueProblem(row, server, savedIdentity) {
     if (!keepsSavedValue(row)) return '';
     if (folded(row.name) !== folded(row.savedName)) {
-        return `The saved value belongs to header ${row.savedName}. Restore that name, or enter a new value.`;
+        return fmt('The saved value belongs to header {header}. Restore that name, or enter a new value.', { header: row.savedName });
     }
     if (savedIdentity && !sameServer(server, savedIdentity)) {
-        return `The saved value belongs to server ${savedIdentity}. Restore its Server ID, or enter the value again.`;
+        return fmt('The saved value belongs to server {server}. Restore its Server ID, or enter the value again.', { server: savedIdentity });
     }
     return '';
 }
@@ -179,6 +181,39 @@ export function headerKeepsSavedValues(server) {
 /** Names whose saved values this draft keeps (for endpoint-change disclosure). */
 export function keptHeaderNames(server) {
     return rowsFor(server).rows.filter((row) => keepsSavedValue(row)).map((row) => row.name);
+}
+
+/** A Settings mask of a saved value ("***", or a value cut short with "..."), never a value of its own. */
+export function looksMasked(value) {
+    const text = String(value ?? '').trim();
+    return text === '***' || (Boolean(text) && text.endsWith('...'));
+}
+
+/** An entry holding a saved value no page shows: a masked token, an address's credential or a kept header value. */
+export const keepsHidden = (server) => looksMasked(server.auth_token) || String(server.url || '').includes('://***@') || keptHeaderNames(server).length > 0;
+
+// Drop a literal mask, so a test without a saved identity never sends "***" as Bearer auth.
+export const serverForTest = (server) => (looksMasked(server.auth_token) ? { ...server, auth_token: '' } : { ...server });
+
+// The list token is the only revision for these values. A public mask can stay identical across many writes.
+export function replacesMaskedValue(before, after) {
+    if ((String(before.url).includes('//***@') || before.url === HEADER_PLACEHOLDER) && after.url !== before.url) return true;
+    if (before.auth_token && after.auth_token !== before.auth_token) return true;
+    if (before.headers === HEADER_PLACEHOLDER) return after.headers !== HEADER_PLACEHOLDER;
+    const kept = new Set(Object.entries(after.headers || {}).filter(([, value]) => value === HEADER_PLACEHOLDER)
+        .map(([name]) => name.toLowerCase()));
+    return Object.entries(before.headers || {}).some(([name, value]) => value === HEADER_PLACEHOLDER && !kept.has(name.toLowerCase()));
+}
+
+/** One server as Save and Test send it; header rows decide headers and the legacy pair. */
+export function collectServer(s) {
+    return {
+        ...s, id: String(s.id || '').trim(), name: String(s.name || '').trim(), enabled: settingFlagOn(s.enabled),
+        transport: String(s.transport || 'streamable_http'), url: String(s.url || '').trim(), command: String(s.command || '').trim(),
+        args: s.args ?? [], auth_header: String(s.auth_header || 'Authorization').trim() || 'Authorization',
+        auth_token: String(s.auth_token || ''), allowed_tools: Array.isArray(s.allowed_tools) ? s.allowed_tools.map(String) : [],
+        schemas_at_start: settingFlagOn(s.schemas_at_start), ...credentialPayload(s),
+    };
 }
 
 /**
@@ -257,7 +292,7 @@ export function bindHeaderFields(card, { server, savedIdentity, onChange, render
             savedLabel: () => {
                 const header = folded(name.value) !== folded(row.savedName) ? row.savedName : '';
                 const owner = savedIdentity && !sameServer(server, savedIdentity) ? savedIdentity : '';
-                return header || owner ? `Saved value for ${[header, owner].filter(Boolean).join(' on ')}` : '';
+                return !header && !owner ? '' : fmt(header && owner ? 'Saved value for {header} on {server}' : 'Saved value for {name}', { header, server: owner, name: header || owner });
             },
             identityInputs: [name, ...['id', 'name'].map((field) => card.querySelector(`[data-mcp-field="${field}"]`)).filter(Boolean)],
         });
@@ -302,7 +337,7 @@ export function validateHeaderFields(card, server, savedIdentity = '') {
         const valueInput = node?.querySelector('[data-mcp-header-field="value"]');
         const name = String(row.name), key = folded(name);
         let error = !NAME.test(name) ? 'Enter one HTTP header name (letters, digits or token punctuation).' : '';
-        if (!error && seen.has(key)) error = `This name repeats header ${seen.get(key)}; keep one.`;
+        if (!error && seen.has(key)) error = fmt('This name repeats header {header}; keep one.', { header: seen.get(key) });
         seen.set(key, name);
         if (error) errors.push({ input: nameInput, message: error });
         const kept = keptValueProblem(row, server, savedIdentity);
@@ -319,4 +354,64 @@ export function validateHeaderFields(card, server, savedIdentity = '') {
         }
     });
     return errors.filter(({ input }) => input);
+}
+
+// What the loader (``normalize_server_config``) takes from a saved entry, by transport: the form refuses what it would.
+export const TRANSPORTS = [{ value: 'streamable_http', label: 'Streamable HTTP' }, { value: 'sse', label: 'SSE (Server-Sent Events)' },
+    { value: 'stdio', label: 'Local process (stdio)' }];
+// task_session is an owner-selected stdio call lifetime; browser_policy stays an Import-set policy; a skill-bound
+// row's skill sets both (shown read-only). Off stdio they are unsupported fields that Save refuses until removed.
+const LIFETIME_FLAGS = ['task_session', 'browser_policy'];
+// `skill`: written by a skill's Connect tools and kept as saved; such a stdio row runs that skill's declared server,
+// whose command, arguments and folder the host derives each time it starts (no fields of their own here), so its
+// transport is locked; on any other transport the loader refuses the row, and Save does too.
+const SERVER_FIELDS = new Set(['id', 'slug', 'name', 'label', 'enabled', 'transport', 'url', 'command', 'args', 'auth_header',
+    'auth_token', 'headers', 'allowed_tools', 'cwd', 'env', 'env_from_settings', 'schemas_at_start', 'skill', ...LIFETIME_FLAGS]);
+
+/** A saved flag (a server's switch, its pin or a call-lifetime flag) as the loader applies it (``normalize_server_config``'s
+ *  ``setting_flag``): false or absent is off, and so is any text but ``1``/``true``/``yes``/``on`` and any list or object,
+ *  never JS truthiness or JS's text of a list (``String([true])``). */
+export const flagScalar = (value) => value == null || ['boolean', 'string', 'number'].includes(typeof value);
+export function settingFlagOn(value) {
+    return value === true || (typeof value !== 'boolean' && flagScalar(value)
+        && ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase()));
+}
+
+/** Flags that are on while the transport is not stdio: the loader refuses such a server, so Save does too. */
+function remoteLifetimeFlags(server) {
+    return server.transport === 'stdio' ? [] : LIFETIME_FLAGS.filter((key) => settingFlagOn(server[key]));
+}
+
+/**
+ * Why Save refuses this card, or ''. The loader (``normalize_server_config``) refuses a server whose known
+ * fields its transport does not use (a URL left from another transport included), not one with unknown fields,
+ * which it keeps with a warning; ``unsupportedFields`` already lists both, so only its known names refuse.
+ */
+export function refusedFieldsMessage(server) {
+    const refused = unsupportedFields(server).filter((key) => SERVER_FIELDS.has(key));
+    if (!refused.length) return '';
+    const flags = refused.filter((key) => LIFETIME_FLAGS.includes(key));
+    const fields = refused.filter((key) => !LIFETIME_FLAGS.includes(key));
+    const label = (TRANSPORTS.find((item) => item.value === server.transport) || TRANSPORTS[0]).label;
+    return [
+        fields.length ? `${fields.join(', ')} ${fields.length > 1 ? 'are' : 'is'} not used by ${label} servers, `
+            + `so the server would not load with ${fields.length > 1 ? 'them' : 'it'}.` : '',
+        flags.length ? `${flags.join(' and ')} ${flags.length > 1 ? 'apply' : 'applies'} only to Local process `
+            + '(stdio) servers.' : '',
+        'Choose a transport that uses these fields, or use Remove unsupported fields.',
+    ].filter(Boolean).join(' ');
+}
+
+export function unsupportedFields(server) {
+    const unused = server.transport === 'stdio' ? ['url', 'auth_token', 'headers']
+        : ['command', 'args', 'cwd', 'env', 'env_from_settings', 'skill'];
+    // Edited header rows live in the draft even when server.headers is absent.
+    const draft = { ...server, ...credentialPayload(server) };
+    const fields = Object.keys(draft).filter((key) => !SERVER_FIELDS.has(key)
+        || (unused.includes(key) && !['', '[]', '{}', 'null'].includes(JSON.stringify(draft[key]))
+            && draft[key] !== ''));
+    if (server.transport === 'stdio' && draft.auth_header && draft.auth_header !== 'Authorization') {
+        fields.push('auth_header');
+    }
+    return [...fields, ...remoteLifetimeFlags(server)];
 }

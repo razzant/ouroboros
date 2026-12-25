@@ -4,9 +4,10 @@ bundle is fitted or held, never what it says.
 A check takes the host-carried request and who made it, separately from the work's owner corpus. A place event's
 thread, previous work and provider payload are not that request. Its captured attachments and images are facts
 without pixels. Owner words, rules and notes are never shortened. Every row names who wrote it (``with_author``),
-and a later row whose words repeat an earlier row's byte for byte names where they stand instead, wherever that is
-shorter and, for a row of my human's, in a row of theirs (``same_words_once``, ``GIVEN_ONCE``); every row stays, with
-all its other facts.
+and a later row whose words, or the verified letter part it answers, repeat an earlier row's byte for byte names where
+they stand instead, wherever that is shorter and, for my human's own words, in a row of theirs (``same_words_once``,
+``GIVEN_ONCE``); every row stays, with all its other facts. A cost cap's target gives a letter part once the same way
+(``_target_letters_once``).
 A bundle still over its byte bound is the same capture rendered smaller; what still does not fit is
 held by ``fit_check_prompt`` with its cause and sizes named, and ``provider_size_refusal``,
 ``unparsed_hold`` and ``second_check_failure`` name the causes of a size refusal, an
@@ -124,9 +125,9 @@ def without_pixels(row: Any) -> Any:
 
 def checked_call_evidence(ctx, messages, binding, *, tool_name=""):
     """The corpus the Safety check reads and the call's physical target. A decision subject (a dict binding:
-    ``control_mind.prepare_task_cost_cap``) is its own target: the checked room and billing group, and for an own
-    judgment the addressed work's instructions, never mixed into the caller's owner sources. A cited owner row
-    stays in the ordinary caller corpus, marked once, also beside quoted input."""
+    ``control_mind.prepare_task_cost_cap``) is its own target (``cap_target_view``): the checked room and billing group, and
+    for an own judgment the addressed work's instructions, never mixed into the caller's owner sources. A cited owner
+    row stays in the ordinary caller corpus, marked once, also beside quoted input."""
     from dataclasses import asdict, is_dataclass
 
     from ouroboros import owner_words
@@ -138,7 +139,7 @@ def checked_call_evidence(ctx, messages, binding, *, tool_name=""):
         # Display only the necessary facts, as strings that the packet's regular masking can inspect.
         target = [{k: v for k, v in row.items() if k != "base_path"} for row in writes]
     else:
-        target = asdict(binding) if is_dataclass(binding) else binding
+        target = asdict(binding) if is_dataclass(binding) else cap_target_view(binding)
         if is_dataclass(binding):
             target.pop("checked_write_entry", None)
     cited = ((binding.get("basis") or {}).get("source") or {}).get("row_sha256") if isinstance(binding, dict) else ""
@@ -147,10 +148,34 @@ def checked_call_evidence(ctx, messages, binding, *, tool_name=""):
     rows = owner_words.safety_sources(ctx, cites=cited or "")
     if opening := initial_api_occasion(ctx):
         rows = api_opening_rows(opening, rows, metadata=getattr(ctx, "task_metadata", None) or {})
-    rows.extend({k: v for k, v in row.items() if k != "row_sha256"} for row in post_answer_context(ctx))
+    rows.extend({k: v for k, v in row.items() if k != "row_sha256"} for row in (
+        *post_answer_context(ctx), *getattr(ctx, "shown_owner_rows", ())))
     rows.extend(getattr(ctx, "_call_observations", ()))
     rows.extend(program_opening_source(ctx))
     return rows, target
+
+
+_CAP_WORKS = "target_work_owner_instructions"  # control_mind.prepare_task_cost_cap: each addressed work's owner rows
+
+
+def cap_target_view(binding):
+    """A cost cap's target in the instructions read and the check: a replied part keeps its row and reference and gives its
+    author, whether its source is available (a given empty reply is) and its words once, as ``text``, by the reader a
+    source row's Reply goes through (``peer_letter_reply.target``). The acceptance capture stays in the binding, which
+    the write compares whole and nothing here changes. Any other binding is returned as it is."""
+    if not (isinstance(binding, dict) and binding.get(_CAP_WORKS)):
+        return binding
+    from ouroboros.owner_words import REPLY_TARGET
+    from ouroboros.peer_letter_reply import CAPTURE, is_key, target
+
+    def shown(row):
+        if row.get("source") != REPLY_TARGET or not is_key(row.get("ref")):
+            return row
+        view = target(None, row)
+        return {**{key: value for key, value in row.items() if key != CAPTURE},
+                **{key: view[key] for key in ("author", "text", "source_available")}}
+    return {**binding, _CAP_WORKS: [{**work, "rows": [shown(row) for row in work["rows"]]}
+                                    for work in binding[_CAP_WORKS]]}
 
 
 def program_opening_source(ctx) -> list[dict[str, Any]]:
@@ -512,12 +537,15 @@ def with_author(row: Any, metadata: Mapping[str, Any]) -> dict[str, Any]:
     (``MAIL_UNKINDED``). A carried copy replaces only a label asserting opening or delivery here (``CARRIED_WORDS``),
     without changing the row's source or reply facts. Unknown labels are unattributed."""
     from ouroboros.answer_facts import AFTER_ANSWER, OWNER_PRESS, has_form_values
+    from ouroboros.owner_citation import SHOWN
     from ouroboros.owner_mailbox import KIND_CARD_INPUT, KIND_OWNER_TEXT
 
     row = dict(row) if isinstance(row, Mapping) else {"content": row}
     if isinstance(row.get("delivered"), Mapping):  # the room and time a delivered copy verified; never its client id or digest
         row["delivered"] = {key: row["delivered"][key] for key in ("chat_id", "ts") if key in row["delivered"]}
     source = row.get("source")
+    if source == SHOWN:
+        return row  # its reader names the author with the room it was said in
     if source == AFTER_ANSWER:
         return {**row, "author": "the owner in the card room, verified answer chat or linked Reply while this work waited; "
                                  "context for limits on that answer, not a new permission or an address to this work"}
@@ -558,14 +586,14 @@ def check_prompt(render, capture, *, compact=False, sources=None) -> str:
     """The Supervisor's prompt from one capture ``(runtime mode, bundle, tool, arguments, rendered arguments[, render
     for arguments])``: indented as ever, else ``compact`` (the same JSON without insignificant whitespace), with
     ``sources`` in place of the bundle's own where given (``fold_repeated_words``), repeated words given once
-    (``same_words_once``). The arguments stay inside the per-call nonce envelope (``safety_gates.wrap_untrusted_call``)
-    in every form."""
+    (``same_words_once``, ``_target_letters_once``). The arguments stay inside the per-call nonce envelope
+    (``safety_gates.wrap_untrusted_call``) in every form."""
     from ouroboros.safety_gates import wrap_untrusted_call
 
     mode, bundle, tool_name, arguments, args_json = capture[:5]
     render_args = _argument_render(render, capture)
     sources = same_words_once(render, bundle["occasion"]["sources"] if sources is None else sources, compact=compact)
-    bundle = {**bundle, "occasion": {**bundle["occasion"], "sources": sources}}
+    bundle = _target_letters_once(render, {**bundle, "occasion": {**bundle["occasion"], "sources": sources}})
     if wake := bundle["occasion"].get("wake_projection"):
         standing = bundle["standing_delegation"]
         place_map, notes = _once_in_wake_places(render, wake["place_map"], standing["place_notes"], compact)
@@ -587,7 +615,7 @@ def _compact_bytes(render, value) -> int:
     return len(render(value, compact=True).encode("utf-8"))
 
 
-# ``GIVEN_ONCE`` on a source row is a host fact, never words in a speaker's slot: it maps each field the host took out
+# ``GIVEN_ONCE`` on a row is a host fact, never words in a speaker's slot: it maps each field the host took out
 # of that row to the path in this prompt where the same bytes stand (``{"content": "occasion.sources[0].content"}``).
 # Equal bytes are a fact about two fields, never a claim that their rows are one message; each row keeps its own facts.
 GIVEN_ONCE = "host_given_once_at"
@@ -616,31 +644,85 @@ def _once_in_wake_places(render, place_map, notes, compact):
 
 
 def same_words_once(render, sources: list, *, compact: bool = False) -> list:
-    """The sources as the Supervisor reads them: a row whose ``content`` is byte for byte an earlier listed row's
-    carries ``GIVEN_ONCE`` where ``content`` stood, naming the first row holding those words (``{"content":
-    "occasion.sources[<k>].content"}``), wherever the row then renders shorter in this form; a short answer is simply
-    repeated. A row of my human's (a label ``owner_words.safety_owner_ids`` counts as theirs) names only the first row
-    of theirs holding the words, else keeps them: their words never stand only in a row not counted as theirs. Every
-    row keeps its place and every other fact, a named row keeps its words, and a row never names a later one; whether
-    two rows are one message stays ``owner_words.source_refs``'s to decide. Rows are copied only where they change."""
+    """The sources as the Supervisor reads them: a field that is byte for byte an earlier listed row's is taken out and
+    ``GIVEN_ONCE`` names it in the first row holding it (``{"content": "occasion.sources[<k>].content"}``), wherever
+    the row then renders shorter in this form; a short answer is simply repeated. Two fields can repeat.
+    ``content``: a row of my human's (a label ``owner_words.safety_owner_ids`` counts as theirs, or ``SHOWN``) names only the first
+    row of theirs holding the words, else keeps them: their words never stand only in a row not counted as theirs.
+    ``reply_to.text``: the verified words of one letter part that several rows answer
+    (``peer_letter_reply.with_letter_once``): the same full key, author and words. Equal words of another part or card
+    revision, an unavailable source and a Reply to anything else keep theirs.
+    Every row keeps its place and every other fact, a named row keeps its words, and a row never names a later one. A
+    row that already gives paths stays as it is, so a second pass in the same form changes nothing (``fit_check_prompt``
+    makes one over the rows it folded). Whether two rows are one message stays ``owner_words.source_refs``'s to decide.
+    Rows are copied only where they change."""
+    from ouroboros.owner_citation import SHOWN
     from ouroboros.owner_words import OWNER_SOURCES, PLACE_CONFIRMED
+    from ouroboros.peer_letter_reply import part_identity
 
-    out, first, theirs, mine = list(sources), {}, {}, OWNER_SOURCES | {PLACE_CONFIRMED}
+    out, first, theirs, parts, mine = list(sources), {}, {}, {}, OWNER_SOURCES | {PLACE_CONFIRMED, SHOWN}
     for index, row in enumerate(sources):
-        if not isinstance(row, Mapping) or row.get("content") is None:
+        if not isinstance(row, Mapping) or GIVEN_ONCE in row:
             continue
-        words = json.dumps(row["content"], ensure_ascii=False, default=repr)
-        at = first.setdefault(words, index)
-        if row.get("source") in mine:
-            at = theirs.setdefault(words, index)
-        if at == index:  # the first row holding these words (for a row of my human's: the first of theirs)
-            continue
-        given = {"content": f"occasion.sources[{at}].content"}
-        candidate = {(GIVEN_ONCE if key == "content" else key): (given if key == "content" else value)
-                     for key, value in row.items()}
-        if _row_bytes(render, candidate, compact) < _row_bytes(render, row, compact):
-            out[index] = candidate
+        holders, reply = {}, row.get("reply_to")  # by field, the first row holding its words, which keeps them
+        if row.get("content") is not None:
+            words = json.dumps(row["content"], ensure_ascii=False, default=repr)
+            holders["content"] = first.setdefault(words, index)
+            if row.get("source") in mine:  # for a row of my human's: the first of theirs
+                holders["content"] = theirs.setdefault(words, index)
+        if part := part_identity(reply):
+            holders["reply_to.text"] = parts.setdefault(part, index)
+        for field, at in holders.items():
+            path = f"occasion.sources[{at}].{field}"
+            if at != index and (_row_bytes(render, _named_once(row, field, path), compact)
+                                < _row_bytes(render, row, compact)):
+                out[index] = _named_once(out[index], field, path)
     return out
+
+
+def _target_letters_once(render, bundle):
+    """The bundle with a letter part that a cost cap's target (``cap_target_view``) would repeat given once, wherever that
+    is shorter: its rows name (``GIVEN_ONCE``) the first source row holding the part, else one copy in ``letter_parts``.
+    That copy stands beside the works, never under their key: the value mask reads a path through ``_CAP_WORKS`` as a
+    token (``rk_owner_…``) and would break it. Every row keeps its place and every other fact; the given bundle is not
+    changed."""
+    target = bundle["subject"].get("physical_target")
+    if not (isinstance(target, Mapping) and target.get(_CAP_WORKS)):
+        return bundle
+    from ouroboros.peer_letter_reply import CORPUS_REFERENCE, part_identity
+
+    held, rows_of, letters = {}, {}, []  # by part: the path of its first source row, and the target's rows giving it
+    for index, row in enumerate(bundle["occasion"]["sources"]):
+        if isinstance(row, Mapping) and (part := part_identity(row.get("reply_to"))):
+            held.setdefault(part, f"occasion.sources[{index}].reply_to.text")
+    works = [{**work, "rows": list(work["rows"])} for work in target[_CAP_WORKS]]
+    for work in works:
+        for index, row in enumerate(work["rows"]):
+            if CORPUS_REFERENCE in row and (part := part_identity({**row[CORPUS_REFERENCE], **row})):
+                rows_of.setdefault(part, []).append((work["rows"], index))
+    for part, places in rows_of.items():
+        if len(places) == 1 and part not in held:
+            continue
+        letter = [] if part in held else [dict(zip(("address", "author", "text"), part))]
+        path = held.get(part, f"subject.physical_target.letter_parts[{len(letters)}].text")
+        whole = [rows[index] for rows, index in places]
+        named = [_named_once(row, "text", path) for row in whole]
+        if _compact_bytes(render, letter + named) < _compact_bytes(render, whole):  # never for one row nothing repeats
+            letters += letter
+            for (rows, index), row in zip(places, named):
+                rows[index] = row
+    facts = {key: value for key, value in target.items() if key != _CAP_WORKS}
+    shown = {**facts, **({"letter_parts": letters} if letters else {}), _CAP_WORKS: works}
+    return {**bundle, "subject": {**bundle["subject"], "physical_target": shown}}
+
+
+def _named_once(row, field, path):
+    """``row`` with the words at ``field`` taken out and ``path`` in ``GIVEN_ONCE``, beside any other it gives (where
+    a field of the row itself stood, else last)."""
+    shown = {(GIVEN_ONCE if key == field else key): value for key, value in row.items()}
+    if field == "reply_to.text":
+        shown["reply_to"] = {key: value for key, value in row["reply_to"].items() if key != "text"}
+    return {**shown, GIVEN_ONCE: {**row.get(GIVEN_ONCE, {}), field: path}}
 
 
 def _row_bytes(render, row, compact) -> int:
@@ -897,7 +979,8 @@ def fit_check_prompt(render, capture, budget, *, start=None, around=("", ""), ve
     from ouroboros.safety_gates import escape_untrusted_text
 
     arguments = len(escape_untrusted_text(_argument_render(render, capture)(capture[3], compact=True)).encode("utf-8"))
-    host, parts = total - arguments, _sizes(render, capture[1], sources)
+    shown = _target_letters_once(render, {**capture[1], "occasion": {**occasion, "sources": sources}})
+    host, parts = total - arguments, _sizes(render, shown, sources)
     room, facts = budget - host, {"sizes": {"bytes": total, "budget": budget, "arguments_bytes": arguments,
                                             "repeats_folded": count, "parts": [list(part) for part in parts]}}
     if room < len("{}"):  # not even an empty argument object fits beside the host's part
@@ -1158,7 +1241,8 @@ def _nested_place_replies(row: Mapping[str, Any], bundle: Mapping[str, Any], giv
 def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict[str, Any]:
     """Host-verified provenance inside the masked capture. Name an owner address only if all owner hits share it.
 
-    This annotates a verdict without changing it.
+    A letter quote shared by different writers names none. Ordinary Place events can name the same quoted member
+    two ways; keep their first label. This annotates a verdict without changing it.
     """
     if not isinstance(quote, str) or not quote.strip():
         return {"kind": "none"}
@@ -1186,6 +1270,7 @@ def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict
     occasion = bundle.get("occasion") if isinstance(bundle.get("occasion"), Mapping) else {}
     retained = bool(occasion.get("retained_host_sources"))
     owner_hit, unconfirmed_hit, other_hit, quoted_hit = None, None, None, None
+    quoted_writers, letter_quoted = set(), False
     _unconfirmed_kinds = {"unrecorded-kind mail row", "owner card form", "owner card input"}
     for row in occasion.get("sources") or ():
         if not isinstance(row, Mapping):
@@ -1214,11 +1299,15 @@ def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict
             elif other_hit is None:
                 other_hit = "owner press" if kind_label == "owner press" else str(
                     row.get("author") or row.get("source") or "another source")
-        if quoted_hit is None:
-            for r_author, r_text in _nested_place_replies(row, bundle, given):
-                if match(r_text):
-                    quoted_hit = r_author
-                    break
+        reply = row.get("reply_to") if isinstance(row.get("reply_to"), Mapping) else {}
+        letter = reply.get("kind") == "peer_letter"
+        for r_author, r_text in _nested_place_replies(row, bundle, given):
+            if match(r_text):
+                quoted_hit = quoted_hit or r_author
+                # An unnamed peer is also called Ouroboros. Names alone cannot identify the two sides.
+                peer = letter and reply.get("letter_part") in ("question", "answer")
+                quoted_writers.add((peer, r_author))
+                letter_quoted |= letter
         if other_hit is None and row.get("addressed_exchange") and match(row.get("addressed_exchange")):
             other_hit = "wake exchange"
     if owner_hit is not None:
@@ -1226,7 +1315,7 @@ def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict
     if unconfirmed_hit is not None:
         hits.append(("unconfirmed", {"author": unconfirmed_hit}))
     if quoted_hit is not None:
-        hits.append(("quoted_context", {"author": quoted_hit}))
+        hits.append(("quoted_context", {} if letter_quoted and len(quoted_writers) > 1 else {"author": quoted_hit}))
     if other_hit is not None:
         hits.append(("other", {"author": other_hit}))
     if not hits:
@@ -1249,7 +1338,8 @@ def quote_source_label(source: Any, *, for_model: bool = False) -> str:
     if kind == "unconfirmed":
         return f"from {source.get('author') or 'source'} (authorship unconfirmed)"
     if kind == "quoted_context":
-        return f"from {source.get('author') or 'quoted context'} (quoted context)"
+        author = source.get("author")
+        return f"from {author} (quoted context)" if author else "from quoted context"
     if kind == "other":
         return f"from {source.get('author') or 'another source'}; not owner words"
     if kind == "multiple":

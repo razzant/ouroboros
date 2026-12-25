@@ -3,11 +3,17 @@ free, the language write goes through the locked owner-settings writer, misses a
 filtered and bounded, imports and regeneration keep owner pins."""
 from __future__ import annotations
 
+import ast
+import json
+import pathlib
+
+import pytest
 from starlette.applications import Starlette
 
 from ouroboros import i18n_memory as memory
+from ouroboros.gateway import ui_i18n
 from ouroboros.gateway.router import collect_routes
-import pytest
+from ouroboros.i18n_cleanup import host_spells
 
 
 @pytest.fixture(autouse=True)
@@ -39,6 +45,20 @@ def test_get_is_english_when_nothing_is_chosen(tmp_path, monkeypatch):
     assert body["language"] == "" and body["chosen"] is False and body["english"] is True
     assert body["entries"] == {} and body["stats"]["entries"] == 0 and body["languages"] == []
     assert not (tmp_path / "state" / "i18n").exists()  # a read never creates anything
+
+
+def test_a_start_held_over_settings_nobody_could_read_keeps_the_language_the_window_last_showed(tmp_path, monkeypatch):
+    """The choice stands in the very file that cannot be read. Any other start goes by the settings alone."""
+    from ouroboros import server_liveness
+
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "")
+    monkeypatch.setattr(server_liveness, "BOOT", server_liveness.BootDocument())
+    with _client(tmp_path) as client:
+        ask = lambda last: client.get("/api/ui/i18n", headers={"X-Ouroboros-Language": last}).json()["language"]  # noqa: E731
+        assert ask("ru") == ""
+        server_liveness.BOOT.step_ended("settings", error="held")
+        server_liveness.BOOT.fail("held")
+        assert (ask("ru"), ask(""), ask("not a tag!")) == ("ru", "", "")
 
 
 def test_language_post_writes_the_setting_creates_the_memory_and_refuses_non_tags(tmp_path, monkeypatch):
@@ -100,6 +120,38 @@ def test_missing_filters_and_queues_only_for_the_current_language(tmp_path, monk
     with _client(tmp_path) as client:
         english = client.post("/api/ui/i18n/missing", json={"language": "en", "items": [{"key": "Settings"}]}).json()
         assert english == {"accepted": 0, "dropped": 1, "pending": 0}
+
+
+def test_the_door_buys_an_answer_of_the_server_only_when_the_host_spells_it_whole(tmp_path, monkeypatch):
+    """A page marks an answer of the server as such: a sentence of the program is translated, one with a name in it is let go."""
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
+    memory.update_memory(tmp_path, "ru", lambda d: None, create=True)
+    server = {"role": "p", "said": "server"}
+    offered = ["language is not the install's current language", "Items must be a list.", "The selected folder changed. Open it and select it again.",
+               "Alice Quill is not in this room.", "Could not read /Users/alice/plan.md.", "Next up: alice@private.test", "code:alice.secret"]
+    with _client(tmp_path) as client:
+        result = client.post("/api/ui/i18n/missing", json={"language": "ru", "items": [
+            *({"key": key, "context": server} for key in offered), {"key": "Kanban of a hub skill", "context": {"role": "button"}}]}).json()
+    assert (result["accepted"], result["dropped"]) == (4, 4)
+    assert set(json.loads(memory.pending_path(tmp_path, "ru").read_text(encoding="utf-8"))["items"]) == {*offered[:3], "Kanban of a hub skill"}
+
+
+def test_a_fixed_refusal_is_the_programs_own_and_one_with_a_name_in_it_is_not():
+    """The gateway whole and three modules whose refusals it passes on, as an answer carries them and as a result line shows
+    them (``serverSentence`` in ui_primitives.js)."""
+    gateway, fixed, named = pathlib.Path(ui_i18n.__file__).parent, set(), set()
+    below = [gateway.parent / name for name in ("project_folder.py", "skill_sources.py", "workspace_admission.py")]
+    for path in (*gateway.glob("*.py"), *below):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            answers = isinstance(node, ast.Call) and getattr(node.func, "id", "") in {"json_error", "unsaved_error"}
+            call = node if answers else getattr(node, "exc", None)
+            said = call.args[0] if isinstance(call, ast.Call) and call.args else None
+            if isinstance(said, ast.JoinedStr):
+                named.add("".join(part.value if isinstance(part, ast.Constant) else "Alice Quill" for part in said.values))
+            elif isinstance(text := getattr(said, "value", None), str) and '{"' not in text:  # a request's shape is said to a developer
+                fixed |= {text, text[0].upper() + text[1:].rstrip(".") + "."}
+    assert len(fixed) > 500 and [text for text in fixed if not host_spells(memory.key_text(text))] == []
+    assert len(named) > 100 and [text for text in named if host_spells(memory.key_text(text))] == []
 
 
 def test_import_export_and_regenerate_keep_owner_pins(tmp_path, monkeypatch):

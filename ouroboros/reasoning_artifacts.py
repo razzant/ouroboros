@@ -1,4 +1,4 @@
-"""Shape-first classification of replayed reasoning artifacts on OpenRouter.
+"""Bound Chat reasoning echoes and shape-first classification of reasoning artifacts on OpenRouter.
 
 REASON-TO-CHANGE (why this is its own module and not part of ``llm.py``): it owns
 MUTABLE EXTERNAL PROVIDER FACTS — which upstream families' opaque reasoning
@@ -32,6 +32,87 @@ strip-and-retry in ``llm.py`` is the safety net either way.
 import contextvars
 from typing import Any, Dict, Iterable, List, Optional
 
+from ouroboros.kimi_code import is_kimi_profile, uses_kimi_reasoning_echo
+from ouroboros.provider_models import BUILTIN_CONNECTION
+
+# Keep the stored spelling: old Kimi checkpoints and their readers share this host-only field.
+ECHO_OWNER_KEY = "_kimi_echo_owner"
+
+
+def preserves_zai_thinking(target: dict) -> bool:
+    """Direct Z.ai, any model on either plan: a reply's reasoning goes back unchanged and in order.
+
+    https://docs.z.ai/guides/capabilities/thinking-mode (2026-12-22, docs; no live probe): past turns are kept by default
+    from GLM-5.4 and on Coding Plan, not on earlier models' standard API. With tools, Z.ai separately asks for the
+    current turn's whole reasoning. We leave ``clear_thinking`` unset. Recheck per plan: alteration can cause refusal.
+    """
+    return target.get("provider") == "zai"
+
+
+def _bound_echo(target: dict) -> bool:
+    return is_kimi_profile(target) or preserves_zai_thinking(target)
+
+
+_ECHO_KEY_ONLY = "key-only"  # a host witness of the resolved key without a recorded connection revision
+
+
+def _echo_owner(target: dict) -> list[str] | None:
+    from ouroboros.context_window import bound_target_scope
+    from ouroboros.llm_routing import target_connection_identity
+
+    # A document generation moves on every save, but does not name the key. Legacy document or empty markers stay
+    # private on replay. A new key-only stamp needs the digest of the resolved credential and a coherent route read.
+    if not target.get("api_key") or str(target.get("connection_document") or "").startswith("unproven:"):
+        return None
+    provider, connection, endpoint, _ = target_connection_identity(target)
+    model = str(target.get("resolved_model") or "")
+    if preserves_zai_thinking(target):  # digest what is sent: ``zai::`` and ``zai@default::`` spell one connection
+        connection, target = connection or BUILTIN_CONNECTION, {**target, "capability_route": {}}
+    if connection and endpoint and model and (scope := bound_target_scope(target, model)):
+        # A request-local mapping can prove its own exact binding but never inherits a saved account's revision.
+        account = "request-local" if target.get("_explicit_settings") else target.get("dispatch_account") or _ECHO_KEY_ONLY
+        return [provider, connection, endpoint, str(account), model, scope]
+    return None
+
+
+def _same_echo_owner(source: object, owner: list[str]) -> bool:
+    if not isinstance(source, list) or len(source) != len(owner) or source[:3] != owner[:3] or source[4:] != owner[4:]:
+        return False
+    # An unchanged exact key can gain its first revision. Never bridge two established revisions, or replay a
+    # revision-bound reply to a target that no longer proves that revision. Do not rewrite the retained message.
+    return source[3] == owner[3] or (source[3] == _ECHO_KEY_ONLY and owner[3].startswith("api:"))
+
+
+def stamp_reasoning_echo(message: dict, target: dict) -> dict:
+    """Stamp only the physical reply, never a replayed or provider-supplied identity."""
+    message.pop(ECHO_OWNER_KEY, None)
+    if _bound_echo(target) and isinstance(message.get("reasoning_content"), str):
+        # Even an unproven reply needs a private marker so another provider cannot treat its reasoning as ordinary.
+        message[ECHO_OWNER_KEY] = _echo_owner(target) or []
+    return message
+
+
+def project_reasoning_echo(messages: list[dict], target: dict) -> list[dict]:
+    """One send-copy check, independent of which path rebuilt the history."""
+    bound = _bound_echo(target)
+    needs_echo = uses_kimi_reasoning_echo(target)
+    owner = _echo_owner(target) if bound else None
+    result = []
+    for row in messages:
+        assistant = row.get("role") == "assistant"
+        if ECHO_OWNER_KEY in row or (bound and ("reasoning_content" in row or (needs_echo and assistant))):
+            row = dict(row)
+            source = row.pop(ECHO_OWNER_KEY, None)
+            if not (assistant and owner and _same_echo_owner(source, owner)
+                    and isinstance(row.get("reasoning_content"), str)):
+                if needs_echo and assistant:
+                    row["reasoning_content"] = ""
+                else:
+                    row.pop("reasoning_content", None)
+        result.append(row)
+    return result
+
+
 # Families whose SEALED artifact forms are vouched to survive a same-model
 # cross-provider switch on OpenRouter (live replay probe 2026-06: Anthropic
 # across Anthropic/Bedrock/Vertex/Azure, Gemini across Vertex/AI-Studio).
@@ -54,7 +135,7 @@ _READABLE_DETAIL_TYPES = frozenset({"reasoning.text", "reasoning.summary"})
 
 
 _NON_ECHO_REASONING_CONTENT_PROVIDERS = frozenset({
-    "openrouter", "openai", "anthropic", "gemini", "zai", "cloudru", "aimlapi", "local",
+    "openrouter", "openai", "anthropic", "gemini", "cloudru", "aimlapi", "local",
 })
 _REASONING_CONTENT_BLOCK_TYPES = frozenset({"thinking", "reasoning", "redacted_thinking"})
 
@@ -82,7 +163,8 @@ def project_wire_reasoning(message: Any, *, provider: str = "", api_surface: str
     - generic ``openai-compatible`` keeps ``reasoning_content``, strips ``reasoning`` and (unless
       ``keep_reasoning_details`` is true) ``reasoning_details``;
     - ``minimax`` keeps ``reasoning_content`` and ``reasoning_details``, strips redundant flat ``reasoning``;
-    - non-echo providers (``openai``, ``anthropic``, ``gemini``, ``zai``, ``cloudru``, ``aimlapi``, ``local``) strip
+    - ``zai`` estimates stamped Z.ai echoes conservatively: fit has no credentials; only dispatch verifies the owner;
+    - non-echo providers (``openai``, ``anthropic``, ``gemini``, ``cloudru``, ``aimlapi``, ``local``) strip
       ``reasoning_content`` and redundant flat ``reasoning``.
     """
     if not isinstance(message, dict):
@@ -97,7 +179,10 @@ def project_wire_reasoning(message: Any, *, provider: str = "", api_surface: str
     surface = str(api_surface or "").strip().lower()
     native_ollama = prov == "openai-compatible" and surface in {"ollama/chat", "ollama_native", "ollama"}
     drop_rc = (prov in _NON_ECHO_REASONING_CONTENT_PROVIDERS or native_ollama) and "reasoning_content" in message
-    if prov == "deepseek":
+    if prov == "zai":
+        stamp = message.get(ECHO_OWNER_KEY)
+        drop_rc = "reasoning_content" in message and not (isinstance(stamp, list) and stamp[:1] == [prov])
+    if prov in {"deepseek", "zai"}:
         drop_flat = "reasoning" in message
         drop_details = "reasoning_details" in message
     elif native_ollama:
@@ -284,7 +369,7 @@ def sealed_reasoning_pin_fact(messages: List[Any], model: Any) -> Optional[dict]
     return {"sealed": True, "artifact": label} if label else None
 
 
-# Pin disclosure slot: a ContextVar isolates threads AND concurrent asyncio tasks.
+# Pin disclosure slot: a ContextVar isolates concurrent calls.
 # It lives beside the fact it carries, so the producer (llm_attempt, on send
 # success) and the reader (llm_openai_compatible, on usage assembly) share it
 # without either leaf importing the other.
@@ -315,9 +400,21 @@ def note_replay_omission(omitted: bool) -> None:
     _REPLAY_OMITTED_CVAR.set(bool(omitted))
 
 
-def pop_replay_omission() -> bool:
-    """Take and clear this call's omission fact."""
-    omitted = bool(_REPLAY_OMITTED_CVAR.get())
+def note_zai_replay_omission(target: dict) -> None:
+    """Keep the rejected echo's exact dispatch binding, never its credential or text."""
+    _REPLAY_OMITTED_CVAR.set(_echo_owner(target) or False)
+
+
+def omit_bound_reasoning_echo(messages: list[dict], owner: list[str]) -> list[dict]:
+    """Retire this owner's echo in the working copy, leaving other producers' history intact."""
+    return [{key: value for key, value in row.items() if key not in {ECHO_OWNER_KEY, "reasoning_content"}}
+            if row.get("role") == "assistant" and "reasoning_content" in row
+            and _same_echo_owner(row.get(ECHO_OWNER_KEY), owner) else row for row in messages]
+
+
+def pop_replay_omission() -> bool | list[str]:
+    """Take and clear this call's omission fact (True for legacy or a bound Chat echo owner)."""
+    omitted = _REPLAY_OMITTED_CVAR.get()
     _REPLAY_OMITTED_CVAR.set(False)
     return omitted
 

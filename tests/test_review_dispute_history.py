@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tests._seat_brief import seat_brief
 from tests.test_review_change_end_to_end import staged_body as _staged_body
 from tests._source_store_helpers import delete_source
 
@@ -33,17 +34,18 @@ def _rounds():
     pytest.param("api_chat", False, True, id="api_chat-False-structured"),
     pytest.param("agent_session", True, True, id="agent_session-True-structured"),
 ])
-def test_public_packet_and_two_part_brief_keep_all_supplied_arguments(staged_body, tmp_path, monkeypatch, route, retrieves, structured):
+def test_a_seat_is_sent_every_supplied_round_and_word(staged_body, tmp_path, monkeypatch, route, retrieves, structured):
     from ouroboros import reviewer_window, capability_evidence
     from ouroboros.tools.registry import ToolContext
-    from ouroboros.tools.review_admission import build_two_part_brief
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
 
     # Every capability answer is local; this test assembles inputs and dispatches nothing.
     monkeypatch.setattr(reviewer_window, "reviewer_context_window", lambda *a, **k: 1_000_000)
     monkeypatch.setattr(capability_evidence, "probe", lambda *a, **k: None)
     root = Path(staged_body["repo"])
-    ctx = ToolContext(repo_dir=root, drive_root=tmp_path / "data")
+    ctx = ToolContext(repo_dir=root, drive_root=tmp_path / "data", task_id="test-task")
+    ctx._owner_directives = [{"source": "initial_user", "content": "Owner chose file storage for this scope; "
+                              "that approval excludes a database service."}]
     frozen = freeze_subject(ctx, ReviewSubjectSpec(root_kind="system_repo", root=str(root), kind="index",
                                                  governance_root=str(root), surface="change", layer="body"))
     history = _rounds()
@@ -55,10 +57,8 @@ def test_public_packet_and_two_part_brief_keep_all_supplied_arguments(staged_bod
     coupling = [{"verdict": "FAIL", "blocked": True, "summary": "The coupling rationale stays visible.",
                  "critical_findings": [{"item": "contract", "reason": "Reader mismatch"}],
                  "author_disposition": {"decision": "reject", "rationale": "The reader is migrated together."}}]
-    brief = build_two_part_brief(
-        frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": route, "retrieves": retrieves},
-        drive_root=ctx.drive_root, task_id="test-task", review_history=history, coupling_history=coupling,
-        owner_words="Owner chose file storage for this scope; that approval excludes a database service.")
+    brief = seat_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": route, "retrieves": retrieves},
+                       ctx=ctx, review_history=history, coupling_history=coupling)
     text = brief["system"]
     for value in ("The bounded file is the accepted scope.", "I disagree because atomic writes need a proof.",
                   "Use a database", "Check the spelling", "Now multiple writers are required", "old-diff", "new-diff",
@@ -119,7 +119,6 @@ def test_supplied_source_bound_answers_keep_scalar_or_structured_verdict(staged_
     from ouroboros import capability_evidence, reviewer_window, review_ledger, review_history_view
     from ouroboros.review_history import review_dispute_history
     from ouroboros.tools.registry import ToolContext
-    from ouroboros.tools.review_admission import build_two_part_brief
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
 
     monkeypatch.setattr(reviewer_window, "reviewer_context_window", lambda *a, **k: 1_000_000)
@@ -139,9 +138,8 @@ def test_supplied_source_bound_answers_keep_scalar_or_structured_verdict(staged_
         "reviewers": [{"seat_id": "old-seat", "answers": {"change": answer},
                        "response": {"text": raw, "source": source}}]}]
     original = deepcopy(history)
-    brief = build_two_part_brief(frozen,
-        {"slot_id": "fresh", "model": "fake/reviewer", "route": route, "retrieves": retrieves},
-        drive_root=ctx.drive_root, task_id=ctx.task_id, review_history=history)
+    brief = seat_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": route, "retrieves": retrieves},
+                       ctx=ctx, review_history=history)
     assert "Exact retained critic argument." in brief["system"] and "old-seat" in brief["system"]
     assert brief["parts"] == (["change", "coupling"] if retrieves else ["change"])
     assert history == original and review_ledger.read_source(ctx.drive_root, ctx.task_id, source).decode("utf-8") == raw
@@ -1370,20 +1368,14 @@ def test_a_rejoin_counts_the_ledgers_dispatch_fact_and_the_whole_brief_a_paged_l
 
 
 @pytest.mark.parametrize("retrieves", [False, True], ids=["packet", "retrieving"])
-def test_the_public_brief_finds_a_ledger_only_record_cold_and_passes_a_prepared_history_intact(
+def test_a_new_wave_finds_a_ledger_only_record_and_the_attempts_of_the_tasks_own_folder(
         staged_body, tmp_path, monkeypatch, retrieves):
-    """Astra R7, both directions, for a packet and a retrieving seat. Built cold (no prepared history), the public
-    two-part brief reads the task's dispute as the gate prepares a new wave: a record whose attempt row is gone, found
-    only in the ledger index, reaches the seat, with the paid commit attempt on the task's own data folder
-    (``attempts_root``) and the comparison against the checkout's series (Astra RA2: one cold preparer). Given a
-    prepared history (a paid frontier), it passes intact: a record written after that preparation stays out."""
-    from types import SimpleNamespace
-
+    """Astra R7, for a packet and a retrieving seat: a record whose attempt row is gone, found only in the ledger index,
+    reaches the seat, with the paid commit attempt on the task's own data folder and the comparison against the
+    checkout's series (Astra RA2: one cold preparer)."""
     from ouroboros import capability_evidence, reviewer_window
     from ouroboros import review_ledger as ledger
-    from ouroboros.review_history import prepare_history
     from ouroboros.tools.registry import ToolContext
-    from ouroboros.tools.review_admission import build_two_part_brief
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
     from tests.test_review_ledger import BOTH, _answer, _facts, _raw
 
@@ -1403,10 +1395,9 @@ def test_the_public_brief_finds_a_ledger_only_record_cold_and_passes_a_prepared_
         ledger.revise_record(drive, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(root)}})
         return rid
 
-    def brief(history, **folder):
-        return build_two_part_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": "api_chat",
-                                             "retrieves": retrieves}, drive_root=drive, task_id="public-task",
-                                    review_history=history, **(folder or {"attempts_root": own}))["system"]
+    def brief(folder):
+        ctx = ToolContext(repo_dir=root, drive_root=folder, budget_drive_root=drive, task_id="public-task")
+        return seat_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "retrieves": retrieves}, ctx=ctx)["system"]
     from ouroboros.review_state import AdvisoryReviewState, CommitAttemptRecord, make_repo_key, save_state
     own, state = tmp_path / "own", AdvisoryReviewState()
     state.attempts = [CommitAttemptRecord(ts="2026-10-09T01:00:00Z", commit_message="legacy", status="reviewed",
@@ -1414,21 +1405,15 @@ def test_the_public_brief_finds_a_ledger_only_record_cold_and_passes_a_prepared_
                                           attempt=1, paid=True, critical_findings=[{"item": "c", "reason": "OWN FOLDER FINDING"}])]
     save_state(own, state)
     record("LEDGER ONLY FINDING")  # no attempt row anywhere: only the index names it
-    cold = brief([])
+    cold = brief(own)
     assert "LEDGER ONLY FINDING" in cold and "OWN FOLDER FINDING" in cold and "Change since earlier reviews" in cold
-    # Astra RA3 / Fable N3: by default (no ``attempts_root``) the public builder reads the task's own retained data
-    # folder at its standard placement, as the gate does; a folder at no retained placement is never guessed.
-    assert "OWN FOLDER FINDING" not in brief([], attempts_root=None) and "LEDGER ONLY FINDING" in cold
+    # Astra RA3 / Fable N3: a wave on the canonical root reads the task's own retained data folder at its standard
+    # placement; a folder at no retained placement is never guessed.
+    canonical = brief(drive)
+    assert "OWN FOLDER FINDING" not in canonical and "LEDGER ONLY FINDING" in canonical
     save_state(drive / "state" / "headless_tasks" / "public-task" / "data", state)
-    default = brief([], attempts_root=None)
-    assert "OWN FOLDER FINDING" in default and "LEDGER ONLY FINDING" in default and "Change since earlier" in default
-    ctx = SimpleNamespace(drive_root=drive, task_id="public-task", repo_dir=root, _current_review_record_id="",
-                          _current_review_attempt_number=0, _current_review_tool_name="review_change")
-    prepared = prepare_history(ctx, None, "")
-    record("WRITTEN AFTER THE FRONTIER")
-    frontier = brief(prepared)
-    assert "LEDGER ONLY FINDING" in frontier and "WRITTEN AFTER THE FRONTIER" not in frontier
-    assert "WRITTEN AFTER THE FRONTIER" in brief([])
+    canonical = brief(drive)
+    assert all(words in canonical for words in ("OWN FOLDER FINDING", "LEDGER ONLY FINDING", "Change since earlier"))
 
 
 def test_a_seats_parsed_answer_is_said_once_and_raw_only_commentary_stays_whole(tmp_path):
@@ -1638,7 +1623,6 @@ def test_a_seat_reads_other_checkouts_rounds_whole_when_its_own_window_holds_the
     from ouroboros.reviewer_window import ReviewerWindow
     from ouroboros.tools import review as review_tool
     from ouroboros.tools.registry import ToolContext
-    from ouroboros.tools.review_admission import build_two_part_brief
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
     from tests.test_review_ledger import BOTH, _answer, _facts, _raw
 
@@ -1665,10 +1649,9 @@ def test_a_seat_reads_other_checkouts_rounds_whole_when_its_own_window_holds_the
         [_raw("s1", "m1", parts=BOTH, raw_text=letter, answers=answers)], task_id="public-task"), drive_root=drive))[
         "record_id"]
     ledger.revise_record(drive, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(there)}})
-    brief = build_two_part_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": route,
-                                          "retrieves": retrieves}, drive_root=drive, task_id="public-task",
-                                 review_history=[])
-    text, manifest = brief["system"], brief.get("manifest") or {}
+    brief = seat_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": route, "retrieves": retrieves},
+                       drive_root=drive, task_id="public-task")
+    text, manifest = brief["system"], brief["manifest"]
     if manifest.get("brief_delivery") == "paged":  # the complete brief as the seat reads it (stored under drive_root)
         from ouroboros.artifacts import read_actor_source_bytes
 
@@ -1724,7 +1707,7 @@ def test_a_history_cut_kept_for_a_seat_is_undone_when_the_settlement_fills_past_
         assemble.shorten_history = shorten
     monkeypatch.setattr(governance_context, "settled_by_fit", lambda governance, tokens, limit, measure: (
         left_out if tokens + left_out <= limit else 0))
-    assemble.shorten_history, assemble.reset, assemble.governance = shorten, reset, (lambda: "governance")
+    assemble.shorten_history, assemble.reset, assemble.governance = shorten, reset, (lambda: state["extra"])
     assemble.settle = lambda extra: state.update(extra=extra)
     ctx = SimpleNamespace(_review_degraded_reasons=[])
     prompt, _stable, error = fit_triad_prompt(models, assemble, "files", "diff", "changed", ".", ctx=ctx, slots=[
@@ -1746,7 +1729,6 @@ def test_a_delegated_seat_is_never_handed_an_assignment_above_its_capacity(stage
     from ouroboros.reviewer_window import ReviewerWindow
     from ouroboros.tools import review as review_tool
     from ouroboros.tools.registry import ToolContext
-    from ouroboros.tools.review_admission import build_two_part_brief
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
     from tests.test_review_ledger import BOTH, _answer, _facts, _raw
 
@@ -1768,8 +1750,8 @@ def test_a_delegated_seat_is_never_handed_an_assignment_above_its_capacity(stage
         "s1", "m1", parts=BOTH, raw_text="A LONG FOREIGN LETTER " + "z " * 200_000, answers=answers)],
         task_id="public-task"), drive_root=drive))["record_id"]
     ledger.revise_record(drive, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(there)}})
-    brief = build_two_part_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": "agent_session",
-                                          "retrieves": True}, drive_root=drive, task_id="public-task", review_history=[])
+    brief = seat_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": "agent_session", "retrieves": True},
+                       drive_root=drive, task_id="public-task")
     manifest = brief["manifest"]
     assert manifest["history"] == "shortened"
     assert manifest["diff_delivery"] == ("paged" if change == "moderate" else "inline"), manifest["diff_delivery"]
@@ -1896,7 +1878,6 @@ def test_every_letter_a_brief_names_has_a_reader_its_seat_can_call(staged_body, 
     from ouroboros import capability_evidence, reviewer_window
     from ouroboros import review_ledger as ledger
     from ouroboros.tools.registry import ToolContext
-    from ouroboros.tools.review_admission import build_two_part_brief
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
     from tests.test_review_ledger import BOTH, _answer, _facts, _raw
 
@@ -1916,9 +1897,8 @@ def test_every_letter_a_brief_names_has_a_reader_its_seat_can_call(staged_body, 
         [_raw("s1", "m1", parts=BOTH, raw_text="THE OTHER CHECKOUT'S LETTER", answers=answers)], task_id="public-task"),
         drive_root=drive))["record_id"]
     ledger.revise_record(drive, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(there)}})
-    brief = build_two_part_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": route,
-                                          "retrieves": retrieves}, drive_root=drive, task_id="public-task",
-                                 review_history=[])  # no source_root: the canonical root it received (Astra RA4D)
+    brief = seat_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": route, "retrieves": retrieves},
+                       drive_root=drive, task_id="public-task")
     text = brief["system"]
     rounds = text.split("### Recorded review dispute index")[0]
     assert "THE OTHER CHECKOUT'S LETTER" not in rounds and '"letters"' in rounds and "THERE FINDING" in text

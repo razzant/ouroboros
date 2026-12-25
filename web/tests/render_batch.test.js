@@ -236,7 +236,7 @@ test('sticky single-flight never swallows the post-completion resync', () => {
     // A fresh pager read carrying the reason its first asker gave (`...tags` first; the caller may add its own
     // currency guard after it), never the sticky hydration or the newest read directly. Behaviour:
     // chat_history_arrivals.test.js 'a card finish takes one read of what arrived' (real 700 ms debounce, reason 'settled').
-    assert.match(fn, /run: tags => historyPager\.read\(\{ \.\.\.tags[,} ]/);
+    assert.match(fn, /historyPager\.read\(\{ \.\.\.tags[,} ]/);
     assert.doesNotMatch(fn, /awaitInitialHydration|syncHistory\(/);
     // The pager owns recovery reads too. chat_reconnect_history.test.js drives first open, loss and return
     // through the real socket handlers and counts the resulting whole reads, including when one is outstanding.
@@ -422,7 +422,7 @@ test('the resync is read for the first reason a pending run serves, however many
 });
 
 test('chat.js hands the armed flag to the scheduler', () => {
-    assert.match(chatSource, /historyResyncScheduler\.schedule\(liveCardBound\.isArmed\(\), \{ reason, \.\.\.tags \}\);/);
+    assert.match(chatSource, /historyResyncScheduler\.schedule\(liveCardBound\.isArmed\(\), asked\);/);
 });
 
 test('chat.js wires the replay flag around the replay and keeps live callsites intact', () => {
@@ -671,6 +671,51 @@ test('a card crossing the top with nothing anchorable inside keeps the reader on
     bubble.bounds = box(84, 260);
     assert.equal(anchors.restoreVisibleTimelineAnchor(anchor), true);
     assert.equal(messages.scrollTop, 260, 'the reader stays on the same message');
+});
+
+test('a saved place at a card that left the feed is exact on the row that followed it; one no longer known is not', () => {
+    const row = { isConnected: true, dataset: { historyId: 'chat:9' }, bounds: { top: 40, width: 600, height: 80 },
+        getBoundingClientRect() { return this.bounds; }, getClientRects() { return [this.bounds]; } };
+    const messages = { scrollTop: 500, offsetHeight: 400, children: [row], getBoundingClientRect: () => ({ top: 0, bottom: 400, height: 400 }),
+        contains: node => node === row, querySelectorAll: selector => (selector === '[data-history-id]' ? [row] : []) };
+    const gone = { isConnected: false, dataset: { taskId: 'wake' } }, records = new Map([['wake', { root: gone }]]);
+    const { restoreVisibleTimelineAnchor } = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: records });
+    // The reader left with the card at the top of the screen and that row 200 px below it (serializeTimelineAnchor).
+    const saved = { historyId: '', lineKey: '', reviewKey: '', anchorRole: '[data-live-title]', offset: 12,
+        cardChain: [{ taskId: 'wake', offset: 0 }], fallbacks: [{ historyId: 'chat:9', offset: 200 }] };
+    assert.equal(restoreVisibleTimelineAnchor(saved, { exact: true }), true);
+    assert.equal(messages.scrollTop, 340, 'the row stands where it was read');
+    records.clear();
+    assert.equal(restoreVisibleTimelineAnchor(saved, { exact: true }), false, 'a card paged out may come back: its read decides');
+});
+
+for (const [name, identity] of [['of saved history', { historyId: 'chat:9' }], ['only a live frame drew', { rowAddress: 'row:chat:9' }]]) test(
+    `the return to a message read whole, ${name}, opens it if it is a line since, and never a row that was a line`, () => {
+    let line = false;
+    const row = { isConnected: true, dataset: { ...identity, ts: '1' }, bounds: { top: -300, bottom: 200, width: 600, height: 500 },
+        classList: { contains: (name) => name === 'is-folded' && line }, querySelectorAll: () => [], matches: () => false,
+        closest: (selector) => (selector === '[data-history-id]' && identity.historyId ? row : null),
+        getBoundingClientRect() { return this.bounds; }, getClientRects() { return [this.bounds]; } };
+    const messages = { scrollTop: 1000, offsetHeight: 400, children: [row], getBoundingClientRect: () => ({ top: 0, bottom: 400, height: 400 }),
+        contains: (node) => node === row, querySelectorAll: () => [row] };
+    const opened = [];
+    const anchors = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: new Map(),
+        surface: (node) => { opened.push(node); line = false; row.bounds = { top: 500, bottom: 1000, width: 600, height: 500 }; } });
+    const whole = anchors.serializeTimelineAnchor();
+    line = true;
+    const folded = anchors.serializeTimelineAnchor();
+    row.bounds = { top: 500, bottom: 530, width: 600, height: 30 };
+    assert.equal(anchors.restoreVisibleTimelineAnchor(folded, { exact: true }), true);
+    assert.equal(anchors.restoreVisibleTimelineAnchor(folded), true);
+    assert.deepEqual(opened, [], 'a line he was at stays a line');
+    // `{}`: a write in place that drew his message anew, as a line.
+    for (const way of [{ exact: true }, {}]) {
+        Object.assign(messages, { scrollTop: 1000 });
+        opened.length = 0;
+        row.bounds = { top: 500, bottom: 530, width: 600, height: 30 };
+        assert.equal(anchors.restoreVisibleTimelineAnchor(whole, way), true);
+        assert.deepEqual([opened, messages.scrollTop], [[row], 1800], 'opened first, then put where he read it');
+    }
 });
 
 test('a restore that finds its node in place writes nothing to the feed', () => {

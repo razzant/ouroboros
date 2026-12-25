@@ -55,14 +55,15 @@ def test_story_forms_draw_each_whole_record_once_per_listing(monkeypatch):
     quote = syn.said(0, "human", "Keep this exact.")
     lead["quotes"] = [{"speaker": "human", "address": quote["address"], "text": "Keep this exact."}]
     draft = dict(opening, id="telling-draft", kind="telling", scope="across", status="draft", floor_order=[900, 1])
-    snapshot = syn.snapshot(story=[blank, opening, dict(draft, id="telling-accepted", status="accepted"),
+    accepted = dict(draft, id="telling-accepted", status="accepted")
+    snapshot = syn.snapshot(story=[blank, opening, accepted,
                                    lead, dict(lead, id="already-told", told_by=draft["id"]), draft, *syn.pointers(1)])
 
     render = mv._page_lines
     addressed = (draft, lead, opening, blank)
     # Ordinary leads precede emergency openings; each rung otherwise keeps floor order.
     expected = [(step, entry["id"], "\n".join(render(entry)), mv._page_short(entry, lead=step == "F5l"))
-                for step, records in (("F5l", (lead, draft, opening)), ("F5", addressed)) for entry in records]
+                for step, records in (("F5l", (lead, accepted, draft, opening)), ("F5", addressed)) for entry in records]
     rendered = Counter()
 
     def count_render(entry, *args, **kwargs):
@@ -73,7 +74,7 @@ def test_story_forms_draw_each_whole_record_once_per_listing(monkeypatch):
     for _ in range(2):  # Reuse within a listing must not retain the strings for its next call.
         rendered.clear()
         assert [element for element in memory_forms.list_elements(snapshot) if element[0] in ("F5l", "F5")] == expected
-        assert rendered == Counter(entry["id"] for entry in addressed)
+        assert rendered == Counter(entry["id"] for entry in (*addressed, accepted))
 
 
 def test_cold_story_form_prices_escape_the_shared_whole_once(monkeypatch):

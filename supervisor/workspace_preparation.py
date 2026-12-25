@@ -2,12 +2,13 @@
 
 Every ``schedule_subagent`` request is claimed on the event loop in memory only
 (the existing admission reservation map under Q, nothing read or written in
-storage) and handed to one of two FIFO lanes of the supervisor generation,
+storage) and handed to one of two lanes of the supervisor generation,
 which run the existing schedule owner with the claim
 (``events_schedule_task._handle_schedule_task(..., preparation=claim)``).
-The copy lane keeps every write surface that may copy or create a root (an
-isolated current-tree copy, a genesis project) in acceptance order. The
-admission lane never copies: it validates existing folders, admits read-only
+The copy lane makes every root of a writer's own (an isolated current-tree copy,
+a genesis project), at most ``COPIES_AT_ONCE`` together, the rest in
+acceptance order: no limit on helpers bounds how many are ordered. The admission
+lane is one thread and never copies: it validates existing folders, admits read-only
 children whole, and runs the final admission step of every claim (the durable
 receipt, the enqueue under Q, the notice), so a readonly child or a copied
 child's admission never waits behind another task's copy (a child admitted on a
@@ -107,6 +108,7 @@ _STATE_LOCK = threading.Lock()
 _CURRENT: list = [None]  # the open generation's owner; None keeps the historical inline path
 _LIVE: Dict[str, "PreparationClaim"] = {}  # token -> claim, from its claim until its job ends
 _OWNER: Dict[str, Any] = {}
+_FINAL_STEP = threading.Lock()  # ``_one_at_a_time``
 
 
 def store_contention(error: BaseException) -> bool:
@@ -122,7 +124,7 @@ class PreparationStopped(Exception):
 
 
 def _process_owner() -> Dict[str, Any]:
-    """This process's recorded identity, read once per process (``ps`` on macOS)."""
+    """This process's recorded identity, read once per process."""
     if _OWNER.get("pid") != os.getpid():
         from ouroboros.platform_layer import process_start_time
 
@@ -133,25 +135,20 @@ def _process_owner() -> Dict[str, Any]:
 
 COPY_LANE, ADMISSION_LANE = "workspace-preparation", "workspace-preparation-validation"
 PROJECT_WRITE_LANE = "project-placement"
+# No limit on helpers bounds how many copies are ordered, and they share the disk, the memory and the server.
+COPIES_AT_ONCE = 3
 # The resolver of these surfaces only validates an existing folder and reads its
 # Git HEAD (``_resolve_subagent_constraint``): no copy, no shared worktree lock.
 _VALIDATION_SURFACES = frozenset({"external_workspace"})
 
 
 class PreparationGeneration:
-    """One generation's FIFO lanes, one daemon thread each at a time.
-
-    The copy lane keeps every surface that may copy or create a write root in
-    acceptance order; the admission lane runs only steps that copy nothing (an
-    existing folder's validation, a readonly child, every claim's final
-    admission step, launch marks, warm Resumes), so none of them waits behind
-    another task's copy or Project registry writer. The Project lane also
-    keeps placement receipts off the worker-event drain. A claim's later
-    cleanup joins its own lane, after its job. ``submit`` never
-    waits: it appends and starts the lane's thread when none runs; the thread
-    drains in order and exits when the lane is empty. Closing never joins: a
-    running copy keeps its custody until it returns.
-    """
+    """One generation's lanes, each drained in arrival order: the copy lane by up to ``COPIES_AT_ONCE``
+    daemon threads, every other lane by one, so nothing waits behind another task's
+    copy or Project registry writer (the Project lane also keeps placement receipts off the
+    worker-event drain). A claim's later cleanup joins its own lane. ``submit`` never waits: it
+    appends, and starts a thread while the lane may have one more; a thread exits when its lane is
+    empty. Closing never joins: a running copy keeps its custody until it returns."""
 
     def __init__(self, stop: Optional[Callable[[], bool]] = None):
         self.token = uuid.uuid4().hex
@@ -162,7 +159,8 @@ class PreparationGeneration:
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
         self._jobs = {lane: collections.deque() for lane in (COPY_LANE, ADMISSION_LANE, PROJECT_WRITE_LANE)}
-        self._threads: Dict[str, Optional[threading.Thread]] = dict.fromkeys(self._jobs)
+        self._threads: Dict[str, set] = {lane: set() for lane in self._jobs}
+        self._width = {COPY_LANE: COPIES_AT_ONCE}  # any other lane is one thread
 
     def closed(self) -> bool:
         """Closed explicitly, or its server generation / process stop or restart was requested."""
@@ -184,32 +182,34 @@ class PreparationGeneration:
     def lane_idle(self, lane: str, timeout: Optional[float] = None) -> bool:
         """Wait until ``lane`` holds no job and runs none (a stop's bounded wait; never the lane itself)."""
         with self._idle:
-            return self._idle.wait_for(lambda: self._threads[lane] is None and not self._jobs[lane], timeout)
+            return self._idle.wait_for(lambda: not self._threads[lane] and not self._jobs[lane], timeout)
 
     def submit(self, job: Callable[[], None], lane: str = COPY_LANE) -> bool:
-        """Queue ``job`` behind earlier ones of its lane; False when no thread could start for it."""
+        """Queue ``job`` behind earlier ones of its lane; False when no thread runs to take it."""
         with self._lock:
+            threads = self._threads[lane]
             self._jobs[lane].append(job)
-            if self._threads[lane] is not None:
+            if len(threads) >= self._width.get(lane, 1):
                 return True
             thread = threading.Thread(target=self._drain, args=(lane,), name=lane, daemon=True)
-            self._threads[lane] = thread
+            threads.add(thread)
             try:
                 thread.start()
             except Exception:
                 log.warning("Workspace preparation thread could not start", exc_info=True)
-                self._threads[lane] = None
-                self._jobs[lane].clear()  # no thread ran, so the lane held only this job
-                return False
+                threads.discard(thread)
+                if not threads:
+                    self._jobs[lane].clear()  # no thread runs, so the lane held only this job
+                    return False
             return True
 
     def on_executor(self) -> bool:
-        return threading.current_thread() in self._threads.values()
+        return any(threading.current_thread() in threads for threads in self._threads.values())
 
     def current_lane(self) -> str:
-        """The lane whose thread runs the caller, else an empty string."""
+        """The lane one of whose threads runs the caller, else an empty string."""
         current = threading.current_thread()
-        return next((lane for lane, thread in self._threads.items() if thread is current), "")
+        return next((lane for lane, threads in self._threads.items() if current in threads), "")
 
     def wait_store(self, operation: Callable[[], Any], *, controls: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
                    retryable: Optional[Callable[[], bool]] = None,
@@ -264,7 +264,7 @@ class PreparationGeneration:
         while True:
             with self._lock:
                 if not jobs:
-                    self._threads[lane] = None
+                    self._threads[lane].discard(threading.current_thread())
                     self._idle.notify_all()
                     return
                 job = jobs.popleft()
@@ -338,15 +338,14 @@ def _requests_preparation(evt: Dict[str, Any]) -> bool:
     return isinstance(requested, dict) and str(requested.get("mode") or "") == ACTING_SUBAGENT_MODE
 
 
-def accept(evt: Dict[str, Any], ctx: Any, route: Dict[str, Any], *, admission: Optional[Callable] = None) -> bool:
+def accept(evt: Dict[str, Any], ctx: Any, route: Dict[str, Any]) -> bool:
     """Claim a subagent request for this generation's lanes; False keeps the inline path.
 
     Event-loop work only, memory only: the reservation under Q (the row's own
     freshness is read on the lane) and a nonblocking submit. A duplicate
     coalesces with its live claim; an id another owner holds is ignored. The
     event is consumed here and never re-put: the lane retries its own storage
-    gaps at the head of its queue. An already-composed host child supplies its
-    admission callback; on this lane it runs inline under the same claim.
+    gaps at the head of its queue.
     """
     generation = current_generation()
     if (generation is None or str(route.get("delegation_role") or "") != "subagent"
@@ -367,11 +366,7 @@ def accept(evt: Dict[str, Any], ctx: Any, route: Dict[str, Any], *, admission: O
         if claim.generation.closed():
             _refuse_at_entry(claim, INTERRUPTED_BY_GENERATION_EXIT)
             return True
-        if admission is not None and generation.current_lane() == claim.lane:
-            submitted = claim.submitted = True
-            _run(claim, admission=admission)
-        else:
-            submitted = claim.submitted = claim.generation.submit(functools.partial(_run, claim, admission=admission), claim.lane)
+        submitted = claim.generation.submit(functools.partial(_run, claim), claim.lane)
         if not submitted:
             _refuse_at_entry(claim, EXECUTOR_UNAVAILABLE)
         return True
@@ -392,7 +387,7 @@ def _refuse_at_entry(claim: "PreparationClaim", reason: str) -> None:
                     claim.task_id, reason, exc_info=True)
 
 
-def _run(claim: "PreparationClaim", *, admission: Optional[Callable] = None) -> None:
+def _run(claim: "PreparationClaim") -> None:
     """The lane job: the ``queued`` marker, then the existing schedule owner under the claim."""
     from supervisor.events_schedule_task import _handle_schedule_task
 
@@ -402,10 +397,7 @@ def _run(claim: "PreparationClaim", *, admission: Optional[Callable] = None) -> 
         if landed is not True:
             claim.unrecorded(landed)
             return
-        if admission is None:
-            _handle_schedule_task(claim.event, claim.ctx, preparation=claim)
-        else:
-            admission(claim)
+        _handle_schedule_task(claim.event, claim.ctx, preparation=claim)
 
     _guarded(claim, step)
 
@@ -437,6 +429,13 @@ def _guarded(claim: "PreparationClaim", step: Callable[[], None], owner: Any = N
             _finish(claim)
 
 
+def _one_at_a_time(step: Callable[[], None]) -> None:
+    """A child's count, receipt and put, whole, on whichever thread runs them: copies end side by side, and
+    two steps at once would each read a parent's last child slot as free."""
+    with _FINAL_STEP:
+        step()
+
+
 def _finish(claim: "PreparationClaim") -> None:
     with _STATE_LOCK:
         if _LIVE.get(claim.token) is claim:
@@ -458,7 +457,6 @@ class PreparationClaim:
         self.claimed_at = claimed_at or utc_now_iso()
         self.unidentified_residue = unidentified_residue
         self.crossed = False
-        self.submitted = False
         self.ender: Any = None  # the lane invocation that ends this claim
         self.queued_marker = self.marker(QUEUED)
         self.refusal_receipt = uuid.uuid4().hex
@@ -481,17 +479,17 @@ class PreparationClaim:
     def admit(self, step: Callable[[], None]) -> None:
         """Run the admission step on the admission lane: inline there (or without a generation);
         from the copy lane it is handed over behind earlier admission steps, never behind a copy.
-        An admission lane whose thread cannot start keeps this claim's step on the copy lane (still
+        An admission lane whose thread cannot start keeps this claim's step on its copy thread (still
         off the event loop, with the same gate), so one lane's failure refuses no prepared child."""
-        if self.generation is None or self.generation.current_lane() != COPY_LANE:
-            step()
-            return
-        current, handover = self.ender, object()
-        self.ender = handover  # before the job can start: from here its invocation ends the claim
-        if not self.generation.submit(functools.partial(_guarded, self, step, handover), ADMISSION_LANE):
+        step = functools.partial(_one_at_a_time, step)
+        if self.generation is not None and self.generation.current_lane() == COPY_LANE:
+            current, handover = self.ender, object()
+            self.ender = handover  # before the job can start: from here its invocation ends the claim
+            if self.generation.submit(functools.partial(_guarded, self, step, handover), ADMISSION_LANE):
+                return
             self.ender = current
-            log.warning("Admission lane unavailable; %s is admitted on its copy lane", self.task_id)
-            step()
+            log.warning("Admission lane unavailable; %s is admitted on its copy thread", self.task_id)
+        step()
 
     @classmethod
     def live(cls, generation: PreparationGeneration, evt: Dict[str, Any], ctx: Any,
@@ -560,8 +558,8 @@ class PreparationClaim:
     def after_refusal(self, remove_drive: Callable[[], None]) -> None:
         """After the receipt: this token's own copy, then the child drive, off the event loop.
 
-        Recovery may clean here; live claims enqueue even from the FIFO thread
-        so a caller's admission interlock is released first. Without an executor,
+        Recovery may clean here; live claims enqueue even from a lane's own thread,
+        so cleanup never runs inside a caller's admission interlock. Without an executor,
         retain the recorded copy and child drive for their existing retention
         owners; a confirmed refusal never lends the event thread to cleanup.
         """

@@ -128,6 +128,11 @@ def shutdown_entry_path(root: Any) -> pathlib.Path:
     return pathlib.Path(root) / "state" / SHUTDOWN_ENTRY_FILENAME
 
 
+def _holds_nothing(text: str) -> bool:
+    """No bytes, or NULs: no writer leaves a file so, a power loss does. It says nothing, as a missing one."""
+    return not text.strip("\0")
+
+
 def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = None,
                    damaged: Optional[set] = None) -> Dict[pathlib.Path, Dict[str, Any]]:
     """The contended registrations (``*.json``) and removals (``*.forget``: ``_forget``) not folded yet (normally none):
@@ -136,8 +141,9 @@ def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = Non
     unlinked its registrations and wrote the document, so none meets a registration without the removal that followed
     it. ``strict`` raises on a registration it cannot read, a file named for one of the ``only`` record ids when
     given: another launch's damaged copy says nothing about these. ``damaged`` collects the record ids of every
-    registration that cannot be read. A removal that cannot be read names no process: it removes nothing, makes nothing
-    unknown and stays. A file a concurrent fold just deleted is in the document, read after this."""
+    registration that cannot be read; one with nothing in it (``_holds_nothing``) is an empty entry, which registers
+    nothing and leaves with the next fold. A removal that cannot be read names no process: it removes nothing, makes
+    nothing unknown and stays. A file a concurrent fold just deleted is in the document, read after this."""
     found: Dict[pathlib.Path, Dict[str, Any]] = {}
     removals: Dict[pathlib.Path, Dict[str, Any]] = {}
     try:
@@ -153,7 +159,10 @@ def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = Non
         record_id = path.name.split(".", 1)[0]
         must = strict and (only is None or record_id in only)
         try:
-            entry = json.loads(path.read_text(encoding="utf-8"))
+            if _holds_nothing(text := path.read_text(encoding="utf-8")) and path.suffix == ".json":
+                found[path] = {}
+                continue
+            entry = json.loads(text)
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
@@ -178,18 +187,19 @@ def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, 
                    pid_versions: Optional[list] = None) -> Dict[str, Any]:
     """The stored set with the contended registrations and removals not folded yet. A waiting registration that a
     waiting removal names is never put: no file name then lets an old copy stand over a newer registration of its id
-    and take it along when the removal applies. Only a missing file reads as an empty set, without the import mark,
-    so the next start indexes the records on disk again. Unreadable or anything but a set is unknown, never empty: a
-    strict reader raises, a lenient one (the exit's best effort) sees the pending files alone, and no writer replaces
-    it (``_update``)."""
+    and take it along when the removal applies. A missing file, or one with nothing in it (``_holds_nothing``), reads
+    as an empty set, without the import mark, so the next start indexes the records on disk again. Unreadable or
+    anything but a set is unknown, never empty: a strict reader raises, a lenient one (the exit's best effort) sees
+    the pending files alone, and no writer replaces it (``_update``)."""
     from ouroboros.utils import read_text_across_replace
 
     if pending is None:  # before the document: a concurrent fold-and-delete cannot hide an entry
         pending = _pending_files(root, strict=strict, only=only, damaged=damaged)
     path = owned_processes_path(root)
-    missing = False
     try:
-        document = json.loads(read_text_across_replace(path))
+        text = read_text_across_replace(path)
+        missing = _holds_nothing(text)
+        document = None if missing else json.loads(text)
     except FileNotFoundError:
         document, missing = None, True
     except (OSError, ValueError):
@@ -216,7 +226,7 @@ def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, 
             for field in ("stop_requested_at", "unconfirmed_since")}}
     document["records"] = records
     removals = [entry for path, entry in pending.items() if path.suffix == ".forget"]
-    for entry in (entry for path, entry in pending.items() if path.suffix != ".forget"):
+    for entry in (entry for path, entry in pending.items() if entry and path.suffix != ".forget"):
         canonical = _canonical(entry)
         if any(_takes(removal, canonical["record_id"], canonical) for removal in removals):
             continue
@@ -614,17 +624,13 @@ def _stop_executor_record(root: Any, entry: Dict[str, Any], deadline: float, ret
         pid = _int(record.get("host_pid"))
         if not _exit_proven(pid):
             if not executor._host_pid_matches_record(record):
-                expected = str(record.get("host_command_sha256") or "")
-                measured = executor._process_command_sha256(pid)
-                if expected and measured and expected != measured:
-                    from ouroboros.process_custody import record_not_ours
+                from ouroboros.process_custody import measured_identity_mismatch, record_not_ours
 
-                    if record_not_ours(root, {"pid": pid, "record_id": entry["record_id"]}, {
-                        "recorded": {"cmd_sha256": expected}, "measured": {"cmd_sha256": measured},
-                        "mismatches": ["cmd_sha256"],
-                    }, lock_timeout_sec=max(0.0, min(2.0, deadline - time.monotonic()))):
-                        executor._forget_process(path)
-                        return not path.exists()
+                evidence = measured_identity_mismatch(executor._host_process(record))
+                if evidence and record_not_ours(root, {"pid": pid, "record_id": entry["record_id"]}, evidence,
+                                                lock_timeout_sec=max(0.0, min(2.0, deadline - time.monotonic()))):
+                    executor._forget_process(path)
+                    return not path.exists()
                 return False  # alive under an identity the record cannot prove: no right to signal
             executor._kill_host_pid(pid)
             while not _exit_proven(pid):
@@ -639,10 +645,9 @@ def _stop_executor_record(root: Any, entry: Dict[str, Any], deadline: float, ret
 
 def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: set,
                    shared: Optional[Dict[str, Any]] = None) -> bool:
-    from ouroboros.platform_layer import kill_pid_tree, kill_process_group_id, pid_is_alive
     from ouroboros.process_custody import (
-        _fingerprint_matches, _owned_service_row, _service_group_survives_leader, launch_pass_outcome,
-        measured_identity_mismatch, record_not_ours,
+        _owned_service_row, launch_pass_outcome, measured_identity_mismatch, record_not_ours, recorded_alive,
+        signal_recorded,
     )
 
     row = entry.get("ledger_entry") if isinstance(entry.get("ledger_entry"), dict) else {}
@@ -651,13 +656,9 @@ def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: 
     def forget() -> bool:  # rows of one shared pass finish together: their turns at the lock share its deadline
         return _forget(root, {entry["record_id"]: [row, *reconciled]}, timeout_sec=max(2.0, deadline - time.monotonic()))
 
-    def alive() -> bool:
-        return _fingerprint_matches(row) or _service_group_survives_leader(row)
-
     def retire_mismatch() -> Optional[bool]:
         evidence = measured_identity_mismatch(row)
-        # A reused non-leader PID does not refute surviving group members.
-        if not evidence or _service_group_survives_leader(row):
+        if not evidence:
             return None
         if not record_not_ours(root, {**row, "record_id": entry["record_id"]}, evidence,
                                lock_timeout_sec=max(0.0, min(2.0, deadline - time.monotonic()))):
@@ -675,21 +676,12 @@ def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: 
         if not outcome or not outcome["exit_confirmed"]:
             return False  # alive, unverified or unfinished: stays recorded for the next start
         reconciled.append({key: value for key, value in (outcome.get("row") or {}).items() if key != "ts"})
-    elif alive():
-        # Liveness may tolerate an unmeasurable start time (retention); a signal needs the
-        # explicit stop's measured identity, or a recorded group that still has members.
-        # Anything else stays recorded and is never signalled. Installation daemon
-        # subtrees are spared, as by the reaper.
-        pid, pgid = _int(row.get("pid")), _int(row.get("pgid"))
-        measured = _fingerprint_matches(row, require_measured=True)
-        group = pgid > 0 and (measured or _service_group_survives_leader(row))
-        if not (measured or group):
+    elif recorded_alive(row):
+        # Liveness keeps what cannot be told; a signal needs proof (``signal_recorded``). Installation
+        # daemon subtrees are spared, as by the reaper.
+        if not signal_recorded(row, retained):
             return False
-        if group:
-            kill_process_group_id(pgid, **({"exclude_pids": retained} if retained else {}))
-        if measured and (pgid <= 0 or (retained and pid_is_alive(pid))):
-            kill_pid_tree(pid, exclude_pids=retained or None)
-        while alive():
+        while recorded_alive(row):
             if time.monotonic() >= deadline:
                 return False
             time.sleep(_POLL_SEC)

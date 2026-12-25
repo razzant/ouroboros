@@ -159,6 +159,7 @@ def managed_launcher(monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, "_external_host_update", None)
     monkeypatch.setattr(launcher, "_runtime_venv", None)
     monkeypatch.setattr(launcher, "EMBEDDED_PYTHON", launcher.EMBEDDED_PYTHON)
+    monkeypatch.setattr(launcher, "_venv_python", launcher._venv_python)
     monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: True)
     monkeypatch.setattr(launcher, "check_git", lambda: True)
     monkeypatch.setattr(atexit, "register", lambda *args: None)
@@ -202,6 +203,8 @@ def test_the_launcher_runs_body_installs_and_handoff_in_the_runtime_venv(managed
     assert seen["timeout"] == runtime_venv.PREPARATION_DEPS_TIMEOUT_SEC
     assert seen["installed"] is True and seen["ready"] is prepared
     assert launcher.EMBEDDED_PYTHON == prepared.python
+    assert launcher._venv_python == (prepared.python, getattr(sys, "_base_executable", sys.executable)), \
+        "a Windows start needs the base its redirector would have started (#5995)"
 
 
 @pytest.mark.parametrize("entry", ["source", "macos-entry", "frozen-app"])

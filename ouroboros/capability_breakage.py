@@ -59,6 +59,7 @@ class Observed:
     broken: Facts = field(default_factory=dict)
     working: Facts = field(default_factory=dict)
     unknown: set = field(default_factory=set)
+    cards: Facts = field(default_factory=dict)  # an enabled MCP server's key -> its card (``_card``)
 
 
 def _utc(value: Any) -> str:
@@ -89,17 +90,30 @@ def _root(tool_ctx: Any) -> pathlib.Path:
                         or getattr(tool_ctx, "drive_root", "") or ".")
 
 
-def _server_line(cfg: Any, catalog: dict, mcp_catalog: Any, mcp_oauth: Any) -> Tuple[List[str], str]:
-    """``(problems, positive)`` for one enabled server: listing, binding, access and call result apart."""
-    attempt, call = catalog.get("latest_attempt") or {}, mcp_catalog.latest_call(cfg) or {}
+def _card(server_id: Any, sign_in: bool) -> str:
+    """Where the owner acts on one server: its card as a ``send_links`` place (``link_actions``), and whether a sign-in
+    is open there; without one, the card is its settings."""
+    where = "sign-in open there" if sign_in else "settings; no sign-in open"
+    return f"its card: send_links place mcp-server/{server_id} ({where})"
+
+
+def _server_line(cfg: Any, catalog: dict, mcp_oauth: Any, facts: Dict[str, Any]) -> Tuple[List[str], str, str]:
+    """``(problems, positive, card)`` for one enabled server: listing, publication, binding, access and call result
+    apart. ``facts`` is the manager's observation (``server_records()["facts"]``); sign-out alone is a
+    state, not a break or evidence of who signed out or when."""
+    attempt, call = catalog.get("latest_attempt") or {}, facts.get("latest_call") or {}
     sign_in = (mcp_oauth.status(cfg) or {}) if mcp_oauth.applies(cfg) else {}
+    required = sign_in.get("state") == mcp_oauth.SIGN_IN_REQUIRED
+    signed_out = required and sign_in.get("reason") == "signed_out"
     problems = []
     if getattr(cfg, "skill_error", ""):
         problems.append(f"its skill cannot run it now: {_words(cfg.skill_error)}")
     if attempt.get("ok") is False:
         problems.append(f"listing failing {_since(catalog.get('listing_failing_since'))} "
                         f"(latest error, the server's words: {_words(attempt.get('error'))})")
-    if sign_in.get("state") == mcp_oauth.SIGN_IN_REQUIRED:
+    if facts.get("publication_error"):
+        problems.append(f"its listed tools could not be published ({_words(facts['publication_error'])})")
+    if required and not signed_out:
         problems.append(f"sign-in required {_since(sign_in.get('since'))} ({sign_in.get('reason')})")
     elif sign_in.get("reason") == "insufficient_scope":
         problems.append(f"its sign-in lacks a scope a refused call needs ({sign_in.get('required_scope')}) "
@@ -109,16 +123,19 @@ def _server_line(cfg: Any, catalog: dict, mcp_catalog: Any, mcp_oauth: Any) -> T
                         f"({call.get('code')}; changed at {_utc(call.get('at'))} on {call.get('method')})")
     elif call.get("ok") is True and problems:  # a failing listing or scope does not hide that calls are answered
         problems.append(f"calls answered (changed at {_utc(call.get('at'))} on {call.get('method')})")
+    if problems and signed_out:
+        problems.append("signed out")
     positive = "; ".join(filter(None, (
         f"a call answered at {_utc(call.get('at'))}" if call.get("ok") is True else "",
         f"listed at {_utc(attempt.get('at'))}" if attempt.get("ok") is True else "",
-        f"signed in {_since(sign_in.get('since'))}" if sign_in else ""))) or "no current failure recorded"
-    return problems, positive
+        ("signed out" if signed_out else f"signed in {_since(sign_in.get('since'))}") if sign_in else "",
+    ))) or "no current failure recorded"
+    return problems, positive, _card(cfg.id, bool(sign_in) and facts.get("sign_in_supported", False))
 
 
 def _mcp_facts(*, refresh: bool = True) -> Observed:
     """The configured MCP servers and MCP's own configuration, by key."""
-    from ouroboros import mcp_catalog, mcp_client, mcp_oauth
+    from ouroboros import mcp_client, mcp_oauth
 
     if refresh:
         mcp_client.ensure_configured_from_settings()
@@ -142,22 +159,24 @@ def _mcp_facts(*, refresh: bool = True) -> Observed:
         seen.broken["mcp-config:disabled"] = f"disabled in {_PAGE}: " + ", ".join(disabled)
     else:
         seen.working["mcp-config:disabled"] = f"no configured server is disabled in {_PAGE}"
+    facts = records.get("facts") if isinstance(records.get("facts"), dict) else {}  # the manager's, when it keeps one
     for cfg, catalog in servers:
         key = f"mcp:{cfg.id}"
         if not cfg.enabled:
             seen.working[key] = f"disabled in {_PAGE}"
             continue
-        problems, positive = _server_line(cfg, catalog or {}, mcp_catalog, mcp_oauth)
+        problems, positive, seen.cards[key] = _server_line(cfg, catalog or {}, mcp_oauth, facts.get(cfg.id, {}))
         if problems:
-            seen.broken[key] = "; ".join(problems)
+            seen.broken[key] = "; ".join([*problems, seen.cards[key]])
         else:
             seen.working[key] = positive
     for row in records["invalid"]:  # a Settings row that does not parse: the manager's typed code and words
         if row.get("id") and not row.get("enabled"):
             seen.working[f"mcp:{row['id']}"] = f"disabled in {_PAGE}"
         elif row.get("id"):
+            card = seen.cards[f"mcp:{row['id']}"] = _card(row["id"], False)
             seen.broken[f"mcp:{row['id']}"] = (f"its settings are invalid ({row.get('code') or 'MCP_CONFIG_ERROR'}): "
-                                               f"{_words(row.get('last_error'))}")
+                                               f"{_words(row.get('last_error'))}; {card}")
     return seen
 
 
@@ -175,7 +194,9 @@ def _skill_text(record: Dict[str, Any]) -> str:
         starts = sorted(_utc(moment) for moment in [observed.get("broken_since"), *(
             fact.get("ts") for fact in failures.values() if isinstance(fact, dict))] if moment)
         known_good = (record.get("last_known_good") or {}).get("ts") if isinstance(record.get("last_known_good"), dict) else ""
-        problems.append(f"not live on the server ({reason or 'unknown'}) {_since(starts[0] if starts else '')}"
+        said = str(observed.get("load_error") or "")
+        said = f": {_words(said)}" if said.startswith("Port ") else ""  # who holds it: the card sends the person to chat
+        problems.append(f"not live on the server ({reason or 'unknown'}{said}) {_since(starts[0] if starts else '')}"
                         + (f"; last live {_utc(known_good)}" if known_good else ""))
     elif status == health.INACTIVE:  # an observation's own time moves on every server reconcile: not a start
         problems.append(f"enabled but not live on the server ({reason or 'unknown'}) since: unknown")
@@ -288,6 +309,7 @@ def read_facts(root: pathlib.Path, *, mcp: bool = True, skills: bool = True, con
         seen.broken.update(part.broken)
         seen.working.update(part.working)
         seen.unknown |= part.unknown
+        seen.cards.update(part.cards)
     return seen
 
 
@@ -354,26 +376,31 @@ def start_notice_rows(tool_ctx: Any, omissions: List[Dict[str, Any]]) -> List[Di
             setattr(tool_ctx, _TOLD, told)
         except Exception:
             pass
-    return _merged_rows(omissions, seen.broken)
+    return _merged_rows(omissions, seen.broken, seen.cards)
 
 
-def _merged_rows(omissions: List[Dict[str, Any]], broken: Facts) -> List[Dict[str, Any]]:
+def _merged_rows(omissions: List[Dict[str, Any]], broken: Facts, cards: Facts | None = None) -> List[Dict[str, Any]]:
+    """The registry's rows with each server's broken line folded into its own row; a server's listing row that is
+    not broken (partial, incomplete, unpublished) carries its card, as a broken line does."""
     rows = [dict(row) for row in omissions]
-    pending = dict(broken)
+    pending, cards = dict(broken), cards or {}
     for row in rows:
         if row.get("surface") != "mcp" or not isinstance(row.get("servers"), list):
             continue
         if row.get("reason") == "catalog_provenance" and len(row["servers"]) == 1:
             server = row["servers"][0]
-            text = pending.pop(f"mcp:{server.get('id')}", None) if isinstance(server, dict) else None
-            if text:
-                row["error"] = f"{row.get('error') or ''}; broken: {text}"
+            key = f"mcp:{server.get('id')}" if isinstance(server, dict) else ""
+            text = pending.pop(key, None)
+            if text or key in cards:
+                row["error"] = f"{row.get('error') or ''}; " + (f"broken: {text}" if text else cards[key])
         elif row.get("reason") == "server_no_tools":
             row["servers"] = [dict(server) for server in row["servers"] if isinstance(server, dict)]
             for server in row["servers"]:
-                text = pending.pop(f"mcp:{server.get('id')}", None)
-                if text:
-                    server["last_error"] = f"{server.get('last_error') or 'no tools listed'}; broken: {text}"
+                key = f"mcp:{server.get('id')}"
+                text = pending.pop(key, None)
+                if text or key in cards:
+                    server["last_error"] = (f"{server.get('last_error') or 'no tools listed'}; "
+                                            + (f"broken: {text}" if text else cards[key]))
     for key in sorted(pending):
         kind, _, name = key.partition(":")
         surface = "skill" if kind == "skill" else "connection" if kind == "conn" else "mcp"
@@ -396,7 +423,7 @@ def preview_start_messages(tool_ctx, omissions):
     from ouroboros.context_budget import bound_host_row
 
     seen, _ = _start_observation(tool_ctx, omissions, preview=True) if tool_ctx is not None else (None, None)
-    manifest = _merged_rows(omissions, seen.broken) if seen is not None else omissions
+    manifest = _merged_rows(omissions, seen.broken, seen.cards) if seen is not None else omissions
     rows = [start_notice_message(manifest)] if manifest else []
     if seen is not None and _is_main(tool_ctx):
         text, _ = change_text(_main_start_facts(tool_ctx, seen.broken), seen)

@@ -12,6 +12,7 @@ import logging
 import time
 
 from ouroboros._usage_response import ModelResponse, provider_cost_value, stamp_physical_timing
+from ouroboros.claudexor_model_source import refused_by_size
 from ouroboros.context_budget import CONTEXT_OVERFLOW_CODES
 from ouroboros.credit_admission_evidence import (
     FIELD as CREDIT_ADMISSIONS, OPERATION as CREDIT_OPERATION, from_dispatch, host_refused_create, raw_fields,
@@ -27,6 +28,7 @@ from ouroboros.utils import read_json_dict
 
 log = logging.getLogger(__name__)
 _CAPTURE_FLAGS = ("capture_failure_evidence", "capture_effort_evidence")
+_LIMITS_FLAG = "include_model_limits"  # in a request's record only where its create asked for them
 REVIEW_RECOVERY_SET = "raw_credit_review_recovery"
 # The closed cause an engine refusal code proves, and the one a provider's code proves inside the engine's generic wrappers.
 _ENGINE_CODE_CAUSES = {
@@ -53,7 +55,7 @@ class ModelLookupUnsupported(ClaudexorUnavailable):
     """A readable nonempty catalog may establish absence for this descriptor generation."""
 
     def __init__(self, generation):
-        super().__init__("model_lookup_unsupported", "The engine does not declare model-operation lookup")
+        super().__init__("model_lookup_unsupported", "The engine declares no model-operation lookup that can find this request")
         self.generation = generation
 
 
@@ -104,7 +106,8 @@ def operation_dispatch_facts(payload: dict, detail: dict, result: dict) -> dict:
     """What the engine's own operation record says of this send's account and start, beside the round's receipt: the
     profile the send preferred, the engine's ``routing.selectionReason``, and ``engine_until_dispatch_ms``, the time
     until dispatch started by the engine's record (``startedAt`` to ``dispatch.startedAt``; the dispatch mark precedes
-    the vendor request's bytes, so it is no wire time). An absent field adds nothing."""
+    the vendor request's bytes, so it is no wire time); from the result, the ``model_limits`` it states
+    (``stated_limits``). An absent field adds nothing."""
     from ouroboros.deadline_utils import parse_deadline_ts
 
     preferred = (payload.get("account") or {}).get("preferredProfileId")
@@ -114,7 +117,22 @@ def operation_dispatch_facts(payload: dict, detail: dict, result: dict) -> dict:
     return {**({"preferred_profile": str(preferred)} if preferred else {}),
             **({"selection_reason": reason} if isinstance(reason, str) and reason else {}),
             **({"engine_until_dispatch_ms": round((dispatched - started).total_seconds() * 1000)}
-               if started and dispatched and dispatched >= started else {})}
+               if started and dispatched and dispatched >= started else {}),
+            **({"model_limits": limits} if (limits := stated_limits(result)) else {})}
+
+
+def stated_limits(result: dict) -> dict | None:
+    """A result's ``modelLimits``, whole: what the program that answered states of ``model`` on that login, in tokens;
+    its own numbers, no provider measurement, null where it names none. ``firstInputTokens`` is the size this request
+    became as a prompt; an engine that does not count it, or could not prove it, leaves it out, and no total stands in
+    for it. A shape not known here in full, one more field included, states nothing."""
+    limits, stated, counted = result.get("modelLimits"), {"model", "contextWindow", "maxOutputTokens"}, "firstInputTokens"
+    if (not isinstance(limits, dict) or not stated <= set(limits) <= {*stated, counted}
+            or not isinstance(limits["model"], str) or not limits["model"].strip()
+            or any(type(value) is not int or value <= 0 for name, value in limits.items()
+                   if name != "model" and (value is not None or name == counted))):
+        return None
+    return dict(limits)
 
 
 def processing_failure(result: dict) -> bool:
@@ -126,7 +144,7 @@ def result_rejection(result: dict, operation_state: str | None) -> str | None:
     """One chat terminal test for delivery, density and the live or recovered receipt."""
     problem = result.get("problem") or {}
     if (result.get("outcome") == "failed" or operation_state == "cancelled"
-            or not isinstance(problem, dict) or processing_failure(result)):
+            or not isinstance(problem, dict) or processing_failure(result) or refused_by_size(result)):
         return "operation"
     return None if isinstance(result.get("message"), dict) else "message"
 
@@ -166,6 +184,8 @@ def operation_receipt(result: dict, operation_state: str | None, *, dispatch_sta
         cause = "response_rejected"
     elif substitution_fact(result):
         return {"outcome": "failed", "cause": "model_substituted"}
+    elif refused_by_size(result):
+        cause = "context_overflow"
     else:
         if result_rejection(result, operation_state) is None:
             message = result["message"]
@@ -225,21 +245,29 @@ def model_operation_usage(result: dict, effort: dict | None = None, *, request_k
     return usage, cost, cost is not None and knowledge == "exact"
 
 
+def _takes_limits(operations: list, path: str) -> bool:
+    return operation_query_supported(operations, method="POST", path=path, name="includeModelLimits", value="true")
+
+
 def capture_flags(operations: list) -> dict[str, bool]:
-    """Freeze the create's optional query identity before either create or lookup."""
-    return dict(zip(_CAPTURE_FLAGS, (
+    """Freeze the create's optional query identity before either create or lookup. The result's limits are asked for
+    only where the lookup takes that choice too: one that cannot repeat it would not find this create."""
+    limits = all(_takes_limits(operations, path) for path in ("/v2/model-operations", MODEL_OPERATION_LOOKUP_PATH))
+    return {**dict(zip(_CAPTURE_FLAGS, (
         model_failure_evidence_supported(operations),
         operation_query_supported(operations, method="POST", path="/v2/model-operations",
                                   name="captureEffortEvidence", value="true"),
-    )))
+    ))), **({_LIMITS_FLAG: True} if limits else {})}
 
 
 def lookup_credit_operation(gateway, request_ref, *, timeout_sec, **create_identity):
-    """Negotiate the read-only POST on the gateway serving this read, never on the creating path."""
+    """Negotiate the read-only POST on the gateway serving this read, never on the creating path. A create that asked for
+    limits is found only by asking for them again: an engine whose lookup does not take that choice (an older one after
+    a restart) is asked nothing, for without it the key would name another request."""
     deadline = time.monotonic() + timeout_sec
     operations = gateway.operations(timeout_sec=timeout_sec)
-    if not any(row.get("method") == "POST" and row.get("path") == MODEL_OPERATION_LOOKUP_PATH
-               for row in operations):
+    if not any(row.get("method") == "POST" and row.get("path") == MODEL_OPERATION_LOOKUP_PATH for row in operations) or (
+            create_identity.get(_LIMITS_FLAG) and not _takes_limits(operations, MODEL_OPERATION_LOOKUP_PATH)):
         raise ModelLookupUnsupported(_lookup_generation(getattr(gateway, "_endpoint", None)) if operations else None)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -255,18 +283,18 @@ def lookup_credit_operation(gateway, request_ref, *, timeout_sec, **create_ident
 
 
 def _retained_lookup_identity(request: dict) -> dict:
+    flags = {flag: request.get(flag) for flag in (*_CAPTURE_FLAGS, *([_LIMITS_FLAG] if _LIMITS_FLAG in request else []))}
     if (request.get("call_type") != "llm_claudexor_request" or not isinstance(request.get("request_ref"), dict)
             or not isinstance(request.get("creditApproval"), dict) or not request["creditApproval"]
-            or any(type(request.get(flag)) is not bool for flag in _CAPTURE_FLAGS)):
+            or any(type(flag) is not bool for flag in flags.values())):
         return {}
-    return {"idempotency_key": request["invocation_id"], "credit_approval": request["creditApproval"],
-            **{flag: request[flag] for flag in _CAPTURE_FLAGS}}
+    return {"idempotency_key": request["invocation_id"], "credit_approval": request["creditApproval"], **flags}
 
 
 def keep_model_outcome(drive_root, response, evidence: dict | None = None) -> None:
-    """After a received reply could not be retained or billed, or its caller left: the attempt's own row gains the known
-    outcome and nothing else. Recovered usage already includes the host's credit binding; a raw response needs it
-    separately. A failure here is logged; the caller's own error stands."""
+    """After a received reply could not be retained or billed: the attempt's own row gains the known outcome and nothing
+    else. Recovered usage already includes the host's credit binding; a raw response needs it separately. A failure
+    here is logged; the caller's own error stands."""
     if not isinstance(response, ModelResponse):
         return
     from ouroboros import usage_store
@@ -303,6 +331,24 @@ def _received_reply(raw: str | None, attempt_id: str, operation_state, dispatch_
     if not isinstance(result, dict) or result.get("outcome") not in outcomes:
         return None
     return observed_model_result(result, attempt_id, operation_state, image=image, dispatch_state=dispatch_state)
+
+
+def nothing_to_recover(drive_root, row: dict) -> bool:
+    """Nobody can answer for this attempt of a task yet: no response is kept, and its request names neither an operation
+    nor a credit approval. ``recover_model_attempt`` returns None on these facts, whoever owns the task; the sender
+    writes both files beside the ledger that holds the row, so two small local looks tell when one appears. A look that
+    fails decides nothing: the reader itself meets the fault and names it for this attempt alone."""
+    from ouroboros.observability import call_manifest_path
+
+    task_id, attempt_id = str(row.get("task_id") or ""), str(row.get("attempt_id") or "")
+    try:
+        if host_refused_create(row, attempt_id) or call_manifest_path(
+                drive_root, task_id, f"{attempt_id}_model_response").exists():
+            return False
+        request = read_json_dict(call_manifest_path(drive_root, task_id, f"{attempt_id}_model_request")) or {}
+    except (OSError, ValueError):
+        return False
+    return not request.get("operation_id") and not request.get("creditApproval")
 
 
 def recover_model_attempt(drive_root, row: dict, *, gateway_factory=None, owned=None, credit_only=False):

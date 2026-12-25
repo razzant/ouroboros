@@ -19,7 +19,6 @@ from tests.test_owner_continue import NONCE
 
 SENTENCE = "Partial totals sent; the full check went to a successor."
 SUBJECT = "Why the weekly totals differ"
-RECENT = {"reader": "recent_tasks"}
 BINDING = {"binding_id": "binding-1"}
 
 
@@ -82,7 +81,7 @@ def test_the_whole_flow_keeps_one_name_a_fresh_line_and_the_old_sentence(env):
 
     ctx = _ctx(env, first)
     assert may_publish_focus(ctx)
-    receipt = _update_focus(ctx, "Reading the latest dialogues", RECENT, work_name=f'"{SUBJECT}."')
+    receipt = _update_focus(ctx, "Reading the latest dialogues", work_name=f'"{SUBJECT}."')
     assert receipt.startswith("OK:") and f"Work name set: {SUBJECT!r}" in receipt
     origin = load_task_result(env.root, "origin-1")
     assert origin["title"] == origin["suggested_name"] == SUBJECT
@@ -106,7 +105,7 @@ def test_the_whole_flow_keeps_one_name_a_fresh_line_and_the_old_sentence(env):
     assert second["metadata"]["continuation"]["work_name"] == SUBJECT and second["title"] == f"Continue: {SUBJECT}"
     assert "also pass work_name" not in second["text"]
     next_ctx = _ctx(env, second)
-    receipt = _update_focus(next_ctx, "Grouping the causes", RECENT, work_name="A different name")
+    receipt = _update_focus(next_ctx, "Grouping the causes", work_name="A different name")
     assert receipt.startswith("OK:") and "work_name ignored" in receipt and SUBJECT in receipt
     assert load_task_result(env.root, second["id"])["focus"]["text"] == "Grouping the causes"
     assert load_task_result(env.root, "origin-1")["title"] == SUBJECT
@@ -132,7 +131,7 @@ def test_continue_authored_name_replaces_the_clocks_title_proof(env, monkeypatch
     assert load_task_result(env.root, task_id)["own_time_title"] is True
 
     ctx = _ctx(env, _continue(env, task_id), bind=False)
-    receipt = _update_focus(ctx, "Reading what remains", RECENT, work_name=author_name or "")
+    receipt = _update_focus(ctx, "Reading what remains", work_name=author_name or "")
     assert receipt.startswith("OK:"), receipt
     named = [frame for frame in _events(ctx) if frame["type"] == "task_named" and frame["task_id"] == task_id]
     if author_name is not None:
@@ -167,7 +166,7 @@ def test_a_gist_of_several_sentences_leaves_its_first_as_a_name_a_continue_repla
     assert summary_stands_as_name(origin) and work_name_open(origin) and work_shown_name(origin) != SENTENCE
     first = _continue(env, "origin-1")
     assert first["metadata"]["continuation"]["work_name"] != SENTENCE and "also pass work_name" in first["text"]
-    receipt = _update_focus(_ctx(env, first), "Reading the bank's export", RECENT, work_name=SUBJECT)
+    receipt = _update_focus(_ctx(env, first), "Reading the bank's export", work_name=SUBJECT)
     assert f"Work name set: {SUBJECT!r}" in receipt and load_task_result(env.root, "origin-1")["wake_summary"] == gist
     for record in ({"suggested_name": "Mail check", "wake_summary": gist}, {"suggested_name": "March and April match;",
                    "wake_summary": gist}, {"suggested_name": SENTENCE, "wake_summary": gist, "title": "Bank export"},
@@ -181,8 +180,8 @@ def test_a_gist_of_several_sentences_leaves_its_first_as_a_name_a_continue_repla
 def test_a_retried_name_is_the_name_standing(env):
     _legacy_origin(env.root)
     ctx = _ctx(env, _continue(env, "origin-1"))
-    assert "Work name set" in _update_focus(ctx, "One", RECENT, work_name=SUBJECT)
-    assert "Work name set" in _update_focus(ctx, "Two", RECENT, work_name=SUBJECT)
+    assert "Work name set" in _update_focus(ctx, "One", work_name=SUBJECT)
+    assert "Work name set" in _update_focus(ctx, "Two", work_name=SUBJECT)
 
 
 @pytest.mark.parametrize("names", [
@@ -197,7 +196,7 @@ def test_an_explicit_or_ambiguous_name_is_kept_and_the_focus_still_publishes(env
     assert task["metadata"]["continuation"]["work_name"] == names["suggested_name"]
     assert "also pass work_name" not in task["text"]
     ctx = _ctx(env, task, bind=False)
-    receipt = _update_focus(ctx, "Going on", RECENT, work_name="Another")
+    receipt = _update_focus(ctx, "Going on", work_name="Another")
     assert receipt.startswith("OK:") and "already named" in receipt
     stored = load_task_result(env.root, "origin-1")
     assert stored["suggested_name"] == names["suggested_name"] and stored.get("title", "") == names.get("title", "")
@@ -210,7 +209,7 @@ def test_a_derived_request_line_may_be_replaced_by_the_subject(env):
     write_task_result(env.root, "origin-1", "cancelled", cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
     task = _continue(env, "origin-1")
     assert "also pass work_name" in task["text"]
-    assert "Work name set" in _update_focus(_ctx(env, task, bind=False), "Going on", RECENT, work_name=SUBJECT)
+    assert "Work name set" in _update_focus(_ctx(env, task, bind=False), "Going on", work_name=SUBJECT)
     assert load_task_result(env.root, "origin-1")["title"] == SUBJECT
 
 
@@ -221,7 +220,7 @@ def test_a_missing_first_record_stays_an_honest_fallback(env):
     task = _continue(env, "origin-1")
     ctx = _ctx(env, task)
     assert delete_result(env.root, "origin-1")
-    receipt = _update_focus(ctx, "Going on", RECENT, work_name=SUBJECT)
+    receipt = _update_focus(ctx, "Going on", work_name=SUBJECT)
     assert receipt.startswith("OK:") and "work_name ignored" in receipt and "missing" in receipt
     assert load_task_result(env.root, "origin-1") in (None, {})
     assert load_task_result(env.root, task["id"])["suggested_name"] == task["suggested_name"]
@@ -232,31 +231,35 @@ def test_the_target_is_the_hosts_own_lineage(env):
     write_task_result(env.root, "plain", "running", root_task_id="plain", task_attempt=1)
     ctx = SimpleNamespace(task_id="plain", drive_root=env.root, project_id="", is_direct_chat=False,
                           task_metadata={"root_task_id": "plain", "delegation_role": "root"})
-    receipt = _update_focus(ctx, "Plain", RECENT, work_name=SUBJECT)
+    receipt = _update_focus(ctx, "Plain", work_name=SUBJECT)
     assert receipt.startswith("OK:") and "only a Continue" in receipt
     assert not load_task_result(env.root, "plain").get("title")
 
 
-@pytest.mark.parametrize("change", ["no_project", "child", "speaker", "no_admission", "no_work_id", "forged_author"])
-def test_only_a_project_bound_admitted_continue_extends_focus(env, change):
+@pytest.mark.parametrize("change", ["no_project", "child", "answering_turn", "no_admission", "no_work_id", "forged_author"])
+def test_a_places_work_has_its_line_and_only_an_admitted_continue_names_the_earlier_work(env, change):
+    """The line is the independent work's own wherever it began; the name of the work it continues follows the host's
+    own admission alone. A helper and the turn that answers in the place have neither."""
     _legacy_origin(env.root)
     task = _continue(env, "origin-1")
-    ctx = _ctx(env, task, bind=change != "no_project")
+    ctx = _ctx(env, task, bind=change not in {"no_project", "answering_turn"})
     continuation = ctx.task_metadata["continuation"]
     if change == "child":
         ctx.task_metadata.update(parent_task_id="p", delegation_role="subagent")
-    elif change == "speaker":
-        ctx.task_metadata["presence"] = dict(BINDING)
+    elif change == "answering_turn":
+        ctx.task_metadata.update(presence=dict(BINDING), presence_event_identity="e-1")
     elif change == "no_admission":
         ctx.task_metadata["continuation"] = {k: v for k, v in continuation.items() if k != "admission"}
     elif change == "no_work_id":
         ctx.task_metadata["continuation"] = {k: v for k, v in continuation.items() if k != "work_id"}
-    else:
+    elif change == "forged_author":
         ctx.task_metadata["objective_author"] = {"kind": "owner"}
-    assert not may_publish_focus(ctx)
-    assert "TOOL_FORBIDDEN" in _update_focus(ctx, "Not mine", RECENT, work_name=SUBJECT)
-    assert load_task_result(env.root, task["id"]).get("focus") is None
-    assert not load_task_result(env.root, "origin-1").get("title")
+    publishes = change not in {"child", "answering_turn"}
+    assert may_publish_focus(ctx) is publishes
+    receipt = _update_focus(ctx, "Reading the latest dialogues", work_name=SUBJECT)
+    assert ("Work name set" if change == "no_project" else "only a Continue" if publishes else "TOOL_FORBIDDEN") in receipt, receipt
+    assert (load_task_result(env.root, task["id"]).get("focus") is not None) is publishes
+    assert (load_task_result(env.root, "origin-1").get("title") == SUBJECT) is (change == "no_project")
 
 
 def test_a_clean_finish_wake_keeps_its_sentence_as_its_name(env):
@@ -269,16 +272,16 @@ def test_a_clean_finish_wake_keeps_its_sentence_as_its_name(env):
     assert load_task_result(env.root, "wake-1").get("title") in (None, "")
 
 
-def test_the_tool_schema_keeps_the_name_optional_and_the_handler_takes_both_shapes(env):
+def test_the_tool_schema_keeps_the_name_optional_and_the_handler_takes_an_older_call(env):
     from ouroboros.tools.project_journal import get_tools
 
     entry = next(tool for tool in get_tools() if tool.name == "update_focus")
     parameters = entry.schema["parameters"]
-    assert "work_name" in parameters["properties"] and parameters["required"] == ["text", "source_ref"]
+    assert "work_name" in parameters["properties"] and parameters["required"] == ["text"]
     _legacy_origin(env.root)
     ctx = _ctx(env, _continue(env, "origin-1"))
-    assert entry.handler(ctx, text="One", source_ref=RECENT).startswith("OK:")
-    assert "Work name set" in entry.handler(ctx, text="Two", source_ref=RECENT, work_name=SUBJECT)
+    assert entry.handler(ctx, text="One").startswith("OK:")
+    assert "Work name set" in entry.handler(ctx, text="Two", source_ref={"reader": "recent_tasks"}, work_name=SUBJECT)
 
 
 def _at_the_write(monkeypatch, action):
@@ -309,7 +312,7 @@ def test_a_late_handler_of_a_dead_attempt_leaves_the_name_open(env, monkeypatch,
                                          execution_owner={"kind": "pooled", "task_id": successor, "attempt": 2}),
     }
     fired = _at_the_write(monkeypatch, actions[change])
-    receipt = _update_focus(ctx, "Too late", RECENT, work_name=SUBJECT)
+    receipt = _update_focus(ctx, "Too late", work_name=SUBJECT)
     assert fired and receipt.startswith("⚠️ FOCUS_TASK_NOT_LIVE"), receipt
     assert load_task_result(env.root, "origin-1") == before  # not one byte of the first record moved
     own = load_task_result(env.root, successor)
@@ -321,10 +324,10 @@ def test_a_stale_focus_claims_no_name(env):
     _legacy_origin(env.root)
     ctx = _ctx(env, _continue(env, "origin-1"))
     before = load_task_result(env.root, "origin-1")
-    assert _update_focus(ctx, "Current line", RECENT).startswith("OK:")
+    assert _update_focus(ctx, "Current line").startswith("OK:")
     stored = load_task_result(env.root, ctx.task_id)["focus"]
     write_task_result(env.root, ctx.task_id, "running", focus={**stored, "authored_at": "2999-01-01T00:00:00+00:00"})
-    receipt = _update_focus(ctx, "Older line", RECENT, work_name=SUBJECT)
+    receipt = _update_focus(ctx, "Older line", work_name=SUBJECT)
     assert receipt.startswith("⚠️ FOCUS_STALE"), receipt
     assert load_task_result(env.root, "origin-1") == before
 
@@ -343,12 +346,12 @@ def test_the_claim_and_the_focus_are_one_transaction(env, monkeypatch):
         return real(self, document, **kwargs)
 
     monkeypatch.setattr(store.Txn, "store_task", refuse_the_focus_row)
-    receipt = _update_focus(ctx, "Going on", RECENT, work_name=SUBJECT)
+    receipt = _update_focus(ctx, "Going on", work_name=SUBJECT)
     assert receipt.startswith("⚠️ TOOL_ERROR"), receipt
     assert load_task_result(env.root, "origin-1") == before  # the origin's write rolled back with it
     assert load_task_result(env.root, ctx.task_id).get("focus") is None
     monkeypatch.setattr(store.Txn, "store_task", real)
-    assert "Work name set" in _update_focus(ctx, "Going on", RECENT, work_name=SUBJECT)  # a valid attempt keeps access
+    assert "Work name set" in _update_focus(ctx, "Going on", work_name=SUBJECT)  # a valid attempt keeps access
     assert load_task_result(env.root, "origin-1")["title"] == SUBJECT
 
 
@@ -356,7 +359,7 @@ def test_a_valid_current_attempt_names_with_every_old_fact_kept(env):
     _legacy_origin(env.root)
     ctx = _ctx(env, _continue(env, "origin-1"))
     before = load_task_result(env.root, "origin-1")
-    assert "Work name set" in _update_focus(ctx, "Going on", RECENT, work_name=SUBJECT)
+    assert "Work name set" in _update_focus(ctx, "Going on", work_name=SUBJECT)
     after = load_task_result(env.root, "origin-1")
     changed = {key for key in {*before, *after} if before.get(key) != after.get(key)}
     assert changed == {"title", "suggested_name", "updated_at"}, changed
@@ -407,7 +410,7 @@ def test_a_late_turn_namer_leaves_an_adopted_name_and_says_nothing(env, monkeypa
     def continue_and_adopt():
         write_task_result(env.root, origin, "completed", outcome_axes=STOP_AXES)
         made["task"] = _continue(env, origin)
-        assert "Work name set" in _update_focus(_ctx(env, made["task"], bind=False), "Investigating", RECENT, work_name=SUBJECT)
+        assert "Work name set" in _update_focus(_ctx(env, made["task"], bind=False), "Investigating", work_name=SUBJECT)
 
     broadcasts = _late_namer(env, monkeypatch, origin, continue_and_adopt)
     assert broadcasts == []
@@ -457,7 +460,7 @@ def test_continue_keeps_a_coined_name_that_spells_the_clock_default(env, monkeyp
     task = _continue(env, task_id)
     assert task["metadata"]["continuation"]["work_name"] == words
     assert "also pass work_name" not in task["text"]
-    receipt = _update_focus(_ctx(env, task, bind=False), "Reading what remains", RECENT, work_name=SUBJECT)
+    receipt = _update_focus(_ctx(env, task, bind=False), "Reading what remains", work_name=SUBJECT)
     assert receipt.startswith("OK:") and "already named" in receipt
     kept = load_task_result(env.root, task_id)
     assert kept["suggested_name"] == words and not kept.get("title")
@@ -607,7 +610,7 @@ def test_an_adopted_work_name_outranks_its_origins_execution_replica(env):
     child = _replica(env, "origin-1", "origin")
     seed_result(child, "origin-1", {**load_task_result(child, "origin-1"), "title": ""})  # the worker's empty slot
     task = _continue(env, "origin-1")
-    assert "Work name set" in _update_focus(_ctx(env, task), "Reading the latest dialogues", RECENT, work_name=SUBJECT)
+    assert "Work name set" in _update_focus(_ctx(env, task), "Reading the latest dialogues", work_name=SUBJECT)
     assert load_task_result(child, "origin-1")["suggested_name"] == SENTENCE  # the replica still has the old name
     effective = _effective(env, "origin-1")
     assert (effective["title"], effective["suggested_name"]) == (SUBJECT, SUBJECT)
@@ -628,7 +631,7 @@ def test_a_successors_claimed_name_outranks_its_replica_on_read_and_copyback(env
     child = _replica(env, task["id"], "successor")
     admitted = load_task_result(child, task["id"])["suggested_name"]
     assert admitted == task["suggested_name"] != f"Continue: {SUBJECT}"
-    assert "Work name set" in _update_focus(ctx, "Reading the latest dialogues", RECENT, work_name=SUBJECT)
+    assert "Work name set" in _update_focus(ctx, "Reading the latest dialogues", work_name=SUBJECT)
     assert _effective(env, task["id"])["suggested_name"] == f"Continue: {SUBJECT}"
 
     write_task_result(child, task["id"], "completed", result="done")  # the worker finishes on its own drive
@@ -721,7 +724,7 @@ def test_a_split_continues_claimed_name_reaches_its_live_card_history_and_copyba
     task, ctx, child = _split_continue(env)
     admitted, claimed = task["suggested_name"], f"Continue: {WEEKLY}"
     handle, broadcasts = _live(env)
-    assert "Work name set" in _update_focus(ctx, "Checking this week's totals", RECENT, work_name=WEEKLY)
+    assert "Work name set" in _update_focus(ctx, "Checking this week's totals", work_name=WEEKLY)
     for event in _events(ctx):
         if event["type"] == "task_named":
             handle(event)
@@ -765,7 +768,7 @@ def test_a_split_rows_busy_canonical_record_leaves_its_name_standing(env, monkey
 
     task, ctx, child = _split_continue(env)
     admitted, claimed = task["suggested_name"], f"Continue: {WEEKLY}"
-    assert "Work name set" in _update_focus(ctx, "Checking this week's totals", RECENT, work_name=WEEKLY)
+    assert "Work name set" in _update_focus(ctx, "Checking this week's totals", work_name=WEEKLY)
     handle, broadcasts = _live(env)
     read, reads = task_results.load_task_result, []
 

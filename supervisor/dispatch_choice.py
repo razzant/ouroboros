@@ -496,15 +496,15 @@ def _refresh_lane_file_ids(queue: Any, remaining: float, invalid_ids: set, exclu
 
 
 def _folder_answers(row: Dict[str, Any]) -> bool:
-    """Whether the folder ``row``'s lane reads (``project_lease.lane_folder``) still answers for the room memory admitted
+    """Whether the folder ``row``'s lane reads (``project_lease.lane_wait``) still answers for the room memory admitted
     it to: no admitted room row, an intent that keeps its own folder, that room's recorded folder, or the serving
     checkout body work edits in place, which no room changes. A move gives a queued row its new room at once
     (``mark_task_project``) and its folder facts only at the chooser's next look."""
-    from ouroboros.project_lease import lane_folder, same_folder, serving_body
+    from ouroboros.project_lease import lane_folder, moved_turn_room, same_folder, serving_body
 
     project = (row.get("_project_admission") or {}).get("project")
     intent = (row.get("metadata") or {}).get("resource_intent") if isinstance(row.get("metadata"), dict) else None
-    folder = lane_folder(row)
+    folder = lane_folder(row) or moved_turn_room(row)
     return (not isinstance(project, dict) or isinstance(intent, dict) and intent.get("kind") == "explicit_resource"
             or folder == serving_body() or same_folder(row, folder, str(project.get("working_dir") or "").strip()))
 
@@ -540,6 +540,26 @@ def lane_waits() -> Dict[str, Dict[str, Any]]:
             _LANE_WAIT_ERRORS.add(said)
             log.warning("Lane waits unavailable (%s); queued rows say no wait", said, exc_info=True)
         return {}
+
+
+def startable(rows: List[Dict[str, Any]]) -> bool:
+    """Under Q: whether the chooser's memory gates would take one of these queued rows now, had it a place and memory
+    for it. A claimed row counts, its worker is starting."""
+    from ouroboros.project_lease import lane_holders
+    from supervisor import queue
+
+    if not rows:
+        return False
+    wa = _assignment()
+    running, started = list(_pool().RUNNING.values()), wa._started_projection()
+    holders = lane_holders(started, _pool().PENDING)
+
+    def taken(row: Dict[str, Any]) -> bool:  # a claimed row as its own launch rechecks it: beside RUNNING, never beside itself
+        token = (row.get(wa._LAUNCH_CLAIM) or {}).get("token") or ""
+        return not wa._candidate_ineligible(queue, row, float("inf"), running if token else started,
+                                            holders=None if token else holders, stat=False, own_claim=token)
+
+    return any(taken(row) for row in rows)
 
 
 def _decide(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, Any]], screened: Dict[str, Any],

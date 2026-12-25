@@ -802,6 +802,68 @@ def test_clock_rollback_delays_new_work_without_losing_its_due_point(q, monkeypa
     assert [t["metadata"]["schedule_id"] for t in q.pending] == ["s1", "neighbour"]
 
 
+def test_first_bounded_receipt_defers_a_clock_step_back_inside_its_transaction(q, monkeypatch, tmp_path):
+    import datetime
+
+    from ouroboros import store
+    from supervisor import queue_schedules
+
+    clock = _clock(monkeypatch)
+    due = clock.instant + datetime.timedelta(minutes=1)
+    end = due + datetime.timedelta(minutes=3)
+    before = due - datetime.timedelta(microseconds=1)
+    folder = tmp_path / "work"
+    folder.mkdir()
+    _project(q, folder=folder)
+    _row(q, intent={"kind": "explicit_resource", "root": str(folder)}, cron=True,
+         project_id="proj", timezone="UTC", until=end.isoformat())
+    table = queue_schedules.load_schedule_store(q.root)
+    table["tasks"][0]["next_run_at"] = due.isoformat()
+    queue_schedules._write_scheduled_tasks(table, q.root)
+    clock.instant = due
+    real_update = store.update_task
+    provisional = []
+
+    def update_task(root, tid, mutate, **kwargs):
+        if kwargs.get("last_word") is not None:
+            def after_merge(current):
+                document = mutate(current)
+                [task] = q.pending  # real provisional enqueue and receipt construction already happened
+                assert not current and document["schedule_admission"]["due_at"] == due.isoformat()
+                assert task["id"] == tid and clock.instant == due
+                provisional.append(task)
+                clock.instant = before
+                return document
+
+            return real_update(root, tid, after_merge, **kwargs)
+        return real_update(root, tid, mutate, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "update_task", update_task)
+        q.queue.check_scheduled_tasks()
+    [task] = provisional
+    tid, drive = task["id"], pathlib.Path(task["drive_root"])
+    row = _rows(q)["s1"]
+    claim = row["occurrence"]
+    assert not q.pending and not load_task_result(q.root, tid, strict=True)
+    assert claim["phase"] == "claimed" and claim["task_id"] == tid and row["next_run_at"] == due.isoformat()
+    assert row["hold"]["reason"] == "occurrence_not_due" and row["hold"]["retry_after"] == due.isoformat()
+    assert drive.is_dir() and not queue_schedules.load_schedule_store(q.root).get("discarded_preparations")
+    q.queue.check_scheduled_tasks()
+    assert not q.pending and not load_task_result(q.root, tid, strict=True)
+
+    clock.instant = due
+    q.queue.check_scheduled_tasks()
+    [accepted] = q.pending
+    assert accepted["id"] == tid and pathlib.Path(accepted["drive_root"]) == drive
+    receipt = load_task_result(q.root, tid, strict=True)["schedule_admission"]
+    assert receipt["token"] == claim["token"] and receipt["due_at"] == due.isoformat()
+    q.pending.clear()  # recover the accepted occurrence even below its original firing point
+    clock.instant = before
+    q.queue.check_scheduled_tasks()
+    assert [t["id"] for t in q.pending] == [tid]
+
+
 def test_running_cron_task_blocks_a_second_due_occurrence(q):
     """Retire the dispatched token while live, but never claim the next point
     until that scheduled root leaves the queue."""

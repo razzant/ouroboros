@@ -28,10 +28,10 @@ promotion_host = _promotion_host
 
 _MAP_ROWS = (
     "## Body map", "The map of my body.",
-    "### Section A\nSource: `docs/architecture/01-section-a.md`\nWhat section A gives me.",
-    "### Section B\nSource: `docs/architecture/02-section-b.md`\nWhat section B gives me.",
+    "### Section A\n`docs/architecture/01-section-a.md`\nWhat section A gives me.",
+    "### Section B\n`docs/architecture/02-section-b.md`\nWhat section B gives me.",
     "### Reference Atlas\n- `docs/DEVELOPMENT.md` — how a change is made.",
-    "### Development handbook chapters\n- Review: `docs/development/01-review.md`",
+    "### Development handbook chapters\n`docs/development/<name>.md`:\n01-review",
 )
 HANDBOOK = "## DEVELOPMENT.md\n\n"
 REQUIRED = {"task_contract": {"context_requires_development": True}}
@@ -432,7 +432,7 @@ def test_promoted_self_body_requirement_reaches_the_contract_and_context_without
     assert parameters["properties"][field]["type"] == "boolean"
     assert field not in parameters["required"]
     description = parameters["properties"][field]["description"]
-    assert "Ouroboros code" in description and "copies elsewhere" in description
+    assert "Ouroboros's code" in description and "a copy or another folder included" in description
     explicit = parameters["properties"]["context_requires_development"]  # absent is not false (6A)
     assert explicit["type"] == "boolean" and "default" not in explicit and "context_requires_development" not in parameters["required"]
     events = []
@@ -452,7 +452,7 @@ def test_promoted_self_body_requirement_reaches_the_contract_and_context_without
         result = entry.handler(tool_ctx, "Inspect this working copy", title="Working copy inspection",
                                project_id=project["id"],
                                workspace_root=str(workspace), **kwargs)
-        assert result.startswith("OK: task"), result
+        assert result.startswith("Queued to start: separate task"), result
         task = copy.deepcopy(host.pending[-1])
         assert events[-1][field] is bool(flag)
         assert task["task_contract"][field] is bool(flag)
@@ -466,7 +466,7 @@ def test_promoted_self_body_requirement_reaches_the_contract_and_context_without
         content = messages[0]["content"]
         first = first or content[0]
         # One governance block for every task: the Map names the handbook's chapters, the flag preloads none.
-        assert content[0] == first and "- Review: `docs/development/01-review.md`" in content[0]["text"]
+        assert content[0] == first and "`docs/development/<name>.md`:\n01-review" in content[0]["text"]
         assert "## Body map" in content[0]["text"] and "Read every source before committing." not in content[0]["text"]
         handbook = [block for block in content if block["text"].startswith("## DEVELOPMENT.md\n")]
         assert len(handbook) == int(required)
@@ -485,7 +485,7 @@ def test_promoted_self_body_requirement_reaches_the_contract_and_context_without
         assert child["task_contract"][field] is bool(flag)
         child_messages, _cap = build_llm_messages(env=env, memory=memory, task=child)
         child_content = child_messages[0]["content"]
-        assert "## Body map" in child_content[0]["text"] and "- Review: `docs/development/01-review.md`" in child_content[0]["text"]
+        assert "## Body map" in child_content[0]["text"] and "`docs/development/<name>.md`:\n01-review" in child_content[0]["text"]
         assert "context_requires_development" not in child["task_contract"]  # no descendant inherits the requirement
         assert not any(block["text"].startswith("## DEVELOPMENT.md\n") for block in child_content)
     assert len(events) == len(host.pending) == 4 and not host.attempts
@@ -601,5 +601,4 @@ def test_an_empty_seed_is_a_blank_drive_not_a_blank_context():
     rendered = json.dumps(messages, ensure_ascii=False)
     assert "I am Ouroboros." in rendered and "Principle 0: Agency" in rendered
     description = schedule_subagent_properties()["memory_mode"]["description"]
-    assert "starts blank" not in description and "not a blank context" in description
-    assert "canonical governance" in description and "empty seeds that drive with nothing" in description
+    assert "starts blank" not in description and "empty: none of them. It changes no view" in description

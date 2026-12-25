@@ -49,6 +49,16 @@ test('a reply quote is one jump button in the QUOTED author\'s voice, words set 
     assert.deepEqual(jumps, ['row:1@a#1']);
 }));
 
+test('a saved quote of a letter\'s part is named for opening it, never as a reply to its writer, and says who is the other Ouroboros', () => withDom(() => {
+    const digest = 'c'.repeat(64), row = `row:1@a#${digest.slice(0, 12)}`;
+    const name = (part, author) => createReplyQuote({ address: `letter:${part}:row:1@a#${digest}`, row_address: row,
+        row_sha256: digest, task_id: 'local-work', letter_part: part,
+        letter_id: 'letter-1', question_id: 'q-1', kind: 'peer_letter', role: 'assistant', author_label: author,
+        snippet: 'Do chairs count?' }).querySelector('.chat-quote-main').getAttribute('aria-label');
+    assert.equal(name('question', 'Velm'), 'Open quote from Velm, the other Ouroboros: Do chairs count?');
+    assert.equal(name('answered', 'Ouroboros'), 'Open quote from Ouroboros: Do chairs count?');
+}));
+
 test('a quoted row in another room names that room and ends its head with the arrow a press follows', () => withDom(() => {
     const jumps = [];
     const raw = { address: 'row:1@q#1', role: 'assistant', kind: 'question', snippet: 'Which report format?', ts: 't' };

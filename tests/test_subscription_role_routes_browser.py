@@ -724,3 +724,10 @@ def test_open_agent_source_menu_gets_subscription_without_losing_focus(role_ui):
     expect(row.locator('[data-subagent-field="route"]')).to_have_value("subscription:opaque-source")
     expect(button).to_be_focused()
     assert not ui["posts"]
+    # Back takes the open list and only it, though the keyboard stays on the button (layers.js ``back``).
+    button.click()
+    expect(popup).to_be_visible()
+    page.evaluate("window.__ouroLayers.back('host-back')")
+    expect(popup).to_have_count(0)
+    expect(button).to_be_focused()
+    expect(row.locator('[data-subagent-field="route"]')).to_have_value("subscription:opaque-source")

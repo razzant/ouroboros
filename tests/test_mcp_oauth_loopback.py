@@ -21,7 +21,7 @@ import urllib.parse
 import httpx
 import pytest
 
-from ouroboros import config, mcp_client, mcp_oauth, oauth_engine
+from ouroboros import config, mcp_catalog, mcp_client, mcp_oauth, oauth_engine
 from tests._mcp_loopback import _Provider, bearer_call, in_memory_provider, loopback  # noqa: F401 -- the SSE fixture
 
 
@@ -59,6 +59,7 @@ def _serve_authorizing_server(running):
 @pytest.fixture
 def signin(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(mcp_client.MCPManager, "refresh_all_background", lambda *args, **kwargs: None)
     running = []
     mcp_client.reset_manager_for_tests()
@@ -90,7 +91,7 @@ def _provider_return(cfg) -> str:
 
 
 def _complete(cfg, address: str) -> dict:
-    return asyncio.run(mcp_oauth.complete(cfg, **mcp_oauth.parse_return(address)))
+    return asyncio.run(mcp_oauth.complete(cfg, **mcp_oauth.parse_return(address)))[0]
 
 
 def _file(cfg) -> dict:
@@ -117,6 +118,7 @@ def test_an_unsigned_server_refuses_at_once_and_the_return_page_route_signs_it_i
 
     returned = _provider_return(cfg)
     monkeypatch.setattr(gateway_mcp, "load_settings", lambda: settings)
+    monkeypatch.setattr(config, "load_settings", lambda **_options: settings)
     client = TestClient(Starlette(routes=gateway_mcp.mcp_routes()))
     body = {"action": "complete", **mcp_oauth.parse_return(returned)}  # what the builtin return page posts
     answer = client.post("/api/mcp/sign-in", json=body).json()
@@ -193,6 +195,22 @@ def test_returns_that_do_not_match_the_pending_sign_in_are_refused(signin):
     assert _complete(cfg, newer)["ok"] is True and _sign_in_row(manager)["state"] == "signed_in"
 
 
+def test_a_sign_in_nobody_could_read_is_not_taken_for_another_servers(signin, monkeypatch):
+    """A settings save prunes the sign-ins of removed servers. One failed read of a kept server's file is no reason."""
+    from pathlib import Path
+
+    _provider, _manager, cfg, _settings = signin()
+    _complete(cfg, _provider_return(cfg))
+    path, real = mcp_oauth._path(cfg.id), Path.read_text
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == path else real(self, *a, **k))
+        mcp_oauth.prune([cfg])
+        assert path.exists()
+        mcp_oauth.prune([])
+    assert not path.exists(), "a removed server's goes unread: no address could make it somebody's"
+
+
 def test_the_owners_own_app_signs_in_with_its_secret_and_sign_out_revokes(signin):
     from mcp.shared.auth import OAuthClientInformationFull
 
@@ -223,7 +241,7 @@ def test_the_minds_sign_in_hands_the_new_listing_to_the_server_process(signin, m
     from supervisor.events_worker_reports import _handle_mcp_signed_in
 
     provider, manager, cfg, settings = signin()
-    monkeypatch.setattr(config, "load_settings", lambda: settings)
+    monkeypatch.setattr(config, "load_settings", lambda **_options: settings)
     events = queue.Queue()
     ctx = types.SimpleNamespace(event_queue=events)
     began = json.loads(_mcp_sign_in(ctx, action="begin", server="docs"))
@@ -232,7 +250,9 @@ def test_the_minds_sign_in_hands_the_new_listing_to_the_server_process(signin, m
     done = json.loads(_mcp_sign_in(ctx, action="complete", returned_url=location))
     assert done["ok"] is True and done["catalog_refresh"] == "queued_for_host"
     handed = events.get_nowait()
-    assert handed == {"type": "mcp_signed_in", "server_id": "docs"}
+    assert handed == {"type": "mcp_signed_in", "server_id": "docs", "expected_identity": mcp_catalog.identity(cfg),
+                      "expected_consent": mcp_oauth.listing_consent(cfg)}
+    assert handed["expected_consent"] not in json.dumps(done)
 
     _handle_mcp_signed_in(handed, None)  # the server process lists that server on its own thread
     deadline = time.monotonic() + 15
@@ -264,7 +284,9 @@ def test_a_bare_401_without_a_bearer_challenge_stays_an_ordinary_error(tmp_path,
             {"id": "plain", "enabled": True, "url": f"http://127.0.0.1:{port}/mcp"}]})
         outcome = manager.refresh_server("plain")
         assert outcome["ok"] is False and outcome.get("code") != "MCP_AUTH_REQUIRED"
-        assert not mcp_oauth._path("plain").exists() and "sign_in" not in json.dumps(manager.status_payload())
+        assert not mcp_oauth._path("plain").exists()
+        [row] = manager.status_payload()["servers"]
+        assert row["id"] == "plain" and row["sign_in_supported"] is True and "sign_in" not in row
     finally:
         mcp_client.reset_manager_for_tests()
         for server, thread in running:
@@ -282,7 +304,7 @@ def _state_of(started) -> str:
 def test_an_issuer_published_without_a_trailing_slash_is_compared_as_published(monkeypatch, tmp_path):
     cfg, _metadata, _seen = in_memory_provider(monkeypatch, tmp_path)  # "https://auth.example", as the RFC 9207 iss sends it
     started = asyncio.run(mcp_oauth.begin(cfg))
-    assert asyncio.run(mcp_oauth.complete(cfg, state=_state_of(started), code="c", iss="https://auth.example"))["ok"]
+    assert asyncio.run(mcp_oauth.complete(cfg, state=_state_of(started), code="c", iss="https://auth.example"))[0]["ok"]
     assert _file(cfg)["issuer"] == "https://auth.example"
 
 
@@ -400,7 +422,7 @@ def test_a_scope_the_token_endpoint_does_not_repeat_survives_a_step_up(monkeypat
     again = asyncio.run(mcp_oauth.begin(cfg))
     asked = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(again["url"]).query))["scope"]
     assert set(asked.split()) == {"files:read", "files:write"}
-    assert asyncio.run(mcp_oauth.complete(cfg, state=_state_of(again), code="c2", iss="https://auth.example"))["ok"]
+    assert asyncio.run(mcp_oauth.complete(cfg, state=_state_of(again), code="c2", iss="https://auth.example"))[0]["ok"]
     assert not {"required_scope", "required_scope_since", "challenge", "pending"} & _file(cfg).keys()
     row = mcp_oauth.status(cfg)
     assert (row["state"], row.get("reason")) == ("signed_in", None)
@@ -523,6 +545,7 @@ def test_saving_a_new_address_while_an_old_refresh_finishes_allows_the_new_sign_
     _complete(cfg, _provider_return(cfg))
     old_access = _file(cfg)["tokens"]["access_token"]
     newer = {**settings, "MCP_SERVERS": [{**settings["MCP_SERVERS"][0], "url": cfg.url + "?saved-new-address=1"}]}
+    config.SETTINGS_PATH.write_text(json.dumps(newer), encoding="utf-8")
     real_token_request = oauth_engine.token_request
 
     async def interleave():
@@ -537,13 +560,40 @@ def test_saving_a_new_address_while_an_old_refresh_finishes_allows_the_new_sign_
             stub.setattr(oauth_engine, "token_request", delayed)
             refresh = asyncio.create_task(mcp_oauth.current_token(cfg, rejected=old_access))
             await entered.wait()
-            manager.configuration_changed(newer, reason="settings")  # Save prunes the old address's file
+            manager.configuration_changed(newer, reason="settings")  # never wait for the in-flight refresh
             release.set()
-            await refresh  # ... and the old refresh writes it back
+            await refresh  # the old refresh may finish on its own file, before the replacement's sign-in
 
     asyncio.run(interleave())
     new_cfg = manager.server_config("docs")
+    assert _file(new_cfg)["url"] == cfg.url and mcp_oauth.status(new_cfg) is None  # prune deferred while A held the lock
+    listed = manager.refresh_server("docs")  # B must record its own first challenge before explicit begin
+    assert (listed["code"], listed["reason"]) == ("MCP_AUTH_REQUIRED", "not_signed_in")
+    fresh = _file(new_cfg)
+    assert fresh["url"] == new_cfg.url and not fresh.get("tokens")
+    assert _sign_in_row(manager)["reason"] == "not_signed_in"
+    with pytest.raises(mcp_oauth.StaleRequest):
+        asyncio.run(mcp_oauth.StoredBearer(cfg)._record_challenge({}, {"bearer": True}))
+    assert _file(new_cfg) == fresh  # a late unsigned A cannot replace the current B
     assert _complete(new_cfg, _provider_return(new_cfg))["ok"] is True
+
+
+@pytest.mark.parametrize("selection", ["not_saved", "ambiguous", "draft"])
+def test_only_a_unique_saved_replacement_may_record_its_first_challenge(monkeypatch, tmp_path, selection):
+    cfg, _metadata, _seen = in_memory_provider(monkeypatch, tmp_path)
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    old = {"id": cfg.id, "enabled": True, "url": cfg.url}
+    new = {**old, "url": "https://replacement.example.test/mcp"}
+    saved = {"not_saved": [old], "ambiguous": [old, new], "draft": [new]}[selection]
+    path.write_text(json.dumps({"MCP_ENABLED": True, "MCP_SERVERS": saved}), encoding="utf-8")
+    mcp_oauth._save(cfg, {"tokens": {"access_token": "old-synthetic-token"}})
+    before = _file(cfg)
+    challenger = mcp_oauth.StoredBearer(mcp_client.normalize_server_config(new))
+    with (mcp_oauth.testing(saved=False) if selection == "draft" else contextlib.nullcontext()):
+        with pytest.raises(mcp_oauth.MCPAuthRequired if selection == "draft" else mcp_oauth.StaleRequest):
+            asyncio.run(challenger._record_challenge({}, {"bearer": True}))
+    assert _file(cfg) == before
 
 
 def test_a_contended_lock_does_not_keep_its_finished_event_loop(monkeypatch, tmp_path):
@@ -582,7 +632,7 @@ def test_invalid_client_of_the_old_grant_keeps_a_pending_sign_in_with_new_creden
     issuer = "https://auth.example"
     cfg, _metadata, seen = in_memory_provider(monkeypatch, tmp_path, issuer=issuer)
     first = asyncio.run(mcp_oauth.begin(cfg, client_id="owner-app", client_secret="old-secret"))
-    assert asyncio.run(mcp_oauth.complete(cfg, state=_state_of(first), code="first", iss=issuer))["ok"]
+    assert asyncio.run(mcp_oauth.complete(cfg, state=_state_of(first), code="first", iss=issuer))[0]["ok"]
     old_access = _file(cfg)["tokens"]["access_token"]
     new_issuer = "https://replacement.example" if replacement == "issuer" else issuer
     new_secret = "new-secret" if replacement == "secret" else "old-secret"
@@ -597,7 +647,7 @@ def test_invalid_client_of_the_old_grant_keeps_a_pending_sign_in_with_new_creden
         stub.setattr(oauth_engine, "token_request", refused_old_client)
         with pytest.raises(mcp_oauth.MCPAuthRequired):
             asyncio.run(mcp_oauth.current_token(cfg, rejected=old_access))
-    assert asyncio.run(mcp_oauth.complete(cfg, state=_state_of(started), code="new", iss=new_issuer))["ok"]
+    assert asyncio.run(mcp_oauth.complete(cfg, state=_state_of(started), code="new", iss=new_issuer))[0]["ok"]
 
 
 def test_a_new_pending_sign_in_survives_an_old_refresh_that_finishes_after_it(signin, monkeypatch):
@@ -607,6 +657,7 @@ def test_a_new_pending_sign_in_survives_an_old_refresh_that_finishes_after_it(si
     _complete(cfg, _provider_return(cfg))
     old_access = _file(cfg)["tokens"]["access_token"]
     newer = {**settings, "MCP_SERVERS": [{**settings["MCP_SERVERS"][0], "url": cfg.url + "?saved=2"}]}
+    config.SETTINGS_PATH.write_text(json.dumps(newer), encoding="utf-8")
     real_token_request, real_save, real_name_lock = oauth_engine.token_request, oauth_engine.save, store.name_lock
     entered, release, failures = threading.Event(), threading.Event(), []
     main_thread = threading.current_thread()
@@ -686,7 +737,7 @@ def test_a_completed_sign_in_clears_a_sign_in_refusal_but_not_a_transport_failur
                                                           complete=True))
     assert mcp_catalog.record_call(cfg, ok=False, code=code, method="echo", at="2026-11-22T10:00:01+00:00")
     started = asyncio.run(mcp_oauth.begin(cfg))
-    assert asyncio.run(mcp_oauth.complete(cfg, state=_state_of(started), code="c", iss="https://auth.example"))["ok"]
+    assert asyncio.run(mcp_oauth.complete(cfg, state=_state_of(started), code="c", iss="https://auth.example"))[0]["ok"]
     assert (mcp_catalog.latest_call(cfg) is None) is cleared, mcp_catalog.latest_call(cfg)
 
 
@@ -705,6 +756,7 @@ def test_a_completed_sign_in_answers_and_lists_even_when_its_call_record_cannot_
     assert manager._call_tool_result("mcp_docs__echo", {"text": "signed out"}).code == "MCP_AUTH_REQUIRED"
     assert mcp_catalog.latest_call(cfg)["code"] == "MCP_AUTH_REQUIRED"
     monkeypatch.setattr(gateway_mcp, "load_settings", lambda: settings)
+    monkeypatch.setattr(config, "load_settings", lambda **_options: settings)
     client = TestClient(Starlette(routes=gateway_mcp.mcp_routes()))
     payload = {"action": "complete", **mcp_oauth.parse_return(_provider_return(cfg))}
     held, unlink = mcp_catalog.calls_path(cfg.id), Path.unlink

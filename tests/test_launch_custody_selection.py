@@ -665,20 +665,44 @@ def test_a_late_pending_copy_with_another_fingerprint_spelling_cannot_erase_what
     assert {item["pid"] for item in record["ledger_entry"]["known_members"]} == {_CHILD, _CARRIER}
 
 
+@pytest.mark.parametrize("content", [b"", b"\0" * 64])
+def test_a_document_with_nothing_in_it_reads_as_absent_and_an_update_can_go_on(tmp_path, monkeypatch, content):
+    """A power loss leaves zero bytes or NULs, never a writer: nothing is recorded there, so it is rebuilt as a missing
+    file is, its import of the records on disk owed again, and replacing the body is not refused for ever. A waiting
+    registration left so names no launch either."""
+    from ouroboros import owned_shutdown, process_custody
+
+    _controlled(tmp_path, monkeypatch, {})
+    path = owned_shutdown.owned_processes_path(tmp_path)
+    copy = path.with_name(owned_shutdown.PENDING_DIRNAME) / f"launch-{_HEX_B}.lost.json"
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    for left in (path, copy):
+        left.write_bytes(content)
+
+    assert owned_shutdown.owned_records(tmp_path, strict=True) == []
+    assert process_custody.quiesce_custodied_services(tmp_path) == (True, [])
+    assert owned_shutdown._update(tmp_path, lambda document: False) is True
+    assert not copy.exists(), "the next fold removes it"
+    assert json.loads(path.read_text(encoding="utf-8"))["records"] == {}
+    assert "inherited_import" not in json.loads(path.read_text(encoding="utf-8"))
+
+
 def test_a_document_that_holds_no_set_is_invalid_not_absent(tmp_path):
-    """Only a missing file reads as an empty set. A JSON ``null`` (or any non-set) stays unknown to a strict reader, and
-    no writer replaces it."""
-    from ouroboros import owned_shutdown
+    """Content that is no set stays unknown: a JSON ``null`` (or any non-set) refuses a strict reader and the
+    replacement of the body, naming the file, and no writer replaces it."""
+    from ouroboros import owned_shutdown, process_custody
 
     (tmp_path / "state").mkdir()
     path = owned_shutdown.owned_processes_path(tmp_path)
     assert owned_shutdown.owned_records(tmp_path, strict=True) == []
-    for content in (b"null\n", b"[]\n", b'{"records": null}\n'):
+    for content in (b"null\n", b"[]\n", b'{"records": null}\n', b"\n"):
         path.write_bytes(content)
         with pytest.raises(ValueError):
             owned_shutdown.owned_records(tmp_path, strict=True)
         assert owned_shutdown._update(tmp_path, lambda document: True) is False
         assert path.read_bytes() == content, "not rebuilt from nothing"
+        quiet, blockers = process_custody.quiesce_custodied_services(tmp_path)
+        assert not quiet and "state/owned_processes.json" in blockers[0] and "restart does not repair" in blockers[0]
 
 
 def test_a_stop_during_registration_can_write_to_the_copy_after_compaction(tmp_path, monkeypatch):

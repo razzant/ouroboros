@@ -1,7 +1,7 @@
 """Fixed reviewer prompt vocabulary and the sections built from prior rounds.
 
-The calibration, thoroughness, severity and anti-thrashing text every review
-surface injects verbatim, the history and rebuttal sections rendered from prior
+The preamble, countercheck and anti-thrashing text every review surface injects
+verbatim, the history and rebuttal sections rendered from prior
 rounds, and the prompt-text plumbing they need: collision-proof code fences.
 Reviewer findings reach the prompt as written; nothing here rewrites their content
 by pattern. Reads nothing from the repository — callers hand it records and strings.
@@ -13,46 +13,6 @@ from __future__ import annotations
 
 import json
 import re
-
-CRITICAL_FINDING_CALIBRATION = """\
-## Critical severity threshold — READ BEFORE MARKING ANY FINDING CRITICAL
-
-Before marking any finding CRITICAL you MUST:
-1. Name the **exact file, symbol, function, test, or config path** in this repo
-   that makes the problem live RIGHT NOW (not hypothetically in the future).
-2. Confirm this artifact actually exists in the repo context you have been given.
-3. If the concern depends on a hypothetical plugin, future integration, custom
-   environment, fixture, or finalizer that does NOT appear in this repo's
-   codebase — mark it **advisory**, not critical. An extension installed through
-   the public extension API is not hypothetical (item 8).
-4. One root cause = one FAIL entry. Do NOT split one problem into multiple FAIL
-   items that all require the same fix.
-5. If a previous CRITICAL finding was concretely fixed and only a broader
-   future-risk variant remains, mark that broader concern **advisory**.
-   Do NOT hold an obligation open by reformulating a fixed concrete issue into
-   a more abstract version.
-6. Pre-existing gaps that exist entirely outside the touched area are advisory
-   unless this diff directly depends on them or introduces a regression.
-7. Narrative or descriptive mismatches are advisory unless they affect a real
-   contract: release/version metadata, actual runtime behavior, safety guidance,
-   or instructions a user/reviewer must rely on to use the changed feature correctly.
-   Examples that should normally stay advisory: README test counts, descriptive
-   "N fixes" summaries, or marketing-style numeric claims.
-8. Name who or what triggers the problem on a supported install — a user flow,
-   a crash or restart, a concurrent writer Ouroboros itself runs, a platform it
-   ships on. A fault that needs someone who already holds the power (the owner
-   or Ouroboros editing, planting or restoring files under its own data root) is
-   **advisory**, and disclosure is a valid fix. Ordinary use of a supported
-   capability — installing an official or OuroborosHub skill through the public
-   extension API, choosing a supported provider or setting — is a supported-install
-   trigger, not such a power: the extension need not ship in this repo. A remedy
-   that adds a check, re-read, proof or refusal states what it costs on the path it
-   sits on at today's history size, or what work it refuses.
-
-When in doubt: use "advisory". Reserve "critical" for clear, concrete,
-repo-local, reachable defects.
-"""
-
 
 REVIEW_PREAMBLE = (
     "You are a pre-commit reviewer for Ouroboros, a self-modifying AI agent.\n"
@@ -76,24 +36,6 @@ def review_preamble(layer: str = "body") -> str:
     return REVIEW_PREAMBLE if layer == "body" else REVIEW_PREAMBLE_CORE
 
 
-REVIEW_THOROUGHNESS_BLOCK = """\
-- Do NOT stop after finding the first issue. Check EVERY item in the checklist.
-- Report every distinct, evidenced problem you find; zero, one, or many findings are all valid.
-- Never invent a finding to increase the count.
-- Do NOT summarize multiple distinct problems into one finding.
-- For PASS: brief reason is fine. For FAIL: cite the specific file, line/symbol, what is wrong,
-  and provide a CONCRETE fix suggestion so the developer knows exactly what to change.
-"""
-
-
-REVIEW_SEVERITY_THRESHOLDS = """\
-- Bible, security, concrete runtime bugs, and changed safety contracts are critical.
-- Development, version, tool-schema, gateway-contract, and architecture-map violations are critical when the checklist says they are.
-- Narrative/prose mismatches are advisory unless they affect release metadata, runtime behavior, safety guidance, or user/reviewer instructions.
-- If no exact current artifact proves the issue, mark it advisory.
-"""
-
-
 REPO_ANTI_PATTERN_LOCK_GUARD = """\
 Before returning, challenge the behavior promised by this change and by your
 proposed fixes with a realistic supported counterexample or event sequence.
@@ -102,15 +44,6 @@ for the actor and resource involved. Use existing evidence where sufficient.
 This check adds no required output or review stage; the checklist's existing
 evidence requirements still apply.
 """
-
-
-# Both layers use the same behavioral countercheck; keep the exported core name.
-REPO_ANTI_PATTERN_LOCK_GUARD_CORE = REPO_ANTI_PATTERN_LOCK_GUARD
-
-
-def anti_pattern_lock_guard(layer: str = "body") -> str:
-    """The shared behavioral countercheck for either checklist layer."""
-    return REPO_ANTI_PATTERN_LOCK_GUARD if layer == "body" else REPO_ANTI_PATTERN_LOCK_GUARD_CORE
 
 
 _ANTI_THRASHING_RULE_VERDICT = (
@@ -192,10 +125,9 @@ def build_review_history_section(
 
 def author_questions_block(questions, *, note: str = "") -> str:
     """The author's own questions to the panel, numbered as asked — the ONE rendering
-    every surface uses (``review_change``'s wave, the public brief builder, the
-    system review's task), so a brief rebuilt outside the gate reads as the brief
-    the seat was sent. The questions are passed verbatim (``review_change``'s
-    contract); blank entries are dropped. ``note`` qualifies the heading (the system
+    every surface uses (``review_change``'s wave, the system review's task). The
+    questions are passed verbatim (``review_change``'s contract); blank entries are
+    dropped. ``note`` qualifies the heading (the system
     review asks them after its own questionnaire). ``""`` without questions."""
     asked = [str(question) for question in (questions or ()) if str(question or "").strip()]
     if not asked:
@@ -224,7 +156,9 @@ def build_anti_thrashing_rules_section() -> str:
 REVIEW_REPAIR_JUDGMENT = (
     "Consider the open findings together against the evidence and the accepted goal. "
     "Repair what the requirement still needs, or replace or remove a means that is "
-    "yours to change, with evidence that the requirement still holds. An owner- or "
+    "yours to change, with evidence that the requirement still holds. No finding is owed "
+    "a new mechanism: removing or narrowing the means answers it too, and naming the limit answers "
+    "advice; a requirement still unmet stays open. An owner- or "
     "parent-fixed requirement or method stays binding. A changed means does not make "
     "a true historical finding false. Rebut unsupported findings or their current "
     "applicability with reasons, preserving the record and anything unresolved. "

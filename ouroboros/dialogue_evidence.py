@@ -56,13 +56,13 @@ def _row_projection(row: dict, stream: str, ordinal: int, root: Any = None, *, p
         actor, delivery = (transport.get(key) if isinstance(transport.get(key), dict) else {} for key in ("actor", "delivery"))
         result["reaction"] = {"fact": dict(fact), "actor_kind": "ouroboros" if receipt else str(actor.get("kind") or ""),
                               **({"state": str(delivery.get("state") or "")} if receipt else {}), "words": reaction_note(row)}
-    # One attribution source, the row's own fields: a quiz answer is the Owner's, a
-    # mailbox delivery keeps its own provenance, every other row is signed by its fields
-    # and, for a chat row with a stream position, by the activation's lineage epoch.
-    from ouroboros.owner_quiz import secret_outcome_block
-
-    if row.get("text_placeholder") is True or (stream == "mailbox" and secret_outcome_block(row) is not None):
-        result["author"] = "host"  # a file-only placeholder or secret outcome is not the owner's words
+    # One attribution source, the row's own fields: a quiz answer is the Owner's, a letter
+    # about it is the host's, any other mailbox delivery keeps its own provenance, every other
+    # row is signed by its fields and, for a chat row with a stream position, by the
+    # activation's lineage epoch.
+    letter = stream == "mailbox" and row.get("kind") in {"quiz_answer", "quiz_closed"}
+    if row.get("text_placeholder") is True or letter:
+        result["author"] = "host"  # a file-only placeholder or a card's letter is not the owner's words
     elif stream == "mailbox" and row.get("type") != "quiz_answer":
         result["author"] = str(row.get("provenance") or "Owner")
     else:  # the epoch's rule needs the row's stream position; the places' owner snapshot never does
@@ -146,6 +146,64 @@ def _quiz_answer_key(row: dict, chat_id: int) -> tuple | None:
     # Read retries by their producer's identity and the immutable quiz snapshot, not by caption or client id alone.
     decision = {key: value for key, value in quiz.items() if key not in {"delivery", "discharged_at"}}
     return chat_id, task, json.dumps(decision, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _question_letter(entry: dict, reader: str) -> tuple[str, str, dict]:
+    """``(asking task, quiz id, recorded block)`` of a letter that brings a card's answer or closure, as its writer
+    addressed it. A typed delivery names both: the letter's id and block must say the same, and a typed closure goes
+    to the asking task alone. Without one the id alone speaks, in the forms written so: ``<kind>:<quiz>`` to the asking
+    task itself, ``quiz_closure:<asker>:<quiz>`` to its Continue. Any other letter proves neither: both are ``""``."""
+    kind, sent = entry["kind"], str(entry.get("msg_id") or "")
+    if "quiz_delivery" in entry:
+        typed = entry["quiz_delivery"] if isinstance(entry["quiz_delivery"], dict) else {}
+        asker, quiz_id, block = (typed.get(key) for key in ("task_id", "quiz_id", "answer_snapshot"))
+        block = block if isinstance(block, dict) else {}
+        answer = kind == "quiz_answer"
+        proven = (asker and quiz_id and block.get("quiz_id") == quiz_id and (answer or asker == reader)
+                  and sent == (f"{kind}:{asker}:{quiz_id}" if answer else f"{kind}:{quiz_id}"))
+        return (asker, quiz_id, block) if proven else ("", "", block)
+    form, *names = sent.split(":")
+    if all(names) and (form, len(names)) == (kind, 1):
+        return reader, names[0], {}
+    if all(names) and (kind, form, len(names)) == ("quiz_closed", "quiz_closure", 2):
+        return names[0], names[1], {}
+    return "", "", {}
+
+
+def _letter_decision(rows: list[dict], kind: str, asker: str, quiz_id: str, block: dict) -> dict | None:
+    """The room's own record of the decision a letter brings: the typed row exactly as the one writer of my human's
+    answers, or of their closures, leaves it. A row that only shows the same card is not it, nor is one that records
+    another decision than the letter's block, as between rewrites of one answer (``_quiz_answer_key``)."""
+    source, state = ("owner_quiz_answer", "answered") if kind == "quiz_answer" else ("owner_question_close", "closed")
+    canonical = {"type": kind, "direction": "system", "source": source, "task_id": asker,
+                 "client_message_id": f"{kind}:{asker}:{quiz_id}"}
+    decided = ("state", "request_id", "answered_at", "answered_index", "comment", "closed_at")
+    for row in rows if asker else ():
+        quiz = row.get("quiz")
+        if (all(row.get(key) == value for key, value in canonical.items())
+                and isinstance(quiz, dict) and (quiz.get("quiz_id"), quiz.get("state")) == (quiz_id, state)
+                and (not block or all(quiz.get(key) == block.get(key) for key in decided))):
+            return row
+    return None
+
+
+def _letter_text(entry: dict, reader: str, asker: str, quiz_id: str, block: dict) -> str:
+    """A letter whose decision this room does not record, for a mind that is not its addressee: under the names of its
+    addressee and, where the letter proves them, of the card and the task that asked. An answer's typed copy is told
+    anew, without what only the addressee acts on (the reply address, an outside contact, this delivery's route) or
+    where its files lie. A closure, and an answer older than such copies, never held any of that and keep their text."""
+    if entry["kind"] == "quiz_closed" or asker and not block:
+        text = entry.get("text") or ""
+    elif block.get("state") == "answered":
+        from ouroboros.chat_uploads import public_quiz_block
+        from ouroboros.owner_quiz import recorded_answer_frame
+
+        told = {key: value for key, value in public_quiz_block(block).items() if key not in {"reply_to", "presence_contact"}}
+        text = recorded_answer_frame(told, asker=asker, model_input=True)
+    else:
+        text = "It brought a card's answer with no proven copy of it; the letter's own text stays in that mailbox."
+    about = f" about quiz {quiz_id} of task {asker}" if asker else ""
+    return f"[Host letter to task {reader}{about}]\n{text}"
 
 
 def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
@@ -297,14 +355,16 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
         except (OSError, StoreError):
             legacy = {}
         for i, entry in enumerate(entries, 1):
-            row = {**entry, "task_id": task_id}
-            if entry.get("kind") in {KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED}:
-                # New canonical facts and the old mailbox use the same typed
-                # quiz id; a duplicated physical delivery is one source answer.
-                prefix = str(entry["kind"]) + ":"
-                source_id = f"{prefix}{task_id}:" + str(entry.get("msg_id") or "").removeprefix(prefix)
-                if any(r.get("client_message_id") == source_id for r in source_rows):
-                    continue
+            row, original = {**entry, "task_id": task_id}, None
+            letter = entry.get("kind") in {KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED}
+            if letter:
+                # The room's typed row is the decision; its letter, to the asker or to that task's
+                # Continue, is one more delivery of it, never a second answer. A letter that does not
+                # prove such a row stands apart, as the host's own word.
+                question = _question_letter(entry, task_id)
+                original = _letter_decision(source_rows, entry["kind"], *question)
+                if original is None:
+                    row["text"] = _letter_text(entry, task_id, *question)
             if entry.get("kind") == KIND_TASK_MESSAGE:
                 rendered = []
                 deliver_task_message(entry, task_id, None, rendered.append)
@@ -312,7 +372,6 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
             projected = _row_projection(row, "mailbox", i, mailbox_root or root)
             if entry.get("kind") == KIND_CARD_INPUT:
                 _opening_evidence(projected, opening_input(row, root))
-            original = None
             if entry.get("kind") == KIND_OWNER_TEXT and not entry.get("origin_suppressed"):
                 candidates = owner_deliveries.get(str(entry.get("msg_id") or ""), {})
                 if "origin_message_ref" in entry:
@@ -326,15 +385,17 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
                     if legacy.get((key[0], candidate["client_message_id"])) == (key[0], candidate["row_address"]):
                         original = candidate
             if original is not None:
-                if projected["text"] == original.get("display_text", original["text"]):
-                    projected.pop("text")  # Same proven source id and exact bytes.
+                if letter or projected["text"] == original.get("display_text", original["text"]):
+                    projected.pop("text")  # The same decision, or the same proven source id and exact bytes.
                 original.setdefault("mailbox_deliveries", []).append(projected)
             else:
                 source_rows.append(projected)
     seen, unique = set(), []
     for row in source_rows:
         identity = str(row.get("client_message_id") or row.get("msg_id") or "")
-        key = (str(row.get("task_id") or ""), identity) if identity and row["stream"] not in {"chat", "retained_origin"} else None
+        # A repeat is the same id within one stream; across streams an id alone proves nothing.
+        key = ((row["stream"], str(row.get("task_id") or ""), identity)
+               if identity and row["stream"] not in {"chat", "retained_origin"} else None)
         if key and key in seen:
             continue
         if key:

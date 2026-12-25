@@ -2049,6 +2049,101 @@
    "works_complete": true,
    "works_gaps": []
   },
+  "finalizing_cut_off": {
+   "works": [
+    {
+     "work_id": "fc",
+     "room": 42,
+     "name": "",
+     "episode": {
+      "task_id": "fc",
+      "live": true
+     },
+     "activity": "working",
+     "transition": "finalizing",
+     "call": "",
+     "because": [],
+     "tails": [],
+     "live": true,
+     "turn": [],
+     "release": "self",
+     "stop": {},
+     "refusal": {},
+     "members": {
+      "ids": [
+       "fc"
+      ],
+      "states": {
+       "fc": {
+        "activity": "working",
+        "transition": "finalizing",
+        "call": "",
+        "live": true,
+        "release": "self",
+        "confirmed": true,
+        "turn": [],
+        "because": [],
+        "tails": [],
+        "mark": "moving"
+       }
+      }
+     },
+     "confirmed": true,
+     "mark": "moving",
+     "outcome": "cancelled",
+     "kind": "task",
+     "project_id": "",
+     "since": 100.0,
+     "controls": [
+      {
+       "action": "wrap_up",
+       "target": "fc"
+      },
+      {
+       "action": "hurry",
+       "target": "fc"
+      },
+      {
+       "action": "pause",
+       "target": "fc"
+      },
+      {
+       "action": "stop",
+       "target": "fc",
+       "scope": "cascade"
+      }
+     ],
+     "convertible_to_project": false
+    }
+   ],
+   "rooms": {
+    "42": {
+     "activity": "working",
+     "transition": "finalizing",
+     "call": "",
+     "turn": [],
+     "amber": false,
+     "mark": "moving",
+     "confirmed": true,
+     "works": [
+      "fc"
+     ]
+    }
+   },
+   "work_summary": {
+    "counts": {
+     "working": 1,
+     "queued": 0,
+     "waiting": 0,
+     "paused": 0,
+     "unknown": 0
+    },
+    "turn": 0,
+    "confirmed": true
+   },
+   "works_complete": true,
+   "works_gaps": []
+  },
   "sleeping": {
    "works": [
     {
@@ -3967,7 +4062,7 @@
      },
      "confirmed": true,
      "mark": "ring",
-     "outcome": "failed",
+     "outcome": "cancelled",
      "kind": "task",
      "project_id": "",
      "since": null,

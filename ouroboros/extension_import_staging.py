@@ -1,13 +1,14 @@
-"""Staged import trees for in-process extensions, and their reclamation.
+"""Staged import trees for in-process extensions, and when older ones leave.
 
 Completed trees are addressed by reviewed content, the physical source folder
-and runtime/dependency identity. Processes share the bytes, keeping PID references until unload;
-reclamation requires both an obsolete identity and dead owners. Publication,
-reference acquisition and sweeping use the same cross-process lock. Under a
-deployment's execution domain a tree is imported only once its files hash to
-the trusted digest (``deployment_extensions.staged_verifier``): a cached tree
-that does not is replaced by a fresh copy, which must pass too. Such trees are
-their own identity, never one a generation without that check left behind.
+and runtime/dependency identity. Processes share the bytes and publish them under
+one cross-process lock. A running generation removes none: a process that loaded
+an earlier version may still import from its copy. The next start sets those aside
+(``retire_extension_import_trees``). Under a deployment's execution domain a tree
+is imported only once its files hash to the trusted digest
+(``deployment_extensions.staged_verifier``): a cached tree that does not is
+replaced by a fresh copy, which must pass too. Such trees are their own identity,
+never one a generation without that check left behind.
 """
 
 from __future__ import annotations
@@ -19,16 +20,14 @@ import os
 import pathlib
 import shutil
 import sys
-import time
 import uuid
 from contextlib import contextmanager
 from typing import Optional
 
-from ouroboros.config import WORKER_SPAWN_GRACE_SEC
 from ouroboros.extension_isolated_deps import is_skill_cache_path
-from ouroboros.extension_registry_state import _extensions, _lock
-from ouroboros.skill_loader import _SKILL_DIR_CACHE_NAMES, LoadedSkill, skill_state_dir
-from ouroboros.utils import atomic_write_json, read_json_dict
+from ouroboros.extension_registry_state import _extensions, _lifecycle_lock_for, _lock
+from ouroboros.skill_loader import _SKILL_DIR_CACHE_NAMES, LoadedSkill
+from ouroboros.utils import atomic_write_json
 
 log = logging.getLogger(__name__)
 
@@ -49,13 +48,6 @@ def _plugin_entry_path(skill: LoadedSkill) -> Optional[pathlib.Path]:
 def _module_key(skill_name: str) -> str:
     digest = hashlib.sha1(str(skill_name or "").encode("utf-8", errors="replace")).hexdigest()[:16]
     return f"ouroboros._extensions.m_{digest}"
-
-
-def _purge_extension_bytecode(skill_dir: pathlib.Path) -> None:
-    """Drop bytecode so rapid edits reload fresh source."""
-    for pycache in skill_dir.rglob("__pycache__"):
-        if pycache.is_dir():
-            shutil.rmtree(pycache, ignore_errors=True)
 
 
 def _stage_extension_import_tree(
@@ -86,9 +78,6 @@ def _stage_extension_import_tree(
                 shutil.rmtree(import_root, ignore_errors=True)
                 raise RuntimeError(f"extension {skill.name!r} changed while it was staged: its copy does not hash to "
                                    "the bytes its administrator delivered, so nothing of it was imported")
-        owners = import_root / "owners"
-        owners.mkdir(exist_ok=True)
-        (owners / str(os.getpid())).touch()
     staged_entry = (import_root / "skill" / relative_entry).resolve()
     staged_entry.relative_to((import_root / "skill").resolve())
     return import_root, staged_entry
@@ -158,7 +147,7 @@ def _copy_extension_tree(skill: LoadedSkill, import_root: pathlib.Path) -> None:
                         ignore=shutil.ignore_patterns(*_SKILL_DIR_CACHE_NAMES))
         atomic_write_json(temporary / "complete.json", {
             "identity": import_root.name, "content_hash": skill.content_hash,
-            "owner_pid": os.getpid(),
+            "owner_pid": os.getpid(),  # an earlier body, after a rollback, loads no skill beside a copy without it
         })
         # An incomplete named tree is never published by this writer.
         if import_root.exists():
@@ -167,15 +156,6 @@ def _copy_extension_tree(skill: LoadedSkill, import_root: pathlib.Path) -> None:
     except BaseException:
         shutil.rmtree(temporary, ignore_errors=True)
         raise
-
-
-def release_extension_import_tree(import_root: pathlib.Path) -> None:
-    """Unload releases this process's reference, retaining reusable bytes."""
-    if import_root.name.startswith("sha256-"):
-        with extension_cache_lock(import_root.parent.parent, "imports"):
-            (import_root / "owners" / str(os.getpid())).unlink(missing_ok=True)
-    else:
-        shutil.rmtree(import_root, ignore_errors=True)
 
 
 def declared_catalog_inputs(skill: LoadedSkill) -> dict | None:
@@ -216,93 +196,22 @@ def catalog_identity(skill: LoadedSkill, settings: dict, environ: dict, grants: 
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-# Grace window before a per-PID staged tree whose owner process is already gone is
-# reaped: a just-spawned peer worker can still be mid-copytree of a fresh tree. The
-# pool's spawn grace from the config SSOT (supervisor/ must not be imported into
-# ouroboros/ — layering inversion); it only affects reclaim latency, not safety.
-_IMPORT_SWEEP_GRACE_SEC = WORKER_SPAWN_GRACE_SEC
-
-
-def _sweep_stale_extension_imports(
-    drive_root: pathlib.Path,
-    skill_name: str,
-    *,
-    current: LoadedSkill | None = None,
-) -> None:
-    """Remove orphan staged import trees without touching skill state/payload.
-
-    Content trees (``sha256-<identity>``, see _stage_extension_import_tree) are shared by
-    boots and workers: one is reaped only when it is neither current nor used locally
-    AND every owner PID in its ``complete.json`` and ``owners/`` is dead. Per-PID leaves
-    of older bodies (``<owner_pid>-<uuid>``) are reaped only when their owner is dead AND
-    their mtime is past the spawn grace, so a peer still loading one is left alone;
-    legacy bare-uuid leaves keep the keep-set-only behaviour."""
-    state_dir = skill_state_dir(drive_root, skill_name)
-    root = state_dir / "__extension_imports"
-    if not root.exists() or not root.is_dir():
-        return
-    with extension_cache_lock(state_dir, "imports"):
+def retire_extension_import_trees(drive_root: pathlib.Path) -> None:
+    """A start's one clean-up, after the server loaded its skills and before a worker may start: every copy this
+    server did not load moves to the custody trash, which the maintenance child deletes off the serving process.
+    The marker files earlier bodies kept in a copy still in use go the same way. A copy that cannot move now (a
+    folder in use on Windows) stays whole until the next start."""
+    root = pathlib.Path(drive_root)
+    for tree in list((root / "state" / "skills").glob("*/__extension_imports/*")):
+        name = tree.parent.parent.name
         try:
-            current_identity = extension_import_identity(current) if current is not None else ""
+            with _lifecycle_lock_for(name):  # a load under way publishes its copy first
+                with _lock:  # by the copy's own name: a folder can keep another spelling of the skill's
+                    loaded = {bundle.runtime_identity for bundle in _extensions.values()}
+                old = tree / "owners" if tree.name in loaded else tree
+                if old.exists():
+                    trash = root / "state" / "custody_trash" / f"skill-copy-{uuid.uuid4().hex[:12]}"
+                    trash.parent.mkdir(parents=True, exist_ok=True)
+                    old.replace(trash)
         except OSError:
-            return  # the selected folder or runtime cannot be placed; keep its caches
-        _sweep_import_trees(root, skill_name, current_identity)
-
-
-def _sweep_import_trees(root, skill_name, current_identity):
-    keep_resolved = set()
-    with _lock:
-        bundle = _extensions.get(skill_name)
-        if bundle and bundle.import_root:
-            try:
-                keep_resolved.add(pathlib.Path(bundle.import_root).resolve(strict=False))
-            except OSError:
-                pass
-    try:
-        from ouroboros.platform_layer import pid_is_alive as _pid_is_alive
-    except Exception:
-        _pid_is_alive = None
-    now = time.time()
-    for child in list(root.iterdir()):
-        try:
-            resolved = child.resolve(strict=False)
-        except OSError:
-            resolved = child
-        if child.name == current_identity or resolved in keep_resolved:
-            continue
-        if not child.is_dir():
-            continue
-        if child.name.startswith("sha256-"):
-            complete = read_json_dict(child / "complete.json")
-            if not complete:
-                continue
-            owners = {int(complete["owner_pid"])}
-            owners.update(int(p.name) for p in (child / "owners").glob("*") if p.name.isdigit())
-            if _pid_is_alive is None or any(_pid_is_alive(pid) for pid in owners):
-                continue
-            shutil.rmtree(child, ignore_errors=True)
-            continue
-        # Cross-process safety (the MAX_WORKERS>1 staging race): only reap a per-PID
-        # tree whose OWNER process is DEAD *and* whose mtime is past the spawn grace.
-        # Never delete a tree a live (or just-spawned) peer worker is mid-loading.
-        owner_pid = None
-        try:
-            parsed = int(child.name.split("-", 1)[0])
-            # A real per-PID leaf is "<pid>-<uuid>" with a plausible PID. A legacy
-            # bare-uuid that happens to be all digits would int-parse to a huge number
-            # (and OverflowError os.kill); out-of-range -> treat as legacy (fall through
-            # to the keep-set reap), never feed an implausible value to pid_is_alive.
-            owner_pid = parsed if 0 < parsed < 2_147_483_648 else None
-        except (ValueError, IndexError):
-            owner_pid = None
-        if owner_pid is not None:
-            if _pid_is_alive is None:
-                continue  # cannot verify liveness -> conservatively keep (never reap unverified)
-            try:
-                if _pid_is_alive(owner_pid):
-                    continue  # owner still running -> tree may be mid-load
-                if (now - child.stat().st_mtime) < _IMPORT_SWEEP_GRACE_SEC:
-                    continue  # within spawn grace -> a just-spawned peer may be staging
-            except Exception:
-                continue  # cannot verify liveness/age -> conservative skip (never reap unverified)
-        shutil.rmtree(child, ignore_errors=True)
+            log.warning("An older staged copy of %s stays until the next start", name, exc_info=True)

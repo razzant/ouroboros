@@ -28,6 +28,8 @@ const DEFAULT_ROOM_LABEL = {
     project: () => tr('project.reference.generic', 'Project'),
 };
 const CANCEL_ICON = fluentIcon('dismiss', 14, 'regular');
+// The parts of a letter at its sender (peer_letter_card.js), each with whose words it holds and whether it names a question.
+const LETTER_PARTS = { letter: {}, question: { peer: true, asked: true }, answered: { asked: true }, answer: { peer: true } };
 
 const oneSpace = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
 const QUOTE_SIGNATURES = new WeakMap();
@@ -63,6 +65,14 @@ export function replyLine(words, limit = 160) {
 export const replySnippet = (text, limit = 160) => replyLine(String(text ?? '').split('\n')
     .map((part) => part.replace(/^[#>\s]+/, '').replace(/[*`]+/g, '')).join('\n'), limit);
 
+/** One part of a letter as the saved row that states it and the part's own identity, or null when any of it is missing. */
+function letterFields(raw) {
+    const part = Object.hasOwn(LETTER_PARTS, raw.letter_part) ? LETTER_PARTS[raw.letter_part] : null;
+    const row = oneSpace(raw.row_address), letter = String(raw.letter_id ?? ''), question = String(raw.question_id ?? '');
+    return raw.kind === 'peer_letter' && part && row.startsWith('row:') && letter && (question || !part.asked)
+        ? { row_address: row, letter_part: raw.letter_part, letter_id: letter, ...(part.asked ? { question_id: question } : {}) } : null;
+}
+
 /** The host's typed `reply_to` as a safe reference, or null when it carries nothing to show. */
 export function normalizeReplyRef(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -74,6 +84,7 @@ export function normalizeReplyRef(raw) {
     // replay of the quote (createReplyQuote resolves it at paint), while a supplied name stays the host's data.
     const author = String(raw.author_label ?? '');
     const authorDefault = raw.author_default === true || !author.trim();
+    const letter = letterFields(raw);
     const ref = {
         address: oneSpace(raw.address),
         chat_id: Number.isInteger(chatId) ? chatId : 1,
@@ -81,7 +92,8 @@ export function normalizeReplyRef(raw) {
         ...(raw.quote_role === 'user' ? { quote_role: 'user' } : {}),
         ...(authorDefault ? { author_default: true } : {}),
         author_label: authorDefault ? '' : author,
-        kind: KINDS.includes(raw.kind) ? raw.kind : 'message',
+        kind: letter ? 'peer_letter' : KINDS.includes(raw.kind) ? raw.kind : 'message',
+        ...letter,
         snippet: oneSpace(raw.snippet),
         ...(validExcerpt(raw.excerpt) ? { excerpt: { text: raw.excerpt.text, start_utf16: raw.excerpt.start_utf16 } } : {}),
         // The acceptance-time lookup was unresolved; a click retries the current source state.
@@ -195,10 +207,14 @@ export function createReplyQuote(raw, { onJump = null, onCancel = null, composer
         if (excerptBody) thumb.addEventListener('click', jump);
     }
     const head = node('span', 'chat-quote-head');
+    if (ref.letter_part) head.dataset.letterPart = ref.letter_part;
     const leadEl = ref.excerpt || composer ? node('span', 'chat-quote-lead') : null;
     if (leadEl) head.append(leadEl);
     const authorEl = node('span', 'chat-quote-author');
     head.append(authorEl);
+    // The other Ouroboros can carry this one's name: its words say whose they are beside it.
+    const peerEl = LETTER_PARTS[ref.letter_part]?.peer ? node('span', 'chat-quote-room') : null;
+    if (peerEl) head.append(peerEl);
     // A row in another room names that room, and the arrow says a press goes there (DESIGN "References and actions").
     const roomEl = roomLabel ? node('span', 'chat-quote-room') : null;
     if (roomEl) head.append(roomEl);
@@ -227,11 +243,16 @@ export function createReplyQuote(raw, { onJump = null, onCancel = null, composer
     } else main.append(words);
     const cancel = composer ? node('button', 'chat-quote-cancel') : null;
     function sayLabel(room, when) {
+        // Reply stays here: on a saved letter quote, name the jump without calling the writer its recipient.
         const lead = ref.excerpt ? tr('chat.reply.sender_selection', 'Selected by sender · Source:')
-            : composer ? tr('chat.reply.replying_to', 'Replying to') : tr('chat.reply.reply_to', 'Reply to');
+            : !composer && ref.letter_part ? tr('chat.reply.open_quote', 'Open quote from')
+            : !composer ? tr('chat.reply.reply_to', 'Reply to')
+            : ref.letter_part ? tr('chat.reply.here_quoting', 'Reply here · Quoting') : tr('chat.reply.replying_to', 'Replying to');
         const author = ref.author_label || authorOf(ref.quote_role || ref.role || '')
             || tr('chat.reply.unknown_author', 'Message');
+        const peer = peerEl ? tr('peer.other', 'the other Ouroboros') : '';
         const nextSnippet = sourceSnippet || (ref.unresolved ? tr('chat.reply.unresolved_retry', 'Open quoted message')
+            : ref.letter_part ? tr('peer.letter.answer.empty', 'The reply is empty.')
             : ref.media ? tr('chat.reply.photo', 'Photo') : tr('chat.reply.attachment', 'Attachment'));
         let changed = nextSnippet !== snippet;
         if (changed) {
@@ -241,8 +262,8 @@ export function createReplyQuote(raw, { onJump = null, onCancel = null, composer
         }
         // The name says in words what the room and the arrow say in pixels.
         const away = room ? `, ${fmt('opens in {room}', { room })}` : '';
-        const label = `${lead} ${author}${away}${when ? `, ${when}` : ''}: ${snippet}`;
-        for (const [el, text] of [[leadEl, lead], [authorEl, author], [roomEl, `· ${room}`], [whenEl, `· ${when}`]]) {
+        const label = `${lead} ${author}${peer ? `, ${peer}` : ''}${away}${when ? `, ${when}` : ''}: ${snippet}`;
+        for (const [el, text] of [[leadEl, lead], [authorEl, author], [peerEl, `· ${peer}`], [roomEl, `· ${room}`], [whenEl, `· ${when}`]]) {
             if (!el || el.textContent === text) continue;
             el.textContent = text;
             changed = true;

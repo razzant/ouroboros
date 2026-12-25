@@ -65,13 +65,13 @@ BULK = {  # every dropped path, filled so a reader that used one would change th
     "configured_subagent": {"c": 1}, "context": "C" * 300, "continuation_narrative": "N" * 300,
     "origin_message_text": "O" * 300, "owner_mailbox": {"rows": []}, "subagent_availability": {"a": 1},
     "plan_record": {"steps": ["p"] * 30}, "review_status": "failed", "schedule_admission": {"s": 1},
-    "task_acceptance_review_accounting": {"t": 1},
+    "task_acceptance_review_accounting": {"t": 1}, "governing_owner_words_gaps": {"0" * 64: "G" * 500},
     "_update_quiz_post_answer": {"rows": [{"text": "waiting" * 500}]},
     "artifact_bundle": {"status": "complete", "artifacts": [{"path": "b.txt"}] * 20, "errors": []},
     "task_contract": {"deadline_at": "2026-10-17T00:00:00Z", "objective": "O" * 300},
 }
 METADATA_BULK = {key.split(".", 1)[1]: {"bulk": "M" * 200} for key in task_store.DISPLAY_DROPPED
-                 if key.startswith("metadata.")}
+                 if key.startswith("metadata.")} | {"governing_owner_words_gaps": {"0" * 64: "G" * 500}}
 
 
 def _seed(root, task_id, status, **extra):
@@ -114,7 +114,7 @@ def test_display_view_drops_only_the_bulky_evidence(tmp_path):
     full = read_result(tmp_path, "task-a")
     assert set(views) == {"task-a", "task-b"}
     view = views["task-a"]
-    assert "_update_quiz_post_answer" in full and "_update_quiz_post_answer" not in view
+    assert {"_update_quiz_post_answer", "governing_owner_words_gaps"} <= full.keys() - view.keys()
     for path in task_store.DISPLAY_DROPPED:
         key, _, sub = path.partition(".")
         assert (sub not in view["metadata"]) if sub else (key not in view), path

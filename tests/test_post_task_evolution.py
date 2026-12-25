@@ -344,11 +344,12 @@ def test_toggle_evolution_off_wires_owner_stop(tmp_path, monkeypatch):
         },
     )
 
+    sent = []
     ctx = types.SimpleNamespace(
         PENDING=[{"type": "evolution"}, {"type": "task"}],
         sort_pending=lambda: None,
         persist_queue_snapshot=lambda reason="": None,
-        send_with_budget=lambda cid, text, **kw: None,
+        send_with_budget=lambda cid, text, **kw: sent.append(text),
         load_state=lambda: {"owner_chat_id": 7},
     )
     _handle_toggle_evolution({"enabled": False}, ctx)
@@ -358,6 +359,7 @@ def test_toggle_evolution_off_wires_owner_stop(tmp_path, monkeypatch):
     assert captured["evolution_stop_source"] == "agent_tool"  # who stopped it: the tool, not the owner
     assert captured["post_task_autostop"] is False       # one-shot autostop cleared
     assert calls["complete"] == [("disabled via agent tool", "stopped")]  # terminal, not pause
+    assert sent == ["🧬 Evolution: OFF (via agent tool). The campaign is stopped, and none starts after a task until one is started again"]
     assert calls["start"] == []
     assert not (tmp_path / "state" / "post_task_evolution_request.json").exists()  # request dropped
     # GR2-13: pending evolution tasks are cancelled through the durable-intent +
@@ -489,9 +491,8 @@ def test_execute_panic_stop_wires_owner_stop(tmp_path, monkeypatch):
     # Neutralize destructive teardown: real process/port kills and the hard exit must not run.
     # The native Panic door also visits retained multiprocessing children.
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
-    monkeypatch.setattr(platform_layer, "kill_process_on_port", lambda *a, **k: None)
     monkeypatch.setattr(platform_layer, "force_kill_pid", lambda *a, **k: None)
-    import ouroboros.tools.shell as _shell
+    import ouroboros.tools.shell_process as _shell
     import ouroboros.local_model as _lm
     monkeypatch.setattr(_shell, "kill_all_tracked_subprocesses", lambda *a, **k: None)
     monkeypatch.setattr(_lm, "get_manager", lambda **_: types.SimpleNamespace(stop_server=lambda: None, panic_stop=lambda **_: []))
@@ -508,8 +509,7 @@ def test_execute_panic_stop_wires_owner_stop(tmp_path, monkeypatch):
     consciousness = types.SimpleNamespace(stop=lambda: None)
     with pytest.raises(_StopPanic):
         sc.execute_panic_stop(
-            consciousness, lambda **k: None,
-            data_dir=tmp_path, panic_exit_code=99, log=logging.getLogger("panic-test"),
+            consciousness, data_dir=tmp_path, panic_exit_code=99, log=logging.getLogger("panic-test"),
         )
 
     assert saved.get("evolution_owner_stopped") is True    # durable owner-stop sentinel SET
@@ -709,10 +709,15 @@ def test_project_global_promotion_uses_real_maybe_promote_without_project_scope(
     sealed final under a globalized view (no project scope, initial text or workspace), and the
     only write is the chooser's own request — never the authored backlog."""
     import ouroboros.agent_task_pipeline as pipeline
+    from ouroboros.projects_registry import bind_task_to_project, create_project
 
     monkeypatch.setattr("ouroboros.config.get_post_task_evolution_enabled", lambda: True)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
     monkeypatch.setattr("ouroboros.config.get_post_task_evolution_cadence", lambda: "every_n:1")
+    # As in an install: the work is bound to its Project by its id, and the view keeps that id.
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    project = create_project(tmp_path, "proj-1", name="Deck")
+    bind_task_to_project(tmp_path, "task-project", project["id"], project["chat_id"], origin={"absent": "system"})
     decided = []
     monkeypatch.setattr(pte, "_decide_promotion", lambda _env, task, sealed, *_args, **_kwargs: decided.append(
         (task, sealed)) or {"promote": True, "objective": "Improve Ouroboros workspace tool feedback",
@@ -727,6 +732,7 @@ def test_project_global_promotion_uses_real_maybe_promote_without_project_scope(
               "workspace_root": "/tmp/project", "workspace_mode": "external",
               "metadata": {"work_kind": "owner", "workspace_preflight": {"git": {"head": "abc"}}}},
         sealed, object())
+    assert pte.maybe_promote(env, {"id": "task-project", "type": "task"}, sealed, object()) is None, "the work itself is never asked"
 
     [(view, seen)] = decided
     assert seen == sealed  # the run's recorded facts, whole

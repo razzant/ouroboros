@@ -227,7 +227,7 @@ def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
                     details['e2'].update(quota_detail, continuation_offer=quota_row['continuation_offer'])
                     emit('log', ending)  # the bus frame the producer broadcast for this ending
                     phase = second.locator(':scope > [data-live-summary-button] [data-live-phase]')
-                    expect(phase).to_contain_text('Failed')
+                    expect(phase).to_contain_text('Stopped')
                     expect(second.locator('[data-continue-task]')).to_have_text('Continue')
                     set_continuation('e2', 'e3', 'admitted')
                     third_row = narrate('e3', 'Continue: publish totals', 'Publishing totals')
@@ -239,7 +239,7 @@ def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
                         expand(third)
                         heading = previous.locator(':scope > summary')
                         expect(heading).to_be_visible()
-                        expect(heading).to_contain_text('Failed')
+                        expect(heading).to_contain_text('Stopped')
                         expect(heading).to_contain_text('Model subscription quota ran out before the task could finish.')
                         expect(third.locator(':scope > [data-live-summary-button] [data-live-phase]')).to_have_text('Working')
                         if previous.get_attribute('open') is None:

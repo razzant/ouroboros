@@ -35,7 +35,7 @@ from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-export
     WorkStateFields, ModelRoutingResult, ModelRoutingResultFields,
 )
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
-from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, CallEngineField, ChatHistoryResponse, CompletionLineFields, PeerLetterCardFact, PresenceContact, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
+from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, CallEngineField, ChatHistoryResponse, ChildEndingFields, CompletionLineFields, PeerLetterCardFact, PresenceContact, ProjectEndingFields, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
 from ouroboros.gateway.health_contracts import BootDocument, BootJob, BootStep, HealthResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.attachment_contracts import (  # noqa: F401 -- public re-exports
     AttachmentManifestEntry, ChatAttachmentInbound, ChatAttachmentView, QuizAnswerFile,
@@ -128,7 +128,8 @@ class TransportMetadata(TypedDict, total=False):
     sender_label: str
 
 
-class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields, CallEngineField):
+class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields,
+                   ChildEndingFields, ProjectEndingFields, CallEngineField):
     """Outbound WS chat frame."""
 
     presence_contact: NotRequired[PresenceContact]
@@ -152,7 +153,8 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     # X3: a repair receipt whose managed task id the router mints only at promotion (typed truth, no invented id).
     task_id_pending: NotRequired[bool]
     # The confirmed work this final answer replies about (finish_task about_work): a direct turn's
-    # terminal frame addresses exactly the task this owner turn started or told, never a fresher id.
+    # terminal frame addresses exactly the task this owner turn started or told, never a fresher id. On a
+    # model_capability_notice: the work that waits on that refusal, whose card says it too.
     about_work_task_id: NotRequired[str]
     # "finalizing": early answer during synthesis, NOT terminal; task_done settles the card/turn.
     task_phase: NotRequired[str]
@@ -289,11 +291,6 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     # Closed shape owned by the cost producer; null means ledger unavailable.
     cost_presentation: NotRequired[Optional[CostPresentation]]
     cost_custody: NotRequired[Optional[CostCustody]]  # null if unreadable; beside it, cost_presentation.tracked_amount needs a priced, bounded row: empty or all-unpriced is not a measured zero
-    result: NotRequired[str]
-    result_truncated: NotRequired[bool]  # P3: WS preview was capped; fetch full via task id
-    trace_summary: NotRequired[str]
-    trace_summary_truncated: NotRequired[bool]  # P3: WS preview capped
-    error: NotRequired[str]
     artifact_status: NotRequired[str]
     artifact_bundle: NotRequired[Dict[str, Any]]
     outcome_axes: NotRequired[Dict[str, Any]]
@@ -341,10 +338,6 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     task_name: NotRequired[str]  # structured work title on Project creation/transfer entries.
     handoff_id: NotRequired[str]  # immutable origin/destination receipt identity
     terminal_time: NotRequired[Dict[str, Any]]  # host-owned occurrence, separate from publication ts
-    completion_answer: NotRequired[str]  # a Project root's model-authored final answer, mirrored into Main (DESIGN)
-    project_row_address: NotRequired[str]  # that mirror's answer row in its Project, by delivery identity (DESIGN)
-    completion_reason: NotRequired[str]  # one recorded nonclean-outcome fact beside the answer
-    completion_notice: NotRequired[Dict[str, Any]]  # terminal view incl. typed provider_incident; Main adds cause and undescribed codes
     delivery_id: NotRequired[str]  # stable logical publication identity across transport retries
     set_at: NotRequired[str]  # a `reminder` row's provenance, live frame only (its text carries the signature): when written
     scheduled_for: NotRequired[str]  # a `reminder` row: the due point it was written for
@@ -401,8 +394,8 @@ class DocumentOutbound(_MediaOutbound):
 
 
 class LinkAction(TypedDict):
-    """One validated action in a structured links frame: an HTTP(S) ``url``, or a ``place`` inside Ouroboros
-    (``skill-sign-in/<skill>/<service>``: that skill's card, where the owner signs in; ``ouroboros/link_actions.py``)."""
+    """One validated action in a structured links frame (``link_actions``): an HTTP(S) ``url``, or a ``place`` inside
+    Ouroboros: ``skill-sign-in/<skill>/<service>`` or ``mcp-server/<id>``, a skill's sign-in or a server's card."""
 
     label: str
     url: NotRequired[str]
@@ -596,10 +589,9 @@ class MessageAnnotationOutbound(TypedDict):
 
 
 class ProjectCreateRequest(TypedDict, total=False):
-    """POST /api/projects body (v6.59.0). ONE source: ``path`` (attach an existing
-    owner folder; optional ``init_git`` attach-snapshot commit — never auto-init),
-    ``git_url`` (server-side clone, typed ``auth_required`` on credential failure),
-    ``with_workspace`` (genesis) or none. ``name`` alone derives a filesystem id."""
+    """POST /api/projects body. ONE source: ``path`` (attach an existing owner folder; only ``init_git`` adds an
+    attach-snapshot commit), ``git_url`` (server-side clone, typed ``auth_required`` on credential failure),
+    ``with_workspace`` (genesis) or none. Name lookup and its legacy exception: CLIENT_CONTRACT §6."""
 
     id: str  # ``project_id`` is accepted as an alias
     name: str
@@ -620,21 +612,23 @@ class ProjectClosure(TypedDict):
 
 
 class ProjectEntry(TypedDict, total=False):
-    """A registry project row. ``provenance`` (attached|cloned|genesis|none) and ``clone_url``
-    are historical facts; operational git data is read live from ``.git``. List rows are a
-    compact projection with ``has_thread_activity``; a create/update answer is the full row
-    (``created: false``: an idempotent repeat create)."""
+    """Create/update: full row, ``created: false`` on repeat. List: compact, with ``has_thread_activity``.
+    ``provenance`` and ``clone_url`` record history; current Git facts come from ``.git``."""
 
     id: str
     name: str
+    name_is_fallback: bool  # A shortened or unnamed display. Confirming it in Rename adopts it as the title.
+    name_key: str  # Opaque long-title identity, valid only with the original fallback display; do not derive ids.
     chat_id: int
     working_dir: str
     no_folder: Dict[str, str]  # {at, by}: the recorded choice to keep no folder, until one is chosen
     pinned: bool  # absent on legacy rows means unpinned; no routing/activity effect
     cognition: ProjectCognition
     model_choice: ChatModelChoice  # the room's own model for new owner work: a new room starts with one
+    model_choice_copied: bool  # true while that is the starting model, not an owner's choice in the room
     processing_choice: Literal["", "standard", "fast", "economy", "ultrafast"]  # the room's own tier for new owner work; '' = Default
-    provenance: str
+    processing_choice_copied: bool  # true while that is Main's tier copied at creation, not a choice in the room
+    provenance: str  # attached|cloned|genesis|none
     clone_url: str
     trusted_at: str
     origin: str
@@ -655,8 +649,7 @@ class ProjectEntry(TypedDict, total=False):
 
 
 class ProjectDeleteResponse(TypedDict):
-    """POST /api/projects/{project_id}/delete — fence, quiesce, and tombstone;
-    the immutable binding, working folder, history, and memory are preserved."""
+    """POST /api/projects/{project_id}/delete: fence, quiesce, tombstone; binding, folder, history and memory stay."""
 
     ok: bool
     project_id: str
@@ -896,6 +889,8 @@ class SettingsMeta(SettingsNetworkMeta, SettingsTiming, total=False):  # `_meta`
     retained_tier: RetainedTier  # only while a retired global tier is kept: what a role's page fills on its route
     role_tiers_saved: Literal[True]  # displayed map is on disk, including {}, without a retired global tier beside it
     role_options_saved: dict[str, list[str]]  # displayed entries verified against storage; presence advertises scoped saves
+    role_models_authored: list[str]  # model setting keys chosen on disk or by launch rather than proposed; absent when unreadable
+    from_environment: list[str]  # on/off keys an operator's launch variable decides, the document read and naming none of them
     known_spend_gaps: list[str]  # display labels of groups with unknown prices (pricing.spend_coverage), e.g. model roles, Web search or Agents
     partly_counted_spend: list[Dict[str, str]]  # {name, condition}: counted only under a price condition (the same), e.g. off_peak_usd or usd
 
@@ -910,9 +905,7 @@ class SettingsSaveResponse(SettingsReceipt, total=False):  # `POST /api/settings
     next_task_changed: bool
     warnings: list[str]
     ignored_keys: Dict[str, str]
-    # True when the save landed while an agent task was already STARTED: that task keeps its start-time reviewers,
-    # subagents, context and effort; models, accounts and keys reach work that follows them at its next call.
-    agent_task_running: bool
+    agent_task_running: bool  # On save, started tasks keep reviewers, agents, context and effort; followed models/accounts/keys change next call.
     connection_references: list[Dict[str, str]]  # rows naming a connection that cannot serve them (they refuse): {setting, entry?, route, connection, reason}
 
 
@@ -1072,6 +1065,7 @@ class ProviderTestRequest(TypedDict):
     # The built-in compatible pair under test; absent = the historical resolution (its Clear blanks both addresses).
     api_key_setting: NotRequired[Literal["OPENAI_COMPATIBLE_API_KEY", "OPENAI_API_KEY"]]
     connection_edit: NotRequired[str]  # the edit revision of the saved connection the draft was drawn from
+    connections_if_unchanged: NotRequired[str]  # setup's named-list read token, instead of Settings' connection_edit
     draft_only: NotRequired[bool]  # a named Add draft, never an overlay on a saved connection
 
 
@@ -1080,7 +1074,7 @@ class ProviderTestResponse(TypedDict):
     error: NotRequired[str]
     caution: NotRequired[str]  # the request went to a server that named no program, whatever the outcome
     code: NotRequired[Literal["ollama_guard_consent", "ollama_guard_held", "ollama_guard_unavailable"]]  # a failed Test's withheld send: consent needed, an address hold, an Ollama to upgrade
-    model: NotRequired[str]  # Kimi profiles: the model ID the Test's request named, whatever the outcome; absent if none was sent or it is unsafe to show (llm_probe._model_label)
+    model: NotRequired[str]  # Kimi and Hopscotch: the ID the Test request named, pass or fail; absent before dispatch or if unsafe to show (llm_probe._model_label)
 
 
 class ExecutorRef(TypedDict, total=False):
@@ -1191,7 +1185,7 @@ class TaskDetailResponse(CompletionLineFields, ModelRoutingResultFields, total=F
     model_waits: Dict[str, Any]
     review_wait: Optional[Dict[str, Any]]  # opt-in exact live view only: task_id, chat_id, project_id, wait; never stored detail
     task_phase: Literal["finalizing"]  # A root's answer publication, or a child's exact held answer, is still owed; independent of status and Stop.
-    question_rooms: Dict[str, QuestionRoom]  # keyed by the exact owner_quiz id
+    question_rooms: Dict[str, QuestionRoom]  # keyed by the exact owner_quiz id; ``?quiz_id=`` answers task_id, owner_wait and that one question in both maps
     # "pending" means "Cancelling…"; running/scheduled stays truthful. Absent when settled or unrequested.
     cancel_state: str
     # Pending intent's recorded reason (owner text or subtree cause); absent if none (GR2-11).
@@ -1213,6 +1207,8 @@ class TaskDetailResponse(CompletionLineFields, ModelRoutingResultFields, total=F
     completion_notice: Dict[str, Any]  # same terminal view as ChatOutbound; absent without recoverable notice facts
     place_origin: Dict[str, Any]  # ChatOutbound.place_origin's shape, from the task's own admitted focus; absent elsewhere
     requested_executor_route: RequestedExecutorRoute  # a child's selection frozen at scheduling (ChatOutbound's); absent if none
+    task_attempt: int  # the attempt this result records, 0 included; always beside copied_final_delivery_id
+    copied_final_delivery_id: str  # an ended child's own final its result repeats (ChildEndingFields'), beside its task_attempt; absent = unproven
     error: str
 
 
@@ -1412,6 +1408,7 @@ class LogTailResponse(TypedDict, total=False):
 class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding/subagents/preview accepts this same draft and declarations and returns an editable actor list without saving it.
     """Setup draft and choices; subscriptionsConnected requests a live account read, and the server re-proves fresh install."""
     role_tiers_if_unchanged: str  # the bootstrap's tier token: Start refuses 409 tiers_changed_elsewhere once it moved; the role map is then sent only as a choice
+    connections_if_unchanged: str  # with OUROBOROS_CONNECTIONS: bootstrap's read token, stale draft gets 409
     subscriptionsConnected: bool
     skipSubscriptionPresets: bool
     OUROBOROS_SUBAGENTS: Dict[str, Any]

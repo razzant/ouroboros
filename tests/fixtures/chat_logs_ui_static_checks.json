@@ -8,14 +8,14 @@
   {
     "id": "test_degraded_outcomes_render_with_typed_severity",
     "path": "web/modules/log_events.js",
-    "kind": "contains",
-    "value": "const presentation = taskPresentation(terminal || outcome === 'error' ? outcome : 'working',"
+    "kind": "regex",
+    "value": "const failed = FELL_SHORT\\.includes\\(outcome\\) \\|\\| outcome === ARTIFACT_FAILURE_CAUSE;[^\\n]*\\n\\s*const presentation = taskPresentation\\(terminal \\|\\| failed \\? taskTerminalPhase\\(evt\\) : 'working',"
   },
   {
     "id": "test_degraded_outcomes_render_with_typed_severity",
     "path": "web/modules/log_events.js",
     "kind": "contains",
-    "value": "((lifecycle === 'failed' && !deliveredAnswerCause(record) || execution === 'failed') && !unanswered)\n        || (execution === 'infra_failed' && !deliveredAnswerCause(record))"
+    "value": "const delivered = Boolean(deliveredAnswerCause(record));  // only the lifecycle and infrastructure legs yield to it\n    if (execution === 'failed' || (!delivered && (lifecycle === 'failed' || execution === 'infra_failed'))) {\n        return ending ? 'cancelled' : 'cut';"
   },
   {
     "id": "test_degraded_outcomes_render_with_typed_severity",
@@ -531,7 +531,7 @@
     "id": "test_chat_history_replays_failed_task_summaries",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "else appendTaskSummaryToLiveCard(msg, { suppressDomInsert: true });"
+    "value": "else appendTaskSummaryToLiveCard(msg);"
   },
   {
     "id": "test_chat_history_replays_task_summaries_into_live_cards",
@@ -975,7 +975,7 @@
     "id": "test_history_replay_preserves_failed_task_summary_phase",
     "path": "web/modules/log_events.js",
     "kind": "contains",
-    "value": "terminal || outcome === 'error' ? outcome : 'working'"
+    "value": "terminal || failed ? taskTerminalPhase(evt) : 'working'"
   },
   {
     "id": "test_chat_messages_rows_keep_height_no_flex_shrink",
@@ -1125,11 +1125,11 @@
     "id": "test_inflight_queue_eviction_retires_pending",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "markPendingDropped(cid);"
+    "value": "ownerSends.dropped(cid);"
   },
   {
     "id": "test_inflight_queue_eviction_retires_pending",
-    "path": "web/modules/chat.js",
+    "path": "web/modules/chat_send_receipts.js",
     "kind": "contains",
     "value": "Not delivered — send again"
   },

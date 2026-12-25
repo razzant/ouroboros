@@ -17,10 +17,14 @@ may load an env file; Ouroboros does not. A direct server uses its checkout (Res
 refuses before the stop if dependencies or the import fail) and
 `<APP_ROOT>/data`; while DATA_DIR is unset and `~/Ouroboros/data` holds memory (or cannot
 be examined), it exits 2 naming both choices: that data with the old
-`<APP_ROOT>/data/settings.json`, or `<APP_ROOT>/data` (ARCHITECTURE §7).
+`<APP_ROOT>/data/settings.json`, or `<APP_ROOT>/data` (ARCHITECTURE §7.1).
 
 `OUROBOROS_SERVER_PORT` defaults to 8765; fallback skips Host Service/local-model
-ports. Source CLI, desktop CLI, Settings, extensions and launcher use the published
+ports. An `OUROBOROS_SERVER_HOST` that does not open here moves to no other port or
+address: the log says the system's answer at once, the server retries for about ten
+seconds only while the address may still come up (a boot before the network), then
+exits 2 naming where the value is written.
+Source CLI, desktop CLI, Settings, extensions and launcher use the published
 port of the roots they resolve. Desktop `run --start` accepts a running server only when
 that data root's service binding names it (`--url` names one outright); otherwise it opens
 the app, on macOS through `open -n --env` with its resolved paths, including defaults. Keep containers'
@@ -308,7 +312,10 @@ data stay; packages that lived only in the old venv do not.
 a missing password only warns and the gate then admits every request, so a
 published port without it exposes the whole owner surface. The recipes publish on
 `127.0.0.1`; set the password before publishing further, or keep the port
-unpublished. Packaging adds no stronger boundary of its own. To publish on another
+unpublished. Packaging adds no stronger boundary of its own. After a start that cannot
+read `settings.json` nobody signs in from the network, with a password saved there or
+without one, until the file is repaired or the server is started with
+`OUROBOROS_NETWORK_PASSWORD`; the sign-in page says so. To publish on another
 address, pass a password of your own and replace `192.168.1.20` with the server's own
 address: the shell refuses this command while the variable is unset or empty, and
 without `--service-ports` only its own `-p` applies. Like every one-off below, it
@@ -817,10 +824,18 @@ service on a trusted Linux host and the work in containers of its own:
   Replacing the installed folder refreshes this copy even at the same hash. Dependencies are built there
   (Python packages with the image's own `python3`
   and pip, which Ouroboros does not update). Without it, these are refused; nothing falls back to the service.
-- `dedicated_containers` belong to this installation alone. Panic sends one `docker kill` to the
-  identities this server measured at its start (at Panic itself, when it had none) and never waits
-  for it: what Docker answers before the exit is logged, anything else stays unconfirmed. Nothing
-  restarts them, so give them no restart policy that would.
+- `dedicated_containers` belong to this installation alone, and their names are what makes them so.
+  Panic sends each of those names its own `docker kill`, so a container started late or recreated
+  during the work stops too. It waits for no answer: what Docker says before the exit is logged, and
+  an attempt it had no time to answer stands there as unfinished. Where the whole service ends with
+  its main process (systemd's default, a server in a container of its own), Docker has only the
+  moment before that exit to take the request. Never give such a name to a container of anyone
+  else's, nor a name made of fewer than twelve of the characters 0-9 and a-f (`db`): Docker also reads
+  it as the start of an id, so Panic has to look it up first and may come too late. An id works here
+  too, whole or in the twelve characters Docker prints, a shorter piece of one does not. Nothing restarts
+  these containers, so give them no restart policy that would. The work container itself may be shared
+  with others: leave it out of the list then. Panic does not stop it, a command Ouroboros was running
+  in it may go on, and both the start and Panic's line in the server's log name it.
 - `extensions.trusted` (only with `execution`, up to 64) lists the extensions whose code the service
   runs, each by `name`, `path` and `content_hash` as a required one; every required package is one
   of them, and none lies in or holds a folder the work domain writes (a mapping,
@@ -854,7 +869,7 @@ directories only. If the executor reports Git missing, a plain folder without Gi
 Preflight reads project manifests in this same domain. Commands and services keep the mapped
 working directory; if the selected folder is missing or has become a link, launch refuses it.
 
-A path belongs to the work by its spelling inside a mapping, whatever a link there resolves to now.
+A path belongs to the work from its first mapped prefix, even inside a service link's target.
 Every effect on it runs in the work container under the executor's custody (`work_domain`): file
 writes, renames and removals, and every Git command the tools run over a work tree, including private
 copies, capture, apply, `restore`, `revert` and network Git, so the repository's hooks, filters,
@@ -892,8 +907,11 @@ deployment connects a destination of its own.
   processes. An unexpected failure — a task
   exception, a worker crash, an unhandled gateway request (HTTP 500), an
   uncaught thread exception — is a stdlib `logging` record with its traceback,
-  so a handler attached in that process receives it. Message text passes the
-  secret-redacting filter; tracebacks and structured extras do not.
+  so a handler attached in that process receives it. Message,
+  traceback and stack pass the secret-redacting filter as a handler formats them,
+  and so do the error and traceback of the crash rows in the JSON logs. Structured
+  extras do not, nor does the live exception (`record.exc_info`) for a handler that
+  reads it itself, as error trackers do.
 - File collectors (OpenTelemetry Collector, Vector, Fluent Bit) can ship durable
   JSONL under `logs/` and task drives without changing Ouroboros (`docs/PERSISTENCE.md`).
   The record passport, `ouroboros/contracts/record_contract.py`, defines guaranteed

@@ -9,6 +9,10 @@ scripted, so the ledger proves which physical attempts existed and under which i
 from __future__ import annotations
 
 import json
+import re
+import time
+from contextlib import nullcontext
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -20,13 +24,15 @@ from ouroboros import owner_mailbox
 from ouroboros import usage_accounting as ua
 from ouroboros.loop import run_llm_loop
 from ouroboros.loop_model_call import _route_candidates
+from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
 from ouroboros.primary_route_observation import route_facts_text
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.tools.control_runtime import _switch_model
 from ouroboros.tools.registry import ToolRegistry
 from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
-from tests.test_llm_claudexor import ROUTE, result
-from tests.test_llm_claudexor import setup as gateway_fixture
+from tests._native_model_testing import CLAUDE, ROUTE, _ends_unoffered, result
+from tests._native_model_testing import claude as claude  # noqa: F401 - fixture
+from tests._native_model_testing import setup as gateway_fixture
 from tests.test_transport_death_retry import _events, _ledger
 from tests._usage_store_testing import dispatched_attempts
 from tests._shared import saved_settings
@@ -52,6 +58,7 @@ class _RouteLLM:
     def __init__(self, root, **scripts):
         self.root, self.sent = root, []
         self.scripts = {model: list(steps) for model, steps in scripts.items()}
+        self.connection_revisions, self.sent_revisions = {}, []
 
     def default_model(self):
         return PRIMARY
@@ -59,10 +66,14 @@ class _RouteLLM:
     def chat(self, **kwargs):
         model = kwargs["model"]
         self.sent.append((model, [dict(row) for row in kwargs["messages"]]))
+        revision = self.connection_revisions.get(model, "")
+        self.sent_revisions.append(revision)
         steps = self.scripts.get(model) or []
         step = steps.pop(0) if steps else None
 
         def send():
+            if isinstance(step, tuple):
+                return step
             if step is not None:
                 error = step()
                 if isinstance(error, httpx.HTTPError):
@@ -72,8 +83,12 @@ class _RouteLLM:
 
         request = ua.AttemptRequest(model=model, provider=getattr(self, "providers", {}).get(model, "openrouter"),
                                     reservation_usd=1.0, drive_root=self.root,
+                                    connection_revision=revision,
                                     task_id="t-1a", root_task_id="t-1a", source="test.unknown_fallback_first")
-        ua.execute_physical_attempt(request, send, extractor=lambda _resp: ({"prompt_tokens": 1, "completion_tokens": 1}, 0.01, True))
+        reply = ua.execute_physical_attempt(
+            request, send, extractor=lambda _resp: ({"prompt_tokens": 1, "completion_tokens": 1}, 0.01, True))
+        if isinstance(reply, tuple):
+            return reply
         return {"role": "assistant", "content": f"answer from {model}"}, {"prompt_tokens": 1, "completion_tokens": 1}
 
 
@@ -106,13 +121,34 @@ def _observe(monkeypatch, fact):
     return probes, sleeps
 
 
-def _run(tmp_path, llm, *, direct=False, notes=None, event_queue=None, task_type=""):
+def _run(tmp_path, llm, *, direct=False, notes=None, event_queue=None, task_type="", deadline_at=None,
+         exact=False, timed_control=False, prior=()):
+    from ouroboros.model_wait import task_model_wait_scope
+
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     registry._ctx.is_direct_chat = direct
+    scope = nullcontext()
+    if exact:
+        registry._ctx.exact_model_route = True
+        registry._ctx._configured_subagent_route_kind = "api_model"
+        registry._ctx.task_model_override = llm.default_model()
+    if exact or timed_control:
+        from tests._budget_pause_exact_helpers import _running_row
+
+        _running_row(tmp_path, "t-1a")  # the bound waiter checks the task's real Pause authority
+        _running_row(llm.root, "t-1a")
+        task = {"id": "t-1a", "type": "task", **({"parent_task_id": "parent"} if exact else {})}
+        scope = task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=event_queue,
+                                      worker_slot_held=False, owner_control=lambda: "")
+    if deadline_at is not None:
+        registry._ctx.task_metadata = {"deadline_at": deadline_at}
     notes = [] if notes is None else notes
-    with ua.usage_scope(ua.UsageScope(drive_root=llm.root, task_id="t-1a", root_task_id="t-1a", global_limit_usd=100)):
+    with ua.usage_scope(ua.UsageScope(drive_root=llm.root, task_id="t-1a", root_task_id="t-1a", global_limit_usd=100)), scope as waiter:
+        if waiter is not None:
+            waiter.tool_context = registry._ctx
+            registry._ctx.model_wait_context = waiter
         text, usage, trace = run_llm_loop(
-            messages=[{"role": "user", "content": "go"}], tools=registry, llm=llm, drive_logs=tmp_path,
+            messages=[*prior, {"role": "user", "content": "go"}], tools=registry, llm=llm, drive_logs=tmp_path,
             emit_progress=lambda text, *, incident=None, **_kw: notes.append(text), incoming_messages=__import__("queue").Queue(),
             task_id="t-1a", drive_root=tmp_path, event_queue=event_queue, task_type=task_type)
     return text, usage, trace, registry
@@ -164,11 +200,11 @@ def test_a_lost_answer_asks_the_acting_primary_once_before_the_configured_route(
         ("entered", ""), ("waiting", ""), *{
             "answers": [grant],
             "is_lost_again": [grant, ("continued", "continuation_outcome_unknown"), spare_answered],
-            "fails_otherwise": [grant],
+            "fails_otherwise": [grant, spare_answered],  # the original wait now spans the entire walk
             "is_not_observed": [("continued", "upstream_not_observed"), spare_answered]}[then]]
     # Only an observed upstream is announced as restored: the spare's answer says nothing about the primary.
-    assert sum("Connection restored" in note for note in notes) == (then != "is_not_observed")
-    assert not any("connection restored after" in note for note in notes)
+    assert sum("endpoint reachable" in note.lower() for note in notes) == (then != "is_not_observed")
+    assert not any("connection restored after" in note.lower() for note in notes)
 
 
 def test_repeated_unknowns_move_on_through_the_configured_routes(data_root, tmp_path, monkeypatch):
@@ -191,7 +227,7 @@ def test_recovery_continues_during_an_existing_primary_outage(data_root, tmp_pat
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
     probes, sleeps, facts = [], [], iter([{}, REACHED if second_observation == "reached" else {}])
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
-                        lambda *_a, **kw: probes.append(kw) or next(facts))
+                        lambda _llm, model, **kw: probes.append((model, kw["expected_route"])) or next(facts))
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep",
                         lambda seconds, _wake: sleeps.append(seconds) or False)
     llm = _RouteLLM(data_root, **{PRIMARY: [_death], "fb/one": [_death]})
@@ -200,7 +236,8 @@ def test_recovery_continues_during_an_existing_primary_outage(data_root, tmp_pat
     assert text == f"answer from {answered}"
     assert [model for model, _ in llm.sent] == [PRIMARY, "fb/one", answered]
     assert len(probes) == len(sleeps) == 2  # the primary's own step, then the same episode paces recovery
-    assert [probe["expected_route"] for probe in probes] == [{}, {}]  # the primary's own lost attempt, never the fallback's
+    assert [model for model, _route in probes] == [PRIMARY, PRIMARY]
+    assert not any(route for _model, route in probes)  # never apply the fallback's binding to the primary's probe
     assert usage["transport_recovery"]["old_outcome"] == "unknown"
     rows = _ledger(data_root)
     assert [row["state"] for row in rows].count("unresolved") == 2
@@ -241,6 +278,767 @@ def test_a_ceiling_routes_tool_fit_stays_only_where_its_notice_stays(data_root, 
         assert text == "answer from fb/two" and rest == [("fb/two", whole, False)] and not left_out
 
 
+def _http_refusal(status, *, code=None, retry_after=None):
+    error = RuntimeError("provider refusal")
+    error.status_code = status
+    response_kwargs = {}
+    if code is not None:
+        error.body = {"error": {"code": code, "message": "fixture refusal"}}
+        response_kwargs["json"] = error.body
+    error.response = httpx.Response(
+        status, headers={} if retry_after is None else {"Retry-After": str(retry_after)},
+        request=httpx.Request("POST", "https://fixture.invalid/v1/chat/completions"),
+        **response_kwargs,
+    )
+    return error
+
+
+def _redial_clock(monkeypatch, llm, *, during_sleep=None):
+    """Advance only the wait clocks; witness when the provider is actually asked."""
+    from ouroboros import failure_classification, loop_llm_call
+
+    elapsed, epoch = 0.0, float(int(time.time()))
+    sent_at, waits = [], []
+    clock = SimpleNamespace(monotonic=lambda: elapsed, time=lambda: epoch + elapsed)
+    monkeypatch.setattr(loop_transport, "time", clock)
+    monkeypatch.setattr(failure_classification, "time", clock)
+    monkeypatch.setattr(loop_llm_call, "time", clock)
+
+    def sleep(seconds, wake):
+        nonlocal elapsed
+        waits.append(seconds)
+        assert len(waits) <= 40, (waits, sent_at)
+        if during_sleep is not None and (early := during_sleep(elapsed, seconds)) is not None:
+            elapsed += early
+            if wake():
+                return True
+            seconds -= early
+        elapsed += seconds
+        return False
+
+    chat = llm.chat
+
+    def timed_chat(**kw):
+        sent_at.append(elapsed)
+        return chat(**kw)
+
+    clock.sleep = lambda seconds: sleep(seconds, lambda: False)
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", sleep)
+    monkeypatch.setattr(llm, "chat", timed_chat)
+    return sent_at, waits
+
+
+def _dispatch_deadline(monkeypatch, seconds):
+    from ouroboros import deadline_utils
+    from ouroboros.config import get_finalization_grace_sec
+
+    clock = loop_transport.time
+    monkeypatch.setattr(deadline_utils, "time", clock)
+    monkeypatch.setattr(deadline_utils, "utc_now", lambda: datetime.fromtimestamp(clock.time(), timezone.utc))
+    return datetime.fromtimestamp(clock.time() + get_finalization_grace_sec() + seconds, timezone.utc).isoformat()
+
+
+def _write_mail(root, kind, text):
+    """One arrival for the running work, as its own writer leaves it in the mailbox; returns the words the model reads."""
+    if kind == "hurry":
+        from ouroboros.owner_hurry import HURRY_WORDS
+
+        assert owner_mailbox.write_owner_message(root, "owner_hurry", "t-1a", msg_id="hurry-attempt:1:press",
+                                                 kind=owner_mailbox.KIND_HURRY)
+        return HURRY_WORDS
+    if kind == "owner":
+        assert owner_mailbox.write_owner_message(root, text, "t-1a", msg_id="owner-words")
+    elif kind == "peer":
+        assert owner_mailbox.write_task_message(root, text, "t-1a", source_task_id="peer-1", provenance="peer_task",
+                                                msg_id="peer-note")
+    else:  # a place's event: one that wakes this work, or context for its next request
+        assert owner_mailbox.write_task_message(
+            root, text, "t-1a", source_task_id=f"arrival-{kind}", provenance="place_event", msg_id=f"place-event:{kind}",
+            place_arrival={"source_event_id": kind, "message": {}, "wake": {"waking_place": True, "context_place": False}[kind]})
+    return text
+
+
+def test_free_probe_misses_keep_the_episode_backoff_after_a_lost_answer(data_root, tmp_path, monkeypatch):
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="")
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death]})
+    sent_at, _waits = _redial_clock(monkeypatch, llm)
+    probes, notices = [], []
+
+    def observe(*_a, **_kw):
+        probes.append(loop_transport.time.monotonic())
+        return REACHED if len(probes) == 6 else {}
+
+    class TimedNotes(list):
+        def append(self, text):
+            super().append(text)
+            notices.append((loop_transport.time.monotonic(), text))
+
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", observe)
+    text, usage, _, _ = _run(tmp_path, llm, notes=TimedNotes())
+    assert probes == [4, 12, 28, 60, 120, 180]
+    assert sent_at == [0, 180] and text == f"answer from {PRIMARY}" and not usage.get("reason_code")
+    lost, accepted = _ledger(data_root)
+    assert lost["state"] == "unresolved" and lost.get("cost_usd") is None and not lost.get("cost_final")
+    assert accepted["state"] == "settled"
+    progress = [(at, note) for at, note in notices if "lost answer" in note]
+    assert progress and all("1 lost answer" in note and "unknown" in note.lower() for _, note in progress)
+    for at, note in progress:
+        assert sum(text == note and at <= later < at + 30 for later, text in progress) == 1
+
+
+def test_one_fallback_walk_can_add_two_distinct_lost_answers(data_root, tmp_path, monkeypatch):
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="fb/one,fb/two,fb/refuses")
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death], "fb/one": [_death], "fb/two": [_death],
+                                  "fb/refuses": [lambda: _http_refusal(400)]})
+    facts = iter([{}, REACHED])
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: next(facts))
+    sent_at, _waits = _redial_clock(monkeypatch, llm)
+    notes = []
+    text, usage, _, _ = _run(tmp_path, llm, notes=notes)
+    assert [model for model, _ in llm.sent] == [PRIMARY, "fb/one", "fb/two", "fb/refuses", PRIMARY]
+    assert sent_at == [0, 4, 4, 4, 20] and text == f"answer from {PRIMARY}" and not usage.get("reason_code")
+    losses = [row for row in _events(tmp_path, "llm_api_error") if row["error_kind"] == "provider_outcome_unknown"]
+    rows = _ledger(data_root)
+    assert len(rows) == 5 and [row["physical_attempt_id"] for row in losses] == [r["attempt_id"] for r in rows[:3]]
+    assert len({row["round_id"] for row in losses}) == 1
+    assert re.findall(r"\b(\d+) lost answers?\b", "\n".join(notes))[-1] == "3"
+
+
+@pytest.mark.parametrize("status,kind,next_route", [
+    (400, "bad_request", "primary"),
+    (403, "content_filter", "primary"),
+    (401, "auth_error", "primary"),
+    (503, "provider_transient", "spare-overload-clears"),
+    (400, "bad_request", "same-spare-after-new-loss"),
+    (400, "bad_request", "new-spare"),
+    (401, "auth_error", "repaired-connection"),
+])
+def test_missed_probes_dont_repeat_a_refused_spare_for_the_same_loss(data_root, tmp_path, monkeypatch, status, kind, next_route):
+    """Misses keep waiting instead of buying the same rejected fallback or giving up.
+
+    A transient failure, a new loss or a changed binding leaves a useful next attempt.
+    """
+    from ouroboros import route_health
+
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    monkeypatch.setenv("OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL", "1")
+    probes = []
+    revision = f"api:openrouter#{'1' * 32}"
+
+    def observe(*_a, **_kw):
+        probes.append(len(sent_at))
+        if len(probes) == 3 and next_route == "new-spare":
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one,fb/two")
+        if len(probes) == 3 and next_route == "repaired-connection":
+            llm.connection_revisions["fb/one"] = f"api:openrouter#{'2' * 32}"
+        return REACHED if len(probes) >= 3 and next_route in {"primary", "same-spare-after-new-loss"} else {}
+
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", observe)
+    lost_on_primary = [_death, _death] if next_route == "same-spare-after-new-loss" else [_death]
+    llm = _RouteLLM(data_root, **{PRIMARY: lost_on_primary, "fb/one": [
+        lambda: _http_refusal(status, code="content_filter" if status == 403 else None)]})
+    if next_route == "repaired-connection":
+        llm.connection_revisions["fb/one"] = revision
+        monkeypatch.setattr(route_health, "live_connection_revision_key",
+                            lambda model, **_kw: llm.connection_revisions.get(model, ""))
+    sent_at, _waits = _redial_clock(monkeypatch, llm)
+    text, usage, trace, _ = _run(tmp_path, llm)
+    expected = {
+        "primary": [PRIMARY, "fb/one", PRIMARY],
+        "same-spare-after-new-loss": [PRIMARY, "fb/one", PRIMARY, "fb/one"],
+        "new-spare": [PRIMARY, "fb/one", "fb/two"],
+        "spare-overload-clears": [PRIMARY, "fb/one", "fb/one"],
+        "repaired-connection": [PRIMARY, "fb/one", "fb/one"],
+    }[next_route]
+    assert [model for model, _ in llm.sent] == expected
+    assert probes[:2] == [1, 2] and sent_at[2] > sent_at[1]
+    if next_route != "spare-overload-clears":
+        assert probes == [1, 2, 2]
+    assert ("fb/one", kind) in _api_errors(tmp_path)
+    assert text == f"answer from {expected[-1]}" and not usage.get("reason_code")
+    assert "forced_finalization" not in trace
+    rows = _ledger(data_root)
+    assert len({row["attempt_id"] for row in rows}) == len(rows) == len(expected)
+    assert rows[0]["state"] == "unresolved" and rows[0].get("cost_usd") is None and not rows[0].get("cost_final")
+    assert rows[-1]["state"] == "settled" and rows[-1]["cost_usd"] == 0.01 and rows[-1]["cost_final"] is True
+    if next_route == "repaired-connection":
+        assert next(r for r in usage["llm_call_refs"] if r.get("status_code") == 401)["connection_revision"] == revision
+
+
+def test_unsent_redials_with_sent_fallbacks_keep_the_original_unknown(data_root, tmp_path, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
+
+    def unsent():
+        return httpx.ConnectError("connection refused")
+
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death, unsent, unsent], "fb/one": [lambda: _http_refusal(400)]})
+    _redial_clock(monkeypatch, llm)
+    notes = []
+    text, usage, trace, _ = _run(tmp_path, llm, notes=notes)
+    assert [model for model, _ in llm.sent] == [PRIMARY, PRIMARY, "fb/one", PRIMARY, PRIMARY]
+    assert text == f"answer from {PRIMARY}" and "forced_finalization" not in trace
+    rows = _ledger(data_root)
+    assert rows[0]["state"] == "unresolved" and rows[0].get("cost_usd") is None and not rows[0].get("cost_final")
+    assert [row["state"] for row in rows[1::2]] == ["released", "released"]
+    assert rows[-1]["state"] == "settled" and rows[-1]["cost_usd"] == 0.01 and rows[-1]["cost_final"] is True
+    notices = _notices(llm.sent[-1][1])
+    assert any(rows[0]["attempt_id"] in line for line in notices)
+    assert not any("2 lost answers" in line for line in notes)
+    assert any("1 lost answer" in line and "unknown" in line.lower() for line in notes)
+
+
+def _assert_direct_stop(text, usage, trace, registry, *, lost):
+    assert trace["forced_finalization"]["source"] == "owner_stopped_direct_turn"
+    assert (usage["execution_status"], usage["reason_code"]) == ("failed", REASON_OWNER_REQUESTED_FINALIZATION)
+    assert registry._ctx._skip_post_task_synthesis is True
+    stop_line, *details = text.lower().splitlines()
+    assert "stopped this chat turn" in stop_line and "lost answer" not in stop_line
+    lost_phrase = f"{lost} lost {'answer' if lost == 1 else 'answers'}"
+    assert any(lost_phrase in line and "cost" in line and "unknown" in line for line in details)
+
+
+@pytest.mark.parametrize("stop", [True, False], ids=["stop-keeps-loss", "retry-only-spare"])
+def test_new_transport_episode_does_not_forget_a_lost_answer(data_root, tmp_path, monkeypatch, stop):
+    """A refused A stays held while 503 and then a released B leave B eligible for a later walk."""
+    from ouroboros import loop_llm_call
+
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    monkeypatch.setenv("OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL", "2")
+    monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *a, **kw: True)
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
+
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death, lambda: _http_refusal(400)],
+                                  "fb/one": [lambda: _http_refusal(503), lambda: httpx.ConnectError("connection refused")]})
+
+    def stop_later_wait(_now, _seconds):
+        if stop and len(llm.sent) == 4:
+            assert owner_mailbox.write_owner_message(tmp_path, REASON_OWNER_STOPPED_DIRECT_TURN, "t-1a",
+                                                      msg_id="stop-later-wait", kind=owner_mailbox.KIND_FINALIZE_NOW)
+            return 0.0
+        return None
+
+    sent_at, _ = _redial_clock(monkeypatch, llm, during_sleep=stop_later_wait)
+    text, usage, trace, registry = _run(tmp_path, llm, direct=True)
+    assert [model for model, _ in llm.sent] == [PRIMARY, PRIMARY, "fb/one", "fb/one"] + ([] if stop else ["fb/one"])
+    assert [row.get("failure_code") for row in usage["llm_call_refs"][:4]] == [
+        "provider_outcome_unknown", "bad_request", "provider_transient", "transport_unavailable"]
+    rows = _ledger(data_root)
+    assert len(rows) == len(sent_at) and rows[0]["state"] == "unresolved" and rows[3]["state"] == "released"
+    if stop:
+        _assert_direct_stop(text, usage, trace, registry, lost=1)
+        assert usage["_pending_transport_outcome"]["physical_attempt_id"] == rows[0]["attempt_id"]
+    else:
+        assert sent_at[-1] > sent_at[3] and rows[-1]["state"] == "settled"
+        assert text == "answer from fb/one" and not usage.get("reason_code") and "forced_finalization" not in trace
+
+
+@pytest.mark.parametrize("lost_on", ["primary", "fallback"])
+def test_retry_after_survives_a_loss_and_mail_during_the_wait(data_root, tmp_path, monkeypatch, lost_on):
+    """No arrival shortens the server's own minimum: neither a peer's note nor what ends a lost answer's own pause."""
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
+    busy = _http_refusal(503)
+    busy.retry_after_sec = 120
+    initial_loss = lost_on == "primary"
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death] * initial_loss + [lambda: busy],
+                                  "fb/one": [lambda: _http_refusal(400)] if initial_loss else [_death]})
+    kinds = ("peer", "owner", "waking_place", "hurry")
+    mail, arrivals = [], []
+
+    def during_sleep(now, seconds):
+        if len(arrivals) == len(kinds) or len(llm.sent) < 2 + initial_loss:
+            return None
+        arrives_at = sent_at[int(initial_loss)] + 5 * (len(arrivals) + 1)
+        if now + seconds < arrives_at:
+            return None
+        kind = kinds[len(arrivals)]
+        mail.append(_write_mail(tmp_path, kind, f"Keep the saved notes in your report ({kind})."))
+        arrivals.append(arrives_at)
+        return max(0.0, arrives_at - now)
+
+    sent_at, _waits = _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
+    text, usage, _, _ = _run(tmp_path, llm)
+    assert [model for model, _ in llm.sent] == [PRIMARY] * (1 + initial_loss) + ["fb/one", PRIMARY]
+    assert text == f"answer from {PRIMARY}" and not usage.get("reason_code")
+    busy_at = sent_at[int(initial_loss)]
+    assert arrivals == [busy_at + 5 * n for n in (1, 2, 3, 4)] and sent_at[-1] >= busy_at + 120
+    assert all(letter in json.dumps(llm.sent[-1][1]) for letter in mail)
+    errors = _api_errors(tmp_path)
+    lost, = (row for row in errors if row[1] == "provider_outcome_unknown")
+    assert lost[0] == (PRIMARY if initial_loss else "fb/one")
+    assert (PRIMARY, "provider_transient") in errors
+    rows = _ledger(data_root)
+    assert len(rows) == len(sent_at) and rows[-1]["state"] == "settled"
+
+
+@pytest.mark.parametrize("status", [503, 429], ids=["overload", "rate-limit"])
+def test_retry_after_without_a_loss_still_waits_then_answers(data_root, tmp_path, monkeypatch, status):
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="")
+    llm = _RouteLLM(data_root, **{PRIMARY: [lambda: _http_refusal(status, retry_after=120)]})
+    sent_at, _waits = _redial_clock(monkeypatch, llm)
+    text, usage, _, _ = _run(tmp_path, llm)
+    assert [model for model, _ in llm.sent] == [PRIMARY, PRIMARY] and sent_at == pytest.approx([0, 120])
+    assert len(_ledger(data_root)) == 2 and text == f"answer from {PRIMARY}" and "transport_recovery" not in usage
+
+
+@pytest.mark.parametrize("move_at", [4, 79], ids=["request-in-flight", "45-seconds-of-retry-after-left"])
+def test_retry_after_from_a_displaced_connection_cannot_hold_the_new_revision(data_root, tmp_path, monkeypatch, move_at):
+    from ouroboros import route_health
+
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="")
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
+    old, new = (f"api:openrouter#{digit * 32}" for digit in "12")
+
+    def refuse_after_revision_changed():
+        # The attempt took its binding before this callback: the change happens while it is in flight.
+        if move_at == 4:
+            llm.connection_revisions[PRIMARY] = new
+        return _http_refusal(503, retry_after=120)
+
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death, refuse_after_revision_changed]})
+    llm.connection_revisions[PRIMARY] = old
+    monkeypatch.setattr(route_health, "live_connection_revision_key",
+                        lambda model, **_kw: llm.connection_revisions.get(model, ""))
+
+    def during_sleep(now, seconds):
+        if move_at == 79 and llm.connection_revisions[PRIMARY] == old and now <= move_at <= now + seconds:
+            llm.connection_revisions[PRIMARY] = new
+            return move_at - now
+        return None
+
+    sent_at, _ = _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
+    notes = []
+    text, usage, _, _ = _run(tmp_path, llm, notes=notes)
+    assert sent_at[:2] == [0, 4] and len(sent_at) == len(_ledger(data_root)) == 3
+    if move_at == 79:
+        assert sent_at[-1] == 79
+    else:
+        assert 12 <= sent_at[-1] < 124
+    loss, busy, _ = usage["llm_call_refs"]
+    assert (loss["failure_code"], busy["status_code"]) == ("provider_outcome_unknown", 503)
+    assert llm.sent_revisions == [old, old, new] and busy["connection_revision"] == old
+    assert text == f"answer from {PRIMARY}" and any("1 lost answer" in line for line in notes)
+
+
+@pytest.mark.parametrize("route,main_moves", [
+    (f"openrouter::{PRIMARY}", False), (f"openrouter::{PRIMARY}", True), (f"openrouter@other::{PRIMARY}", False),
+], ids=["spare-spelled-in-full", "main-respelled-mid-wait", "another-connection-goes-at-once"])
+def test_retry_after_holds_one_destination_under_both_its_spellings(data_root, tmp_path, monkeypatch, route, main_moves):
+    """``vendor/m`` and ``openrouter::vendor/m`` are one destination: neither the walk nor a moved Main asks it early."""
+    from ouroboros.model_slots import _main_model
+
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL=PRIMARY, USE_LOCAL_MAIN=False,
+                   OUROBOROS_MODEL_FALLBACKS="" if main_moves else route)
+    probes, moved = [], []
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
+                        lambda _llm, model, **_kw: probes.append((loop_transport.time.monotonic(), model)) or REACHED)
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death, lambda: _http_refusal(503, retry_after=40)]})
+    monkeypatch.setattr(llm, "default_model", _main_model)
+
+    def during_sleep(now, seconds):
+        if main_moves and not moved and now <= 14 <= now + seconds:
+            saved_settings(monkeypatch, data_root, OUROBOROS_MODEL=route)
+            moved.append(14)
+            return 14 - now
+        return None
+
+    sent_at, _ = _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
+    text, _, _, _ = _run(tmp_path, llm, task_type="task", timed_control=True)
+    other = "@" in route
+    last = route if main_moves or other else PRIMARY
+    assert [model for model, _ in llm.sent] == [PRIMARY, PRIMARY, last]
+    assert sent_at == pytest.approx([0, 4, 4 if other else 44]) and moved == [14] * main_moves
+    assert probes == [(4, PRIMARY)] and len(_ledger(data_root)) == 3 and text == f"answer from {last}"
+
+
+@pytest.mark.parametrize("after_loss", [False, True], ids=["bounded-inline", "no-new-episode-after-loss"])
+def test_short_retry_after_respects_the_exact_child_rail(data_root, tmp_path, monkeypatch, after_loss):
+    """A short delay stays in the child's bounded burst. Spending it opens no wait and buys no recap."""
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="")
+    monkeypatch.setenv("OUROBOROS_TRANSIENT_RETRY_MAX", "3")
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
+
+    def busy():
+        return _http_refusal(503, retry_after=20)
+
+    # Exhaust the burst. The next send, whether retry or recap, would succeed.
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death] * after_loss + [busy] * 3})
+    sent_at, _waits = _redial_clock(monkeypatch, llm)
+    text, usage, trace, _ = _run(tmp_path, llm, exact=True)
+    assert sent_at == ([0, 4, 24, 44] if after_loss else [0, 20, 40])
+    assert len(_ledger(data_root)) == len(sent_at) and text != f"answer from {PRIMARY}"
+    assert [row.get("status_code") for row in usage["llm_call_refs"][-3:]] == [503] * 3
+    # Identical send times alone cannot distinguish an inline burst from restarts of the wait.
+    errors = [(row["error_kind"], row["attempt"]) for row in _events(tmp_path, "llm_api_error")]
+    assert errors == [("provider_outcome_unknown", 1)] * after_loss + [("provider_transient", n) for n in (1, 2, 3)]
+    assert [row["phase"] for row in _events(tmp_path, "network_wait")] == [
+        "entered", "waiting", "recovered", "ended"] * after_loss
+    assert trace["forced_finalization"]["source"] == "retry_wall_exhausted_no_repay"
+
+
+@pytest.mark.parametrize("after_loss", [False, True], ids=["ordinary-inline", "after-eof"])
+def test_owner_mail_does_not_bypass_a_short_retry_after_inside_the_primary_call(data_root, tmp_path, monkeypatch, after_loss):
+    """The short delay survives rebuilding the request, including in an eligible wait after a loss."""
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="")
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death] * after_loss + [lambda: _http_refusal(503, retry_after=20)]})
+    written = []
+    letter = "Add the result to the report."
+
+    def during_sleep(now, seconds):
+        if not written and len(sent_at) == 1 + after_loss:
+            arrives_at = sent_at[-1] + 2
+            if now + seconds < arrives_at:
+                return None
+            assert owner_mailbox.write_owner_message(tmp_path, letter, "t-1a", msg_id="short-wait-mail")
+            written.append(True)
+            return max(0.0, arrives_at - now)
+        return None
+
+    sent_at, _waits = _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
+    text, usage, _, registry = _run(tmp_path, llm, direct=True)
+    assert not registry._ctx._in_slot_waits, "the wait is over: what the reply starts next is work, not waiting"
+    assert written == [True] and len(sent_at) == len(_ledger(data_root)) == 2 + after_loss
+    assert sent_at[-1] - sent_at[-2] >= 20 and letter in json.dumps(llm.sent[-1][1])
+    assert sum(row.get("failure_code") == "provider_outcome_unknown" for row in usage["llm_call_refs"]) == after_loss
+    assert text == f"answer from {PRIMARY}" and not usage.get("reason_code")
+
+
+def test_short_retry_after_expiring_during_the_call_handoff_keeps_the_lost_round(data_root, tmp_path, monkeypatch):
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="")
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
+    busy = _http_refusal(503)
+    busy.response.headers["retry-after-ms"] = "250"
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death, lambda: busy]})
+    sent_at, _ = _redial_clock(monkeypatch, llm)
+    call_round = loop_mod._call_round_model
+
+    def deliver_call_with_latency(ctx):
+        reply = call_round(ctx)
+        if sent_at == [0, 4]:
+            loop_transport.time.sleep(0.5)  # post-call processing consumed the server's short delay
+        return reply
+
+    monkeypatch.setattr(loop_mod, "_call_round_model", deliver_call_with_latency)
+    text, usage, trace, _ = _run(tmp_path, llm)
+    assert sent_at[:2] == [0, 4] and len(sent_at) == len(_ledger(data_root)) == 3 and sent_at[-1] >= 12
+    assert [(row["model"], row["error_kind"]) for row in _events(tmp_path, "llm_api_error")] == [
+        (PRIMARY, "provider_outcome_unknown"), (PRIMARY, "provider_transient")]
+    assert text == f"answer from {PRIMARY}" and not usage.get("reason_code") and "forced_finalization" not in trace
+
+
+def test_owner_mail_in_finalization_grace_cannot_buy_a_recap_during_retry_after(data_root, tmp_path, monkeypatch):
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="")
+    monkeypatch.setenv("OUROBOROS_FINALIZATION_GRACE_SEC", "120")
+    llm = _RouteLLM(data_root, **{PRIMARY: [lambda: _http_refusal(503, retry_after=20)]})
+    arrived = []
+
+    def during_sleep(now, seconds):
+        if not arrived and now <= 7 <= now + seconds:
+            assert owner_mailbox.write_owner_message(tmp_path, "Keep the source notes.", "t-1a", msg_id="grace-mail")
+            arrived.append(7)
+            return 7 - now
+        return None
+
+    sent_at, _ = _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
+    deadline = _dispatch_deadline(monkeypatch, 5)  # t=125 overall; t=7 is inside the 120 s reserve
+    monkeypatch.setattr(loop_mod, "utc_now", lambda: datetime.fromtimestamp(loop_transport.time.time(), timezone.utc))
+    text, usage, trace, _ = _run(tmp_path, llm, deadline_at=deadline)
+
+    assert arrived == [7] and sent_at == [0] and len(_ledger(data_root)) == 1
+    assert text != f"answer from {PRIMARY}" and usage["execution_status"] in {"failed", "infra_failed"}
+    assert "forced_finalization" in trace
+
+
+def test_execution_deadline_closes_lost_answer_wait_and_preserves_saved_words(data_root, tmp_path, monkeypatch):
+    from ouroboros import model_wait
+
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="")
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death]})
+    saved = "Draft finding.\n\nSecond line."
+
+    def during_sleep(now, seconds):
+        if now < 2 <= now + seconds:
+            return 2 - now  # wake when the real waiter observes the bound, before the 4 s redial
+        return None
+
+    sent_at, _ = _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
+    monkeypatch.setattr(model_wait, "monotonic_now", lambda _slot=None: loop_transport.time.monotonic())
+    with model_wait.execution_deadline_scope(2):
+        text, usage, trace, _ = _run(tmp_path, llm, timed_control=True,
+                                      prior=[{"role": "assistant", "content": saved}])
+
+    assert sent_at == [0] and len(_ledger(data_root)) == 1 and text == saved
+    assert (usage["execution_status"], usage["reason_code"]) == ("failed", "finalization_grace")
+    assert trace["forced_finalization"]["control_reason"] == "execution_deadline"
+    rows = _events(tmp_path, "network_wait")
+    assert rows[0]["phase"] == "entered" and rows[-1]["phase"] == "ended"
+    notice = (usage.get("terminal_host_notice", "") + usage.get("terminal_provider_notice", "")).lower()
+    assert "1 lost answer" in notice and "cost" in notice and "unknown" in notice
+
+
+@pytest.mark.parametrize("signal", ["peer", "context_place", "owner", "reply", "waking_place", "hurry", "stop"],
+                         ids=["peer-mail-keeps-delay", "context-only-place-keeps-delay", "owner-mail-sends-sooner",
+                              "owner-reply-sends-sooner", "waking-place-sends-sooner", "hurry-up-sends-sooner",
+                              "stop-during-delay"])
+def test_lost_answer_backoff_only_yields_early_to_owner_words_or_stop(data_root, tmp_path, monkeypatch, signal):
+    """Three lost answers owe a 16 s pause from t=12. What asks for the next request at t=14, my human's Hurry up and an
+    event that wakes this work included, gets it then. Other mail waits for the pause and rides the request after it."""
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="")
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
+    # A received refusal ends the Reply scenario without buying another round to answer the open Reply.
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death] * 3 + ([lambda: _http_refusal(400)] if signal == "reply" else [])})
+    letter = "Use the saved intermediate draft."
+    mail_at, shown = [], []
+    stop = signal == "stop"
+
+    def during_sleep(now, seconds):
+        if len(llm.sent) < 3 or len(mail_at) >= 1 + stop:
+            return None
+        at = sent_at[2] + 2 * (len(mail_at) + 1)
+        if now + seconds < at:
+            return None
+        if signal == "reply":
+            from ouroboros.owner_relay import owner_quote, write_relay
+            from tests.test_owner_relay import _replies
+
+            (row, address), = _replies(tmp_path, letter)
+            _, fresh = write_relay(tmp_path, "t-1a", relay_id=f"work-reply:{address}", note="", chat_id=1,
+                                   teller_task_id="", work_reply=True, canonical_root=tmp_path,
+                                   quotes=[owner_quote(tmp_path, row, address=address)])
+            assert fresh
+            shown.append(letter)
+        elif not mail_at:
+            shown.append(_write_mail(tmp_path, "peer" if stop else signal, letter))
+        else:
+            assert owner_mailbox.write_owner_message(tmp_path, REASON_OWNER_STOPPED_DIRECT_TURN, "t-1a",
+                                                      msg_id="direct-stop", kind=owner_mailbox.KIND_FINALIZE_NOW)
+        mail_at.append(at)
+        return max(0.0, at - now)
+
+    sent_at, _waits = _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
+    text, usage, trace, registry = _run(tmp_path, llm, direct=True)
+    assert sent_at == pytest.approx([0, 4, 12] + {"peer": [28], "context_place": [28], "stop": []}.get(signal, [14]))
+    assert mail_at == ([14, 16] if stop else [14])
+    rows = _ledger(data_root)
+    assert len(rows) == len(sent_at) and [row["state"] for row in rows[:3]] == ["unresolved"] * 3
+    if stop:
+        _assert_direct_stop(text, usage, trace, registry, lost=3)
+    else:
+        assert len(shown) == 1 and shown[0] in json.dumps(llm.sent[-1][1])
+        if signal == "reply":
+            assert _api_errors(tmp_path)[-1] == (PRIMARY, "bad_request")
+        else:
+            assert text == f"answer from {PRIMARY}"
+
+
+@pytest.mark.parametrize("refused", ["before-the-loss", "by-the-granted-request"])
+def test_a_resumed_wait_probes_again_unless_its_granted_request_was_refused(tmp_path, monkeypatch, refused):
+    """Money ends the round after its probe succeeded. A 503 older than the loss says nothing of it, so the exact Resume
+    probes again before a paid request. A 503 of the granted request itself answered it: the next one is only paced."""
+    from ouroboros import budget_pause, loop_llm_call
+    from ouroboros.artifacts import read_actor_source_bytes
+    from supervisor.events_budget import install_exact_budget_pause
+    from tests._budget_pause_exact_helpers import _running_row
+    from tests.test_budget_pause_lineage import _sup
+    from tests.test_stream_timeout_repeat import Wire, chunk, ok_wire
+    from tests.test_transport_legacy_resume import WORK, _isolated_queue, _run_parkable_wire, _wire
+
+    stale, spare, lost = refused == "before-the-loss", "vendor/spare", Wire(chunk({"content": "uncommitted"}))
+    steps = [_http_refusal(503, retry_after=120), lost] if stale else [lost, *(_http_refusal(503) for _ in range(3))]
+    queue, workers = _isolated_queue(tmp_path, monkeypatch, fallback=spare)
+    monkeypatch.setenv("OUROBOROS_TRANSIENT_RETRY_MAX", "3")  # the primary's own bounded repeats of a plain 503
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda attempt, _transient: 4.0 * 2 ** attempt)
+    llm = _wire(tmp_path, monkeypatch, *steps, ok_wire("Recovered after the pause."))
+    _redial_clock(monkeypatch, llm)
+    clock, primary = loop_transport.time, llm.default_model()
+    task = {"id": WORK, "type": "task", "chat_id": 0, "root_task_id": WORK, "_attempt": 1,
+            "metadata": {"root_task_id": WORK, "deadline_at": _dispatch_deadline(monkeypatch, 300)}}
+    _running_row(tmp_path, WORK)
+    workers.RUNNING[WORK] = {"task": task, "worker_id": 0, "attempt": 1}
+    probes, sends, stopped = [], [], []
+    create, reserve = llm._endpoint.chat.completions.create, ua.reserve_attempt
+
+    def probe(_llm, model, **_kw):
+        probes.append((round(clock.monotonic(), 3), model, len(llm.sent)))
+        return REACHED
+
+    def physical_send(**kwargs):
+        sends.append((round(clock.monotonic(), 3), kwargs["model"]))
+        return create(**kwargs)
+
+    def reserve_until_the_money_ends(request):
+        if len(llm.sent) == len(steps):  # the next request gets no reservation, so no call of it is recorded
+            stopped.append(request.model)
+            raise ua.BudgetExceeded("fixture fault before the reservation", root_task_id=WORK)
+        return reserve(request)
+
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", probe)
+    monkeypatch.setattr(llm._endpoint.chat.completions, "create", physical_send)
+    monkeypatch.setattr(budget_pause, "_publish_hold", lambda _ctx, row: pytest.fail(f"exact park/Resume held: {row}"))
+    with monkeypatch.context() as no_money:
+        no_money.setattr(ua, "reserve_attempt", reserve_until_the_money_ends)
+        with pytest.raises(budget_pause.BudgetPauseRequested) as caught:
+            _run_parkable_wire(tmp_path, llm, clock, task)
+    budget_pause.end_dispatch_fence(WORK)
+    paused = caught.value.pause
+    before, first_probe = list(sends), (120, primary, 2) if stale else (4, primary, 1)
+    assert before == ([(0, primary), (0, spare)] if stale else [(at, primary) for at in (0, 4, 8, 16)])
+    assert stopped == [primary if stale else spare] and probes == [first_probe]
+    if stale:  # the loss stays owed its probe in the saved round
+        saved = json.loads(read_actor_source_bytes(tmp_path, WORK, paused["source_ref"]))["usage"]["_round_wait"]
+        assert saved["wait_cause"] == "provider_outcome_unknown"
+
+    install_exact_budget_pause(_sup(tmp_path, queue, workers), WORK, budget_pause.exact_pause_marker(paused)["checkpoint"])
+    clock.sleep(2)
+    grant = queue.resume_budget_paused_task(WORK)
+    assert grant["ok"], grant
+    resumed, = workers.PENDING
+    text, _usage, trace = _run_parkable_wire(tmp_path, llm, clock, resumed)
+    (at, model), = sends[len(before):]
+    assert model == primary and (at == 122 if stale else at >= 24)
+    assert probes == [first_probe, *([(122, primary, 2)] if stale else [])]
+    assert text == "Recovered after the pause." and "forced_finalization" not in trace
+
+
+@pytest.mark.parametrize("change", ["work", "main"], ids=["work-model-choice", "follows-main"])
+def test_a_moved_work_route_does_not_wait_out_the_old_loss_delay(data_root, tmp_path, monkeypatch, change):
+    from ouroboros import owner_model
+    from ouroboros.model_slots import _main_model
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    new_model, work = "openai::other", "t-1a"
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="", OUROBOROS_MODEL=PRIMARY, USE_LOCAL_MAIN=False)
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death] * 3})
+    monkeypatch.setattr(llm, "default_model", _main_model)
+    if change == "work":
+        _, _, workers = _install_queue(tmp_path, monkeypatch)
+        task = {"id": work, "type": "task", "chat_id": 1, "root_task_id": work, "_attempt": 1}
+        workers.RUNNING[work] = {"task": task, "attempt": 1}
+    changed = []
+
+    def during_sleep(now, seconds):
+        if not changed and now <= 14 <= now + seconds:
+            if change == "work":
+                assert owner_model.request(work, {"action": "set", "request_id": "pick-new-model", "model": new_model})["applied"] == "next_step"
+            else:
+                saved_settings(monkeypatch, data_root, OUROBOROS_MODEL=new_model)
+            changed.append(14)
+            return 14 - now
+        return None
+
+    sent_at, _ = _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
+    notes = []
+    text, _, _, _ = _run(tmp_path, llm, task_type="task", timed_control=True, notes=notes)
+
+    assert changed == [14] and sent_at == [0, 4, 12, 14]
+    assert [model for model, _ in llm.sent] == [PRIMARY] * 3 + [new_model]
+    assert [row["state"] for row in _ledger(data_root)] == ["unresolved"] * 3 + ["settled"]
+    assert text == f"answer from {new_model}" and any("3 lost answers" in note for note in notes)
+
+
+@pytest.mark.parametrize("act", ["pick", "main"], ids=["owner-picks-it", "main-moves-to-it"])
+def test_a_refused_spare_is_asked_again_only_when_the_owner_moves_the_work_to_it(data_root, tmp_path, monkeypatch, act):
+    """The spare's 404 holds through the waits, its key unchanged; only the owner's own move to it asks once more."""
+    from ouroboros import owner_model, route_health
+    from ouroboros.model_slots import _main_model
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    spare, work, revision = "fb/one", "t-1a", f"api:openrouter#{'1' * 32}"
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS=spare, OUROBOROS_MODEL=PRIMARY, USE_LOCAL_MAIN=False)
+    probes, acted = [], []
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda _llm, model, **_kw: (
+        probes.append((loop_transport.time.monotonic(), model)) or (REACHED if model == spare else {})))
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death], spare: [lambda: _http_refusal(404)]})
+    llm.connection_revisions[spare] = revision  # the same key throughout
+    monkeypatch.setattr(llm, "default_model", _main_model)
+    monkeypatch.setattr(route_health, "live_connection_revision_key", lambda model, **_kw: llm.connection_revisions.get(model, ""))
+    if act == "pick":
+        _, _, workers = _install_queue(tmp_path, monkeypatch)
+        task = {"id": work, "type": "task", "chat_id": 1, "root_task_id": work, "_attempt": 1}
+        workers.RUNNING[work] = {"task": task, "attempt": 1}
+
+    def during_sleep(now, seconds):
+        if acted or not now <= 30 <= now + seconds:
+            return None
+        if act == "pick":
+            assert owner_model.request(work, {"action": "set", "request_id": "pick-spare", "model": spare})["applied"] == "next_step"
+        else:
+            saved_settings(monkeypatch, data_root, OUROBOROS_MODEL=spare)
+        acted.append(30)
+        return 30 - now
+
+    sent_at, _ = _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
+    text, _, _, _ = _run(tmp_path, llm, task_type="task", timed_control=True)
+    assert acted == [30] and sent_at == pytest.approx([0, 4, 30])
+    assert [model for model, _ in llm.sent] == [PRIMARY, spare, spare]
+    assert probes == [(4, PRIMARY), (12, PRIMARY), (28, PRIMARY), (30, spare)]
+    assert llm.sent_revisions == ["", revision, revision] and text == f"answer from {spare}"
+
+
+def test_peer_mail_preserves_the_last_send_before_the_dispatch_deadline(data_root, tmp_path, monkeypatch):
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="")
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death, _death]})
+    mail = "The peer saved the draft before the deadline."
+
+    def during_sleep(now, seconds):
+        if now < 2 <= now + seconds:
+            assert len(llm.sent) == 1
+            assert owner_mailbox.write_task_message(tmp_path, mail, "t-1a", source_task_id="peer-1",
+                                                    provenance="peer_task", msg_id="last-wait-letter")
+            return 2 - now
+        return None
+
+    sent_at, waits = _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
+    text, usage, trace, _ = _run(tmp_path, llm, deadline_at=_dispatch_deadline(monkeypatch, 5))
+
+    # Mail at t=2 interrupts the t=4 wait. There is only one second of dispatch
+    # time after that last retry: another loss must not buy a third call or recap.
+    assert waits[:2] == [4.0, 2.0] and sent_at == [0.0, 4.0]
+    assert mail not in json.dumps(llm.sent[0][1]) and mail in json.dumps(llm.sent[1][1])
+    rows = _ledger(data_root)
+    assert len({row["attempt_id"] for row in rows}) == len(rows) == 2
+    assert [row["state"] for row in rows] == ["unresolved", "unresolved"]
+    assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
+    assert usage["_pending_transport_outcome"]["physical_attempt_id"] == rows[-1]["attempt_id"]
+    assert text != f"answer from {PRIMARY}"
+
+
+@pytest.mark.parametrize("case,window,expected", [
+    pytest.param("last", 20, [0, 4, 12, 17], id="last-redial-uses-three-second-margin"),
+    pytest.param("fits", 29, [0, 4, 12, 28], id="fitting-delay-is-not-shortened"),
+    pytest.param("vendor", 20, [0, 4], id="vendor-delay-outlasts-window"),
+])
+def test_lost_answer_at_a_deadline_keeps_the_existing_last_redial(data_root, tmp_path, monkeypatch, case, window, expected):
+    saved_settings(monkeypatch, data_root, OUROBOROS_MODEL_FALLBACKS="")
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
+    steps = {"last": [_death] * 4, "fits": [_death] * 3,
+             "vendor": [_death, lambda: _http_refusal(503, retry_after=120)]}[case]
+    llm = _RouteLLM(data_root, **{PRIMARY: steps})
+    sent_at, _ = _redial_clock(monkeypatch, llm)
+    text, usage, trace, _ = _run(tmp_path, llm, deadline_at=_dispatch_deadline(monkeypatch, window))
+    assert sent_at == expected and len(_ledger(data_root)) == len(expected)
+    if case == "fits":
+        assert text == f"answer from {PRIMARY}" and not usage.get("reason_code")
+    else:
+        assert text != f"answer from {PRIMARY}"  # an accidental further redial or recap would buy this
+        assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
+        if case == "last":
+            assert _events(tmp_path, "network_wait")[-1]["detail"] == "deadline_after_final_redial"
+
+
+def test_walk_can_still_reach_an_unused_route_after_multiple_losses(data_root, tmp_path, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one,fb/two")
+    _observe(monkeypatch, REACHED)
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death, _death], "fb/one": [_death]})
+    text, _, _, _ = _run(tmp_path, llm)
+    assert text == "answer from fb/two"
+    assert [model for model, _ in llm.sent] == [PRIMARY, PRIMARY, "fb/one", "fb/two"]
+
+
 def test_non_unknown_candidate_failure_cannot_buy_a_forced_summary_after_unknown():
     from ouroboros.loop_llm_call import provider_no_call_source
 
@@ -268,7 +1066,6 @@ def test_without_a_configured_route_a_direct_turn_waits_and_continues_inside_its
     assert len(_notices(llm.sent[-1][1])) == 1
     rows = _events(tmp_path, "network_wait")
     assert rows[0]["phase"] == "entered" and rows[-1]["detail"] == "new_attempt_after_unknown_outcome"
-    assert all("Stop cancels" not in note for note in notes)  # an interactive episode's wording
     assert usage["transport_recovery"]["old_outcome"] == "unknown"
 
 
@@ -468,6 +1265,35 @@ class _RepliesLLM(_RouteLLM):
         return super().chat(**kwargs)
 
 
+@pytest.mark.parametrize("status,after_loss", [(429, False), (503, False), (503, True)])
+def test_declared_primary_wait_paces_received_refusals_without_buying_a_spare(data_root, tmp_path, monkeypatch,
+                                                                         status, after_loss):
+    from tests.test_completion_selection import finish
+
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    monkeypatch.setenv("OUROBOROS_TRANSIENT_RETRY_MAX", "3")  # bounded burst before handoff to the chosen wait
+    wait = {"role": "assistant", "content": "", "tool_calls": [{"id": "wait-1", "type": "function",
+            "function": {"name": "switch_model", "arguments": '{"primary":"wait"}'}}]}
+    tokens = {"prompt_tokens": 1, "completion_tokens": 1}
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: REACHED)
+    failures = ([_death, lambda: _http_refusal(status, retry_after=20)] if after_loss else [lambda: _http_refusal(status)] * 3)
+    llm = _RouteLLM(data_root, **{PRIMARY: [(wait, tokens), *failures, (finish("done"), tokens)]})
+    sent_at, _waits = _redial_clock(monkeypatch, llm)
+    notes = []
+    text, usage, trace, _ = _run(tmp_path, llm, notes=notes)
+    expected = len(failures) + 2
+    assert [model for model, _ in llm.sent] == [PRIMARY] * expected and text == "done"
+    assert sent_at[-1] > sent_at[-2]
+    errors = _events(tmp_path, "llm_api_error")
+    assert [row["status_code"] for row in errors if row["status_code"] is not None] == [status] * (1 if after_loss else 3)
+    assert len(_ledger(data_root)) == expected and "forced_finalization" not in trace
+    if after_loss:
+        assert sent_at[-1] - sent_at[-2] >= 20 and any("1 lost answer" in line for line in notes)
+    else:
+        assert any("waiting as chosen" in line.lower() for line in notes) and not any("lost answer" in line for line in notes)
+    assert not usage.get("terminal_provider_notice")
+
+
 @pytest.mark.parametrize("declared", [True, False])
 def test_a_declared_wait_ends_a_content_refused_round_and_without_one_the_spare_is_asked(
         data_root, tmp_path, monkeypatch, declared):
@@ -577,6 +1403,9 @@ def test_engine_terminal_unknown_is_eligible_and_a_lost_control_link_is_not(setu
     with pytest.raises(transport.ClaudexorModelError) as terminal:
         client.chat([{"role": "user", "content": "hi"}], "claudexor::codex=exact-model")
     assert terminal.value.code == "model_outcome_unknown" and terminal.value.same_operation_recoverable is False
+    assert gateway.uploads[0][0]["account"]["mode"] == "auto"
+    assert terminal.value.route["credentialProfileId"] == ROUTE["credentialProfileId"]
+    assert terminal.value.requested_profile == ""
     gateway.pending = gateway.read_error = True
     with pytest.raises(transport.ClaudexorModelError) as lost:
         client.chat([{"role": "user", "content": "hi"}], "claudexor::codex=exact-model", timeout=0.01)
@@ -736,6 +1565,49 @@ def test_a_fallback_without_its_key_never_ends_the_turn_in_place_of_the_primary(
     assert text.split("\n") == ["⚠️ A model request ended with a rejected request. Any files written so far are preserved.",
                                 f"Alternative fb/one was not sent: {NO_KEY.format('fb/one')} Check the connection in "
                                 "Settings › Accounts and keys, or choose another model."]
+
+
+class _ClaudeReserve(_RouteLLM):
+    """The Claude Code route goes through the real client to the engine simulator: a confirmed upload and create."""
+
+    def __init__(self, root, client, **scripts):
+        super().__init__(root, **scripts)
+        self.client = client
+
+    def chat(self, **kwargs):
+        if kwargs["model"] != CLAUDE:
+            return super().chat(**kwargs)
+        self.sent.append((CLAUDE, []))
+        return self.client.chat(**kwargs)
+
+
+@pytest.mark.parametrize("later", [[], ["fb/two"]], ids=["last_reserve", "then_another"])
+def test_a_claude_code_reserve_the_engine_took_is_never_called_unsent(data_root, tmp_path, monkeypatch, claude, later):
+    """The engine confirmed the operation and ended it before any start: the walk's rows and the final answer say so
+    and name the owner's step. The walk itself is unchanged: the next route is asked and exhaustion ends the turn."""
+    _root, gateway, client = claude
+    _ends_unoffered(monkeypatch, gateway)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", ",".join([CLAUDE, *later]))
+    llm = _ClaudeReserve(data_root, client, **{PRIMARY: [lambda: _model_refusal("model_capability_refused")],
+                                               "fb/two": [lambda: _model_refusal("model_capability_refused")]})
+    notes = []
+    text, _usage, _trace, _registry = _run(tmp_path, llm, direct=True, notes=notes)
+    assert [model for model, _messages in llm.sent] == [PRIMARY, CLAUDE, *later]
+    assert len(gateway.uploads) == len(gateway.creates) == 1  # the engine holds the request
+    assert _api_errors(tmp_path) == [(model, "bad_request") for model in (PRIMARY, CLAUDE, *later)]
+    told = ("did not start generation. Claudexor accepted the request but does not offer Claude Code now, "
+            "so the model did not start an answer.")
+    row = "⚡ Fallback: trying fb/two after the request to " if later else "⚡ Fallback: the request to "
+    assert any(note.startswith(row) and told in note for note in notes)
+    assert told in text and "Settings › Accounts and keys › Claude Code" in text
+    assert not [words for words in (text, *notes) if "not sent" in words]
+
+
+def test_an_accepted_claude_code_request_of_the_acting_route_opens_the_walk_with_its_step():
+    """The acting route's own row carries the proof (``explain_unoffered``): the next route's row repeats the step."""
+    row = {"model": CLAUDE, "failure_code": "bad_request", "engine_accepted": True, "presend_guidance": "Step."}
+    said = loop_transport.fallback_reason_text({"_last_llm_failure": row}, CLAUDE, entry=True)
+    assert said == f" after the request on {CLAUDE} did not start generation. Step."
 
 
 @pytest.mark.parametrize("fallbacks", ["", "fb/one"], ids=["alone", "after_a_failed_fallback"])

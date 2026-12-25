@@ -6,7 +6,7 @@
 import { extensionRoutePath, extensionRoutePrefix, fetchJson, jsonPost, readStateJson, withinRequestLifetime } from './api_client.js';
 import { AGENT_COMPUTERS_KEY, LOCAL, isLocal } from './computers.js';
 import { apiRouteParts, routeEngine } from './harness_presentation.js';
-import { tr } from './i18n.js';
+import { isEnglish, tr } from './i18n.js';
 import { errorWords } from './ui_primitives.js';
 import { peerPlaceFacts } from './peer_links_api.js';
 
@@ -219,6 +219,7 @@ export function normalizeWake(raw) {
         startedAt: text(wake.started_at), endedAt: text(wake.ended_at), firstReplyAt: text(wake.first_reply_at),
         live: wake.live === true, phase: text(wake.phase), quiet: wake.quiet === true,
         saidOwner: typeof wake.said_owner === 'boolean' ? wake.said_owner : null,
+        spokeElsewhere: wake.spoke_elsewhere === true || Boolean(text(wake.first_reply_at)),
         toolCalls: count(wake.tool_calls), rounds: count(wake.rounds),
         checks: list(wake.checks).map((check) => ({ chip: text(check?.chip), tool: text(check?.tool) }))
             .filter((check) => check.chip),
@@ -277,8 +278,7 @@ export function normalizeConsciousness(raw, { enabled } = {}) {
         dailyUsd: amount(bg.daily_usd),
         unknownUnmetered: count(bg.unknown_unmetered) || 0,
         integrityDegraded: bg.integrity_degraded === true,
-        allowanceResetsAt: text(bg.allowance_resets_at),
-        // The current window's own verdict, its rows that can still settle, and when room returns if nothing more
+        // The 24 h window as last read: its verdict, its rows that can still settle, and when room returns if nothing more
         // is charged (a display forecast; '' when withheld).
         allowanceStatus: text(bg.allowance_status),
         allowanceOpenRows: count(bg.allowance_open_rows),
@@ -316,10 +316,11 @@ export async function readConsciousness(init = {}) {
 export const SWITCH_PREVIEW_LIFETIME_MS = 15_000;
 
 /** What turning the switch `to` ('on' | 'off') would change, read at the press (`GET /api/consciousness?switch=`):
- *  `{lines, places: [{id, label, state, people, atLeast}]}` in the host's words; a failed, stalled or unreadable answer
- *  throws, so the switch asks without it (never as «no place»). */
+ *  `{lines, places: [{id, label, state, people, atLeast}]}` in the host's words, which name places and so are said by the
+ *  host in the interface's own language (`localized`); a failed, stalled or unreadable answer throws, so the switch asks
+ *  without it (never as «no place»). */
 export async function readSwitchPreview(to, { lifetimeMs = SWITCH_PREVIEW_LIFETIME_MS, ...init } = {}) {
-    const data = await withinRequestLifetime((transport) => fetchJson(`/api/consciousness?switch=${encodeURIComponent(to)}`,
+    const data = await withinRequestLifetime((transport) => fetchJson(`/api/consciousness?switch=${encodeURIComponent(to)}${isEnglish() ? '' : '&localized=1'}`,
         { cache: 'no-store', ...init, signal: transport }), { signal: init.signal, lifetimeMs });
     if (!object(data) || !Array.isArray(data.lines) || !(data.places === null || Array.isArray(data.places))) {
         throw new Error('The switch preview could not be read.');
@@ -546,9 +547,11 @@ export function parseRoster(raw) {
     } catch { return null; }
 }
 
-/** The roster with one row (or none, with '') marked as the row that re-checks flagged actions. */
+/** The roster with one row (or none, with '') marked as the row that re-checks flagged actions. A row is found by its id
+ *  as the server reads it, spaces around it trimmed, and keeps it as written. */
 export function markRecheckRow(roster, rowId) {
-    return { ...roster, items: roster.items.map((item) => ({ ...item, rechecks_flags: Boolean(rowId) && text(item?.subagent_id) === rowId })) };
+    const id = text(rowId).trim();
+    return { ...roster, items: roster.items.map((item) => ({ ...item, rechecks_flags: Boolean(id) && text(item?.subagent_id).trim() === id })) };
 }
 
 // A computer's name is an engine's, read by the one route grammar; `local` is this computer, `this_computer` a name.

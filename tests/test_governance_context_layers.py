@@ -24,10 +24,9 @@ from ouroboros.tools.governance_context import (
     governance_context,
 )
 from ouroboros.tools.review_helpers import (
-    CRITICAL_FINDING_CALIBRATION,
     REVIEW_PREAMBLE,
     REVIEW_PREAMBLE_CORE,
-    anti_pattern_lock_guard,
+    REPO_ANTI_PATTERN_LOCK_GUARD,
     load_checklist_layers,
 )
 from ouroboros.triad_review import REVIEW_JSON_ARRAY_CONTRACT
@@ -113,9 +112,8 @@ def _packet_prompt(governance_root, *, layer: str, subject_root=None, explicit: 
         [ReviewSlot(slot_id="triad_slot_1", model="openai/packet")], **layer_kwargs)
     stable = review._REVIEW_PROMPT_TEMPLATE_STABLE.format(
         preamble=REVIEW_PREAMBLE_CORE if layer == "core" else REVIEW_PREAMBLE,
-        critical_calibration=CRITICAL_FINDING_CALIBRATION,
         json_contract=REVIEW_JSON_ARRAY_CONTRACT,
-        anti_pattern_lock_guard=anti_pattern_lock_guard(layer),
+        anti_pattern_lock_guard=REPO_ANTI_PATTERN_LOCK_GUARD,
         checklist_section=checklist,
     ) + (f"\n{governance.stable_inline}\n" if governance.stable_inline.strip() else "")
     tail = "\n\n".join(part for part in (governance.selected_inline, governance.navigation) if part.strip())
@@ -130,12 +128,15 @@ def _packet_prompt(governance_root, *, layer: str, subject_root=None, explicit: 
 
 
 def _session_prompt(governance_root, *, layer: str, subject_root=None, explicit: bool = True) -> str:
+    """A hosted session's Part 1: the governance tiers as `build_retrieving_brief` asks for them, no touched path."""
     layer_kwargs = {"layer": layer, "subject_root": subject_root} if explicit else {}
+    checklist = load_checklist_layers(layer, governance_root / "docs" / "CHECKLISTS.md")
     return build_triad_session_task(
-        goal_section="## Goal\n\ngoal", scope_section="## Scope\n\nscope",
-        checklist_section=load_checklist_layers(layer, governance_root / "docs" / "CHECKLISTS.md"),
-        rebuttal_section="", review_history_section="",
-        governance_repo_dir=governance_root, **layer_kwargs)
+        goal_section="## Goal\n\ngoal", scope_section="## Scope\n\nscope", checklist_section=checklist,
+        rebuttal_section="", review_history_section="", subject_section="(subject)",
+        governance=governance_context(governance_root, surface="triad", delivery="retrieving",
+                                      checklist_section_text=checklist, **layer_kwargs),
+        **({"layer": layer} if explicit else {}))
 
 
 def _native_prompt(governance_root, *, layer: str, subject_root=None, explicit: bool = True) -> str:
@@ -149,8 +150,7 @@ def _native_prompt(governance_root, *, layer: str, subject_root=None, explicit: 
     return build_triad_session_task(
         goal_section="## Goal\n\ngoal", scope_section="## Scope\n\nscope",
         checklist_section=checklist, rebuttal_section="", review_history_section="",
-        governance_repo_dir=governance_root, governance=governance,
-        **({"layer": layer} if explicit else {}))
+        subject_section="(subject)", governance=governance, **({"layer": layer} if explicit else {}))
 
 
 DELIVERIES = {"packet": _packet_prompt, "session": _session_prompt, "native": _native_prompt}
@@ -229,12 +229,12 @@ def test_the_packets_own_room_settles_what_the_inline_share_selected(governance_
     own = settled_by_fit(mid, one + 1, one, size)
     assert ARCH_TEXT in own.selected_inline and RELEASE_SYNC_TEXT not in own.selected_inline
     # A packet's seat is told on its own wire which matched addresses it was not given, and only then.
-    from ouroboros.tools.governance_context import PACKET_LEFT_OUT, RETRIEVING_DELIVERY
+    from ouroboros.tools.governance_context import PACKET_LEFT_OUT, RETRIEVING_DELIVERY, RETRIEVING_LEFT_OUT
 
     assert f"{PACKET_LEFT_OUT}: `{section}`." in tight.navigation and PACKET_LEFT_OUT not in both.navigation
-    assert f"`{protocol}`; `{section}`" in bare.navigation and PACKET_LEFT_OUT not in governance_context(
-        governance_root, surface="triad", touched_paths=TOUCHED, usable_window_tokens=0,
-        delivery=RETRIEVING_DELIVERY).navigation  # a retrieving seat opens them itself
+    opens = governance_context(governance_root, surface="triad", touched_paths=TOUCHED, usable_window_tokens=0,
+                               delivery=RETRIEVING_DELIVERY).navigation  # a retrieving seat opens them itself
+    assert f"`{protocol}`; `{section}`" in bare.navigation and PACKET_LEFT_OUT not in opens and f"{RETRIEVING_LEFT_OUT}: `{protocol}`" in opens
     # Not even bare: nothing of the share's is left in what the refusal measures.
     irreducible = settled_by_fit(roomy, size(roomy), size(bare) - 1, size)
     assert not irreducible.selected_inline and size(irreducible) == size(bare) and not irreducible.share_admitted
@@ -383,7 +383,7 @@ def test_a_selection_without_the_files_is_handed_the_fallback_already_built(gove
 def test_countercheck_reaches_each_layer_and_delivery_once(delivery, layer, governance_root, subject_root):
     prompt = DELIVERIES[delivery](governance_root, layer=layer, subject_root=subject_root)
 
-    assert prompt.count(anti_pattern_lock_guard(layer).strip()) == 1
+    assert prompt.count(REPO_ANTI_PATTERN_LOCK_GUARD.strip()) == 1
     assert "deliberate SECOND pass" not in prompt
 
 
@@ -484,7 +484,9 @@ def test_an_unknown_layer_is_refused(governance_root):
 SKILL_RULE_TEXT = {
     "docs/architecture/10-key-invariants.md": "Key invariant: skill gates do not collapse.",
     "docs/architecture/12-host-service-companions-and-chat-ids.md": "Companion processes are declared.",
+    "docs/architecture/12-places-links-and-meetings.md": "A connector reports and does not judge.",
     "docs/architecture/13-external-skills-layer.md": "The external skills layer binds the payload.",
+    "docs/architecture/13-live-calls-and-built-in-skills.md": "The speech model is only a voice.",
     "docs/development/03-module-size-and-complexity.md": "Modules target roughly 1000 lines.",
 }
 PLUGIN_API_TEXT = "class PluginAPI:\n    def register_tool(self): ...\n"

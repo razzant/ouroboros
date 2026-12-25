@@ -442,7 +442,7 @@ def test_async_handler_freezes_its_receipt_before_loop_callbacks(tmp_path, task_
             assert result.code == "EXTENSION_ERROR" and "ValueError: handler phase" in result.text
             assert result.producer_text is None
         else:
-            assert result.code == "OWNER_OPERATION_REFUSED" and result.producer_text == "{'phase': 'handler'}"
+            assert result.code == "OWNER_OPERATION_REFUSED" and result.producer_text == '{"phase": "handler"}'
     assert seen == ["cancelled", "operation_already_returned"]
 
 

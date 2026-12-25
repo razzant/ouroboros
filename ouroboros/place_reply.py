@@ -402,16 +402,18 @@ def _could_be_record_send(call, connector: str, *, include_gestures: bool = Fals
 
 def restore_send_facts(ctx, trace, messages) -> None:
     """Read an interrupted batch before its pending calls get synthetic results. Never resolve its old targets anew."""
+    from ouroboros.budget_pause import pending_tool_call_ids
+
+    pending = set(pending_tool_call_ids(messages))
+    if pending:
+        ctx._message_address_unknown = True  # a cut batch: whether words of it left, and where to, is not known
     carrier = carrier_now(ctx)
     connector = str(carrier.get("transport_skill") or "")
     if not _door_declared(carrier) and not conversation_gesture_tools(connector):
         return
-    from ouroboros.budget_pause import pending_tool_call_ids
-
     legacy = trace.get("presence_no_send") or {}
     if legacy.get("noted") is True:  # this work already read the old record-only reminder
         ctx._records_only_noted = True
-    pending = set(pending_tool_call_ids(messages))
     batch = next((row for row in reversed(messages)
                   if isinstance(row, dict) and row.get("role") == "assistant"), {}) if pending else {}
     from ouroboros.tools.tool_discovery import unwrap_tool_call_function

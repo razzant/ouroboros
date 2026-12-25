@@ -15,6 +15,7 @@
 import { fmt, fmtInto } from './i18n.js';
 import { errorWords, setInlineStatus, setResult } from './ui_primitives.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
 import { showToast } from './toast.js';
 
@@ -200,7 +201,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, grant }) {
         } catch (e) {
             if (disposed || mine !== request) return;
             if (!loaded) listEl.textContent = '';
-            setResult(browseError, errorWords(e, { authored: true }));
+            setResult(browseError, errorWords(e, { authored: 'server' }));
         } finally {
             if (!disposed && mine === request) {
                 loading = false;
@@ -308,7 +309,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
         let action = '';      // '' until a change is chosen
         let settled = false;
         let saving = false;
-        let disposeFocus = () => {};
+        let disposeFocus = () => {}, disposeLayer = () => {};
         const resultNode = q('[data-pf-error]');
         const setError = (result) => setResult(resultNode, result || {});
         const browser = mountFolderBrowser(q('[data-pf-browser]'), {
@@ -362,7 +363,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             chosen.hidden = !at || Number.isNaN(at.getTime());
             if (!chosen.hidden) {
                 chosen.textContent = fmt(view.no_folder.by === 'owner' ? 'Chosen by you on {date}.' : 'Chosen by Ouroboros on {date}.',
-                    { date: at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) });
+                    { date: { own: at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) } });
             }
             const reason = q('[data-pf-reason]');
             reason.hidden = !view.reason;
@@ -401,7 +402,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             } catch (e) {
                 if (settled) return;
                 setInlineStatus(q('[data-pf-state]'), '', 'muted');
-                setError(errorWords(e, { authored: true }));
+                setError(errorWords(e, { authored: 'server' }));
             }
         }
 
@@ -413,6 +414,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             }
             settled = true;
             browser.dispose();
+            disposeLayer();
             disposeFocus();
             backdrop.remove();
             resolve(changed);
@@ -452,7 +454,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
                         : 'Save was not confirmed and the folder could not be read. Close and reopen to check it.',
                     tone: 'warn', details: errorWords(e).details });
                 } else {
-                    setError(errorWords(e, { authored: true }));
+                    setError(errorWords(e, { authored: 'server' }));
                     if (unsettled) revealPastFade(q('.ui-modal-body'), resultNode);
                 }
             } finally {
@@ -470,6 +472,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             initialFocus: q('[data-pf-cancel]'),
             onEscape: () => finish(false),
         });
+        disposeLayer = bindDialogLayer(q('[role="dialog"]'), () => finish(false));
         load();
     });
 }

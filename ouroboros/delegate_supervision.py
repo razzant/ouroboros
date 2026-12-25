@@ -7,7 +7,7 @@ engine stops answering, so no acting slot, nanny tick or LLM call is needed whil
 (``model_sleep``) with a ``run_wait`` descriptor; the result is owed to the first model request
 after the wake (``native_task_wait.deliver_owed``), published there as one wake record
 (``pending_wake`` in ``delegate_supervision_state``) and acknowledged only after its exact text was
-delivered whole (``deliver_wake``).
+delivered whole (``deliver_wake``), by the saved run state itself (``_acknowledge_run_wake``).
 
 Ready sources answer at once; unacknowledged wakes replay their facts
 (``replay_of``) before sleeping. Owed delivery follows mail drain; durable wakes
@@ -22,9 +22,9 @@ loop/startup ACK: inline or complete exact-source reads
 (``delegate_output.credit_exact_source``). Warm/cold parks flush deferred ACKs
 and preserve source refs/read coverage. Unknown-outcome holds sleep host-armed
 and warm (``delegate_hold``), ACKing whole receipts synchronously before
-resuming; cut summaries never count. Wait saves name the failed stage; locks
-keep the known cause/errno without asserting run fate. Polls read task state;
-wakes keep full tools. ``leaf_live_input`` is capability, never liveness.
+resuming; cut summaries never count. Wait and ACK saves name the failed stage;
+locks keep the known cause/errno without asserting run fate. Polls read task
+state; wakes keep full tools. ``leaf_live_input`` is capability, never liveness.
 
 The read-only ``coordination_context`` carries intent, time, settled spend and
 active descendants, with no thresholds (P5). ``nanny_pacing`` compares usage
@@ -88,11 +88,11 @@ def _state_path(ctx: Any) -> pathlib.Path:
 def _load_state(ctx: Any, run_id: str) -> dict[str, Any]:
     data = checkpoints.read(_state_path(ctx))
     selected = run_id or (next(iter(data["runs"])) if len(data["runs"]) == 1 else "")
-    return checkpoints.run_view(data, selected)
+    return checkpoints.view_of(data, selected)
 
 
-def _save_state(ctx: Any, state: dict[str, Any], stage: str = "") -> None:
-    checkpoints.save_view(_state_path(ctx), custody.custody_root(ctx), str(ctx.task_id), state, stage)
+def _save_state(ctx: Any, state: dict[str, Any], stage: str = "") -> bool:
+    return checkpoints.save_view(_state_path(ctx), custody.custody_root(ctx), str(ctx.task_id), state, stage)
 
 
 def _emit(ctx: Any, kind: str, payload: dict[str, Any]) -> bool:
@@ -330,6 +330,7 @@ def _coordination_cursor(state: dict[str, Any]) -> dict[str, Any]:
         "attention_after_ts": str(cursor.get("attention_after_ts") or ""),
         "attention_seen": [str(item) for item in seen if str(item)]
         if isinstance(seen, list) else [],
+        "publication": int(cursor.get("publication") or 0),
         "children": dict(cursor.get("children"))
         if isinstance(cursor.get("children"), dict) else {},
     }
@@ -378,8 +379,8 @@ def _child_marker(child: dict[str, Any]) -> dict[str, str]:
 def _coordination_wakes(
     ctx: Any, state: dict[str, Any], readiness: bool = False,
 ) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
-    """Collect direct-child beacons and terminal transitions on one cursor (pure: the next cursor is
-    returned, committed only by the acknowledgement of the wake that showed them).
+    """Collect direct-child beacons and terminal transitions on one cursor (pure: the next cursor is returned; its
+    number is saved with the wake that shows them, the rest by its acknowledgement or a hold that names it read).
 
     A sleeper's ``readiness`` check (``run_wait_reason``, every assignment tick) reads no artifacts and returns no
     cursor. Its first read skips each child whose end the cursor already holds (``find_child_tasks(settled=...)``):
@@ -439,23 +440,15 @@ def _coordination_wakes(
     ] + terminal_events
     if readiness:
         return events, None  # a held child's marker is not read: nothing here may become a cursor
+    publication = cursor["publication"] + 1  # orders this read of a child against another wake's (``merge_cursor``)
     next_cursor = {
-        "attention_after_ts": str(cursor.get("attention_after_ts") or ""),
-        "attention_seen": list(cursor.get("attention_seen", [])),
-        "children": {**prior_children, **markers},
+        "attention_after_ts": max([cursor["attention_after_ts"], *(str(row.get("ts") or "") for row in new_attention)]),
+        "attention_seen": list(dict.fromkeys([
+            *cursor["attention_seen"], *map(tree_ledger_row_id, new_attention)]))[-_MAX_COORDINATION_SEEN:],
+        "publication": publication,
+        "children": {**prior_children, **{
+            child_id: {**marker, "publication": publication} for child_id, marker in markers.items()}},
     }
-    if new_attention:
-        timestamps = [
-            str(row.get("ts") or "") for row in new_attention if str(row.get("ts") or "")
-        ]
-        if timestamps:
-            next_cursor["attention_after_ts"] = max(
-                str(next_cursor["attention_after_ts"] or ""), max(timestamps)
-            )
-        next_cursor["attention_seen"] = list(dict.fromkeys([
-            *next_cursor["attention_seen"],
-            *(tree_ledger_row_id(row) for row in new_attention),
-        ]))[-_MAX_COORDINATION_SEEN:]
     return events, next_cursor
 
 
@@ -507,17 +500,18 @@ def _interaction_ids(value: Any) -> set[str]:
     return found
 
 
-def _wake_ids(value: Any) -> set[str]:
-    found: set[str] = set()
+def _wakes(value: Any) -> dict[str, dict[str, Any]]:
+    """Every wake a delivered envelope carries, by its id: the envelope itself or one a startup receipt nests."""
+    found: dict[str, dict[str, Any]] = {}
     if isinstance(value, dict):
+        for child in value.values():
+            found.update(_wakes(child))
         identity = str(value.get("supervision_wake_id") or "")
         if identity:
-            found.add(identity)
-        for child in value.values():
-            found.update(_wake_ids(child))
+            found[identity] = value
     elif isinstance(value, list):
         for child in value:
-            found.update(_wake_ids(child))
+            found.update(_wakes(child))
     return found
 
 
@@ -643,7 +637,7 @@ def _render_wake_payload(ctx: Any, payload: dict[str, Any], replay_of: Optional[
         for key in ("replay_of", "status", "ok", "host_code", "run_id", "state", "last_seq", "reason",
                     "observed_status", "observed_reason", "waiting_on_user", "async_questions_only", "continuation",
                     "continuation_note", "sleep", "previous_model_response", "cache_horizon_note", "leaf_live_input",
-                    "receipt", "inspection_checkpoint", *ASKED, "observed_activity")
+                    "receipt", "observation_lost", "inspection_checkpoint", *ASKED, "observed_activity")
         if (value := payload.get(key)) not in (None, "")
     }
     envelope["supervision_wake_id"] = wake_id
@@ -688,7 +682,7 @@ def _render_wake_payload(ctx: Any, payload: dict[str, Any], replay_of: Optional[
             **{key: envelope[key] for key in ("observed_status", "waiting_on_user", "async_questions_only",
                                               "continuation", "continuation_note", "sleep", "previous_model_response",
                                               "leaf_live_input", "receipt", "inspection_checkpoint", *ASKED,
-                                              "observed_activity") if key in envelope},
+                                              "observation_lost", "observed_activity") if key in envelope},
             "supervision_wake_id": wake_id,
             "coordination_context": {"state": "available_in_full_wake_source"},
             "wake_delivery": envelope["wake_delivery"],
@@ -729,7 +723,8 @@ def _pending_payload(ctx: Any, state: dict[str, Any]) -> dict[str, Any]:
                     replay["wake_events"] = kept
                 else:
                     replay.pop("wake_events", None)
-            if str(replay.get("status") or "") in _QUIET_STATUSES and not replay.get("wake_events") and not replay.get("questions"):
+            if str(replay.get("status") or "") in _QUIET_STATUSES and not any(
+                    replay.get(key) for key in ("wake_events", "questions", "observation_lost")):
                 pending["acknowledged_at"] = utc_now_iso()
                 state["last_acknowledged_wake"] = pending
                 state["pending_wake"] = {}
@@ -796,26 +791,27 @@ def stage_pending_wake_exposure(ctx: Any, delivered: Any, *, mail: bool = True) 
         payload = json.loads(delivered) if isinstance(delivered, str) else delivered
     except (TypeError, ValueError):
         return
-    if not _wake_ids(payload):
+    if not (wakes := _wakes(payload)):
         return
-    for run_id in checkpoints.read(_state_path(ctx))["runs"]:
-        state = _load_state(ctx, run_id)
-        pending = state.get("pending_wake") or {}
-        if pending.get("wake_id") in _wake_ids(payload):
-            _record_exposure(ctx, payload, pending, run_id, mail=mail)
+    for run_id, run in checkpoints.read(_state_path(ctx))["runs"].items():
+        pending = run.get("pending_wake") or {}
+        if wake := wakes.get(pending.get("wake_id")):
+            _record_exposure(ctx, wake, pending, run_id, mail=mail)
 
 
-def _record_exposure(ctx: Any, payload: Any, pending: dict[str, Any], run_id: str, *, mail: bool = True) -> None:
+def _record_exposure(ctx: Any, wake: dict, pending: dict[str, Any], run_id: str, *, mail: bool = True) -> None:
+    """What one run's delivered wake showed: any run's question it lists, its text mail, its run's interactions; and
+    that it is the run's last wake shown whole, for a hold after a lost answer (``delegate_hold``)."""
     from ouroboros.sleep_custody import record_question_notice
 
-    wake = payload.get("wake", payload) if isinstance(payload, dict) else {}
-    record_question_notice(ctx, (wake.get("questions") or []) if isinstance(wake, dict) else [])
-    if mail and isinstance(wake, dict) and isinstance(wake.get("wake_events"), list):
+    ctx._shown_wakes = {**(getattr(ctx, "_shown_wakes", None) or {}), run_id: pending["wake_id"]}  # one per run
+    record_question_notice(ctx, wake.get("questions") or [])
+    if mail and isinstance(wake.get("wake_events"), list):
         seen_mail = getattr(ctx, "_loop_mailbox_seen_ids", None)
         if seen_mail is None:
             seen_mail = ctx._loop_mailbox_seen_ids = set()
         seen_mail.update(_text_mailbox_ids(wake["wake_events"]))
-    shown = _interaction_ids(payload) & set(pending.get("interaction_ids") or [])
+    shown = _interaction_ids(wake) & set(pending.get("interaction_ids") or [])
     if shown and run_id:
         seen = dict(getattr(ctx, "_sleep_interaction_seen", None) or {})
         seen[run_id] = sorted(set(seen.get(run_id) or ()) | shown)
@@ -866,18 +862,17 @@ def _wake_source_read(ctx: Any, done: Optional[tuple]) -> None:
 
 
 def _wake_text_delivered(ctx: Any, text: str) -> None:
-    """A complete text naming a wake: a spilled envelope's source waits to be read, the wake itself is shown."""
+    """A complete text naming a wake: a spilled envelope's source waits to be read, the wake itself is shown, and an
+    ended run's answer that came whole inside it is read, as in the ordinary result of a wait."""
+    from ouroboros.delegate_output import acknowledge_staged_output_delivery
     from ouroboros.working_checkpoint import defer_content_ack
 
-    try:
-        payload = json.loads(text)
-    except (TypeError, ValueError):
-        payload = None
-    delivery = payload.get("wake_delivery") if isinstance(payload, dict) else None
+    delivery = _payload(text, "")[0].get("wake_delivery")
     if isinstance(delivery, dict) and delivery.get("complete") is False:
         if isinstance(delivery.get("source"), dict) and delivery["source"].get("sha256"):
             _await_wake_source(ctx, delivery["source"], {}, {})
         return
+    acknowledge_staged_output_delivery(ctx, {}, {"result": text})
     stage_pending_wake_exposure(ctx, text)
     defer_content_ack(ctx, lambda: acknowledge_pending_wake(ctx, text))
 
@@ -886,67 +881,62 @@ def acknowledge_pending_wake(ctx: Any, delivered: Any = None) -> bool:
     """Acknowledge only run wakes named by the persisted delivered envelope.
 
     A refusal while a wake is pending is recorded with its reason
-    (``delegate_supervision_wake_ack_refused``); that wake stays pending, so its replay is the retry."""
+    (``delegate_supervision_wake_ack_refused``); the replay of a wake it leaves pending is the retry.
+    A state save that raises is recorded the same way, then raises (``_acknowledge_run_wake``)."""
+    data = checkpoints.read(_state_path(ctx))  # one snapshot of every run; each ACK's own save merges under the lock
+    pending = [{**run, "run_id": run_id} for run_id, run in data["runs"].items() if run.get("pending_wake")
+               and not run["pending_wake"].get("acknowledged_at")]
     try:
         payload = json.loads(delivered) if isinstance(delivered, str) else delivered
     except (TypeError, ValueError):
-        return _ack_refused(ctx, None, "delivered_text_unparseable")
-    ids = _wake_ids(payload)
-    states = [_load_state(ctx, run_id) for run_id in checkpoints.read(_state_path(ctx))["runs"]]
-    pending = [state for state in states if state.get("pending_wake")
-               and not state["pending_wake"].get("acknowledged_at")]
-    selected = [state for state in pending if state["pending_wake"].get("wake_id") in ids]
+        return _ack_refused(ctx, pending, "delivered_text_unparseable")
+    wakes = _wakes(payload)
+    selected = [run for run in pending if run["pending_wake"].get("wake_id") in wakes]
     if pending and not selected:  # e.g. an earlier wake's source read whole after that wake was acknowledged
-        return _ack_refused(ctx, pending, "pending_wake_not_named", delivered_wake_ids=sorted(ids))
-    for state in selected:  # each names its wake: ``payload`` is a parsed delivery that names it
-        if reason := _acknowledge_run_wake(ctx, payload, state):
+        return _ack_refused(ctx, pending, "pending_wake_not_named", delivered_wake_ids=sorted(wakes))
+    for run in selected:  # each run's own wake, as this delivery carried it
+        state = checkpoints.view_of(data, run["run_id"])
+        if reason := _acknowledge_run_wake(ctx, wakes[run["pending_wake"]["wake_id"]], state):
             return _ack_refused(ctx, [state], reason)
     return True
 
 
-def _ack_refused(ctx: Any, states: Optional[list], reason: str, **facts: Any) -> bool:
-    """Diagnostics only: one row per wake still pending, naming why this acknowledgement was refused."""
+def _ack_refused(ctx: Any, states: list, reason: str, **facts: Any) -> bool:
+    """Diagnostics only: one row per pending wake this call did not acknowledge, naming why."""
     try:
-        for state in (states if states is not None else [
-                _load_state(ctx, run_id) for run_id in checkpoints.read(_state_path(ctx))["runs"]]):
-            pending = state.get("pending_wake") or {}
-            if pending and not pending.get("acknowledged_at"):
-                _emit(ctx, "delegate_supervision_wake_ack_refused", {
-                    "run_id": str(state.get("run_id") or ""), "wake_id": str(pending.get("wake_id") or ""),
-                    "reason": reason, "attempt_key": _attempt_key(ctx), **facts})
+        for state in states:
+            _emit(ctx, "delegate_supervision_wake_ack_refused", {
+                "run_id": str(state.get("run_id") or ""), "wake_id": str(state["pending_wake"].get("wake_id") or ""),
+                "reason": reason, "attempt_key": _attempt_key(ctx), **facts})
     except Exception:
         log.debug("Refused wake acknowledgement left no diagnostic row", exc_info=True)
     return False
 
 
-def _acknowledge_run_wake(ctx: Any, payload: Any, state: dict) -> str:
-    """Acknowledge one run's pending wake that the delivered ``payload`` names: ``""``, else why not."""
+def _acknowledge_run_wake(ctx: Any, wake: dict, state: dict) -> str:
+    """Acknowledge one run's pending wake, delivered as ``wake``: ``""``, else why not.
+
+    Its mail's receipts come first, then the saved run state, which alone is the acknowledgement: the wait, the
+    recovery and a fault's disclosure read it. Rows follow this call's own commit. No decision reads the
+    ``delegate_supervision_wake_acknowledged`` one, so losing it neither refuses the acknowledgement nor replays a
+    wake already read. When the save raised, or was superseded by a record already past this wake, the saved record
+    decides (``checkpoints.saved_acknowledgement``): a write that landed before the failure is this commit, its row
+    naming the error; another writer's commit gets no row here (the terminal fact keeps only its latest attempt);
+    an unproven one is refused, and a raised save still raises. ``state`` stays as read, so the refusal names the
+    wake this call was given."""
     pending = state["pending_wake"]
-    expected = str(pending.get("wake_id") or "")
+    run_id, expected = str(state.get("run_id") or ""), str(pending.get("wake_id") or "")
     attempt = _attempt_key(ctx)
     from ouroboros.owner_mailbox import acknowledge_task_messages
 
     mailbox_ids = [str(item) for item in (pending.get("mailbox_ids") or []) if str(item)]
-    seen_mailbox_ids = [
-        str(item) for item in (pending.get("seen_mailbox_ids") or []) if str(item)
-    ] or [
-        str(item.get("msg_id") or "")
-        for item in (
-            pending.get("payload", {}).get("wake_events", [])
-            if isinstance(pending.get("payload"), dict) else []
-        )
-        if isinstance(item, dict) and str(item.get("msg_id") or "")
-    ]
-    wake_events = (
-        pending.get("payload", {}).get("wake_events", [])
-        if isinstance(pending.get("payload"), dict) else []
-    )
+    stored = pending.get("payload") if isinstance(pending.get("payload"), dict) else {}
+    wake_events = [item for item in stored.get("wake_events") or [] if isinstance(item, dict)]
+    seen_mailbox_ids = [str(item) for item in (pending.get("seen_mailbox_ids") or []) if str(item)] or [
+        str(item.get("msg_id") or "") for item in wake_events if str(item.get("msg_id") or "")]
     owner_ids = {
-        str(item.get("msg_id") or "")
-        for item in wake_events if isinstance(item, dict)
-        and str(item.get("kind") or "owner_text") not in {
-            *_LOOP_CONTROL_KINDS, KIND_TASK_MESSAGE,
-        }
+        str(item.get("msg_id") or "") for item in wake_events
+        if str(item.get("kind") or "owner_text") not in {*_LOOP_CONTROL_KINDS, KIND_TASK_MESSAGE}
     }
     global_ids = [item for item in mailbox_ids if item not in owner_ids]
     mailbox_root = pathlib.Path(getattr(ctx, "drive_root", custody.custody_root(ctx)))
@@ -964,52 +954,54 @@ def _acknowledge_run_wake(ctx: Any, payload: Any, state: dict) -> str:
         mailbox_root, task_id, mailbox_ids, wake_id=expected, attempt_key=attempt,
     ):
         return "mailbox_acknowledgement_unwritten"
-    if not _emit(ctx, "delegate_supervision_wake_acknowledged", {
-        "run_id": str(state.get("run_id") or ""), "wake_id": expected,
-        "mailbox_ids": mailbox_ids,
-        "attempt_key": attempt,
-        "interaction_ids": list(pending.get("interaction_ids") or []),
-        "coordination": any(
-            isinstance(item, dict)
-            and str(item.get("type") or "").startswith("child_")
-            for item in wake_events
-        ),
-    }):
-        return "acknowledgement_row_unwritten"
     interaction_ids = frozenset(str(item) for item in (pending.get("interaction_ids") or []) if str(item))
     prior_mailbox_ids = (
         state.get("mailbox_acknowledged_ids") or []
         if str(state.get("mailbox_acknowledged_attempt_key") or "") == attempt
         else []
     )
-    state["mailbox_acknowledged_ids"] = sorted({
-        *(str(item) for item in prior_mailbox_ids if str(item)),
-        *seen_mailbox_ids,
-    })
-    state["mailbox_acknowledged_attempt_key"] = attempt
-    state["interaction_acknowledged_ids"] = sorted({
-        *(str(item) for item in (state.get("interaction_acknowledged_ids") or []) if str(item)),
-        *interaction_ids,
-    })
-    coordination_cursor = pending.get("coordination_cursor")
-    if isinstance(coordination_cursor, dict):
-        state["coordination_cursor"] = coordination_cursor
-    pending["acknowledged_at"] = utc_now_iso()
-    state["last_acknowledged_wake"] = pending
-    state["pending_wake"] = {}
-    state["status"] = "awake"
-    _save_state(ctx, state)
-    _record_terminal_acknowledged(ctx, state, pending, expected, attempt)
-    if interaction_ids and state.get("run_id"):
+    acknowledged = {**pending, "acknowledged_at": utc_now_iso(), "acknowledgement_id": uuid.uuid4().hex}
+    view = {
+        **state, "last_acknowledged_wake": acknowledged, "pending_wake": {}, "status": "awake",
+        "mailbox_acknowledged_ids": sorted({
+            *(str(item) for item in prior_mailbox_ids if str(item)), *seen_mailbox_ids}),
+        "mailbox_acknowledged_attempt_key": attempt,
+        "interaction_acknowledged_ids": sorted({
+            *(str(item) for item in (state.get("interaction_acknowledged_ids") or []) if str(item)), *interaction_ids}),
+    }
+    if isinstance(pending.get("coordination_cursor"), dict):
+        view["coordination_cursor"] = pending["coordination_cursor"]
+    save_error: dict[str, Any] = {}
+    own, unproven = True, ""
+    try:
+        if _save_state(ctx, view):  # superseded, so nothing of it was written
+            own, unproven = checkpoints.saved_acknowledgement(_state_path(ctx), run_id, acknowledged)
+    except Exception as exc:
+        save_error = {"stage": "wake_acknowledgement", "error_type": type(exc).__name__,
+                      "errno": getattr(exc, "errno", None)}
+        own, unproven = checkpoints.saved_acknowledgement(_state_path(ctx), run_id, acknowledged)
+        if unproven:
+            _ack_refused(ctx, [state], unproven, **save_error)
+            raise
+    if unproven:
+        return unproven
+    if own:
+        _emit(ctx, "delegate_supervision_wake_acknowledged", {
+            "run_id": run_id, "wake_id": expected, "mailbox_ids": mailbox_ids, "attempt_key": attempt,
+            "interaction_ids": list(pending.get("interaction_ids") or []),
+            "coordination": any(str(item.get("type") or "").startswith("child_") for item in wake_events),
+            **save_error,
+        })
+        _record_terminal_acknowledged(ctx, state, pending, expected, attempt)
+    if interaction_ids and run_id:
         from ouroboros.delegate_interactions import _REPORTED_INTERACTIONS
 
-        run_id = state["run_id"]
         _REPORTED_INTERACTIONS[run_id] = frozenset(set(_REPORTED_INTERACTIONS.get(run_id, ())) | interaction_ids)
     # Compatibility for direct ACK consumers (the UNKNOWN hold): only a saved receipt
     # records exposure, since the hold drops a receipt whose ACK failed (#2142).
     # Loop/startup consumers stage BEFORE saving.
     if expected:
-        _record_exposure(ctx, payload, pending, str(state.get("run_id") or ""))
+        _record_exposure(ctx, wake, pending, run_id)
     return ""
 
 
@@ -1106,7 +1098,7 @@ def run_wait_reason(ctx: Any, runs: Any = None) -> str:
     input and controls, a question of any run this task owns, the selected runs' terminals, the chosen
     time): the task's own cancel intent or spent deadline, a selected peer run's lost observation (once
     per episode), and a direct child's attention beacon or terminal past the coordination cursor the
-    last acknowledged wake committed. Reads only: no cursor moves here, no child's artifacts are
+    last read wake committed. Reads only: no cursor moves here, no child's artifacts are
     materialized for it, and a quiet tick reads no row of a child that cursor holds settled unless a
     pointer redirects it or the queue names it (``_coordination_wakes(readiness=True)``)."""
     from ouroboros.delegate_collection import peer_observation_lost_wake
@@ -1153,11 +1145,14 @@ def _target_run(ctx: Any, run_ids: list[str], woke_by: str) -> str:
 
 
 def _replay(ctx: Any, run_ids: list[str]) -> tuple[Optional[ToolResult], dict[str, dict[str, Any]]]:
-    """``(replay, states)``: an earlier wake of a selected run still unacknowledged, rendered marked
-    (``replay_of``) — the only retry of a refused or lost acknowledgement, returned before any sleep is
-    armed or any new wake published — else ``None`` and the runs' states."""
+    """Return a pending wake marked as a replay before sleeping or publishing, plus the runs' states.
+    An active hold skips repeated wakes unless a question may still need an answer."""
+    from ouroboros.delegate_hold import repeats_before_hold
+
     states = {run_id: _load_state(ctx, run_id) for run_id in run_ids}
     for run_id, state in states.items():
+        if repeats_before_hold(ctx, state):
+            continue
         replay = _pending_payload(ctx, state)
         if replay:
             _emit(ctx, "delegate_supervision_wake_replayed", {
@@ -1243,6 +1238,9 @@ def _publish(ctx: Any, descriptor: dict[str, Any], woke_by: str = "", *, questio
                 "last_seq": payload["last_seq"] if type(payload.get("last_seq")) is int else cursor}
         _emit(ctx, "delegate_supervision_checkpoint_consumed", {
             "run_id": target, "reason": reason, "consumed_by": "scheduled_checkpoint" if due else "real_event"})
+    from ouroboros.delegate_collection import observation_loss
+    if payload.get("status") != "terminal" and (lost := observation_loss(held)):
+        payload["observation_lost"] = lost  # whatever this read said: this wake's acknowledgement retires that episode
     if not woke_by.startswith("control:"):
         from ouroboros.model_sleep import question_sources
 
@@ -1278,6 +1276,9 @@ def _publish(ctx: Any, descriptor: dict[str, Any], woke_by: str = "", *, questio
         "coordination_cursor": next_coordination_cursor,
         "created_at": utc_now_iso(),
     }
+    # The number is taken now: a later publication reads the children later, whichever wake is acknowledged first.
+    state["coordination_cursor"] = {**(state.get("coordination_cursor") or {}),
+                                    "publication": next_coordination_cursor["publication"]}
     _save_state(ctx, state, "wake_publication")  # another publication that landed first is the wake, rendered instead
     payload, wake_id = state["pending_wake"]["payload"], state["pending_wake"]["wake_id"]
     _emit(ctx, "delegate_supervision_wake_pending", {
@@ -1536,12 +1537,12 @@ class UnknownHoldUnreadable(Exception):
     """The durable hold latch exists but cannot be read (fail closed)."""
 
 
-def write_unknown_hold(ctx: Any, run_id: str, hold: dict[str, Any]) -> None:
+def write_unknown_hold(ctx: Any, run_id: str, hold: dict[str, Any], **task_facts: Any) -> None:
     # run_id is deliberately unused: loaded with the reset-proof empty run_id,
     # so latching for a NEWER leaf cannot rebuild the state and wipe the
     # journal cursor or an unacked wake; the run id travels inside ``hold``.
     state = _load_state(ctx, "")
-    state["unknown_provider_hold"] = dict(hold)
+    state.update(task_facts, unknown_provider_hold=dict(hold))
     _save_state(ctx, state)
 
 

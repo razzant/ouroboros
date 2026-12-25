@@ -25,8 +25,9 @@ from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS as RESERVED_TEM
 from ouroboros.schedule_contract import WATCH_TRIGGER_KEYS as _WATCH_KEYS, without_place_carrier
 from ouroboros.utils import atomic_write_json, in_worker_process, read_json_dict, utc_now_iso
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
+from supervisor import schedule_notes as notes
 from supervisor.schedule_time import (
-    firing_point,
+    decode_schedule_table, encode_schedule_table, firing_point,
     note_pass,
     parse_schedule_time as _parse_schedule_time,
     prune_consumed_once_records as _prune_consumed_once,
@@ -34,7 +35,7 @@ from supervisor.schedule_time import (
     schedule_next_run as _schedule_next_run,  # noqa: F401 -- lifecycle writer seam
     table_identity,
 )
-from supervisor.schedule_view import _is_consumed_once, decorate, schedule_display_definition, schedule_lifecycle_status
+from supervisor.schedule_view import decorate, schedule_display_definition, schedule_lifecycle_status, told_end, withdrawal_restorable
 from supervisor.schedule_view import needs_outcome_scan as _needs_outcome_scan
 
 log = logging.getLogger(__name__)
@@ -67,15 +68,15 @@ SCHEDULE_ACTIONS: frozenset[str] = frozenset({"disable", "delete", "restore"})
 # be stale, so these are always taken from the row on disk instead of the payload.
 _RUNTIME_OWNED_FIELDS: tuple[str, ...] = (
     "source", "skill", "created_at", "last_run_at", "last_task_id", "last_error",
-    "last_outcome", "previous_run_open",
+    "last_outcome", "previous_run_open", "paused_at_retirement",
     # The occurrence protocol's host facts (supervisor/schedule_occurrence.py).
     "occurrence", "hold", "continuation_of", "delete_requested_at", "delete_requested_by", "delete_reason",
     "watch_state",  # what a watch's reader observed (supervisor/schedule_watch.py)
 )
 # Audit only lifecycle and assignment facts, never the private task template.
 _AUDIT_ROW_KEYS: tuple[str, ...] = (
-    "id", "name", "enabled", "source", "skill", "trigger", "timezone",
-    "created_at", "updated_at", "last_run_at", "last_task_id", "completed_at",
+    "id", "name", "enabled", "source", "skill", "trigger", "timezone", "keep_awake", "until",
+    "created_at", "updated_at", "last_run_at", "last_task_id", "completed_at", "paused_at_retirement",
     "next_run_at", "delete_requested_at", "delete_requested_by", "delete_reason", "writer_kind",
     "followup_relation", "followup_origin", "followup_hold", "followup_wait",
 )
@@ -213,7 +214,7 @@ def list_scheduled_tasks(drive_root: pathlib.Path | None = None) -> Dict[str, An
     if not isinstance(tasks, list):
         data["tasks"] = []
     data.setdefault("schema_version", 1)
-    return data
+    return decode_schedule_table(data)
 
 
 @_schedule_phase("table_read")
@@ -278,7 +279,7 @@ def load_schedule_store(drive_root: pathlib.Path | None = None) -> Dict[str, Any
             "because a write would drop them without saying so")
     data.setdefault("schema_version", 1)
     data["tasks"] = rows
-    return data
+    return decode_schedule_table(data)
 
 
 def _bounded_projection_text(value: Any, limit: int = _SCHEDULE_FIELD_CHARS) -> str:
@@ -345,7 +346,7 @@ def _schedule_projection_row(raw: Dict[str, Any]) -> Dict[str, Any]:
     row["active"] = status == "active"
     row["consumed"] = status == "consumed"
     row["retained"] = status in {"consumed", "held", "delete_pending"}
-    row["restorable"] = (status == "delete_pending" and not _is_consumed_once(raw)) or bool(
+    row["restorable"] = withdrawal_restorable(raw) or bool(
         raw.get("followup_hold") and raw.get("hold_persisted", True))
     row["delete_pending"] = status == "delete_pending"
     if row["delete_pending"]:
@@ -369,11 +370,11 @@ def _schedule_projection_row(raw: Dict[str, Any]) -> Dict[str, Any]:
         row["occurrence"] = {key: str(occurrence.get(key) or "") for key in ("phase", "task_id", "due_at")}
     facts = decorate(raw, datetime.datetime.now(datetime.timezone.utc))
     for key in ("display_name", "kind", "timezone", "destination", "outcome", "previous_run_open", "waiting_detail",
-                "withdrawal", "author", "requires_consciousness", "watch_status"):
+                "withdrawal", "author", "requires_consciousness", "watch_status", "keeps_awake"):
         if key in facts:
             row[key] = facts[key]
-    row.update({key: _bounded_projection_text(raw[key], 16) for key in ("own_time_wait", "own_time_observation")
-                if raw.get(key)})
+    row.update({**told_end(raw), **{key: _bounded_projection_text(raw[key], 16)
+                                    for key in ("own_time_wait", "own_time_observation") if raw.get(key)}})
     row["display_name"] = _bounded_projection_text(row["display_name"])
     return row
 
@@ -464,7 +465,7 @@ def schedule_activity_projection(data: Dict[str, Any], *, agent_audience=None) -
     """
     from supervisor.schedule_lifecycle import assignment_revision
 
-    out = dict(data or {})
+    out = {key: value for key, value in (data or {}).items() if key != "discarded_preparations"}  # host cleanup only
     tasks = []
     for raw in out.get("tasks") or []:
         if not isinstance(raw, dict):
@@ -483,14 +484,13 @@ def schedule_activity_projection(data: Dict[str, Any], *, agent_audience=None) -
 
 
 @_schedule_phase("table_write")
-def _write_scheduled_tasks(data: Dict[str, Any], drive_root: pathlib.Path | None = None) -> None:
-    # Author the stamp at the write seam (CPL4-C7): reads default it, but a
-    # document that only ever gains its version in memory leaves the durable
-    # file unversioned for every out-of-process reader.
+def _write_scheduled_tasks(data: Dict[str, Any], drive_root: pathlib.Path | None = None, *, note_drafts=None) -> None:
+    """Stamp the durable schema for out-of-process readers, not just readers that default it (CPL4-C7)."""
     data.setdefault("schema_version", 1)
     path = _scheduled_tasks_path(drive_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if atomic_write_json(path, data, trailing_newline=True) is False:
+    if note_drafts:
+        return notes.write(path, data, note_drafts, lambda: datetime.datetime.now(datetime.timezone.utc), drive_root or _queue().DRIVE_ROOT)
+    if atomic_write_json(path, encode_schedule_table(data), trailing_newline=True) is False:
         raise OSError("scheduled task store write returned False")
 
 
@@ -743,8 +743,7 @@ def _pass_candidates(rows, views, reads, outcomes, now):
         asleep = sleeping_claim_id(row, reads, now) if occurrence else ""
         transition = needs_skill_adoption(row) or (occurrence and not asleep)
         timing = firing_point(row, now) if view is not None and not (transition or view.get("busy")) else None
-        # Old disabled rows can still owe an accepted task. A pending row and a signed receipt,
-        # not the status seen here, authorize that repair under Q.
+        # A pending row and signed receipt can authorize repair even after disable.
         if (transition or row.get("previous_run_open") or str(row.get("id") or "") in outcomes or timing is not None
                 or (view is not None and (restriction_change(row, view)[1]
                     or (reads.rows.get(binding_task_id(row)) or {}).get("status") == "scheduled"))):
@@ -806,7 +805,7 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
     Occurrences prepare resources/billing off-lock and admit separately under
     both locks. Confirmed contention defers; unreadable authority stays unknown."""
     from ouroboros.retention import age_cutoff, get_gc_retention_days
-    from supervisor import schedule_notes as notes, schedule_occurrence as occurrences
+    from supervisor import schedule_occurrence as occurrences
     from supervisor.followup_policy import confirm_policy_result, control_guard, scan_policy, refresh_policy
     from supervisor.schedule_lifecycle import _adopt_stored_row
     from supervisor.task_ownership import TaskOwnershipRead
@@ -814,8 +813,7 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
     if stop is not None and stop():
         return
     root = _queue().DRIVE_ROOT
-    # Keep the identity *before* this atomic read. A write during preparation invalidates the
-    # selection, including a skipped row or a new Restart episode. Never acknowledge its version.
+    # Read identity first: a write during preparation invalidates the whole selection, even skipped rows.
     path = _scheduled_tasks_path(root)
     identity = table_identity(path)
     try:
@@ -846,23 +844,23 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
         note_pass(root, snapshot, identity, retention_sec, min(scanned_at, datetime.datetime.now(datetime.timezone.utc)),
                   observe_legacy=observe_legacy)
         occurrences.retain_deferred(rows)
+        occurrences.release_discarded_preparations(root, snapshot, stop=stop)
         return
 
-    claims, due_notes = [], []
+    claims, note_drafts, fresh_rollbacks = [], [], {}
+    rollback_key = occurrences._DISCARDED_PREPARATIONS
+    old_rollbacks = snapshot.get(rollback_key)
     own_reading: Dict[str, bool] = {}  # one switch reading for this pass's first look
     read_policy_result = partial(confirm_policy_result, policy_reads)
     with schedule_transaction(root):
-        wake_cutoff = scanned_at  # a neighbour not selected here may become due during the pass
         if (stop is not None and stop()) or table_identity(path) != identity:
             return
         try:
             data = load_schedule_store(root)
         except ScheduleStoreUnreadable:
-            # The pass writes the table back at its end; on unreadable bytes that
-            # would replace every row with an empty document. Skip instead.
             log.error("Scheduled task store is unreadable; skipping this scheduler pass")
             return
-        changed = False
+        changed, wake_cutoff = False, scanned_at  # an unselected neighbour may become due during the pass
         current = data["tasks"]
         if (data.get("followup_restart") != snapshot.get("followup_restart") or
                 any(i >= len(current) or current[i] != rows[i] for i in candidates.keys() | aged)):
@@ -900,8 +898,7 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
             if view.get("busy"):
                 continue
             if (in_flight := isinstance(record.get("occurrence"), dict)):
-                # An occurrence in flight is decided from durable facts first — even on a
-                # disabled row: admission already happened, later changes are future-only.
+                # Reconcile accepted work even on a disabled row: edits are future-only.
                 if occurrences.holding(record, datetime.datetime.now(datetime.timezone.utc)):
                     continue
                 try:
@@ -914,8 +911,11 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
                     continue  # an unadmitted own claim is neither prepared nor rewritten while own time is off
                 changed = changed or verdict not in {"live", "retry"}
                 if verdict == "reconsider":
-                    # Unstarted work follows the current authored timing/control.
-                    occurrences.discard_claim(record)
+                    tid = str(record["occurrence"].get("task_id"))
+                    occurrences.discard_claim(record, store=data)  # save any owned preparation's rollback address with the discard
+                    if isinstance(obligations := data.get(rollback_key), dict) and (token := obligations.get(tid)) and (
+                            not isinstance(old_rollbacks, dict) or old_rollbacks.get(tid) != token):
+                        fresh_rollbacks[tid] = token
                 elif verdict == "settled":
                     occurrences.settle(record)
                 elif verdict in {"prepare", "republish"}:
@@ -924,7 +924,7 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
                 else:
                     continue
             wake_cutoff = min(wake_cutoff, selected_at := datetime.datetime.now(datetime.timezone.utc))
-            if adoption or in_flight or (timing is not None and (selected_at < scanned_at or "next_run_at" in timing[2])):
+            if adoption or in_flight or (timing is not None and (selected_at < scanned_at or "next_run_at" in timing[2] or record.get("until"))):
                 timing = firing_point(record, selected_at)
             if timing is None:
                 continue
@@ -962,15 +962,12 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
                         or _parse_schedule_time(due_at, now.tzinfo).timestamp() > applied.timestamp())):
                     continue  # a backward step neither mints a claim nor consumes a reminder
                 if is_note:
-                    note, note_changed = notes.consume(record, due_at, applied.astimezone(now.tzinfo))
-                    due_notes.extend([note] if note else [])
-                    changed = changed or note_changed
+                    if draft := notes.consume(record, due_at, applied.astimezone(now.tzinfo)):
+                        note_drafts.append(draft)
                 else:
                     claims.append(occurrences.claim(record, due_at))
                     changed = True
-        # Consumed one-shot receipts age out past the unified GC retention (DEVELOPMENT
-        # Runtime Cleanup SSOT; enabled records are never pruned — see the helper).
-        # Retention also sees rows just changed by adoption or occurrence settlement.
+        # Retention sees durable one-shot receipts, including any settled in this pass.
         retention_rows = [current[i] for i in sorted(candidates.keys() | aged)]
         removals = _remove_withdrawn(data, root, cutoff, reads=reads, rows=retention_rows)
         kept, pruned = _prune_consumed_once(retention_rows, cutoff,
@@ -978,8 +975,8 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
         if pruned:
             removed = {id(row) for row in retention_rows} - {id(row) for row in kept}
             data["tasks"], changed = [row for row in current if id(row) not in removed], True
-        if changed or removals:
-            if _write_scheduled_tasks(data) is False:
+        if changed or removals or note_drafts:
+            if _write_scheduled_tasks(data, **({"note_drafts": note_drafts} if note_drafts else {})) is False:
                 return
             for before, audit in removals:
                 if not _audit_schedule_mutation(phase="outcome", result="removed", before=before, **audit):
@@ -987,10 +984,12 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
         identity = table_identity(path)  # the exact version decided here; a later writer wakes the duty
     if signatures is None or sleeping.isdisjoint(signatures):  # busy keeps the observation wake; new receipt replans now
         note_pass(root, data, identity, retention_sec, min(wake_cutoff, datetime.datetime.now(datetime.timezone.utc)), observe_legacy=observe_legacy)
-    if changed or removals:
+    notes.deliver([draft.note for draft in note_drafts if draft.note], root)
+    if changed or removals or note_drafts:
         _queue().persist_queue_snapshot(reason="scheduled_tasks")  # a refresh, not the admission barrier below
-    notes.deliver(due_notes, root)
     occurrences.retain_deferred(data.get("tasks") or [])
+    if fresh_rollbacks:
+        occurrences.release_discarded_preparations(root, {rollback_key: fresh_rollbacks}, stop=stop)
     prepared = []
     for claimed in claims:
         if stop is not None and stop():
@@ -998,3 +997,4 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
         prepared.append(occurrences.prepare(claimed))
     if prepared:
         occurrences.admit(prepared, stop=stop)
+    occurrences.release_discarded_preparations(root, snapshot, stop=stop)

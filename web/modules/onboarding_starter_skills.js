@@ -17,6 +17,7 @@
 // sentence with its choices, which Finish still applies.
 import { skillSourcesApi } from './api_client.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
+import { saidMetaParts } from './harness_presentation.js';
 import { fmt } from './i18n.js';
 import { createConnectionCard, normalizeConnection } from './onboarding_connection_card.js';
 
@@ -179,11 +180,11 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
     const loading = Promise.resolve().then(refresh);
 
     function pendingText() {
-        return [reading() ? 'Reading the Ouroboros hub…' : '',
-            useDefaults() ? 'If you finish before it is ready, Ouroboros installs the default starter list once it can read the hub.' : '',
-            state.error && state.status === 'ready' ? `The list couldn’t be refreshed (${state.error}).` : ''].filter(Boolean).join(' ');
+        const words = [reading() ? 'Reading the Ouroboros hub…' : '',
+            useDefaults() ? 'If you finish before it is ready, Ouroboros installs the default starter list once it can read the hub.' : ''].filter(Boolean).join(' ');
+        return state.error && state.status === 'ready' ? saidMetaParts([words, fmt('The list couldn’t be refreshed ({error}).', { error: state.error })], ' ') : words;
     }
-    const unreadText = () => `The list couldn’t be read (${state.error}). Ouroboros installs the recommended skills after it starts. Manage them in Extensions › Skills.`;
+    const unreadText = () => fmt('The list couldn’t be read ({error}). Ouroboros installs the recommended skills after it starts. Manage them in Extensions › Skills.', { error: state.error });
     // Counts are composed words (`fmt`): the span keeps its mark, so the overlay never keys a number of its own.
     const COUNT = '{n} of {total} ticked';
     const countText = () => fmt(COUNT, { n: tickedItems().length, total: items().length });
@@ -248,12 +249,19 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
     // the two choices per row (Settings' words) wait behind it.
     function trustHtml() {
         if (!state.rows.length) return '';
+        const added = {};  // the hubs the owner added: their names are values of the sentence, never asked of the translator
+        const inLine = (row) => {
+            if (SOURCE_WORDS[row.part]) return sourceWords(row, true);
+            const slot = `hub${Object.keys(added).length + 1}`;
+            added[slot] = row.name;
+            return sourceWords({ ...row, name: `{${slot}}` }, true);
+        };
         const say = (trusted, verb) => {
-            const names = state.rows.filter((row) => (state.trust[row.id] === 'trusted') === trusted).map((row) => sourceWords(row, true));
+            const names = state.rows.filter((row) => (state.trust[row.id] === 'trusted') === trusted).map(inLine);
             return names.length ? `${names.join(' and ')} ${verb}` : '';
         };
-        const line = capital([say(true, 'install without a review'), say(false, 'are reviewed first')].filter(Boolean).join('; ')) + '.';
-        const rows = state.rows.map((row) => `<span class="skills-starter-trust-row"><strong>${escapeHtml(sourceWords(row, false))}</strong>
+        const line = fmt(capital([say(true, 'install without a review'), say(false, 'are reviewed first')].filter(Boolean).join('; ')) + '.', added);
+        const rows = state.rows.map((row) => `<span class="skills-starter-trust-row"><strong${SOURCE_WORDS[row.part] ? '' : ' data-i18n-authored'}>${escapeHtml(sourceWords(row, false))}</strong>
             ${[['trusted', 'Install without review'], ['review', 'Review each skill']].map(([value, choice]) => `<button type="button" class="selection-pill${state.trust[row.id] === value ? ' active' : ''}" aria-pressed="${state.trust[row.id] === value ? 'true' : 'false'}" data-starter-trust="${escapeHtml(row.id)}" data-trust="${value}">${choice}</button>`).join('')}</span>`).join('');
         return `<div class="skills-starter-trust"><p class="skills-starter-sub">${escapeHtml(line)} <button type="button" class="skills-starter-change ui-hit-area" data-starter-trust-toggle aria-expanded="${state.trustOpen}">${state.trustOpen ? 'Hide' : 'Change'}</button></p>
             ${state.trustOpen ? `${rows}<span class="skills-starter-sub">Suggested choices apply until you choose.</span>` : ''}</div>`;
@@ -298,7 +306,8 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
             if (caret && field?.setSelectionRange) field.setSelectionRange(...caret);  // typing goes on where it was
             const again = anchor && host.querySelector(`[data-starter-skill="${quote(anchor.id)}"]`);
             const moved = again ? layoutTop(again) - anchor.top : 0;
-            if (moved) host.ownerDocument?.defaultView?.scrollBy(0, moved);
+            const view = moved && host.ownerDocument?.defaultView;
+            if (view) view.scrollTo({ top: view.scrollY + moved });  // never `scrollBy`: chat_reading_position.js
         };
     }
 

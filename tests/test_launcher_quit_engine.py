@@ -10,7 +10,6 @@ holder/rename witness is ``scripts/claudexor_quit_witness.py``.
 """
 import atexit
 import io
-import json
 import logging
 import os
 import signal
@@ -1007,7 +1006,7 @@ def test_the_desktop_close_body_ends_the_engine_after_starters_and_before_the_lo
 def test_stopped_window_teardown_signals_only_proven_companions(close_body, tmp_path, monkeypatch, door, keep,
                                                               engine, reason):
     import launcher
-    from ouroboros import launcher_background, platform_layer, process_custody
+    from ouroboros import launcher_background, process_custody
     from ouroboros.launcher_startup_failure import CrashFuse
 
     background, events = close_body
@@ -1016,35 +1015,20 @@ def test_stopped_window_teardown_signals_only_proven_companions(close_body, tmp_
         background.renderer.failed = True
     else:
         background.stopped = CrashFuse.status
-    state = tmp_path / "state"
-    state.mkdir(exist_ok=True)
-    # Both the recorded PID and the old listening port may now belong to someone else.
-    # Only the match on a pinned recipient authorizes a stop request, never its listed port.
-    companions = {name: {"pid": pid, "skill_name": "skill", "name": name, "ports": [8123 + pid]}
-                  for name, pid in [("own", 41), ("other", 42)]}
-    (state / "extension_companions.json").write_text(json.dumps(companions))
-    rows = {(pid, f"companion:skill:{name}"): {"pid": pid}
-            for name, pid in [("own", 41), ("other", 42)]}
-    target = object()
     monkeypatch.setattr(launcher, "_data_root", lambda: tmp_path)
     monkeypatch.setattr(launcher_background, "keep_running_choice", lambda: keep)
     monkeypatch.setattr(launcher, "_cleanup_recorded_server_process",
-                        lambda reason, *, bounded: events.append((reason, bounded)) or [])
+                        lambda reason, bounded: events.append((reason, bounded)) or [])
     child = SimpleNamespace(pid=67, kill=lambda: events.append("captured child stop"))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [child])
-    monkeypatch.setattr(process_custody, "_limited_ledger_rows", lambda root: rows)
-    monkeypatch.setattr(process_custody, "process_fingerprint_matches",
-                        lambda row, *, require_measured: require_measured and row["pid"] == 41)
-    monkeypatch.setattr(process_custody, "pid_is_alive", lambda _pid: True)
-    monkeypatch.setattr(platform_layer, "capture_process_stop_target", lambda pid: (events.append(("pin", pid)), target)[1])
-    monkeypatch.setattr(platform_layer, "request_process_tree_kill",
-                        lambda pin: events.append(("request", pin)) or {"requested": True})
-    # native_guard rejects raw PID/port kills, even if the finalizer catches its error.
+    monkeypatch.setattr(process_custody, "stop_recorded_companions",
+                        lambda root, log, bounded: events.append(("companions", root, bounded)))
+    # native_guard rejects raw PID kills, even if the finalizer catches its error.
     if door == "close":
         assert background.window_closed() is False
     else:
         background.request_quit()
-    assert _closed(events) == ["stop agent", (reason, True), ("pin", 41), ("request", target), "captured child stop",
+    assert _closed(events) == ["stop agent", (reason, True), ("companions", tmp_path, True), "captured child stop",
                                *engine, "release lock", ("exit", 0)]
 
 
@@ -1530,7 +1514,7 @@ def test_a_real_panic_during_a_quit_stop_requests_the_ledgered_engine_at_once(mo
     for path in ("ouroboros.startup_historical_audit.audit.stop", "ouroboros.maintenance.child.stop",
                  "ouroboros.storage.count.stop", "ouroboros.storage_free.free.stop"):
         monkeypatch.setattr(path, lambda: None)
-    for path in ("ouroboros.tools.shell.kill_all_tracked_subprocesses", "ouroboros.workspace_executor.kill_all_foreground",
+    for path in ("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", "ouroboros.workspace_executor.kill_all_foreground",
                  "ouroboros.tools.services.kill_all_services", "ouroboros.extension_companion.panic_kill_all"):
         monkeypatch.setattr(path, lambda *a, **kw: [])
     monkeypatch.setattr("ouroboros.local_model.get_manager", lambda **kw: None)
@@ -1579,7 +1563,7 @@ def test_a_real_panic_during_a_quit_stop_requests_the_ledgered_engine_at_once(mo
     before = set(threading.enumerate())
     try:
         assert entered.wait(5)
-        server_control.execute_panic_stop(None, None, data_dir=tmp_path, panic_exit_code=99,
+        server_control.execute_panic_stop(None, data_dir=tmp_path, panic_exit_code=99,
                                           log=SimpleNamespace(critical=lambda *a: None))
         assert exited.is_set()
         assert {"thread": "panic-retained-daemon", "timeout": 0, "quit_still_stopping": True} in ledger, ledger

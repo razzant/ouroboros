@@ -18,7 +18,7 @@ import pytest
 
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import terminal_delivery as td
-from tests._cancel_intents_shared import local_answer_host
+from tests._cancel_intents_shared import _CaptureQueue, local_answer_host
 from tests._cancel_intents_shared import qenv as _qenv
 
 # The fixture is requested by name as a test parameter, so it is re-bound through a
@@ -183,8 +183,13 @@ def test_dead_worker_recovery_keeps_a_first_direct_launchs_answer_on_its_own_att
     assert current_answer_delivery(qenv.drive, {**stored, "task_id": tid}) == {"state": state}
 
 
-def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qenv, monkeypatch):
-    """A registered answer with a store that refuses the write: no retry, no silent drop."""
+@pytest.mark.parametrize("refused", ["write", "read", "every read"])
+def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qenv, monkeypatch, refused):
+    """A registered answer with a store that refuses the write, or a registry that does not open just then: no retry, no
+    silent drop, and no ending for a work whose answer nobody could look up. The next look decides, by one read of the
+    registry. One that stays shut past the wait ends the work as an unreadable one: its slot and its person are free."""
+    from pathlib import Path
+
     from supervisor import task_reaper, worker_health as health, workers
 
     tid = "store-refuses"
@@ -202,13 +207,103 @@ def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qen
     def refuse(*_args, **_kwargs):
         raise OSError("store unavailable")
 
-    monkeypatch.setattr("ouroboros.task_results.write_task_result", refuse)
+    monkeypatch.setattr(task_reaper, "_finish_self_finalized_task", lambda *_a, **_k: None)
+    registry, real = qenv.drive / "state" / "terminal_deliveries.json", Path.read_text
     worker = SimpleNamespace(proc=SimpleNamespace(pid=4321, is_alive=lambda: False), active_capacity=True)
     job = {"worker": worker, "task_id": tid, "task": task, "meta": {"task": task, "attempt": 1},
            "worker_id": 0, "exitcode": 1, "drive_root": str(qenv.drive)}
-    with pytest.raises(task_reaper.TerminalFileRecoveryPending):
+    opens = []  # how many more reads of the registry the system allows
+
+    def read_text(self, *args, **kwargs):
+        if self == registry:
+            opens.pop() if opens else refuse()
+        return real(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if refused == "write":
+            patch.setattr("ouroboros.task_results.write_task_result", refuse)
+        else:
+            patch.setattr(Path, "read_text", read_text)
+        with pytest.raises(task_reaper.TerminalFileRecoveryPending):
+            health._recover_crashed_task_without_terminal(job, qenv.q)
+        assert load_task_result(qenv.drive, tid)["status"] == "running"
+        if refused == "read":
+            opens.append("once")
+            health._recover_crashed_task_without_terminal(job, qenv.q)
+        elif refused == "every read":
+            job["_outbox_retry_until"] = 0.0  # the wait has passed
+            health._recover_crashed_task_without_terminal(job, qenv.q)
+    if refused == "write":
         health._recover_crashed_task_without_terminal(job, qenv.q)
-    assert load_task_result(qenv.drive, tid)["status"] == "running"
+    stored = load_task_result(qenv.drive, tid)
+    assert (stored["status"], stored["finalization_recovery"]["answer"]) == (
+        "failed", "unreadable" if refused == "every read" else "owed")
+
+
+@pytest.mark.parametrize("refused", [1, 2, "every", "another row"])
+def test_a_restarts_stop_finds_the_answer_a_direct_turn_owes_by_one_read_asked_again(qenv, monkeypatch, refused):
+    """The turn had spoken and only its result was not saved. One refused look wrote "stopped" beside the answer owed;
+    a refused second look put a notice in the words' place. Another owed row that lost its contents hides no answer."""
+    from ouroboros import cancel_intents, terminal_outbox
+    from supervisor import cancel_publication
+
+    tid = "spoke-before-the-stop"
+    write_task_result(qenv.drive, tid, "running", task_attempt=1, execution_owner={"kind": "direct"}, chat_id=1, result="draft")
+    evt = _register(qenv.drive, tid, "owed")
+    cancel_intents.request_cancel(qenv.drive, tid, reason="server_shutdown", source="snapshot_restore")
+    bus = _CaptureQueue()
+    monkeypatch.setattr(qenv.workers, "get_event_q", lambda **_kw: bus)
+    monkeypatch.setattr(qenv.workers, "DRIVE_ROOT", qenv.drive)
+    looks, real = [], terminal_outbox._read_registry
+    if refused == "another row":
+        path = qenv.drive / "state" / "terminal_deliveries.json"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved["pending"][f"cancel:{tid}:earlier"] = None
+        path.write_text(json.dumps(saved), encoding="utf-8")
+
+    def read_registry(root):
+        looks.append(root)
+        if refused in (len(looks), "every"):
+            raise PermissionError(13, "refused just now")
+        return real(root)
+
+    with monkeypatch.context() as patch:
+        for owner in (terminal_outbox, td):
+            patch.setattr(owner, "_read_registry", read_registry)
+        first = qenv.tl.cancel_task_custody(tid)
+        if refused in (1, "every"):
+            assert first == qenv.q.CANCEL_FAILED and load_task_result(qenv.drive, tid)["status"] == "running"
+            assert cancel_intents.active_intent(qenv.drive, tid), "the Stop waits for its next look"
+            if refused == "every":  # and not for ever
+                cancel_publication._OUTBOX_WAITS[tid]["_outbox_retry_until"] = 0.0
+            qenv.tl.cancel_task_custody(tid)
+    stored = load_task_result(qenv.drive, tid)
+    assert not cancel_publication._OUTBOX_WAITS
+    if refused == "every":
+        assert stored["status"] == "cancelled"
+    else:
+        assert (stored["status"], stored["result"]) == ("failed", evt["text"])
+        assert [row["delivery_id"] for row in td.pending_deliveries(qenv.drive)] == [evt["delivery_id"]]
+
+
+def test_a_crashed_works_saved_rounds_wait_for_an_outbox_that_was_not_read(tmp_path, monkeypatch):
+    """Whether its answer is owed is unknown then: "nothing to continue" would start the hours again from the request."""
+    from pathlib import Path
+
+    from ouroboros.working_checkpoint import checkpoint_path, prepare_recovery
+
+    write_task_result(tmp_path, "crashed", "running", chat_id=1, task_attempt=1)
+    checkpoint_path(tmp_path, "crashed", 1, create=True).write_text(json.dumps({
+        "task_id": "crashed", "task_attempt": 1,
+        "working": {"boundary": "post_batch", "seq": 7, "saved_at": "2026-12-24T10:00:00Z"}}), encoding="utf-8")
+    assert td.register_pending_delivery(tmp_path, _event("another-work"))
+    registry, real = tmp_path / "state" / "terminal_deliveries.json", Path.read_text
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == registry else real(self, *a, **k))
+        with pytest.raises(OSError):  # supervisor.worker_health keeps the job for its next look
+            prepare_recovery(tmp_path, "crashed", from_attempt=1, cause="worker_crash")
+    assert prepare_recovery(tmp_path, "crashed", from_attempt=1, cause="worker_crash")["seq"] == 7
 
 
 def test_registered_answer_reads_the_outbox_never_the_result_prose(tmp_path):
@@ -466,8 +561,8 @@ def test_an_adopted_answer_reads_by_its_delivery_on_every_surface_of_its_row(qen
     adopted = adopt_registered_answer(qenv.drive, task, tid, attempt=attempt, cause="app_stop")
     snapshot = "delivered" if send_when == "before_adoption" else "owed"
     if send_when != "before_adoption":
-        assert completion_status_label(adopted, {}) == "Failed" and not adopted["finalization_recovery"]["delivery_bound"]
-        assert outcome_phase(_task_activity_facts(qenv.drive, tid)["display"], {}) == "error"
+        assert completion_status_label(adopted, {}) == "Stopped" and not adopted["finalization_recovery"]["delivery_bound"]
+        assert outcome_phase(_task_activity_facts(qenv.drive, tid)["display"], {}) == "cancelled"
     if send_when == "after_adoption":
         settle_terminal_projection(qenv.drive, tid, task=task, event_queue=queue)  # delivery owns the re-entry
         sender._handle_send_message(event, host)
@@ -480,7 +575,7 @@ def test_an_adopted_answer_reads_by_its_delivery_on_every_surface_of_its_row(qen
             sender._handle_send_message(queue.get_nowait(), host)
     answer_frames = [frame for frame in sent if frame.get("type") == "chat" and frame.get("content") == event["text"]]
     assert len(answer_frames) == int(delivered)
-    word = "Done" if delivered else "Failed"
+    word = "Done" if delivered else "Stopped"
     stored = load_task_result(qenv.drive, tid)
     recovery = stored["finalization_recovery"]
     assert (stored["status"], stored["reason_code"], stored["terminal_origin"], stored["result"]) == (
@@ -513,7 +608,7 @@ def test_an_adopted_answer_reads_by_its_delivery_on_every_surface_of_its_row(qen
     # summary does not generally copy the latter to the top level, unlike Project's open summary.
     phase = (shown.get("current_outcome", {}).get("outcome_phase") or
              shown.get("historical_terminal", {}).get("phase") or shown.get("outcome_phase"))
-    assert phase == ("done" if delivered else "error")
+    assert phase == ("done" if delivered else "cancelled")
     if delivered and room == "project":
         portal = next(item for item in history(1) if item.get("system_type") == "project_completion_summary")
         assert portal["completion_notice"]["phase"] == "done" and "The answer was delivered." in portal["text"]
@@ -529,6 +624,7 @@ def test_an_adopted_answer_reads_by_its_delivery_on_every_surface_of_its_row(qen
     read = _get_task_result(SimpleNamespace(drive_root=qenv.drive, task_metadata={}), tid)
     handoff = json.loads(read.split("[SUBTASK_OUTCOME]\n", 1)[1].split("\n[/SUBTASK_OUTCOME]", 1)[0])
     assert handoff["finalization_recovery"] == recovery and handoff["outcome_phase"] == phase
+    assert handoff.get("stopped_by") == {"cancelled": "cut off, nobody stopped it"}.get(phase), "never a person's stop"
 
     if send_when == "after_adoption" and room == "project" and attempt == 2:
         from ouroboros import terminal_outbox
@@ -617,7 +713,7 @@ def test_a_receipt_for_another_subject_cannot_finish_the_recovered_answer(tmp_pa
     assert stored["finalization_recovery"]["delivery_bound"] is False
     assert "chat_id" not in stored["finalization_recovery"]
     assert current_answer_delivery(tmp_path, stored).get("state") != "delivered"
-    assert outcome_phase(stored, {}) == "error"
+    assert outcome_phase(stored, {}) == "cancelled"
 
 
 @pytest.mark.parametrize(("attempt_fields", "expected_attempt"), [
@@ -718,7 +814,7 @@ def test_a_stored_adoption_is_never_replaced_by_the_timeout_report_when_its_bind
 def test_one_outbox_read_decides_both_the_binding_and_the_published_ending(tmp_path, monkeypatch):
     """The sender's acknowledgement lands right after a settlement read the outbox (Astra R2). That settlement
     decides from its one read (the answer is still owed: no card); the next publishes Done with the bound answer,
-    never Failed beside a receipt that only a second read saw."""
+    never Stopped beside a receipt that only a second read saw."""
     from ouroboros import terminal_projection as projection
     from ouroboros.working_checkpoint import adopt_registered_answer
     from tests import _dialogue as dialogue_test
@@ -766,7 +862,7 @@ def test_a_late_exact_receipt_binds_an_answer_adopted_after_its_send_was_given_u
     write_task_result(tmp_path, tid, "running", chat_id=1, task_attempt=2)
     event = _register(tmp_path, tid, "exhausted", attempt=2)
     stored = adopt_registered_answer(tmp_path, _task(tid), tid, attempt=2, cause="app_stop")
-    assert (stored["finalization_recovery"]["answer"], outcome_phase(stored, {})) == ("exhausted", "error")
+    assert (stored["finalization_recovery"]["answer"], outcome_phase(stored, {})) == ("exhausted", "cancelled")
     assert td.register_delivery(tmp_path, event["delivery_id"], emitted={**event, "resolved_chat_id": 1})
     assert td.terminal_answer_receipts(tmp_path, tid)["state"] == "delivered"
     with (_publication_lock(tmp_path, tid) if projection_lock == "held" else nullcontext(True)) as held:
@@ -1113,7 +1209,7 @@ def test_dispatched_recovered_card_closes_finalizing_once(tmp_path, monkeypatch,
         assert "terminal_delivery" not in current and td.terminal_answer_receipts(root, tid)["state"] == "delivered"
         assert [f["content"] for f in replies] == [event["text"]] and not incidents
     else:
-        assert current["outcome_phase"] == "error" and current["finalization_recovery"]["delivery_bound"] is False
+        assert current["outcome_phase"] == "cancelled" and current["finalization_recovery"]["delivery_bound"] is False
         delivery = current["terminal_delivery"]
         assert delivery == card["terminal_delivery"] and delivery["state"] == "exhausted"
         assert (delivery["delivery_id"], delivery["chat_id"]) == (did, 1)
@@ -1182,7 +1278,7 @@ def test_late_sender_binding_survives_a_retired_projection_and_receipt_eviction(
         else:
             assert adopted["result"] == adopted["terminal_host_notice"] and not adopted.get("terminal_origin")
         (published,) = [r for r in chat_rows(tmp_path) if r.get("summary_id") == f"task-terminal:{tid}"]
-        assert published["outcome_phase"] == "error" and not projection.terminal_projection_owed(tid, load_task_result(tmp_path, tid))
+        assert published["outcome_phase"] == "cancelled" and not projection.terminal_projection_owed(tid, load_task_result(tmp_path, tid))
         assert "source_pending" not in published["finalization_recovery"] and "_recovered_answer_source" not in published
         assert not td.pending_deliveries(tmp_path) and did in terminal_outbox._read_registry(tmp_path)["answer_bindings"]
         monkeypatch.setattr(terminal_outbox, "_REGISTRY_CAP", 1)
@@ -1199,7 +1295,7 @@ def test_late_sender_binding_survives_a_retired_projection_and_receipt_eviction(
     changed = fault in {"store-busy", "source-unavailable"}
     assert td.replay_pending_deliveries(tmp_path, event_queue=queue) == []
     stored = load_task_result(tmp_path, tid)
-    assert outcome_phase(stored, {}) == ("done" if changed else "error")
+    assert outcome_phase(stored, {}) == ("done" if changed else "cancelled")
     assert stored["result"] == (event["text"] if changed else stored["terminal_host_notice"])
     assert len(frames) - len(before) == int(changed)
     if changed:
@@ -1324,7 +1420,7 @@ def test_legacy_receipt_does_not_confirm_the_recovered_final(tmp_path):
     _register(tmp_path, tid, "delivered", attempt=None)  # original send lacks a producing attempt
     stored = adopt_registered_answer(tmp_path, _task(tid), tid, attempt=2, cause="app_stop")
     recovery = stored["finalization_recovery"]
-    assert (recovery["answer"], recovery["delivery_bound"], outcome_phase(stored, {})) == ("delivered", False, "error")
+    assert (recovery["answer"], recovery["delivery_bound"], outcome_phase(stored, {})) == ("delivered", False, "cancelled")
     assert stored["result"] == stored["terminal_host_notice"] and not stored.get("terminal_origin")
     receipt = current_answer_delivery(tmp_path, stored)
     assert receipt == {"state": "unknown"}
@@ -1358,5 +1454,5 @@ def test_a_hidden_partition_receipt_proves_the_send_but_claims_no_delivery_to_a_
     assert (recovery["answer"], recovery["delivery_bound"], recovery["chat_id"]) == ("delivered", False, 0)
     assert current_answer_delivery(tmp_path, stored) == {"state": "delivered"}
     assert _answer_delivery(tmp_path, stored, 0) == "unknown"
-    assert delivered_answer_cause(stored) == "" and outcome_phase(stored, {}) == "error"
+    assert delivered_answer_cause(stored) == "" and outcome_phase(stored, {}) == "cancelled"
     assert continuation_eligibility(stored, tid)["refusal"] == "finalization_delivery_unconfirmed"

@@ -38,6 +38,12 @@ CALLS_OFF = "Calls (beta) are off."
 SPENDING_LIMIT = "The shared spending limit has been reached."
 
 
+def calls_open() -> bool:
+    """Whether a live call is on in this process, whichever door opened it."""
+    with _active_hosts_lock:
+        return bool(_active_hosts)
+
+
 def end_feature_calls(feature_key, *, reason="calls_disabled", detail=None):
     """Stop this feature's live calls after a confirmed settings write, on every surface."""
     # Only the default host wording is a phrase. A caller's own detail is still literal.
@@ -186,7 +192,7 @@ class LiveConversationTurn(RealtimeTurn):
                     except Exception:
                         current_config = self.config  # failed reads preserve the admitted snapshot
                     if isinstance(current_config, LiveConfig) and not current_config.enabled:
-                        raise RealtimeSetupError.closed("calls_disabled", CALLS_OFF)
+                        raise RealtimeControl.closed("calls_disabled", CALLS_OFF)
                     try:
                         await host.check_opening()
                     except OpeningEnded:
@@ -248,7 +254,8 @@ class LiveConversationTurn(RealtimeTurn):
                                   if part).strip()
             else:
                 reason = str(getattr(exc, "code", "") or "") or ("cancelled" if isinstance(exc, asyncio.CancelledError) else "call_failed")
-                status = ("cancelled" if reason in {"cancelled", "finalize_requested", "owner_stop", "not_connected"}
+                # A host control (Stop, Calls off, the spending limit, the task's deadline) and nobody joining are ordinary ends.
+                status = ("cancelled" if isinstance(exc, (asyncio.CancelledError, RealtimeControl)) or reason == "not_connected"
                           else "infra_failed")
                 detail = str(exc).removeprefix(reason + ": ") if isinstance(exc, RealtimeSetupError) else ""
                 spoken = exc.notice if isinstance(exc, RealtimeSetupError) else None
@@ -526,6 +533,8 @@ class ConversationHost:
         """Use the ordinary typed drain; checkpoint before acknowledging content."""
         from ouroboros.live_context_view import take_room_mail
         from ouroboros.loop_round_limits import _drain_incoming_messages
+        from ouroboros.routing_wait import append_sent_acts
+        from ouroboros.tools.control_events import _routing_status_root
 
         if self.incoming is None:
             return []
@@ -541,6 +550,8 @@ class ConversationHost:
                 if controls.get("finalize_now") or controls.get("owner_stop"):
                     # The joined drain owns this control even if its connection waiter is cancelled.
                     self._end_reason = ("owner_stop", "ordinary owner control ended the call")
+                if rows and append_sent_acts(_routing_status_root(self.ctx), landed := [], self.ctx):
+                    rows[:0] = landed  # what my own queued acts became: beside mail only, since a row alone asks for speech
                 rows[:] = take_room_mail(self, rows)  # behind what my held notes owe by now; one answer for both
                 if rows:
                     # Call-owned before the cancellable connection worker gets
@@ -798,7 +809,7 @@ class ConversationHost:
         except BudgetExceeded as exc:
             self.responses[key] = record_refused_live_response(**self._response_args(response_id), reason="budget_exhausted",
                 usage={}, raw_usage={}, status="interrupted", pending=True)
-            raise RealtimeSetupError.closed("budget_exhausted", SPENDING_LIMIT) from exc
+            raise RealtimeControl.closed("budget_exhausted", SPENDING_LIMIT) from exc
 
     def response_done(self, response_id, *, usage, raw_usage, status):
         from ouroboros.live_connections import connection_for, publish

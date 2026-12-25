@@ -12,7 +12,10 @@ from contextlib import contextmanager
 from typing import Any, Optional
 
 from ouroboros.contracts.chat_id_policy import project_chat_id
-from ouroboros.project_facts import sanitize_project_id
+from ouroboros.project_facts import (
+    active_project_name_key, has_project_name_fallback, project_display_name, project_id_from_display_name,
+    project_name_key, same_project_name, sanitize_project_id,
+)
 from ouroboros.project_registry_recovery import (
     PROJECT_ACTIVE, could_be_first_registry, read_document, registry_path, routing_row as _routing_row,
     validated_registry,
@@ -414,13 +417,71 @@ def project_admission_basis(project_id: str, project: Optional[dict], *, frozen:
         )}, "frozen": frozen}
 
 
+def answers_to_name(room: dict, name: str) -> bool:
+    """Match a real name, else the one title a row could only key, else keep the id lookup of a source start or
+    rebuild that had no title to store."""
+    if key := active_project_name_key(room):
+        return project_name_key(name) == key
+    return same_project_name(name, room.get("name") or room["id"]) or (
+        room.get("origin") in ("promote_chat_to_task", "reconcile") and has_project_name_fallback(room))
+
+
+def require_project_name(room: dict, chosen_from: str) -> None:
+    """An id selected by name still has to answer to it at the effect's reader or writer."""
+    if chosen_from and not answers_to_name(room, chosen_from):
+        raise ProjectAdmissionError("project_routing_fence_changed", f"ID {room['id']!r} now belongs to a Project "
+                                    "with another name. Try again by name.")
+
+
+def named_project_view(drive_root: Any, name: str, *, include_name: bool = False) -> dict:
+    """The first id derived from this name that holds an active room now so titled, or is free for a new one.
+
+    Only for a fresh request by name, never an explicit id, binding or replayed admission. The ids tried
+    follow from the name alone, so a retry finds the room an earlier one made, while a room of that title
+    under any other id needs its id. A deleting, deleted or renamed room keeps its id and chat, not the name.
+    """
+    import hashlib
+    from itertools import count
+
+    base = project_id_from_display_name(name)
+    if not base:
+        raise ValueError("A project name is required")
+    data, present = _strict_admission_snapshot(drive_root, allow_missing=True, identity_only=True)
+    rooms = {row["id"]: row for row in data["projects"]}
+    chats = {row["chat_id"] for row in rooms.values()}
+    pid = base
+    for generation in count(1):
+        row = _routing_row(rooms[pid]) if pid in rooms else None
+        if row is None:
+            if project_chat_id(pid) not in chats:
+                break
+        elif row["lifecycle"] == PROJECT_ACTIVE and answers_to_name(row, name):
+            break
+        suffix = hashlib.sha256(f"{base}:{generation}".encode()).hexdigest()[:12]
+        # "--" never occurs in an id derived from a name. A hash-only id must still look unnamed.
+        pid = f"{base[:50]}--{suffix}" if project_display_name(base, base) else f"proj_{suffix}"
+    return _admission_view(pid, row, present, include_name=include_name)
+
+
 def project_admission_view(drive_root: Any, project_id: str, *,
-                           allow_unregistered: bool = False, frozen: bool = False) -> dict:
+                           allow_unregistered: bool = False, frozen: bool = False, chosen_from: str = "",
+                           include_name: bool = False) -> dict:
+    """An addressed routing basis. Check a selected name on the same full row, without carrying it into the basis."""
     data, present = _strict_admission_snapshot(drive_root, allow_missing=allow_unregistered, identity_only=True)
     project = next((_routing_row(row) for row in data["projects"] if row["id"] == project_id), None)
     if project is None and not allow_unregistered:
         raise ProjectAdmissionError("project_routing_fence_changed", "The registered Project is missing.")
-    return {**project_admission_basis(project_id, project, frozen=frozen), "registry_present": present}
+    if project is not None and project["lifecycle"] == PROJECT_ACTIVE:
+        require_project_name(project, chosen_from)
+    return _admission_view(project_id, project, present, frozen=frozen, include_name=include_name)
+
+
+def _admission_view(pid, row, present, *, frozen=False, include_name=False) -> dict:
+    view = {**project_admission_basis(pid, row, frozen=frozen), "registry_present": present}
+    # Same-read presentation for a duplicate receipt, outside the fenced room fields.
+    if include_name and row is not None:
+        view["project_name"] = row.get("name") or pid
+    return view
 
 
 def direct_turn_basis(drive_root: Any, project_id: str) -> dict:

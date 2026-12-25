@@ -218,15 +218,18 @@ def test_executor_cleanup_ignores_owner_shaped_forged_host_pid_records(tmp_path,
     assert workspace_executor.kill_all_foreground(data, wait=False) == []
 
 
-def test_executor_cleanup_kills_a_hash_less_record_of_our_own_live_child(tmp_path, monkeypatch):
-    """A record whose command line could not be captured at register time (macOS
-    `ps` right after the spawn, Windows always) still names OUR child: it is alive
-    and answers signal 0, so the panic cleanup must kill it — the forged-record
-    rule above refuses only pids we cannot signal (macOS full-test 33658408570)."""
+@pytest.mark.parametrize("boot_hidden", [False, pytest.param(True, marks=pytest.mark.skipif(
+    os.name == "nt", reason="Windows spells a birth without a boot identifier"))])
+def test_executor_cleanup_ends_its_own_live_child_as_soon_as_it_is_recorded(tmp_path, monkeypatch, boot_hidden):
+    """The birth can be read right after the spawn and without a ``ps``, where the text of a command line could
+    not (macOS full-test 33658408570; the container image has none), so the panic cleanup knows OUR child at
+    once. A Linux that hides its boot identifier proves it by date and command. The forged record above names
+    no birth and is left alone."""
     import subprocess
     import sys
 
     import ouroboros.workspace_executor as workspace_executor
+    from ouroboros import process_custody
     from ouroboros.platform_layer import subprocess_new_group_kwargs
 
     data = tmp_path / "data"
@@ -237,7 +240,10 @@ def test_executor_cleanup_kills_a_hash_less_record_of_our_own_live_child(tmp_pat
     )
     killed: list = []
     try:
-        monkeypatch.setattr(workspace_executor, "_process_command_sha256", lambda _pid: "")
+        if boot_hidden:
+            monkeypatch.setattr(workspace_executor, "process_kernel_birth", lambda _pid: None)
+            monkeypatch.setattr(process_custody, "process_start_time", process_custody.process_start_date)
+            monkeypatch.setattr(process_custody, "_live_cmd_sha256", lambda _pid: "the same command")
         workspace_executor._register_process(
             data, {"record_type": "foreground", "executor_type": "local", "host_pid": child.pid},
         )

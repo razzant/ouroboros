@@ -205,6 +205,34 @@ def test_ensure_managed_repo_preserves_origin_on_unchanged_boot(tmp_path):
     assert remotes == {"managed", "origin"}
 
 
+def test_two_commands_at_once_do_not_meet_at_gits_settings(tmp_path):
+    """Each command of the installed program passes here first. Git locks its settings for a write and never waits for a
+    lock another holds, so of two commands started by one script the later died with a traceback. Settings that are
+    right are only read now; one that is wrong is still put right."""
+    bootstrap = _reload_bootstrap()
+    bundle_dir, repo_dir = tmp_path / "bundle", tmp_path / "repo"
+    _write_bundle(_make_bundle_source(tmp_path), bundle_dir)
+    ctx = _make_context(bundle_dir, repo_dir)
+    assert bootstrap.ensure_managed_repo(ctx) == "created"
+    keys = ("remote.managed.url", "user.name", "user.email")
+    installed = [_git_output(repo_dir, "config", key) for key in keys]
+
+    lock = repo_dir / ".git" / "config.lock"
+    lock.touch()  # the other command is writing at this moment
+    assert bootstrap.ensure_managed_repo(ctx) == "unchanged"
+    lock.unlink()
+
+    with (repo_dir / ".git" / "config").open("ab") as config:  # a line of the person's own, in another encoding
+        config.write('[remote "mine"]\n\turl = D:/\u041f\u0430\u043f\u043a\u0430/fork\n'.encode("cp1251"))
+    for key in keys:
+        _run(["git", "config", key, "somebody else's"], cwd=repo_dir)
+    assert bootstrap.ensure_managed_repo(ctx) == "unchanged"
+    assert [_git_output(repo_dir, "config", key) for key in keys] == installed
+    _run(["git", "remote", "remove", "managed"], cwd=repo_dir)
+    assert bootstrap.ensure_managed_repo(ctx) == "unchanged"
+    assert _git_output(repo_dir, "remote", "get-url", "managed") == installed[0]
+
+
 def test_sync_existing_repo_from_bundle_replaces_legacy_snapshot(tmp_path):
     bootstrap = _reload_bootstrap()
     src = _make_bundle_source(tmp_path)

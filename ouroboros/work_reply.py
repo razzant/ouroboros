@@ -25,6 +25,48 @@ class WorkReply:
     observer_exclusions: tuple[str, ...] = ()  # known card, root and attempt IDs; exclusion only, never routing proof
 
 
+def answered_elsewhere(text, reply) -> bool:
+    """An addressed Reply never spends the room's pick, and neither does a host command."""
+    from ouroboros.owner_commands import read_command
+
+    return (isinstance(reply, dict) and "work_task_id" in reply) or bool(read_command(text).name)
+
+
+def letter_author(reply) -> str:
+    """The foreground turn whose letter this accepted Reply quotes, when acceptance left it the room's ordinary input
+    (``chat_references._outgoing_reply_work``); "" for any other Reply. The words are that turn's alone: its own next
+    words where it reads this very chat, else by its address (``server_owner_routing._address_work_reply``)."""
+    from ouroboros.peer_letter_reply import captured
+
+    return str(reply.get("task_id") or "") if captured(reply) and reply.get("ordinary") is True else ""
+
+
+def letter_author_away(task) -> bool:
+    """The letter's foreground author is still at work but has parked or detached. Stop can leave the pause on file."""
+    from ouroboros.budget_pause import LIVE_PAUSE_STATES, saved_budget_pause
+    from ouroboros.task_status import SETTLED_STATUSES
+
+    return task.get("status") not in SETTLED_STATUSES and bool(
+        task.get("detached_at") or saved_budget_pause(task).get("state") in LIVE_PAUSE_STATES)
+
+
+def letter_author_reads(root, reply) -> bool:
+    """Whether that turn takes words now, its first result saved or not, in whichever chat of my human's it runs (its
+    letter's row names it): they are its alone, so they choose neither the room's model nor its recipient for a file."""
+    from ouroboros.chat_chain import parse_address
+    from ouroboros.conversation_lease import OWNER_CONVERSATION, author_intake_accepting
+    from ouroboros.task_results import load_task_result
+
+    author = letter_author(reply)
+    if not author:
+        return False
+    if author_intake_accepting(root, author, f"{OWNER_CONVERSATION}{parse_address(reply['row_address'])['chat_id']}"):
+        return True
+    # A turn can park or detach during the long read. A pause is saved before intake closes.
+    # Dispatch rechecks the actual recipient under its mail lock.
+    return letter_author_away(load_task_result(root, author, strict=True) or {})
+
+
 def _live_task(ctx, tid, pending=None):
     """The live physical row. A census may lend its pending index; admission reads the queue again."""
     from supervisor.workers import direct_chat_turn, get_direct_chat_agent
@@ -66,10 +108,22 @@ def _room(resolver, tid, task):
     return int(resolver(tid) or task.get("chat_id") or 0)
 
 
-def _admissible(ctx, room):
+def _admissible(ctx, room, task, reply):
+    """Main and an active Project hold my human's works, whoever began them. The work's own owner door (``run_origin``'s
+    ``owner_ingress``: never an intake key, a transport or a number) is required when following an ordinary letter to
+    its author, and when delivering a letter Reply outside Main or an active Project (e.g. to a Telegram-opened work)."""
+    from ouroboros.dialogue_provenance import run_origin
+    from ouroboros.peer_letter_reply import captured
     from ouroboros.project_admission import reserved_project_for_chat
 
-    return room == 1 or bool(room and reserved_project_for_chat(ctx.DRIVE_ROOT, room).get("lifecycle") == "active")
+    letter = bool(captured(reply))
+    opened = run_origin(task)["owner_ingress"]
+    if room <= 0 or (letter and reply.get("ordinary") is True and not opened):
+        return False
+    if room == 1:
+        return True
+    project = reserved_project_for_chat(ctx.DRIVE_ROOT, room)
+    return project.get("lifecycle") == "active" if project else letter and opened
 
 
 def recorded_reply_place(binding: dict) -> list | None:
@@ -218,6 +272,48 @@ def _state(ctx, tid, logical, task, drive, carrier, running, *, observer=False, 
     return _reading(task, ctx.DRIVE_ROOT)
 
 
+def letter_readers(ctx, tid: str) -> list:
+    """``(attempt, logical root)`` of each work a host letter to TID may reach, in order: itself, then whoever a Reply to
+    its card would (a helper's root, an ended attempt's retry). A lineage that cannot be read now raises; one that
+    proves nobody names only TID."""
+    from ouroboros.cancel_intents import CancelIntentLineageIndeterminate, _validated_single_cancel_target
+
+    logical, start = _recipient_lineage(ctx, tid)
+    try:
+        heir = _validated_single_cancel_target(ctx.DRIVE_ROOT, start) if start else ""
+    except CancelIntentLineageIndeterminate as exc:
+        if isinstance(exc.__cause__, StoreError):
+            raise exc.__cause__
+        heir = ""
+    return [(tid, logical or tid), *([(heir, logical)] if heir and heir != tid else [])]
+
+
+def mail_letter(ctx, tid: str, logical: str, letter: str, *, states=("reading", "paused"), **facts) -> str:
+    """Write one host LETTER into TID's mailbox while TID is in one of STATES, by the rule a Reply is admitted by, asked
+    under that mail lock (never the queue lock): ``taken``; ``not_reading`` when it has no live row or is in another
+    state, and nothing is written into the drive of an ended work; ``later`` when neither is proved now (a busy lock)."""
+    from ouroboros.owner_mailbox import write_task_message
+    from supervisor.queue_timeouts import _task_drive_for_task
+
+    def home(task):
+        return _task_drive_for_task(task, tid, canonical=ctx.DRIVE_ROOT)
+
+    task, carrier, _running = _live_task(ctx, tid)
+    if carrier is None:
+        return "not_reading"
+    drive, seen = home(task), []
+
+    def admit() -> bool:
+        task, carrier, running = _live_task(ctx, tid)
+        seen.append(_state(ctx, tid, logical, task, drive, carrier, running)
+                    if carrier is not None and home(task) == drive else "not_reading")
+        return seen[0] in states
+
+    if write_task_message(drive, letter, tid, admit=admit, **facts):
+        return "taken"
+    return "not_reading" if seen and seen[0] not in states else "later"
+
+
 # States whose work keeps the words as context while the source room answers.
 _CONTEXT_STATES = ("paused", "cannot_answer")
 
@@ -232,6 +328,19 @@ def _recipient_state(ctx, tid, logical, task, drive, carrier, running):
     return "cannot_answer" if state == "reading" and RETURN_TOOL in task_disabled_tools(task) else state
 
 
+def reply_media_route(root, task, tid, refs, reply, accepted):
+    """A letter Reply follows its author across routes; a fresh original needs the same recipient at both ends."""
+    from ouroboros.peer_letter_reply import captured
+    from ouroboros.tools.vision_media import addressed_media_route
+
+    pin = addressed_media_route(task, tid, refs, root=root)
+    if pin and pin.get("key") and captured(reply):
+        shown = (accepted or {}).get("_attachment_route") or {}
+        if (shown.get("model"), shown.get("key")) != (pin["model"], pin["key"]):
+            return {"task_id": tid, "none": "the letter's author could not be confirmed as the recipient shown at Send"}
+    return pin
+
+
 def route_work_reply(ctx, reply, source_ref, accepted):
     """A proven non-reader falls back; a possibly written relay never does.
 
@@ -239,7 +348,8 @@ def route_work_reply(ctx, reply, source_ref, accepted):
     attempt, room and controls under the same mail lock as the reader's final close.
     A sleep's grant still goes through the ordinary owner pause/custody vetoes.
     The accepted words are quoted whatever happens to their destination: the source
-    room's readers still hear them.
+    room's readers still hear them. A letter's ordinary Reply names its author the
+    same way (``letter_author``), behind that turn's own owner door (``_admissible``).
     """
     from ouroboros.cancel_intents import CancelIntentLineageIndeterminate, _validated_single_cancel_target
     from ouroboros.owner_relay import ROUTED_BY_HEAD, RelayWriteUnconfirmed, write_relay
@@ -251,7 +361,8 @@ def route_work_reply(ctx, reply, source_ref, accepted):
     except (OSError, StoreError, ValueError):
         log.debug("Accepted Reply could not be quoted", exc_info=True)
         quote = {}
-    quoted = str(reply.get("work_task_id") or "")
+    author = letter_author(reply)
+    quoted = str(reply.get("work_task_id") or author)
     unresolved = WorkReply("fallback", reason="unresolved", quote=quote,
                            observer_exclusions=(quoted,) if quoted else ())
     if not quoted:
@@ -267,7 +378,7 @@ def route_work_reply(ctx, reply, source_ref, accepted):
         if not owner_visible_reader(task):
             return unresolved
         room = _room(RoomResolver(ctx.DRIVE_ROOT, strict=True), tid, task)
-        if not _admissible(ctx, room):
+        if not _admissible(ctx, room, task, reply):
             return unresolved
         drive = _task_drive_for_task(task, tid, canonical=ctx.DRIVE_ROOT)
         state = _recipient_state(ctx, tid, logical, task, drive, live, running)
@@ -289,16 +400,14 @@ def route_work_reply(ctx, reply, source_ref, accepted):
             return False
         live, room = carrier, _room(RoomResolver(ctx.DRIVE_ROOT, strict=True), tid, current)  # a move while it waited
         state = (_recipient_state(ctx, tid, logical, current, drive, carrier, current_running)
-                 if _admissible(ctx, room) else "not_reading")
+                 if _admissible(ctx, room, current, reply) else "not_reading")
         return state == "reading"
 
     args = dict(note="", quotes=[quote], chat_id=int(source_ref["chat_id"]), teller_task_id="",
                 canonical_root=ctx.DRIVE_ROOT, client_surface=accepted.get("client_surface") if accepted else None)
     relay_id = f"work-reply:{source_ref['row_sha256']}"
-    from ouroboros.tools.vision_media import addressed_media_route
-
     # A fresh original uses the addressed work's durable primary, not its queue display; a context copy carries none.
-    pin = addressed_media_route(task, tid, (quote.get("owner_row") or {}).get("attachments"), root=ctx.DRIVE_ROOT)
+    pin = reply_media_route(ctx.DRIVE_ROOT, task, tid, (quote.get("owner_row") or {}).get("attachments"), reply, accepted)
     try:
         entry, fresh = write_relay(drive, tid, relay_id=relay_id, work_reply=True, admit=still_reading,
                                    attachment_route=pin, **args)
@@ -460,8 +569,12 @@ def work_reply_fallback(delivery) -> dict:
 
 
 def _quoted_reply(reply_target, reply_reference):
+    from ouroboros.peer_letter_reply import is_key, readable_reference
+
     for source in (reply_target, reply_reference):
         if isinstance(source, dict) and str(source.get("address") or "").strip():
+            if is_key(source["address"]):
+                return readable_reference(source["address"]) or {"letter_part_unavailable": True}
             return {"address": str(source["address"]).strip()}
     return {}
 

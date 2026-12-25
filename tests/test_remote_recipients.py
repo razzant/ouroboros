@@ -542,6 +542,63 @@ def test_main_move_leaves_followers_old_account_and_window_on_the_old_engine(com
                    for role in ("light", "consciousness"))
 
 
+API_MAIN, API_SPARE = "openai::fixture-main", "openai::fixture-spare"
+CLAUDE, CODEX = "claudexor::claude=fixture-opus", "claudexor::codex=fixture-gpt"
+
+
+@pytest.mark.parametrize("launch", [False, True], ids=["whole-maps", "launch-maps"])
+def test_a_dormant_api_account_never_becomes_a_claude_pin(isolated_runtime, monkeypatch, launch):  # noqa: F811
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, normalize_model_role_options
+    from ouroboros.llm_attempt import ConnectionUnavailable
+
+    following = ("main", "light", "safety", "consciousness")
+    accounts = json.dumps({**dict.fromkeys(following, "old-codex"), "vision": "own-route", "fallback": ["", "old-codex"]})
+    if launch:
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, accounts)
+    _write(_settings(API_MAIN, OUROBOROS_MODEL_FALLBACKS=API_SPARE, **({} if launch else {MODEL_ACCOUNTS_KEY: accounts})))
+    with pytest.raises(ConnectionUnavailable) as refused:
+        model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=config.load_settings(), model=CLAUDE)
+    assert refused.value.reason == "account_pinned_on_another_source"
+
+    _change(authority=True, OUROBOROS_MODEL=CLAUDE, OUROBOROS_MODEL_FALLBACKS=f"{API_SPARE},{CLAUDE}")
+
+    served = config.load_settings()
+    assert {role: model_role_option(MODEL_ACCOUNTS_KEY, role, settings=served, model=CLAUDE)
+            for role in following} == dict.fromkeys(following, "")
+    saved, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, served[MODEL_ACCOUNTS_KEY])
+    assert saved["vision"] == "own-route"  # its own route never moved
+    assert not any(saved.get("fallback", []))  # the new Claude position takes no dormant account either
+
+
+@pytest.mark.parametrize("move", [CODEX, f"{CLAUDE}|chosen", f"{CLAUDE}|scoped"],
+                         ids=["legacy-codex-keeps", "same-write-choice", "scoped-choice"])
+def test_an_api_account_follows_only_to_codex_or_when_chosen_again(isolated_runtime, move):  # noqa: F811
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+
+    _write(_settings(API_MAIN, **{MODEL_ACCOUNTS_KEY: json.dumps({"main": "kept", "light": "kept"})}))
+    target, _, chosen = move.partition("|")
+    again = {"main": "kept"} if chosen == "scoped" else {"main": "kept", "light": "kept"}  # a whole map is all of it
+    fields = {"OUROBOROS_MODEL": target, **({MODEL_ACCOUNTS_KEY: json.dumps(again)} if chosen else {})}
+    _owner_update_settings(fields_on_saved_document(fields), allow_safety_lowering=True,
+                           role_options="main" if chosen == "scoped" else "")
+
+    served = config.load_settings()
+    assert model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=served, model=target) == "kept"
+    assert model_role_option(MODEL_ACCOUNTS_KEY, "light", settings=served, model=target) == (
+        "" if chosen == "scoped" else "kept")
+
+
+def test_a_dormant_account_never_becomes_a_server_engines_pin():
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, normalize_model_role_options
+
+    before = {"OUROBOROS_MODEL": API_MAIN, MODEL_ACCOUNTS_KEY: '{"main": "mac-account"}'}
+    prepared = {**before, "OUROBOROS_MODEL": "claudexor@orchard::codex=fixture-gpt"}
+    note = recipients._clear_rebound_options(prepared, before, prepared, set(), {})
+    assert "Main: account" in note
+    assert "main" not in normalize_model_role_options(MODEL_ACCOUNTS_KEY, prepared[MODEL_ACCOUNTS_KEY])[0]
+
+
 @pytest.mark.parametrize("configured", [False, True], ids=["legacy", "configured"])
 def test_main_moves_only_with_the_answer_to_that_exact_preview_and_keeping_the_checker_changes_nothing_of_it(composer, configured):
     from ouroboros import safety_config
@@ -716,6 +773,37 @@ def test_a_composition_changed_between_the_preview_and_the_save_is_shown_again_n
     assert again.status_code == 409 and again.json()["code"] == recipients.UNCONFIRMED and _disk() == before
     assert _scopes(again.json()["recipients"]) == {"main", "light", "safety"}
     assert again.json()["recipients"]["fingerprint"] != shown["fingerprint"]
+
+
+@pytest.mark.parametrize("scope", ["safety", "work_safety"])
+def test_a_choice_of_a_checker_names_the_words_from_elsewhere_and_refuses_an_answer_to_other_words(composer, monkeypatch, scope):
+    """The two ways Safety reaches a server engine: following Main there, and one waiting work's switch. The preview says
+    a check can be shown words from another conversation; a yes given to a text without that sentence saves nothing."""
+    root, client = composer
+
+    def ask(shown=None):
+        answer = shown and {"fingerprint": shown["fingerprint"], **({"checker": "send"} if "checker" in shown else {})}
+        if scope == "safety":
+            reply = _main(client, answer=answer)
+            return reply.status_code, reply.json().get("recipients")
+        try:
+            with recipients.owner_answer(recipients.normalize_answer(answer)):
+                recipients.judge_work_switch("safety", THERE, False, root=root, task_id="waiting-task")
+        except recipients.RecipientsUnconfirmed as asked:
+            return 409, asked.view
+        return 200, None
+
+    with monkeypatch.context() as earlier:
+        earlier.setitem(recipients.SCOPES, scope, recipients.SCOPES[scope].removesuffix(recipients._SHOWN_WORDS))
+        _status, short = ask()
+    before = _disk()
+    status, view = ask(short)
+    assert status == 409 and _disk() == before and view["fingerprint"] != short["fingerprint"]
+    [send] = [send for found in view["recipients"] for send in found["sends"] if send["scope"] == scope]
+    for named in ("the messages that led to it", "from another conversation", "a private one included",
+                  "with what you wrote in that chat after it and how it was changed"):
+        assert named in send["carries"], named
+    assert ask(view)[0] == 200
 
 
 def test_a_role_returning_to_follow_main_is_judged_as_the_write_lands(composer):
@@ -1212,7 +1300,7 @@ def test_a_work_moved_into_a_new_room_waits_saying_where_to_confirm_its_server_e
     assert loop_transport.consent_unconfirmed(usage) and not loop_transport.engine_unanswered(usage)
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda _sec, _wake: False)
     now = time.monotonic()
-    episode = loop_transport.TransportWaitEpisode(started_monotonic=now - 180, last_note_monotonic=now - 10_000.0,
+    episode = loop_transport.TransportWaitEpisode(started_monotonic=now - 180, note_due=True,
                                                   redials=4)
     episode.note_unsent(usage)
     assert loop_transport.transport_wait_step(
@@ -1224,7 +1312,7 @@ def test_a_work_moved_into_a_new_room_waits_saying_where_to_confirm_its_server_e
     words = dict(is_context_overflow=False, is_transport_wait=True, waited_sec=120.0, is_deadline_exhausted=False)
     assert loop_transport.provider_terminal_fallback_text(usage, **words).startswith(
         "⚠️ Sending to this work's server engine was not confirmed where the work runs now, or could not be checked: "
-        "the last request was not sent ($0 for it), and the task ended after 2.0 min of waiting without completing.")
+        "the last request was not sent ($0 for it), and the work ended after 2.0 min of waiting without completing.")
     assert loop_transport.provider_terminal_fallback_text(
         usage, control_reason=REASON_OWNER_STOPPED_DIRECT_TURN, wait_cause="transport_unavailable", **words
     ).startswith("⚠️ The owner requested Stop while sending to its server engine was not confirmed or could not be checked.")
@@ -1272,7 +1360,7 @@ def test_the_consent_wait_is_said_where_it_begins_and_claims_no_known_absence(
             episode, ctx, msg_present=False, error_kind="transport_unavailable", **say) is episode
     assert episode.consent_unconfirmed and notes[1:] == [loop_transport.CONSENT_WAIT_WORDS]
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda _sec, _wake: False)
-    episode.last_note_monotonic = time.monotonic() - 10_000.0  # its next note is due, whatever the host's uptime
+    episode.note_due = True  # its next note is due
     assert loop_transport.transport_wait_step(
         episode, tools=SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, _accumulated_usage=usage, task_attempt=1)),
         error_kind="transport_unavailable", drive_root=None, drive_logs=tmp_path, task_id="t-cw", model=THERE,

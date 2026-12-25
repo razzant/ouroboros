@@ -84,6 +84,7 @@ def _stage_out_of_process_surfaces(
         "ui_tabs": (_validate_child_ui_descriptor, None),
         "settings_sections": (_validate_child_settings_descriptor, None),
         "model_routers": (_validate_child_router_descriptor, "id"),
+        "search_adapters": (_validate_child_tool_descriptor, "name"),
     }
     with _lock:
         for kind, live, label in SURFACE_KINDS:

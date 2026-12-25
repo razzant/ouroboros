@@ -15,7 +15,7 @@ from tests._store_shared import seed_result
 from tests.fixtures_usage_store import _seed_mixed_ledger, data_root  # noqa: F401 -- the usage fixture
 
 CHAT_IDS = [5, 7.9, "12", True, False, {"x": 1.5}, None, "abc", -2.5, "", [1]]
-RETENTION = ("task_id", "status", "delegation_role", "drive_retention_at", "body_present")
+RETENTION = ("task_id", "root_task_id", "status", "delegation_role", "drive_retention_at", "body_present")
 
 
 @pytest.fixture(autouse=True)
@@ -128,7 +128,7 @@ def _old_list_candidates(root, statuses, limit):
 
 def _old_retention(root, ids):
     return {row[0]: dict(zip(RETENTION, row)) for row in _old_scalar(
-        root, "SELECT t.task_id, t.status, t.delegation_role, t.drive_retention_at, b.task_id IS NOT NULL AS "
+        root, "SELECT t.task_id, t.root_task_id, t.status, t.delegation_role, t.drive_retention_at, b.task_id IS NOT NULL AS "
         "body_present FROM tasks AS t LEFT JOIN task_bodies AS b ON b.task_id=t.task_id WHERE t.task_id IN "
         f"({','.join('?' * len(ids))})", ids)}
 
@@ -200,7 +200,9 @@ def test_task_readers_answer_what_the_pre_change_readers_answered(tmp_path, monk
     where, params = task_store.lineage_where(ids[0], ids[0], direct_only=False)
     assert task_store.select_lineage(tmp_path, ids[0], ids[0]) == [document for _tid, document in
                                                                   _old_documents(tmp_path, where, params)]
-    assert task_store.filtered_list_candidates(tmp_path, ["completed", "failed"], 4) == _old_list_candidates(
+    monkeypatch.setattr(task_store, "_PAGE", 5)
+    pages = list(task_store.filtered_list_candidates(tmp_path, ["completed", "failed"], 4))
+    assert max(map(len, pages)) <= 5 and [document for page in pages for document in page] == _old_list_candidates(
         tmp_path, ["completed", "failed"], 4)
     versions = {}
     assert (task_store.display_documents(tmp_path, ids[::2], versions), versions) == _old_display(tmp_path, ids[::2])

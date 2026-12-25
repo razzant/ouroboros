@@ -5,11 +5,11 @@
  * Back to folder does. It is pushed with `page: true` and lies in the page, under every overlay: opened while the
  * drawer is open (a slow read finishing), it takes its place beneath the drawer, which Escape and Back close first. It
  * is not modal and its focus is the owner's (`focus: false`, no opener): the stack neither moves focus in nor back.
- * A sheet a page opens as a native modal (a place's sheet, place_sheet.js showSheet) is a layer too, and a question asked
- * over it (confirm_dialog.js with a host) one more above it: they join the shell's own stack (`shellLayers()`) from any
- * door, so Telegram shows its Back while they are open and Back takes the question, then the sheet. Their native modal
- * already holds the page inert and its own focus, so they are pushed `modal: false, focus: false`, for Back alone.
- * Dialogs, menus and the work list keep their own focus traps and Escape. Every way of leaving ends in the same place:
+ * A window over the page (a document, Share, an archive, a file, a skill's or a place's sheet, a question) is a layer
+ * too for as long as it is open, whichever door opened it (`bindDialogLayer`): Telegram shows its Back, and one press
+ * takes one window, a question before the sheet it was asked over. It holds the page and the focus itself (its native
+ * modal, its focus trap), so it is pushed `modal: false, focus: false`, for Back alone.
+ * Menus and the work list are no layers and keep their own Escape. Every way of leaving ends in the same place:
  * Escape, a close control, browser, system, mouse, keyboard and Telegram Back call `back()`, which first gives a
  * popup its Escape and otherwise pops one layer through its `onClose`. The owner of a layer's
  * state keeps owning it: it calls `push` when it opens and `remove` when it closes (both idempotent), and `onClose` is
@@ -36,11 +36,36 @@
  * needs it (an opener inside the room it releases). A later commit supersedes a pending one. `push` and `remove`
  * outside a batch are a batch of their own with nothing to wait for. */
 
+import { isModalDialog } from './ui_helpers.js';
+
 const LAYER_STATE = { ouroLayers: 1 };
 
 // The shell's one stack (app.js makes it with `shell: true`), for an overlay opened from any door without being handed it.
 let shellStack = null;
 export const shellLayers = () => shellStack;
+
+let dialogsOpened = 0;
+/** One opening of a window over the page is one layer: call it once as the window opens and its disposer in the window's
+ * one close. `dialog` is the element that says it is a dialog, `close` the window's own answer to Escape. A window that
+ * stays (a save in flight, a step back inside it) keeps its layer. A hosted question is cancelled before its host leaves,
+ * including when navigation removes the host without a native `close` event. */
+export function bindDialogLayer(dialog, close, layers = shellLayers(), { host, onHostClose } = {}) {
+    const id = `dialog:${++dialogsOpened}`;
+    let open = true;
+    layers?.push({ id, el: dialog, dialog: true, dialogHost: host, onHostClose, modal: false, focus: false, opener: null,
+        onClose: () => { close(); return !open; } });
+    return () => {
+        if (!open) return;
+        open = false;
+        layers?.batch(() => {
+            for (const id of layers.ids().reverse()) {
+                const child = layers.get(id);
+                if (child?.dialogHost === dialog) child.onHostClose?.();
+            }
+            layers.remove(id);
+        });
+    };
+}
 
 /** Consume boot-only reload hints without changing the current layer's history state or any page address. */
 export function clearReloadParams(win = globalThis.window) {
@@ -120,7 +145,8 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
             if (hist.skip) return; // finish consuming the old sentinel before arming a newly opened layer
             try {
                 if (stack.length && !hist.armed) {
-                    history.pushState(LAYER_STATE, '');
+                    // Reloading an open window keeps our entry. Reuse it rather than making Back visit the room twice.
+                    if (history.state?.ouroLayers !== LAYER_STATE.ouroLayers) history.pushState(LAYER_STATE, '');
                     hist.armed = true;
                 } else if (!stack.length && hist.armed) {
                     hist.armed = false;
@@ -236,10 +262,11 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
         }
     }
 
-    /** Open: `{ id, el, modal = true, onClose(reason), opener = activeElement, focus, live, page }` (`live`: elements
-     * beside the layer that stay usable under a modal one, its scrim; `page`: a part of the page, placed under every
-     * overlay already open; `before` keeps a destination's parent level under its jump). A known id keeps its
-     * place in the stack and takes the new facts (an owner that syncs its state calls push on every sync). */
+    /** Open: `{ id, el, modal = true, onClose(reason), opener = activeElement, focus, live, page, dialog }` (`live`:
+     * elements beside the layer that stay usable under a modal one, its scrim; `page`: a part of the page, placed under
+     * every overlay already open; `before` keeps a destination's parent level under its jump; `dialog`: a window,
+     * bindDialogLayer). A known id keeps its place in the stack and takes the new facts (an owner that syncs its state
+     * calls push on every sync). */
     function push(layer) {
         if (disposed || !layer || !layer.id) return false;
         return batch(() => {
@@ -301,14 +328,19 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
         return true;
     }
 
-    /** Back (system, browser, Telegram): a dialog the page opened over the layers is on top, so it takes the press
-     * as its Escape (the dialogs close on Escape through ui_interactions.bindDialogFocus; a bare native dialog that
-     * nothing answered closes as its own Escape would close it) and the layer stays; otherwise the top layer closes. */
+    /** Back (system, browser, Telegram): what the page shows last is on top, and a native modal is painted over whatever
+     * lies outside it, however late that came (a menu whose read ended under it). A popup that is no layer (a menu,
+     * inside a window or over any layer) takes the press as its Escape (a bare native dialog that nothing answered closes
+     * as its own Escape would close it) and the layer stays; a window closes as its own layer, so a menu left under it is
+     * passed by (each window is mounted as it opens); with neither, the top layer closes. */
     function back(reason = 'history', id) {
         const dialogs = [...(doc?.querySelectorAll?.('dialog[open], [aria-modal="true"], [role="dialog"], [role="menu"], .ui-popup') || [])]
             .filter((el) => el.getClientRects?.().length && !el.closest?.('[inert], [hidden], [aria-hidden="true"]')
-                && !stack.some((layer) => layer.el === el));
-        const dialog = dialogs[dialogs.length - 1];
+                && !stack.some((layer) => layer.el === el && !layer.dialog));
+        const modal = dialogs.filter((el) => el.tagName === 'DIALOG' && isModalDialog(el)).at(-1);
+        const dialog = dialogs.filter((el) => !modal || modal.contains(el)).at(-1);
+        const own = dialog && stack.find((layer) => layer.el === dialog);
+        if (own) return pop(reason, own.id);
         if (!dialog || !win?.KeyboardEvent) {
             const field = doc?.activeElement;
             if (reason === 'escape' && field?.matches?.('input[type="search"], [role="searchbox"]') && field.value) {

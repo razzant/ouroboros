@@ -21,8 +21,10 @@ that check.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import deque
 import io
+from itertools import accumulate
 import json
 import os
 from pathlib import Path
@@ -30,7 +32,7 @@ import re
 import sqlite3
 
 from ouroboros import query_data_sql as sql, store
-from ouroboros.knowledge_versions import is_claim_commit
+from ouroboros.knowledge_versions import is_commit
 from ouroboros.tool_capabilities import RESULT_VIEW_PARAMS
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
@@ -79,9 +81,38 @@ def _canonical(value):
 
 
 def selected_bytes(value) -> int:
-    """The smallest ``max_bytes`` that returns ``value`` as a selection: the output check counts
+    """The smallest ``max_bytes`` that returns ``value`` whole: the output check counts
     its canonical JSON, whatever ``format`` is (a producer that advertises a budget uses this)."""
     return len(_canonical(value))
+
+
+def _beginning(value, max_bytes):
+    """A selection over ``max_bytes`` as the beginning of its text (a string itself, else its JSON) and the facts that it
+    is not the whole. An object also names its keys with their sizes, which ``select`` needs: the largest first, in at
+    most half of the budget."""
+    text, room = value if isinstance(value, str) else _canonical(value).decode("utf-8"), max_bytes
+    cut = {"complete": False, "total_bytes": len(text.encode("utf-8", "surrogatepass"))}
+    if isinstance(value, dict):
+        sizes = sorted(((selected_bytes(item), key) for key, item in value.items()), reverse=True)
+        ends = accumulate(selected_bytes({key: size}) for size, key in sizes)
+        cut["keys"] = {key: size for (size, key), end in zip(sizes, ends) if end <= max_bytes // 2}
+        if left := len(sizes) - len(cut["keys"]):
+            cut["keys_left_out"] = left
+        room -= selected_bytes(cut["keys"])
+    text = text[:room]  # a character takes at least one byte
+    text = text[:bisect_right(range(len(text) + 1), room, key=lambda end: selected_bytes(text[:end])) - 1]
+    return text, {**cut, "shown_bytes": len(text.encode("utf-8", "surrogatepass"))}
+
+
+def _newest(rows, max_bytes):
+    """A log read over ``max_bytes`` as its newest whole rows that fit, what a tail asks for; a newest row too large by
+    itself gives the beginning of its text (``_beginning``)."""
+    ends = list(accumulate(selected_bytes(row) + 1 for row in reversed(rows)))  # a row and its separator, newest first
+    if not (kept := bisect_right(ends, max_bytes - 1)):
+        text, cut = _beginning(rows[-1], max_bytes)
+        return text, {**cut, "older_rows_left_out": len(rows) - 1}
+    return rows[-kept:], {"complete": False, "older_rows_left_out": len(rows) - kept, "shown_bytes": ends[kept - 1] + 1,
+                          "total_bytes": ends[-1] + 1}
 
 
 def _name(value):
@@ -463,7 +494,7 @@ def _knowledge_history(path, where, tail, gaps=None):
                     gaps["malformed_lines"] = gaps.get("malformed_lines", 0) + 1
                     gaps.setdefault("first_malformed_offset", at)
                 continue
-            if is_claim_commit(value):
+            if is_commit(value):
                 continue
             if isinstance(value, dict):
                 for field in _HISTORY_BODY_FIELDS:
@@ -809,18 +840,21 @@ def _query_data(ctx: ToolContext, *, op: str, db="current", query="", kind="", i
                 if not isinstance(value, str):
                     raise ValueError("format=text requires exactly one selected string")
                 raw = value.encode("utf-8")
-            if (need := max(len(raw), selected_bytes(value))) > max_bytes:
-                # Both the exact bytes and their canonical JSON must fit; format=text strings differ.
-                sizes = f"{len(raw)} bytes" + (f" ({len(_canonical(value))} as canonical JSON)" if need != len(raw) else "")
-                raise_to = (f"raise max_bytes to at least {need} (at most {sql.MAX_BYTES})" if need <= sql.MAX_BYTES
-                            else f"no max_bytes admits it (at most {sql.MAX_BYTES})")
+            source["plane"] = plane
+            result = dict(status="ok", data=value, source=source, reconstructed=reconstructed)
+            if (need := selected_bytes(value)) > max_bytes:
                 narrow = {"jsonl": "select, filter or tail", "sql": "select or the query",
                           "json": "select" + (" or fewer ids" if len(source.get("ids") or ()) > 1 else ""),
                           "blob": "select" if blob_kind == "json" else ""}[op]
-                raise ValueError(f"selected result is {sizes}, over max_bytes={max_bytes}; {raise_to}"
-                                 + (f", or narrow it with {narrow}" if narrow else ""))
-            source["plane"] = plane
-            result = dict(status="ok", data=value, source=source, reconstructed=reconstructed)
+                # Rows run from the oldest to the newest; a list selected inside one row does not.
+                rows = op == "jsonl" and isinstance(value, list) and (select or "[*]").startswith("[*]")
+                cut = _newest if rows else _beginning
+                result["data"], result["cut"] = cut(value, max_bytes)
+                result["cut"]["rest"] = "; ".join([
+                    f"raise max_bytes to at least {need} (at most {sql.MAX_BYTES})" if need <= sql.MAX_BYTES
+                    else f"no max_bytes admits it (at most {sql.MAX_BYTES})",
+                    *([f"narrow it with {narrow}"] if narrow else []),
+                    *([] if save_as else ["keep it whole in a file with save_as"])])
             if save_as:
                 receipt = store_task_artifact_bytes(ctx.drive_root, _name(ctx.task_id), _name(save_as), raw)
                 result["saved"] = dict(path=receipt["path"], sha256=receipt["sha256"], size=receipt["bytes"],
@@ -840,55 +874,61 @@ def _query_data(ctx: ToolContext, *, op: str, db="current", query="", kind="", i
 
 def get_tools():
     return [ToolEntry("query_data", {"name": "query_data", "description": (
-        "Read runtime facts, money, pack indexes, typed JSON/JSONL and verified blobs. No paths accepted. "
+        "Read records of the running system by name, never by path. op=sql runs one read-only query over task facts "
+        "(db=current), money (db=money) or the index of evidence packs (db=packs); op=json and op=jsonl read what kind names: "
+        "one document, or the newest rows of a log, a history or receipts; op=blob reads one verified evidence blob by its "
+        "SHA-256. db=current holds facts without bodies: op=json with kind=task_result reads a task's whole record. Known spend, "
+        "db=money: SELECT * FROM summaries WHERE scope='global' AND key=''; a sum over attempts can miss some. "
         "db, query, max_rows, snapshot and timeout_sec are op=sql only: omit them otherwise (another op refuses "
         "any snapshot and other non-default values); op=jsonl bounds rows with tail. "
-        "Current SQL exposes task facts; use json/task_result for bodies. SQL defaults to guarded direct reads "
-        f"(holding the write lock at most {sql.CURRENT_HOLD_SEC:g} s; longer: snapshot=true). "
-        "Money SQL: read known spend from summaries (scope='global', key='') and check unknown_unmetered "
-        "separately (summing attempts.amount can miss imported string amounts in extra). "
-        "One SQL budget spans lock, optional snapshot and query; deadlines name the phase. "
-        "Supervised children bound functions outlasting interrupt, with separate startup/cleanup allowance. "
-        "save_as retains exact whole-record bytes in the calling task's artifact_store with path/sha256/size/source. "
-        "Projections use sorted UTF-8 JSON; store documents and multi-ID bundles are flagged reconstructed. "
-        "format=text saves one selected string exactly. Complete tool output is retained before any delivery cut. "
-        "kind=knowledge_history lists global knowledge writes (when, topic, mode, writer, focus, task, summary, sizes, "
-        "change delta) without the note bodies, about 1 KB a row (raise max_bytes or lower tail); knowledge_read gives the current text. "
-        "Results name their data plane; the owner's default queue files, money ledger, blob fallback and plane=canonical "
-        "logs need the caller's existing read of each file."),
+        "Over max_bytes op=sql stops fetching (truncated=true); any other answer shows a part and how to get the rest, and no "
+        "copy keeps that rest unless save_as does. "
+        "source.plane in each result says whose drive it was read from. When the installation's drive is not my own, its queue "
+        "files, money ledger, storage, knowledge history, update files, logs and blobs need my read access to each file."),
         "parameters": {"type": "object", "required": ["op"], "properties": {
             "op": {"enum": ["sql", "json", "jsonl", "blob"], "type": "string"},
             "db": {"enum": ["current", "money", "packs"], "type": "string", "default": "current",
-                   "description": "op=sql only; another op accepts only the default current, as if omitted."},
+                   "description": ("op=sql only. money: unknown_unmetered in summaries counts the rows without a known price; "
+                                   "attempts keeps some imported amounts only as strings in extra.")},
             "query": {"type": "string", "maxLength": 16384, "description": "One read-only SQL statement; BLOB cells return {hex:...}."},
-            "kind": {"type": "string", "enum": ["task_result", *_FILES]},
+            "kind": {"type": "string", "enum": ["task_result", *_FILES], "description": (
+                "knowledge_history: a row for each global knowledge write (when, topic, mode, writer, focus, task, summary, "
+                "sizes, change delta) without the note bodies, about 1 KB a row (raise max_bytes or lower tail); "
+                "knowledge_read gives the current text.")},
             "ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 32,
                     "description": "Task, run, review-record or skill names; one returns its value, several return an ID map."},
-            "child_task_id": {"type": "string", "description": "Owned descendant's execution drive; default caller drive. Task documents/ledger/skills and the default queue files use the installation owner's state."},
+            "child_task_id": {"type": "string", "description": "Owned descendant's execution drive; default: my own. Task documents/ledger/skills and the default queue files use the installation's state."},
             "plane": {"type": "string", "enum": ["canonical"], "description": (
-                "*_log kinds only: the installation's log instead of this drive's, with its archive segments and "
-                "the caller's existing read of each file; omit for this drive's or child_task_id's log.")},
+                "*_log kinds only: the installation's log instead of my drive's, with its archive segments; omit for my "
+                "drive's or child_task_id's log.")},
             "state_file": {"type": "string", "enum": list(_STATES), "default": "review_job", "description": "kind=skill_state only."},
-            "sha256": {"type": "string", "description": "Blob SHA-256; the host locates loose or packed bytes, locally first, then the owner's when absent and readable."},
+            "sha256": {"type": "string", "description": "Blob SHA-256, looked for on my drive (or child_task_id's) first, then in the installation's if absent there."},
             "blob_kind": {"type": "string", "enum": ["json", "txt", "bin"], "default": "json", "description": "op=blob only."},
             "select": {"type": "string", "description": "Dotted keys, [n], [*], e.g. primary_output.text or [*].tool. Applied per ID after filter/tail, through a queue_snapshot's shared values."},
             "filter": {"type": "object", "required": ["field", "op", "value"], "additionalProperties": False,
                        "description": "op=jsonl only; keeps whole rows before tail.",
                        "properties": {"field": {"type": "string"}, "op": {"type": "string", "enum": ["eq", "contains"]}, "value": {}}},
             "tail": {"type": "integer", "minimum": 0, "maximum": 10000, "default": 100,
-                     "description": "JSONL: last matching rows; 0 reads from start. An 8 MiB scan window shared by ids (256 MiB for knowledge_history) reports scan_truncated. "
-                                    "A *_log tail continues into its newest archive segments; source.rotation names them, the unopened rest and gaps."},
-            "max_rows": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 100, "description": (
-                "op=sql only: rows returned before truncated=true. Another op accepts only the default 100, "
-                "as if omitted; op=jsonl bounds rows with tail.")},
+                     "description": "JSONL: the last matching rows; 0 reads from the start. One scan covers 8 MiB, shared by ids (256 MiB for "
+                                    "knowledge_history). A *_log tail continues into its newest archive segments. The answer names what it left unread."},
+            "max_rows": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 100,
+                         "description": "op=sql only: rows returned before truncated=true."},
             "max_bytes": {"type": "integer", "minimum": 256, "maximum": sql.MAX_BYTES, "default": 65536, "description": (
-                "Output budget after select/filter/tail (canonical JSON counts); op=sql stops fetching rows at it "
-                f"(truncated=true) before select. The fixed {sql.MAX_BYTES >> 20} MiB input budget, shared by ids, "
-                "is separate and precedes select; a selected queue_snapshot spends only its file there.")},
-            "snapshot": {"type": "boolean", "default": False, "description": "SQL: opt in to a checked disposable snapshot; default false for every db. Copy/check share the operation budget."},
+                "Output budget after select, filter and tail, counted as JSON. A larger answer shows the beginning of its text, "
+                "op=jsonl for one id its newest whole rows; op=sql stops fetching rows at it, before select. Apart from it stands "
+                f"the fixed input budget of {sql.MAX_BYTES >> 20} MiB, shared by ids and spent before select (a selected "
+                "queue_snapshot spends only its file).")},
+            "snapshot": {"type": "boolean", "default": False, "description": (
+                "op=sql: true reads a checked disposable copy, made within timeout_sec; default false for every db: the store "
+                f"itself. db=current is held for at most {sql.CURRENT_HOLD_SEC:g} s either way, because task writes wait on it.")},
             "timeout_sec": {"type": "number", "exclusiveMinimum": 0, "maximum": 10, "default": 1,
-                            "description": "SQL operation seconds across acquisition/copy/check/query, not per phase. Executor startup/cleanup is separately bounded."},
-            "save_as": {"type": "string", "description": "One plain immutable artifact filename in the CALLING task."},
-            "format": {"type": "string", "enum": ["json", "text"], "default": "json"},
+                            "description": "op=sql: seconds for lock, copy, check and query together, not for each."},
+            "save_as": {"type": "string", "description": (
+                "One plain file name in my own task's artifact_store: all that was read and selected goes there, also what a cut "
+                "answer leaves out; path, size, sha256 and source come back. A name that holds other bytes fails the call. A "
+                "stored record (file, row, blob) keeps its exact bytes; a selection, or a result the host puts together "
+                "(reconstructed=true), is sorted UTF-8 JSON.")},
+            "format": {"type": "string", "enum": ["json", "text"], "default": "json",
+                       "description": "text: save_as stores the one selected string itself."},
             **RESULT_VIEW_PARAMS,
         }}}, _query_data, timeout_sec=30)]

@@ -728,7 +728,8 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         const feed = I.feed || scrollerOf(I.el);
         if (!feed || !el?.isConnected) return;
         const by = el.getBoundingClientRect().bottom - feed.getBoundingClientRect().bottom + (parseFloat(getComputedStyle(feed).scrollPaddingBottom) || 0);
-        if (by > 0.5) feed.scrollBy({ top: by, behavior: reducedMotion() ? 'auto' : 'smooth' });
+        // Never `scrollBy`: under a page zoom WebKit moves the screen by the unzoomed way (chat_reading_position.js).
+        if (by > 0.5) feed.scrollTo({ top: feed.scrollTop + by, behavior: reducedMotion() ? 'auto' : 'smooth' });
     }
 
     // ---- the reader's moves -------------------------------------------------------------------------------------------

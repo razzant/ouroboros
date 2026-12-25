@@ -1,9 +1,10 @@
 /** Historical rows enrich the existing timeline without acquiring live authority. */
 import { foldWaitRow } from './task_checkpoints.js';
 import { tx } from './i18n.js';
-import { childLineCause, noticeCardWords } from './log_events.js';
+import { childLineCause, noticeCardWords, taskPresentation } from './log_events.js';
 import { compareHistoryPosition, compareTimelineOrder, timelineTime } from './chat_timeline_order.js';
 import { heldWithin } from './selection_lifecycle.js';
+import { deliveredAnswerCause } from './task_reason_words.js';
 export { compareHistoryPosition } from './chat_timeline_order.js';
 
 export function historyRowIds(row) {
@@ -100,6 +101,10 @@ export function receiptBubble(feed, frame, chatId) {
     });
     return matches.length === 1 ? matches[0] : null;
 }
+
+/** An owner bubble's last live routing receipt, by its order: a history page asked for before it (`readOrder`) knows no
+ * more of the route, so its row takes neither the picker nor the receipt away (chat_decision.js). */
+export const routedAt = new WeakMap();
 
 export function routingAckBubble(feed, frame, chatId, own) {
     return own ? receiptBubble(feed, frame, chatId) : chatId === 1 ? null : foreignReceiptBubble(feed, frame, chatId);
@@ -369,29 +374,37 @@ const REASON_AXES = ['outcome_axes', 'terminal_plan_review_open', 'review_status
 
 function mergeChildCause(stated, before) {
     if (!before) return stated;
-    let merged = stated;
-    const carry = (key) => {
-        if (merged[key] === undefined && before[key] !== undefined) merged = { ...merged, [key]: before[key] };
-    };
-    for (const key of CARRIED_CAUSE_FACTS) carry(key);
-    if (!REASON_FACTS.some((key) => merged[key] !== undefined) && !REASON_AXES.some((key) => merged[key] !== undefined)) {
-        for (const key of REASON_FACTS) carry(key);
-    }
-    return merged;
+    const keys = [...REASON_FACTS, ...REASON_AXES].some(key => stated[key] !== undefined)
+        ? CARRIED_CAUSE_FACTS : [...CARRIED_CAUSE_FACTS, ...REASON_FACTS];
+    const carried = keys.filter(key => stated[key] === undefined && before[key] !== undefined);
+    return carried.length ? { ...stated, ...Object.fromEntries(carried.map(key => [key, before[key]])) } : stated;
 }
+
+export const CHILD_REPORT_PARTS = ['result', 'trace', 'error'];
+const FULL_READ_FIELDS = ['fetchedFull', 'fetchedParts', 'fetchedCause', 'fetchedCauseBasis', 'fullReadError', '_fetchingFull'];
+const sameReport = (a, b) => a === b || Boolean(a && b) && Object.keys(a).every(key => a[key] === b[key]);
 
 /** What a line keeps across the frames that rewrite it. A child's ending carries two independent facts: its report and
  * trace (`fullOutput` with their `outputPreview`, free of cause words, from the newest frame that carried them) and its
  * cause facts (`childCause`, the newest frame's, with facts it does not restate carried). A frame of the outcome alone
  * (task_done, a late review's current outcome) carries no report: the line keeps the one it holds and words that
- * frame's cause beside it, an emptied cause included. The answer's presence stays as last stated until a frame states it again. */
+ * frame's cause beside it, an emptied cause included. The answer's presence stays as last stated until a frame states it again.
+ * With the report travels the final it is (`finalKey`). A full read is for one `report` (log_events.js: its attempt, the final
+ * it copies, its words, its cuts): another, or none, drops what was read for it, or is being read; equal cut words prove nothing. */
 export function timelineReadFields(summary, previous = {}) {
     const stated = summary.childCause, before = previous.childCause;
     const cause = stated ? mergeChildCause(stated, before) : stated;
+    const output = stated && before && !summary.fullOutput ? previous : summary;
+    const { report, finalKey } = output;
+    const same = sameReport(report, previous.report);
     const read = {
         fullRef: summary.fullRef || previous.fullRef || '',
         fullField: summary.fullField || previous.fullField,
-        truncated: summary.truncated || previous.truncated || false,
+        truncated: summary.truncated || same && previous.truncated || false,
+        ...(stated && report && !same && { sourceHistoryId: undefined }),
+        ...(same ? {} : Object.fromEntries(FULL_READ_FIELDS.filter(key => previous[key] !== undefined).map(key => [key, undefined]))),
+        ...(finalKey || previous.finalKey ? { finalKey } : {}),
+        ...(report || previous.report ? { report: same ? previous.report : report } : {}),
         ...(summary.toolCall?.fact === 'wait_ended' || previous.provisionalToolWait
             ? { provisionalToolWait: summary.toolCall?.fact === 'wait_ended' } : {}),
         ...(summary.serviceStop ? { serviceStop: summary.serviceStop } : {}),
@@ -404,13 +417,63 @@ export function timelineReadFields(summary, previous = {}) {
     if (summary.bodyFormat || previous.bodyFormat) read.bodyFormat = summary.bodyFormat;
     if (summary.replyWords !== undefined || previous.replyWords !== undefined) read.replyWords = summary.replyWords;
     if (!stated) return previous.fullOutput ? { ...read, fullOutput: '', outputPreview: '' } : read;
-    if (summary.fullOutput) return { ...read, fullOutput: summary.fullOutput, outputPreview: summary.outputPreview || '' };
-    const fullOutput = previous.fullOutput || '', outputPreview = previous.outputPreview || '';
+    const fullOutput = output.fullOutput || '', outputPreview = output.outputPreview || '';
     // A status-only frame's fullBody is the cause detail composed from its own facts; word it from the
     // carried facts instead, so an absent current debt does not drop a known open warning.
-    const detail = childLineCause(cause).detail;
-    return { ...read, fullOutput, outputPreview, body: summary.body || outputPreview,
-        fullBody: [fullOutput, detail].filter(Boolean).join('\n\n') };
+    return { ...read, fullOutput, outputPreview, ...(!summary.fullOutput && { body: summary.body || outputPreview,
+        fullBody: [fullOutput, childLineCause(cause).detail].filter(Boolean).join('\n\n') }) };
+}
+
+/** A saved frame's words over the line they rewrite: its phase and titles where the frame states none, and what it keeps. */
+const wordsOver = (summary, held) => ({ phase: summary.phase || held.phase, headline: summary.headline || held.headline,
+    fullHeadline: summary.fullHeadline || summary.headline || held.fullHeadline,
+    body: summary.body || '', fullBody: summary.fullBody || summary.body || '', ...timelineReadFields(summary, held) });
+
+/** Close an earlier attempt's pending line, or fill the gaps in its ending without changing the outcome. */
+export function enrichChildReport(item, summary, source) {
+    const { report, outputPreview, fullRef } = summary, prior = item.report;
+    if (!item.childCause && summary.childCause) {
+        Object.assign(item, wordsOver(summary, item), source);
+        return true;
+    }
+    if (!report || prior && (prior.attempt !== report.attempt
+            || prior.copied && report.copied && prior.copied !== report.copied)) return false;
+    const missing = CHILD_REPORT_PARTS.filter(part => !prior?.[part] && report[part]);
+    if (!missing.length) return false;
+    const filled = { ...report, ...prior };
+    for (const part of missing) Object.assign(filled, { [part]: report[part], [`${part}Cut`]: report[`${part}Cut`] });
+    if (missing.includes('result')) Object.assign(filled, { copied: report.copied, preview: report.preview });
+    const fullOutput = CHILD_REPORT_PARTS.map(part => filled[part]).filter(Boolean).join('\n\n');
+    const detail = prior ? item.fullBody.slice(item.fullOutput.length).trim() : item.fullBody;
+    Object.assign(item, timelineReadFields({ ...item, report: filled, fullOutput, fullRef,
+        outputPreview: item.outputPreview || outputPreview, truncated: CHILD_REPORT_PARTS.some(part => filled[`${part}Cut`]) }, item),
+        { sourceHistoryId: item.sourceHistoryId, body: item.body || outputPreview, fullBody: [fullOutput, detail].filter(Boolean).join('\n\n') }, !prior && source);
+    return true;
+}
+
+/** The line of this card, as held now, that says the very final a host notice's line copies. */
+export const copiedAnswer = (item, record) => item?.report?.copied
+    && record.items?.find(line => line.finalKey === item.report.copied);
+
+/** A line as its card shows it now: beside the child's own report the host's notice keeps its outcome, trace, error and
+ * details, no second copy, and of what the wire cut only its own trace and error. */
+export function shownLine(line, record) {
+    if (!line.report) return line;
+    const { report, fetchedParts } = line, paired = copiedAnswer(line, record);
+    if (!paired && !fetchedParts) return line;
+    const parts = paired ? CHILD_REPORT_PARTS.slice(1) : CHILD_REPORT_PARTS;
+    const missingParts = parts.filter(part => report[`${part}Cut`] && !fetchedParts?.[part]);
+    const fetchedFull = parts.some(part => report[`${part}Cut`] && fetchedParts?.[part])
+        ? parts.map(part => fetchedParts?.[part] || report[part]).filter(Boolean).join('\n\n') : '';
+    return { ...line, truncated: Boolean(missingParts.length), missingParts, fetchedFull,
+        ...(paired && { fullBody: line.fullBody.slice(report.result.length).trim(),
+            body: line.body === report.preview ? taskPresentation(line.phase).headline : line.body }) };
+}
+
+/** Whether a line, as shown, still owes a read of words the wire cut: its action, a press on it and a return to it ask here. */
+export function owesFullRead(line, record) {
+    const { truncated, fullRef, fetchedFull, missingParts } = shownLine(line, record);
+    return Boolean(truncated && fullRef && (missingParts || !fetchedFull));
 }
 
 // Localized server projections can vary between transports for one occurrence. The current shape can be said again
@@ -563,6 +626,34 @@ export function matchesTimelineStoredRow(item, id, stem) {
 }
 
 const sourceOrder = (incoming, current) => compareTimelineOrder(timelineTime(incoming), timelineTime(current));
+
+/** One status slot per attempt. Only pending legacy rows adopt an ordinal, never as final evidence; an unnumbered status no later than another line is past. */
+export function childEndingSlot(record, attempt, ts, current, summary, hasOwnAnswer) {
+    const prefix = `subagent-lifecycle:${record.groupId}:`, legacy = `${prefix}unknown`, dedupeKey = attempt == null ? legacy : `${prefix}${attempt}`;
+    const held = record.items.find(line => line.dedupeKey === dedupeKey);
+    const others = record.items.filter(line => line !== held && line.dedupeKey?.startsWith(prefix));
+    if (!summary.terminal && (!current || held?.childCause || attempt == null
+            && others.some(line => !(sourceOrder(ts, line.sourceTs) > 0)))) return null;
+    const pending = !held && current && others.find(line => line.dedupeKey === legacy && !line.childCause);
+    if (pending && !(sourceOrder(pending.sourceTs, ts) > 0)) pending.dedupeKey = dedupeKey;
+    if (!summary.terminal) return { dedupeKey };
+    const before = held?.childCause, earlier = before && sourceOrder(ts, held.sourceTs) < 0;
+    // A notice, task_done, stored record or repainted outcome tells an attempt's ending in any order. The newest stands and closes an open card; the other
+    // lends only what it alone states: a stop's actor, lasting proof that a cut-short ending's answer was delivered or, if earlier, an unconfirmed delivery.
+    const [ending, other] = earlier ? [before, summary.childCause] : [summary.childCause, before];
+    const { cancel_origin, terminal_delivery, finalization_recovery, terminal_origin, subagent_event } = attempt != null && current && before ? other : {};
+    const sameStop = subagent_event === 'cancelled' && ending.subagent_event === 'cancelled', unproven = !deliveredAnswerCause(ending);
+    const proof = { finalization_recovery, terminal_origin, subagent_event };
+    const lent = { ...(sameStop && ending.cancel_origin === undefined && cancel_origin && { cancel_origin }),
+        ...(unproven && (deliveredAnswerCause({ ...ending, ...proof }) ? proof
+            : earlier && !ending.terminal_delivery && terminal_delivery?.state && { terminal_delivery })) };
+    const lends = Object.keys(lent).length > 0 || Boolean(earlier && current && !record.finished), timelineOnly = !current || Boolean(earlier && !lends);
+    const result = held?.report?.preview || summary.report?.preview;  // told again over an earlier frame: its line's report, none of that frame's cause
+    const retold = earlier && { ...Object.fromEntries(['error', ...Object.keys(summary.childCause)].map(key => [key])), ...(result && { result }), ...before };
+    return { dedupeKey, timelineOnly, lentCause: lends ? { ...retold, ...lent } : null, childCauseTs: earlier && lends ? held.sourceTs : '',
+        clearsChildPreview: !timelineOnly && !hasOwnAnswer && !held?.report && others.some(line => line.childCause) };
+}
+
 const addressedSystemRow = item => item?.replyRole === 'system' && (item.replyAddress || item.sourceHistoryId);
 const pendingCardEdits = new WeakMap();
 
@@ -627,9 +718,7 @@ function adoptTimelineHistory(record, item, summary, row, ts, key, occurrence) {
         replyAuthorLabel: author.replyAuthorLabel, replyAuthorDefault: author.replyAuthorDefault } : {};
     const update = { historyId: String(row.history_id), historyPosition: row.history_position ?? item.historyPosition,
         sourceTs: row.ts || item.sourceTs, ts: ts || item.ts, dedupeKey: key, ...occurrence, count: 1, ...reply,
-        headline: summary.headline || item.headline, fullHeadline: summary.fullHeadline || summary.headline || item.fullHeadline,
-        body: summary.body || '', fullBody: summary.fullBody || summary.body || '', phase: summary.phase || item.phase,
-        evidenceRef: summary.evidenceRef || item.evidenceRef, ...timelineReadFields(summary, item) };
+        evidenceRef: summary.evidenceRef || item.evidenceRef, ...wordsOver(summary, item) };
     if (Object.entries(update).every(([k, value]) => sameTimelineField(item, k, value))) return false;
     const moved = !sameTimelineField(item, 'historyPosition', update.historyPosition) || item.sourceTs !== update.sourceTs;
     Object.assign(item, update);
@@ -653,11 +742,10 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
     // The task's outcome (`task_done|`) is one line too, as live: a read inside the
     // post-task window projects it still finalizing, which is that line Working,
     // never a line of work, and a finished card takes nothing from it (live: closedPhase).
-    const outcome = String(summary.dedupeKey || '').startsWith('task_done|');
+    const dedupeKey = String(summary.dedupeKey || ''), outcome = dedupeKey.startsWith('task_done|');
     if (outcome && !summary.terminal && record.finished) return false;
-    const isCardRow = String(summary.dedupeKey || '').startsWith('cardrow|');
-    const evolving = summary.terminal || outcome || String(summary.dedupeKey || '').startsWith('subagent-lifecycle:')
-        || isCardRow;
+    const isCardRow = dedupeKey.startsWith('cardrow|'), lifecycle = dedupeKey.startsWith('subagent-lifecycle:');
+    const evolving = summary.terminal || outcome || lifecycle || isCardRow;
     const activity = summary.activity ? { activity: summary.activity } : {};
     const anchorAddress = isCardRow ? exactRowAnchorAddress(anchor) : '';
     const matchesAnchor = Boolean(anchorAddress && String(row?.row_address || '') === anchorAddress
@@ -666,8 +754,7 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
     let key = evolving ? summary.dedupeKey : `history:${identity}`;
     // A child's words and a thought keep their live occurrence alias beside the physical history
     // identity: history may precede live delivery, or adopt a line before it is redelivered.
-    const occurrence = /^(subagent-line|reasoning):/.test(String(summary.dedupeKey || ''))
-        ? { occurrenceKey: summary.dedupeKey } : {};
+    const occurrence = /^(subagent-line|reasoning):/.test(dedupeKey) ? { occurrenceKey: dedupeKey } : {};
     const source = { sourceHistoryId: identity, sourceHistoryRevision: summary.cardRowRevision,
         historyPosition: row.history_position };
     let item = record.items.find((entry) => entry.dedupeKey === key);
@@ -687,7 +774,6 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
         const existingPosition = item.historyPosition;
         const order = sourceOrder(row.ts, item.sourceTs);
         let rejected = false;
-        let carryReport = false;
         let adoptAddress = false;
         let keepAddress = false;
         const sameSource = matchesTimelineStoredRow(item, identity, rowAddressStem(summary.replyAddress))
@@ -703,12 +789,10 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
                 && hasHostRowAddress(item.replyAddress) && !hasHostRowAddress(summary.replyAddress));
             if (!Number.isSafeInteger(summary.cardRowRevision) || summary.cardRowRevision < item.cardRowRevision
                 || summary.cardRowRevision === item.cardRowRevision && !newerReview && !adoptAddress) rejected = true;
-        } else if (!(outcome && summary.currentOutcome) && !Number.isSafeInteger(summary.cardRowRevision) && (order < 0 || order === 0
+        } else if (summary.timelineOnly || !summary.childCauseTs && !(outcome && summary.currentOutcome) && !Number.isSafeInteger(summary.cardRowRevision) && (order < 0 || order === 0
                 && compareHistoryPosition(row.history_position, existingPosition) < 0)) {
-            // An older row still brings the report a newer frame of the outcome alone never carried: the line takes
-            // the report and keeps its newer cause (without a report its body and fullBody are that cause's words).
-            if (summary.childCause && summary.fullOutput && item.childCause && !item.fullOutput) carryReport = true;
-            else rejected = true;
+            if (summary.childCause && enrichChildReport(item, summary, source)) return true;
+            rejected = true;
         }
         // Explicit `around` navigation to an earlier System update keeps that exact row delivered on this
         // bounded page beside the coalesced current status, preserving the anchored item's keyed DOM node.
@@ -716,7 +800,7 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
             anchoredCardRow = key;
             key = `anchored:${identity}`;
             item = record.items.find((entry) => entry.dedupeKey === key) || null;
-        } else if (!rejected && !carryReport && !adoptAddress && !keepAddress && anchorAddress
+        } else if (!rejected && !adoptAddress && !keepAddress && anchorAddress
             && itemMatchesExactAnchor(item, anchor)
             && summary.replyAddress !== anchorAddress && detachAnchoredCardRow(item, key)) {
             anchoredRecords?.add(record);
@@ -726,9 +810,10 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
             const sameAddressedRow = hasHostRowAddress(item.replyAddress) && summary.replyAddress === item.replyAddress
                 && (sameSystemCardRowRevision(item, summary) || sameSource && summary.cardRowRevision === item.cardRowRevision);
             // A rejected content update can fill a locator without changing the displayed words or address.
-            const sourceFits = !rejected || (isCardRow
+            const keepReportSource = summary.childCause && item.report && (!summary.report || summary.childCauseTs);
+            const sourceFits = !keepReportSource && (!rejected || (isCardRow
                 ? (!item.replyAddress || sameAddressedRow) && !conflictsTimelineIdentity(item, identity)
-                : !conflictsStoredIdentity(item, identity));
+                : !conflictsStoredIdentity(item, identity)));
             const sourceAdvanced = Number.isSafeInteger(summary.cardRowRevision)
                 && (!Number.isSafeInteger(item.sourceHistoryRevision) || summary.cardRowRevision > item.sourceHistoryRevision);
             const adoptedSource = sourceFits && (!item.sourceHistoryId || adoptAddress || sourceAdvanced
@@ -747,47 +832,35 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
                 return true;
             }
             if (rejected) return adoptedSource;
-            if (carryReport) {
-                Object.assign(item, timelineReadFields({ ...item, fullRef: summary.fullRef, fullField: summary.fullField, truncated: summary.truncated },
-                    { ...item, childCause: summary.childCause, fullOutput: summary.fullOutput, outputPreview: summary.outputPreview }));
-                return true;
-            }
-            const keepSource = keepAddress || sameSource;
+            const keepSource = keepAddress || sameSource, keepClock = keepAddress || summary.childCauseTs;
             const author = (keepAddress || (sameSource && !summary.replyAuthorLabel?.trim())) ? item : summary;
-            const update = { headline: summary.headline || item.headline,
-                cardRowRevision: summary.cardRowRevision,
+            const update = { ...wordsOver(summary, item), cardRowRevision: summary.cardRowRevision,
                 replyAddress: keepAddress ? item.replyAddress : summary.replyAddress,
                 replyRole: keepAddress ? item.replyRole : summary.replyRole,
                 replyAuthorLabel: author.replyAuthorLabel, replyAuthorDefault: author.replyAuthorDefault,
                 pendingRow: keepSource ? item.pendingRow : undefined,
                 storedHistoryId: keepSource ? item.storedHistoryId : undefined,
                 cardReview: summary.cardReview || null, evidenceRef: summary.evidenceRef || null,
-                fullHeadline: summary.fullHeadline || summary.headline || item.fullHeadline,
-                body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
-                ...timelineReadFields(summary, item),
-                phase: summary.phase || item.phase,
-                sourceTs: keepAddress ? (item.sourceTs || row.ts) : (row.ts || item.sourceTs),
-                ts: keepAddress ? (item.ts || ts) : ts, ...(keepAddress ? {} : source) };
+                sourceTs: keepClock ? (item.sourceTs || row.ts) : (row.ts || item.sourceTs),
+                ts: keepClock ? (item.ts || ts) : ts,
+                ...(keepClock || keepReportSource ? {} : source) };
             if (Object.entries(update).every(([k, value]) => sameTimelineField(item, k, value))) return adoptedSource;
             Object.assign(item, update);
             return true;
         }
     }
     if (anchoredCardRow) anchoredRecords?.add(record);
+    const untitled = tx('Update', '', { passive: true });
     record.items.push({
+        ...wordsOver(summary, { phase: 'working', headline: untitled, fullHeadline: untitled }),
         cardRowRevision: summary.cardRowRevision, replyAddress: summary.replyAddress, replyRole: summary.replyRole,
         replyAuthorLabel: summary.replyAuthorLabel, replyAuthorDefault: summary.replyAuthorDefault,
-        cardReview: summary.cardReview || null,
-        phase: summary.phase || 'working', headline: summary.headline || tx('Update', '', { passive: true }),
-        fullHeadline: summary.fullHeadline || summary.headline || tx('Update', '', { passive: true }),
-        body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
-        ...timelineReadFields(summary), evidenceRef: summary.evidenceRef || null,
+        cardReview: summary.cardReview || null, evidenceRef: summary.evidenceRef || null,
         ts: ts || '', sourceTs: row.ts || '', count: 1, dedupeKey: key, ...activity, ...occurrence,
         ...(anchoredCardRow ? { anchoredCardRow } : {}),
         ...(evolving ? source : { historyId: identity, historyPosition: row.history_position }),
-        lineKey: anchoredCardRow ? `anchored-${identity.replace(/[^A-Za-z0-9_-]/g, '-')}`
-            : evolving && !isCardRow ? `terminal-${String(key).replace(/[^A-Za-z0-9_-]/g, '-')}`
-            : `history-${identity.replace(/[^A-Za-z0-9_-]/g, '-')}`,
+        lineKey: (evolving && !isCardRow && !lifecycle ? `terminal-${key}`
+            : `${anchoredCardRow ? 'anchored' : 'history'}-${identity}`).replace(/[^A-Za-z0-9_-]/g, '-'),
     });
     placeLastBySource(record);
     return true;
@@ -839,12 +912,24 @@ export const historyStamps = root => [['[data-history-id]', 'historyId'], ['[dat
  * protected: read before any row leaves, all in one layout. */
 export function classifyHistoryStamps(feed, ids, retained, protect) {
     const byId = new Map();
+    const due = new Set([...ids].filter(id => !retained.has(id)));
     const stamps = historyStamps(feed);
-    for (const [key, node] of stamps) {
+    for (const stamp of stamps) {
+        const [id, node] = stamp;
+        const sources = node.letterHistory;
+        if (sources && id === node.dataset.historyId) {
+            for (const source of sources.keys()) if (!retained.has(source)) sources.delete(source);
+            // Keep the mounted part while another retained row draws it. Its Reply still names its own source.
+            if (due.has(id) && sources.size) {
+                const [next, position] = sources.entries().next().value;
+                stampHistoryNode(node, next, position);
+                stamp[0] = next;
+            }
+        }
+        const key = stamp[0];
         if (!byId.has(key)) byId.set(key, []);
         byId.get(key).push(node);
     }
-    const due = new Set([...ids].filter(id => !retained.has(id)));
     return { byId, due, held: protect(stamps) };
 }
 
@@ -886,12 +971,13 @@ export function retireHistoryNodes(ids, { byId, due, held }, pending, seen, { re
     return released;
 }
 
-/** An exact node's gesture or portalled menu holds it. A room's range still holds its nodes while WebKit is inert. */
-export function historyNodeIsHeld(node, selection = node?.ownerDocument?.getSelection?.() ?? globalThis.getSelection?.(), retained) {
+/** An exact node's gesture or portalled menu holds it. A room's range still holds its nodes while WebKit is inert.
+ *  `focus` false asks about the rest: its caller hands the keyboard on itself. */
+export function historyNodeIsHeld(node, selection = node?.ownerDocument?.getSelection?.() ?? globalThis.getSelection?.(), retained, focus = true) {
     if (!node?.isConnected) return false;
     const { rowHeld, rowMenuOpen, rowPress, rowSwipe } = node.dataset || {};
     if (rowHeld === '1' || rowMenuOpen === '1' || rowPress === 'hold' || rowPress === 'lift' || rowSwipe === 'drag') return true;
-    const active = node.ownerDocument?.activeElement;
+    const active = focus && node.ownerDocument?.activeElement;
     if (active && node.contains(active)) return true;
     const live = selection?.isCollapsed ? null : selection;
     return Boolean((live?.rangeCount || retained?.length) && heldWithin(node, { selection: live }, retained));

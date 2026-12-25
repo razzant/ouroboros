@@ -26,7 +26,7 @@ def test_inherited_presence_child_gets_only_local_completion(tmp_path, profile):
     schema = registry.get_schema_by_name('finish_task')
     assert schema is not None
     assert 'pending_review' not in schema['function']['parameters']['properties']
-    assert 'acceptance_subject' in schema['function']['parameters']['properties']
+    assert 'acceptance_subject' not in schema['function']['parameters']['properties'], 'the host knows what it sent'
     result = registry.execute('finish_task', {'action': 'stop', 'answer': 'Partial', 'rationale': 'Not finished'})
     assert 'completion_requested' in result
     assert ctx.task_contract['capability_ceiling'] == before

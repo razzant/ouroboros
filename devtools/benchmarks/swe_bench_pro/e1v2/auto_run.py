@@ -38,6 +38,7 @@ from devtools.benchmarks.common.manifests import (
     finalize_run_manifest,
 )
 from devtools.benchmarks.common.run_roots import assert_outside_repo
+from devtools.benchmarks.swe_bench_pro.e1v2.run_pro import SETTINGS_REFUSAL, SETTINGS_REFUSED_EXIT
 from ouroboros.platform_layer import kill_process_tree, subprocess_new_group_kwargs
 
 HARN = pathlib.Path(__file__).resolve().parent
@@ -210,8 +211,9 @@ def run_one(i: int, out_dir: pathlib.Path, args, attempt: int) -> dict:
     # (run_pro + its docker client + zstd children), not just the direct child —
     # otherwise a hung teardown keeps contending with the next task.
     proc = subprocess.Popen(cmd, env=env, **subprocess_new_group_kwargs())
+    exit_code = None
     try:
-        proc.wait(timeout=args.task_wall_timeout)
+        exit_code = proc.wait(timeout=args.task_wall_timeout)
     except subprocess.TimeoutExpired:
         # Almost always a post-solve teardown stall (volume dump / next image
         # load), NOT the solve itself. Kill the whole process tree (cross-platform),
@@ -222,10 +224,13 @@ def run_one(i: int, out_dir: pathlib.Path, args, attempt: int) -> dict:
         log(f"idx{i} TASK-WALL-TIMEOUT after {args.task_wall_timeout}s — killing run_pro process tree + shard containers; continuing")
         kill_process_tree(proc)
         try:
-            proc.wait(timeout=10)
+            exit_code = proc.wait(timeout=10)
         except Exception:
             pass
         _rm_obopro_containers(args.volume_suffix)
+    if exit_code == SETTINGS_REFUSED_EXIT:
+        log(f"FATAL: run_pro refused its configuration at idx{i}; correct the settings and resume.")
+        raise SystemExit(SETTINGS_REFUSED_EXIT)
     try:
         rows = [json.loads(l) for l in tl.read_text().splitlines() if l.strip()]
         last = rows[-1]
@@ -468,6 +473,9 @@ def main() -> int:
                 try:
                     r = run_one(i, out_dir, args, attempt=tries)
                 except SystemExit as exc:
+                    if exc.code == SETTINGS_REFUSED_EXIT:
+                        return _finish(SETTINGS_REFUSED_EXIT, outcome="refused", stopped_at=i,
+                                       refusal=SETTINGS_REFUSAL)
                     # run_one raises SystemExit on a CAMPAIGN-fatal stop (volume-wide provenance
                     # refusal, missing container secret opt-in). That is a deliberate refusal, not
                     # a crash, and it carries the shard's real exit status — record both, then let

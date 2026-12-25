@@ -154,7 +154,7 @@ def test_codex_quick_setup_computes_skipped_steps_and_finishes_once(subscription
     page.wait_for_url(ui["url"] + "/")
     writes = [body for path, body in ui["posts"] if path == '/api/onboarding/complete']
     assert len(writes) == 1
-    assert writes[0]["OPENROUTER_API_KEY"] == ""
+    assert "OPENROUTER_API_KEY" not in writes[0]
     assert writes[0]["OUROBOROS_MODEL"] == 'claudexor::codex=gpt-test'
     # The reviewers are the catalog rows marked Reviewer; no lane is sent or kept.
     assert [row.get("review_eligible") for row in writes[0]["OUROBOROS_SUBAGENTS"]["items"]] == [True]
@@ -167,7 +167,7 @@ def test_codex_quick_setup_computes_skipped_steps_and_finishes_once(subscription
     # The visible rows are saved as shown (the subscription preset may only append its own).
     assert [(row['subagent_id'], row.get('review_eligible')) for row in catalog['items'][:len(posted)]] == [('codex', True)]
     assert 'OUROBOROS_REVIEWER_SLOTS' not in saved
-    assert not saved['OPENAI_API_KEY'] and not saved['OPENROUTER_API_KEY']
+    assert not saved.get('OPENAI_API_KEY') and not saved.get('OPENROUTER_API_KEY')
     assert onboarding.calls['supervisor'] == 1
 
 

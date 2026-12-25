@@ -257,12 +257,13 @@ def main_review_row(snapshot: Any = None) -> ConfiguredReviewerSlot:
     raises here as it does for Main's own calls.
     """
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+    from ouroboros.route_choice import live_route_scope
     from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
     from ouroboros.subagents import _lane_model, _use_local_for_lane
 
-    # Main's own readers, bound to an explicit plane for this read only (the task's otherwise).
     plane = None if snapshot is None else dict(snapshot)
-    with _contextlib.nullcontext() if plane is None else task_settings_scope(task_settings_snapshot(plane, plane)):
+    entry = _contextlib.nullcontext() if plane is None else task_settings_scope(task_settings_snapshot(plane, plane))
+    with entry, live_route_scope(read_only_settings=plane):
         model = _lane_model("main")
         return ConfiguredReviewerSlot(slot_id="main", kind=ROUTE_KIND_API, target_id=model,
                                       use_local=_use_local_for_lane("main", model),
@@ -384,7 +385,9 @@ def compose_review_panel(reviewers: Sequence[str] = (), reason: str = "", *, sur
     ordered = (review_pool_slots(snapshot, default_effort=reviewer_effort)
                if reviewer_effort and pool is None else configured)
     by_id = {slot.slot_id: slot for slot in ordered}
-    own = {slot.slot_id: slot.effort for slot in configured}
+    # A caller's pool comes with the order already applied: each row's own level is read without it.
+    own = {slot.slot_id: slot.effort for slot in (
+        review_pool_slots(snapshot) if reviewer_effort and pool is not None else configured)}
 
     def resolve(name: str) -> Any:
         if name in by_id:

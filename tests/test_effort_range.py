@@ -363,25 +363,33 @@ def test_reviewer_rule_name_then_pin_then_order_clamped_then_the_range_top(monke
     assert row_effort(pinned) == "xhigh" and row_effort(auto) == "ultra"
 
 
-def test_a_wave_order_discloses_the_effective_weaker_level_not_the_raw_order(monkeypatch):
+@pytest.mark.parametrize("mode, order, levels, applied, weaker", [
+    ("pro", "none", ["low", "xhigh"], ["auto"], ["auto"]),  # clamped to the range's floor, still below its top
+    ("pro", "high", ["high", "xhigh"], ["auto"], []),  # the level the row runs at with no order
+    ("pro", "ultra", ["high", "xhigh"], ["auto"], []),
+    ("cyber_pro", "medium", ["medium", "medium"], ["auto", "pinned"], ["auto", "pinned"]),  # the order outranks the pin
+])
+def test_a_wave_order_discloses_the_effective_weaker_level_not_the_raw_order(
+        monkeypatch, mode, order, levels, applied, weaker):
+    """The change wave, whose composer reads the pool itself, and a Plan ask, which hands it the pool already
+    ordered (the council or named reviewers), run and report one roster alike."""
     from ouroboros import config
+    from ouroboros.tools.plan_ask import resolve_participants
     from ouroboros.tools.review_change import compose_panel, parse_request
     from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
 
     _env(monkeypatch, OUROBOROS_EFFORT_MIN="low", OUROBOROS_EFFORT_TASK="medium", OUROBOROS_EFFORT_MAX="high")
-    monkeypatch.setattr(config, "_BOOT_RUNTIME_MODE", "pro")
+    monkeypatch.setattr(config, "_BOOT_RUNTIME_MODE", mode)
     set_review_pool(monkeypatch, pool_roster(pool_seat("auto", "openai/gpt-5.6-terra"),
                                           pool_seat("pinned", "openai/gpt-5.6-sol", effort="xhigh")))
-    panel = compose_panel(parse_request({"root": "system_repo", "subject": "index", "reviewer_effort": "none"}),
-                          body=True, strictness="advisory")
-    assert [(seat.slot.slot_id, seat.slot.effort) for seat in panel.seats] == [("auto", "low"), ("pinned", "xhigh")]
-    facts = panel.facts["reviewer_effort"]
-    assert facts == {"order": "none", "applied": ["auto"], "not_applied": ["pinned"], "weaker_than_configured": ["auto"]}
-    panel = compose_panel(parse_request({"root": "system_repo", "subject": "index", "reviewer_effort": "ultra"}),
-                          body=True, strictness="advisory")
-    assert [(seat.slot.slot_id, seat.slot.effort) for seat in panel.seats] == [("auto", "high"), ("pinned", "xhigh")]
-    assert panel.facts["reviewer_effort"] == {
-        "order": "ultra", "applied": ["auto"], "not_applied": ["pinned"], "weaker_than_configured": []}
+    panel = compose_panel(parse_request({"root": "system_repo", "subject": "index", "reviewer_effort": order}),
+                          body=True, strictness="cyber_pro" if mode == "cyber_pro" else "advisory")
+    planned = [resolve_participants(ask, first_body_ask=True, reviewer_effort=order)
+               for ask in ("council", ["auto", "pinned"])]
+    for seats, facts in ((panel.seats, panel.facts), *planned):
+        assert [(seat.slot.slot_id, seat.slot.effort) for seat in seats] == list(zip(("auto", "pinned"), levels))
+        assert facts["reviewer_effort"] == {"order": order, "applied": applied, "weaker_than_configured": weaker,
+                                            "not_applied": [name for name in ("auto", "pinned") if name not in applied]}
 
 
 # --- children: the request, the decision, the carrier to the first start, the disclosure -----
@@ -1272,11 +1280,17 @@ def test_a_session_start_failure_keeps_the_rows_configured_effort_as_identity(tm
     facts = session_request_facts(start, selected_subagent_id="worker", task_id="task", route="codex",
                                   processing={"requested": ""}, row_effort="")
     assert custody.emit(tmp_path, custody.START_FAILED, {
-        **facts, "invocation_id": "failed-attempt", "definite": True, "reason": "start_refused"})
-    assert subagent_last_delegation(tmp_path)["identity"]["effort"] == ""
-    # A recovery fact without the row's pin keeps the level it always recorded.
+        **facts, "invocation_id": "failed-attempt", "definite": False, "reason": "daemon_unreachable"})
+    unknown = subagent_last_delegation(tmp_path)
+    assert unknown["outcome"] == "unknown" and unknown["identity"]["effort"] == ""
+    # A later pass that closes the same start knows only the level its leaf was given: the pin on record stays.
     legacy = session_request_facts(start, selected_subagent_id="worker", task_id="task", route="codex",
                                    processing={"requested": ""})
+    assert custody.emit(tmp_path, custody.START_FAILED, {
+        **legacy, "invocation_id": "failed-attempt", "definite": True, "reason": "start_refused"})
+    closed = subagent_last_delegation(tmp_path)
+    assert closed["outcome"] == "not_started" and closed["identity"] == unknown["identity"]
+    # Another start's recovery fact without the row's pin keeps the level it always recorded.
     assert custody.emit(tmp_path, custody.START_FAILED, {
         **legacy, "invocation_id": "legacy-attempt", "definite": True, "reason": "start_refused"})
     assert subagent_last_delegation(tmp_path)["identity"]["effort"] == "high"

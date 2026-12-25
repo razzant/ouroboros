@@ -11,7 +11,7 @@ import pathlib
 import re
 import stat
 from contextlib import nullcontext
-from typing import Any, BinaryIO, Dict, Optional
+from typing import Any, BinaryIO, Dict, Iterable, Optional
 
 import httpx
 
@@ -33,8 +33,11 @@ _MAX_TELEGRAM_DOWNLOAD_BYTES = 10 * 1024 * 1024
 # Outgoing document transport is independent of this integration's inbound cap.
 _MAX_TELEGRAM_UPLOAD_BYTES = 50 * 1024 * 1024
 _NOT_MODIFIED_PREFIX = "bad request: message is not modified"
+# The Bot API's refusals of a rich message as such (its form, or a server older than the method), after which the
+# ordinary form goes. Denied access (401, 403) and flood control (429) say nothing about the form.
+_RICH_REFUSALS = frozenset({400, 404, 405, 413, 415, 422})
 # A failure before any request byte could reach Telegram: connecting, a proxy's refused tunnel, a pool wait.
-_UNSENT_FAILURES = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError)
+UNSENT_FAILURES = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError)
 
 
 def _too_large(limit: int) -> str:
@@ -45,7 +48,8 @@ def _too_large(limit: int) -> str:
 
 # The requests that create or change a message in the owner's chat. Inside an outbound operation
 # (lib/telegram_outbox.py, which sets OUTBOUND_JOURNAL around one mirrored event) each is one journaled part.
-JOURNALED_METHODS = frozenset({"sendMessage", "sendPhoto", "sendVideo", "sendDocument", "sendAudio", "editMessageText"})
+JOURNALED_METHODS = frozenset({
+    "sendMessage", "sendRichMessage", "sendPhoto", "sendVideo", "sendDocument", "sendAudio", "editMessageText"})
 OUTBOUND_JOURNAL: contextvars.ContextVar = contextvars.ContextVar("telegram_outbound_journal", default=None)
 
 
@@ -678,6 +682,11 @@ def _split_html_balanced(value: str, limit: int = _TELEGRAM_TEXT_LIMIT) -> list[
 
 def markdown_to_telegram_chunks(text: str, limit: int = _TELEGRAM_TEXT_LIMIT) -> list[str]:
     """Convert markdown block-by-block, then pack balanced Telegram HTML."""
+    return _pack_html(map(markdown_to_telegram_html, _markdown_blocks(text)), limit)
+
+
+def _pack_html(blocks: Iterable[str], limit: int) -> list[str]:
+    """Converted blocks as messages: as many whole ones as fit, one that is larger split with its tags balanced."""
     chunks: list[str] = []
     buffer = ""
 
@@ -685,8 +694,7 @@ def markdown_to_telegram_chunks(text: str, limit: int = _TELEGRAM_TEXT_LIMIT) ->
         if _telegram_html_to_plain(chunk).strip():
             chunks.append(chunk)
 
-    for block in _markdown_blocks(text):
-        converted = markdown_to_telegram_html(block)
+    for converted in blocks:
         if _u16len(converted) > limit:
             if buffer:
                 append_visible(buffer)
@@ -716,7 +724,39 @@ def message_chunks(text: str, parse_mode: str = "HTML", *, limit: int = _TELEGRA
     return [chunk for chunk in markdown_to_telegram_chunks(source, limit) if _telegram_html_to_plain(chunk).strip()]
 
 
+def _sent_id(payload: Dict[str, Any]) -> int:
+    try:
+        return int((payload.get("result") or {}).get("message_id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _settles(response: httpx.Response, payload: Dict[str, Any], chat_id: Any) -> bool:
+    """Whether an answer agrees with itself on what became of its message: the Bot API's own refusal (a bare HTTP
+    status may be a proxy's), a server's failure, or the message with its id. Any other may follow a message already
+    sent, so neither another form goes after it nor is its id remembered. The code is read as written: one that is no
+    integer, or stands beside a message, settles nothing; a refusal without one takes the HTTP status. A message may
+    come as its id alone, but a ``chat`` it does name must be the one asked for."""
+    if response.status_code >= 500:
+        return True
+    result, code = payload.get("result"), payload.get("error_code", response.status_code)
+    if payload.get("ok") is True:
+        message_id = result.get("message_id") if isinstance(result, dict) else None
+        if isinstance(result, dict) and "chat" in result:
+            chat = result["chat"]
+            named = chat.get("id") if isinstance(chat, dict) else None
+            if type(named) is not int or str(named) != str(chat_id):
+                return False
+        return response.is_success and "error_code" not in payload and type(message_id) is int and message_id > 0
+    if payload.get("ok") is not False or result is not None or type(code) is not int:
+        return False
+    return code >= 400 if response.is_success else code == response.status_code >= 400
+
+
 class TelegramClient:
+    # While ``send_rich_parts`` sends: every answer must settle its message, and the journal marks the operation.
+    native_tables = False
+
     def __init__(self, token: str, *, trust_env: bool = False, proxy: Optional[str] = None,
                  on_message=None, reply_to_message_id: int = 0, strict_reply: bool = False,
                  reply_fallback_id: int = 0, on_reply_changed=None,
@@ -772,8 +812,12 @@ class TelegramClient:
         return _TELEGRAM_TEXT_LIMIT - _u16len(self.origin_prefix("HTML"))
 
     async def media_caption(self, chat_id: int, caption: str) -> str:
-        """Reserve the origin in Telegram's 1024-unit caption; spill full text once before a format fallback."""
-        if self.origin_label and _u16len(self.origin_prefix("HTML") + markdown_to_telegram_html(caption)) > 1024:
+        """The caption its media carries. Telegram takes 1024 units of it as shown, its origin's line included: a longer
+        one goes whole as its own message first, once, ahead of any format fallback."""
+        text_first = _u16len(_telegram_html_to_plain(self.origin_prefix("HTML") + markdown_to_telegram_html(caption))) > 1024
+        if (journal := OUTBOUND_JOURNAL.get()) is not None:
+            text_first = journal.text_goes_first(chat_id, text_first)
+        if text_first:
             await self.send_message(chat_id, caption)
             return ""
         return caption
@@ -806,6 +850,15 @@ class TelegramClient:
             field = "text" if method_text in {"sendMessage", "editMessageText"} else "caption"
             body = str(data.get(field) or "")
             data[field] = prefix.rstrip() if not body else prefix + body
+        if method_text == "sendRichMessage":  # its label is a block of its own, its anchor a JSON field
+            data = dict(data or {})
+            if self.origin_label:
+                data["rich_message"] = json.dumps({
+                    "html": f"<p>{self.origin_prefix('HTML').rstrip()}</p>" + json.loads(data["rich_message"])["html"],
+                }, ensure_ascii=False)
+            if self.reply_to_message_id:
+                data["reply_parameters"] = json.dumps({"message_id": self.reply_to_message_id,
+                                                       "allow_sending_without_reply": not self.strict_reply})
         if self.reply_to_message_id and method_text in {"sendMessage", "sendPhoto", "sendVideo", "sendDocument", "sendAudio"}:
             data = {**(data or {}), "reply_to_message_id": self.reply_to_message_id,
                     "allow_sending_without_reply": not self.strict_reply}
@@ -827,6 +880,9 @@ class TelegramClient:
         description = str(payload.get("description") or "").strip()
         missing_reply = api_status == 400 and description.casefold() in {
             "bad request: message to be replied not found", "bad request: reply message not found"}
+        if self.native_tables and not _settles(response, payload, (data or {}).get("chat_id")):
+            raise self._failed(TelegramTransportError(f"Telegram did not confirm what became of {safe_method}."))
+        other_form = {"sendMessage": {400}, "sendRichMessage": _RICH_REFUSALS}.get(safe_method, ())
         if safe_method == "editMessageText" and description.casefold().startswith(_NOT_MODIFIED_PREFIX):
             self._observe_message(data, data)
             # Preserve the one benign signal callers rely on without forwarding
@@ -839,14 +895,14 @@ class TelegramClient:
             raise self._failed(TelegramRequestRejected(
                 f"Telegram API {safe_method} returned HTTP {response.status_code}.",
                 status_code=response.status_code,
-                plain_retry_safe=(safe_method == "sendMessage" and response.status_code == 400 and not missing_reply),
+                plain_retry_safe=response.status_code in other_form and not missing_reply,
                 retry_after=_retry_after(payload), missing_reply=missing_reply,
             ))
         if not payload.get("ok"):
             raise self._failed(TelegramRequestRejected(
                 f"Telegram API rejected {safe_method}.",
                 status_code=api_status,
-                plain_retry_safe=(safe_method == "sendMessage" and api_status == 400 and not missing_reply),
+                plain_retry_safe=api_status in other_form and not missing_reply,
                 retry_after=_retry_after(payload), missing_reply=missing_reply,
             ))
         self.accepted += 1
@@ -866,12 +922,12 @@ class TelegramClient:
                 return await client.post(f"{self.api_base}/{method_text}", data=data, files=files)
         except httpx.TimeoutException as exc:
             raise self._failed(TelegramTransportError(f"Telegram API timed out during {safe_method}.",
-                                                      unsent=isinstance(exc, _UNSENT_FAILURES),
+                                                      unsent=isinstance(exc, UNSENT_FAILURES),
                                                       cause=type(exc).__name__)) from None
         except httpx.HTTPError as exc:
             raise self._failed(TelegramTransportError(
                 f"Telegram API transport failed during {safe_method} ({type(exc).__name__}).",
-                unsent=isinstance(exc, _UNSENT_FAILURES), cause=type(exc).__name__,
+                unsent=isinstance(exc, UNSENT_FAILURES), cause=type(exc).__name__,
             )) from None
 
     async def raw_request(self, method: str, *, data: Optional[dict] = None, files: Optional[dict] = None,
@@ -1005,24 +1061,53 @@ class TelegramClient:
         muted = {"disable_notification": True} if disable_notification else {}
         last_message_id = 0
         for formatted in message_chunks(text, parse_mode, limit=self.text_limit):
-            data = {"chat_id": str(chat_id), "text": formatted, **muted}
-            if parse_mode:
-                data["parse_mode"] = parse_mode
-            try:
-                payload = await self.call("sendMessage", data=data, timeout=20)
-            except TelegramRequestRejected as exc:
-                if parse_mode != "HTML" or not exc.plain_retry_safe:
-                    raise
-                with replacing_request():
-                    payload = await self.call(
-                        "sendMessage",
-                        data={"chat_id": str(chat_id), "text": _telegram_html_to_plain(formatted), **muted},
-                        timeout=20,
-                    )
-            try:
-                last_message_id = int((payload.get("result") or {}).get("message_id") or 0)
-            except (TypeError, ValueError):
-                last_message_id = 0
+            last_message_id = await self._send_part(chat_id, formatted, parse_mode, muted)
+        return last_message_id
+
+    async def _send_part(self, chat_id: int, formatted: str, parse_mode: str, muted: Dict[str, Any]) -> int:
+        """One ordinary message, as plain text once Telegram has refused its HTML; its id, 0 when unknown."""
+        data = {"chat_id": str(chat_id), "text": formatted, **muted}
+        if parse_mode:
+            data["parse_mode"] = parse_mode
+        try:
+            payload = await self.call("sendMessage", data=data, timeout=20)
+        except TelegramRequestRejected as exc:
+            if parse_mode != "HTML" or not exc.plain_retry_safe:
+                raise
+            with replacing_request():
+                payload = await self.call(
+                    "sendMessage",
+                    data={"chat_id": str(chat_id), "text": _telegram_html_to_plain(formatted), **muted},
+                    timeout=20,
+                )
+        return _sent_id(payload)
+
+    async def send_rich_parts(self, chat_id: int, parts: list[tuple[str, Optional[list[str]]]], *,
+                              disable_notification: bool = False) -> int:
+        """Send an answer whose tables go as Telegram's own (``telegram_rich.rich_message_parts``); its last message's
+        id, as ``send_message``. A rich part Telegram refuses as such goes as its ordinary messages. Every request here,
+        rich, ordinary or plain, is read strictly: a part of unknown fate is never sent in another form, and in an
+        outbound operation the next part follows."""
+        muted = {"disable_notification": True} if disable_notification else {}
+        last_message_id = 0
+        previous, self.native_tables = self.native_tables, True
+        try:
+            for message, ordinary in parts:
+                if ordinary is None:
+                    last_message_id = await self._send_part(chat_id, message, "HTML", muted)
+                    continue
+                data = {"chat_id": str(chat_id), "rich_message": json.dumps({"html": message}, ensure_ascii=False),
+                        **muted}
+                try:
+                    last_message_id = _sent_id(await self.call("sendRichMessage", data=data, timeout=20))
+                except TelegramRequestRejected as exc:
+                    if not exc.plain_retry_safe:
+                        raise
+                    with replacing_request():
+                        for chunk in ordinary:
+                            last_message_id = await self._send_part(chat_id, chunk, "HTML", muted)
+        finally:
+            self.native_tables = previous
         return last_message_id
 
     async def edit_message_text(self, chat_id: int, message_id: int, text: str, parse_mode: str = "HTML") -> bool:
@@ -1119,11 +1204,16 @@ class TelegramClient:
             return 0
 
     async def answer_callback_query(self, callback_query_id: str, *, text: str = "") -> None:
-        """Acknowledge a callback query from an inline button press."""
+        """Acknowledge a callback query from an inline button press. One Telegram holds too old for it (a press asked
+        again after a wait) costs its toast only, never what follows the press."""
         data: dict = {"callback_query_id": callback_query_id}
         if text:
             data["text"] = text
-        await self.call("answerCallbackQuery", data=data, timeout=10)
+        try:
+            await self.call("answerCallbackQuery", data=data, timeout=10)
+        except TelegramRequestRejected as exc:
+            if exc.status_code != 400:
+                raise
 
     async def download_photo(self, file_id: str) -> tuple[str, str]:
         file_path, content = await self._get_file_bytes(file_id)
@@ -1239,12 +1329,13 @@ _MENU_TEXTS_EN = {
         "• `/status` — Request live system status (if allowed)\n"
         "• `/panic` — Emergency stop for the bound owner, in every mode\n"
         "• `/help` — Show this friendly usage guide\n\n"
-        "In Ouroboros, open the Telegram skill's settings to choose a command mode.\n"
-        "• **strict** — allow only `/menu`, `/help`, `/language` and owner `/panic`\n"
-        "• **safe_commands** — allow status monitoring\n"
-        "• **full_access** — allow status + background loop start/stop"
+        "In Ouroboros, open the Telegram skill's settings to choose a command mode. "
+        "`/menu`, `/language`, `/help` and the owner's `/panic` work in every mode.\n"
+        "• **strict** — no other commands\n"
+        "• **safe_commands** — `/status` and `/bg status` too\n"
+        "• **full_access** — also `/bg on`, `/bg off`, `/evolve`, `/review` and `/restart`"
     ),
-    "slash_blocked_strict": "⛔ Slash commands are not allowed in strict mode. Use `/menu` to see available options, or change the mode in the Telegram skill's settings.",
+    "slash_blocked_strict": "⛔ This command is not allowed in strict mode. Use `/menu` to see available options, or change the mode in the Telegram skill's settings.",
     "slash_blocked_mode": "⛔ This command is not allowed in the current mode. Use `/menu` to see available options.",
     "not_authorized": "Not authorized",
     "updating_status": "Updating status metrics...",
@@ -1281,10 +1372,16 @@ _MENU_TEXTS_EN = {
     "cmd_review": "Run a self-review",
     "cmd_restart": "Restart the agent",
     "cmd_panic": "Emergency stop",
-    "panic_earlier": "An earlier Panic message was not executed again. Its previous outcome is unknown.",
+    "panic_earlier": "An earlier Panic did not stop this start; what became of it is unknown. To stop now, send /panic again.",
     "panic_unconfirmed": "Panic was not confirmed and will not be retried. Check Ouroboros on the host computer.",
+    "panic_waits": "Not stopped yet: Ouroboros has not taken this Panic. It is asked again every second, and you will see "
+                   "here when it has. If you can, stop Ouroboros on its computer.",
+    "panic_taken": "Ouroboros has taken this Panic and is stopping.",
+    "message_waits": "Ouroboros is not taking messages right now. What you sent waits here and goes in as soon as it can.",
+    "before_panic": "What you sent before this Panic may not have been done. If you still want it, send it again.",
     "finish_on_computer": "{label}: finish this on the computer running Ouroboros (Extensions › Skills › {skill}). "
                           "The sign-in returns to that computer, so a phone that cannot reach it cannot finish it.",
+    "open_mcp_server": "{label}: on the computer running Ouroboros, open Extensions › MCP servers › {server}.",
     "connected": "✅ Connected. What you write here goes to Ouroboros; /panic stops it completely.",
     "pairing_waits": "This bot waits for its owner's link from Ouroboros setup. Open that link (scan its QR code) "
                      "and press Start. Without the link, the owner can enter this chat's ID, {chat_id}, in Ouroboros: "

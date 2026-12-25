@@ -1,7 +1,7 @@
 /* The client-level subscription: what `attach()` lets through, what it refuses,
    and what it learns. These are the rules a per-room wiring got wrong — a
-   closed Project panel destroys its chat instance, so the room can never be the
-   subscription's owner. */
+   room that was left is hidden and quiet, so it can never be the subscription's
+   owner. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 

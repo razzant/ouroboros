@@ -6,8 +6,9 @@ Here is what both need to read them: a report row, the tests it shows failing as
 xfail marker expects, a session's final export, a verdict and whether it lets a red session pass, the run's weight table the lane plugins
 shard by (`durations_table`), the table one run's projections make for the next ones
 (`collect_durations`), and the complete list of a run's flaky, accepted, failed and
-never-run tests (`render_run_verdict`). Stdlib only: tests/ci_evidence.py's CLI runs these
-under `python3 -I -S` as its `durations` and `run-verdict` subcommands.
+never-run tests and of its planned passes without a verdict (`render_run_verdict`). Stdlib
+only: tests/ci_evidence.py's CLI runs these under `python3 -I -S` as its `durations` and
+`run-verdict` subcommands.
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ PHASES = _case_facts.PHASES
 CRASH_FACTS = _case_facts.CRASH_FACTS
 attempt_text, error_text = _case_facts.attempt_text, _case_facts.error_text
 valid = _case_facts.valid
-observed_outcomes, case_key = _case_facts.observed_outcomes, _case_facts.case_key
+observed_outcomes = _case_facts.observed_outcomes
 
 # One spelling, the runner's: scripts/run_tests.py sets this marker aside with an attempt's files and takes no
 # tests/ helper for it. Read from this checkout's own file by path, never by name: `scripts` is a namespace
@@ -307,7 +308,8 @@ def verdict_shape(verdict) -> bool:
     def rows(value, key="nodeid"):
         return isinstance(value, list) and all(isinstance(row, dict) and isinstance(row.get(key), str)
                                                for row in value)
-    return (isinstance(verdict, dict) and verdict.get("format") == 1 and verdict.get("verdict") in VERDICTS
+    return (isinstance(verdict, dict) and verdict.get("format") == 1
+            and isinstance(verdict.get("verdict"), str) and verdict["verdict"] in VERDICTS
             and isinstance(verdict.get("github"), dict) and isinstance(verdict.get("rounds"), list)
             and bool(verdict["rounds"])
             and all(isinstance(row, dict) and isinstance(row.get("dir"), str)
@@ -437,39 +439,154 @@ def durations_command(args) -> int:
     return 0
 
 
-def run_verdicts(root: Path) -> list[tuple[str, dict | None]]:
-    """(label, verdict or None when unreadable) of every pass beneath root, each pass once.
+# ci.yml uploads the same full-test passes as mandatory proof and as diagnostic evidence.
+ARTIFACT = re.compile(r"(.+)-([0-9]+)-([1-9][0-9]*)")
+DEFAULT_PROOF = re.compile(r"default-ci-shard-(Linux|macOS|Windows)-([0-9]+)-([0-9a-f]{40})")
+UI_PROOF = re.compile(r"ui-ci-full-shard-[0-9]+-([0-9a-f]{40})")
+RUNNER_MATRIX_OS = {"Linux": "ubuntu-latest", "macOS": "macos-latest", "Windows": "windows-latest"}
+DESKTOP_ARTIFACT = re.compile(r"ci-evidence-(?:full-test|journal-persist)-(ubuntu|macos|windows)-[^-]+(?:-shard-[0-9]+)?")
+LINUX_ARTIFACT = re.compile(r"ci-evidence-(?:quick-test-[0-9]+|system-e2e-mock)")
 
-    The label is the pass directory's path below root. Two artifacts of one job can
-    carry the same pass; a byte-identical verdict is listed once. A pass re-run in a
-    later attempt of the run counts only in its highest attempt, as reconciliation
-    counts it: its artifact name differs only in `-<run_id>-<attempt>`.
+
+def _matrix_shards(workflow: str, job: str) -> list[int]:
+    """The shards a job's matrix lists in this checkout's workflow file, read without a YAML parser."""
+    text = (Path(__file__).resolve().parents[1] / ".github/workflows" / workflow).read_text(encoding="utf-8")
+    body = re.search(rf"^  {job}:\n((?:    .*\n|\n)*)", text, re.MULTILINE)
+    matrix = re.search(r"^        shard: (\[.*\])$", body[1], re.MULTILINE) if body else None
+    shards = json.loads(matrix[1]) if matrix else None
+    if not shards or any(type(shard) is not int or shard < 1 for shard in shards):
+        raise ValueError("unreadable shard matrix")
+    return shards
+
+
+def planned_passes(*, run_id: str, sha: str, scope: str, legs: str, persist: str) -> tuple[list[str], list[str]]:
+    """Known retry passes, and which components of the plan could not be read.
+
+    The desktop lists are independent outputs of `shard-plan`. The other jobs are known
+    from the scope and the checked-out matrices, even when that job never ran.
     """
-    found, chosen, seen = [], {}, set()
+    both = ("parallel", "serial")
+    jobs, notes = [], []
+    for name, value in (("full-test-runs", legs), ("journal-persist", persist)):
+        try:
+            rows = json.loads(value)
+            if not isinstance(rows, list):
+                raise ValueError("expected a list")
+            if name == "full-test-runs":
+                if not all(isinstance(leg, dict) and isinstance(leg.get("os"), str)
+                           and type(leg.get("shard")) is int and leg["shard"] > 0 for leg in rows):
+                    raise ValueError("invalid desktop leg")
+                jobs.extend((f"ci-evidence-full-test-{leg['os']}-shard-{leg['shard']}", both) for leg in rows)
+            else:
+                if not all(isinstance(system, str) and system for system in rows):
+                    raise ValueError("invalid PERSIST system")
+                jobs.extend((f"ci-evidence-journal-persist-{system}", both) for system in rows)
+        except ValueError:
+            notes.append(f"the {name} plan is unreadable: which of its passes are absent is unknown")
+    if scope != "tests":
+        jobs.append(("ci-evidence-system-e2e-mock", ("scenarios", "cancellation")))
+        matrices = [("ci.yml", "quick-test", "ci-evidence-quick-test-{}", both)]
+        if sha:
+            matrices.append(("ui-browser.yml", "ui-shard", "ui-ci-full-shard-{}-" + sha, ("host",)))
+        else:
+            notes.append("the commit SHA is unavailable: which UI shard artifacts are absent is unknown")
+        for workflow, job, artifact, passes in matrices:
+            try:
+                jobs.extend((artifact.format(k), passes) for k in _matrix_shards(workflow, job))
+            except (OSError, ValueError):
+                notes.append(f"the {job} matrix is unreadable: which of its passes are absent is unknown")
+    return [f"{job}-{run_id}/{directory}" for job, directories in jobs for directory in directories], notes
+
+
+def _verdict_artifact(name: str):
+    """Read identity from a known CI artifact name, including its proof aliases."""
+    version = ARTIFACT.fullmatch(name)
+    job, run, attempt = (version[1], version[2], int(version[3])) if version else (name, "", 0)
+    default, ui = DEFAULT_PROOF.fullmatch(job), UI_PROOF.fullmatch(job)
+    sha = default[3] if default else ui[1] if ui else ""
+    if default:
+        job = f"ci-evidence-full-test-{RUNNER_MATRIX_OS[default[1]]}-shard-{default[2]}"
+    if desktop := DESKTOP_ARTIFACT.fullmatch(job):
+        system = {"ubuntu": "linux", "macos": "darwin", "windows": "windows"}[desktop[1]]
+    elif ui or LINUX_ARTIFACT.fullmatch(job):
+        system = "linux"
+    else:
+        return None
+    return job + ("-" + run if run else ""), run, attempt, sha, system, bool(default)
+
+
+def run_verdicts(root: Path, planned=(), *, run_id="", sha="", run_attempt=0
+                 ) -> list[tuple[str, dict | None, str, int | None]]:
+    """Newest matching verdict per job/pass, plus named gaps, retaining older results when evidence is lost.
+
+    On a rerun a job may have carried forward or run again without a new artifact. A
+    successful wildcard download and an older verdict alone cannot distinguish them.
+    Rows carry (label, verdict, gap reason, earlier attempt); evidence from a newer
+    archive can name a gap even when the old report remains readable.
+    """
+    root, latest, kept, invalid, artifacts = Path(root).resolve(), {}, {}, {}, {}
     for directory, dirs, files in os.walk(root):
         dirs[:] = sorted(name for name in dirs if not ROUND_DIR.fullmatch(name))
+        directory = Path(directory)
+        label = directory.relative_to(root).as_posix()
+        # The artifact may be the root itself or sit beneath grouping folders.
+        if identity := _verdict_artifact(directory.name):
+            artifacts[directory] = identity
+            job, _, attempt, _, _, _ = identity
+            latest[job] = max(latest.get(job, (0, "")), (attempt, label))
         if "verdict.json" not in files:
             continue
-        label = Path(directory).relative_to(root).as_posix()
-        try:
-            payload = (Path(directory) / "verdict.json").read_bytes()
-            verdict = json.loads(payload.decode("utf-8"))
-        except (OSError, ValueError):
-            found.append((label, None))
+        source = next((path for path in (directory, *directory.parents) if path in artifacts), None)
+        if source is None:
+            # A loose report keeps its relative path without inferring a run or attempt from a folder name.
+            key = label
+            artifact_run, attempt, artifact_sha, system, default = "", 0, "", "", False
+        else:
+            job, artifact_run, attempt, artifact_sha, system, default = artifacts[source]
+            key = "/".join((job, *directory.relative_to(source).parts))
+        verdict, why = verdict_file(directory)
+        expected = (("run_id", run_id), ("run_id", artifact_run), ("sha", sha), ("sha", artifact_sha),
+                    ("run_attempt", str(attempt) if attempt else ""))
+        if verdict is not None:
+            mismatch = dict.fromkeys(field for field, wanted in expected
+                                     if wanted and verdict["github"].get(field) != wanted)
+            if verdict.get("pass") != directory.name:
+                mismatch["pass"] = None
+            if system and platform_name(verdict.get("platform", "")) != system:
+                mismatch["platform"] = None
+            if run_attempt and attempt > run_attempt:
+                mismatch["run_attempt"] = None
+            if mismatch:
+                verdict, why = None, "its retry verdict does not match " + ", ".join(mismatch)
+        if verdict is None:
+            invalid[key] = max(invalid.get(key, (0, "", "")), (attempt, label, why))
             continue
-        if payload in seen:
-            continue
-        seen.add(payload)
-        if not verdict_shape(verdict):
-            found.append((label, None))
-            continue
-        run_id, attempt = (str(verdict["github"].get(name) or "") for name in ("run_id", "run_attempt"))
-        key, rank = label, 0
-        if run_id and attempt.isdecimal():
-            key, rank = label.replace(f"-{run_id}-{attempt}/", f"-{run_id}-*/", 1), int(attempt)
-        if key not in chosen or rank > chosen[key][0]:
-            chosen[key] = (rank, label, verdict)
-    return sorted(found + [(label, verdict) for _, label, verdict in chosen.values()], key=lambda item: item[0])
+        # Same-attempt copies cover one pass. A conflicting copy cannot erase a blocking row.
+        rank = (attempt, not verdict_passes(verdict), not default)
+        if key not in kept or rank > kept[key][0]:
+            kept[key] = (rank, label, verdict)
+
+    rows = []
+    for key in {*planned, *kept, *invalid}:
+        job, slash, directory = key.partition("/")
+        newest, artifact = latest.get(job, (0, ""))
+        record = kept.get(key)
+        source_attempt = record[0][0] if record else 0
+        issue = invalid.get(key)
+        if issue and issue[0] >= newest and (not record or issue[0] > source_attempt):
+            missing_label, why = issue[1:]
+        elif newest > source_attempt and (record or issue):
+            missing_label, why = artifact + slash + directory, f"attempt {newest} left no verdict of this pass"
+        elif not record:
+            missing_label, why = key, "no downloaded artifact carries its verdict"
+        else:
+            why = ""
+        if record:
+            earlier = source_attempt if max(newest, run_attempt) > source_attempt else None
+            rows.append((record[1], record[2], "", earlier))
+        if why:
+            rows.append((missing_label, None, why + ("; the table keeps an older one" if record else ""), None))
+    return sorted(rows, key=lambda row: row[0])
 
 
 SECTIONS = (
@@ -480,32 +597,41 @@ SECTIONS = (
 )
 
 
-def render_run_verdict(root: Path, *, repo: str = "", required=()) -> tuple[str, dict]:
-    """(markdown section, JSON facts) of every retry verdict of one run, complete and uncapped.
+def render_run_verdict(root: Path, *, repo: str = "", planned=None, required=(), notes=(),
+                       run_id="", sha="", run_attempt=0) -> tuple[str, dict]:
+    """(markdown section, JSON facts) of the run's retry verdicts and evidence gaps, uncapped.
 
     `failed` lists only blocking failures; an accepted one is listed once, as accepted.
-    A `required` lane is a pattern over labels; one that no verdict matches is reported.
+    `missing` names what these lists may lack: each pass without a verdict (`run_verdicts`), each `required`
+    label pattern (fnmatch) no verdict matches, then the caller's `notes`. `earlier_attempts` names retained
+    reports not verified for the current attempt. `not_run` stays the tests a verdict says never ran.
     """
     rows = {key: [] for key, _, _ in SECTIONS}
-    lanes = []
-    for label, verdict in run_verdicts(root):
+    lanes, missing, earlier_attempts = [], [], []
+    for label, verdict, why, earlier in run_verdicts(root, planned or (), run_id=run_id, sha=sha,
+                                                    run_attempt=run_attempt):
         if verdict is None:
-            lanes.append({"label": label, "verdict": "unreadable", "rounds": 0, "reason": ""})
+            missing.append(f"{label}: {why}")
             continue
+        if earlier is not None:
+            earlier_attempts.append(label)
         continued = verdict.get("continued")
         lanes.append({"label": label, "verdict": verdict["verdict"], "rounds": len(verdict["rounds"]),
                       "reason": "; ".join(filter(None, [
                           f"{continued} test(s) a stopped session left ran in a later round"
-                          if type(continued) is int and continued else "", str(verdict.get("reason") or "")]))})
+                          if type(continued) is int and continued else "", str(verdict.get("reason") or ""),
+                          (f"From attempt {earlier}" if earlier else "Source attempt unknown")
+                          if earlier is not None else ""]))})
         issues = {row["nodeid"]: row["issue"] for row in verdict["accepted"]}
         rows["flaky"] += [{"label": label, "nodeid": row["nodeid"],
                            **(row["first"] if isinstance(row.get("first"), dict) else {})} for row in verdict["flaky"]]
         rows["accepted"] += [{"label": label, "nodeid": node, "issue": issue} for node, issue in issues.items()]
-        rows["failed"] += [{"label": label, "nodeid": row["nodeid"], "attempts": row.get("attempts") or []}
+        rows["failed"] += [{"label": label, "nodeid": row["nodeid"],
+                            "attempts": row["attempts"] if isinstance(row.get("attempts"), list) else []}
                            for row in verdict["failed"] if row["nodeid"] not in issues]
         rows["not_run"] += [{"label": label, "nodeid": node} for node in verdict["not_run"]]
-    missing = [pattern for pattern in required
-               if not any(fnmatch.fnmatchcase(lane["label"], pattern) for lane in lanes)]
+    missing += [f"{pattern}: no retry verdict matches this required lane" for pattern in required
+                if not any(fnmatch.fnmatchcase(lane["label"], pattern) for lane in lanes)]
 
     def detail(key, row):
         if key == "flaky":
@@ -518,14 +644,26 @@ def render_run_verdict(root: Path, *, repo: str = "", required=()) -> tuple[str,
             tries = "; ".join(attempt_text(attempt) for attempt in row["attempts"] if isinstance(attempt, dict))
             return f" ({cell(tries)})" if tries else ""
         return ""
-    lines = ["## CI test verdicts — " + ", ".join(f"{name} {len(rows[key])}" for key, name, _ in SECTIONS), ""]
+    if planned is None and not required:
+        notes = (*notes, "which passes were planned is unknown")
+    no_verdict = (str(len(missing)) if not notes else
+                  f"{len(missing)} named (total unknown)" if missing else "unknown")
+    lines = ["## CI test verdicts — " + ", ".join(f"{name} {len(rows[key])}" for key, name, _ in SECTIONS)
+             + f", NO VERDICT {no_verdict}", ""]
+    if earlier_attempts:
+        lines[0] += f", EARLIER REPORT {len(earlier_attempts)}"
+        lines += ["The table keeps reports from earlier attempts. Their current status is unverified: "
+                  "the jobs may have carried forward or rerun without a report.", ""]
+    missing += notes
+    if missing:
+        lines += ["**Incomplete:** counts describe the reports available to this table; each job's own result stands.",
+                  "", *(f"- {cell(item)}" for item in missing), ""]
     if lanes:
         lines += ["| Job / pass | Verdict | Rounds | Note |", "| --- | --- | --- | --- |"]
         lines += [f"| {cell(lane['label'])} | {cell(lane['verdict'])} | {lane['rounds']} | {cell(lane['reason'])} |"
                   for lane in lanes]
     else:
         lines.append("No retry verdict was found beneath the evidence root.")
-    lines += [f"\n**NO VERDICT** for the required lane `{cell(pattern)}`." for pattern in missing]
     for key, name, meaning in SECTIONS:
         if not rows[key]:
             continue
@@ -536,14 +674,31 @@ def render_run_verdict(root: Path, *, repo: str = "", required=()) -> tuple[str,
                 current = row["label"]
                 lines += ["", f"**{cell(current)}**", ""]
             lines.append(f"- {cell(row['nodeid'])}{detail(key, row)}")
-    return "\n".join(lines) + "\n", {**rows, "lanes": lanes, "missing": missing}
+    return "\n".join(lines) + "\n", {**rows, "lanes": lanes, "missing": missing, "earlier_attempts": earlier_attempts}
 
 
 def run_verdict_command(args) -> int:
     """Diagnostic: the verdicts themselves decided their jobs; nothing here fails a step."""
+    notes = [f"the download of the {name} did not succeed ({outcome})"
+             for name, _, outcome in (pair.partition("=") for pair in args.download)
+             if outcome not in ("success", "skipped")]
+    planned, run_attempt = None, 0
+    # Label patterns alone are the caller's whole list of what must have a verdict: no plan is asked for beside them.
+    if any((args.run_id, args.sha, args.scope, args.legs, args.persist, args.run_attempt)):
+        if args.run_id:
+            planned, gaps = planned_passes(run_id=args.run_id, sha=args.sha, scope=args.scope, legs=args.legs,
+                                           persist=args.persist)
+            notes.extend(gaps)
+        else:
+            notes.append("the run identity is unavailable: the run plan cannot name its artifacts")
+        if re.fullmatch(r"[1-9][0-9]*", args.run_attempt):
+            run_attempt = int(args.run_attempt)
+        else:
+            notes.append("the run attempt is unknown: the freshness of the downloaded reports cannot be verified")
     try:
         text, facts = render_run_verdict(args.evidence_root, repo=os.environ.get("GITHUB_REPOSITORY", ""),
-                                         required=args.required_lanes)
+                                         planned=planned, required=args.required_lanes, notes=notes,
+                                         run_id=args.run_id, sha=args.sha, run_attempt=run_attempt)
     except Exception as error:
         print(f"::warning::the run's test verdicts are unavailable ({type(error).__name__}).")
         return 0

@@ -33,21 +33,22 @@ def _receipt(ctx: ToolContext, body: Dict[str, Any]) -> str:
     return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=json.dumps(body, ensure_ascii=False)))
 
 
-def _hand_on_listing(ctx: ToolContext, server_id: str) -> str:
+def _hand_on_listing(ctx: ToolContext, server_id: str, expected_identity: str, expected_consent: str) -> str:
     """``queued_for_host`` (the supervisor lists the server as it drains the queue) or ``not_sent``."""
     event_queue = getattr(ctx, "event_queue", None)
     if event_queue is None:
         return "not_sent"
     try:
-        event_queue.put_nowait({"type": "mcp_signed_in", "server_id": server_id})
+        event_queue.put_nowait({"type": "mcp_signed_in", "server_id": server_id, "expected_identity": expected_identity,
+                                "expected_consent": expected_consent})
         return "queued_for_host"
     except Exception:
-        log.debug("mcp_signed_in not handed on", exc_info=True)
+        log.debug("mcp_signed_in not handed on")
         return "not_sent"
 
 
 def _mcp_sign_in(ctx: ToolContext, action: str = "", server: str = "", returned_url: str = "") -> str:
-    from ouroboros import mcp_oauth
+    from ouroboros import mcp_catalog, mcp_oauth
     from ouroboros.mcp_client import _run_async, canonical_server_id, ensure_configured_from_settings, get_manager
     from ouroboros.net_transport import ExtraCaBundleError
     from ouroboros.oauth_engine import CertificateRefused
@@ -68,15 +69,21 @@ def _mcp_sign_in(ctx: ToolContext, action: str = "", server: str = "", returned_
     try:
         if action == "begin":
             started = _run_async(lambda: mcp_oauth.begin(cfg))
+            started.pop("pending_id", None)  # only the web card keeps a link across visits
             return _receipt(ctx, {**started, "note": (
                 "Give the owner this link. After they sign in, the provider sends their browser to redirect_uri, "
                 "and the builtin return page there finishes the sign-in when that browser reaches this server. "
                 "Otherwise ask them for the address their browser stopped on and call complete with it. A later "
                 "begin replaces this one.")})
         if action == "complete":
-            done = _run_async(lambda: mcp_oauth.complete(cfg, **returned))
-            return _receipt(ctx, {**done, "catalog_refresh": _hand_on_listing(ctx, cfg.id)})
+            expected_identity = mcp_catalog.identity(cfg)
+            done, consent = _run_async(lambda: mcp_oauth.complete(cfg, **returned))
+            return _receipt(ctx, {**done, "catalog_refresh": _hand_on_listing(ctx, cfg.id, expected_identity, consent)})
         return _receipt(ctx, _run_async(lambda: mcp_oauth.sign_out(cfg)))
+    except mcp_oauth.StaleRequest:
+        return _publish_tool_result(ctx, ToolResult(
+            status="unavailable", code="MCP_UNAVAILABLE", meta={"operation_outcome": "unknown"},
+            text="⚠️ The MCP connection or sign-in changed during this step. Check its current state before trying again."))
     except mcp_oauth.MCPAuthRequired as exc:  # refused before this step changed anything
         return _no_effect(ctx, "unavailable", "MCP_AUTH_REQUIRED", str(exc), sign_in_reason=exc.reason)
     except (ExtraCaBundleError, CertificateRefused) as exc:  # stopped here before anything changed at the provider

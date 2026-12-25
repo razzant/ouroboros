@@ -114,7 +114,8 @@ def test_a_work_is_named_as_its_card_names_it_never_by_its_text_or_id(tmp_path):
     """The receipt names a work by its display name (suggested name, then title). A nameless work, here one whose
     text is its whole assignment, gets no name: the line says `the work` instead of quoting the assignment, and a
     nameless hidden teller's note card says `Another work`."""
-    from ouroboros.owner_relay import relay_sender_facts, relay_target_facts
+    from ouroboros.note_signature import card_sender
+    from ouroboros.owner_relay import relay_target_facts
     from ouroboros.task_results import write_task_result
 
     named = {"suggested_name": "Community watch — one six-hourly GitHub pass", "title": "Old title", "text": assignment()}
@@ -123,7 +124,7 @@ def test_a_work_is_named_as_its_card_names_it_never_by_its_text_or_id(tmp_path):
     assert relay_target_facts(tmp_path, "w-3", {"text": assignment(), "chat_id": 1})["target_titles"] == []
     assert relay_target_facts(tmp_path, "w-4")["target_titles"] == [], "no record: no name, never the id"
     write_task_result(tmp_path, "teller", "running", chat_id=0, description=assignment())
-    assert relay_sender_facts(tmp_path, "teller")["name"] == ""
+    assert card_sender(tmp_path, "teller")["name"] == ""
 
 
 def test_words_passed_on_to_a_nameless_work_say_the_work_live_after_reload_and_once_read(tmp_path, monkeypatch):

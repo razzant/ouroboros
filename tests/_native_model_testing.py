@@ -68,6 +68,59 @@ def refusal(preference="economy", reason="capacity"):
                     "processingFallback": "standard", "processingRefusal": reason}}}
 
 
+CLAUDE = "claudexor::claude=claude-opus-5-6[1m]"  # a name the source's catalog may not list, typed by hand
+ANSWERED = {"source": "claude", "credentialProfileId": "claude-login", "accountFingerprint": None,
+            "model": "claude-opus-5-6"}  # the provider's own id of the model that answered: no context suffix
+SOURCES = {"sources": [{"id": "codex", "processingPreferences": ["standard", "economy", "fast"]},
+                       {"id": "claude", "label": "Claude", "credentialHarness": "claude", "processingPreferences": []}]}
+
+
+def _answered(content="Done.", calls=(), **facts):
+    """A completed step: no fingerprint, no native continuation, a list-price valuation and never a cash amount."""
+    message = {"role": "assistant", "content": content}
+    if calls:
+        message["tool_calls"] = [{"id": f"call_{at:024x}", "type": "function", "function": {
+            "name": name, "arguments": json.dumps(arguments)}} for at, (name, arguments) in enumerate(calls)]
+    return {"outcome": "completed", "message": message, "route": dict(ANSWERED), "modelMismatch": None,
+            "usage": {"input_tokens": 20, "output_tokens": 7, "cached_input_tokens": 12, "cache_write_tokens": 3,
+                      "reasoning_tokens": None},
+            "cost": {"knowledge": "unknown", "billing": "unknown", "source": "claude.cli", "provenance": ["list price"],
+                     "estimatedUsd": None, "cashUsd": None, "valuationUsd": 0.0123, "valuationKnowledge": "estimated"},
+            "appliedOptions": {}, "problem": None, **facts}
+
+
+def _turn_engine():
+    """The version of an engine that takes a request's active turn, as every one with this source does."""
+    return transport.config.CLAUDEXOR_MODEL_TURN_STATE_MIN_VERSION
+
+
+@pytest.fixture
+def claude(setup, monkeypatch):  # noqa: F811 - the simulator fixture, with Claude Code published beside Codex
+    root, gateway, client = setup
+    monkeypatch.setattr(transport, "model_sources", lambda **_kw: deepcopy(SOURCES))
+    monkeypatch.setattr(transport, "owned_engine_version", _turn_engine)
+    gateway.results = [_answered()]
+    return root, gateway, client
+
+
+UNOFFERED = "No such model source"  # the engine's own words
+
+
+def _ends_unoffered(monkeypatch, gateway):
+    """The engine takes each request and ends it before any start: no route, no start time and no result to read."""
+    monkeypatch.setattr(gateway, "get_model_result", lambda *_a, **_kw: pytest.fail("there is no result to read"))
+    monkeypatch.setattr(gateway, "detail", lambda index: {
+        "id": f"op-{index}", "state": "failed", "dispatch": {"state": "not_started", "startedAt": None},
+        "response": {"state": "absent"},
+        "problem": {"code": "model_source_unavailable", "message": UNOFFERED, "retryable": False}})
+
+
+def run_simulated_model_loop(ctx, tools, events, plan):
+    ctx.context_fit_plan = tools._ctx.context_fit_plan = plan
+    return loop.run_llm_loop(ctx.messages, tools, ctx.llm, ctx.drive_logs, lambda *_a, **_kw: None, queue.Queue(),
+                             task_id="task-one", drive_root=ctx.drive_root, event_queue=events, initial_effort="high")
+
+
 class Gateway:
     def __init__(self, results=None, dispatch=None):
         self.results = results or [result()]

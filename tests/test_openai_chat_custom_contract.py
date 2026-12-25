@@ -882,6 +882,32 @@ def test_actual_profile_catalogs_carry_every_tool_lead_whole(tmp_path, profile):
     assert over == {}, f"{profile}: leads clipped by the custom description bound (chars over): {over}"
 
 
+#: Built-ins too large for OpenAI's custom description, whose longest field texts reach that route only through the notice
+#: that names them. A tool joins the list only together with the fact that needed the room, named in the commit; it never
+#: joins unnoticed, and one whose texts were rewritten to fit leaves it.
+_FIELD_TEXTS_LEFT_OUT = frozenset({
+    "chronicle_write", "commit_reviewed", "delegate_start", "escalate", "get_task_result",
+    "github_read", "knowledge_write", "manage_schedules", "memory_read", "plan_task", "query_data",
+    "review_change", "schedule_followup", "schedule_subagent", "start_task", "verify_and_record",
+})
+
+
+@pytest.mark.parametrize("profile", sorted(_ACTUAL_PROFILES))
+def test_a_tool_that_reaches_the_narrowest_route_whole_never_outgrows_it(tmp_path, profile):
+    from ouroboros.tools.registry import ToolRegistry
+
+    registry = ToolRegistry(repo_dir=pathlib.Path(__file__).resolve().parents[1], drive_root=tmp_path)
+    registry._ctx.task_constraint = _ACTUAL_PROFILES[profile]
+    schemas = [tool for tool in registry.schemas() if tool["function"]["name"] in registry._entries]
+    catalog = project_function_tools_to_openai_custom(schemas)
+    left_out = {entry.name for entry in catalog.schemas if entry.omitted_fields_json}
+    assert left_out <= _FIELD_TEXTS_LEFT_OUT, (
+        f"no longer arrives whole on that route: {sorted(left_out - _FIELD_TEXTS_LEFT_OUT)}. Say a thing once instead of "
+        "twice, or list the tool with the fact that needed the room")
+    if profile == "full":
+        assert left_out == _FIELD_TEXTS_LEFT_OUT & {tool["function"]["name"] for tool in schemas}, "whole now: shorten the list"
+
+
 @pytest.mark.parametrize("name", ["knowledge_read", "knowledge_write"])
 def test_knowledge_tools_project_whole_where_parameter_prose_does_not_arrive(name):
     """Even when a field description needs a separate read, every mode stays in the unclipped lead."""
@@ -904,38 +930,28 @@ def test_knowledge_tools_project_whole_where_parameter_prose_does_not_arrive(nam
 
 _DELEGATION_LEAD_WORDS = {
     # Runtime data as a write_surface is SYSTEM's, resident in every mode (tests/test_tool_description_schemas.py).
-    "schedule_subagent": ["whole knowledge_notes even declared", "knowledge_read addresses", "Reselect; []/omit for none",
-                          "Owner picks computer", "READ-ONLY", "self_worktree", "external_workspace", "genesis",
-                          "integrate_subagent_patch", "integrate_delegated_patch",
-                          "Omit input_sources: shared room or inherited declared", "blind only",
-                          "sessions/Continue may carry whole eligible linked rows",
-                          "Shared: inherited_attachment_paths=[] skips opening copies",
-                          "First session start: persistent=owner's verbatim opt-in",
-                          "access='readonly'", "prefix write", "continue_from", "subagent_id", "input_files", "[staged]",
-                          "message any task in-tree", "interim reports", "when to stop"],
-    "delegate_start": ["knowledge_notes", "knowledge_read", "whole", "declared", "reselect",
-                       "retry_of without selectors", "look up or replay the saved request and receipt",
-                       "reselect or send none", "does not erase history",
-                       "Read-only", "PRIVATE SNAPSHOT", "in_place", "integrate_delegated_patch",
-                       "directory_strategy=direct (default", "edits land there", "no full rollback",
-                       "copy with nonempty scope_paths", "No folder: scope_paths names staged paths",
-                       "fresh outputs", "copy source files with input_files",
-                       "workspace_capture", "Only integrate_delegated_patch applies copies", "reject there too",
-                       "continue_from", "subagent_id", "Subscription is requested",
-                       "skill_payload", "may not see owner sessions", "attempts a start before the first round",
-                       "read its receipt",
-                       "fallback may bill", "zero, billed, estimated, undisclosed", "host verification receipts are yours",
-                       "[staged]", "Fresh direct start: persistent needs my human's verbatim opt-in",
-                       "For Persistent, use one concrete Auto-effort model (ask/agent); omit effort. No fallback"],
+    "schedule_subagent": ["task_id", "may pay for its whole first request", "By default a helper only reads",
+                          "knowledge notes, memory marks and chronicle drafts", "cannot commit", "in Cyber Pro only its contract",
+                          "self_worktree", "uncommitted files included", "external_workspace", "objective names the subfolder",
+                          "genesis", "integrate_subagent_patch", "other people's words included",
+                          "input_sources='declared'", "blind judge", "independent first position"],
+    "delegate_start": ["schedule_subagent", "sends my whole view", "asks for my human's subscription",
+                       "may still cost money", "other people's words included", "Every call starts a new run",
+                       "retry_of, for a start whose answer was lost", "continue_from goes on with a run that has ended",
+                       "tried to start its run before my first round", "the receipt is in my first request",
+                       "works in a private copy", "integrate_delegated_patch", "or I reject them there",
+                       "workspace='in_place'", "a folder without Git unless directory_strategy='copy'",
+                       "no call takes that back whole", "neither checked nor reviewed",
+                       "only a check of mine makes a receipt", "neither sees nor reaches the chats that my human has open"],
 }
 
 
 @pytest.mark.parametrize("name", sorted(_DELEGATION_LEAD_WORDS))
-def test_delegation_leads_carry_named_notes_and_floor_semantics(name):
-    """Parameter prose may not fit beside the structure on the custom wire,
-    so the named-notes choice and the pre-call floor — access, writable surfaces, shared/isolated mutation
-    and its integration tool, cost, recovery lookup-vs-continuation, data — must live in the lead itself,
-    unclipped. Semantic word/phrase checks, not exact sentences, so a faithful rephrase still passes."""
+def test_delegation_leads_carry_what_decides_the_call(name):
+    """Parameter prose may not fit beside the structure on the custom wire, where the request's notice says how to read it.
+    What decides whether and how to call at all — who may write and where, the tool that takes the changes, cost, what is
+    sent out, recovery by lookup or continuation — must live in the lead itself, unclipped. Semantic word/phrase checks,
+    not exact sentences, so a faithful rephrase still passes."""
     from ouroboros.tools.control import get_tools as control_tools
     from ouroboros.tools.delegate import get_tools as delegate_tools
 

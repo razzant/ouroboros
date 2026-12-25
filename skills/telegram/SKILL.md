@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.13
+version: 1.6.23
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -56,7 +56,7 @@ to Ouroboros, with or without a caption. The bridge checks the complete download
 A file over this integration's 10 MiB cap or one that failed to download still delivers its caption and why it is missing, as one
 message you can Reply to; only intake Ouroboros cannot confirm gets a bot notice. Replies,
 photos, videos, documents, typing state, subagent cards, quiz cards, and opt-in notifications are mirrored back to that owner;
-a link to a skill's sign-in inside Ouroboros arrives as a line saying to finish it on the computer running Ouroboros. A helper's own final report
+a link to a skill's sign-in or an MCP server's card inside Ouroboros arrives as a line saying where to finish it on the computer running Ouroboros. A helper's own final report
 stays in the app, where its card shows it; Ouroboros's answer speaks for it, while a helper's
 message to you, question or file still comes here. A helper's card and its notices for work begun
 from this chat also come in Telegram-only mode, from a Project room too, but only through the bot and
@@ -74,20 +74,30 @@ answer, and an unconfirmed lookup downloads and submits nothing and sends one no
 to resend or blocking later updates. Each Telegram update carries one item (Telegram albums are not
 combined, and there is no multi-file queue): when multiple album updates each reply to the same
 card, the first item (with its caption) answers, later items skip the download with the conflict
-notice once answered, and non-reply album updates or non-quiz media continue separately. Owner
-`/panic`
-is available in every command mode, including strict: it sends once through the emergency door,
-never queues or replays. Telegram dates before the host's whole-second import time are refused;
-their previous outcome is unknown. This assumes aligned clocks: a host ahead rejects fresh Panic
-until Telegram reaches that second; a host behind can accept retained commands. Dates in the
-boundary second are accepted. The owner's Panic cancels earlier commands and Mind presses in that
-batch that would start work. If the app exits before saving the poll position, that cancellation still
-holds when Telegram delivers the same unconfirmed batch after relaunch. Ordinary pending replies can
-still arrive. An update whose sender cannot be read binds no chat and cancels nothing; the log names
-only its error class, after that batch's commands. Other slash commands keep their command-mode rules
-even in replies. Allowed global commands such as
-`/status` still run without a quote if the Project target is unavailable. Quote a literal command as code or
-include it inside an explanation to send it as a quiz answer.
+notice once answered, and non-reply album updates or non-quiz media continue separately. A caption
+longer than Telegram takes beside its media goes first, whole, as its own message.
+
+A message Ouroboros could not take (it is starting or restarting, its store is busy, a rate limit), or gave no
+answer about within a minute, keeps its place: the bridge delivers the same one again, in order, until there is
+an answer, and says a wait longer than a quarter of a minute once. Ouroboros knows a message by its number and
+takes it once, however often it comes. A failure it answers with, or a message a restart took with it, is said and
+not sent again, and a button press that got no answer is not sent again either.
+
+Owner `/panic` is available in every command mode, including strict. It goes ahead of everything received,
+and is heard within about a second while a file or another message is still on its way. What you sent before
+it and Ouroboros had not taken by then, a button press included, starts nothing: after the next start one line
+under that `/panic` says to send it again if you still want it. It is sent once: through the Host Service or,
+where that is closed (an ordinary restart), silent or broken, straight to the emergency door of the process the bridge
+runs in, with the same owner check; a refusal of the service's own stands. Only while Ouroboros cannot say yet who its
+owner is does the phone hear that nothing is stopped; the same Panic is then asked again every second, before anything
+else goes on, and the phone hears when it is taken. A start answers what stood before it: a Panic dated before
+the host's whole-second import time stops nothing, its previous outcome is unknown, and the phone hears to send it
+again. This assumes aligned clocks: a host ahead rejects fresh Panic until Telegram reaches that second; a host
+behind can accept retained commands. Dates in the boundary second are accepted. An update whose sender cannot be read binds no
+chat and holds nothing; the log names only its error class, after that batch's commands. Other host commands keep their command-mode rules
+even in replies; a path or a sentence that begins with a slash is no command in any mode. Allowed global
+commands such as `/status` still run without a quote if the Project target is unavailable. Quote a literal
+command as code or include it inside an explanation to send it as a quiz answer.
 
 The native Consciousness panel opens on published Dashboard status and reads the switch
 preview at the press. Its UI words, fixed state lines and ordinary preview sentences use the
@@ -140,6 +150,18 @@ note between works that quotes none of his words stays in its room.
 Quiz buttons and replies keep their decision path; earlier parts of a long
 question carry ordinary references. A late answer's own turn replies through the
 bot and chat the answer came from.
+
+A table in a message Ouroboros writes to the private chat arrives as Telegram's own table with
+every cell whole; text beside it shares its message while both fit an ordinary one. An older
+Telegram app shows a placeholder instead of that whole message. What such a table cannot hold (a
+header alone, over 20 columns, 500 blocks with each row one of them, or 32,768 characters) goes as
+ordinary messages, as does a table whose form Telegram refuses: in the aligned grid when that loses
+nothing, else the header once in bold and each row a paragraph. Cells are joined by ` | ` or a
+longer run of pipes if that divider occurs in a cell. Pipes in code and formulas stay as written.
+Denied access and flood control change no form, and a
+part whose fate is unknown is never sent again in another. Groups, progress, host notices, answers
+without a table and parts an earlier version saved keep their form. The bot cannot read a table
+sent or forwarded to it, and says so.
 
 Mirrored messages, files, cards and their updates leave through one outbox that
 survives restarts (`outbox/` in this skill's state): each is saved before it is sent
@@ -250,6 +272,8 @@ its whole tree: `$3.42` when final, `up to $3.42` while costs may still arrive,
 `Tracked:` when some step has no price; an unknown cost adds nothing.
 The bridge sends Wrap up's saved-work receipt, which the host types as a terminal
 receipt, even with progress mirroring off; other card rows still follow that toggle.
+So it does the host's two lines about a reply asked for here whose model is out of reach:
+that it waits, once a minute of redials has not helped, and that the model answers again.
 The bridge sends no finish notification for a run that finished quietly.
 The bridge paints the Mini App's connecting page in the interface's light or dark:
 the Mini App's saved Light or Dark, else Telegram's own, as the page that follows it does.
@@ -364,7 +388,10 @@ upstream response closes however delivery ends; a stream stops
 once its phone leaves, which uvicorn tells only `receive()`. A request whose phone
 left while waiting still reaches the core when a socket frees, and reading its body ends
 it; closing the HTTP client alone cancels no queued wait. It is on
-by default after owner binding; turning it off keeps the text bridge. Disabling it destroys process-memory Mini App
+by default after owner binding; turning it off keeps the text bridge. A window stays signed in for a day, and
+then says to close it and open Ouroboros again from the bot. A restart gives the Mini App a new address: a window
+left open at the old one keeps waiting for it, so it too has to be closed and opened again from the bot.
+Disabling the Mini App destroys its process-memory
 sessions, stops public exposure and best-effort restores Telegram's prior
 menu button. While it is on, a token saved, replaced or cleared applies within
 seconds without Disable/Enable: nothing new goes out with the old token, a long send stops

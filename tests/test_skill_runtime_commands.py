@@ -4,12 +4,17 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
 from ouroboros.skill_loader import SkillReviewState, compute_content_hash, save_enabled, save_review_state
-from ouroboros.tools import skill_exec
+from ouroboros.platform_layer import force_kill_pid, pid_provably_gone
+from ouroboros.tools import shell_process, skill_exec
+from ouroboros.tools.process_facts import consume_last_process_facts
 from ouroboros.tools.registry import ToolContext
 from tests._cases import chosen_rows
 
@@ -67,6 +72,85 @@ def test_advertised_runtime_preserves_args_cwd_stderr_and_exit(tmp_path, monkeyp
     assert facts['stdout'].splitlines() == [(payload / 'cwd-proof.txt').read_text(encoding='utf-8'), *args], facts
     assert facts['stderr'].strip() == 'diagnostic'
     assert not list((ctx.drive_root / 'state/skills/runtime_fixture').glob('go-exec-*'))
+
+
+def _until(read, what, timeout=60.0):
+    deadline = time.monotonic() + timeout
+    while not read():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.05)
+
+
+def test_stop_now_ends_a_running_script_and_keeps_what_it_wrote(tmp_path, monkeypatch):
+    """No worker dies with a direct chat's Stop, so the script used to run on to its own limit, a minute by default."""
+    began = tmp_path / 'began'
+    ctx, _payload, script = installed_script(tmp_path, monkeypatch, timeout=120, body=(
+        "import os, pathlib, time\nprint('first line', flush=True)\n"
+        f"began = pathlib.Path({str(began)!r}); began.with_suffix('.new').write_text(str(os.getpid()))\n"
+        "began.with_suffix('.new').replace(began)\ntime.sleep(120)\n"))
+    ctx.model_wait_context = SimpleNamespace(worker_slot_held=False)
+    monkeypatch.setattr('supervisor.owner_stop.in_process_stop_now', lambda _ctx: began.exists())
+    started = time.monotonic()
+    result = execute(ctx, script)
+    assert time.monotonic() - started < 60, 'the script ran on after Stop'
+    assert result.startswith('⚠️ SKILL_EXEC_ERROR') and 'first line' in result
+    assert 'Stop now ended this turn while the script ran; its exit was observed' in result
+    assert pid_provably_gone(int(began.read_text()))
+    facts = consume_last_process_facts()
+    assert facts['killed_by_host'] is True and 'timed_out' not in facts and 'exit_code' not in facts
+
+
+def test_a_stop_whose_script_does_not_end_says_so_and_keeps_what_it_wrote(tmp_path, monkeypatch):
+    """The end was asked for and not seen. That read as the script's own time limit, and what it had written was lost."""
+    began = tmp_path / 'began'
+    ctx, _payload, script = installed_script(tmp_path, monkeypatch, timeout=120, body=(
+        "import os, pathlib, time\nprint('first line', flush=True)\n"
+        f"began = pathlib.Path({str(began)!r}); began.with_suffix('.new').write_text(str(os.getpid()))\n"
+        "began.with_suffix('.new').replace(began)\ntime.sleep(120)\n"))
+    ctx.model_wait_context = SimpleNamespace(worker_slot_held=False)
+    monkeypatch.setattr('supervisor.owner_stop.in_process_stop_now', lambda _ctx: began.exists())
+    tracked = set(shell_process._active_subprocesses)
+    try:
+        with monkeypatch.context() as deaf:
+            deaf.setattr(skill_exec, '_kill_process_group', lambda _proc, **_kwargs: False)
+            deaf.setattr(skill_exec, 'retire_tracked', lambda _proc, **_kwargs: False)
+            result = execute(ctx, script)
+        assert result.startswith('⚠️ SKILL_EXEC_ERROR') and 'first line' in result, result
+        assert 'Stop now ended this turn while the script ran; its exit was NOT observed' in result
+        assert 'timed_out' not in consume_last_process_facts()
+    finally:
+        if began.exists():
+            force_kill_pid(int(began.read_text()))
+        for proc in set(shell_process._active_subprocesses) - tracked:
+            _until(lambda: shell_process.retire_tracked(proc), 'the ended tree stayed tracked')
+
+
+def test_a_helper_the_script_left_neither_holds_nor_costs_its_answer(tmp_path, monkeypatch):
+    """The script answered and ended, and a helper it started keeps its output open. The answer used to wait for that
+    helper, and was lost when the helper outlived the call's own limit. The helper writes on, past what is kept: it must
+    not hang on a pipe nobody reads."""
+    go, done = tmp_path / 'go', tmp_path / 'done'
+    helper_code = ("import pathlib, sys, time\ngo, done = map(pathlib.Path, sys.argv[1:])\n"
+                   "while not go.exists(): time.sleep(0.05)\n"
+                   "sys.stdout.write('x' * 1_000_000); sys.stdout.flush(); done.touch(); time.sleep(90)\n")
+    ctx, _payload, script = installed_script(tmp_path, monkeypatch, timeout=120, body=(
+        f"import subprocess, sys\nown = subprocess.Popen([sys.executable, '-c', {helper_code!r}, {str(go)!r}, {str(done)!r}])\n"
+        "print('answer', own.pid, flush=True)\n"))
+    threads, tracked, started, helper = threading.active_count(), set(shell_process._active_subprocesses), time.monotonic(), 0
+    try:
+        result = execute(ctx, script)
+        took = time.monotonic() - started
+        facts = json.loads(result[result.index('{'):])
+        word, helper = facts['stdout'].split()
+        assert (word, facts['exit_code']) == ('answer', 0) and took < 60, (took, facts)
+        go.touch()
+        _until(done.exists, 'the helper hung on its full output')
+    finally:
+        if helper:
+            force_kill_pid(int(helper))
+        _until(lambda: threading.active_count() <= threads, 'a reader outlived the helper')
+        for proc in set(shell_process._active_subprocesses) - tracked:
+            _until(lambda: shell_process.retire_tracked(proc), 'the ended tree stayed tracked')
 
 
 def test_go_compile_failure_is_separate_from_program_exit(tmp_path, monkeypatch):

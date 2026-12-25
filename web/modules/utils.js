@@ -2,7 +2,7 @@
 
 import { apiClient } from './api_client.js';
 import { EXTERNAL_LINK_MARK } from './page_icons.js';
-import { currentLanguage, fmt, isEnglish, tr } from './i18n.js';
+import { currentLanguage, englishTag, fmt, tr } from './i18n.js';
 export { fetchJson } from './api_client.js';
 
 export function escapeHtmlText(text) {
@@ -88,7 +88,7 @@ const FORMS = { weekday: { weekday: 'short' }, day: { day: 'numeric', month: 'sh
 // formatter does not hold (its plural rules may: the two tables differ), asked once per language.
 const calendars = new Map();
 function dateLanguage() {
-    const language = isEnglish() ? '' : currentLanguage();
+    const language = englishTag(currentLanguage()) ? '' : currentLanguage();
     if (language && !calendars.has(language)) {
         let held = false;
         try { held = Intl.DateTimeFormat.supportedLocalesOf([language]).length > 0; } catch { /* no tag Intl reads */ }
@@ -228,6 +228,44 @@ export function savedTerminalRowNote(row) {
     if (!fact || typeof fact !== 'object' || !absoluteTime(row.ts)) return '';
     const ended = observedTerminalDate(fact);
     return ended && minuteOf(ended) === minuteOf(row.ts) ? '' : terminalTimeNote(fact, row.ts).full;
+}
+
+/**
+ * A `<textarea>` hands a text back with every line break as \n and nothing else changed (HTML "API value"; measured in
+ * Chromium, WebKit and Firefox: a NUL and control signs come back as they were). So the breaks are put back: `original`
+ * is the text as it was read, `kept` the exact text before this change, `shown` what the field holds after it, the same
+ * text with one stretch replaced. Nearly every file has one kind of break, and every break is that one. In a file that
+ * mixes them (an Excel table has \r\n rows and bare \n inside its cells) a break outside the stretch stays what it was;
+ * a new one takes the break before it, else the one after it. `cut` remembers the breaks of each stretch taken out, the
+ * last at the end, so one put back by undo (`undone`) or a paste brings its own along; a lone \n is otherwise an Enter.
+ * Everything undone, the text is the original again.
+ */
+export function keepLineBreaks(kept, shown, original = kept, { cut = [], undone = false } = {}) {
+    const breaksOf = (text) => text.match(/\r\n|\r|\n/g) || [], plainOf = (text) => text.replace(/\r\n?/g, '\n');
+    const read = breaksOf(original), first = read[0] ?? '\n';
+    if (!cut.length && read.every((one) => one === first)) return shown.replace(/\n/g, first);
+    if (shown === plainOf(original)) return original;
+    const breaks = breaksOf(kept), plain = plainOf(kept);
+    const count = (text) => text.split('\n').length - 1;
+    const all = count(shown), room = Math.min(plain.length, shown.length);
+    let head = 0, tail = 0;
+    while (head < room && plain[head] === shown[head]) head += 1;
+    while (tail < room - head && plain.at(-1 - tail) === shown.at(-1 - tail)) tail += 1;
+    const before = count(shown.slice(0, head)), after = count(shown.slice(shown.length - tail));
+    const near = breaks[before - 1] ?? breaks[breaks.length - after] ?? first;
+    const gone = plain.slice(head, plain.length - tail), come = shown.slice(head, shown.length - tail);
+    const known = undone || come.length > 1 ? cut.findLastIndex(([text]) => text === come) : -1, back = cut[known]?.[1];
+    if (undone && back) cut.unshift(...cut.splice(known, 1));  // the next undo wants the one before it, no stretch an undo took
+    if (gone.includes('\n')) cut[undone ? 'unshift' : 'push']([gone, breaks.slice(before, breaks.length - after)]);
+    let at = 0, last = '';
+    return shown.replace(/\n/g, (_, where) => {
+        const own = at < before ? breaks[at] : at >= all - after ? breaks[breaks.length - all + at]
+            : back?.[at - before] ?? (all === breaks.length ? breaks[at] : near);
+        at += 1;
+        // A lone \r with nothing between it and a \n would read back as one break.
+        last = last === '\r' && own === '\n' && shown[where - 1] === '\n' ? '\r\n' : own;
+        return last;
+    });
 }
 
 /** The text's user-perceived characters (grapheme clusters), or its code points where the engine has no segmenter. */

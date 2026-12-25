@@ -120,6 +120,31 @@ def test_episode_reads_then_answers(subject_repo):
     assert "schedule_subagent" not in offered and "write_file" not in offered
 
 
+def test_only_a_round_claude_code_answered_has_its_calls_held_to_the_declared_types(subject_repo):
+    """Its adapter leaves the JSON types to us (``claudexor_model_source``); another model's same call runs as before."""
+    wrong = {"path": "greeting.txt", "start_line": "1"}
+
+    class _Routed(_ScriptedLLM):
+        def chat(self, **kwargs):
+            (message, provider, source), usage = super().chat(**kwargs)
+            return message, {**usage, "provider": provider, "claudexor": {"route": {"source": source, "model": "m"}}}
+
+    llm = _Routed([
+        ({"tool_calls": [_tool_call("read_file", wrong, "bad"), _tool_call("compact_context", {"inspect": "false"}, "view"),
+                         _tool_call("read_file", {"path": "greeting.txt"}, "good")]}, "claudexor", "claude"),
+        ({"tool_calls": [_tool_call("read_file", wrong, "codex")]}, "claudexor", "codex"),
+        ({"tool_calls": [_tool_call("read_file", wrong, "foreign")]}, "openrouter", "claude"),
+        ({"content": _VERDICT}, "claudexor", "codex"),
+    ])
+    result = NativeToolRoundReviewExecutor(_assignment(subject_repo, llm), llm=llm).execute()
+    assert result.raw_text == _VERDICT
+    assert [row["outcome"] for row in result.usage["native_tool_receipts"]] == ["refused"] * 2 + ["executed"] * 3
+    answers = {row["tool_call_id"]: row["content"] for row in llm.calls[-1]["messages"] if row.get("role") == "tool"}
+    assert "(read_file): start_line must be integer, got string. Nothing ran;" in answers["bad"]
+    assert "(compact_context): inspect must be boolean, got string. Nothing ran;" in answers["view"]
+    assert all("hello native reviewer" in answers[ran] for ran in ("good", "codex", "foreign"))
+
+
 def test_second_execute_repairs_locally_without_new_episode(subject_repo):
     llm = _ScriptedLLM([
         {"content": _VERDICT},

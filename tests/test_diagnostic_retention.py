@@ -817,10 +817,10 @@ def _owner_env(**extra):
     return {**{key: value for key, value in os.environ.items() if key not in dropped}, **extra}
 
 
-# A real outer session under safe_test: one test runs a real nested pytest CLI session (the repository's conftest, as
-# post_merge_browser.run_session's tests do) and reads its export; healthy siblings record their folders. "owned":
-# the nested session runs in a run of the test's own (owned_process_temp, as tests/test_post_merge_browser.suite
-# does), since the test needs the report only until its end. "shared": the outer session has an explicit
+# A real outer session under safe_test: one test runs a real nested pytest CLI session (the repository's conftest)
+# and reads its export; healthy siblings record their folders. "owned":
+# the nested session runs in a run of the test's own (owned_process_temp),
+# since the test needs the report only until its end. "shared": the outer session has an explicit
 # --basetemp, and the nested one, under the shared owner, exports its results into the test's folder (spelled with
 # the run root's name in the other case where the volume ignores case) and its raw JUnit into the outer session's temp
 # (on POSIX through a link there back into the test's folder). "declared": no --basetemp, and the nested session

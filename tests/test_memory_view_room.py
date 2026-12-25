@@ -177,14 +177,12 @@ def test_a_place_focus_promotion_into_a_project_reads_that_project_as_this_room(
     from supervisor import workers
     from supervisor.events import _handle_promote_chat_to_task
     from tests.test_place_focus import task_for
-    from tests.test_promote_chat_flow import _confirm_promote
 
     root = focus[0]
     turn = task_for(focus)
     write_task_result(root, turn["id"], "running", metadata=turn["metadata"], chat_id=turn["chat_id"])
     ctx = ToolContext(repo_dir=root, drive_root=root, task_id=turn["id"], current_chat_id=turn["chat_id"],
                       task_metadata=turn["metadata"], task_contract=turn["task_contract"], is_direct_chat=True)
-    _confirm_promote(monkeypatch, "report")
     for name, value in (("WORKERS", {0: SimpleNamespace()}), ("DRIVE_ROOT", root), ("REPO_DIR", root)):
         monkeypatch.setattr(workers, name, value)
     atomic_write_json(root / "state" / "queue_snapshot.json", {"worker_total": 1, "pending": [], "running": []})
@@ -194,7 +192,7 @@ def test_a_place_focus_promotion_into_a_project_reads_that_project_as_this_room(
                            enqueue_task=lambda task: admitted.append(task) or task, load_state=lambda: {"owner_chat_id": 1})
     ctx.event_queue = SimpleNamespace(put_nowait=lambda event: _handle_promote_chat_to_task(event, host))
     assert _start_task(ctx, "Compile the report", title="Report", project_name="Report",
-                       destination="place").startswith("OK: task")
+                       destination="place").startswith("Queued to start: separate task")
     [root_task] = admitted
     place_room = turn["chat_id"]
     assert root_task["metadata"]["focus"]["room_chat_id"] == place_room  # the producer carried the focus

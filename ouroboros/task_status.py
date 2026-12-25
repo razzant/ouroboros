@@ -56,6 +56,7 @@ from ouroboros.task_results import (
 from ouroboros.queue_observation import QUEUE_ALIVE_FRESH_SEC, load_queue_document, queue_stamp
 from ouroboros.utils import iter_jsonl_objects, json_dumps_utf8, path_for_prose
 from ouroboros.work_stop import archive_queue_decision, merge_queue_status
+from ouroboros.workspace_copies import own_folder_wait
 
 # Compatibility name used by tests and older callers.
 _merge_queue_status = merge_queue_status
@@ -363,7 +364,7 @@ def task_execution_observation(
                 "reason": "queue_ownership", "status": queued}
     if local := _local_execution_kind(root, tid, live):
         return {**observation, "kind": local, "state": "active", "source": f"local_{local}", "reason": "local_execution"}
-    return {**observation, "queue_snapshot": queue_seen}
+    return {**observation, **own_folder_wait(result), "queue_snapshot": queue_seen}
 
 
 def _local_execution_kind(root, tid, live):
@@ -420,9 +421,9 @@ def task_has_live_queue_ownership(drive_root: pathlib.Path, task_id: str) -> boo
 def task_subtree_has_live_queue_rows(drive_root: pathlib.Path, task_id: str) -> bool:
     """Worker-side twin of the owner Stop's live-subtree check for a settled root.
 
-    A RUNNING or PENDING snapshot row whose ``root_task_id`` is the target is a
+    A RUNNING or PENDING snapshot row whose root or parent is the target is a
     live member of its tree (the target's own row is the ownership half above):
-    an ended root's helpers still spend. Fail-OPEN exactly like
+    an ended task's helpers still spend. Fail-OPEN exactly like
     ``task_has_live_queue_ownership``: only a FRESH snapshot without such a row
     answers False.
     """
@@ -432,7 +433,7 @@ def task_subtree_has_live_queue_rows(drive_root: pathlib.Path, task_id: str) -> 
             return True
         target = str(task_id or "").strip()
         return any(isinstance(row, dict) and isinstance(row.get("task"), dict)
-                   and str(row["task"].get("root_task_id") or "") == target
+                   and target in (row["task"].get("root_task_id"), row["task"].get("parent_task_id"))
                    and str(row.get("id") or row["task"].get("id") or "") != target
                    for lane in ("running", "pending") for row in snapshot.get(lane) or [])
     except Exception:
@@ -663,7 +664,7 @@ def _presence_attempt_lost(drive_root: pathlib.Path, result: Dict[str, Any],
         queue_row=lambda root, tid: copied_queue_row(root, tid, live["custody_root"], live["queue_custody"]))
 
 
-def _normalize_workspace_artifact_status(result: Dict[str, Any]) -> Dict[str, Any]:
+def _normalize_workspace_artifact_status(result: Dict[str, Any], own: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     if not task_requires_workspace_capture(result):
         return result
     status = str(result.get("status") or "").lower()
@@ -691,6 +692,8 @@ def _normalize_workspace_artifact_status(result: Dict[str, Any]) -> Dict[str, An
         axes["artifacts"] = artifact_axis
         normalized["outcome_axes"] = axes
         return normalized
+    if own is not None and stored_list_order_is_final(own):
+        return result  # OWN, the canonical row, settled itself: no capture for a workspace only its replica names
     normalized = dict(result)
     normalized.setdefault("child_status", status)
     normalized["status"] = STATUS_RUNNING
@@ -699,22 +702,24 @@ def _normalize_workspace_artifact_status(result: Dict[str, Any]) -> Dict[str, An
 
 
 def stored_list_order_is_final(result: Dict[str, Any]) -> bool:
-    """Whether this body's status and ts suffice for filtered-list membership.
+    """Whether this body's status and stored ts suffice for its place in a filtered list.
 
     Derived by the store writer, never a declaration that the task cannot change.
-    Retry and replica reads, workspace finalization and every nonterminal/unknown
-    status still need the ordinary effective reader. A later body write rederives
+    A retry pointer, workspace finalization and every nonterminal/unknown status
+    still need the ordinary effective reader. A child drive does not: over a settled
+    row no replica changes the status (``canonical_keeps_replica_ending``; another
+    attempt's lends metadata only; ``_normalize_workspace_artifact_status`` starts no
+    capture for a workspace only a replica names), and every ended child names one, so counting it
+    made each list read the whole body of each of them. A later body write rederives
     the fact; a pre-projection writer leaves NULL. No external state is consulted.
     The task list and ``body_candidate._recorded_terminal`` answer from the column, so a
-    change to this predicate must leave stored rows to be derived again.
+    change to this predicate must leave stored rows to be derived again, unless it only turns False into True.
     """
     status = result.get("status")
     ts = result.get("ts")
     if status not in FINAL_STATUSES or (ts is not None and (not isinstance(ts, str) or ts != ts.strip())):
         return False
     if result.get("superseded_by") or result.get("retry_task_id"):
-        return False
-    if not cancellation_blocks_child_result(result) and _child_drive_candidates(result):
         return False
     return _normalize_workspace_artifact_status(result).get("status") == status
 
@@ -1092,7 +1097,7 @@ def effective_task_result(
         merged.setdefault("child_drive_root", child_text)
         merged.setdefault("headless_child_drive_root", child_text)
 
-    merged = _normalize_workspace_artifact_status(merged)
+    merged = _normalize_workspace_artifact_status(merged, own=result)
 
     queue_snapshot = None
     terminal_projection = ""

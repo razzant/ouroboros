@@ -1,4 +1,4 @@
-import { isTerminalTaskDetail, taskPresentation, taskTerminalSummary } from './log_events.js';
+import { isTerminalTaskDetail, taskPresentation, taskTerminalSummary, toldNobody } from './log_events.js';
 import { cardExecutorChip } from './executor_card_facts.js';
 import { fmt, tr, tx, withPassiveLookups } from './i18n.js';
 import { waitFacts } from './question_presentation.js';
@@ -116,7 +116,7 @@ export const CENSUS_MARKS = Object.freeze({
 });
 
 /** A known outcome's tone, the same on a chip and a Logs headline: Done and Done with warnings succeed (the word says
- *  the warnings), Stopped was someone's decision, the rest failed; '' for anything that is not an outcome. */
+ *  the warnings), Stopped ended before a result, the rest failed; '' for anything that is not an outcome. */
 export function outcomeTone(outcome) {
     const view = markView({ outcome });
     return view.shape === 'dot' ? view.hue : '';
@@ -251,8 +251,8 @@ export function censusTaskFacts(activity, detail = null) {
     const ended = isTerminalTaskDetail(facts);
     const finalizing = facts.task_phase === 'finalizing' || Boolean(!summary.terminal && summary.observedOutcome
         && facts.root_phase_checkpoint?.post_task_synthesis);
-    return { outcome: summary.observedOutcome || (ended ? summary.phase : ''), ended, finalizing,
-        ...(typeof facts.quiet_effective === 'boolean' ? { quietEffective: facts.quiet_effective } : {}) };
+    return { outcome: summary.observedOutcome || (ended ? summary.phase : ''), ended, finalizing, cause: summary.observedCause,
+        ...(typeof facts.quiet_effective === 'boolean' ? { quietEffective: toldNobody(facts) } : {}) };
 }
 
 // Current census facts supersede cached detail; a missing/disconnected census
@@ -396,7 +396,7 @@ function recordPhase(record = {}, terminalPhase = 'done') {
             : record.parkedPhase || (finishingChild ? 'finalizing' : phase),
         outcome: record.finished ? terminalPhase || 'done' : record.observedOutcome,
         ended: Boolean(record.finished), finalizing: Boolean(record.finalizingHold || view?.finalizing),
-        quietEffective: record.quietEffective ?? record.historicalTerminal?.quiet_effective,
+        quietEffective: toldNobody(record),
         ownerWait,
         modelWaiting: Boolean(record.modelWaiting), modelOwnerAction: Boolean(record.modelWaiting && record.modelOwnerAction),
         // The census's explicit Resume (main_waiting's rule): the owner's own Pause is not the owner's move.
@@ -537,9 +537,22 @@ function advanceChildAttempt(record, attempt) {
     const prior = record.childAttempt;
     if (prior !== null && attempt < prior) return { ok: false, changed: false };
     if (prior !== null && attempt > prior) record.childRetried = true;
-    record.childAttempt = attempt;
+    // Detail reads sent up to now predate this attempt (retireUnstartedAttempt).
+    if (attempt !== prior) Object.assign(record, { childAttempt: attempt, childAttemptAfter: record.readEpoch ?? 0 });
     const cleared = clearInvalidChildStart(record);
     return { ok: true, changed: retireExecutorReport(record) || cleared };
+}
+
+/** The host numbers a task's record as an attempt is assigned, and an ended record never runs again. So a stored ending read
+ *  since an attempt was named, and naming an earlier one or none, proves that attempt never ran: the card returns to the
+ *  record's own, which can then end it. An attempt seen to start, or at work in the last census, stands, and a read sent
+ *  before the attempt was named proves nothing of it. */
+export function retireUnstartedAttempt(record, attempt, epoch) {
+    const queued = record?.childAttempt;
+    if (queued == null || (attempt ?? -1) >= queued || record.finished || !(epoch > record.childAttemptAfter)
+            || record.startedAttempt === queued || record.workView?.phase === 'working') return;
+    if (record.cardAttempt === queued) record.cardAttempt = attempt;
+    record.childAttempt = attempt ?? null;
 }
 
 // Reconcile a child's start clock with its census member view (`queue_attempt`, 0 valid). Returns true when a held

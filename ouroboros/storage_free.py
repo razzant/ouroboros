@@ -107,7 +107,7 @@ class _Candidate:
         self.unreadable = 0  # entries inside it the sizing could not read
         self.name = key
         self.task = task  # the owner task its name is read from; none: the folder's name
-        self.row = row or {}  # a copy record (G2 copies, G7 pins)
+        self.row = row or {}  # a copy record (G2 copies, G7 pins); a leftover's identity as listed
         self.owner = owner or task  # the task whose keep holds it; a leftover's name may carry one
         self.kind = {GROUP_WORK_FOLDERS: "work_folder", GROUP_WORKING_COPIES: "working_copy"}.get(group, "other")
         self.ordinary = group in (GROUP_WORK_FOLDERS, GROUP_WORKING_COPIES)  # the ordinary action's pool
@@ -733,7 +733,7 @@ class FreeSpace:
         from ouroboros.workspace_residual import IndexControl, discard_offer, is_nested_repository_entry, plain_copy_verdict
         from ouroboros.copy_environments import environment_verdict, scratch_owner
         from ouroboros.headless import HEADLESS_TASKS_DIR, TASK_DRIVES_DIR, drive_candidates
-        from ouroboros.private_copy_read import _copy_owner, read_records
+        from ouroboros.private_copy_read import _copy_owner, made_here, read_records
         from ouroboros.retention import age_cutoff, get_gc_retention_days
         from ouroboros.review_state_custody import source_loan_probe
         from ouroboros.session_scratch import PRODUCER_RETAINED, entry_task_id, retention_hold, scratch_records
@@ -868,28 +868,27 @@ class FreeSpace:
                 groups.append(group)
         from ouroboros.unindexed import COPIES
 
-        # Older copies sit at the root, new ones in COPIES, each with its environment and test runs beside it:
-        # one name can stand in both, so each id below is the folder's full path (``_record_name``).
+        # Older copies sit at the root, new ones in COPIES: one name can stand in both, so an id is the full path (``_record_name``).
+        # The root may be a folder with the owner's own work: what bears no sign of Ouroboros (``made_here``) is not listed at all.
         folders = [_resolve_root(), _resolve_root() / COPIES]
-        listing = [entry for folder in folders if folder.is_dir() and not folder.is_symlink()
+        listing = {entry: made for folder in folders if folder.is_dir() and not folder.is_symlink()
                    and {GROUP_LOST_COPIES, GROUP_SERVICE_FOLDERS} & set(self._offered)
-                   for entry in sorted(folder.iterdir()) if entry.name != COPIES]
+                   for entry in self._checked(sorted(folder.iterdir())) if entry.name != COPIES and (made := made_here(entry, root))}
         recorded = {str(pathlib.Path(str(row["path"])).resolve(strict=False)) for row in self._checked(rows) if row.get("path")}
         named_unreadable: set = set()
         if GROUP_LOST_COPIES in self._offered:
             # A copy's record precedes its folder, so a folder no record names is no copy being made.
             group = new_group(GROUP_LOST_COPIES)
             for entry in self._checked(listing):
-                if (entry.name.startswith(".") or entry.name.endswith(".env") or entry.is_symlink()
-                        or not entry.is_dir() or str(entry.resolve(strict=False)) in recorded):
+                if entry.name.endswith(".env") or str(entry.resolve(strict=False)) in recorded:
                     continue
-                owner = _copy_owner(entry.name)
-                item = _Candidate(GROUP_LOST_COPIES, f"lost:{_record_name(entry)}", entry, "lost", owner=owner)
+                item = _Candidate(GROUP_LOST_COPIES, f"lost:{_record_name(entry)}", entry, "lost", owner=_copy_owner(entry.name),
+                                  row={"made": listing[entry]})
                 if read.unlistable or read.import_pending or _record_file(entry, root).name in read.unreadable:
                     named_unreadable.add(_record_file(entry, root).name)
                     _sorted_into(root, group, "unreadable", item)  # a record may name it: unread is not unregistered
                     continue
-                alive = live(owner)
+                alive = live(item.owner)
                 _sorted_into(root, group, "in_use" if alive is not False else "offer", item,
                              "liveness_unknown" if alive is None else "task_live" if alive else "")
             groups.append(group)
@@ -900,24 +899,22 @@ class FreeSpace:
         if GROUP_SERVICE_FOLDERS in self._offered:
             group = new_group(GROUP_SERVICE_FOLDERS)
             for entry in self._checked(listing):  # a copy's environment folder beside it, once the copy is gone
-                if entry.name.endswith(".env") and entry.is_dir() and not entry.is_symlink() \
-                        and not os.path.lexists(entry.with_name(entry.name[:-len(".env")])):
+                if entry.name.endswith(".env") and not os.path.lexists(entry.with_name(entry.name[:-len(".env")])):
                     declared = str((scratch_owner(entry) or {}).get("task_id") or "")
-                    owner = declared or _copy_owner(entry.name[:-len(".env")])
-                    item = _Candidate(GROUP_SERVICE_FOLDERS, f"env:{_record_name(entry)}", entry, "env", owner=owner, task=declared)
+                    item = _Candidate(GROUP_SERVICE_FOLDERS, f"env:{_record_name(entry)}", entry, "env", task=declared,
+                                      owner=declared or _copy_owner(entry.name[:-len(".env")]), row={"made": listing[entry]})
                     owes = owed_output_hold(root, entry, owed=owed)
                     why = owes or environment_verdict(entry, root, live)
-                    item.ordinary = not why
-                    if not why:
-                        item.kind = "environment"
+                    if not why:  # the ordinary pool's own kind: a declared environment
+                        item.ordinary, item.kind = True, "environment"
                         item.eligible_after = _eligible_after((entry / SCRATCH_MARKER).stat().st_mtime, days)
-                    _sorted_into(root, group, "in_use" if owes or live(owner) is not False else "offer", item,
+                    _sorted_into(root, group, "in_use" if owes or live(item.owner) is not False else "offer", item,
                                  why if owes or why == "in_use" else "")
             for runs in (folder / ".test-evidence" for folder in folders):  # runs inside copies without a task drive
                 for run in self._checked(sorted(runs.iterdir()) if runs.is_dir() and not runs.is_symlink() else ()):
-                    if run.is_dir() and not run.is_symlink():
-                        _sorted_into(root, group, "offer" if _run_finished(run) else "in_use",
-                                     _Candidate(GROUP_SERVICE_FOLDERS, f"test_run:{_record_name(run)}", run, "test_run"))
+                    if made := made_here(run, root):
+                        _sorted_into(root, group, "offer" if _run_finished(run) else "in_use", _Candidate(
+                            GROUP_SERVICE_FOLDERS, f"test_run:{_record_name(run)}", run, "test_run", row={"made": made}))
             # A producer-retained session scratch is owner-removable only after its marker's
             # words and the loss are shown in the existing explicit-discard form.  One row per
             # handoff entry keeps the trash remover's whole-entry boundary intact.
@@ -1030,17 +1027,17 @@ class FreeSpace:
         return sizes
 
     def _pins_size(self, root: pathlib.Path, row: Dict[str, Any]) -> Optional[int]:
-        """Bytes of the objects only these pins reach (Git 2.31+), or None when Git cannot say within 120 s."""
-        from ouroboros.subagent_worktrees import isolated_git_env
+        """Bytes that go once these pins do: what only they reach (Git 2.31+), or None when Git cannot say within 120 s."""
+        from ouroboros import body_git_store, subagent_worktrees
 
         refs = [str(row.get(key) or "") for key in ("baseline_ref", "result_ref") if row.get(key)]
         cmd = ["git", "rev-list", "--disk-usage", "--objects", *refs, "--not", *(f"--exclude={ref}" for ref in refs), "--all"]
-        where, env = str(row.get("git_dir") or row.get("target_root") or "."), {**isolated_git_env(), "GIT_OPTIONAL_LOCKS": "0"}
+        where, env = str(row.get("git_dir") or row.get("target_root") or "."), subagent_worktrees.isolated_git_env()
         try:
-            done = self._read_git(root, cmd, purpose="storage_free_pins", cwd=where, env=env, stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
-            out = (done.stdout or "").strip()
-            size = int(out) if done.returncode == 0 and out.isdigit() else None
+            done = None if body_git_store.term(row.get("git_dir") or os.path.join(where, ".git")) == "never" else self._read_git(
+                root, cmd, purpose="storage_free_pins", cwd=where, env={**env, "GIT_OPTIONAL_LOCKS": "0"},
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
+            size = 0 if not done else int(done.stdout) if done.returncode == 0 and (done.stdout or "").strip().isdigit() else None
         except Exception:
             log.debug("Pins of %s not sized", row.get("snapshot_id"), exc_info=True)
             size = None
@@ -1532,7 +1529,7 @@ class FreeSpace:
         worktree also leaves its repository's registration)."""
         from ouroboros.copy_environments import retire_environment
         from ouroboros.owner_keep import gate
-        from ouroboros.private_copy_read import checkout_registration
+        from ouroboros.private_copy_read import checkout_registration, made_here
         from ouroboros.review_checking import CheckingAreaUnavailable, _remove_checking_area
         from ouroboros.subagent_worktrees import _deletable, _resolve_root
         from ouroboros.tools.kept_service_outputs import owed_output_hold
@@ -1561,7 +1558,10 @@ class FreeSpace:
                         with gate(root, item.owner, timeout_sec=0) as why:
                             if not why and not _deletable(path, copies):
                                 raise CheckingAreaUnavailable(f"{path} is not inside the copies' root")
-                            outcomes[str(path)] = why = why or (owed_output_hold(root, path) if item.layout == "env" else "")
+                            why = why or (owed_output_hold(root, path) if item.layout == "env" else "")
+                            if not why and made_here(path, root) != item.row["made"]:
+                                why = "changed"  # the folder the owner saw listed is gone: what stands here now is another
+                            outcomes[str(path)] = why
                             if not why:
                                 _remove_checking_area(path)
                     except (CheckingAreaUnavailable, OSError):

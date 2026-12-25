@@ -824,7 +824,7 @@ def test_failed_child_retry_keeps_addressed_report(engine_ui):
         return body
 
     def assert_failure():
-        expect(phase).to_have_text('Failed')
+        expect(phase).to_have_text('Stopped')
         expect(activity).to_be_visible()
         expect(activity).to_have_text(cause)
 
@@ -836,7 +836,7 @@ def test_failed_child_retry_keeps_addressed_report(engine_ui):
     expect(open_body(author)).to_contain_text(report_text)
 
     socket.send(json.dumps(notice))
-    diagnostic = timeline.locator(':scope > .chat-live-line.error:not([data-work-reply-row="assistant"])')
+    diagnostic = timeline.locator(':scope > .chat-live-line.cancelled:not([data-work-reply-row="assistant"])')
     diagnostic = diagnostic.filter(has_text=cause)
     expect(diagnostic.locator(':scope > [data-live-line-toggle]')).to_be_visible()
     expect(open_body(diagnostic)).to_contain_text(diagnostic_text)
@@ -866,7 +866,7 @@ def test_failed_child_retry_keeps_addressed_report(engine_ui):
             cause: {'text': translation}, report_text: {'text': 'An incorrect translation of the report'},
         }))
         expect(activity).to_have_text(translation)
-        expect(phase).to_have_text('Failed')
+        expect(phase).to_have_text('Stopped')
         expect(report_body).to_contain_text(report_text)
         assert author.evaluate('(node, before) => node === before', existing_report)
     assert reads == before, reads

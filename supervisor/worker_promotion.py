@@ -187,6 +187,18 @@ def _presence_promotion(evt: dict) -> bool:
     return bool(presence_root_carrier(evt, task_contract=evt.get("task_contract")))
 
 
+def _bound_promoted_room(task_id: str) -> dict:
+    """An addressed, no-wait read for a start whose binding may already have committed. A gap names no room."""
+    from ouroboros.projects_registry import project_binding_for_task
+
+    try:
+        if bound := (project_binding_for_task(_pool().DRIVE_ROOT, task_id) or {}).get("project_id"):
+            return {"project_id": bound}
+    except Exception:
+        log.debug("Promotion binding readback unavailable for %s", task_id, exc_info=True)
+    return {}
+
+
 def _admit_project_scope(
     evt: dict, task: dict, tid: str, pid: str, attachment_manifest: list,
 ) -> Optional[dict]:
@@ -198,17 +210,14 @@ def _admit_project_scope(
     Shared origin is provenance only; this new work never adopts another root."""
     if not pid:
         return None
-    from ouroboros.workspace_admission import WORKSPACE_NONE
+    from ouroboros.promotion_source import folder_is_explicit
 
-    # Explicit folder/no-folder choices never depend on the room's default,
-    # including the create/bind window before workspace validation below.
-    frozen = (bool(str(evt.get("workspace_root") or "").strip())
-              or str(evt.get("workspace") or "").strip().lower() == WORKSPACE_NONE)
+    frozen = folder_is_explicit(evt)  # through the create/bind window too, before workspace validation below
     # Deletion closes admission before cancellation/quiescence begins. Check
     # the durable lifecycle before creating projects or child drives;
     # enqueue_task repeats this check atomically under the queue lock.
     try:
-        from ouroboros.projects_registry import project_admission_view, validate_project_admission
+        from ouroboros.projects_registry import ProjectAdmissionError, project_admission_view, validate_project_admission
 
         basis = (validate_project_admission(evt["_project_admission"]) if "_project_admission" in evt
                  else project_admission_view(_pool().DRIVE_ROOT, pid, allow_unregistered=True, frozen=frozen))
@@ -233,15 +242,18 @@ def _admit_project_scope(
     # When the model is CREATING a named project (project_name set), pass the
     # human display name so the project isn't named after its bare id (v6.33.0).
     project_display_name = str(evt.get("project_name") or "").strip()
+    # Even a room chosen while preparing a source may have been renamed before this binding.
+    chosen_from = project_display_name if evt.get("project_by_name") else ""
     try:
-        from ouroboros.projects_registry import bind_task_to_project, create_project, touch_project, project_admission_basis
+        from ouroboros.projects_registry import (
+            bind_task_to_project, create_project, project_admission_basis)
 
         project = create_project(
             _pool().DRIVE_ROOT, pid, name=project_display_name, origin="promote_chat_to_task",
             admission_basis=basis, initial_choice=(evt.get("metadata") or {}).get("room_choice"),
+            chosen_from=chosen_from,
         )  # what it registered never binds an uncited start; a choice there binds it at enqueue (``start_refusal``)
         task["_project_admission"] = (basis if "_project_admission" in evt else project_admission_basis(pid, project, frozen=frozen))
-        touch_project(_pool().DRIVE_ROOT, pid)
         # Bind the task to its project (durable task->project map). Without this
         # the task is project-scoped only in its own metadata; the frontend (via
         # all_task_bindings in /api/state) and the mailbox follow-up router
@@ -266,13 +278,16 @@ def _admit_project_scope(
                 (project or {}).get("chat_id"),
                 origin=_origin_from_mapping(evt, absent=absent_reason),
                 admission_basis=task["_project_admission"],
+                chosen_from=chosen_from,
             )
+        except ProjectAdmissionError:
+            raise  # the locked check refused, before writing a binding
         except Exception as exc:
             _report_binding_failure(tid, pid, exc, path="promote_chat_to_task")
             return _pool()._reject_promoted_after_attachment_stage({
                 "status": "needs_manual_target",
                 "reason": "project_binding_failed",
-                "task_id": tid,
+                "task_id": tid, **_bound_promoted_room(tid),  # the bind may have failed after committing
             }, attachment_manifest)
         # The promoted task runs in the PROJECT thread: route its live card +
         # owner mailbox to the project's chat_id (not the main chat it was
@@ -305,6 +320,13 @@ def _admit_project_scope(
         # queue: promote_chat_to_task announces it after enqueue_task succeeded,
         # so a workspace refusal after project creation announces nothing.
         task["_announce_project"] = project
+    except ProjectAdmissionError as exc:  # the room changed, or no longer has the name it was chosen by
+        return _pool()._reject_promoted_after_attachment_stage({
+            "status": "needs_manual_target",
+            "reason": exc.reason,
+            "detail": str(exc),
+            "task_id": tid,
+        }, attachment_manifest)
     except Exception:
         log.warning("promote: project registration failed for %s", pid, exc_info=True)
         return _pool()._reject_promoted_after_attachment_stage({
@@ -329,6 +351,27 @@ def _promotion_origin_error(evt: dict) -> str:
         except ValueError as exc:
             return str(exc)
     return ""
+
+
+def _start_files(evt: dict, tid: str, inherited: Any) -> tuple[list[dict], Optional[dict], bool]:
+    """A start's staged files, the refusal they bring, and whether all of them are inherited: staged once, here or
+    before its preparation (``stage_ahead``)."""
+    if ahead := evt.get("_staged_files"):
+        return ahead["manifest"], ahead["refusal"] and dict(ahead["refusal"]), ahead["historical"]
+    facts: dict = {}
+    manifest, refusal = _pool()._stage_promoted_initial_attachments(evt, facts, tid, inherited_manifest=inherited)
+    return manifest, refusal, bool(facts.get("_historical_attachments"))
+
+
+def stage_ahead(evt: dict) -> dict:
+    """The event of a start whose source or chosen note is prepared off the loop, its files staged before the first of
+    those effects: a start its files refuse clones nothing, registers no room and writes no claim. The staged list
+    crosses the event queue as it is, with the ownership its cleanup needs; a start without files keeps its event."""
+    inherited = _pool()._apply_presence_promotion_authority(evt, {}, objective="", expected_output="")
+    manifest, refusal, historical = _start_files(evt, str(evt.get("task_id") or ""), inherited)
+    if not manifest and refusal is None:
+        return evt
+    return {**evt, "_staged_files": {"manifest": manifest, "refusal": refusal, "historical": historical}}
 
 
 def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
@@ -428,10 +471,7 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
     inherited_attachment_manifest = _pool()._apply_presence_promotion_authority(
         evt, task, objective=objective, expected_output=expected_output,
     )
-    attachment_manifest, attachment_rejection = _pool()._stage_promoted_initial_attachments(
-        evt, task, tid, inherited_manifest=inherited_attachment_manifest,
-    )
-    historical_files = bool(task.pop("_historical_attachments", False))  # the staging owner's fact, never on the row
+    attachment_manifest, attachment_rejection, historical_files = _start_files(evt, tid, inherited_attachment_manifest)
     if attachment_rejection is not None:
         return _pool()._reject_promoted_after_attachment_stage(attachment_rejection, attachment_manifest)
     if repair_constraint is not None:
@@ -496,20 +536,20 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
     rejection = _admit_project_scope(evt, task, tid, pid, attachment_manifest)
     if rejection is not None:
         return rejection
-    if pid and not _presence_promotion(evt) and origin.get("work_kind") == "owner":
+    # Bound now: every later answer names that room. A folder's scope, on the task row alone, is no room of the work.
+    room = {"project_id": pid} if pid else {}
+    owner_order = origin.get("work_kind") == "owner" and not _presence_promotion(evt)
+    if pid and owner_order:
         from ouroboros.chat_references import TURN_ADDRESS, reply_transport_from_metadata
 
         if evt.get(TURN_ADDRESS) and (surface := reply_transport_from_metadata(_pool().DRIVE_ROOT, evt)):
             task["metadata"][TURN_ADDRESS] = surface
-    # The answer the task was actually admitted with, so the promote's own receipt
-    # names the room the binding names.
-    effective_pid = pid
     # Workspace admission (v6.58.0 SSOT + the Q10=A auto-provision) lives in one
     # helper so this entry point stays readable and under the method gate.
     workspace_outcome = _admit_promoted_workspace(evt, ctx, task, pid=pid, tid=tid)
     if workspace_outcome is not None:
         return _pool()._reject_promoted_after_attachment_stage(
-            workspace_outcome, attachment_manifest,
+            {**workspace_outcome, **room}, attachment_manifest,
         )
     # The receipt's one note (routing detail, durable promotion_admission) also names an unrecorded folder.
     source_note = "; ".join(note for note in (source_note, task.pop("_room_folder_note", "")) if note)
@@ -529,7 +569,7 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
                 "reason": "attachment_admission_rejected",
                 "detail": "Attachment staging could not be finalized (reason=staging_unavailable).",
                 "attachment_manifest": unstaged,
-                "task_id": tid,
+                "task_id": tid, **room,
             }, attachment_manifest)
         from ouroboros.artifacts import remove_staged_attachments
 
@@ -548,6 +588,10 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
             task["task_contract"].update(authority)
     # Popped BEFORE the row is built/queued so the announce fact never rides it.
     announce_project = task.pop("_announce_project", None)
+    if owner_order and (announce_project or {}).get("created") is True:  # my human had it opened (``held_notes.room_opening``)
+        task["_room_made"] = {key: announce_project.get(key) for key in ("chat_id", "routing_incarnation")}
+    if evt.get("_opening_claim"):  # its preparation confirmed it for this very room (``held_notes.chosen_note_unheld``)
+        task["_opening_claim"] = dict(evt["_opening_claim"])
     # The direct handbook answer is this start's own, on its contract, after any Presence authority: a copied one,
     # true or false, stays with the work that started this. The row's top-level copy preloads nothing.
     if isinstance(task.get("task_contract"), dict):
@@ -563,7 +607,7 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
             "detail": str(admitted.get("_admission_detail") or ""),
             "project_lifecycle": str(admitted.get("_project_lifecycle") or ""),
             "never_admitted": bool(admitted.get("_admission_never_admitted")),
-            "task_id": tid,
+            "task_id": tid, **room,
         }, attachment_manifest)
     if announce_project is not None:
         _pool()._announce_created_project(announce_project, tid, task=task)
@@ -579,7 +623,7 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
         return _pool()._reject_promoted_after_attachment_stage({
             "status": "needs_manual_target",
             "reason": "queue_snapshot_persist_unavailable",
-            "task_id": tid,
+            "task_id": tid, **room,
             "admission_started": True,
         }, attachment_manifest)
     try:
@@ -591,7 +635,7 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
         return _pool()._reject_promoted_after_attachment_stage({
             "status": "needs_manual_target",
             "reason": "queue_snapshot_persist_failed",
-            "task_id": tid,
+            "task_id": tid, **room,
             "admission_started": True,
         }, attachment_manifest)
     # v6.82 (P5) disclosed residual: a PROMOTED root carries the host-attested
@@ -623,8 +667,8 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
         outcome["_admitted_metadata"] = copy.deepcopy(admitted_metadata)
     if attachment_manifest:
         outcome.update(authority)
-    if effective_pid:
-        outcome["project_id"] = effective_pid
+    # /api/projects/from-task may have placed a Main start before enqueue. A lease scope alone is no room.
+    outcome.update(room or _bound_promoted_room(tid))
     if source_note:
         outcome["source_note"] = source_note
     return outcome
@@ -847,11 +891,13 @@ def ensure_project_scope(evt: dict, ctx: Any) -> dict:
         origin = _origin_from_mapping(row.get("task"), absent="mid_task_no_origin")
     if "absent" in origin:
         origin = _origin_from_task_record(tid) or origin
+    name = str(evt.get("project_name") or "")
     try:
         return move_task_to_project(
-            _pool().DRIVE_ROOT, tid, pid, name=str(evt.get("project_name") or ""), origin=origin,
+            _pool().DRIVE_ROOT, tid, pid, name=name, origin=origin,
             basis=evt.get("_project_admission") or placement_basis(_pool().DRIVE_ROOT, tid, pid),
             running=getattr(ctx, "RUNNING", {}), pending=getattr(ctx, "PENDING", []),
+            chosen_from=name if evt.get("project_by_name") else "",
         )
     except Exception as exc:
         _report_binding_failure(tid, pid, exc, path="ensure_project_scope")

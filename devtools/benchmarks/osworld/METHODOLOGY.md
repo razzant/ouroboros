@@ -86,13 +86,13 @@ a `FAIL` on any feasible task scores 0.
 - `claude_code_edit` disabled per step (`--disable-tools claude_code_edit`) —
   benches measure the single-model Ouroboros harness.
 - Single-model: solver/review slots all point at the same model, local routing is
-  explicitly off, and `settings_base.json` carries exactly one canonical
-  Available-subagent API row plus an authoritative API-only triad/scope panel on
-  it. The Claude-SDK advisory is explicitly disabled rather than populated with
-  a provider-routed model id. No default scout, second provider family, or session substrate can enter
-  the run. Because the step CLI submits to an already-running server, preflight
-  verifies that server exposes the same normalized one-row value; client env is
-  not accepted as proof. The top-level manifest records the actor returned by the
+  explicitly off, and `settings_base.json` carries one canonical Available-subagent
+  API actor plus three marked API review seats on that model. The Claude-SDK
+  advisory is explicitly disabled rather than populated with a provider-routed
+  model id. No default scout, second provider family, or session substrate can
+  enter the run. Because the step CLI submits to an already-running server, preflight
+  checks that server's fixed-model actor and review pool; client env is not
+  accepted as proof. The top-level manifest records the actor returned by the
   target server even for an explicit `--allow-scaffold-mismatch` ablation, rather
   than repeating the local declaration. The CU-bridge runner applies the same
   target `/api/settings` comparison and refuses drift before claiming/booting the
@@ -175,10 +175,16 @@ The task-acceptance panel is a scaffold axis of its own (2026-09-02): it runs th
 configured review-pool rows (the review-eligible rows of `OUROBOROS_SUBAGENTS`; the
 lane-era `OUROBOROS_REVIEWER_SLOTS.triad` before PR-3) on their own deliveries (API
 packet, native inspection episode, or agent session) instead of an API-only
-projection. The runs recorded here used three API packet rows, so their acceptance
-axis is unchanged; a run whose pool contains a retrieving row is not comparable on
-that axis — declare the pool rows with the scaffold disclosures and do not merge it
-with API-panel runs under the §7.9 dedup rule.
+projection. The runs recorded here used three API packet rows, as `settings_base.json`
+declares. The computer-use bridge refuses any other delivery: it withholds every host
+file tool from the task, and a file-reading reviewer brings its own, which could open
+the server's `settings.json` with its keys or the evaluator's fixtures. For a new
+step-agent series, remove `"delivery": "packet"` from the declared and served review
+rows and set their `recommended_use` to `Fixed-model benchmark reviewer on the measured model`.
+The reviewer can then open files, as in an ordinary install. Keep these runs separate
+from packet runs under the §7.9 dedup rule. Step-agent preflight compares
+review delivery seat by seat against the target server. Only an explicit
+`--allow-scaffold-mismatch` records the difference and proceeds.
 
 **Do NOT score by filtering `result_index.jsonl` rows on `status == "completed"`.**
 `status` is a claim about the RECORD, not about the evaluation:

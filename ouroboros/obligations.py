@@ -33,6 +33,9 @@ BOOT_SETS = ("nonterminal", "synthesis", "terminal_projection", "delegated_runs"
 REST_SET = "duty_rest"  # the typed outcomes of ``DutyRest``: kept facts of a duty's pass, never debt
 COST_ARRIVALS = "cost_projection_arrivals"
 SAFETY_FLAGS = "safety_flags"  # a work's Safety flags its folders refused (``safety_records._keep``); rows that all leave
+# A note saved before it is sent (its whole event, ``control_events.send_act``), and the letter a refused or unknown note
+# or start, or a skill's undelivered message, owes its sender (``supervisor.steering``); every row leaves: landed, or handed over.
+SENT_NOTES = "sent_notes"
 ObligationsUnavailable = store.StoreError  # the sets are rows: unavailable exactly when the store is
 _FACT_COLUMNS = ("task_id", "headless_child_drive_root", "child_drive_root", "drive_root")
 RESULT_READ_GAP = "result-read"

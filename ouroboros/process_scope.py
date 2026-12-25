@@ -73,7 +73,7 @@ from ouroboros.process_census import (
     scope_entries,
     shed_scopes,
 )
-from ouroboros.utils import append_jsonl, atomic_write_json, read_json_dict, update_json_locked, utc_now_iso
+from ouroboros.utils import append_jsonl, atomic_write_json, read_json_dict, read_json_strict, update_json_locked, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -130,27 +130,21 @@ def installation_scope_path(data_dir: Any) -> pathlib.Path:
     return _state_dir(data_dir) / INSTALLATION_SCOPE_FILE
 
 
+def _install_marker(name: Any) -> str:
+    return name if is_scope_name(name) and name.startswith(INSTALL_SCOPE_PREFIX) else ""
+
+
 def installation_marker(data_dir: Any, *, create: bool = True) -> str:
-    """The persisted installation marker of ``data_dir``: minted once, stable across
-    server generations, unique per (temporary) installation. ``""`` when absent and
-    ``create`` is false."""
+    """The installation marker of ``data_dir``: the one this server planted, whatever its record reads now, else the
+    recorded one: minted once, stable across server generations, unique per (temporary) installation. ``""`` when
+    absent and ``create`` is false."""
     path = installation_scope_path(data_dir)
-    record = read_json_dict(path) or {}
-    marker = str(record.get("marker") or "")
-    if is_scope_name(marker) and marker.startswith(INSTALL_SCOPE_PREFIX):
+    marker = _PLANTED["marker"] if path in _PLANTED.get("records", ()) else _install_marker((read_json_dict(path) or {}).get("marker"))
+    if marker or not create:
         return marker
-    if not create:
-        return ""
     path.parent.mkdir(parents=True, exist_ok=True)
-
-    def mint(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        existing = str((current or {}).get("marker") or "")
-        if is_scope_name(existing) and existing.startswith(INSTALL_SCOPE_PREFIX):
-            return None
-        return {"marker": mint_marker(INSTALL_SCOPE_PREFIX), "created_at": utc_now_iso()}
-
-    record = update_json_locked(path, mint)
-    return str(record.get("marker") or "")
+    return update_json_locked(path, lambda current: None if _install_marker(current.get("marker")) else {
+        "marker": mint_marker(INSTALL_SCOPE_PREFIX), "created_at": utc_now_iso()}, strict_existing_dict=False)["marker"]
 
 
 _PLANTED: Dict[str, Any] = {}
@@ -161,12 +155,18 @@ def plant_installation_scope(data_dir: Any, environ: Optional[Dict[str, str]] = 
 
     Idempotent: an exec-restarted generation already carries it. Remembers the
     launcher's pid (the parent at planting) so the Panic census can exclude it.
-    """
-    marker = installation_marker(data_dir, create=True)
+    A record that cannot be read stays and keeps no server from starting: this one goes on under a new
+    marker. One it inherited may be the outer installation's, whose processes its Panic must not reach."""
     target = os.environ if environ is None else environ
+    try:
+        marker = installation_marker(data_dir, create=True)
+    except (OSError, ValueError):
+        marker = mint_marker(INSTALL_SCOPE_PREFIX)
+        log.warning("The installation record %s could not be read", installation_scope_path(data_dir), exc_info=True)
     target[marker] = SCOPE_VALUE
     if environ is None:
-        _PLANTED.update(marker=marker, launcher_pid=os.getppid(), server_pid=os.getpid())
+        _PLANTED.update(marker=marker, launcher_pid=os.getppid(), server_pid=os.getpid(), records={
+            installation_scope_path(name) for name in (data_dir, os.path.realpath(data_dir))})  # Panic asks by the pinned one
     return marker
 
 
@@ -602,11 +602,11 @@ def end_owned_processes(targets: Iterable[Mapping[str, Any]], *, spared: Optiona
               for key, (pid, reach) in blind.items()}
     if not prepared:
         return judged
-    lock_wait = custody_lock_budget()
     outcome = end_scope(**terms, grace_sec=TASK_END_GRACE_SEC if graceful else 0.0, term_first=graceful,
                         rescans=2 if graceful else 1, hold_descended=spared is None,
                         census_timeout=None if graceful else _grace_share(),
-                        before_signal=_write_ahead(prepared, spared is None, lock_wait))
+                        before_signal=_write_ahead(prepared, spared is None, custody_lock_budget()))
+    lock_wait = custody_lock_budget()  # settling waits for itself: a slow table read has spent the wait above
     origins, every = outcome.get("origins") or {}, [item["key"] for item in prepared]
     leaders = _unmeasured_leaders(prepared, spared)
 
@@ -920,10 +920,9 @@ def end_held_processes(held: Iterable[Mapping[str, Any]], *, others: Iterable[Ma
         if facts["exit_confirmed"] and outcome.get("row"):
             # Beside a record step of the same launch, each retires the row it left: whichever publishes last, it goes.
             from ouroboros.owned_shutdown import forget_ledgered_rows
-            from ouroboros.process_custody import _lock_wait
 
             with contextlib.suppress(Exception):  # a record left behind only costs the next stop a look
-                forget_ledgered_rows(item["drive_root"], [outcome["row"]], timeout_sec=_lock_wait())
+                forget_ledgered_rows(item["drive_root"], [outcome["row"]], timeout_sec=lock_wait())
     for item in held:  # a confirmed leader is a corpse to reap; any other is polled, never waited for
         with contextlib.suppress(Exception):
             item["proc"].wait(timeout=5) if answers[item["key"]]["facts"]["exit_confirmed"] else item["proc"].poll()
@@ -1027,7 +1026,8 @@ def task_scope_marker(drive_root: Any, task_id: str) -> str:
     """The task's marker, minted and written durably BEFORE the first launch under it.
 
     A record whose cleanup already started is rotated: the successor's children get a
-    fresh id so a late cleanup of the ended attempt cannot reach them."""
+    fresh id so a late cleanup of the ended attempt cannot reach them. A damaged one starts
+    anew: it names nobody any more, and refusing here would refuse every command of the task."""
     path = task_scope_path(drive_root, task_id)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1036,7 +1036,7 @@ def task_scope_marker(drive_root: Any, task_id: str) -> str:
             return _fresh_record(task_id)
         return _rotated(task_id, current) if (current.get("cleanup") or {}).get("state") else None
 
-    return str(update_json_locked(path, ensure).get("marker") or "")
+    return str(update_json_locked(path, ensure, strict_existing_dict=False).get("marker") or "")
 
 
 def task_scope_env(drive_root: Any, task_id: str) -> Dict[str, str]:
@@ -1102,7 +1102,7 @@ def record_task_group(drive_root: Any, task_id: str, pid: int) -> Optional[Dict[
         return record
 
     try:
-        update_json_locked(path, append)
+        update_json_locked(path, append, strict_existing_dict=False)
     except (OSError, TimeoutError, ValueError):
         log.warning("task scope group for %s could not be recorded; task-end cleanup relies on the marker",
                     task_id, exc_info=True)
@@ -1492,13 +1492,16 @@ def _record_panic_outcome(data_dir: Any, outcome: Mapping[str, Any], *, phase: s
         return False
 
 
-def _settle_pending_record(data_dir: Any, outcome: Dict[str, Any], *, phase: str) -> None:
+def _settle_pending_record(data_dir: Any, outcome: Dict[str, Any], *, phase: str, readable: bool) -> None:
     """Retire only a recorded, settled (for its stated scope) or unsupported outcome.
-    Otherwise carry the last outcome and remaining pid/birth identities to the next pass."""
-    pending = panic_sweep_pending_path(data_dir)
-    recorded = _record_panic_outcome(data_dir, outcome, phase=phase)
-    final = outcome.get("coverage") == COVERAGE_UNSUPPORTED
-    outcome["recorded"] = recorded
+    Otherwise carry the last outcome and remaining pid/birth identities to the next pass.
+    One that was not read keeps its exact bytes: whom it names is still owed."""
+    outcome.update({"pending_retired": False} if readable else {
+        "pending_retired": False, "pending_record": "unreadable", "settled": False})
+    outcome["recorded"] = recorded = _record_panic_outcome(data_dir, outcome, phase=phase)
+    if not readable:
+        return
+    pending, final = panic_sweep_pending_path(data_dir), outcome.get("coverage") == COVERAGE_UNSUPPORTED
     if recorded and (outcome.get("settled") or final):
         try:
             pending.unlink(missing_ok=True)
@@ -1506,13 +1509,11 @@ def _settle_pending_record(data_dir: Any, outcome: Dict[str, Any], *, phase: str
             return
         except OSError:
             log.warning("panic sweep pending record could not be retired; it is kept", exc_info=True)
-    outcome["pending_retired"] = False
     known = _known_members(outcome)
     try:
-        update_json_locked(pending, lambda current: {**(current or {}), "last_outcome": _compact_outcome(outcome),
-                                                     "known_members": known, "last_attempt_at": utc_now_iso(),
-                                                     "last_phase": phase,
-                                                     "attempts": int((current or {}).get("attempts") or 0) + 1})
+        update_json_locked(pending, strict_existing_dict=False, mutator=lambda current: {
+            **current, "last_outcome": _compact_outcome(outcome), "known_members": known,
+            "last_attempt_at": utc_now_iso(), "last_phase": phase, "attempts": int(current.get("attempts") or 0) + 1})
     except (OSError, TimeoutError, ValueError):
         log.warning("panic sweep pending record could not be updated", exc_info=True)
 
@@ -1529,16 +1530,17 @@ def panic_scope_census(data_dir: Any, *, exclude: Optional[Iterable[int]] = None
     if not marker:
         return {"requested": False, "reason": "no installation marker planted"}
     excluded = set(panic_census_exclusions() if exclude is None else {int(pid) for pid in exclude})
-    pending = panic_sweep_pending_path(data_dir)
-    known = _saved_members(read_json_dict(pending))
+    pending, known, readable = panic_sweep_pending_path(data_dir), [], False
     try:
+        record, readable = read_json_strict(pending, anew=True), True
+        known = _saved_members(record) if _panic_record_readable(record) else []
         pending.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(pending, {"requested_at": utc_now_iso(), "marker_role": "installation",
                                     "server_pid": os.getpid(), "excluded": sorted(excluded), "known_members": known})
-    except OSError:
-        log.warning("panic sweep pending record could not be written", exc_info=True)
+    except OSError:  # this Panic goes on; an earlier one's record that was not read stays as it is
+        log.warning("panic sweep pending record could not be %s", "written" if readable else "read", exc_info=True)
     outcome = _installation_census(data_dir, exclude=excluded, rescans=1, known=known)
-    _settle_pending_record(data_dir, outcome, phase="panic")
+    _settle_pending_record(data_dir, outcome, phase="panic", readable=readable)
     return {"requested": True, **outcome}
 
 
@@ -1574,11 +1576,7 @@ def complete_pending_panic_sweep(data_dir: Any, *, exclude: Optional[Iterable[in
         outcome = end_scope(captured=known, exclude=excluded, grace_sec=0.0, term_first=False, rescans=0)
         outcome.update(marker_role="installation", scope="known_members", known_members=len(known),
                        engine_index={"status": "not_read"}, residual=PANIC_KNOWN_RESIDUAL)
-    if readable:
-        _settle_pending_record(data_dir, outcome, phase="completion")
-    else:  # keep the exact unreadable record; only a new Panic may replace its obligation
-        outcome.update(pending_record="unreadable", settled=False, pending_retired=False)
-        outcome["recorded"] = _record_panic_outcome(data_dir, outcome, phase="completion")
+    _settle_pending_record(data_dir, outcome, phase="completion", readable=readable)  # damaged: only a new Panic replaces it
     log.warning("completed the pending Panic scope sweep: ended=%s survivors=%s unverified=%s census_failed=%s "
                 "retired=%s", outcome["ended"], outcome["survivors"], outcome["unverified"],
                 outcome["census_failed"], outcome.get("pending_retired"))

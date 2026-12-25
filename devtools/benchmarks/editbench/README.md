@@ -40,10 +40,10 @@ web, delegation, review tools are disabled in EVERY config so the agent cannot
 bypass the editing tool under test (e.g. `sed` via run_command).
 `OUROBOROS_TASK_REVIEW_MODE=off`, `OUROBOROS_SAFETY_MODE=off` keep token counts
 about editing work only. Its isolated settings also write the canonical explicit
-`enabled=false` Available-subagents value with one API row naming the effective
-Main model. Delegation is outside the measured editing surface and cannot reappear
-through install defaults or a legacy Heavy value, while the manifest still records
-the exact model the disabled route would have used. With no `--model`, Main is
+`enabled=false` Available-subagents value with the effective Main actor and a
+marked review seat on that same model. That switch disables delegation alone.
+The task also disables `review_change` so worktree review cannot add model
+calls to the editing measurement. With no `--model`, Main is
 materialized from the live benchmark seed (then environment/shipped default).
 
 - `write_file_only`, `edit_text_only`, `apply_patch_only`, `edit_batch_only`

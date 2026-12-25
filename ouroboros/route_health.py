@@ -77,8 +77,11 @@ def provider_content_refusal(answer: Any, status: Optional[int]) -> bool:
         if not answer.direct_error(index):
             continue
         metadata = obj.value.get("metadata")
+        # OpenRouter types its own refusals of content, and its moderation answer names the input it flagged:
+        # https://openrouter.ai/docs/api/reference/errors-and-debugging (2026-12-24).
         if (any(code.lower() in _CONTENT_POLICY_CODES for code in obj.codes)
-                or (isinstance(metadata, dict) and metadata.get("error_type") == "content_policy_violation")
+                or isinstance(metadata, dict) and (metadata.get("error_type") in ("content_policy_violation", "refusal")
+                                                   or "flagged_input" in metadata)
                 or _PROVIDER_TOS_403 in obj.message.lower()):
             return True
     return False
@@ -330,7 +333,12 @@ def extract_provider_words(
     folded = " ".join(text.split()).strip()
     if not folded:
         return ""
-    return folded if len(folded) <= limit else folded[: max(1, limit - 1)].rstrip() + "…"
+    return _whole_words(folded, limit)
+
+
+def _whole_words(text: str, limit: int) -> str:
+    """``text`` within ``limit``, cut between words: these words are links on a card, and half an address leads elsewhere."""
+    return text if len(text) <= limit else text[: max(1, limit - 1)].rsplit(" ", 1)[0].rstrip() + "…"
 
 
 def extract_openrouter_attempts(
@@ -392,7 +400,7 @@ def _is_tos_or_content_refusal(exc: Any, words: str, code: str) -> bool:
         if _is_tos_rejection(exc):
             return True
     low = str(words or "").lower()
-    return _PROVIDER_TOS_403 in low or "content moderation" in low or "flagged by" in low
+    return _PROVIDER_TOS_403 in low or "content moderation" in low
 
 
 def is_connection_refusal_episode(
@@ -428,7 +436,8 @@ def is_connection_refusal_episode(
     if low_kind in ("subscription_window_exhausted", "context_overflow", "request_too_large",
                     "provider_transient", "transport_unavailable", "provider_outcome_unknown"):
         return False
-    if (all_codes & _CONTENT_POLICY_CODES) or _is_tos_or_content_refusal(exc, words, low_code or low_pcode):
+    if all_codes & _CONTENT_POLICY_CODES or status_code not in (401, 402) and _is_tos_or_content_refusal(
+            exc, words, low_code or low_pcode):  # a 401 or a 402 is about the key or its money whatever its words say
         return False
     if "connection_unavailable" in all_codes:
         return True
@@ -444,6 +453,16 @@ def is_connection_refusal_episode(
     if status_code in (400, 429) and billing_hit:
         return True
     return low_kind in ("auth_error", "quota_exhausted")
+
+
+def names_the_key(status: Any, code: str, error_kind: str = "", words: str = "") -> bool:
+    """Whether a refusal types a cause in the key, its money or the connection itself: a person's news once.
+
+    A bare 403 or 404 refuses one request (a banned model, no eligible endpoint, a filter), and its error class is
+    read off that status alone. Its episode is current state and clears on the next accepted call; a row stays."""
+    return (status not in (403, 404) or str(code or "").strip().lower() in (
+                _KEY_AUTH_CODES | API_KEY_WAIT_REASONS | BILLING_CREDIT_CODES | {_OPENROUTER_KEY_LIMIT})
+            or error_kind == "quota_exhausted" or ANTHROPIC_BYOK_LOW_CREDIT_PHRASE in str(words or "").lower())
 
 
 def _read_store(drive_root: Any, *, bypass_memo: bool = False) -> Dict[str, Any]:
@@ -770,7 +789,7 @@ def announce_api_key_wait(waiter: Any, error: Exception, model: str, reason: str
     status = error.status_code if isinstance(error, ApiKeyBodyRefusal) else (
         None if getattr(error, "stream_rejected", False) is True else exception_status_code(error))
     announce_api_connection_refusal(
-        waiter.canonical_root, model=model, task_id=waiter.task_id, task=waiter.task, event_queue=waiter.event_queue,
+        waiter.canonical_root, model=model, task_id=waiter.task_id, task=waiter.task, event_queue=waiter.event_queue, waits=True,
         failure={"ts": utc_now_iso(), "status_code": status, "provider_code": reason,
                  "physical_attempt_id": getattr(capture, "attempt_id", ""), "upstream": extract_openrouter_attempts(exc=error),
                  "failure_code": "auth_error" if reason == API_KEY_AUTH else "quota_exhausted",
@@ -883,7 +902,7 @@ def terminal_connection_refusal_fact(
         "connection_id": cid,
         "connection_display": connection_display_for_id(parsed.kind, parsed.connection) or cid,
         "status_code": status if isinstance(status, int) else None,
-        "words": " ".join(words.split()).strip()[:200],
+        "words": _whole_words(" ".join(words.split()), 200),
         "org_fixed": is_org_fixed_connection(cid),
     }
 

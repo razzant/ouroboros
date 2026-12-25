@@ -13,7 +13,7 @@
 
 import { writeText } from './kept_rows.js';
 import { bindAccountAction, paintAccountFamilies } from './harness_account_rows.js';
-import { capabilityMarkup, createAccountResourcesController, resourcePanelId, resourceReadGap,
+import { capabilityMarkup, createAccountResourcesController, quotedHtml, resourcePanelId, resourceReadGap,
     resourceSummary, targetFor } from './account_resources.js';
 import {
     ACCOUNTS_UNSUPPORTED_STATUS,
@@ -47,7 +47,7 @@ import { createRestartController } from './claudexor_restart.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { planLabel } from './harness_presentation.js';
 import { createLoginCardController, normalizeProfileName } from './harness_login_cards.js';
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
 import { createHarnessMaintenanceController, currentMissing, maintenanceOperationPending } from './harness_maintenance.js';
 import { formatRelativeAge } from './ui_helpers.js';
@@ -228,21 +228,17 @@ export function quotaSummary(snapshots, harnessId, subjectId = '',
     // is no sign-in claim now: the gap alone, its words dated under the account's resources.
     const said = String(account?.location_refusal || '');
     const repeated = reason === 'refresh_failed' && Boolean(said) && absenceDetail === said;
-    const gap = refusalOutdates(account, absence) ? 'Usage unavailable'
-        : [absenceLabel, repeated ? '' : absenceDetail].filter(Boolean).join(' · ');
-    if (!base && !note) {
-        return {
-            label: gap || 'Usage unavailable',
-            exhausted: false,
-            resetsAt: '',
-            tone: 'muted',
-        };
-    }
+    const outdated = refusalOutdates(account, absence), detail = outdated || repeated ? '' : absenceDetail;
+    const gap = outdated ? 'Usage unavailable' : [absenceLabel, detail].filter(Boolean).join(' · ');
+    // `quoted`: the label ends in the engine's own words, which a surface shows as written (`quotedHtml`).
+    const quoted = detail ? { quoted: detail } : {};
+    if (!base && !note) return { label: gap || 'Usage unavailable', exhausted: false, resetsAt: '', tone: 'muted', ...quoted };
     return {
         exhausted,
         resetsAt,
         tone: exhausted ? 'warn' : 'muted',
         label: [base, note, gap].filter(Boolean).join(' · '),
+        ...quoted,
     };
 }
 
@@ -419,7 +415,7 @@ function engineFacts(payload) {
         const migration = store.migration;
         if (migration) {
             const bytes = (number) => measured(number) ? (number / 2 ** 20).toFixed(1) : '?';
-            visible.push(`Import ${migration.phase || 'unknown'}: ${value(migration.completedPartitions)}/${value(migration.totalPartitions)} partitions, ${bytes(migration.processedBytes)}/${bytes(migration.totalBytes)} MiB${migration.currentPartition ? ` (${migration.currentPartition})` : ''}`);
+            visible.push(fmt('Import {phase}: {done}/{all} partitions, {read}/{size} MiB{partition}', { phase: migration.phase || 'unknown', done: value(migration.completedPartitions), all: value(migration.totalPartitions), read: bytes(migration.processedBytes), size: bytes(migration.totalBytes), partition: migration.currentPartition ? ` (${migration.currentPartition})` : '' }));
         }
     }
     const admission = daemon.admission;
@@ -451,7 +447,7 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         return { tone: 'muted', text: 'Checking Claudexor… the first read probes each agent CLI and can take a minute or more.' };
     }
     if (daemon.ownership_problem) {
-        return { tone: 'error', text: `This daemon home is not managed from here: ${daemon.ownership_problem}` };
+        return { tone: 'error', text: fmt('This daemon home is not managed from here: {problem}', { problem: daemon.ownership_problem }) };
     }
     // Check the facets before any runtime branch can return and hide a gap.
     // A malformed envelope fails one read without throwing, so the daemon can
@@ -461,6 +457,7 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     const unread = STATUS_FACETS.filter((facet) => facetReads[facet] !== READ_OK);
     const gapNames = facetGapNames(facetReads);
     const unreadTail = gapNames ? ` ${capitalize(gapNames)} were not read.` : '';
+    const failure = daemon.last_error ? `: ${daemon.last_error}` : '';  // the engine's own words, only ever a value of `fmt`
     // Below the release that served this data, the server's one sentence of where the engine stands (`engine_standing`)
     // replaces each local guess below of what a start does; a payload without it keeps those words.
     const standing = daemon.engine_standing || '';
@@ -470,8 +467,8 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         return { tone: 'muted', text: `${claudexorPreparationLine(payload)}${unreadTail}` };
     }
     if (runtimeState === 'error') {
-        const detail = runtime.last_error ? `: ${runtime.last_error}.` : '.';
-        return { tone: 'error', text: `Claudexor needs repair${detail} ${standing || 'Connect retries automatically.'}${unreadTail}` };
+        const next = `${standing || 'Connect retries automatically.'}${unreadTail}`;
+        return { tone: 'error', text: runtime.last_error ? fmt('Claudexor needs repair: {error}. {next}', { error: runtime.last_error, next: { own: next } }) : `Claudexor needs repair. ${next}` };
     }
     // The staged-update line asserts the current engine is still SERVING. Only
     // say that when this reading actually saw it serve; otherwise the facets
@@ -484,8 +481,8 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
             const current = daemon.engine_version || runtime.version || '?';
             return { tone: 'warn', text: `Claudexor ${target} is ready and will activate after the daemon next restarts. Engine ${current} keeps running until then.` };
         }
-        const gap = gapNames ? `${capitalize(gapNames)} were not read` : 'The status answer did not complete';
-        return { tone: 'warn', text: `${gap}${daemon.last_error ? `: ${daemon.last_error}` : ''}. Claudexor ${target} is staged and activates after the daemon next restarts.` };
+        const gap = tx(gapNames ? `${capitalize(gapNames)} were not read` : 'The status answer did not complete');
+        return { tone: 'warn', text: fmt('{gap}{failure}. Claudexor {version} is staged and activates after the daemon next restarts.', { gap, failure, version: target }) };
     }
     // A LOWER pin never activates: planned restarts keep the newer engine, and after it stops the older one may refuse
     // the data the newer one served. The server's sentence names both releases, so beside it the line names only the
@@ -496,9 +493,9 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         if (!unread.length) {
             return { tone: 'warn', text: `Engine ${daemon.engine_version || '?'} keeps serving${standing ? `. ${standing}` : `; ${pins}`}` };
         }
-        const gap = gapNames ? `${capitalize(gapNames)} were not read` : 'The status answer did not complete';
-        const pinNote = `Last observed engine ${daemon.engine_version || '?'}. ${standing || capitalize(pins)}`;
-        return { tone: 'warn', pinNote, text: `${gap}${daemon.last_error ? `: ${daemon.last_error}` : ''}. ${pinNote}` };
+        const gap = tx(gapNames ? `${capitalize(gapNames)} were not read` : 'The status answer did not complete');
+        const pinNote = tx(`Last observed engine ${daemon.engine_version || '?'}. ${standing || capitalize(pins)}`);
+        return { tone: 'warn', pinNote, text: fmt('{gap}{failure}. {note}', { gap, failure, note: pinNote }) };
     }
     if (status === 'running') {
         // A REAL refusal (a read that was made and did not land) demotes the
@@ -509,9 +506,9 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         const refused = unread.filter((facet) =>
             facetReads[facet] === READ_FAILED || facetReads[facet] === READ_TRANSPORT);
         if (refused.length) {
-            const names = joinSubjects(refused.map((facet) => FACET_SUBJECT[facet] || facet));
-            const detail = [...new Set(refused.map((facet) => payload?.facets?.[facet]?.error).filter(Boolean))].join('; ') || daemon.last_error;
-            return { tone: 'warn', text: `Claudexor is running, but ${names} were not read${detail ? `: ${detail}` : ''}. What those cover is unknown.` };
+            const names = tx(joinSubjects(refused.map((facet) => FACET_SUBJECT[facet] || facet)));
+            const detail = [...new Set(refused.map((facet) => payload?.facets?.[facet]?.error).filter(Boolean))].join('; ');
+            return { tone: 'warn', text: fmt('Claudexor is running, but {names} were not read{failure}. What those cover is unknown.', { names, failure: detail ? `: ${detail}` : failure }) };
         }
         const recovering = daemon.servingMode === 'recovery_only';
         // The engine version is a quiet fact beside the verdict; its home is a diagnostic.
@@ -526,6 +523,8 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         return { tone: 'muted', explainsUnread: true, text: standing || 'No accounts connected yet. Connect installs Claudexor and starts Ouroboros’s own agent daemon automatically.' };
     }
     if (status === 'stale') {
+        // The process this Ouroboros started is alive: still starting, or too busy to answer in time.
+        if (daemon.self_started) return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is installed; the agent daemon is running but not answering yet. ${standing || 'Ouroboros checks again by itself.'}` };
         // An idle owned home and an observed crash share this liveness state.
         // daemonStatusLine appends any saved exit fact without changing tone;
         // the next explicit wake or delegated run still owns restart policy.
@@ -541,9 +540,9 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         // same false verdict as an unread store rendered empty. NAME the facets
         // that did not answer — "what is shown below was read" was itself an
         // overclaim when the accounts facet is the one that failed.
-        return { tone: 'warn', text: `${capitalize(gapNames)} were not read${daemon.last_error ? `: ${daemon.last_error}` : ''}. What those cover is unknown.` };
+        return { tone: 'warn', text: fmt('{names} were not read{failure}. What those cover is unknown.', { names: { own: capitalize(gapNames) }, failure }) };
     }
-    return { tone: 'error', text: `Daemon ${status}${daemon.last_error ? `: ${daemon.last_error}` : ''}` };
+    return { tone: 'error', text: fmt('Daemon {status}{failure}', { status: { own: status }, failure }) };
 }
 
 // The subscription families Ouroboros offers (the setup wizard's rows too), each
@@ -639,7 +638,7 @@ export function nextUpBadge(payload, harness, { accountsRead = READ_OK } = {}) {
     const kind = String(verdict.kind || '');
     if (kind === 'profile') {
         const id = String(verdict.profileId || '');
-        return id ? `Next up: ${id}` : 'Next up: unknown';
+        return id ? fmt('Next up: {name}', { name: id }) : 'Next up: unknown';
     }
     if (kind === 'api_key_route') return 'Next up: API key (no subscription capacity)';
     if (kind === 'none') return '';
@@ -647,8 +646,8 @@ export function nextUpBadge(payload, harness, { accountsRead = READ_OK } = {}) {
 }
 
 /** Line 2 as facts, each whole on its line: the window (in the warning's hue when it is spent), the plan in the
- *  owner's words, who it is, when it was last checked. Order is the owner's. Google's refusal of the account where
- *  it runs (#793) leads, in its own words, as a statement that may take lines of its own. */
+ *  owner's words, who it is (`authored`: never translated), when it was last checked. Order is the owner's. Google's
+ *  refusal of the account where it runs (#793) leads, in its own words, as a statement that may take lines of its own. */
 export function accountMetaParts(row, payload, { quotaRead = READ_OK, nowMs = Date.now(), action = {} } = {}) {
     const parts = [{ text: row.location_refusal, statement: true }];
     // The one user-settable routing fact, stated where the rotation claim lives.
@@ -657,11 +656,11 @@ export function accountMetaParts(row, payload, { quotaRead = READ_OK, nowMs = Da
     const quota = quotaSummary(payload?.quota || [], row.harness, row.profile_id,
         { quotaRead, nowMs, absences: payload?.quota_absences, availabilityScope: payload?.availability_scope, account: row });
     if (resourceReadGap(action)) parts.push({ text: resources });
-    else parts.push({ text: quota.label, tone: quota.exhausted ? 'warn' : '' }, { text: resources });
+    else parts.push({ text: quota.label, quoted: quota.quoted, tone: quota.exhausted ? 'warn' : '' }, { text: resources });
     const identity = row.identity || {};
     if (identity.plan) parts.push({ text: planLabel(identity.plan) });
     // The email is metadata only while it is not already the row's name.
-    if (identity.email && String(identity.email) !== accountName(row)) parts.push({ text: String(identity.email) });
+    if (identity.email && String(identity.email) !== accountName(row)) parts.push({ text: String(identity.email), authored: true });
     const at = Date.parse(String(row?.status?.last_verified_at || ''));
     const age = Number.isFinite(at) ? formatRelativeAge(at, 'just now') : '';
     if (age) parts.push({ text: `checked ${age}` });
@@ -799,7 +798,7 @@ function faultOutranksReassurance(service, note) {
         return { tone: service.tone, text: service.text, ...(service.version ? { version: service.version } : {}) };
     }
     // A failed facet owns its diagnosis, not the separate lower-pin warning.
-    return { tone: note.tone, text: `${note.text}${service?.pinNote ? ` ${service.pinNote}` : ''}` };
+    return { tone: note.tone, text: service?.pinNote ? fmt('{note} {pin}', { note: { own: note.text }, pin: service.pinNote }) : note.text };
 }
 
 // The current program inspection's missing executable, said once for the tab: every family's
@@ -816,8 +815,8 @@ function withMissingExecutable(line, problem) {
     return { ...line, tone: TONE_RANK[line.tone] < TONE_RANK.warn ? 'warn' : line.tone,
         // Serving, but it could not start the child that inspection needs.
         text: `${line.text.replace(/^Claudexor ready/, 'Claudexor running')} · ${MISSING_EXECUTABLE_NOTICE}`,
-        facts: [['Last program inspection', [absoluteTime(context.observedAt), `${problem.code}: ${problem.message}`].filter(Boolean).join(' · ')],
-            ...(engine ? [['Inspected by engine', engine]] : []), ...(line.facts || [])] };
+        facts: [['Last program inspection', [absoluteTime(context.observedAt), `${problem.code}: ${problem.message}`].filter(Boolean).join(' · '), true],
+            ...(engine ? [['Inspected by engine', engine, true]] : []), ...(line.facts || [])] };
 }
 
 export function serviceBannerLine(store, options = {}) {
@@ -856,7 +855,7 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
     // provably answers — `daemonAnswered`, deliberately not the literal
     // `running`).
     if (wakeError) {
-        return { tone: 'error', text: `Could not start the agent daemon: ${wakeError}` };
+        return { tone: 'error', text: fmt('Could not start the agent daemon: {error}', { error: wakeError }) };
     }
     const reads = store.reads || {};
     const facets = [FACET_CATALOG, FACET_ACCOUNTS, FACET_QUOTA];
@@ -899,6 +898,11 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
     // directly printed "could not be read" and dropped it.
     const states = new Set(bad.map((facet) => reads[facet]));
     if (bad.length === 3 && states.size === 1) {
+        if (!store.error && payload.daemon?.state === 'running' && !payload.daemon.ownership_problem
+                && payload.daemon.servingMode === 'recovery_only'
+                && bad.every(key => reads[key] === 'failed' && payload.facets?.[key]?.error === 'daemon_recovery_only')) {
+            return withEngineFacts(service, payload, { tone: 'warn', text: 'Agents, accounts and limits await recovery.' });
+        }
         return withEngineFacts(service, payload,
             store.unavailableNote(bad[0], { subject: 'agents, accounts and limits' }));
     }
@@ -909,7 +913,7 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
     // "everything else was read normally" told the owner two of three failures
     // had landed fine; the backend stamps `reads` per facet on every answer,
     // which is exactly what makes a mixed verdict possible.
-    const sentences = unsupportedNote ? [unsupportedNote.text] : [];
+    const sentences = unsupportedNote ? [tx(unsupportedNote.text)] : [];
     let tone = unsupportedNote ? unsupportedNote.tone : 'muted';
     for (const readState of states) {
         const group = bad.filter((facet) => reads[facet] === readState);
@@ -918,28 +922,29 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
         // and asking the store keeps the daemon's own reason attached.
         const note = store.unavailableNote(group[0], { subject: joinSubjects(subjects) });
         if (!note) continue;
-        sentences.push(note.text);
+        sentences.push(tx(note.text));
         if (TONE_RANK[note.tone] > TONE_RANK[tone]) tone = note.tone;
     }
     if (!sentences.length) return withEngineFacts(service, payload);
     const readOk = facets
         .filter((facet) => reads[facet] === READ_OK)
         .map((facet) => FACET_SUBJECT[facet] || facet);
-    const tail = bad.length && readOk.length ? ` Your ${joinSubjects(readOk)} were read normally.` : '';
+    if (bad.length && readOk.length) sentences.push(tx(`Your ${joinSubjects(readOk)} were read normally.`));
     // The SAME precedence as the full-gap branch above — the two are one
     // decision, and fixing only one half of it is how this class survives. The
     // backend stamps `reads` per facet on every answer, so a mixed verdict is
     // an ordinary state — and a muted "some facets were never asked · the rest
     // read normally" must not swallow a runtime that needs repair.
-    return withEngineFacts(service, payload, { tone, text: `${sentences.join(' ')}${tail}` });
+    const [first, ...rest] = sentences;  // each said for itself: the line they make is no words of its own
+    return withEngineFacts(service, payload, { tone, text: rest.length ? fmt('{first} {rest}', { first, rest: rest.join(' ') }) : first });
 }
 
 export function removeAccountConfirmBody(name, family) {
-    return `The Claudexor binding for ${family} account "${name}" will be removed. `
+    return fmt('The Claudexor binding for {family} account "{name}" will be removed. '
         + 'Vendor or OS credential storage may remain signed in and is not changed by '
-        + `Ouroboros; the deletion receipt says when it was retained. Reviewer rows `
+        + 'Ouroboros; the deletion receipt says when it was retained. Reviewer rows '
         + 'and a Delegation pin pointing at this account stay visible and are shown as '
-        + 'unavailable until you repoint them.';
+        + 'unavailable until you repoint them.', { family, name });
 }
 
 // A refused deletion stays an error, an unconfirmed one a notice (the store's removeAccount throws). Only a receipt whose
@@ -950,8 +955,8 @@ export function vendorCredentialRetainedNotice(receipt, name, family) {
     if (!disposition || disposition.owner !== 'vendor'
         || disposition.state !== 'left_unchanged'
         || disposition.scope !== 'os_user') return '';
-    return `Removed "${name}" from ${family}. Claudexor left vendor credential storage `
-        + 'for this OS user unchanged; the vendor account may still be signed in outside Ouroboros.';
+    return fmt('Removed "{name}" from {family}. Claudexor left vendor credential storage '
+        + 'for this OS user unchanged; the vendor account may still be signed in outside Ouroboros.', { name, family });
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,7 +1022,7 @@ function paintServiceDiagnostics(line) {
     toggle.hidden = !facts.length;
     const rows = [...list.children];
     rows.forEach((row) => { if (!facts.some(([label]) => label === row.dataset.fact)) row.remove(); });
-    facts.forEach(([label, value], index) => {
+    facts.forEach(([label, value, raw], index) => {  // `raw`: the engine's own words, shown as written
         let row = [...list.children].find((node) => node.dataset.fact === label);
         if (!row) {
             row = document.createElement('div');
@@ -1025,6 +1030,7 @@ function paintServiceDiagnostics(line) {
             const term = document.createElement('dt');
             term.textContent = label;
             row.append(term, document.createElement('dd'));
+            if (raw) row.lastElementChild.dataset.i18nAuthored = '';
         }
         writeText(row.lastElementChild, value);
         if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
@@ -1090,12 +1096,12 @@ function rowHtml(row, payload, facets = {}) {
         <div class="ui-row harness-account-row${quota.exhausted ? ' harness-exhausted' : ''}" data-harness="${escapeHtml(row.harness)}" data-profile="${escapeHtml(row.profile_id)}" data-kind="${escapeHtml(row.kind)}"${on && badge.tone === 'error' ? ' data-tone="warn"' : ''}>
             <span class="harness-account-mark" aria-hidden="true">${facets.mark?.({ row, badge, quota }) || ''}</span>
             <div class="harness-account-main">
-                <strong>${escapeHtml(name)}</strong>
+                <strong data-i18n-authored>${escapeHtml(name)}</strong>
                 ${badge.tone === 'ok' ? '' : `<span class="ui-status" data-tone="${badge.tone}">${escapeHtml(badge.label)}</span>`}
             </div>
-            <div class="harness-account-meta muted">${metaParts.map((part) => `<span class="meta-fact"${part.tone ? ` data-tone="${part.tone}"` : ''}${part.statement ? ' data-statement' : ''}>${escapeHtml(part.text)}</span>`).join('')}${capabilityMarkup(row, payload)}</div>
+            <div class="harness-account-meta muted">${metaParts.map((part) => `<span class="meta-fact"${part.tone ? ` data-tone="${part.tone}"` : ''}${part.statement ? ' data-statement' : ''}${part.authored ? ' data-i18n-authored' : ''}>${quotedHtml(part.text, part.quoted)}</span>`).join('')}${capabilityMarkup(row, payload)}</div>
             <div class="harness-account-actions">
-                <label class="ui-switch"><input type="checkbox" role="switch" data-harness-toggle data-enabled="${on ? '1' : '0'}" aria-checked="${on}" aria-label="${escapeHtml(`Use ${name} in rotation`)}"${on ? ' checked' : ''}${pending?.busy ? ' disabled aria-busy="true"' : ''}><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>
+                <label class="ui-switch"><input type="checkbox" role="switch" data-harness-toggle data-enabled="${on ? '1' : '0'}" aria-checked="${on}" aria-label="${escapeHtml(fmt('Use {name} in rotation', { name }))}"${on ? ' checked' : ''}${pending?.busy ? ' disabled aria-busy="true"' : ''}><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>
                 <button type="button" class="settings-disclosure ui-hit-area" data-resources aria-expanded="false" aria-controls="${escapeHtml(resourcePanelId(row))}">More${DISCLOSURE_CARET}</button>
             </div>
             <div class="harness-account-extra">${login}<button type="button" class="btn btn-danger btn-sm" data-harness-remove data-rare>Remove</button></div>
@@ -1195,6 +1201,7 @@ function paintRows(host, control) {
     if (errorBox) {
         const text = state.removeError || state.removeNotice || state.restart?.note?.text || '';
         errorBox.hidden = !text;
+        if (text && text === state.store.resourceAction?.(null).error) errorBox.dataset.i18nAuthored = ''; else delete errorBox.dataset.i18nAuthored;
         writeText(errorBox, text);
         errorBox.dataset.tone = state.removeError ? 'error' : state.removeNotice ? 'warn' : state.restart?.note?.tone || 'warn';
     }
@@ -1284,10 +1291,10 @@ async function toggleAccountEnabled(harness, profileId, enabled) {
         const action = state.store.profileAction(harness, profileId);
         if (!receipt && action.refused) throw new Error(action.error);
         // A lost answer is no refusal: the change may be saved, and the read after it repaints the switch.
-        if (!receipt) state.removeNotice = `${enabled ? 'Enabling' : 'Disabling'} "${name}" is not confirmed`
-            + `${action.error ? `: ${reasonOf(action.error)}` : ''}.`;
+        if (!receipt) state.removeNotice = fmt(enabled ? 'Enabling "{name}" is not confirmed{error}.' : 'Disabling "{name}" is not confirmed{error}.',
+            { name, error: action.error ? `: ${reasonOf(action.error)}` : '' });
     } catch (error) {
-        state.removeError = `Could not ${enabled ? 'enable' : 'disable'} "${name}": ${reasonOf(error)}.`;
+        state.removeError = fmt(enabled ? 'Could not enable "{name}": {error}.' : 'Could not disable "{name}": {error}.', { name, error: reasonOf(error) });
     }
     renderRows();
 }
@@ -1325,8 +1332,8 @@ export async function confirmRemoveAccount(harness, profileId, {
         // Only a refusal proves the account is unchanged: a lost answer may follow a removal, and the read below shows it.
         refused = Boolean(error?.refused);
         if (refused) {
-            state.removeError = `Could not remove "${name}": ${reasonOf(error)}. The account is unchanged.`;
-        } else state.removeNotice = `Removing "${name}" is not confirmed: ${reasonOf(error)}.`;
+            state.removeError = fmt('Could not remove "{name}": {error}. The account is unchanged.', { name, error: reasonOf(error) });
+        } else state.removeNotice = fmt('Removing "{name}" is not confirmed: {error}.', { name, error: reasonOf(error) });
     }
     // The result is said at once. A removal that happened, or may have, is read again without holding
     // the list; a refusal changed nothing to read (as for the Enabled switch).

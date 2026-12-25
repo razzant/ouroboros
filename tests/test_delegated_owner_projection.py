@@ -657,8 +657,8 @@ def test_an_inherited_row_keeps_the_whole_message_it_answers_beside_its_live_quo
     words; the quote's own address (its identity) is the same as without it, and the target grants nothing."""
     from types import SimpleNamespace
 
+    from ouroboros.delegated_owner_projection import _reply_bodies
     from ouroboros.owner_relay import _pristine_form, _quote_body
-    from ouroboros.owner_words import _reply_bodies
 
     target = {"text": "The plan: north first", "source": REPLY_TARGET, "author": "Ouroboros",
               "ref": f"row:1@2026-10-04T04:00:00+00:00#{'c' * 12}"}

@@ -38,7 +38,8 @@ import subprocess
 import tarfile
 import tempfile
 import uuid
-from typing import Any, BinaryIO, Dict, Iterator, List, Optional, Sequence, Tuple
+from functools import cache
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ouroboros.work_domain_commands import local_runner, stdin_source, work_runner
 
@@ -131,25 +132,61 @@ def managed() -> bool:
     return _domain() is not None
 
 
+def _service_entry(path: pathlib.Path) -> tuple[bool, pathlib.Path | None]:
+    """Whether a service prefix can have children, and a link to expand before proceeding."""
+    try:
+        mode = path.lstat().st_mode
+        return (True, path.readlink()) if stat.S_ISLNK(mode) else (stat.S_ISDIR(mode), None)
+    except (FileNotFoundError, NotADirectoryError):
+        return False, None
+    except OSError as exc:
+        raise WorkDomainRefused(f"Cannot examine the service prefix {path}: {exc}") from exc
+
+
+def _work_spelling(domain: Any, lexical: str, service_entry: Callable[[pathlib.Path], tuple[bool, pathlib.Path | None]]
+                   = _service_entry) -> str:
+    if _mapping_of(domain, lexical) is not None:
+        return lexical
+
+    def enter(path: pathlib.Path, parts: tuple[str, ...], links: frozenset[pathlib.Path] = frozenset()
+              ) -> tuple[pathlib.Path, bool]:
+        for index, part in enumerate(parts):
+            path = path.parent if part == ".." else path / part
+            if _mapping_of(domain, str(path)) is not None:
+                return path.joinpath(*parts[index + 1:]), True
+            traversable, link = service_entry(path)
+            if path in links:
+                raise WorkDomainRefused(f"Cannot resolve a service link loop at {path}")
+            if not traversable and ".." not in (tail := parts[index + 1:]):
+                # A missing name and a file both end descent. As in non-strict resolution,
+                # a later '..' in a link target can still return to a mapped ancestor.
+                path = path.joinpath(*tail)
+                return path, _mapping_of(domain, str(path)) is not None
+            if link is not None:
+                # Even a link's target can enter the work: retain all remaining components there.
+                start = pathlib.Path("/") if link.is_absolute() else path.parent
+                path, mapped = enter(start, link.parts[1:] if link.is_absolute() else link.parts, links | {path})
+                if mapped:
+                    return path.joinpath(*parts[index + 1:]), True
+        return path, False
+
+    path, mapped = enter(pathlib.Path("/"), pathlib.Path(lexical).parts[1:])
+    if not mapped:
+        return ""
+    if ".." in path.parts:
+        raise WorkDomainRefused(f"{lexical} enters a mapped folder before a parent traversal")
+    return str(path)
+
+
 def work_spelling(path: Any) -> str:
     """The service's spelling of ``path`` in the work domain, else "" (unmanaged, or the service's own path).
 
     A path inside a mapping by spelling is the work's whatever its resolution says now (an employee may have made
-    one of its folders a link); a service path that resolves into a mapping is the work's too, at that resolution."""
+    one of its folders a link); resolve service-side links only up to the first mapped prefix."""
     domain = _domain()
     if domain is None or path is None or os.fspath(path) == "":
         return ""
-    lexical = _lexical(path)
-    if _mapping_of(domain, lexical) is not None:
-        return lexical
-    # A service path entering a mapping through a link: from the first resolved prefix inside it, the rest of the
-    # spelling is the work's to resolve (a later link of the work's must not lead the service back out).
-    current, parts = "/", [part for part in lexical.split("/") if part]
-    for index, part in enumerate(parts):
-        current = os.path.realpath(posixpath.join(current, part))
-        if _mapping_of(domain, current) is not None:
-            return posixpath.join(current, *parts[index + 1:])
-    return ""
+    return _work_spelling(domain, _lexical(path))
 
 
 def is_work(path: Any) -> bool:
@@ -233,6 +270,22 @@ def project_path(path: pathlib.Path) -> pathlib.Path:
     Use pinned directory reads to inspect the result.
     """
     return _project_mapping(path, _domain())[0]
+
+
+def project_reservation_paths() -> Callable[[pathlib.Path], pathlib.Path]:
+    """Compare registered Project addresses with fresh per-allocation observations of service prefixes."""
+    domain, service_entry = _domain(), cache(_service_entry)
+
+    def reservation(path: pathlib.Path) -> pathlib.Path:
+        if domain is not None and path.is_absolute() and ".." not in path.parts and "\0" not in str(path):
+            try:
+                if spelling := _work_spelling(domain, str(path), service_entry):
+                    return _project_mapping(pathlib.Path(spelling), domain)[0]
+            except WorkDomainRefused:
+                pass  # preserve the literal reservation; no other mapped address was proved
+        return path
+
+    return reservation
 
 
 def exact_mapped_address(path: pathlib.Path) -> str:

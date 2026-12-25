@@ -959,10 +959,6 @@ def _binding_repo_rel(binding: ResolvedResourceBinding) -> str:
     return binding.target_path.relative_to(binding.base_path).as_posix()
 
 
-def _binding_targets_system_repo(ctx: ToolContext, binding: ResolvedResourceBinding) -> bool:
-    return binding.base_path.resolve(strict=False) == _git().system_repo_dir_for(ctx).resolve(strict=False)
-
-
 def network_git_bounded(args: List[str], *, cwd: Any) -> Tuple[int, str, str]:
     """``update_source._git_network_bounded`` (its bounds, environment and timeout reply) for a service repository;
     a work repository's remote, credentials and ssh are the work domain's own, so there it runs as the work domain."""

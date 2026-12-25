@@ -2,7 +2,6 @@
 in-memory chat driver (its route, request, completion, SSE frames and ledger rows)."""
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 
@@ -74,27 +73,23 @@ def _keepalive_wire(monkeypatch, handler):
 
 
 def _socket_wire(monkeypatch, handler):
-    """Whatever client the SDK or httpx builds itself: only the connection layer records."""
+    """Whatever client the SDK or httpx builds itself, the asynchronous one of the lists of models included: only the
+    connection layer records, so none of them reaches the network."""
     import httpx
 
-    async def handle_async(_transport, request):
+    async def answer(_transport, request):
         await request.aread()
         return handler(request)
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda _transport, request: handler(request))
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_async)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
 
 
-def _chat(model, delivery, client=None):
-    import asyncio
-
+def _chat(model, no_proxy=False, client=None):
     from ouroboros.llm import LLMClient
 
     client = client or LLMClient()
-    call = dict(messages=list(_MESSAGES), model=model, max_tokens=16, no_proxy=delivery.startswith("no_proxy"))
-    if delivery.endswith("async"):
-        return client, asyncio.run(client.chat_async(**call))
-    return client, client.chat(**call)
+    return client, client.chat(messages=list(_MESSAGES), model=model, max_tokens=16, no_proxy=no_proxy)
 
 
 def _identity(request):
@@ -164,15 +159,8 @@ class WireResponse:
     def iter_content(self, **kwargs):
         return self.iter_bytes()
 
-    async def aiter_bytes(self):
-        for item in self.iter_bytes():
-            yield item
-
     def close(self):
         self.closed = True
-
-    async def aclose(self):
-        self.close()
 
 
 class Rejected(RuntimeError):
@@ -186,14 +174,10 @@ def rows(root):
     return ledger_rows(root)
 
 
-def run_driver(create, kwargs, route, *, asynchronous=False):
+def run_driver(create, kwargs, route):
     from ouroboros.llm import LLMClient
 
     client = LLMClient()
-    if asynchronous:
-        async def send(**values):
-            return create(**values)
-        return asyncio.run(client._create_chat_completion_with_retries_async(send, kwargs, route))
     return client._create_chat_completion_with_retries(create, kwargs, route)
 
 

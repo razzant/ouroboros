@@ -172,7 +172,6 @@ def test_focus_promotion_uses_ordinary_scope_and_followup_keeps_admitted_folder(
     from ouroboros.tools.control import _build_child_subagent_contract, _start_task
     from ouroboros.tools.followup import _handle_schedule_followup
     from supervisor import queue, workers
-    from tests.test_promote_chat_flow import _confirm_promote
 
     task = _build_task(_admit(installed), _event(), drive_root=installed.data, staged_files=())
     from ouroboros.usage_admission import task_billing_fields
@@ -180,12 +179,11 @@ def test_focus_promotion_uses_ordinary_scope_and_followup_keeps_admitted_folder(
     billing = task_billing_fields(task, task["id"], 0.75, installed.data, pin_initial=True)
     write_task_result(installed.data, task["id"], "running", root_task_id=task["id"], metadata=task["metadata"])
     ctx = _context(installed, task)
-    _confirm_promote(monkeypatch)
     monkeypatch.setattr(workers, "DRIVE_ROOT", installed.data)
     monkeypatch.setattr(workers, "REPO_DIR", installed.repo)
     result = _start_task(ctx, "Finish the report", title="Report finish", workspace_root=str(installed.workspace),
                                    project_name="Selected", destination="place")
-    assert result.startswith("OK: task"), result
+    assert result.startswith("Queued to start: separate task"), result
     event = ctx.pending_events[0]
     enqueued = []
     outcome = workers.promote_chat_to_task(event, SimpleNamespace(
@@ -244,16 +242,14 @@ def test_promotion_with_an_unusable_presence_folder_returns_the_typed_repair_and
 
     from ouroboros.tools.control import _start_task
     from supervisor import workers
-    from tests.test_promote_chat_flow import _confirm_promote
 
     task = _build_task(_admit(installed), _event(), drive_root=installed.data, staged_files=())
     ctx = _context(installed, task)
-    _confirm_promote(monkeypatch)
     monkeypatch.setattr(workers, "DRIVE_ROOT", installed.data)
     monkeypatch.setattr(workers, "REPO_DIR", installed.repo)
     result = _start_task(ctx, "Finish the report", title="Report finish", workspace_root=str(installed.workspace),
                          destination="place")
-    assert result.startswith("OK: task"), result
+    assert result.startswith("Queued to start: separate task"), result
     event = ctx.pending_events[0]
     shutil.rmtree(installed.workspace)  # the admitted folder disappears before admission
 

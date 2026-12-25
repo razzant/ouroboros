@@ -46,6 +46,7 @@ from ouroboros.dialogue_provenance import (dialogue_speaker, is_presence_task, o
                                            reaction_note, render_memory_row, render_row_text, row_author,
                                            wordless_reaction)
 from ouroboros.host_notice import coalesce_wake_host_events, standalone_host_row
+from ouroboros.project_naming import work_shown_name
 
 log = logging.getLogger(__name__)
 
@@ -57,8 +58,8 @@ PLACEHOLDERS = ("reason", "last_wake_ago", "events", "level", "level_line", "wit
                 "running", "max_tasks", "interval", "spend_by_cause", "counted_roots", "places", "previous_wake", "cache_writes")
 LEVEL_LINES = {
     "observe": "On its own it studies, keeps its memory and tells you; it changes nothing outside.",
-    "act": "Also acts on its own: starts work, runs commands, speaks and acts in places. It does not change itself.",
-    "full": "Also its own code, its settings and connecting new places.",
+    "act": "Also acts on its own: starts work, runs commands, speaks and acts in places. Its tools do not change its own code or settings; a command it runs still can.",
+    "full": "Also its own code, its settings and connecting new places, as far as the Access setting allows.",
 }
 _FALLBACK_TEMPLATE = "[Wake-up · {reason}] No request started this turn: it is yours. Previous wake: {previous_wake}. Wake context (last wake {last_wake_ago}): {events}"
 
@@ -156,17 +157,45 @@ def _shown_reader(row: Dict[str, Any]) -> str:
         return ""
 
 
+def _wake_cost(row: Dict[str, Any]) -> str:
+    """What a wake cost, in its card's words with its subagents in it, and the model its last answer came from: one of
+    what the choice of the next interval weighs (#1603). A wake may call others too, so the sum is never said to be that
+    model's. '' for a record that says nothing of money."""
+    from ouroboros.cost_projection import COST_ALIAS_PAIRS, COST_SCOPE_ROOT_TREE, cost_display, cost_projection
+
+    if not any(key in row for key in ("cost_accounting_status", *COST_ALIAS_PAIRS[0])):
+        return ""
+    # The whole wake as its record's own reading of the tree has it (``with_task_cost_presentation``), else an older
+    # record's sum: said by the one formatter either way, so what is open or unpriced in it stays said.
+    known, carrier, final = cost_projection(row), row.get("cost_presentation"), bool(row.get("cost_final"))
+    if isinstance(carrier, dict) and carrier.get("scope") == COST_SCOPE_ROOT_TREE:
+        tree = carrier.get("tracked_amount")
+    else:
+        tree, final = known.get("accounted_upper_bound_usd_with_children"), final and not row.get("cost_with_children_partial")
+    said, helped = row, False
+    if row.get("cost_accounting_status") != "unavailable" and isinstance(tree, (int, float)):
+        said = {**row, **dict.fromkeys(COST_ALIAS_PAIRS[0], tree), "cost_final": final}
+        helped = tree > (known["accounted_upper_bound_usd"] or 0)
+    execution = row.get("model_execution") if isinstance(row.get("model_execution"), dict) else {}
+    model, route = execution.get("used_model"), "this computer" if execution.get("used_local") else execution.get("provider")
+    return ("; cost " + cost_display(said)
+            + (", its subagents included" if helped else "") + (f"; last answered by {model} ({route or 'route not recorded'})" if model else ""))
+
+
 def _wake_record(row: Dict[str, Any], task_id: str, now: float) -> str:
-    from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, outcome_phase
+    from ouroboros.outcome_ending import stopped_by, told_outcome
+    from ouroboros.project_dialogue import _completion_verdict
     from ouroboros.terminal_time import terminal_time_fact
 
     stamp = _parse_iso(terminal_time_fact(row).get("occurred_at"))
     ago = ago_text(now - stamp) if stamp is not None else "at an unknown time"
     line = f"«{row['wake_summary']}»" if row.get("wake_summary") else "no line"
-    outcome = "Interrupted" if row.get("status") == "interrupted" else OUTCOME_PHASE_HEADLINE[outcome_phase(row, {})]
+    outcome = told_outcome(row)
+    verdict = _completion_verdict(row, {}, include_review_details=False).rstrip(".")
+    cause = f"; cause: {verdict or 'not recorded'}" if stopped_by(row) else ""
     ending = wake_authorship(row)
     shown = "" if ending == "authored" else _shown_reader(row)
-    return (f"{task_id}, {outcome} {ago}; its line: {line}; {_ENDING_WORDS[ending]}: «{row.get('result') or ''}»"
+    return (f"{task_id}, {outcome} {ago}{cause}{_wake_cost(row)}; its line: {line}; {_ENDING_WORDS[ending]}: «{row.get('result') or ''}»"
             + (f"; retained observation: {shown}" if shown else ""))
 
 
@@ -451,7 +480,7 @@ def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any
     status = str(row.get("status") or result.get("status") or "settled")
     cost = result.get("accounted_upper_bound_usd", result.get("cost_usd"))
     cost_text = f", ${float(cost):.2f}" if isinstance(cost, (int, float)) else ""
-    title = _clip_preview(result.get("description") or result.get("text") or row.get("text"), 100)
+    title = _clip_preview(work_shown_name(result) or result.get("description") or result.get("text") or row.get("text"), 100)
     project = str(row.get("project_id") or result.get("project_id") or "")
     where = f" in project {projects.get(project, project)}" if project else ""
     summary = f": {result['wake_summary']}" if result.get("wake_summary") else ""
@@ -477,10 +506,11 @@ def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any
     noun = f"child task {task_id} of {parent}" if role == "subagent" and parent else f"task {task_id}"
     outcome, cause = str(row.get("outcome") or status), ""
     if result:  # the card's word and recorded cause (an explicit stop's own reason too), never a bare lifecycle
-        from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, _completion_verdict, outcome_phase
+        from ouroboros.outcome_ending import told_outcome
+        from ouroboros.project_dialogue import _completion_verdict
 
         settled = {**result, "root_phase_checkpoint": {}}  # an open post-task synthesis is not how the work ended
-        outcome = "Interrupted" if result.get("status") == "interrupted" else OUTCOME_PHASE_HEADLINE[outcome_phase(settled, {})]
+        outcome = told_outcome(settled)
         cause = _completion_verdict(settled, {}, include_review_details=False)
     return (f"- {noun} {outcome}{cost_text}{where}, {when}: {title}".rstrip(": ") + summary
             + (f" ({cause})" if cause else "") + opened)

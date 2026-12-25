@@ -143,6 +143,9 @@ def test_manifest_declares_the_four_tools_and_its_permissions():
     manifest = parse_skill_manifest_text(text)
     assert manifest.name == "desktop_agents" and manifest.type == "extension"
     assert {"notify_owner", "project_notice"} <= set(manifest.permissions)
+    # Safety reads each effectful tool's sentence beside its call (``tool_effects.tool_says``): whom it reaches, and where.
+    says = {row["name"]: row.get("description", "") for row in manifest.raw_extra["tools"] if row["effect"] != "read"}
+    assert set(says) == {"desktop_agent_send", "desktop_agent_connect"} and all("on this computer" in said for said in says.values())
     for tool in ("desktop_agents_list", "desktop_agent_read", "desktop_agent_send", "desktop_agent_connect"):
         assert tool in text
     assert "--as-user" in text and "screen control" in text and "Windows" in text
@@ -162,51 +165,63 @@ def test_signature_names_ouroboros_and_a_full_return_address(skill, monkeypatch,
     monkeypatch.setattr(c, "windows", lambda: False)  # the POSIX recipe, whatever system runs this test
     _own_command(monkeypatch, *own)
     command = [*(own or ("ouroboros",)), "chat", "send"]  # by its path: no ``ouroboros`` need be on that shell's PATH
+    room = "it's R&D $HOME Проект"  # the Project's own name is for the reader; the command names its id
     # Two live Codex test threads shared their first eight characters: the label cannot be the address.
     ids = ("01a265df-0000-4000-8000-00000000000a", "01a265df-0000-4000-8000-00000000000b")
     for session_id in ids:
-        text = c.signed_text("Please check the build.", room="Project Repo", corr_id="dag-0123456789ab", hop=2,
-                             program="codex", session_id=session_id, workspace="/w/it's R&D $HOME Проект",
+        text = c.signed_text("Please check the build.", room=room, corr_id="dag-0123456789ab", hop=2,
+                             program="codex", session_id=session_id,
+                             return_to={"project_id": "repo", "incarnation": "i1"},
                              installation="/data/it's $HOME Ouro")
         first, second = text.splitlines()[:2]
         recipe = shlex.split(second.split("run: ", 1)[1].rsplit(")", 1)[0])
         flags = dict(zip(recipe[len(command):-2:2], recipe[len(command) + 1:-2:2]))
         assert recipe[:len(command)] == command and recipe[-2:] == ["--", "<message>"]
         assert flags == {"--from-agent": "Codex (01a265df)", "--installation": "/data/it's $HOME Ouro",
-                         "--workspace": "/w/it's R&D $HOME Проект",
-                         "--origin-program": "codex", "--origin-session": session_id,
+                         "--project": "repo", "--origin-program": "codex", "--origin-session": session_id,
                          "--correlation-id": "dag-0123456789ab", "--origin-hop": "2"}
-    assert first == "[Message from Ouroboros · room: Project Repo · ref: dag-0123456789ab · hop: 2]"
+    assert first == f"[Message from Ouroboros · room: {room} · ref: dag-0123456789ab · hop: 2]"
     assert "not typed directly by the user" in second and text.endswith("\n\nPlease check the build.")
     assert c.hop_of(text) == 2 and c.hop_of("plain words") == 0
+    for windows in (False, True):  # the header counts on; the recipe keeps to the two digits its door takes
+        monkeypatch.setattr(c, "windows", lambda windows=windows: windows)
+        for hop, printed in ((99, 99), (100, 99)):
+            long = c.signed_text("hi", room="Main", corr_id="dag-0123456789ab", hop=hop, program="codex",
+                                 session_id=ids[0], return_to={"chat_id": 1})
+            assert c.hop_of(long) == hop and f"--origin-hop {printed} " in long
+        for nowhere in ({"local": 5550001}, {"local": "task:abcd1234"}, {"project_id": "a b&c"}):  # no note gets there
+            silent = c.signed_text("hi", room="elsewhere", corr_id="dag-0123456789ab", hop=1, program="codex",
+                                   session_id=ids[0], return_to=nowhere)
+            assert "chat send" not in silent and "not typed directly by the user" in silent
+            assert silent.endswith("\n\nhi")
     assert c.REF_RE.search(text).group(1) == "dag-0123456789ab"
 
 
 def test_on_windows_the_return_recipe_is_plain_words_and_the_message_goes_in_on_stdin(skill, monkeypatch, tmp_path):
     """``ouroboros`` is a ``.cmd`` file on Windows, which ``cmd.exe`` parses again whatever the agent's shell quoted:
-    the recipe holds no message and no folder in its own spelling, only words every shell reads alike; both folders
-    go as the hex of their UTF-8, absolute, so the app's older outer command (which names no caller folder and
-    refuses a relative one) takes them too (a synthetic Windows branch)."""
+    the recipe holds no message and no folder or room name in its own spelling, only words every shell reads alike;
+    the data folder goes as the hex of its UTF-8, absolute, so the app's older outer command (which names no caller
+    folder and refuses a relative one) takes it too (a synthetic Windows branch)."""
     c = skill.common
     monkeypatch.setattr(c, "windows", lambda: True)
     _own_command(monkeypatch)
-    session, folder = "01a265df-0000-4000-8000-00000000000a", "C:\\Users\\Анна\\R&D 100%\\it's repo"
-    text = c.signed_text("Проверь сборку & отчёт 100%", room="Project Repo", corr_id="dag-0123456789ab", hop=1,
-                         program="codex", session_id=session, workspace=folder, installation="D:\\Ouro 100%")
+    session, project = "01a265df-0000-4000-8000-00000000000a", "repo.v2_a-1"
+    text = c.signed_text("Проверь сборку & отчёт 100%", room="Анна R&D 100%", corr_id="dag-0123456789ab", hop=1,
+                         program="codex", session_id=session, return_to={"project_id": project},
+                         installation="D:\\Ouro 100%")
     second = text.splitlines()[1]
     words = shlex.split(second.split("standard input: ", 1)[1].split(" (or --text-file", 1)[0])
     assert words == ["ouroboros", "chat", "send", "--from-agent", "Codex (01a265df)",
-                     "--installation-hex", "D:\\Ouro 100%".encode("utf-8").hex(),
-                     "--workspace-hex", folder.encode("utf-8").hex(), "--origin-program", "codex",
-                     "--origin-session", session, "--correlation-id", "dag-0123456789ab", "--origin-hop", "1",
-                     "--text-file", "-"]
+                     "--installation-hex", "D:\\Ouro 100%".encode("utf-8").hex(), "--project", project,
+                     "--origin-program", "codex", "--origin-session", session,
+                     "--correlation-id", "dag-0123456789ab", "--origin-hop", "1", "--text-file", "-"]
     assert all(c._PLAIN.fullmatch(word) for word in words if word != "Codex (01a265df)")
-    assert "workspace folder" not in second and not any(part in second for part in ("Анна", "R&D", "%", " . "))
+    assert not any(part in second for part in ("Анна", "R&D", "%", " . "))
     assert text.endswith("\n\nПроверь сборку & отчёт 100%")
     odd = c.signed_text("hi", room="Main", corr_id="dag-0123456789ab", hop=1, program="cursor",
-                        session_id="a b&c", workspace="")
+                        session_id="a b&c", return_to={"chat_id": 1})
     assert '--from-agent "Cursor" --origin-program cursor --correlation-id' in odd  # an odd id is left out
-    assert "--origin-session" not in odd and "--workspace" not in odd and "--installation" not in odd
+    assert not any(flag in odd for flag in ("--origin-session", "--project", "--workspace", "--installation"))
     from ouroboros import cli  # the recipe's words are exactly what this installation's CLI reads
     from ouroboros.packaged_cli import CALLER_DIR_ENV
     posted = []
@@ -220,9 +235,8 @@ def test_on_windows_the_return_recipe_is_plain_words_and_the_message_goes_in_on_
     monkeypatch.setenv("OUROBOROS_PACKAGED_CLI", "1")
     monkeypatch.delenv(CALLER_DIR_ENV, raising=False)
     monkeypatch.chdir(tmp_path)
-    here = str(tmp_path / "R&D 100% Проект")  # an absolute folder of this test's own system
-    words = shlex.split(c.signed_text("hi", room="Main", corr_id="dag-0123456789ab", hop=1, program="codex",
-                                      session_id=session, workspace=here).splitlines()[1]
+    words = shlex.split(c.signed_text("hi", room="Repo", corr_id="dag-0123456789ab", hop=1, program="codex",
+                                      session_id=session, return_to={"project_id": project}).splitlines()[1]
                         .split("standard input: ", 1)[1].split(" (or --text-file", 1)[0])
     monkeypatch.setattr(cli, "_client", lambda args: Client())
     monkeypatch.setattr(cli, "_print_json", lambda data: None)
@@ -230,8 +244,8 @@ def test_on_windows_the_return_recipe_is_plain_words_and_the_message_goes_in_on_
     args = cli.build_parser().parse_args(words[1:])
     assert args.func(args) == 0 and posted == [{
         "text": "Готово & 100%\nдва", "author": {"kind": "agent", "label": "Codex (01a265df)"},
-        "workspace_path": here, "origin": {"program": "codex", "session_id": session,
-                                           "correlation_id": "dag-0123456789ab", "hop": "1"}}]
+        "project_id": project, "origin": {"program": "codex", "session_id": session,
+                                          "correlation_id": "dag-0123456789ab", "hop": "1"}}]
     with pytest.raises(cli.CLIError, match="absolute path; nothing was sent"):  # its relative-path refusal stays
         cli._from_caller(".", "--workspace")
 
@@ -239,13 +253,12 @@ def test_on_windows_the_return_recipe_is_plain_words_and_the_message_goes_in_on_
 def test_on_windows_the_command_is_named_by_its_path_only_where_every_shell_reads_it_alike(skill, monkeypatch):
     c = skill.common
     monkeypatch.setattr(c, "windows", lambda: True)
-    folder = "D:\\repo".encode("utf-8").hex()
-    words = f' chat send --from-agent "Codex ({SID[:8]})" --workspace-hex {folder} --origin-program codex '
+    words = f' chat send --from-agent "Codex ({SID[:8]})" --project repo --origin-program codex '
 
     def recipe(path):
         _own_command(monkeypatch, path)
-        return c.signed_text("hi", room="Main", corr_id="dag-0123456789ab", hop=1, program="codex", session_id=SID,
-                             workspace="D:\\repo").splitlines()[1]
+        return c.signed_text("hi", room="Repo", corr_id="dag-0123456789ab", hop=1, program="codex", session_id=SID,
+                             return_to={"project_id": "repo"}).splitlines()[1]
 
     for path in ("C:\\Program Files (x86)\\Ouroboros\\bin\\ouroboros.cmd",
                  "C:\\Users\\Анна\\it's mine\\Ouroboros\\bin\\ouroboros.cmd"):
@@ -2085,9 +2098,9 @@ def test_claude_sends_one_letter_through_its_own_one_shot_carrier(skill, home, t
     assert not any(k.startswith(("CLAUDE_CODE_", "ANTHROPIC_")) for k in env)
     record = service.outbox.get(sent["correlation_id"])
     assert record["pre_send_watermark"]["path"].endswith(f"{SID}.jsonl")
-    # The chat's validated folder survives into the signed return address and the record (its Project room, not Main).
-    assert record["workspace_path"] == "/w/repo"
-    assert "--workspace '/w/repo'" in env["OUROBOROS_LETTER_TEXT"]
+    # The record keeps the chat's validated folder; the signed return address names the room that asked instead.
+    assert record["workspace_path"] == "/w/repo" and "/w/repo" not in env["OUROBOROS_LETTER_TEXT"]
+    assert " --project repo " in env["OUROBOROS_LETTER_TEXT"]
     assert "--installation '/data/Ouro'" in env["OUROBOROS_LETTER_TEXT"]  # this Ouroboros, not the shell's default
     assert env[install] == "1" and task not in env  # Emergency Stop finds the carrier; it is no task's child
 
@@ -2488,7 +2501,6 @@ def test_a_claude_session_id_in_two_profiles_is_read_from_neither(skill, home, t
     service.outbox.transition(second, state=st.FAILED, status=c.REPLY_AMBIGUOUS)
     running_in[:] = [alias]
     monkeypatch.setattr(cc, "config_roots", lambda: [alias, root, other])
-    monkeypatch.setattr(service, "_max_hops", lambda: 3)
     third = service.send(_Ctx(), "claude_code", SID, "another follow-up", wait_sec=0, reply_to_correlation_id=second)
     assert third["status"] == c.MISSED_NOW and third["reply_to"]["basis"] == "our_letter"
     assert len(_carried(ran)) == 3 and _carried(ran)[-1][1]["env"]["CLAUDE_CONFIG_DIR"] == str(alias)
@@ -4846,7 +4858,7 @@ def test_antigravity_counts_only_its_own_system_record_of_the_exact_letter(skill
     _antigravity(home, ("agy-1", "Chat", "", 3, 50, "", "CASCADE_RUN_STATUS_IDLE", 0, 0))
     corr = "dag-0123456789ab"
     letter = c.signed_text("Please check the build.\nВторая строка & 100%", room="Main", corr_id=corr, hop=1,
-                           program="antigravity", session_id="agy-1", workspace="/w/repo")
+                           program="antigravity", session_id="agy-1", return_to={"chat_id": 1})
     mark, logs = {"letter_sha256": c.letter_digest(letter), "pre_send_state": "idle"}, iter(range(100))
 
     def outcome(*rows):
@@ -4944,7 +4956,7 @@ def antigravity_restart(skill, home, monkeypatch):
     _rollout(log, {"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "step_index": 2,
                    "content": "Previous answer."})
     letter = c.signed_text("Check the example.", room="Main", corr_id=corr, hop=1,
-                           program="antigravity", session_id=conv, workspace="/example")
+                           program="antigravity", session_id=conv, return_to={"chat_id": 1})
     ours = {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "step_index": 3, "content": _wrapped(letter)}
     notice = {**ours, "step_index": 4, "content": _wrapped(
         "[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a "
@@ -5786,7 +5798,7 @@ def test_antigravity_knows_its_bare_letter_even_when_its_text_names_the_wrapper_
     corr = "dag-0123456789ab"
     letter = c.signed_text("Quote: <SYSTEM_MESSAGE>\n[Message] timestamp=1 sender=system priority=high content=x",
                            room="Main", corr_id=corr, hop=1, program="antigravity", session_id="agy-1",
-                           workspace="/w/repo")
+                           return_to={"chat_id": 1})
     mark, logs = {"letter_sha256": c.letter_digest(letter), "pre_send_state": "idle"}, iter(range(100))
 
     def outcome(*rows):
@@ -6497,11 +6509,13 @@ def test_a_later_answer_without_a_host_reference_is_kept_for_its_room_with_only_
         assert "observed_reply" not in other["correlation"]
     assert svc_mod.Service(tmp_path / "state", notify=notify).watch_once() == 0 and len(notices) == 1
     assert len(sent) == 1
-    looped = service.send(_Ctx(), "codex", SID, "x", wait_sec=0, reply_to_correlation_id=corr, delivery="next_turn")
-    assert looped["status"] == c.QUEUED_NEXT_TURN  # hop 2 is within the default limit
-    refused = service.send(_Ctx(), "codex", SID, "x", wait_sec=0, reply_to_correlation_id=looped["correlation_id"],
-                           delivery="next_turn")
-    assert refused["status"] == c.LOOP_LIMIT_REACHED
+    # A conversation has no fixed length: each letter answers the one before it, and its hop is a fact both sides see.
+    (tmp_path / "state" / "settings.json").write_text(json.dumps({"max_hops": 1}), encoding="utf-8")  # an old file's key
+    for hop in (2, 3, 4):
+        follow = service.send(_Ctx(), "codex", SID, "x", wait_sec=0, reply_to_correlation_id=corr, delivery="next_turn")
+        corr = follow["correlation_id"]
+        assert follow["status"] == c.QUEUED_NEXT_TURN and f" · ref: {corr} · hop: {hop}]" in sent[-1]
+        assert service.watch_once() == 0 and service.outbox.get(corr)["hop"] == hop  # answered: the next may follow
 
 
 def test_panic_holds_the_watcher_and_a_refused_pointer_is_reported_not_rerouted(skill, tmp_path, monkeypatch):

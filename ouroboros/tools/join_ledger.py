@@ -803,8 +803,7 @@ def _cancel_task(ctx: ToolContext, task_id: str, reason: str = "", stop_action_i
     # live RUNNING row means a worker still spending — the mint must not
     # no-op as ``already_settled`` over it. Worker-side, the queue snapshot is
     # the ownership projection (the live maps belong to the supervisor).
-    live_ownership = False
-    live_helpers = False
+    live_ownership, live_helpers, retry_hint = False, False, tid
     try:
         from ouroboros.cancel_intents import _validated_single_cancel_target, settled_status
         from ouroboros.task_status import task_has_live_queue_ownership, task_subtree_has_live_queue_rows
@@ -829,7 +828,7 @@ def _cancel_task(ctx: ToolContext, task_id: str, reason: str = "", stop_action_i
         live_ownership = True
         log.debug("cancel_task live-ownership read failed for %s", tid, exc_info=True)
     try:
-        from ouroboros.cancel_intents import CancelIntentProjectionCorrupt, request_cancel
+        from ouroboros.cancel_intents import SCOPE_CASCADE, CancelIntentProjectionCorrupt, request_cancel
         from supervisor.cancel_publication import agent_cancel_origin
         observation = observe_cancellation_target(status_drive_root, tid, include_execution=True,
             request_origin=agent_cancel_origin(status_drive_root, str(getattr(ctx, "task_id", "") or ""), reason_text))
@@ -839,6 +838,9 @@ def _cancel_task(ctx: ToolContext, task_id: str, reason: str = "", stop_action_i
             reason=reason_text,
             source="agent_tool",
             requested_by=str(getattr(ctx, "task_id", "") or "") if own else "",
+            # The helpers and runs below it too, as the owner's Stop: nobody else would read them. A retry under an id
+            # of its own, which only older releases made, keeps its single Stop on the attempt that runs.
+            scope=SCOPE_CASCADE if retry_hint == tid else "",
             allow_settled_target=live_ownership,
             observation=observation,
             stop_action_id=stop_action_id,
@@ -878,21 +880,9 @@ def _cancel_task(ctx: ToolContext, task_id: str, reason: str = "", stop_action_i
             f"Nothing to cancel: {tid} had already finished ({intent.get('status')}). "
             "Its result is preserved — use discard_child_result if you want to drop it." + observed_note
         )
-    helpers_note = ""
-    if live_helpers and str(intent.get("task_id") or tid) == tid:
-        # The tool's request names no scope, so an exact retry replays it whatever the
-        # helpers did since; the host records the shape it runs, as a cascade records
-        # its own (widen-only), and custody's cascade stops the live members.
-        from ouroboros.cancel_intents import SCOPE_CASCADE, mark_intent_scope
-
-        try:
-            widened = mark_intent_scope(status_drive_root, tid, SCOPE_CASCADE) or intent.get("scope") == SCOPE_CASCADE
-        except Exception:
-            widened = False
-            log.warning("cancel_task could not extend %s to its live helpers", tid, exc_info=True)
-        helpers_note = (" It had already finished: its result stays and its still-running helpers and external runs"
-                        " stop with it." if widened else " Its still-running helpers and external runs could not be"
-                        " added to this Stop; they may keep running.")
+    helpers_note = (" It had already finished: its result stays and its still-running helpers and external runs stop with it."
+                    if live_helpers else "" if retry_hint != tid
+                    else " Whatever helpers and external runs it started stop with it.")
     if own:
         _record_child_decision_beacon(
             ctx, tid,
@@ -947,18 +937,16 @@ def get_tools() -> list[ToolEntry]:
             "name": "cancel_task",
             "description": "Request cancellation of a running/scheduled task by ID (durable intent; "
                            "the supervisor confirms teardown and settles the outcome — the child shows "
-                           "cancel_state=pending until then). A child that already finished keeps its "
-                           "completed result: cancel means 'stop spending', not 'discard the result' "
-                           "(use discard_child_result for that). Delegated children may target only "
-                           "their own children. Give a short reason — it is recorded on the shared "
-                           "task-tree ledger, so a stopped child is an auditable decision, not a "
-                           "silent disappearance. An exact close_expired offer closes only that saved park of your own "
+                           "cancel_state=pending until then). A finished child keeps its result: cancel means "
+                           "'stop spending', not 'discard the result' (use discard_child_result for that). "
+                           "Helpers and external runs it started stop with it. Delegated children may target only "
+                           "their own children. Give a short reason. An exact close_expired offer closes only that saved park of my own "
                            "direct child; it never becomes an ordinary Stop if the offer changed.",
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string"},
-                "reason": {"type": "string", "default": "", "description": "Why you are stopping it (recorded for the tree + review)."},
+                "reason": {"type": "string", "default": "", "description": "Why I stop it (recorded for the tree + review)."},
                 "stop_action_id": {"type": "string", "maxLength": 200, "description": "Stable ID for this Stop action: reuse after an uncertain response; use a new ID for a later intended Stop. Omission preserves legacy behavior without exact-retry deduplication."},
-                "close_expired": {"type": "string", "description": "Exact offer from the host's deadline reminder. Do not omit it to retry a refused Close."},
+                "close_expired": {"type": "string", "description": "Exact offer from the host's deadline reminder. Omitted, the call asks for an ordinary Stop."},
             }, "required": ["task_id"]},
         }, _cancel_task),
         ToolEntry("peek_task", {

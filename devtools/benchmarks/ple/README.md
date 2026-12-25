@@ -31,6 +31,8 @@ Specialized calls such as the Safety Supervisor retain their own effort policy.
 The launcher puts `127.0.0.1` and `localhost` in `NO_PROXY` for its isolated
 server and relay. Compatible model sends and their recovery probes use the
 same route: loopback stays direct, and remote calls honor the configured proxy.
+Only a recovery question to a plain-http address goes past the proxy, which could
+answer it for the server; a closed network leaves it unanswered.
 The kit's container and egress policy enforce the competition boundary.
 
 The work's tools are a positive set, `policy.WORK_TOOLS`: finishing, context
@@ -41,7 +43,8 @@ registered built-in, so no local file, data, memory, shell, web, messaging or
 review-request tool can read the trial's serving settings. Helpers scheduled by
 the task inherit that contract, and the bundled skills that register tools are
 turned off before admission. Safety and required result review are host organs
-of the runtime and still run.
+of the runtime and still run; the reviewer is a packet seat, so it opens no file
+there either.
 
 The root's admission sets `review_answer`, so the required result review has the
 final answer to review on every trial. That review reads the task's recorded

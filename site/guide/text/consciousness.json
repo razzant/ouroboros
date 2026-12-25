@@ -1,0 +1,164 @@
+{
+  "id": "consciousness",
+  "name": ["Consciousness: работа без запроса", "Consciousness: acting on its own"],
+  "sub": [
+    "Фоновая работа, в которой Ouroboros сам просыпается и отвечает в подключённых местах.",
+    "Background work where Ouroboros wakes on its own and replies in places."
+  ],
+  "min": 4,
+  "what": [
+    "`Consciousness` (фоновая работа) — это режим, в котором Ouroboros сам просыпается, проверяет память и места (`Place`) и решает, что сделать. В отличие от расписания, Ouroboros сам выбирает дело: например, обновляет заметки или отвечает в чате.",
+    "`Consciousness` is background work between your messages: Ouroboros wakes on its own, checks memory and places (`Place`), and decides what needs attention. Unlike a fixed schedule, it picks the action itself, such as updating notes or replying in a chat."
+  ],
+  "need": [
+    [
+      "Рабочая модель и доступный [[costs|лимит расходов]].",
+      "A working model and available [[costs|spending limit]]."
+    ],
+    [
+      "Для ответов в чатах подключите их в [[circles|«Кругах и местах»]] как `Active`.",
+      "To reply in chats, set them to `Active` in [[circles|Circles and places]]."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно, чтобы Ouroboros сам возвращался к задачам и обновлял память между беседами.",
+      "You want Ouroboros to follow up on tasks and update memory between chats."
+    ],
+    [
+      "Ouroboros должен читать сообщения и отвечать в подключённых местах, например в Telegram или Slack.",
+      "Ouroboros needs to monitor and reply in places like Telegram or Slack."
+    ],
+    [
+      "Нужно остановить фоновую работу и оставить только ответы на ваши сообщения.",
+      "You want to pause background wakes and keep only replies to your messages."
+    ]
+  ],
+  "table": {
+    "title": ["Степени самостоятельности в Consciousness", "Autonomy levels in Consciousness"],
+    "head": [
+      ["", ""],
+      ["`Advises`", "`Advises`"],
+      ["`Acts`", "`Acts`"],
+      ["`Changes itself`", "`Changes itself`"]
+    ],
+    "rows": [
+      [
+        ["Изучает и ведёт память", "Studies and updates memory"],
+        ["Да", "Yes"],
+        ["Да", "Yes"],
+        ["Да", "Yes"]
+      ],
+      [
+        ["Запускает задачи и команды", "Starts tasks and commands"],
+        ["Нет", "No"],
+        ["Да", "Yes"],
+        ["Да", "Yes"]
+      ],
+      [
+        ["Отвечает в местах", "Speaks in places"],
+        ["Нет (только читает)", "No (reads only)"],
+        ["Да", "Yes"],
+        ["Да", "Yes"]
+      ],
+      [
+        ["Меняет свой код и настройки", "Edits its code and settings"],
+        ["Нет", "No"],
+        ["Нет", "No"],
+        ["Да", "Yes"]
+      ],
+      [
+        ["По умолчанию", "Default"],
+        ["Нет", "No"],
+        ["Да", "Yes"],
+        ["Нет", "No"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Откройте `Dashboard` → `Consciousness`", "Open `Dashboard` → `Consciousness`"],
+      "p": [
+        "Откройте `Dashboard` → `Consciousness`: там видны состояние режима, время следующего пробуждения и расходы за последние 24 часа. Значок `Consciousness` над чатом открывает краткую панель.",
+        "Open `Dashboard` → `Consciousness` to see the current state, next wake time and 24-hour spend. The `Consciousness` button above the chat opens a short panel."
+      ]
+    },
+    {
+      "t": ["Выберите степень самостоятельности и интервал пробуждений", "Choose autonomy and wake interval"],
+      "p": [
+        "В блоке `On its own` выберите степень самостоятельности по таблице выше. `Wakes every` задаёт паузу между пробуждениями, а `Own tasks at once` — сколько своих задач Ouroboros может вести одновременно.",
+        "In `On its own`, choose the autonomy level from the table above. `Wakes every` sets the pause between wake-ups, and `Own tasks at once` sets how many tasks of its own Ouroboros may run at the same time."
+      ]
+    },
+    {
+      "t": ["Укажите лимит расходов за 24 часа", "Set the 24-hour spending limit"],
+      "p": [
+        "Нажмите `Consciousness per 24 hours`, чтобы задать потолок расходов по API-ключам за последние 24 часа в `Costs`. На самой странице `Consciousness` в блоке `Around it` можно выбрать модель и проверки.",
+        "Click `Consciousness per 24 hours` to set the rolling 24-hour API key ceiling in `Costs`. Back on `Consciousness`, `Around it` lets you pick a model and safety checks."
+      ]
+    },
+    {
+      "t": ["Прочитайте журнал пробуждений", "Read what it did"],
+      "p": [
+        "Пролистайте страницу вниз. В `Its own wakes` собраны самостоятельные пробуждения, в `Wakes in places` — ответы в подключённых местах. Подробности записи открывает `Details`.",
+        "Scroll the page down. `Its own wakes` lists the times it woke by itself, and `Wakes in places` lists its replies in connected places. `Details` opens an entry."
+      ]
+    },
+    {
+      "t": ["Выключите фоновую работу", "Switch Consciousness off"],
+      "p": [
+        "Нажмите `Turn off` на странице `Consciousness` или в панели над чатом. Если подключены места, появится список чатов, где ответы остановятся, но писать вы сможете как обычно.",
+        "Click `Turn off` on `Consciousness` or in the top panel. If places are connected, a list of chats that will stop replying appears, while your own chat messages continue as usual."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "По умолчанию в `Consciousness` включена степень самостоятельности `Acts`, между пробуждениями проходит не меньше 15 минут, лимит $15 за последние 24 часа и до 2 своих задач сразу.",
+      "By default, `Consciousness` starts on `Acts`, waits at least 15 minutes between wakes, spends up to $15 per 24 hours and runs up to 2 tasks of its own at once."
+    ],
+    [
+      "Степень самостоятельности работает внутри [[access|уровня доступа]] (`Light`, `Advanced`, `Pro`, `Cyber Pro`). Например, при `Light` даже `Changes itself` не сможет менять код Ouroboros.",
+      "Autonomy works within your [[access|access level]] (`Light`, `Advanced`, `Pro`, `Cyber Pro`). For example, under `Light` even `Changes itself` cannot edit Ouroboros’s code."
+    ],
+    [
+      "Лимит `Consciousness per 24 hours` — это потолок расходов по API-ключам (платному доступу к моделям напрямую) за последние 24 часа, а не списание средств. Подписки в него не входят.",
+      "`Consciousness per 24 hours` is a rolling 24-hour ceiling for direct API key calls, not a charge. Subscriptions do not count toward this limit."
+    ],
+    [
+      "После выключения фоновой работы Ouroboros отвечает на ваши сообщения и выполняет ваши задачи как обычно. На странице это состояние называется `Only when you write to it`.",
+      "With Consciousness off, Ouroboros still answers your messages and runs your tasks as usual. The page calls this state `Only when you write to it`."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Фоновая работа остановилась из-за лимита", "Background work stopped at the 24-hour limit"],
+      "a": [
+        "Расходы по API-ключам за последние 24 часа достигли потолка. Дождитесь времени сброса, указанного на странице, или нажмите `Consciousness per 24 hours` и увеличьте лимит.",
+        "Rolling 24-hour API key spend reached the ceiling. Wait until the reset time shown on the page, or click `Consciousness per 24 hours` to raise the limit."
+      ]
+    },
+    {
+      "q": ["Фоновая работа молчит после кнопки `Panic`", "Consciousness stays quiet after pressing `Panic`"],
+      "a": [
+        "`Panic` выключает фоновую работу. Включите её снова: `Dashboard` → `Consciousness` → `Turn on`. Если она не запускается, нажмите `Restart`.",
+        "`Panic` turns background work off. Turn it on again: `Dashboard` → `Consciousness` → `Turn on`. If it does not start, click `Restart`."
+      ]
+    },
+    {
+      "q": [
+        "При выключении не появилось окно со списком чатов",
+        "No confirmation dialog appeared when turning off"
+      ],
+      "a": [
+        "Список чатов появляется, только если уже подключены места (`Place`). Без подключённых мест фоновая работа выключается сразу.",
+        "The chat list appears only when places (`Place`) are connected. With no places connected, switching off applies right away."
+      ]
+    }
+  ],
+  "rel": ["schedule", "costs", "circles", "evolution"],
+  "keys": [
+    "автономность, фоновый цикл, самозапуск, проактивность, сознание, сердцебиение, агент в фоне",
+    "proactive, daemon, heartbeat, sleep loop, unsupervised, autonomous, self-check"
+  ]
+}

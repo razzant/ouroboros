@@ -33,6 +33,66 @@ def proc_start_ticks(pid: int) -> int:
         return 0
 
 
+def _ps(pid: int, field: str, env: dict | None = None) -> str:
+    try:
+        out = subprocess.run(["ps", "-o", field, "-p", str(pid)], capture_output=True, text=True, timeout=5, env=env)
+    except Exception:
+        return ""
+    return (out.stdout or "").strip() if out.returncode == 0 else ""
+
+
+def process_name(pid: int) -> str:
+    """The program a POSIX process runs, to be named to a person: never its arguments, which can hold a key."""
+    return os.path.basename(_ps(pid, "comm="))
+
+
+def set_apart(proc) -> dict[int, str]:
+    """PID and birth of what a held child's POSIX group started outside that group, each still under its starter: once
+    the starter has ended, nothing tells whose it was. Empty where nothing vouches for the group's number, before the
+    look or after it. A Windows Job holds them all."""
+    from ouroboros import platform_layer as platform
+
+    if "_ouroboros_group_held" not in vars(proc) or not retained_child_group(proc, wait=1.0):
+        return {}
+    children, leader = platform._process_children() or {}, proc.pid
+    members = {leader} | {pid for pids in children.values() for pid in pids if platform.process_group_id(pid) == leader}
+    below = {pid for member in members for pid in platform._snapshot_descendants(member, children)}
+    births = {pid: birth for pid in below - members if (birth := platform.process_start_time(pid))}
+    return births if retained_child_group(proc, wait=1.0) else {}
+
+
+def still_running(births: dict[int, str]) -> dict[int, str]:
+    """Those of ``births`` whose PID still bears its birth."""
+    from ouroboros import platform_layer as platform
+
+    return {pid: birth for pid, birth in births.items() if platform.process_start_time(pid) == birth}
+
+
+def end_measured(births: dict[int, str], *, force: bool = False) -> None:
+    """Ask, or ``force``, the end of each process that still bears its birth."""
+    from ouroboros import platform_layer as platform
+
+    for pid in still_running(births):
+        platform.deliver_signal(pid, graceful=not force)
+
+
+def process_start_date(pid: int) -> str:
+    """``ps``'s own date of a start, asked in the C locale without ``TZ``: one text whoever asks."""
+    return _ps(pid, "lstart=", {**{key: value for key, value in os.environ.items() if key != "TZ"}, "LC_ALL": "C"})
+
+
+def process_start_time_legacy(pid: int) -> str:
+    """The start as an older release records it here: ``ps``'s date in this process's own language and zone (bare ticks
+    without ``ps``, Windows FILETIME). Written for a rollback, read only against a row an older release wrote."""
+    from ouroboros import platform_layer as platform
+
+    if pid <= 0:
+        return ""
+    if platform.IS_WINDOWS:
+        return platform.process_start_time(pid)
+    return _ps(pid, "lstart=") or str(proc_start_ticks(pid) or "")
+
+
 def windows_process_observation(pid: int) -> tuple[str | None, bool | None]:
     """Read one already range-checked Windows PID; the query handle lasts only for the sample.
 
@@ -59,25 +119,24 @@ def windows_process_observation(pid: int) -> tuple[str | None, bool | None]:
 
 def capture_process_stop_target(pid: int) -> dict:
     """Pin an already authorized process for a later wait-free stop request. The caller proves custody before
-    AND after capture; a PID is not authority. Handles own their lifetime; Darwin's exit watch rejects a departed
-    target. No attached-daemon Job is created: ordinary client close must preserve it."""
+    AND after capture; a PID is not authority. Handles own their lifetime; Darwin has none that signals, so the
+    ``birth`` read here stands for one and the request reads it once more. No attached-daemon Job is created:
+    ordinary client close must preserve it."""
     from ouroboros import platform_layer as platform
 
     if pid <= 0 or pid == os.getpid():
         raise ValueError("invalid stop target")
+    handle, birth = None, platform.start_token(pid) if platform.IS_MACOS else ""
     if platform.IS_WINDOWS:
         import _winapi
         handle = subprocess.Handle(_winapi.OpenProcess(0x1001, False, pid))
     elif platform.IS_MACOS:
-        import select
-        handle = select.kqueue()
-        handle.control([select.kevent(pid, filter=select.KQ_FILTER_PROC,
-                                     flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
-                                     fflags=select.KQ_NOTE_EXIT | select.KQ_NOTE_EXEC)], 0, 0)
+        if not birth:
+            raise ProcessLookupError("the target has no readable start")
     else:
         import io
         handle = io.FileIO(os.pidfd_open(pid), mode="rb", closefd=True)
-    return {"pid": pid, "handle": handle, "pgid": platform.process_group_id(pid)}
+    return {"pid": pid, "handle": handle, "pgid": platform.process_group_id(pid), "birth": birth}
 
 
 def observe_child_exit(pid: int, flags: int = 0) -> tuple[int, int]:
@@ -97,7 +156,7 @@ def observe_child_exit(pid: int, flags: int = 0) -> tuple[int, int]:
     return result.si_pid, (result.si_status << 8 if result.si_code == os.CLD_EXITED else result.si_status)
 
 
-def retained_child_group(proc, *, release: bool = False, kill: bool = False, wait: float = 0.0,
+def retained_child_group(proc, *, release: bool = False, kill: bool = False, term: bool = False, wait: float = 0.0,
                          measured: bool = False, busy: list | None = None,
                          kill_before: float | None = None) -> bool:
     """Use a retained, waitable session leader, never a saved numeric group alone.
@@ -151,6 +210,8 @@ def retained_child_group(proc, *, release: bool = False, kill: bool = False, wai
                 proc._ouroboros_group_held = None if measured else False
             elif kill:
                 return (kill_before is None or monotonic() < kill_before) and platform.kill_process_group_id(proc.pid)
+            elif term:
+                return platform.terminate_process_group_id(proc.pid)
             return True
         except ChildProcessError:
             proc._ouroboros_group_held = False

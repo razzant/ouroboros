@@ -53,7 +53,7 @@ function button(doc, { className, label, icon = '', text = '', onPress }) {
  * Keep one room's dictation mic in step with the chosen engine. `composer` is the room's composer (composer.js);
  * `speech` the page's hub (speech_providers.js `getSpeech`). Returns the disposer.
  */
-export function bindVoiceControls({ composer, speech = getSpeech(), notice = (text, tone = 'info') => showToast(text, tone),
+export function bindVoiceControls({ composer, speech = getSpeech(), notice = (text, tone = 'info', options) => showToast(text, tone, options),
     makeDictation = createDictation, chooser = openDictationChooser, copy = copyTextWithToast,
     win = globalThis.window, lang = () => globalThis.navigator?.language || '' }) {
     const slot = composer?.voiceSlot;
@@ -184,7 +184,7 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
 
     const dictation = makeDictation({
         readDraft,
-        notice: (text) => notice(text, 'warn'),
+        notice: (text, error) => notice(text, 'warn', { translate: error?.authored ? false : !error?.status || 'server' }),  // an engine's words stay as they came
         onState({ state, startedAt: at = 0, stream = null }) {
             face = state;
             startedAt = at || startedAt;
@@ -238,12 +238,12 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
         };
         for (const row of speech.list('stt')) {
             item('menuitemradio', row.label, row.available ? row.destinationLabel : row.reason,
-                () => { void speech.choose('stt', row.key).catch((error) => notice(String(error?.message || error), 'danger')); },
+                () => { void speech.choose('stt', row.key).catch((error) => notice(String(error?.message || error), 'danger', { translate: false })); },
                 { checked: row.key === chosen, disabled: !row.available });
         }
         item('menuitem', tr('voice.menu.another', 'Get another engine…'), '', () => chooser({ composer }));
         item('menuitem', tr('voice.menu.off', 'Turn off dictation'), '',
-            () => { void speech.choose('stt', '').catch((error) => notice(String(error?.message || error), 'danger')); });
+            () => { void speech.choose('stt', '').catch((error) => notice(String(error?.message || error), 'danger', { translate: false })); });
         doc.body.append(list);
         const binding = bindMenu(list, { anchor, onClose: () => {
             list.remove();
@@ -264,7 +264,7 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
             if (!provider) return;
             const mic = button(doc, { className: 'voice-btn voice-mic ui-hit-area', label: tr('voice.dictate', 'Dictate'), icon: 'mic',
                 onPress: record });
-            mic.title = fmt('Dictate · {line}', { line: provider.destinationLabel });
+            mic.title = fmt('Dictate · {line}', { line: { own: provider.destinationLabel } });
             const more = button(doc, { className: 'voice-btn voice-chevron', label: tr('voice.menu.open', 'Dictation engine'),
                 icon: 'chevron', onPress: () => openMenu(more) });
             more.setAttribute('aria-haspopup', 'menu');

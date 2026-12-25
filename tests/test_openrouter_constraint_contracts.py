@@ -107,6 +107,18 @@ def test_owner_words_lose_only_the_contradicted_constraint(catalog, floor, words
         assert composed.provenance.get("_dropped_keys", "") == lost
 
 
+def test_a_works_price_limit_replaces_only_the_part_it_names():
+    """A person's standing limit on the price of an answer was erased whole when a work's own limit named the price of
+    input alone, so the work could pay above it without anybody having said so."""
+    from ouroboros.openrouter_routing import merge_owner_words_layers
+
+    standing = {"max_price": {"prompt": 1, "completion": 2}, "ignore": ["baidu"]}
+    joined = merge_owner_words_layers(standing, {"max_price": {"prompt": 0.5}})
+    assert joined == {"max_price": {"prompt": 0.5, "completion": 2}, "ignore": ["baidu"]}
+    assert merge_owner_words_layers(standing, {"max_price": {"completion": 3}})["max_price"] == {"prompt": 1, "completion": 3}
+    assert standing["max_price"] == {"prompt": 1, "completion": 2}
+
+
 @pytest.mark.parametrize("cyber_pro, pins, words, sent", [
     (True, {}, _WORDS, {"max_price": {"prompt": 2, "completion": 0.5}}),  # Cyber Pro: owner words over Settings
     (False, {"allow_fallbacks": False}, {"allow_fallbacks": True, **_CAP}, {"allow_fallbacks": False, **_CAP}),

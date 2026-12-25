@@ -4,6 +4,9 @@
    its registries. A row that needs a function is hand-written in its page and listed in HAND_WRITTEN by id and keys.
    Append a page's rows as one block under its own comment. */
 
+export const CLAUDE_USAGE_NOTICE = 'With Usage credits (formerly Extra usage) on, Anthropic may charge for use beyond '
+    + 'your plan. Ouroboros spending limits do not cover these charges. Check Settings › Usage on claude.ai.';
+
 export const ROWS = [
     // Dashboard › Costs: the limits card, then its fold.
     { id: 'TOTAL_BUDGET', keys: ['TOTAL_BUDGET'], page: 'costs', fold: false,
@@ -49,7 +52,7 @@ export const ROWS = [
         name: 'Work you gave it', meta: 'What a second model reads before a step of your tasks runs.',
         more: 'Outside Cyber Pro Ouroboros cannot lower its own checks; under Cyber Pro it may set them too. Logs can show when this setting skips a check; not every unchecked step has a log entry. Some harmless calls still get checked because of their arguments or where they run.',
         control: { kind: 'strip', options: [
-            { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
+            { value: 'off', label: 'Off', note: 'No model checks. What Ouroboros may edit is set by Access.' },
             { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
             { value: 'full', label: '+ Commands', note: 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.' }] },
         aliases: ['Safety Supervisor', 'Safety', 'Your work', 'safety level', 'Off', 'Light', 'Full'],
@@ -57,7 +60,7 @@ export const ROWS = [
     { id: 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', keys: ['OUROBOROS_CONSCIOUSNESS_SAFETY_MODE'], page: 'permissions', fold: false,
         name: 'Its own life', meta: 'What a second model reads before a step it takes on its own, places included.', more: '',
         control: { kind: 'strip', options: [
-            { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
+            { value: 'off', label: 'Off', note: 'No model checks. What Ouroboros may edit is set by Access.' },
             { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
             { value: 'full', label: '+ Commands', note: 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.' }] },
         aliases: ['Safety Supervisor', 'Safety', 'Consciousness', 'safety level', 'Check consciousness fully'],
@@ -232,7 +235,8 @@ export const ROWS = [
         name: 'Wakes every', meta: '', more: '',
         // Read and typed in minutes while both bounds are whole minutes, else in seconds as stored (owner 27.11.2026); a
         // minute may have decimals, so every second stays reachable. The value, its write, receipt and Undo are seconds.
-        control: { kind: 'pair', min: 60, units: [
+        // An empty longest wait is the shipped default: how long to sleep is its own choice (owner 22.12.2026).
+        control: { kind: 'pair', min: 60, empty: ['', 'no limit'], units: [
             { unit: 'min', factor: 60, labels: ['Shortest wait, in minutes', 'Longest wait, in minutes'] },
             { unit: 's', factor: 1, labels: ['Shortest wait, in seconds', 'Longest wait, in seconds'] }] },
         aliases: ['Shortest wake interval (s)', 'Longest wake interval (s)', 'wake interval', 'minutes'],
@@ -373,6 +377,12 @@ export const ROWS = [
         control: { kind: 'door', to: 'models/local' },
         aliases: ['Local Model Runtime', 'GGUF'],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
+    // Claude Code models for Main are turned on on Claude Code's own page (OUROBOROS_CLAUDE_MODEL_SOURCE): a door there.
+    { id: 'models:claude-source', keys: [], page: 'models', fold: false,
+        name: 'Claude Code models', meta: 'Turned on under Accounts and keys › Claude Code, with its conditions.', more: '',
+        control: { kind: 'door', to: 'accounts/claude' },
+        aliases: ['Use Claude Code for Main'],
+        writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'models:catalogue', keys: [], page: 'models', fold: false,
         name: 'Model catalog', meta: 'The models your accounts and keys offer.', more: '',
         control: { kind: 'custom', label: 'Read again' },
@@ -380,7 +390,7 @@ export const ROWS = [
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_PROMPT_CACHE_TTL', keys: ['OUROBOROS_PROMPT_CACHE_TTL'], page: 'models', fold: true,
         name: 'Prompt cache kept for', meta: 'On Anthropic routes, between calls.',
-        more: 'One hour keeps the large stable part of a request cached across long waits and review cycles; a cache write then bills at twice the base input price, not 1.25 times. Default sends no lifetime of its own. Codex and other OpenAI routes keep their own cache lifetime, which this does not reach.',
+        more: 'One hour asks to keep the stable part across long waits and reviews. On the Anthropic API, a one-hour write costs twice the base input price instead of 1.25 times. Claude Code receives the request when its engine offers this option. Default sends no lifetime of its own. Codex and other OpenAI routes keep their own cache lifetime, which this does not reach.',
         control: { kind: 'strip', options: [{ value: 'default', label: 'Default' }, { value: '5m', label: '5 min' }, { value: '1h', label: '1 hour' }] },
         aliases: ['Prompt Cache TTL', 'cache'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
@@ -483,6 +493,29 @@ export const ROWS = [
             + 'Built-in web search works only with OpenAI itself, so keep this empty when you want it.',
         control: { kind: 'text', empty: 'none' }, aliases: ['Legacy OpenAI Base URL', 'Legacy Compatibility', 'OPENAI_BASE_URL'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+    // Claude Code's page (claude_model_source.js draws the row with what the engine offers now): whether the engine
+    // Ouroboros starts offers Claude Code as a model source (claudexor_model_source.py). Only that start reads it.
+    { id: 'OUROBOROS_CLAUDE_MODEL_SOURCE', keys: ['OUROBOROS_CLAUDE_MODEL_SOURCE'], page: 'accounts/claude', fold: false,
+        name: 'Claude Code as a Main model source',
+        meta: 'For your own use on this computer, only if Anthropic\'s terms allow it for your account: Ouroboros has '
+            + 'no confirmation that they do.',
+        more: 'Each call starts the unmodified claude program with the whole conversation, so it is slower than an '
+            + 'API. It draws on the same plan limits as Claude Code agents and reviews; the program may retry or '
+            + 'continue inside a call and use more of them. ' + CLAUDE_USAGE_NOTICE + '\n\n'
+            + 'A text reply that is cut off and resumed returns no text. Images go inline, up to 5 MiB each, and only '
+            + 'the newest 20 of a conversation; a PDF, audio or video file is left out with a note.\n\n'
+            + 'Leave the Main model’s Context window blank for automatic sizing. Before the engine reports a limit, '
+            + 'Ouroboros plans for up to 1M tokens including the reply. You can enter a limit your account confirms '
+            + 'for that model, including any [1m] suffix. No output limit is sent, so Max output tokens only affects the '
+            + 'room Ouroboros keeps for a reply. A request that still does not fit is shortened, in Low context if '
+            + 'needed, and that work stays in Low until it ends.\n\n'
+            + 'Every client of this Claudexor that has its token can use the source, through a tunnel too: keep the '
+            + 'token private and give no one else access. Sign in to your own claude.ai account in a Claude Code '
+            + 'profile managed by this Claudexor. Your regular terminal login, API keys and manually supplied OAuth '
+            + 'tokens won’t work here.',
+        control: { kind: 'switch' }, aliases: ['Claude Code model source', 'claude -p', 'Claude subscription for Main'],
+        writer: 'generic', codec: 'bool', confirm: 'claudeSourceOn', hiddenWhen: '',
+        effectWords: { next_task_engine: 'applies when Ouroboros next starts Claudexor' } },
 ];
 
 /** Rows drawn by their page's own code: `{ id, keys, page }`, read by search and by the "one key, one control" test.
@@ -539,7 +572,7 @@ export const HAND_WRITTEN = [
     { id: 'models:consciousness', keys: ['OUROBOROS_MODEL_CONSCIOUSNESS', 'USE_LOCAL_CONSCIOUSNESS'], page: 'models', name: 'Consciousness',
         meta: 'Thinks between your tasks.', aliases: ['Consciousness model'], writer: 'generic' },
     { id: 'models:websearch', keys: ['OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'], page: 'models', name: 'Web search',
-        meta: 'Where the built-in web search runs. Auto picks a source you have a key for; DeepSeek runs only when you choose it.', aliases: ['Search source', 'Search model'], writer: 'generic' },
+        meta: 'Auto tries available built-in sources, including DuckDuckGo without a key. DeepSeek and installed search skills run here only when chosen.', aliases: ['Search source', 'Search model'], writer: 'generic' },
     { id: 'models:role-choices', keys: ['OUROBOROS_MODEL_ACCOUNTS', 'OUROBOROS_MODEL_CONTEXT_WINDOWS', 'OUROBOROS_MODEL_PROCESSING_PREFERENCES'],
         page: 'models', name: 'A role’s account, context window and processing', aliases: ['Context window', 'Maximum response', 'Max output tokens', 'Pinned account', 'A role’s account, window and processing', 'Processing', 'Fast', 'Flex', 'Economy', 'Priority'], writer: 'checker' },
     // The owner's model rules and each skill's own model: one profile, a door each on Settings › Models, written by its
@@ -586,6 +619,8 @@ export const SEARCH_DOORS = [
     // One Kimi entry (kimi_code_preset.js KIMI): its page's Plan chooses membership or pay as you go.
     { id: 'door:kimi', name: 'Kimi', where: 'Accounts and keys › More providers', to: 'accounts/key/new/kimi-code', glyph: 'key',
         aliases: ['Kimi Code', 'Kimi Code membership key', 'Kimi Open Platform', 'Kimi PAYG', 'Moonshot API', 'Pay as you go', 'More providers'] },
+    { id: 'door:hopscotch', name: 'Hopscotch', where: 'Accounts and keys › More providers', to: 'accounts/key/new/hopscotch', glyph: 'key',
+        aliases: ['Hopscotch key', 'Hopscotch Labs', 'More providers'] },
     { id: 'door:codex-credits', name: 'Codex credits', where: 'Accounts and keys › Codex › More on an account', to: 'accounts/codex',
         glyph: 'key', aliases: ['Allow credits', 'Turn off credits', 'Credits after included usage'] },
 ];

@@ -180,7 +180,7 @@ export function createSubagentsControl({
             } catch (error) {
                 if (destroyed) return false;
                 lastOk = false;
-                showToast(error?.message || 'Could not change subagents.', 'error');
+                showToast(error?.message || 'Could not change subagents.', 'error', { translate: error?.status === undefined || 'server' });
             } finally {
                 saving = null;
                 if (!destroyed) {

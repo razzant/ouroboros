@@ -4247,8 +4247,8 @@ JUMP_SHOWN = """() => { const j = document.querySelector('.task-map-roster:not([
 
 
 def test_a_rows_outcome_says_its_warnings_and_the_door_marks_who_needs_attention_live_and_folded():
-    """A settled member's row says its outcome unless it is a plain Done: Done with warnings, whose mark is Done's, and a
-    failure say themselves. The Team door marks beside its count who waits for the owner, else a failure, live and
+    """A settled member's row says its outcome unless it is a plain Done: Done with warnings, whose mark is Done's, a
+    failure and a cut-off (Stopped, which the door leaves unmarked) say themselves. The Team door marks beside its count who waits for the owner, else a failure, live and
     folded, its description the team's states. An open list's Last comes and goes as its height follows the window."""
     playwright = _skip_without_smoke()
     state = _live("w-root")
@@ -4259,7 +4259,7 @@ def test_a_rows_outcome_says_its_warnings_and_the_door_marks_who_needs_attention
         page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         room["emit"]([*_note_end(0, "22:10"), *_note_end(1, "22:11", delegated_runs_unreconciled=["run-x"]),
-                      *_note_end(2, "22:12", status="failed")])
+                      *_note_end(2, "22:12", axes={"review": {"status": "fail"}})])  # a rejected result: Failed
         page.wait_for_function("() => ['w-a', 'w-b', 'w-c'].every((id) => document.querySelector("
                                "`.chat-live-card[data-task-id=\"${id}\"]`)?.dataset.finished === '1')")
         _settle(page)
@@ -4292,12 +4292,12 @@ def test_a_rows_outcome_says_its_warnings_and_the_door_marks_who_needs_attention
         # Settled behind its door, the team's failure still stands beside its count.
         _door(page, "w-root").click()
         page.wait_for_function("() => !(" + MAP + ")('w-root').list")
-        room["emit"]([*_note_end(3, "22:14"), *_note_end(4, "22:15"), _done("w-root", _at("22:16"))])
+        room["emit"]([*_note_end(3, "22:14"), *_note_end(4, "22:15", status="failed"), _done("w-root", _at("22:16"))])
         state["active_chat_activities"] = []
         page.evaluate("giveState", with_work_fields(state))
         page.wait_for_function("() => (" + MAP + ")('w-root')?.state === 'fold'")
         _settle(page)
-        assert page.evaluate(DOOR_MARK, "w-root") == {"hue": "failed", "title": "1 failed, 4 done",
+        assert page.evaluate(DOOR_MARK, "w-root") == {"hue": "failed", "title": "1 failed, 3 done, 1 stopped",
                                                       "label": "Team, 5 subagents", "beside": True}
         if shot := _evidence("task-map/chromium-1100-door-folded.png"):
             card.screenshot(path=shot)

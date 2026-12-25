@@ -9,7 +9,7 @@ import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { roomSocket } from '../modules/room_retire.js';
 import { WS } from '../modules/ws.js';
-import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom } from './chat_dom_fixture.js';
+import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
 
 const quiet = async (ticks = 12) => {
     for (let i = 0; i < ticks; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
@@ -351,6 +351,84 @@ test('control: a post-open disconnect during unread opening starts no reads, pre
     while (queuedRafs.length) queuedRafs.shift()();
     const disconnectedBeforePaint = await prePaint;
     assert.equal(disconnectedBeforePaint.painted, false, 'read credit requires connected paint');
+});
+
+// The page's first attempt failed before the room mounted, so its first open names a possible gap (ws.js `failedSetup`) and
+// unfinished work the opening page brought is owed one quiet newest read. When the unread opening's own `after` answer comes
+// first, it waits for that recovery, which decides what the window covers, then walks to its older message.
+async function openBehindArrivals(t) {
+    const r = makeEntry(t, { beforeRoom: (ws) => { ws.connect(); ws.ws.readyState = 3; ws.ws.onclose(); } });
+    r.placeAtTop('chat:old');
+    const span = (from, to) => ({ v: 1, view: 'room', upper: { chat: 300, progress: 0 }, spans: {
+        chat: { from, to, chain: 'c', gaps: [] }, progress: { from: 0, to: 0, chain: 'empty', gaps: [] } } });
+    const work = { role: 'assistant', chat_id: CHAT_ID, task_id: 'job', is_progress: true, narration: true, text: 'Working on it',
+        content: 'Working on it', ts: isoAt(3), history_id: 'progress:3', history_position: { source: 'progress', offset: 3 } };
+    const newest = (n) => r.history({ messages: [...r.history().messages, work], has_more: true, next_cursor: 'older:1',
+        page_cursor: `page:${n}`, after_cursor: `after:${n}`, coverage: span(100, 300), window: { complete: false,
+            truncated_by: ['page'], latest_message: { history_id: 'chat:old', out_of_order: true } } });
+    const nothing = (n) => ({ messages: [], after_cursor: `after:${n}`, window: { complete: false, truncated_by: ['page'] } });
+    const older = { messages: [{ ...r.row('chat:old', 'assistant', 'Older latest arrival', 0), ts: isoAt(0) }], has_more: false,
+        page_cursor: 'page:older:1', next_cursor: null, window: { complete: false, truncated_by: ['page'] }, coverage: span(0, 100) };
+    const walked = () => r.reads.find((read) => read.cursor === 'older:1' && read.reason === 'read_receipt');
+    await until(() => r.reads.length === 1);
+    void r.instance.showLatest({ arrive: true });
+    const boot = r.instance.refreshHistory({ revision: 1 });
+    r.reads[0].release(newest(1));
+    await until(() => r.reads.length === 2);
+    await quiet();
+    assert.equal(r.reads[1].mode, 'after');
+    assert.ok(walkCard(r.messages, 'job'), 'the opening page brought unfinished work');
+    r.connect(); r.open(1);
+    await until(() => r.reads.length === 3);
+    assert.deepEqual([r.reads[2].mode, r.reads[2].reason], ['newest', 'reconnect']);
+    r.reads[1].release(nothing(2));
+    await quiet();
+    return { r, newest, nothing, older, walked, boot };
+}
+const landsOnOlder = async ({ r, older, walked }) => {
+    await until(walked);
+    walked().release(older);
+    await quiet();
+    assert.ok(r.shown().includes('chat:old'), 'the walk drew the older newest message');
+    assert.equal(r.messages.scrollTop, 0, 'and landed on it');
+    assert.ok(r.arrivals() > 0, 'read once connected and painted');
+};
+
+test('an unread opening whose arrivals answered during the first open\'s quiet recovery walks to its older message once that lands', async (t) => {
+    const entry = await openBehindArrivals(t), { r, newest, walked, boot } = entry;
+    assert.equal(walked(), undefined, 'the recovery still out decides what the window covers');
+    r.reads[2].release(newest(3));
+    await landsOnOlder(entry);
+    assert.equal((await boot).painted, true);
+    assert.equal(r.reads.filter((read) => read.mode === 'newest').length, 2, 'the opening read and one quiet recovery');
+    assert.notEqual(r.scrollLabel(), 'Retry loading latest messages');
+});
+
+test('a connection lost during that recovery keeps the unread landing for the reconnect', async (t) => {
+    const entry = await openBehindArrivals(t), { r, newest, nothing, boot } = entry;
+    r.close(1);
+    assert.equal((await boot).painted, false, 'no credit without a connection');
+    await quiet();
+    assert.deepEqual([r.reads[2].aborted, r.reads.length], [true, 3]);
+    r.connect(); r.open(2);
+    await until(() => r.reads.length === 4);
+    assert.deepEqual([r.reads[3].mode, r.reads[3].reason], ['newest', 'reconnect']);
+    const again = r.instance.refreshHistory({ revision: 1 });
+    r.reads[3].release(newest(4));
+    await until(() => r.reads.length === 5);
+    assert.equal(r.reads[4].mode, 'after');
+    r.reads[4].release(nothing(5));
+    await landsOnOlder(entry);
+    assert.equal((await again).painted, true);
+});
+
+test('control: a reader who scrolls during that recovery ends the unread opening', async (t) => {
+    const { r, newest, walked, boot } = await openBehindArrivals(t);
+    for (const handler of r.messages.listeners.get('wheel')) handler({ type: 'wheel', deltaY: -1, target: r.messages, timeStamp: 0 });
+    r.reads[2].release(newest(3));
+    assert.ok(!(await boot).read, 'the older message is not read');
+    await quiet();
+    assert.equal(walked(), undefined, 'the opening asks for no older page');
 });
 
 // #4486 through the composer: a socket's profile proof, a Send, what a message offers and the chat frames a socket carried.

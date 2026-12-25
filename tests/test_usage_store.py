@@ -676,6 +676,26 @@ def test_a_pre_ledger_install_imports_its_telemetry_once(root):
     assert len(ledger_rows(root)) == 4
 
 
+def test_the_rows_of_a_cancelled_call_that_an_earlier_release_saved_read_as_they_did(root):
+    """An earlier release had a second way to call a model, whose caller could be cancelled at any moment: while its
+    send was prepared, during the last read before it, and after it left. Its ledger lines (written by that release,
+    ``cancelled_call_attempts.jsonl``) carry reasons nothing writes now; state, reason and money read as that release
+    read them."""
+    lines = REPO / "tests" / "fixtures" / "usage_store" / "cancelled_call_attempts.jsonl"
+    written = [json.loads(line) for line in lines.read_text(encoding="utf-8").splitlines()]
+    write_journal(root, written)
+    rows = ledger_rows(root)
+    assert [(row["task_id"], row["state"], row["reason"]) for row in rows] == [
+        ("left-while-preparing", "released", "before_dispatch_failed:CancelledError"),
+        ("left-while-reading", "released", "before_dispatch_failed:PresendReadCancelled"),
+        ("left-after-the-send", "unresolved", "CancelledError: ")]
+    last = {row["attempt_id"]: row for row in written}
+    assert [{**row, "revision": 0} for row in rows] == [{**row, "revision": 0} for row in last.values()]
+    money = ua.usage_projection(root)
+    assert money["attempt_counts"] == {"released": 2, "unresolved": 1}
+    assert money["unresolved_upper_bound_usd"] == 0.25 and money["settled_usd"] == money["reserved_usd"] == 0
+
+
 def test_a_published_store_that_cannot_be_read_is_refused_never_replaced(root):
     journal = write_journal(root, _journal_rows())
     damaged = b"not a database\n" * 64
