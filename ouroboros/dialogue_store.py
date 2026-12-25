@@ -688,8 +688,8 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
            appearances: Optional[Iterable[str]] = (), shown_in: Iterable[int] = (), _placed: Optional[list] = None) -> Receipt:
     """Atomically store dialogue and its room facts. Named inbound rows replay their unique receipt; dispatch JSON marks them pending.
     A named Project notice replays only identical text, else ``ProjectNoticeConflict``. Other idempotent writes compare content by
-    room/time without revision stamps and the reply's attempt; a delivery's row stored without its ``task_attempt`` answers as stored,
-    and a named Stop or Wrap up receipt answers as stored across Restart's session change.
+    room/time without revision stamps and the reply's attempt; a delivery's row stored without its ``task_attempt``, or a child's
+    without its ``terminal_origin``, answers as stored, a named Stop or Wrap up receipt also across Restart's session change.
     Feed advances each shown unread revision (``also_feed``); ``room_revisions`` records those on the row.
     ``appearances`` are index keys (None delegates to maintenance); ``shown_in`` dates other rooms.
     Provider threads share storage; identity stays whole. ``append_quietly`` owns best-effort fallback.
@@ -728,8 +728,9 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
                 )
             ):
                 aside += ("session_id",)
-            digest = source_row_id(_unstamped(row, *aside))
-            same = {digest, source_row_id(_unstamped(row, *aside, "task_attempt"))} if row.get("delivery_id") else {digest}
+            mark = ("terminal_origin",) if row.get("delegation_role") == "subagent" else ()
+            unsaid = {(), ("task_attempt",), mark, ("task_attempt", *mark)} if row.get("delivery_id") else {()}
+            same = {source_row_id(_unstamped(row, *aside, *keys)) for keys in unsaid}  # the stored row may lack them, not differ
             for existing in conn.execute(
                 f"{_SELECT} INDEXED BY dialogue_room_ts WHERE stream=? AND chat_id IS ? AND ts=?",
                 (stream, columns["chat_id"], columns["ts"])):
@@ -795,7 +796,8 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
 
 def revise_text(root: Any, stream: str, seq: int, text: str) -> Dict[str, Any]:
     """Revise a row's text atomically; keep its allocated span (mapped on export) and other facts, not the old words'
-    writer (``reply_attempt``). A thread held by reference stays so; the stored identity is the revised whole row's."""
+    writer: ``reply_attempt``, and on a child's delivered report ``terminal_origin`` (any other row's is its attempt's
+    ending). A thread held by reference stays so; the stored identity is the revised whole row's."""
     with transaction(root, write=True) as conn:
         existing = conn.execute(f"{_SELECT} WHERE stream=? AND seq=?", (stream, seq)).fetchone()
         if existing is None:
@@ -803,8 +805,8 @@ def revise_text(root: Any, stream: str, seq: int, text: str) -> Dict[str, Any]:
         row = decode(body_text(existing))
         resolve = _parts(conn, thread_references(_thread(row))) if ROW_SHA_KEY in row else None
         if row.get("text") != text:
-            row["text"] = text
-            row.pop("reply_attempt", None)  # no recorded attempt wrote the revised words
+            mark = ("terminal_origin",) if row.get("delivery_id") and row.get("delegation_role") == "subagent" else ()
+            row = {**{key: value for key, value in row.items() if key not in ("reply_attempt", *mark)}, "text": text}
             if resolve is not None:
                 from ouroboros.chat_chain import source_row_id
 

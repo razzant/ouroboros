@@ -93,7 +93,6 @@ from ouroboros.server_event_consumers import rotate_worker_event_journals, start
 from ouroboros.server_maintenance import (  # noqa: F401
     bind_body_lifespan,
     _startup_worker_pids,
-    _installed_skill_names,
     _periodic_supervisor_maintenance,
     _prune_delegated_snapshots,
     _prune_worktrees,

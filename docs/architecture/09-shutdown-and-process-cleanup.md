@@ -66,13 +66,13 @@ The next start tells Main why the server restarted and how many tasks keep saved
 
 **Quit** comes from the icon, Cmd+Q, signing out of the computer, or a signal to a launcher without a window. It never asks and never changes the saved choice. From then on, as after a Panic, no server is started and no newer launcher takes over; a Quit neither cancels nor overtakes a Panic. When the server's stop is over, confirmed or not, `launcher_server_reaper.QuitEngineStop` asks the engine to end, and with it the runs of every program that uses it. Only then is the lock released that keeps a second copy of the app from starting (`ouroboros.pid`). macOS delays a logout until the app has exited.
 
-**Quit while the app is still starting** ends only the launcher's captured children, the commands that prepare the start (the bootstrap), and a server whose measured identity proves it this installation's. Saved records of companions are left alone, because the process numbers may belong to strangers by now. Quit also closes the startup window on that window's own thread (`launcher_pre_main.py`). The toolkit's name `master` alone does not decide, because Main may carry it by then: the window has to be the one registered as the startup window. With GTK it can be closed from the event `before_show` on, even if the page never reports that it was shown; elsewhere from `shown` on. Quit and the opening of Main take the same lock, so Main is either not opened, or closed even before its event loop runs.
+**Quit while the app is still starting** ends only the launcher's captured children, the commands that prepare the start (the bootstrap), and a server whose measured identity proves it this installation's. Quit also closes the startup window on that window's own thread (`launcher_pre_main.py`). The toolkit's name `master` alone does not decide, because Main may carry it by then: the window has to be the one registered as the startup window. With GTK it can be closed from the event `before_show` on, even if the page never reports that it was shown; elsewhere from `shown` on. Quit and the opening of Main take the same lock, so Main is either not opened, or closed even before its event loop runs.
 
 **Closing Setup** is no Quit; the start goes on. If neither page of Setup could be loaded, a plain notice stands in its place. The notice cannot talk to the launcher, and only the page of a stopped server replaces it (§2). Closing the notice ends the start and stops the server. A second launch by hand during the start opens the window as soon as it exists.
 
 **The page of a stopped server** appears when a server that had served keeps failing and the launcher gives up (§2). It replaces the Setup window or stands in Main; a hidden window is not brought forward. Closing this page ends the app, as a Quit unless keep-running was chosen, also when the launcher gave up while the question whether to keep running was still on the screen.
 
-**What a close may signal.** On closing that page, or the one that stands in for a dead renderer (§2), the launcher ends only children it holds and processes whose identity it has measured, also while it is still restarting the server. Most other ends of the app also signal companions without that proof (**Whose process is it?** names them).
+**What a close may signal.** Every close ends only children the launcher holds and processes whose identity it has measured, also the close of that page or of the one that stands in for a dead renderer (§2), and also while the server is still being restarted.
 
 ### How the server is told to stop
 
@@ -219,7 +219,7 @@ For a little over a second at most the host waits for these requests, and for th
 
 **Finishing the search.** If the server is gone before its search ends, the launcher finishes the recorded search, for three seconds at most: on Panic's exit code 99, or when a saved Panic appears that was not there when the launcher started. Nobody searches if the server died before it recorded its search or, after another exit code, the saved press cannot be read. The next start by my human ends only the processes already named with number and birth in `state/panic_sweep_pending.json`, also one that newer work has begun to use. What was never written there stays unconfirmed. It never searches again because of the old press, since it would find my human's new work too.
 
-After a Panic in the server the launcher's last sweep (`kill_runtime_orphans`) also signals companions without proof that they are still ours (**Whose process is it?**). A Panic from the tray or the window skips that sweep. If the saved press cannot be read, the launcher stops only the companions it can prove.
+After a Panic in the server the launcher sweeps once more (`kill_runtime_orphans`): the recorded server, the companions their entries prove by birth, and its own children. A Panic from the tray or the window skips that sweep. If the saved press cannot be read, the sweep reads the process ledger only up to a limit; when it could not read it, companions go on and the log says so.
 
 **The saved press.** `installation_stop.py` owns the file: its form (the word `panic`), who must read it as a Panic, and the note that it was carried out. The file speaks of the whole installation, never of a single task. The next start first saves its holds, the switched-off controls and the stops still owed on other computers, and only then writes `panic_ingress_receipt` into `state/state.json` and empties the file. The receipt keeps one press from being applied twice, also when the file could not be emptied. If the file cannot be read or any of the rest cannot be saved, nothing returns by itself, and the log names the reason.
 
@@ -281,7 +281,7 @@ When a task really ends, the host ends whatever still carries its mark or belong
 
 ### Process custody
 
-I keep hold of each process I start until its end is measured, because a forgotten one goes on writing, spending or keeping a folder in use. Before the host signals a process, it compares the measured birth and command with the record: the system gives numbers away again, so a number alone can hit somebody else's program. A few older paths lack this proof (**Whose process is it?**). What a change to this code has to keep is in DEVELOPMENT "Process Custody Rule".
+I keep hold of each process I start until its end is measured, because a forgotten one goes on writing, spending or keeping a folder in use. Before the host signals a process, it compares the measured birth and command with the record: the system gives numbers away again, so a number alone can hit somebody else's program. One older path lacks this proof (**Whose process is it?**). What a change to this code has to keep is in DEVELOPMENT "Process Custody Rule".
 
 **The records.** `state/process_ledger.jsonl` lists what `spawn_supervised()` has started and what a manager records itself, such as the workers, each with its scope (§1 "Runtime topology"). A helper with its own data folder has such a ledger there. A command is in no ledger: it has a file in `state/workspace_executor_processes/` of its task's data folder, as has a service run through the executor of a workspace (§1). `state/owned_processes.json` is the index of all of them for the whole installation (`owned_shutdown.py`), so that an exit or a Panic finds its targets without walking through `data/state`.
 
@@ -295,13 +295,9 @@ An entry or a removal that cannot get the lock of the index waits as a file in `
 - a reused number that belonged to a process which did not lead its group, while that group still has living members;
 - for a folder that is to be removed, a different command alone, because a program can replace itself under the same number.
 
-These paths still signal without the proof (§10, invariant 6):
+One path still signals without the proof (§10, invariant 6): the stop of a command whose command line could not be read when it was recorded (`workspace_executor.py`). A port, or a number read from a file, helps to find a process and never allows its stop (§12).
 
-- the stop of a command whose command line could not be read when it was recorded (`workspace_executor.py`);
-- the launcher, at an ordinary close of a live window, at a Quit while Main is open, at the end of a launcher without a window, and after exit code 99: it signals the saved numbers of companions and whatever listens on their ports (issue #5239);
-- the server, which stops a companion through its own processes and then also kills whatever listens on a port the companion declared (§12).
-
-The sweep counts an end it has asked for only once it sees it. The server's own sockets close with it, so its own ports are not swept.
+The sweep counts an end it has asked for only once it sees it. The server's own sockets close with it.
 
 **Stopping commands.** `tools/shell_process.py` asks every tree of processes to end before it waits for any. Cutting one command short has a single limit, five seconds or ten for Git, for everything: the request to its tree, the rest of its output, the end of the root process and of the whole tree. If that end cannot be proved, this process keeps hold of the tree. At an exit the limit of the whole stop applies. After a broken exchange with a Git child its pipes are not read a second time. When Windows refuses to end a Job, the handle of the root process is tried. A Stop that waits for a tree wakes as soon as it has settled; the final check, which only reports what is left, and a Panic do not wait for that. The Stop of a clean-up on the Storage page (§3) reaches each of its phases: Git, the pins, the index, the removal and the measuring.
 

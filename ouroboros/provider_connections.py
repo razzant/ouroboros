@@ -241,7 +241,8 @@ def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any],
     ``source`` says where its credential is read from now: the saved document, the environment (a key the
     document leaves unset, GigaChat's launch token), or nowhere yet. A compatible
     endpoint that refused prompt-cache hints and was learned without them carries
-    ``cache_hints: {refused, learned_at}`` (``request_wire_contract.endpoint_cache_hint_refusal``);
+    ``cache_hints: {refused, learned_at}`` for the connection's repair namespace
+    (``request_wire_contract.endpoint_cache_hint_refusal``);
     a private one carries ``unidentified``: its ``/v1`` admission at the endpoint it has (``consent``, ``prior``
     or none), the Ollama read at its address and what its own last check identified there
     (``llm_ollama_guard.connection_facts``). A named row whose id is in ``launched`` (``launch_connection_ids``)
@@ -397,7 +398,7 @@ def _compatible_facts(route: RouteParts, read: Reader, row: Mapping[str, Any]) -
 
     get = row.get if route.connection else lambda field: read(PROVIDER_KINDS[route.kind].flat_key(field), "")
     base_url = _compatible_address(route, read, row)
-    learned = endpoint_cache_hint_refusal(route.kind, base_url)
+    learned = endpoint_cache_hint_refusal(route.kind, base_url, profile=profile_of(row))
     return {**({"cache_hints": {"refused": True, "learned_at": learned}} if learned else {}),
             **connection_facts(connection_id(route.kind, route.connection), base_url, get(CONSENT_FIELD))}
 

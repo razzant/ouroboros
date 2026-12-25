@@ -85,8 +85,10 @@ def test_empty_pool_main_processing_survives_commit_vectors(monkeypatch, dispatc
 
 
 @pytest.mark.parametrize(("processing", "native", "asynchronous"), [
+    pytest.param("", True, False, id='-native-chat'),
     pytest.param("", True, True, id='-native-chat_async'),
     pytest.param("economy", False, False, id='economy-packet-chat'),
+    pytest.param(None, True, False, id='None-native-chat'),
     pytest.param(None, True, True, id='None-native-chat_async'),
 ])
 def test_local_candidate_keeps_captured_processing_or_inherits_when_unspecified(

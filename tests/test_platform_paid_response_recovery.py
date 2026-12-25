@@ -13,6 +13,7 @@ from tests._usage_store_testing import ledger_rows
 
 @pytest.mark.parametrize(("asynchronous", "tier"), [
     pytest.param(False, "name", id='sync-name'),
+    pytest.param(False, "enforced", id='sync-enforced'),
     pytest.param(True, "enforced", id='async-enforced'),
 ])
 def test_paid_response_survives_kernel_lock_refusal(

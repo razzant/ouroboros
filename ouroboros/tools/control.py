@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json  # noqa: F401
 import logging
 import os  # noqa: F401
@@ -291,39 +292,80 @@ _UPDATE_WORLD_DESCRIPTION = (
 )
 
 
+def _finish_lead(root: bool) -> str:
+    """finish_task's lead. A helper's leaves out what only a root's ending has: silence, the gist, Continue, my human's answer."""
+    return "\n\n".join(filter(None, (
+        "Ends this work. An ordinary reply needs no tool: plain text without a call finishes. "
+        f"A {'visible ' if root else ''}finish or stop carries exactly one of answer, the complete reply, or "
+        "answer_sha256, a reply the host keeps; a stop also needs rationale. "
+        + ("Neither summary nor words beside the call are the answer. Where nobody is owed words, silent=true sends "
+           "no reply: my own wake, or my live message already answered and a second reply would repeat it."
+           if root else "Words beside the call are not the answer."),
+        GIST_RULE if root else "",
+        "finish: nothing of this work is left for me. stop: a step is still open and a deadline, the budget or the round "
+        "limit ends my turn; the work then stands as unfinished, with my rationale. A full window is not such a limit: "
+        "older steps fold, and after a real size refusal the host tries to renew this work's view."
+        + (" A root's stop can be continued, by my human's Continue or by continue_task, only while its deadline and "
+           "money limit are not reached: after a stop at one of them Continue is refused. An ordinary finish or a final "
+           "reply without this tool cannot be continued, even when its text calls it partial." if root else ""),
+        "Ending closes the browser, task-session connections and unkept services. "
+        + ("If this work needs my human's answer to go on, a live root waits for it with "
+           "escalate(wait_for_answer=true) instead of ending. " if root else "")
+        + "Writes that return a plain OK (page, note, mark, message to a task) may ride along; any other result is read first.",
+    )))
+
+
 def _finish_task_entry() -> ToolEntry:
-    return ToolEntry("finish_task", {"name": "finish_task",
-        "description": (
-            "An ordinary reply finishes as plain text without this tool. Every visible finish or stop selects exactly "
-            "one of answer (complete reply) or a host-offered answer_sha256; stop also requires rationale. Neither "
-            "summary nor prose beside the call is the answer; a permitted silent finish needs neither."
-        ) + "\n\n" + GIST_RULE + "\n\n" + (
-            "Use finish when nothing of this work is left for you; use stop when a step is still yours (a deadline, "
-            "a budget or a round limit). A full window is not such a limit: after a real size refusal the host can renew "
-            "this task's view from its exact record with custody and budget kept; an irreducible or non-shrinking view, "
-            "or a directly required handbook's own excess, can still refuse. A root's stop records unfinished work for "
-            "explicit Continue under the same limits (a reached deadline or money limit refuses it): your human's "
-            "Continue or a later focus's continue_task starts a new root that reads this one, with a root's work room, "
-            "also from a chat turn; continue_in_background keeps this turn and its work room. Continue does not reopen "
-            "an ordinary finish or a final reply without this tool, even when its text calls it partial. Ending closes "
-            "browser, task-session connections, unkept services and their links; if work waits on your human, a live "
-            "root calls escalate(wait_for_answer=true) first. Successful page, note, mark and addressed-message writes "
-            "may ride with finish; read other results first. Where finish owes no words (wake, schedule-born root "
-            "without a place, turn answering its place, a program's note or a refused act, letter's root, or root whose live "
-            "message answered its human), silent=true sends no message (any answer stays your internal note); a host notice may "
-            "still be owed. Silence is refused while your human awaits a reply and changes no result, review or control."
-        ),
+    return ToolEntry("finish_task", {
+        "name": "finish_task",
+        "description": _finish_lead(root=True),
         "parameters": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["finish", "stop"]}, "answer": {"type": "string", "description": "Complete answer with corrections; a child reports to its parent, a root replies in its owner chat or Presence conversation, as context names. [words](row:…) by memory_read's address: the app opens that row, Telegram shows words."},
-            "answer_sha256": {"type": "string", "description": "Exact offered retained or whole held response hash."},
-            "rationale": {"type": "string", "description": "For stop, what remains unfinished, whose step it is and why you end now; for a finish with pending_review=finish (required there) or over reviewers' findings, why you accept it now. The owner reads it on the task row."},
-            "pending_review": {"type": "string", "enum": ["wait", "finish"], "description": "For a finish while your result's review still runs: wait (the default) for its verdict, or, where offered, finish now with a rationale saying why; the result then shows Done with warnings and the reviewers' late verdict is kept for you. A stop waits for nothing and this has no effect on it: to wait for a review of yours that still runs, do not end; collect it with its review_reference, a $0 call that waits for seats still running in this process; after a restart it returns what is recorded, possibly still pending."},
-            "swarm_comparison": {"type": "string", "description": "Optional solo-versus-swarm comparison in your own words, attributed to you separately from measured tree facts."},
-            "silent": {"type": "boolean", "default": False, "description": "Send no message where allowed above (wake_silent); see tool description."},
-            "summary": {"type": "string", "default": "", "description": "The gist, as this tool's description says; a held cause takes precedence. Its lead may title unnamed self-started runs, including schedule-born roots without Presence. Authored titles and ordinary task names stay. The gist appears on the schedule last-run or Consciousness row, reaches the next run/wake and other foci beside this room until a page seals its rows. Full answer stays as written. A child's sentence is dropped and disclosed (ignored: summary)."},
-            "about_work": {"type": "string", "description": "For a final about a task this owner turn started or told, select its exact id so a Reply addresses it. Omit for prose not about that handoff."},
-            "fold_read": {"type": "boolean", "default": False, "description": "With summary, when this run read words here and owes nothing: my other conversations read the words this run was shown whole here as this gist with their address, until a page seals them. My human's words stay whole; nothing is sealed."},
+            "action": {"type": "string", "enum": ["finish", "stop"]},
+            "answer": {"type": "string", "description": (
+                "The complete reply, corrections included: a child reports to its parent, a root replies in its owner "
+                "chat or Presence conversation, as context names. [words](row:…) by memory_read's address opens that "
+                "row in the app.")},
+            "answer_sha256": {"type": "string", "description": (
+                "The hash the host named for a whole reply of mine it keeps.")},
+            "rationale": {"type": "string", "description": (
+                "Required for a stop (what remains, whose step it is, why I end now) and when I finish before running "
+                "reviewers answer; over their findings, why I deliver. My human sees it on the task row.")},
+            "pending_review": {"type": "string", "enum": ["wait", "finish"], "description": (
+                "While a review of this result still runs: wait (the default) holds the finish for its verdict; "
+                "finish, where offered, delivers now, shown as Done with warnings, and the late verdict is kept for "
+                "me. A stop waits for nothing: to hear the reviewers first I call review_change(review_reference=..., "
+                "read=true), which waits for those still running in this process and sends nothing; after a restart it "
+                "returns what is recorded.")},
+            "swarm_comparison": {"type": "string", "description": "What helpers changed against working alone."},
+            "silent": {"type": "boolean", "default": False, "description": (
+                "With finish: any answer stays my internal note. Only for a wake, a scheduled root without a place, a "
+                "turn answering its place, a program's note or refused act, a letter's root, a root without a place "
+                "whose live message already reached my human. Refused while my human awaits a reply or the contract "
+                "owes an answer.")},
+            "summary": {"type": "string", "default": "", "description": "The gist, as said above."},
+            "about_work": {"type": "string", "description": (
+                "In my human's own turn: the exact id of the task it started or told that this final is about, so that a "
+                "Reply reaches it.")},
+            "fold_read": {"type": "boolean", "default": False, "description": (
+                "With summary, when this run read words here and owes nobody a reply: my other conversations show "
+                "this gist and the address in place of those rows until a page seals them. My human's words stay "
+                "whole.")},
         }, "required": ["action"]}}, _finish_task)
+
+
+def helper_finish_schema(schema: dict) -> dict:
+    """finish_task as a helper reads it: without the five fields that only a root's ending has, and with its own lead, so
+    its form offers nothing its call would lose or be refused for. A call that still sends one is answered as before."""
+    schema = copy.deepcopy(schema)
+    fields = schema["parameters"]["properties"]
+    for name in ("pending_review", "about_work", "silent", "summary", "fold_read"):
+        fields.pop(name, None)
+    fields["answer"]["description"] = "The complete reply to my parent, corrections included."
+    fields["rationale"]["description"] = (
+        "Required for a stop (what remains, whose step it is, why I end now). With a finish: why I deliver over the findings "
+        "of a review I asked for, or before it answers. My human sees it on the task row.")
+    schema["description"] = _finish_lead(root=False)
+    return schema
 
 
 def _route_inspection_tool_entries() -> List[ToolEntry]:
