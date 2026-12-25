@@ -1,8 +1,6 @@
 # 1. High-Level Architecture
 
-I look here for what runs where: launcher, server, supervisor, the workers in which I think, interface, command line, phone, and the folder that holds what I know. Clients reach me only through one gateway. My modules one by one: §1.1 to §1.3.
-
-My launcher can recover a broken start only while it can be loaded itself (§2), and the server must do little itself, because everybody waits for it (§5).
+What runs where, in the desktop app, as a Linux service or on Android: launcher, server, supervisor, the workers in which I think, the folder with all I know. Page, command line and phone reach me through one gateway. The server must do little, as everybody waits for it (§5); the launcher can repair a start only while it can be loaded itself (§2). My modules: §1.1 to §1.3.
 
 ### Runtime topology
 
@@ -42,7 +40,7 @@ The entry's state is `on`, `off`, `other_copy` when it starts another copy of th
 
 **Keep running after the window is closed** (`OUROBOROS_DESKTOP_KEEP_RUNNING`) is offered where the app can live without a window (`OUROBOROS_DESKTOP_BACKGROUND=1`, Windows and macOS). With it on, a start at sign-in shows only the icon, unless the icon fails, a state cannot be read or my human has asked for the window (§9). I see both choices as `runtime_env.autostart` and `runtime_env.keep_running_after_close`.
 
-**While there is unfinished work,** the server's duty `stay_awake` (§5) asks the computer not to fall asleep from idleness (`stay_awake.py`). It uses a power assertion on macOS, a power request on Windows and `gnome-session-inhibit` in a GNOME session, and asks no other Linux desktop, no server machine and never the computer under a container. Work that only waits for a set time or a limit's reset counts only while the computer is known to be on mains power; work that waits for a person never counts. During a restart the launcher asks, because the old server's request ended with that server; apart from these two, nobody asks. Each holds at most one named request, which ends with its process and at the latest 600 seconds after its last renewal.
+**While there is unfinished work,** the server's duty `stay_awake` (§5.1) asks the computer not to fall asleep from idleness (`stay_awake.py`). It uses a power assertion on macOS, a power request on Windows and `gnome-session-inhibit` in a GNOME session, and asks no other Linux desktop, no server machine and never the computer under a container. Work that only waits for a set time or a limit's reset counts only while the computer is known to be on mains power; work that waits for a person never counts. During a restart the launcher asks, because the old server's request ended with that server; apart from these two, nobody asks. Each holds at most one named request, which ends with its process and at the latest 600 seconds after its last renewal.
 
 There is no setting for this. The screen still goes dark, a closed lid or Sleep still puts the computer to sleep, and a Windows laptop with Modern Standby drops the request on battery. `runtime_env.unattended` tells me whether this computer may fall asleep under my work when nobody is there.
 
@@ -76,7 +74,7 @@ A server that answers proves nothing about this app. If the build or installatio
 
 **A lock is held** only while the open file and the file at its path are the same and can be read. Its holder creates the file and removes it again, so a crash can leave one behind. Most callers go by the owner that the file names (`owner_aware_stale`): once that process is proved dead, they may take the file over at once, and until then its age never counts. A denied check proves nothing (format and older files: [PERSISTENCE](../PERSISTENCE.md)). The other callers wait until the file is old enough.
 
-Where the kernel enforces locks, a takeover also needs a new kernel lock on the same file, so a lock that is still held cannot be taken. On macOS and Linux the file also carries a mark that its holder had taken the lock completely. With this mark, getting the new kernel lock alone shows that the earlier hold is over, even if its number belongs to a living process again. Reading is enough to look at an old lock file, but a takeover prefers a descriptor that can write, because NFS may grant an exclusive lock (`LOCK_EX`) only there.
+Where the kernel enforces locks, a takeover also needs a new kernel lock on the same file, so a lock that is still held cannot be taken. On macOS and Linux the file also carries a mark that its holder had taken the lock completely. With this mark, getting the new kernel lock alone shows that the earlier hold is over, even if its number belongs to a living process again. Where no mark can stand (Windows, a folder without kernel locks), the file names its owner's birth beside the number, and a living process with another birth is not that owner. Linux keeps the number alone there, because each container numbers its processes for itself. Reading is enough to look at an old lock file, but a takeover prefers a descriptor that can write, because NFS may grant an exclusive lock (`LOCK_EX`) only there.
 
 When renewing shows that a hold is lost, the caller must drop the work it protected. A release removes only the file that was held: on macOS and Linux under the hold, on Windows after unlocking (`LockFileEx`) and closing it, trying for up to two seconds. Windows denies access to a file that is being deleted, so even a call that must not wait tries again up to four times. An old file that somebody else still has open there counts as held.
 
@@ -94,7 +92,7 @@ Where a Mac or Linux gives none of these, the date that `ps` prints counts, alwa
 
 When a command ends, its result is returned at once, even if some of its processes still run. The host makes sure of their end later: when the task that ran the command finishes, when a worker is idle, or at a stop, and on Linux also at the next command tracked in this way (`tracked_start`). While it cannot tell whether any are left, they stay recorded, and an idle worker that owns them is not let go. On Windows a handle is not cut to 32 bits, and a failed call to end a Job leaves the stop unconfirmed. A Panic can end by group or Job only what the process running the stop holds itself, because a saved record cannot carry a Job's handle; it reaches the rest through the records and the mark of the installation (§9 "Panic path").
 
-**Elsewhere:** bundled programs are described under **CLI / Headless Boundary**, and §6.6 says how quiet connections are kept open. The pinned Node is in `node_runtime.py`, which is loaded only when asked for.
+**Elsewhere:** bundled programs are described under **CLI / Headless Boundary**, and §6.12 says how quiet connections are kept open. The pinned Node is in `node_runtime.py`, which is loaded only when asked for.
 
 ### Gateway Boundary v1
 
@@ -219,7 +217,7 @@ The launcher uses this folder unless a setting names another one (§7.1). So doe
 │   │   ├── update_letter.json ← description of an update
 │   │   ├── update_material.json ← the checked range of changes it is written from
 │   │   ├── projects.json ← the Projects, deleted ones included
-│   │   ├── projects.json.committed ← a copy to restore them from, valid only while `projects.json.lock` confirms it (§6.5)
+│   │   ├── projects.json.committed ← a copy to restore them from, valid only while `projects.json.lock` confirms it (§6.15)
 │   │   ├── project_task_bindings.json ← an older version's list of each Project's tasks; imported at boot into current.sqlite
 │   │   ├── ui_preferences.json ← my human's interface choices (layout, widgets, voice, pinned models) and what they have seen
 │   │   ├── i18n/<tag>.json ← translations of the interface, beside `<tag>.pending.json`

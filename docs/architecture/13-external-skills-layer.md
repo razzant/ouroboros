@@ -1,8 +1,8 @@
 # 13. External Skills Layer
 
-Skills give me new tools, scripts and screens. I find them with `skill_search`, add them with `skill_install` and have them checked with `skill_review`.
+Skills give me new tools, scripts and screens. I find them with `skill_search`, add them with `skill_install` and have them checked with `skill_review`. Switching one on is neither a review nor a grant.
 
-Switching a skill on does not by itself let it run ("Skill gates"). Telegram, desktop actions, letters to other agents and live calls stand in §13.1.
+"Skill gates" below says what a skill needs before it runs. Telegram, desktop actions, letters to other agents and live calls stand in §13.1.
 
 ### Finding and using a skill
 
@@ -42,6 +42,7 @@ The ledger keeps the verdict, and the gate below decides from its copy, `review.
 | Failed preflight | not admitted | not admitted |
 
 - To accept files myself after an edit, I need an earlier verdict of reviewers on this skill; one without findings is enough. After a review that ended without a verdict I need that review's reference (`review_reference`). A review that is still running does not count.
+- For an installed skill it is not asked whether the reviewers had the files. A review without blockers admits them even if its only reviewer, without tools, got just an index because the files did not fit.
 - The **preflight** is the part of the check that needs no model. A preflight failure stays `PENDING`, never overridable `BLOCKERS`: my own acceptance runs this check again and does not help while it fails, because a failed check is a fact about the files, not an opinion (`preflight_failed`).
 - Two kinds of skill follow the right-hand column until a new release is installed, even if their source required a review: one whose install record was converted from an older format, and one that my human updated with "Update without review" (`owner_skip`), even after an edit has voided the acceptance that this update gave.
 - In Cyber Pro, the widest level of Access, the gate informs me and stops nothing, neither a skill whose preflight failed nor the publishing of one (§6). But this level by itself grants a skill no key and no permission, and my own judgment stays (BIBLE P0, P3).
@@ -125,7 +126,7 @@ An extension is normally loaded into the processes of the app. If it brings pack
 
 An extension can choose the model for new work, as a **model router**, or ask a model from within one of its own tools. `extension_routing.py` runs both under the rules and the consent of my human ([routing admission](06-2-model-calls-and-budget.md#routing-rules), [PluginAPI](11-1-what-is-frozen.md) §11.1). The host makes the call and charges it to the work that asked. Before each send it checks that the extension is still the loaded version and that the text goes only to the **recipient** that my human confirmed, this model over this saved connection; a new key for that connection needs a new confirmation. The consent names the accepted files and their installation, so changed code needs a new one and a restart does not. A handler in a child process can ask a model as long as it runs, but its cleanup code cannot. Authors read [CREATING_SKILLS](../CREATING_SKILLS.md#model-routers-ask_model-and-read_source).
 
-**What such a tool may read.** As far as my human allowed it, `work_sources.py` gives it the calling work's material: its room's messages, the verified message it replies to, my human's decisions, later additions and any Project notes. If a helper calls the tool, it gets only the helper's files and these notes. References valid for this one call open older pages and the text of permitted files, without searching other rooms and without opening a path that the caller names. What could not be read is named as a gap. One such gap is a Reply of my human to a part of a letter that I exchange with another Ouroboros (MultiBrain, §12.1): the tool gets no reference to that part. After a read, the tool's later reads and model calls are refused if my human has changed the recipient or the permitted sources; it must then be called again.
+**What such a tool may read.** As far as my human allowed it, `work_sources.py` gives it the calling work's material: its room's messages, the verified message it replies to, my human's decisions, later additions and any Project notes. If a helper calls the tool, it gets only the helper's files and these notes. References valid for this one call open older pages and the text of permitted files, without searching other rooms and without opening a path that the caller names. What could not be read is named as a gap. One such gap is a Reply of my human to a part of a letter that I exchange with another Ouroboros (§12.1 "Linked Ouroboros"): the tool gets no reference to that part. After a read, the tool's later reads and model calls are refused if my human has changed the recipient or the permitted sources; it must then be called again.
 
 ### Service sign-in
 

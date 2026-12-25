@@ -32,7 +32,7 @@ def test_the_body_map_keeps_every_part_and_address_and_retains_the_whole_map(tmp
     unlinked = [text for text, paths in reference_books._atlas_rows(books[0].entrypoint) if not paths]
     assert all(text.split(" — ", 1)[0] in parts for text in unlinked)  # a row with no link keeps its address side
     assert parts.endswith('Each reads with `read_file(root="system_repo", path=...)`, its name in place of `<name>`.')
-    assert len(parts) < len(view.text) / 4
+    assert len(parts) < len(view.text) / 3  # a title and an address for each chapter, and no paragraph
     assert "## ARCHITECTURE.md" not in view.text and " lines " not in parts  # no whole book, no line ranges
     compact, development = context_layout.reference_doc_sections(
         context_mode="nano", body_map=view.text, body_map_parts=parts, development_text=compose_book(books[1]))

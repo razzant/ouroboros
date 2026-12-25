@@ -163,14 +163,16 @@ function replacementTarget(row) {
 
 /**
  * The release this entry would update the installed copy to. A registry names a version and an author, not a digest (''). A
- * copy with no author on record follows this entry's from then on, whatever its version, also when none is named (the newest).
+ * copy with no author on record follows this entry's from then on (`unsigned`: the update chooses it), whatever its version,
+ * also when none is named (the newest).
  */
 export function offeredUpdate(item, installed) {
     const { update_available: update, release } = installed?.install || {};
     if (!item.registry_slug) return update?.digest && item.digest === update.digest ? update : null;
     const newer = item.version && release?.version && release.version !== item.version && installedHere(item, installed);
-    return newer || authorUnknown(item, installed)
-        ? { version: item.version || '', digest: '', source_key: item.source_key || '',
+    const unsigned = authorUnknown(item, installed);
+    return newer || unsigned
+        ? { version: item.version || '', digest: '', ...(unsigned && { unsigned }),
             author: item.registry_slug.includes('/') ? item.registry_slug.split('/')[0] : '' } : null;
 }
 

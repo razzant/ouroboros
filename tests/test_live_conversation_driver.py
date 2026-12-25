@@ -190,9 +190,9 @@ class NextConnectionSession(Session):
 
 
 @pytest.mark.parametrize('engine,languages,said,renews', [
-    ('no method', ['ru-RU'], 'a short reconnection at the next pause applies it', True),
-    ('next connection', ['ru-RU'], 'only when it starts a fresh connection for another reason, or on the next call', False),
-    ('refuses', ['ru-RU'], 'a short reconnection at the next pause applies it', True),
+    ('no method', ['ru-RU'], 'A short reconnection at the next pause applies it', True),
+    ('next connection', ['ru-RU'], 'only when it starts a fresh connection for another reason; until then', False),
+    ('refuses', ['ru-RU'], 'A short reconnection at the next pause applies it', True),
     ('takes', ['ru-RU'], 'The engine accepted ru-RU for speech recognition now', False),
     ('takes', ['ru-RU', 'en-US'], 'takes one language at a time, so with several recorded it now detects', False),
 ])

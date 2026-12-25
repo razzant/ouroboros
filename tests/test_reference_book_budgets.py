@@ -109,7 +109,7 @@ def _assert_no_unapproved_growth(capsys, path: str, measure, paid=lambda base: 0
     """Fails on each total of ``measure(ref)`` that grew by more than ``paid(base)`` unless the owner allowed it, and in
     every mode on a side that cannot be measured: an unknown size is never one that fits, and never an absent text."""
     if not measures_one_change(os.environ):
-        pytest.skip("a push to a release branch spans many changes; the rule measures one")
+        pytest.skip("a release push spans many changes; the rule measures one")
     named = os.environ.get(BASE_REF_ENV)
     base = growth_base(REPO, named)
     if not base:

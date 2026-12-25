@@ -28,7 +28,7 @@ from ouroboros.tools.registry import ToolRegistry
 from ouroboros.llm_claudexor import ModelTurnState
 from ouroboros.model_wait import OWNER_WORDS_WAITING, ModelWaitInterrupted, pause_control_kind
 from ouroboros.loop_completion_schema import (append_ordinary_tool_reply, drain_before_completion, hold_selection_for_context,
-                                              refused_door_end, resolve_completion_selection)
+                                              owe_revision, refused_door_end, resolve_completion_selection)
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.held_note_relay import revalidate_restored
 from ouroboros.reply_source import append_opening_reply
@@ -269,9 +269,8 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
         if getattr(ctx, "_completion_selected", None) is not None:  # its finish, whose diagram repair was cut, goes with it
             hold_selection_for_context(tools, limit_ctx, origin="resume", words=("owner_input_changed",))
             return None
-        ctx._delivery_candidate.finalization_control = "owner_revision_required"
-        if ctx._delivery_candidate.control_episode_seen:
-            _arm_delivery_control(tools, limit_ctx, limit_ctx.llm_trace, control="owner_revision_required")
+        if ctx._delivery_candidate.finalization_control != "owner_revision_required":  # else its author was told
+            owe_revision(tools, limit_ctx, limit_ctx.llm_trace)
         observe_completion_hold(tools, limit_ctx, "resume", "owner_input_changed")
         return None
     from ouroboros.delivery_facts import note_checked, offer_checked
@@ -435,15 +434,17 @@ def _provider_unavailable_result(
     llm_trace = getattr(ctx, "llm_trace", None)
     llm_trace = llm_trace if isinstance(llm_trace, dict) else {}
 
+    def host_text(usage=ctx.accumulated_usage):  # the host's own words for this ending
+        return _provider_terminal_fallback_text(
+            usage, round_idx=ctx.round_idx, is_context_overflow=show_overflow, is_transport_wait=is_transport_wait,
+            waited_sec=waited_sec, is_deadline_exhausted=is_deadline_exhausted, control_reason=control_reason,
+            wait_cause=wait_cause)
+
     def with_terminal_notice(text, usage, trace):
         # Host presentation is separate from the byte-exact model/salvage result.
         # Use the final usage facts: a forced call can itself end unresolved.
         if str(usage.get("reason_code") or "") not in {"", "deadline_local"}:
-            usage["terminal_provider_notice"] = notice = _provider_terminal_fallback_text(
-                usage, round_idx=ctx.round_idx, is_context_overflow=show_overflow, is_transport_wait=is_transport_wait,
-                waited_sec=waited_sec, is_deadline_exhausted=is_deadline_exhausted,
-                control_reason=control_reason, wait_cause=wait_cause,
-            )
+            usage["terminal_provider_notice"] = notice = host_text(usage)
             usage.pop("terminal_provider_cause", None)
             cause = terminal_display_cause(usage, ctx.round_idx)
             if cause in {"provider_outcome_unknown", "unattributed_403"}:
@@ -525,15 +526,7 @@ def _provider_unavailable_result(
             salvaged = latest_llm_response_text(pathlib.Path(ctx.drive_root), ctx.task_id) or ""
         except Exception:
             log.debug("latest_llm_response_text salvage failed", exc_info=True)
-    if salvaged:
-        fallback = salvaged
-    else:
-        fallback = _provider_terminal_fallback_text(
-            ctx.accumulated_usage, round_idx=ctx.round_idx, is_context_overflow=show_overflow,
-            is_transport_wait=is_transport_wait, waited_sec=waited_sec,
-            is_deadline_exhausted=is_deadline_exhausted,
-            control_reason=control_reason, wait_cause=wait_cause,
-        )
+    fallback = salvaged or host_text()
     if is_context_overflow:
         reason = size_refusal_cause(ctx.accumulated_usage) if show_overflow else "provider_unavailable"
         # Stamped before composing, as every rail is: the composer may end it on the owner's Stop now.
@@ -596,7 +589,8 @@ def _provider_unavailable_result(
     )
     try:
         text, usage, llm_trace = _forced_final_answer(
-            ctx, prompt=prompt, fallback_text=fallback,
+            ctx, prompt=prompt,  # a deadline's own line: an answer it finds overtaken stands quoted under it
+            fallback_text=host_text() if is_deadline_exhausted and candidate is not None else fallback,
             reason_code="deadline_local" if is_deadline_exhausted else "provider_unavailable",
             provider_terminal=not is_deadline_exhausted,
             fallback_host_words=None if is_deadline_exhausted else not salvaged,
@@ -1386,7 +1380,6 @@ from ouroboros.loop_delivery import (  # noqa: E402, F401 -- intentional public 
     _ensure_explicit_acceptance_binding,
     _forced_unaccepted_binding,
     _live_delivery_candidate,
-    with_kept_answer,
     _current_delivery_candidate,
     _degrade_retained_delivery_candidate,
     _merge_finalization_trace,

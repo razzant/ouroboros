@@ -1,6 +1,6 @@
 # 4. Server API Endpoints
 
-The page, CLI and skills reach me by these routes.
+The page and the command line reach me by these routes, collected in `gateway/router.py` (`/` and static files: `server.py`), skills by the Host Service (§12). `GET /api/contract` gives most shapes. Tests check that a route has its row, not what the row says: when I change a handler, I correct it myself.
 
 ### Who is let in
 
@@ -10,7 +10,7 @@ Every request to my server first passes `NetworkAuthGate` in `ouroboros/server_a
 
 **Does it carry the key of a linked Ouroboros?** Another installation of Ouroboros can be linked to mine and send me messages, called letters (§12.1). Its key in `X-Ouroboros-Link` opens the routes under `/api/letters` and nothing else, and a one-time invitation opens only `POST /api/peer-links/introduce`. On this server the key and the invitation count only in a direct connection from this computer; with any other address or a proxy's header the answer is 403. A linked installation on another computer connects to a separate listener, the letters door, which serves only these routes and `POST /api/letters/channel`, found only there (§12.1, `PEER_DOOR_ENDPOINTS`).
 
-**Does it know the password?** This question is asked only if my human has set a network password and the request does not come from a loopback address (`127.0.0.1`, `::1`). A visitor who comes through a program on this computer looks local, so a proxy here has to name the visitor's address in `X-Forwarded-For`. The server believes this header only from the addresses in `FORWARDED_ALLOW_IPS`, by default `127.0.0.1`. The Telegram bridge checks its visitors itself. `OUROBOROS_NETWORK_PASSWORD` in the environment overrides the saved setting; if neither is set, anyone who reaches the port is let in. If the settings cannot be read, the last answer stays in force, whether there was a password or not (`state/network_password.digest`). If it is known only that there was one, nobody can sign in from the network, and the sign-in page says what to repair. A browser signs in once and keeps an HMAC-signed cookie. A program may send the password with each request instead. A request with neither gets 401, or 303 to the sign-in page if the served interface has a sign-in page and a page was asked for. A WebSocket is refused with the code 4401. A browser reports this code and 4403 only as 1006, so a page learns from a request, not from the socket, that it has to sign in. Five things stay open without a password: `/api/health`, the sign-in page with its files, sign-out, the script for widget frames, and `/auth/mcp-client.json`, by which the service that signs me in to an MCP server recognises my client (CLIENT_CONTRACT §3).
+**Does it know the password?** This question is asked only if my human has set a network password and the request does not come from a loopback address (`127.0.0.1`, `::1`). A visitor who comes through a program on this computer looks local, so a proxy here has to name the visitor's address in `X-Forwarded-For`. The server believes this header only from the addresses in `FORWARDED_ALLOW_IPS`, by default `127.0.0.1`. The Telegram bridge checks its visitors itself. `OUROBOROS_NETWORK_PASSWORD` in the environment overrides the saved setting; if neither is set, anyone who reaches the port is let in. If the settings cannot be read, a running server goes by the last answer it read, whether there was a password or not. If it has read none since its start, nobody can sign in from the network, and the sign-in page says what to repair; this computer itself still gets in. A browser signs in once and keeps an HMAC-signed cookie. A program may send the password with each request instead. A request with neither gets 401, or 303 to the sign-in page if the served interface has a sign-in page and a page was asked for. A WebSocket is refused with the code 4401. A browser reports this code and 4403 only as 1006, so a page learns from a request, not from the socket, that it has to sign in. Five things stay open without a password: `/api/health`, the sign-in page with its files, sign-out, the script for widget frames, and `/auth/mcp-client.json`, by which the service that signs me in to an MCP server recognises my client (CLIENT_CONTRACT §3).
 
 A widget's frame has no session. It reads through a **lease**, an address with a token in it (§3 "Module widget bridge", CLIENT_CONTRACT §11). A lease opens only the files, or only the skill's own routes, for which it was issued. The gate answers these reads itself and asks none of the three questions, because the token is enough.
 
@@ -333,7 +333,7 @@ The Files page and its routes work inside one chosen folder, the root. A symboli
 
 A file sent into a chat is different: it is stored in `data/uploads` and opened by its stored name (`?upload=<id>`, `chat_uploads.open_upload`), even if the root changes or disappears.
 
-The handlers are in `ouroboros/gateway/files.py`. `tests/test_gateway_parity.py` keeps these routes (`file_browser_routes()`) equal to their entries in `endpoint_index.py`.
+The handlers are in `ouroboros/gateway/files.py`. They do their disk work in threads, so the rest of the program goes on while a big folder is being deleted or copied or a drive does not answer. Changes to files still go one after another. `tests/test_gateway_parity.py` keeps these routes (`file_browser_routes()`) equal to their entries in `endpoint_index.py`.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -343,7 +343,7 @@ The handlers are in `ouroboros/gateway/files.py`. `tests/test_gateway_parity.py`
 | GET | `/api/files/download` | A file to save, or with `upload` a chat file. |
 | POST | `/api/files/upload` | Uploads a file into a folder; a name that is taken gives 409 |
 | POST | `/api/files/mkdir` | Makes a folder |
-| POST | `/api/files/write` | Overwrites the whole text file with the text as sent, even if the file changed after it was read; its mode stays, and so does a link to it. It makes a new file only with `create`. |
+| POST | `/api/files/write` | Overwrites the whole text file with the text as sent; its mode stays, and so does a link to it. With `expected`, the text that the edit began from, a file that holds another text by now stays as it is (409). Without it the file is overwritten even if it changed after it was read. It makes a new file only with `create`. |
 | POST | `/api/files/delete` | Deletes a file, or a folder with everything in it, for good. If the request names the kind that the list showed (`type`) and another kind stands there now, nothing is deleted (409). |
 | POST | `/api/files/transfer` | Copies or moves a file or folder, as `mode` says; a name that is taken at the destination gives 409 |
 | POST | `/api/chat/upload` | Takes a file that a message is about to carry |

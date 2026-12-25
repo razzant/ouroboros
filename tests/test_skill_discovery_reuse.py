@@ -150,6 +150,33 @@ def test_each_change_is_seen_and_the_reuse_equals_a_fresh_discovery(install, tmp
     assert (after == before) is (change == "unrelated_state")
 
 
+@pytest.mark.parametrize("unread", ["scripts", "SKILL.md"])
+def test_a_package_that_could_not_be_read_once_is_read_again(install, monkeypatch, unread):
+    """One failed read, of a payload folder or of the manifest, costs the skill that one discovery: the next has it whole,
+    though no file of it moved, and its neighbours are still not read again."""
+    data, counts = install
+    healthy, faults = _fresh(data), [data / "skills" / "external" / "beta" / unread]
+    reuse._DIGESTS.clear()  # a cold look, as after a start
+    listed, read = os.scandir, pathlib.Path.read_text
+
+    def failing(real):
+        def once(path, *args, **kwargs):
+            if faults and pathlib.Path(path).resolve() == faults[0].resolve():
+                faults.clear()
+                raise OSError(5, "Input/output error")
+            return real(path, *args, **kwargs)
+        return once
+
+    monkeypatch.setattr(os, "scandir", failing(listed))
+    monkeypatch.setattr(pathlib.Path, "read_text", failing(read))
+    missed = {skill.name: skill for skill in discover_skills(data)}
+    assert not faults and "unreadable" in missed["beta"].load_error and not missed["beta"].content_hash
+    assert missed["alpha"].content_hash and missed["gamma"].content_hash
+    held = counts["loads"]
+    assert _dump(discover_skills(data)) == healthy
+    assert counts["loads"] - held == (1 if KEEPS else 3)
+
+
 def test_a_manifest_written_in_a_connected_folders_standard_folder_is_seen(install, tmp_path, monkeypatch):
     """A connected folder's ``.agents/skills`` (``skill_sources.STANDARD_SKILL_FOLDERS``) is read one level below
     the two the walk lists: a manifest written into a package folder already there moves the inventory."""

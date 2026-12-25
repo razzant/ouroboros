@@ -765,7 +765,8 @@ def _check_ci_status_after_push(repo_dir: pathlib.Path) -> str:
     """Return each push workflow's state for the just-pushed SHA, or empty on error."""
     try:
         import urllib.request
-        token = os.environ.get("GITHUB_TOKEN", "").strip()
+        from ouroboros.tools.github import github_token_from_env_or_settings
+        token = github_token_from_env_or_settings()
         repo = os.environ.get("GITHUB_REPO", "").strip()
         if not token or not repo:
             return ""

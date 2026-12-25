@@ -21,7 +21,7 @@ import time
 from typing import Any, Callable, Optional
 
 from ouroboros.utils import utc_now_iso
-from supervisor.restart_returns import spend_queue_return
+from supervisor.restart_returns import spend_queue_return, unread_work_words
 from supervisor.work_stop_migration import normalize_for_restore
 from supervisor.restart_retention import exact_pause_row as _exact_pause_row
 from supervisor.task_admission import (
@@ -1385,7 +1385,8 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
             return None
         log.warning("Failed to restore pending queue from snapshot", exc_info=True)
         if waiting is not None:
-            raise RuntimeError(f"The saved task queue could not be restored ({type(exc).__name__}). {_RESTORE_REPAIR}") from exc
+            raise RuntimeError(unread_work_words(exc) or
+                               f"The saved task queue could not be restored ({type(exc).__name__}). {_RESTORE_REPAIR}") from exc
         return 0
 
 
