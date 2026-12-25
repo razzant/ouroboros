@@ -9,6 +9,8 @@ import os
 import pathlib
 import shutil
 import stat
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from io import BytesIO
@@ -265,6 +267,94 @@ def test_upload_limit_returns_413(monkeypatch: pytest.MonkeyPatch, tmp_path: pat
     assert response.status_code == 413
     payload = json.loads(response.body.decode("utf-8"))
     assert payload["error"] == "The file is larger than 1 MB." and not list(root.iterdir())
+
+
+# --- A copy takes its name when it is whole ---------------------------------------------------------------------------
+
+def _to_copy(root: pathlib.Path) -> dict[str, bytes | None]:
+    """A folder of three files, a file beside it and an empty place for their copies; and what a whole copy holds."""
+    (root / "big").mkdir(), (root / "to").mkdir()
+    for name in "abc":
+        (root / "big" / name).write_bytes(name.encode())
+    (root / "one.txt").write_bytes(b"one")
+    return {"big": None, "big/a": b"a", "big/b": b"b", "big/c": b"c"}
+
+
+def _copy(client: TestClient, name: str = "big"):
+    return client.post("/api/files/transfer", json={"source_path": name, "destination_dir": "to", "mode": "copy"})
+
+
+def test_a_program_closed_in_the_middle_of_a_copy_leaves_no_half_that_looks_whole(monkeypatch, tmp_path):
+    """It ends with ``os._exit``, which runs no cleanup: the half stays, but not under the folder's name, and the next copy
+    into that folder removes it. What another living program is copying there stays."""
+    whole = _to_copy(tmp_path)
+    script = ("import os, pathlib, sys\nfrom ouroboros.gateway import files\ncopied, real = [], files.store.copy_file_bytes\n"
+              "files.store.copy_file_bytes = lambda *ends: os._exit(9) if copied else copied.append(real(*ends))\n"
+              "files._copy_path(*map(pathlib.Path, sys.argv[1:]))\n")
+    closed = subprocess.run([sys.executable, "-c", script, str(tmp_path / "big"), str(tmp_path / "to" / "big")],
+                            cwd=pathlib.Path(file_browser_api.__file__).parents[2], timeout=120)
+    [left] = (tmp_path / "to").iterdir()
+    assert closed.returncode == 9 and left.name.startswith(".big.") and len(list(left.iterdir())) == 1
+    pid = file_browser_api._COPYING.fullmatch(left.name)[1]
+    theirs = left.with_name(left.name.replace(f".{pid}.", f".{os.getppid()}."))
+    theirs.mkdir()
+    assert _copy(_make_client(tmp_path, monkeypatch)).status_code == 200
+    assert _snapshot(tmp_path / "to") == {theirs.name: None, **whole}
+
+
+def _unreadable(root, monkeypatch):
+    (root / "big" / "b").chmod(0)
+
+
+def _kept(root, monkeypatch):  # Windows, while some program reads in the folder
+    monkeypatch.setattr(file_browser_api, "publish_new", lambda *ends, **_: (_ for _ in ()).throw(PermissionError(13, "in use")))
+
+
+def _locked(root, monkeypatch):  # the lock of a Mac's Finder, which a copy takes over
+    os.chflags(root / "big", stat.UF_IMMUTABLE)
+
+
+@pytest.mark.parametrize("trouble, status, lost", [
+    pytest.param(_unreadable, 500, {"big/b"}, marks=pytest.mark.skipif(
+        os.name == "nt" or not os.getuid(), reason="needs a file its owner cannot read")),
+    (_kept, 200, set()),
+    pytest.param(_locked, 200, set(), marks=pytest.mark.skipif(sys.platform != "darwin", reason="a Mac's flag")),
+])
+def test_a_copy_that_cannot_take_its_name_at_the_end_is_made_as_ever(monkeypatch, tmp_path, trouble, status, lost):
+    """What can be copied stands, the error names the person's own paths, and nothing is left under a hidden name."""
+    whole = _to_copy(tmp_path)
+    trouble(tmp_path, monkeypatch)
+    try:
+        answer = _copy(_make_client(tmp_path, monkeypatch))
+        assert answer.status_code == status, answer.text
+        assert not lost or (str(tmp_path / "to" / "big" / "b") in answer.json()["error"] and ".tmp." not in answer.text)
+        assert _snapshot(tmp_path / "to") == {name: held for name, held in whole.items() if name not in lost}
+    finally:
+        for folder in (tmp_path / "big", tmp_path / "to" / "big") if trouble is _locked else ():
+            os.chflags(folder, 0)
+
+
+@pytest.mark.parametrize("name", ["big", "one.txt"])
+def test_a_name_taken_while_the_copy_was_under_way_stays_whoevers_took_it(monkeypatch, tmp_path, name):
+    _to_copy(tmp_path)
+    copy_file_bytes = file_browser_api.store.copy_file_bytes
+
+    def meanwhile(*ends):
+        (tmp_path / "to" / name).write_bytes(b"theirs")
+        return copy_file_bytes(*ends)
+
+    monkeypatch.setattr(file_browser_api.store, "copy_file_bytes", meanwhile)
+    answer = _copy(_make_client(tmp_path, monkeypatch), name)
+    assert (answer.status_code, answer.json()["code"], answer.json()["name"]) == (409, "path_already_exists", name)
+    assert _snapshot(tmp_path / "to") == {name: b"theirs"}
+
+
+def test_a_read_only_file_is_copied_read_only_and_once(monkeypatch, tmp_path):
+    _to_copy(tmp_path)
+    (tmp_path / "one.txt").chmod(0o444)
+    assert _copy(_make_client(tmp_path, monkeypatch), "one.txt").status_code == 200
+    assert _snapshot(tmp_path / "to") == {"one.txt": b"one"} and not (tmp_path / "to" / "one.txt").stat().st_mode & 0o222
+    (tmp_path / "one.txt").chmod(0o644), (tmp_path / "to" / "one.txt").chmod(0o644)  # Windows removes no read-only file
 
 
 # --- The target exists: one 409 for mkdir, transfer and upload (CLIENT_CONTRACT §10) ----------------------------------

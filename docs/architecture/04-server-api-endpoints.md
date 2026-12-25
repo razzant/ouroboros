@@ -345,7 +345,7 @@ The handlers are in `ouroboros/gateway/files.py`. They do their disk work in thr
 | POST | `/api/files/mkdir` | Makes a folder |
 | POST | `/api/files/write` | Overwrites the whole text file with the text as sent; its mode stays, and so does a link to it. With `expected`, the text that the edit began from, a file that holds another text by now stays as it is (409). Without it the file is overwritten even if it changed after it was read. It makes a new file only with `create`. |
 | POST | `/api/files/delete` | Deletes a file, or a folder with everything in it, for good. If the request names the kind that the list showed (`type`) and another kind stands there now, nothing is deleted (409). |
-| POST | `/api/files/transfer` | Copies or moves a file or folder, as `mode` says; a name that is taken at the destination gives 409 |
+| POST | `/api/files/transfer` | Copies or moves a file or folder, as `mode` says; a name that is taken at the destination gives 409. A copy grows beside its place under a hidden name and takes its own when it is whole; the next copy into that folder removes what a closed program left there |
 | POST | `/api/chat/upload` | Takes a file that a message is about to carry |
 | DELETE | `/api/chat/upload` | Deletes such a file only while it waits for its message. A file that no longer waits is kept and gives 409; a missing one gives 404. After a restart no earlier file waits, so 409 does not prove that a message was sent. |
 
