@@ -162,9 +162,14 @@ def memory_payload(drive_root: pathlib.Path, tag: str) -> Dict[str, Any]:
 
 
 async def api_ui_i18n_get(request: Request) -> JSONResponse:
+    from ouroboros.server_liveness import held_reason
+
     drive_root = request_drive_root(request)
     try:
-        return JSONResponse(memory_payload(drive_root, memory.current_language()))
+        tag = memory.current_language()
+        if tag == LANGUAGE_NOT_CHOSEN and held_reason(request.app.state):  # the choice cannot be read: this window's last one
+            tag = normalize_language_tag(request.headers.get("x-ouroboros-language", "")) or tag
+        return JSONResponse(memory_payload(drive_root, tag))
     except Exception as exc:  # a read must answer; the error is the payload
         log.warning("ui i18n read failed", exc_info=True)
         return JSONResponse({**memory_payload(drive_root, LANGUAGE_NOT_CHOSEN), "memory_error": str(exc)})
