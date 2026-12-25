@@ -113,11 +113,13 @@ def review_credit_observed(usage: dict) -> bool:
 
 
 def incomplete_review_cash(usage: dict) -> bool:
-    """A priced portion or selected credits cannot silently become ordinary subscription usage."""
+    """A priced portion, selected credits or a refused claim's unknown cost cannot silently become ordinary subscription
+    usage."""
     from ouroboros._usage_response import provider_cost_value
     from ouroboros.review_records import reported_review_cost
 
-    if any(usage.get(key) is True for key in ("cost_estimated", "cost_invalid", "cost_partial")):
+    if (any(usage.get(key) is True for key in ("cost_estimated", "cost_invalid", "cost_partial"))
+            or (usage.get("claim_resolution") or {}).get("cost_kind") == "unknown"):
         return True
     if reported_review_cost(usage) is not None:
         return False

@@ -725,7 +725,7 @@ def _outcome_lines(ctx: Any, record: Dict[str, Any], fresh: Optional[set] = None
     lines += _seat_gap_lines(row for row in record.get("rows") or ()
                              if isinstance(row, dict) and (fresh is None or str(row.get("seat_id") or "") in fresh))
     from ouroboros.review_execution_projection import seat_marks_said
-    from ouroboros.review_ledger import ledger_root
+    from ouroboros.review_ledger import NOT_PERFORMED_PHRASES, ledger_root
     from ouroboros.review_seat_outcome import uncounted_answers
 
     lines += [f"{row['said']}\n{row['words']}".rstrip() for row in uncounted_answers(lambda: ledger_root(ctx), record, fresh)]
@@ -745,7 +745,8 @@ def _outcome_lines(ctx: Any, record: Dict[str, Any], fresh: Optional[set] = None
             review_participation(record), ", and whether it reached a reviewer is unknown")
         lines += [*([refusal] if refusal else []), f"No verdict was formed{sent}; the record names each seat's state."]
     elif aggregate not in {"PASS", "FAIL"}:
-        lines.append(f"No verdict was formed ({verdict.get('reason') or 'unknown'}); the record names each seat's state.")
+        reason = str(verdict.get("reason") or "unknown")
+        lines.append(f"No verdict was formed ({NOT_PERFORMED_PHRASES.get(reason, reason)}); the record names each seat's state.")
     return lines
 
 

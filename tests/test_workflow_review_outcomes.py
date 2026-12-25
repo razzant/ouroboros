@@ -166,6 +166,10 @@ _BRANCHES = {
     # An unparseable seat beside two answering ones is advisory: quorum met, no block reason.
     "pass_beside_unparseable": ([_seat("s1", "openai/a", _two_part()), _seat("s2", "anthropic/b", "[]"),
                                  _seat("s3", "google/c", "not valid json")], ("PASS", "pass", True, "")),
+    # So is no objection in words: it is no vote, but nothing passes over it.
+    "critical_not_counted": ([_seat("s1", "openai/a", _two_part()), _seat("s2", "anthropic/b", "[]"),
+                              _seat("s3", "google/c", "Here is my review:\n" + json.dumps([_CRITICAL]))],
+                             ("NOT_PERFORMED", "critical_not_counted", True, "critical_not_counted")),
     "quorum_failed": ([_seat("s1", "openai/a", "", verdict="ERROR"), _seat("s2", "anthropic/b", json.dumps([_CRITICAL])),
                        _seat("s3", "google/c", "", verdict="ERROR")], ("QUORUM_FAILED", "review_quorum", True, "review_quorum")),
     "coupling_not_performed": ([_seat("s1", "openai/a", "[]"), _seat("s2", "anthropic/b", "[]"), _seat("s3", "google/c", "[]")],
@@ -212,6 +216,10 @@ def test_the_gate_decides_each_aggregate_branch_once(candidate, monkeypatch, bra
     if branch == "quorum_failed":
         assert verdict["per_question"]["change"] == "FAIL", "the finding is recorded, the wave still has no quorum"
         assert "1 of 3" in signal
+    if branch == "critical_not_counted":
+        assert verdict["per_question"] == {"change": "PASS", "coupling": "PASS"} and ctx._last_review_critical_findings == []
+        assert "a critical finding stands in an uncountable answer; no PASS forms over it" in signal
+        assert "critical FAIL said: a key is committed" in signal, "the author reads the finding itself"
     if branch == "coupling_not_performed":
         assert "Part 2" in signal and "asked of: s1" in signal
         assert verdict["per_question"] == {"change": "PASS", "coupling": "unanswered"}, "asked of one seat that left it out"
@@ -280,12 +288,12 @@ def test_three_uncountable_coupling_answers_are_named_per_seat(candidate, monkey
     assert "No seat of this panel reads the work itself" in text and ctx._last_review_advisory_findings == []
 
 
-def test_a_critical_in_an_uncountable_matrix_stays_visible_under_an_aggregate_pass(candidate, monkeypatch):  # noqa: F811
+def test_no_pass_forms_over_a_critical_in_an_uncountable_matrix(candidate, monkeypatch):  # noqa: F811
     """One retrieving seat finds a critical coupling FAIL but writes a terse PASS on
     another item; the other two seats are clean. Part 2 reaches PASS on the two
-    countable answers (contract: the broken matrix is ``unanswered``), the gate
-    passes — and the discarded critical is still in the author's advisory list,
-    in the record's advisory findings and on the seat's own ledger row."""
+    countable answers (contract: the broken matrix is ``unanswered``), but the round
+    forms none over the critical: it is in the author's advisory list, in the record's
+    advisory findings and on the seat's own ledger row."""
     ctx = candidate
     broken = [{**_COUPLING_PASS[-1], "verdict": "FAIL", "severity": "critical",
                "reason": "the new helper bypasses the documented invariant on a live path"},
@@ -294,7 +302,7 @@ def test_a_critical_in_an_uncountable_matrix_stays_visible_under_an_aggregate_pa
                _seat("s3", "google/c", _two_part())]
     error = _dispatch(ctx, monkeypatch, _RETRIEVING_PANEL, results)
     verdict = ctx._last_review_verdict
-    assert error is None and verdict["aggregate"] == "PASS" and verdict["per_question"]["coupling"] == "PASS"
+    assert error is None and verdict["reason"] == "critical_not_counted" and verdict["per_question"]["coupling"] == "PASS"
     assert verdict["per_row"] == {"s1": "unanswered", "s2": "PASS", "s3": "PASS"}
     assert ctx._last_review_critical_findings == [], "nothing uncountable is counted"
     typed = ctx._last_review_advisory_findings
@@ -321,8 +329,8 @@ def test_a_discarded_critical_reaches_the_author_when_the_whole_row_is_uncountab
                                                                                      unreadable):
     """The seat above also writes ``change: []`` with ``change_clean: false`` — a contradiction, so
     Part 1 is unanswered too and NO part of the row is countable: the record is ``parse_failure``
-    (contract: the row stays whole, nothing of it is counted; quorum and the aggregate are the two
-    clean seats'). The author still sees everything the seat said: ``review_model_parse_failure``
+    (contract: the row stays whole, nothing of it is counted; the quorum is the two clean seats', and
+    no PASS forms over the critical). The author still sees everything the seat said: ``review_model_parse_failure``
     for the row, the per-part ``review_<part>_unanswered`` errors, and the discarded critical FAIL
     with its reason — the same diagnostics a responded seat's uncountable part gets. Control: a seat
     whose text carries no object at all has no answers to diagnose and ends at the row-level entry."""
@@ -334,7 +342,8 @@ def test_a_discarded_critical_reaches_the_author_when_the_whole_row_is_uncountab
     results = [_seat("s1", "openai/a", s1_text), _seat("s2", "anthropic/b", _two_part()), _seat("s3", "google/c", _two_part())]
     error = _dispatch(ctx, monkeypatch, _RETRIEVING_PANEL, results)
     verdict = ctx._last_review_verdict
-    assert error is None and verdict["aggregate"] == "PASS" and verdict["per_question"]["coupling"] == "PASS"
+    assert error is None and verdict["reason"] == ("pass" if unreadable else "critical_not_counted")
+    assert verdict["per_question"]["coupling"] == "PASS"
     assert ctx._last_review_critical_findings == [], "nothing uncountable is counted"
     raw = next(r for r in ctx._last_triad_raw_results if r["slot_id"] == "s1")
     assert raw["status"] == "parse_failure"

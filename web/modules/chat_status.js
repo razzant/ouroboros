@@ -1,9 +1,11 @@
-// Paints one room's status badge and fallback typing mark from current facts.
+// Paints one room's status badge and its typing bubble from current facts.
 // History row writes stay synchronous and ordered while room-wide status and work-list updates wait for the outer write.
 import { isForegroundLiveCard } from './chat_activity.js';
+import { TEXT_TYPES } from './chat_reply_excerpt.js';
 import { patchChromeAttribute, patchChromeText, refreshScopedChrome } from './i18n.js';
 import { measure } from './layout_batch.js';
-import { statusMarkHtml } from './status_mark.js';
+import { SETTLED_QUIZ_STATES } from './question_presentation.js';
+import { paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { ownStopPress, roomStatusView } from './work_status.js';
 
 // ↓: navigation, coalesced remote activity (not a live region), and busy/Retry for the present read (style.css).
@@ -25,7 +27,7 @@ export function refreshLatestLabels(button) {
 
 export function createChatStatus({ statusBadge, ws, hostStart, workState, liveCardRecords,
     pendingSubmissions, catchingUp, isAway, withStableViewport, paintRoomWork }) {
-    let historyRoomUpdate = null, typingEl;
+    let historyRoomUpdate = null, typingEl, typing = '';  // the shape the bubble shows, '' while it is hidden
 
     function mountTyping(feed, idPrefix) {
         typingEl = feed.ownerDocument.createElement('div');
@@ -72,13 +74,52 @@ export function createChatStatus({ statusBadge, ws, hostStart, workState, liveCa
             sending: pendingSubmissions.size > 0, stopping: ownStopPress(state, liveCardRecords) });
     }
 
-    function setTypingIndicatorVisible(visible) {
-        const display = visible ? '' : 'none';
-        if (typingEl.style.display === display) return false;
+    function paintTyping(shape) {
+        if (shape === typing) return false;
+        typing = shape;
         return withStableViewport(() => {
-            typingEl.style.display = display;
+            if (shape) paintStatusMark(typingEl.firstElementChild, { shape, hue: 'ink' });
+            typingEl.style.display = shape ? '' : 'none';
             return true;
         });
+    }
+
+    /**
+     * What the typing bubble shows, '' for nothing. Under the owner's last message it stands for his words: while they
+     * are sent, then while the work that answers them (it names the message, or the message's receipt names it) has put
+     * no words, question or card below them. Another work's card never hides it, and it moves only while that work does.
+     * Words whose own row doubts their delivery have none until a work names them. Work that answers no message here
+     * shows it only where no card runs.
+     */
+    function typingShape(moving) {
+        const below = [];
+        let message = typingEl.previousElementSibling;
+        for (; message; message = message.previousElementSibling) {
+            if (!message.classList.contains('user')) below.push(message);
+            else if (!message.dataset.declaredAuthor) break;  // a program's letter is not his message
+        }
+        const { clientMessageId: id, rowAddress: address } = message?.dataset || {};
+        // The running work his words were handed to: the host holds it to an answer.
+        const receipt = message?.querySelector('.msg-routing-annotation')?.dataset;
+        const reader = receipt?.annotationAction === 'mailbox_delivery'
+            && ['delivered', 'read'].includes(receipt.annotationStatus) && receipt.annotationTask;
+        // The row itself doubts that his words arrived (chat_attachments.js): nobody is known to have them.
+        const doubted = message?.querySelector('[data-ingress-unconfirmed], [data-unconfirmed-action], [data-ingress-saved="unconfirmed"]');
+        const works = workState().works || [];
+        const own = works.filter((work) => work.episode?.live
+            && (id && work.client_message_id === id || reader && work.episode.task_id === reader));
+        const moves = (work) => work.mark === 'moving';
+        // A question's card names its work inside the row, and speaks for it until it is settled.
+        const asks = (card) => (card && !SETTLED_QUIZ_STATES.includes(card.dataset.state) ? card.dataset.taskId : '');
+        const speaker = (row) => row.dataset.taskId || asks(row.querySelector('.chat-quiz-card'));
+        const answers = (row) => TEXT_TYPES.has(row.dataset.systemType || '')
+            && own.some((work) => work.episode.task_id === speaker(row))
+            || address && row.querySelector('.chat-quote[data-derived="1"]')?.dataset.address === address;
+        const sent = id && !doubted && pendingSubmissions.get(id)?.queued === false;
+        if ((sent || own.length) && !below.some(answers)) return moving && (sent || own.some(moves)) ? 'moving' : 'still';
+        // A work that has answered needs no bubble under its own words, and a send in doubt is no work.
+        const others = !(own.length || doubted) || works.some((work) => moves(work) && !own.includes(work));
+        return moving && others && !hasForegroundCard() ? 'moving' : '';
     }
 
     // Active blocks host their own running indicator.
@@ -92,7 +133,7 @@ export function createChatStatus({ statusBadge, ws, hostStart, workState, liveCa
     function paintChatStatus() {
         const derived = deriveChatStatus();
         setStatus(derived);
-        return setTypingIndicatorVisible(derived.mark === 'moving' && !hasForegroundCard());
+        return paintTyping(typingShape(derived.mark === 'moving'));
     }
 
     // A room away draws no status: its paused socket view is no outage; it derives the status again on its return.
@@ -150,8 +191,6 @@ export function createChatStatus({ statusBadge, ws, hostStart, workState, liveCa
             const seed = deriveChatStatus();
             if (ws.isConnected?.()) setStatus(seed);
         },
-        typingVisible: () => typingEl.style.display !== 'none',
-        // During replay, a temporary hide can clamp the feed and move an inner timeline's reading place.
-        hideTypingIndicatorOnly: () => historyRoomUpdate ? syncChatStatus() : setTypingIndicatorVisible(false),
+        typingVisible: () => Boolean(typing),
     };
 }

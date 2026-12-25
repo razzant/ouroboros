@@ -297,7 +297,7 @@ def open_facts(record: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
     updated = dict(record)
     if row.get("type") == c.START_LOOKED_UP:
         updated["start_lookup"] = {key: str(row.get(key) or "") for key in (
-            "store_id", "engine_version", "reason", "requested_at", "ts")}
+            "store_id", "engine_version", "asked", "reason", "requested_at", "ts")}
     elif row.get("type") == c.REMOTE_START_PHASE:
         _advance_phase(updated, row)
     else:
