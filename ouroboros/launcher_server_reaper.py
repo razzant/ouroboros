@@ -3,7 +3,8 @@
 ``kill_runtime_orphans`` is the close/Panic finalizer for recorded server and
 companions; ``QuitEngineStop`` then ends the owned engine on an explicit Quit only;
 ``PanicExit`` names the one thread that runs a Panic exit; ``yield_to_panic_exit`` keeps every other end of the
-launcher from running beside it;
+launcher from running beside it; ``watch_saved_panic`` carries out a Panic that reaches a launcher without a window as
+a saved file;
 ``end_process`` is the terminal exit, decided with the launcher's own Panic acceptance.
 The discovery sweep described below runs only at startup.
 
@@ -39,6 +40,7 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import re
 import subprocess
 import threading
 import time
@@ -66,6 +68,8 @@ _SETTLE_SEC = 0.05
 # How long a signalled pid gets to actually die before it is counted a survivor.
 _CONFIRM_DEADLINE_SEC = 1.0
 PANIC_EXIT_WAIT_SEC = 30.0  # another exit's longest wait for the Panic exit that owns the process
+SAVED_PANIC_GRACE_SEC = 5.0  # a server that took the Panic itself has ended by then (``watch_saved_panic``)
+BUILD_STOP_WAIT_SEC = 3.5  # the phone app's build, told by the same latch, has ended by then (as above)
 
 
 def end_process(code: int, local=None) -> None:
@@ -131,6 +135,87 @@ class PanicExit(threading.Event):
                 if owed:
                     take(True)
         return run
+
+
+def request_captured_stops(child, notes: list) -> None:
+    """Panic's stop requests for what this launcher itself started: its server's tree, then its bootstrap commands. Each
+    is asked whatever became of the other; ``notes`` takes the lines to log later."""
+    try:
+        proc, job = child()
+        if proc is not None and proc.poll() is None:
+            if _pl.IS_WINDOWS:
+                stopped = _pl.request_process_tree_kill(proc, job_handle=job)
+                notes.append((f"Panic captured server stop: {stopped}", None))
+            else:
+                # Capture descendants before server exit orphans workers' separate-session children.
+                _pl.kill_process_tree(proc)
+    except Exception as exc:
+        notes.append(("Captured server stop request failed; installation Panic continues.", exc))
+    finally:  # the bootstrap requests too, before the coordinator: a frozen POSIX child has no guardian (#5015)
+        try:
+            from ouroboros.launcher_bootstrap import stop_bootstrap_commands
+
+            notes.append((f"Bootstrap stop requests: {stop_bootstrap_commands()}", None))
+        except Exception as exc:
+            notes.append(("Bootstrap stop request failed; installation Panic continues.", exc))
+
+
+def _panic_placed(path) -> tuple:
+    """The file at Panic's name: its inode, the whole second it was written and whether it holds anything; () for none."""
+    try:
+        entry = os.lstat(path)
+    except OSError:
+        return ()
+    return entry.st_ino, int(entry.st_mtime), entry.st_size > 0
+
+
+def watch_saved_panic(shutdown, child, exiting, lifecycle) -> threading.Thread:
+    """Android's launcher has no window or tray to press Panic in: it carries out one that reaches it as its saved input.
+    Stop saves that (``android/bootstrap/core-control``) before it asks the core, which may still be starting, or hang.
+
+    Every such input is a new file at the one name; boot only empties the one it received, in place. So a file other
+    than the one that stood when Start was pressed (``OUROBOROS_PANIC_AT_START``) is a Panic pressed since, received or
+    not. A server that took it itself ends within the grace, and this launcher by it; else the stop here is a tray
+    Panic's, with this launcher's own exit code. ``child``: its server's Popen and Job; ``exiting``: which thread owns
+    the Panic exit; ``lifecycle``: the thread that starts its servers, None before the first."""
+    from ouroboros.config import DATA_DIR
+    from ouroboros.installation_stop import panic_input_path
+    from ouroboros.server_control import _bounded, execute_panic_stop, panic_input_stands
+
+    path = panic_input_path(DATA_DIR)
+    pressed = os.environ.get("OUROBOROS_PANIC_AT_START", "")  # empty: nobody could tell, so this looks itself
+    named = re.fullmatch(r"(\d+) (\d+)", pressed)
+    stood = () if pressed == "none" else (int(named[1]), int(named[2]), True) if named else _panic_placed(path)
+
+    def pressed_since() -> bool:
+        now = _panic_placed(path)
+        return bool(now) and (not stood or now[0] != stood[0] or now[2] and now[1] != stood[1])
+
+    def serving() -> bool:
+        server = child()[0]
+        return server is not None and server.poll() is None
+
+    def run() -> None:
+        while not pressed_since():
+            if shutdown.wait(1.0):
+                return
+        if served := serving():
+            shutdown.wait(SAVED_PANIC_GRACE_SEC)
+        if not exiting.claim():
+            return
+        shutdown.set()
+        notes = [("Saved Panic: this launcher stops the installation.", None)]
+        request_captured_stops(child, notes)
+        if not served and (starting := lifecycle()) and starting.is_alive():
+            starting.join(BUILD_STOP_WAIT_SEC)  # it may build the phone's app: at that latch it ends the build, then itself
+        if (standing := _panic_placed(path)) and standing[2]:  # saved again, it would stop a Start pressed meanwhile
+            panic_input_stands(DATA_DIR)
+        _bounded(lambda: [log.error(line, exc_info=exc) for line, exc in notes], 0.5)
+        execute_panic_stop(None, data_dir=DATA_DIR, panic_exit_code=0, log=log)
+
+    watch = threading.Thread(target=run, name="ouroboros-saved-panic", daemon=True)
+    watch.start()
+    return watch
 
 
 def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log, bounded: bool = False) -> None:
