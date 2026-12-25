@@ -49,7 +49,7 @@ from ouroboros.utils import (
     is_credential_header_name,
     json_snapshot,
     json_update_lock,
-    read_json_dict,
+    read_json_strict,
     utc_now_iso,
 )
 from ouroboros.context_budget import _parse_ctx_limit_number  # noqa: F401 — shared overflow parser
@@ -350,8 +350,8 @@ def _store_path(drive_root: Any) -> pathlib.Path:
     return pathlib.Path(drive_root) / "state" / "capability_evidence.json"
 
 
-def _load(drive_root: Any) -> Dict[str, Any]:
-    data = read_json_dict(_store_path(drive_root)) or {}
+def _load(drive_root: Any) -> Dict[str, Any]:  # one not read stops the write (``OSError``); a damaged one starts anew
+    data = read_json_strict(_store_path(drive_root), anew=True) or {}
     # Preserve legacy model-global effort and rejected-parameter rows; request_wire_recovery owns adaptation now.
     for kind in ("probes", "owner_acks", "effort_ceilings", "effort_floors", "rejected_params", "token_density", "image_input"):
         data.setdefault(kind, {})

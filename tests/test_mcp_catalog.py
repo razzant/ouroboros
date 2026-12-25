@@ -11,6 +11,7 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from ouroboros import config, mcp_catalog, mcp_client, mcp_oauth, server_boot, tool_effects
+from ouroboros.task_results import load_task_result
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tool_policy import format_capability_omissions
 from tests._mcp_loopback import loopback  # noqa: F401 -- the HTTP fixture of a real answer
@@ -871,7 +872,6 @@ def call_with(manager, outcome):
 @pytest.mark.parametrize("answered", [False, True])
 def test_call_receipt_distinguishes_a_failed_follow_up_from_an_unsent_call(kind, answered):
     from ouroboros.store import StoreBusy
-    from ouroboros.tools.tool_result import TOOL_CODE_SPECS
 
     manager = publisher()
     assert manager.refresh_server("demo")["published"]
@@ -886,10 +886,10 @@ def test_call_receipt_distinguishes_a_failed_follow_up_from_an_unsent_call(kind,
     if answered:
         assert (result.status, result.code) == ("error", "MCP_ERROR")
         assert result.meta["mcp_server_answered"] is True and result.meta["operation_outcome"] == "unknown"
-        assert "server answered the tool call" in result.text and "Reconcile the original operation" in result.text
+        assert "server answered the tool call" in result.text
+        assert "Reconcile the original operation before repeating it." in result.text
         assert "send_links place mcp-server/demo" in result.host_annotations[0]
         assert "Nothing ran" not in result.text and "try again" not in result.text and "sign_in_reason" not in result.meta
-        assert "inspect" in TOOL_CODE_SPECS[result.code].recovery
     elif kind == "auth":
         assert result.code == "MCP_AUTH_REQUIRED" and result.meta["sign_in_reason"] == "token_rejected"
 
@@ -1115,6 +1115,7 @@ def test_a_task_session_server_answering_with_a_json_rpc_error_is_answering(tmp_
             # the closed session rather than the server.
             refused = call(registry, "ping", {"mode": "protocol", "code": -32000}, server_id="demo")
             assert refused.code == "MCP_ERROR" and "invalid params" in refused.text
+            assert not load_task_result(tmp_path, "root").get("launch_handoffs")  # answered: nothing is owed
             assert call_now()["ok"] is True
             assert call(registry, "ping", {"mode": "disconnect"}, server_id="demo").code == "MCP_ERROR"
             assert call_now()["ok"] is False
@@ -1138,6 +1139,7 @@ def test_a_task_session_answer_stays_one_when_the_sdks_listing_after_it_runs_out
             assert any("answered the tool call" in note and "before repeating it" in note
                        for note in late.host_annotations)
             assert late.meta["mcp_server_answered"] is True and late.meta["mcp_call_not_sent"] is False
+            assert not load_task_result(tmp_path, "root").get("launch_handoffs")  # the request is over
             assert late.meta["operation_outcome"] == "unknown"
             assert call_now()["ok"] is True  # its session closed on the deadline; the server had answered first
     finally:

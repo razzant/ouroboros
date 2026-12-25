@@ -151,7 +151,7 @@ def test_a_llama_cpp_statement_comes_from_the_admission_read_and_is_told_once(in
 
     probe = {**llm_routing.resolve_target(SETTINGS["OUROBOROS_MODEL"], settings=SETTINGS), "settings_test": True}
     current["doc"] = _props(tools=True, calls=False)
-    assert llm_ollama.is_ollama(probe, no_proxy=True, before_send=True) is False
+    assert llm_ollama.is_ollama(probe, before_send=True) is False
     assert _seen(local_role_order.route_notes(route)) == [("tools", "server", "server")], "a Test keeps nothing"
     _send()
     assert local_role_order.route_notes(route) == []
@@ -247,7 +247,7 @@ def test_a_check_after_the_queue_wait_that_reads_another_llama_cpp_tells_nothing
     def meanwhile():  # an independent caller identified native Ollama at the shared address during the wait
         assert reads and reads[0] == "A" and not sends
         phase[0] = "ollama"
-        assert llm_ollama.is_ollama(dict(target), no_proxy=True, before_send=True)
+        assert llm_ollama.is_ollama(dict(target), before_send=True)
         phase[0] = "B"
     _queued(monkeypatch, meanwhile)
     usage = _send()
@@ -882,7 +882,7 @@ def test_the_extra_read_changes_only_the_tools_and_only_where_it_can_change_the_
 
     def send(tools, choice="auto", **options):
         target = _compatible_target(monkeypatch, OLLAMA)
-        assert llm_ollama.is_ollama(target, no_proxy=True, before_send=True)
+        assert llm_ollama.is_ollama(target, before_send=True)
         return chat(target=target, tools=tools, tool_choice=choice, window=4096, **options)
 
     send(None)
@@ -904,7 +904,7 @@ def test_the_extra_read_adds_no_think_to_a_call_without_a_catalogue(install_http
 
     def send(**options):
         target = _compatible_target(monkeypatch, OLLAMA)
-        assert llm_ollama.is_ollama(target, no_proxy=True, before_send=True)
+        assert llm_ollama.is_ollama(target, before_send=True)
         return chat(target=target, tools=None, reasoning_effort="high", **options)
 
     send()
@@ -971,7 +971,7 @@ def _native_route(monkeypatch):
     from ouroboros import llm_ollama
 
     target = _compatible_target(monkeypatch, OLLAMA)
-    assert llm_ollama.is_ollama(target, no_proxy=True, before_send=True)
+    assert llm_ollama.is_ollama(target, before_send=True)
     return target
 
 

@@ -143,8 +143,8 @@ class SettingsDocumentUnreadable(SettingsPreconditionFailed, SettingsDocumentUnk
 
 
 UNREADABLE_SETTINGS_REFUSAL = (
-    "settings.json exists but could not be read as a settings document, so a write would replace what "
-    "it holds; nothing was written. Repair or move the file, then try again."
+    "Ouroboros could not read settings.json, so nothing was saved: saving would overwrite what it holds. Repair the file or "
+    "restore a copy of it, then try again. Do not move or delete it: the keys and the network password are in it."
 )
 
 
@@ -1287,7 +1287,7 @@ def _owner_update_settings(
             with _config._settings_integrity.settings_publication_boundary(
                 drive_root if drive_root is not None else _config.DATA_DIR
             ):
-                write_text_atomic(_config.SETTINGS_PATH, _config.serialize_settings(to_write))
+                write_text_atomic(_config.SETTINGS_PATH, _config.serialize_settings(to_write), fsync=True)
                 committed = to_write
                 if boundary is not None:
                     boundary.commit()

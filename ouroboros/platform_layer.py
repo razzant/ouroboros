@@ -17,12 +17,13 @@ import threading
 import time
 from typing import Any, Callable, List, Optional
 from ouroboros.git_selection import keep_reached_git
-from ouroboros.platform_darwin_abi import local_boot_witness  # noqa: F401 — platform facade
+from ouroboros.platform_darwin_abi import local_boot_witness, start_token  # noqa: F401 — platform facade
 from ouroboros.platform_peer import local_connection_peer  # noqa: F401 — platform facade
 from ouroboros import platform_tcp_owner as windows_tcp_owner  # noqa: F401 — loopback TCP owner / owner-only paths
 from ouroboros.platform_process_target import (  # noqa: F401 — platform facade
     capture_process_stop_target, observe_child_exit, retained_child_group, job_members_running, release_job_members,
     linux_process_stat, proc_start_ticks as _proc_start_ticks, windows_process_observation,
+    process_start_date, process_start_time_legacy,
 )
 
 log = logging.getLogger(__name__)
@@ -751,10 +752,12 @@ def request_process_tree_kill(proc, *, job_handle=None, exit_code: int = 1) -> d
             handle = proc["handle"] if pinned else getattr(proc, "_handle", None)
             _winapi.TerminateProcess(handle if handle is not None else proc._popen._handle, exit_code)
         elif pinned:
-            if IS_MACOS:
-                proc["handle"].close()
-                raise RuntimeError("attached Darwin watch is not a signalable identity")
-            signal.pidfd_send_signal(proc["handle"].fileno(), signal.SIGKILL)
+            if IS_MACOS:  # no handle signals here: the captured birth, read again at the signal, stands for one
+                if not proc["birth"] or start_token(pid) != proc["birth"]:
+                    raise ProcessLookupError("the captured process no longer holds this PID")
+                os.kill(pid, signal.SIGKILL)
+            else:
+                signal.pidfd_send_signal(proc["handle"].fileno(), signal.SIGKILL)
         else:
             if (proc.poll() if hasattr(proc, "poll") else proc.exitcode) is not None:
                 raise ProcessLookupError("owned child already exited")
@@ -863,37 +866,17 @@ def _proc_boot_id() -> str:
 
 
 def process_start_time(pid: int) -> str:
-    """Birth token: Linux boot-qualified ticks, ps wall clock on macOS/BSD or fallback, Windows FILETIME. Mint order,
-    cross-boot limits and downgrade-compatible ledger fields: ARCHITECTURE §1 "Platform substrate"."""
+    """Birth token: Linux boot-qualified ticks, the macOS kernel's own start, Windows FILETIME; ``ps``'s date only where
+    none of them answers. What each can prove, and the downgrade field: ARCHITECTURE §1 "Platform substrate"."""
     if pid <= 0:
         return ""
     if IS_WINDOWS:
         return _windows_process_start_time(pid)
-    if not (ticks := _proc_start_ticks(pid)):
-        return process_start_time_legacy(pid)  # no /proc here (macOS, BSD): ps is the only source
+    if not (ticks := _proc_start_ticks(pid)):  # no /proc here (macOS, BSD)
+        return start_token(pid) or process_start_date(pid)
     if boot := _proc_boot_id():
         return f"{ticks}.{boot}"
-    return legacy if (legacy := process_start_time_legacy(pid)) and legacy != str(ticks) else f"{ticks}."  # ps failed too
-
-
-def process_start_time_legacy(pid: int) -> str:
-    """Legacy ps wall-clock token (bare ticks as last resort); Windows FILETIME.
-
-    Used for downgrade-safe ledger writes and _legacy_start_matches comparison."""
-    if pid <= 0:
-        return ""
-    if IS_WINDOWS:
-        return _windows_process_start_time(pid)
-    try:
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
-                             capture_output=True, text=True, timeout=5)
-        text = (out.stdout or "").strip()
-        if out.returncode == 0 and text:
-            return text
-    except Exception:
-        pass
-    ticks = _proc_start_ticks(pid)
-    return str(ticks) if ticks else ""
+    return process_start_date(pid) or f"{ticks}."  # ps failed too
 
 
 def process_command(pid: int) -> str:

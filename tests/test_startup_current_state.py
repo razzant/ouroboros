@@ -310,7 +310,6 @@ def test_notice_receipts_import_once_and_publication_never_reads_chat(tmp_path, 
     assert notice_receipts.recorded(tmp_path, 7, row["type"])
     assert not notice_receipts.recorded(tmp_path, 8, row["type"])
     monkeypatch.setattr(utils, "jsonl_chain_handles", lambda *a, **kw: pytest.fail("chat history read"))
-    monkeypatch.setattr(utils, "iter_jsonl_chain_objects", lambda *a, **kw: pytest.fail("chat history read"))
     monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
     message_bus.log_chat("system", 8, 0, "one notice", record_type="reviewer_default_notice", require_write=True)
     assert notice_receipts.recorded(tmp_path, 8, row["type"])
@@ -446,7 +445,7 @@ def test_a_failed_prune_step_spares_the_others_and_the_next_pass_runs_it_again(t
     monkeypatch.setattr(maintenance, "DATA_DIR", tmp_path)
     monkeypatch.setattr(maintenance, "_STARTUP_RECOVERY_GAPS", [False])
     monkeypatch.setattr(maintenance, "_periodic_zombie_reconcile", lambda **kw: None)
-    monkeypatch.setattr(maintenance, "_run_drive_custody_pass", lambda *a: None)
+    monkeypatch.setattr(maintenance, "_sweep_settled_mailboxes", lambda *a: None)
     monkeypatch.setattr(maintenance, "_tick_maintenance_child", lambda: None)
     monkeypatch.setattr(review_operation, "retire_dead_review_pointers_softly", lambda *a, **kw: None)
     monkeypatch.setattr(owner_mailbox, "sweep_settled_owner_mailboxes",

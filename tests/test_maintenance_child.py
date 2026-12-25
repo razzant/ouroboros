@@ -15,7 +15,7 @@ import subprocess
 
 import pytest
 
-from ouroboros import maintenance, maintenance_jobs, store
+from ouroboros import drive_pass, maintenance, maintenance_jobs, store
 from ouroboros import projects_registry as pr
 
 
@@ -309,8 +309,7 @@ def test_legacy_reconcile_runs_only_when_scheduled_and_tolerates_a_body_without_
 
 
 def test_a_retained_drive_rests_until_its_inputs_change(data, monkeypatch):
-    """Drive settlement stays in the server (the queue lock and the liveness probe are its), but
-    a drive retained for a reason a later pass would meet again is not decoded, copied or hashed
+    """A drive retained for a reason a later pass would meet again is not decoded, copied or hashed
     on every pass: its verdict and the cursor are the ``drive_settlement`` row. A row change
     re-attempts it, and the settlement then succeeds."""
     from ouroboros import headless, server_maintenance as sm, task_custody
@@ -324,8 +323,8 @@ def test_a_retained_drive_rests_until_its_inputs_change(data, monkeypatch):
     drive = headless.prepare_task_drive(data, "held", "empty")
     write_task_result(data, "held", "completed", result="answer", child_drive_root=str(drive),
                       root_phase_checkpoint={"post_task_synthesis": "running"})
-    sm._run_drive_custody_pass()
-    assert sm.settlement_verdicts(data)["held"]["reason"] == "post_work_open" and drive.is_dir()
+    drive_pass.run_pass(data)
+    assert drive_pass.settlement_verdicts(data)["held"]["reason"] == "post_work_open" and drive.is_dir()
     assert "retained" not in maintenance_jobs.job(data, "drive_settlement"), "the verdicts have their own row"
 
     settle, attempts = task_custody.settle_child_drive, []
@@ -333,15 +332,15 @@ def test_a_retained_drive_rests_until_its_inputs_change(data, monkeypatch):
         patch.setattr(task_custody, "settle_child_drive",
                       lambda *a, **k: attempts.append(a[1]) or settle(*a, **k))
         decodes = _decodes(patch)
-        sm._run_drive_custody_pass()  # compares the verdict, attempts nothing: records that the layout rests
+        drive_pass.run_pass(data)  # compares the verdict, attempts nothing: records that the layout rests
         assert attempts == [] and decodes == [], "a resting verdict was re-attempted"
         before = _revision(data)
-        sm._run_drive_custody_pass()  # the layout's inputs stand: nothing read, nothing written
+        drive_pass.run_pass(data)  # the layout's inputs stand: nothing read, nothing written
         assert attempts == [] and decodes == [] and _revision(data) == before, "a resting layout was walked"
     # Only the probes go; this install stays bound while the post-work closes.
     write_task_result(data, "held", "completed", root_phase_checkpoint={"post_task_synthesis": "completed"})
-    sm._run_drive_custody_pass()
-    assert not drive.exists() and "held" not in sm.settlement_verdicts(data)
+    drive_pass.run_pass(data)
+    assert not drive.exists() and "held" not in drive_pass.settlement_verdicts(data)
     assert load_task_result(data, "held")["status"] == "completed"
 
 
@@ -436,6 +435,14 @@ def _setup_job(name, data, monkeypatch):
         (checkout / ".git" / git_ops.MANAGED_REPO_META_NAME).write_text(
             json.dumps({"managed_repo_dir": str(checkout)}), encoding="utf-8")
         monkeypatch.setattr(git_ops, "REPO_DIR", checkout)
+    elif name == "drive_settlement":
+        from tests._store_shared import seed_result
+
+        monkeypatch.setattr("supervisor.queue.owns_live_queue", lambda _root: True)
+        monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
+        drive = data / "task_drives" / "ended"
+        drive.mkdir(parents=True)
+        seed_result(data, "ended", {"status": "completed", "ts": "2000-01-01T00:00:00+00:00", "child_drive_root": str(drive)})
     elif name == "hot_facts":
         from ouroboros import store
 
@@ -580,7 +587,7 @@ def test_the_dispatchers_look_costs_the_same_whatever_the_server_and_the_ledger_
     """``maintenance.due`` decodes only its own jobs' rows and probes the import ledger by index: the
     verdict map the server keeps for its retained drives and a ledger of imported segments, both sized
     by history, add nothing to the look (JSON decoded, statements, VM steps equal at 1 and 30 units)."""
-    from ouroboros import dialogue_store as ds, dialogue_word_index, server_maintenance as sm
+    from ouroboros import dialogue_store as ds, dialogue_word_index
     from ouroboros.startup_migrations import prepare_startup_state
     from tests._cost_meter import BOUNDARY, CostMeter
 
@@ -589,7 +596,7 @@ def test_the_dispatchers_look_costs_the_same_whatever_the_server_and_the_ledger_
         root = data.parent / f"root{scale:02}"
         prepare_startup_state(root)
         with store.open_store(root, write=True) as txn:
-            txn.set_meta(sm.SETTLEMENT_VERDICTS, {f"drive-{index}": {
+            txn.set_meta(drive_pass.SETTLEMENT_VERDICTS, {f"drive-{index}": {
                 "layout": "headless_tasks", "reason": "canonical_not_settled",
                 "basis": [[index, "2025-01-01T00:00:00+00:00"], [index, 96, 1], None, "FileNotFoundError", "7.8.0"]}
                 for index in range(20 * scale)})
@@ -646,22 +653,22 @@ def test_a_layout_whose_inputs_stand_is_not_listed_and_each_input_wakes_it(data,
 
     def walks_then_rests(why):
         listings.clear()
-        sm._run_drive_custody_pass()
+        drive_pass.run_pass(data)
         assert "headless_tasks" in listings, why  # the changed input made the pass walk (no direct layout here)
         for _pass in range(3):
             if rest():
                 return
-            sm._run_drive_custody_pass()
+            drive_pass.run_pass(data)
         raise AssertionError(f"{why}: the lap never came to rest")
 
-    sm._run_drive_custody_pass()  # attempts the drive: retained post_work_open, its verdict recorded
-    assert sm.settlement_verdicts(data)["held"]["reason"] == "post_work_open" and not rest()
-    sm._run_drive_custody_pass()  # walks, compares the verdict, attempts nothing: the layout rests
+    drive_pass.run_pass(data)  # attempts the drive: retained post_work_open, its verdict recorded
+    assert drive_pass.settlement_verdicts(data)["held"]["reason"] == "post_work_open" and not rest()
+    drive_pass.run_pass(data)  # walks, compares the verdict, attempts nothing: the layout rests
     assert rest()["basis"]["directory"] and rest()["youngest"] is None
     listings.clear(), compared.clear()
     before, decodes = _revision(data), _decodes(monkeypatch)
     for _pass in range(2):
-        sm._run_drive_custody_pass()
+        drive_pass.run_pass(data)
     assert listings == [] and compared == [] and decodes == [] and _revision(data) == before, "a resting layout was walked"
     assert drive.is_dir()
 
@@ -669,21 +676,21 @@ def test_a_layout_whose_inputs_stand_is_not_listed_and_each_input_wakes_it(data,
     write_task_result(data, "fresh", "completed", result="answer", child_drive_root=str(fresh), ts=old,
                       root_phase_checkpoint={"post_task_synthesis": "running"})
     listings.clear(), compared.clear()
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert listings == [] and compared == ["fresh"], "a drive its creator published is looked at alone, without a listing"
-    assert sm.settlement_verdicts(data)["fresh"]["reason"] == "post_work_open" and not rest()
+    assert drive_pass.settlement_verdicts(data)["fresh"]["reason"] == "post_work_open" and not rest()
     walks_then_rests("the whole pass after the published drive was attempted")
     (data / "state" / "headless_tasks" / "copied" / "data").mkdir(parents=True)  # a drive nobody published
     walks_then_rests("a drive added without a publication")
     write_task_result(data, "elsewhere", "completed", result="an ordinary finished turn")  # no drive of this layout
     listings.clear(), compared.clear(), decodes.clear()
     counter = rest()["basis"]["terminal"]
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert listings == [] and compared == [] and decodes == [], "a completion elsewhere walked the layout"
     assert rest()["basis"]["terminal"] > counter, "the rest stands under the moved counter"
     write_task_result(data, "held", "completed", note="written again")  # a closed task written again: its drive alone
     listings.clear(), compared.clear()
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert listings == [] and compared == ["held"], "a drive's own row written is looked at alone, without a listing"
     walks_then_rests("the whole pass after a drive's own row changed")
     monkeypatch.setenv("OUROBOROS_GC_RETENTION_DAYS", "2")
@@ -694,10 +701,10 @@ def test_a_layout_whose_inputs_stand_is_not_listed_and_each_input_wakes_it(data,
     write_task_result(data, "young", "completed", result="answer", child_drive_root=str(young),
                       ts="2027-01-14T16:00:00+00:00")  # a day before the clock: inside the two-day retention
     listings.clear(), compared.clear(), decodes.clear()
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert listings == [] and compared == [] and decodes == [], "a published young drive is skipped alone: no verdict decoded"
     assert rest()["youngest"] is not None, "the rest stands and keeps the young drive's instant"
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert listings == [], "a young drive is not a reason to walk before its instant"
     clock[0] = now + 2 * day
     walks_then_rests("the young drive reached its retention instant")
@@ -743,16 +750,16 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
         return drive
 
     layout.mkdir(parents=True)
-    sm._run_drive_custody_pass()  # an empty layout: listed once, the lap rests
+    drive_pass.run_pass(data)  # an empty layout: listed once, the lap rests
     assert rest() and "headless_tasks" in listings and rest()["basis"]["arrivals"] is None
     at_work("atwork")
     assert arrivals() == ["headless_tasks/atwork"]
     listings.clear()
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert listings == [] and set(compared) <= {"atwork"} and arrivals() == [], "the published drive is looked at alone and forgotten"
     assert rest()["basis"]["arrivals"] == 1, "the rest stands under the moved inputs"
     revision = _revision(data)
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert listings == [] and _revision(data) == revision, "and the layout rests again"
 
     (layout / "copied" / "data").mkdir(parents=True)  # a drive nobody published: the next pass walks whole ...
@@ -763,11 +770,11 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
             published.append(at_work("late"))
         return names(base)
     monkeypatch.setattr(drive_pruning, "_drive_names", listing_with_an_arrival)
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert published and arrivals() == ["headless_tasks/late"] and rest(), "a publication during the walk survives it"
     monkeypatch.setattr(drive_pruning, "_drive_names", lambda base: listings.append(base.name) or names(base))
     listings.clear(), compared.clear()
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert listings == [] and set(compared) <= {"late"} and arrivals() == [] and rest(), "the next pass looks at it alone"
 
     bare = data.parent / "bare"  # a root nothing imported: the creator builds no store to publish into
@@ -786,7 +793,7 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
     assert drive.is_dir() and arrivals() == []
     write_task_result(data, "unpublished", "running", child_drive_root=str(drive))
     listings.clear()
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert "headless_tasks" in listings and rest(), "an unpublished drive moved the directory: the pass walked whole and rests"
 
 
@@ -816,7 +823,7 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
         with store.open_store(data, write=False) as txn:
             return sorted(txn.set_rows(drive_pruning.DRIVE_ARRIVALS))
 
-    sm._run_drive_custody_pass()  # the lap rests on the empty layout
+    drive_pass.run_pass(data)  # the lap rests on the empty layout
     with contextlib.closing(sqlite3.connect(store.store_path(data), isolation_level=None)) as holder:
         holder.execute("BEGIN IMMEDIATE")  # another writer holds the store throughout the creation
         try:
@@ -829,21 +836,22 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
     assert elapsed < 1, f"a busy store cost the creator {elapsed:.1f} s: the publication waited for it"
     write_task_result(data, "held", "running", child_drive_root=str(held))
     listings.clear()
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert "headless_tasks" in listings, "the unpublished drive moved the directory: the pass walked whole"
 
     free = headless.prepare_task_drive(data, "free", "empty")
     assert free.is_dir() and arrivals() == ["headless_tasks/free"], "a free store still takes the publication"
     write_task_result(data, "free", "running", child_drive_root=str(free))
     listings.clear()
-    sm._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert listings == [] and arrivals() == [], "the next pass looks at the published drive alone"
 
 
 def test_the_lanes_partition_the_jobs_and_a_lane_child_runs_only_its_own(data, monkeypatch):
     assert maintenance.OWN_LANES == {"trash": ("custody_trash",), "checkpoint": ("wal_checkpoint",),
-                                     "promotion": ("child_ref_promotion",), "body_git": ("body_git",)}
-    assert maintenance.LANES == ("ordinary", "trash", "checkpoint", "promotion", "body_git")
+                                     "promotion": ("child_ref_promotion",), "body_git": ("body_git",),
+                                     "drives": ("drive_settlement",)}
+    assert maintenance.LANES == ("ordinary", "trash", "checkpoint", "promotion", "body_git", "drives")
     assert [maintenance.lane_jobs(lane) for lane in maintenance.OWN_LANES] == list(maintenance.OWN_LANES.values())
     own = {job for jobs in maintenance.OWN_LANES.values() for job in jobs}
     assert not own & set(maintenance.lane_jobs("ordinary"))

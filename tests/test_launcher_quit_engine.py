@@ -1530,7 +1530,7 @@ def test_a_real_panic_during_a_quit_stop_requests_the_ledgered_engine_at_once(mo
     for path in ("ouroboros.startup_historical_audit.audit.stop", "ouroboros.maintenance.child.stop",
                  "ouroboros.storage.count.stop", "ouroboros.storage_free.free.stop"):
         monkeypatch.setattr(path, lambda: None)
-    for path in ("ouroboros.tools.shell.kill_all_tracked_subprocesses", "ouroboros.workspace_executor.kill_all_foreground",
+    for path in ("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", "ouroboros.workspace_executor.kill_all_foreground",
                  "ouroboros.tools.services.kill_all_services", "ouroboros.extension_companion.panic_kill_all"):
         monkeypatch.setattr(path, lambda *a, **kw: [])
     monkeypatch.setattr("ouroboros.local_model.get_manager", lambda **kw: None)
@@ -1579,7 +1579,7 @@ def test_a_real_panic_during_a_quit_stop_requests_the_ledgered_engine_at_once(mo
     before = set(threading.enumerate())
     try:
         assert entered.wait(5)
-        server_control.execute_panic_stop(None, None, data_dir=tmp_path, panic_exit_code=99,
+        server_control.execute_panic_stop(None, data_dir=tmp_path, panic_exit_code=99,
                                           log=SimpleNamespace(critical=lambda *a: None))
         assert exited.is_set()
         assert {"thread": "panic-retained-daemon", "timeout": 0, "quit_still_stopping": True} in ledger, ledger

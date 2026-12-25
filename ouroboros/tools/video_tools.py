@@ -662,7 +662,7 @@ def _generate_video(ctx: ToolContext, prompt: str, model: str, duration: int, re
     route = resolve_video_route(model, _root(ctx), ctx=ctx)
     if route is None:
         return _result(ctx, "VIDEO_ROUTE_UNAVAILABLE", "VIDEO_ROUTE_UNAVAILABLE: this model has no usable connected video "
-                       "route here, or its owner constraints cannot be met. Choose a qualified model from "
+                       "route here, or its owner constraints cannot be met or read. Choose a qualified model from "
                        "list_video_models(); nothing was sent.", model=model)
     try:
         body = video_api.generation_body(route.target, route.wire_model, prompt, duration=duration, resolution=resolution,

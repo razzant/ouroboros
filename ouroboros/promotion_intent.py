@@ -72,8 +72,7 @@ def refusal_words(reason: Any, detail: Any = "", *, mine: bool = False) -> str:
 
 
 def named_work(tid: str, record: Any) -> str:
-    """A work as an answer or a letter names it: its title and id, or the id alone where no title is known or may be told
-    (an empty ``record``: a place learns no more of a work than the id it named)."""
+    """A work as an answer or a letter names it: its title and id, or the id alone where no title is known."""
     from ouroboros.projects_registry import task_presentation_name
 
     title = task_presentation_name(record, fallback="")
@@ -82,11 +81,12 @@ def named_work(tid: str, record: Any) -> str:
 
 def sender_name(root: Any, tid: str) -> str:
     """The work that sent an act, as the letter about it names it: whoever reads it may be its root or its room. A
-    place's by its id."""
+    place's by its title alone: the request of an untitled one is somebody else's words."""
     from ouroboros.dialogue_provenance import presence_task_binding
+    from ouroboros.owner_relay import work_display_name
 
     record = load_task_result(root, tid) or {}
-    return named_work(tid, {} if presence_task_binding(record) is not None else record)
+    return named_work(tid, {"title": work_display_name(record)} if presence_task_binding(record) is not None else record)
 
 
 def start_letter(root: Any, intent: dict, reason: Any = "", detail: Any = "", *, unknown: str = "") -> str:

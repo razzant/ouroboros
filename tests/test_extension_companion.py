@@ -3014,7 +3014,6 @@ def test_publish_out_of_process_registration_host_spawns_declared_name(tmp_path:
                 state_dir=state_dir,
                 settings_reader=lambda: {},
                 granted_keys=[],
-                dependency_site_dirs_enabled=False,
             )
         with pytest.raises(ExtensionRegistrationError, match="escaped manifest"):
             extension_loader._publish_out_of_process_registration(
@@ -3023,7 +3022,6 @@ def test_publish_out_of_process_registration_host_spawns_declared_name(tmp_path:
                 state_dir=state_dir,
                 settings_reader=lambda: {},
                 granted_keys=[],
-                dependency_site_dirs_enabled=False,
                 current_hash=loaded.content_hash,
             )
         assert fake.started == []
@@ -3038,7 +3036,6 @@ def test_publish_out_of_process_registration_host_spawns_declared_name(tmp_path:
             state_dir=state_dir,
             settings_reader=lambda: {},
             granted_keys=[],
-            dependency_site_dirs_enabled=False,
             current_hash=loaded.content_hash,
             repo_path=str(repo_root),
         )
@@ -3076,7 +3073,6 @@ def test_recovery_publication_requires_a_pre_existing_live_bundle(tmp_path: path
                 state_dir=state_dir,
                 settings_reader=lambda: {},
                 granted_keys=[],
-                dependency_site_dirs_enabled=False,
                 expected_generation="0" * 32,
             )
         assert fake.started == []
@@ -3781,7 +3777,8 @@ def test_windows_companion_start_does_not_request_console_process_group(tmp_path
     monkeypatch.setattr("ouroboros.extension_companion.close_job", lambda _job: None)
 
     def fake_popen(command, **kwargs):
-        captured.update(kwargs)
+        if command[0] != "ps":  # the custody record asks ps about the pid, in this process's own environment
+            captured.update(kwargs)
         return FakeProcess()
 
     monkeypatch.setattr("ouroboros.extension_companion.subprocess.Popen", fake_popen)

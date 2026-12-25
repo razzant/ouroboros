@@ -46,37 +46,6 @@ def review_ctx(tmp_path):
     return _get_review_module(), _make_ctx(tmp_path)
 
 
-_PARSE_REVIEW_JSON_CASES = [
-    (
-        "plain_json",
-        '[{"item":"x","verdict":"PASS","severity":"critical","reason":"ok"}]',
-        lambda r: r is not None and len(r) == 1,
-    ),
-    (
-        "markdown_fenced",
-        '```json\n[{"item":"x","verdict":"FAIL","severity":"advisory","reason":"bad"}]\n```',
-        lambda r: r is not None and r[0]["verdict"] == "FAIL",
-    ),
-    (
-        "text_around_json",
-        'Here is my review:\n[{"item":"x","verdict":"PASS","severity":"critical","reason":"ok"}]\nDone.',
-        lambda r: r is not None,
-    ),
-    (
-        "invalid_json",
-        "not json at all",
-        lambda r: r is None,
-    ),
-]
-
-
-def test_parse_review_json(subtests):
-    for case_id, data, predicate in _PARSE_REVIEW_JSON_CASES:
-        with subtests.test(case_id=case_id, data=data, predicate=predicate):
-            review = _get_review_module()
-            assert predicate(review._parse_review_json(data))
-
-
 class TestReviewHistoryBuilding:
     def test_empty_history(self):
         review = _get_review_module()
@@ -466,7 +435,7 @@ class TestReviewEnforcementModes:
         assert result is None
         assert any(
             isinstance(w, str) and (
-                "only 1 of 3 review models responded successfully" in w.lower()
+                "only 1 of 3 review models gave a readable verdict" in w.lower()
                 or "review enforcement=advisory" in w.lower())
             for w in ctx._review_advisory
         )

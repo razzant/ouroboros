@@ -35,7 +35,7 @@ from supervisor.schedule_time import (
     schedule_next_run as _schedule_next_run,  # noqa: F401 -- lifecycle writer seam
     table_identity,
 )
-from supervisor.schedule_view import decorate, finished, schedule_display_definition, schedule_lifecycle_status, told_end, withdrawal_restorable
+from supervisor.schedule_view import decorate, schedule_display_definition, schedule_lifecycle_status, told_end, withdrawal_restorable
 from supervisor.schedule_view import needs_outcome_scan as _needs_outcome_scan
 
 log = logging.getLogger(__name__)
