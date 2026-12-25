@@ -707,7 +707,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!clipboard) return;
         if (!(await canLeaveEditor())) return;
         const view = { request: viewRequest, revision: draftRevision };
-
+        showStatus(clipboard.mode === 'move' ? 'Moving {name}…' : 'Copying {name}…', 'muted', { name: clipboard.name });
         const data = await jsonPost('/api/files/transfer', {
             source_path: clipboard.path,
             destination_dir: destinationPath || '.',
@@ -740,7 +740,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!result?.confirmed) return;
         const view = { request: viewRequest, revision: draftRevision };
         const directory = state.path || '.';
-
+        showStatus('Deleting {name}…', 'muted', { name });
         try {
             await jsonPost('/api/files/delete', { path, type });
         } catch (err) {  // refused: the list it was chosen from is old, so it is read again under the reason

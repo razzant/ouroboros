@@ -333,7 +333,7 @@ The Files page and its routes work inside one chosen folder, the root. A symboli
 
 A file sent into a chat is different: it is stored in `data/uploads` and opened by its stored name (`?upload=<id>`, `chat_uploads.open_upload`), even if the root changes or disappears.
 
-The handlers are in `ouroboros/gateway/files.py`. `tests/test_gateway_parity.py` keeps these routes (`file_browser_routes()`) equal to their entries in `endpoint_index.py`.
+The handlers are in `ouroboros/gateway/files.py`. They do their disk work in threads: a big folder that is being deleted or copied, or a drive that does not answer, holds up nobody else. `tests/test_gateway_parity.py` keeps these routes (`file_browser_routes()`) equal to their entries in `endpoint_index.py`.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -343,7 +343,7 @@ The handlers are in `ouroboros/gateway/files.py`. `tests/test_gateway_parity.py`
 | GET | `/api/files/download` | A file to save, or with `upload` a chat file. |
 | POST | `/api/files/upload` | Uploads a file into a folder; a name that is taken gives 409 |
 | POST | `/api/files/mkdir` | Makes a folder |
-| POST | `/api/files/write` | Overwrites the whole text file with the text as sent, even if the file changed after it was read; its mode stays, and so does a link to it. It makes a new file only with `create`. |
+| POST | `/api/files/write` | Overwrites the whole text file with the text as sent; its mode stays, and so does a link to it. With `expected`, the text that the edit began from, a file that holds another text by now stays as it is (409). Without it the file is overwritten even if it changed after it was read. It makes a new file only with `create`. |
 | POST | `/api/files/delete` | Deletes a file, or a folder with everything in it, for good. If the request names the kind that the list showed (`type`) and another kind stands there now, nothing is deleted (409). |
 | POST | `/api/files/transfer` | Copies or moves a file or folder, as `mode` says; a name that is taken at the destination gives 409 |
 | POST | `/api/chat/upload` | Takes a file that a message is about to carry |

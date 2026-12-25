@@ -7,7 +7,7 @@ import { domDouble } from './dom_double.js';
 const { doc } = domDouble({ parseHtml: true });
 const disk = { 'clients.csv': 'name;phone\nAnna;1\nBoris;2\n', 'january.csv': 'January' };
 const links = { 'latest.csv': 'january.csv' };
-let reading = null, writing = null, why = [], most = Infinity, gone = '';
+let reading = null, writing = null, why = [], most = Infinity, gone = '', during = '';
 const opened = [], storage = { getItem: () => null, setItem() {}, removeItem() {} };
 const win = Object.assign(doc.defaultView, {
     document: doc, window: doc.defaultView, localStorage: storage, sessionStorage: storage,
@@ -32,6 +32,12 @@ const win = Object.assign(doc.defaultView, {
             if (!other) disk[path] = sent.content;
             await writing?.();
             if (other) return Response.json({ error: 'File was changed', code: 'file_changed', name: path }, { status: 409 });
+        }
+        if (what === 'delete' || what === 'transfer') {  // a big folder takes minutes: what the page says meanwhile
+            const from = sent.path ?? sent.source_path, to = `copy of ${from}`;
+            during = status();
+            if (what === 'delete') delete disk[from]; else disk[to] = disk[from];
+            return Response.json({ ok: true, path: to, display_path: `/me/${to}`, type: 'file' });
         }
         const cut = disk[path]?.length > most ? ['size'] : why;
         return Response.json(what === 'list'
@@ -269,6 +275,23 @@ test('of files dropped together the others land, and one line says how many, whi
     gone = 'list';  // landed, but the folder cannot be read again: what did not land is still said
     assert.match((await drop('e.txt', 'a.txt'))[0], /^Uploaded 1 of 2\. Not uploaded: a\.txt\. File already exists: a\.txt.*The disk is gone/);
     gone = '';
+});
+
+test('a delete, a copy and a move say that they are under way, and then what they did', async () => {
+    disk['big.txt'] = 'big';
+    await press(at('#files-refresh'));
+    const choose = async (action) => {
+        row('big.txt').emit('contextmenu', { clientX: 1, clientY: 1 });
+        await press(doc.querySelectorAll('.files-context-item').find((item) => item.dataset.action === action));
+    };
+    for (const [action, meanwhile, done] of [['copy', 'Copying big.txt…', 'Copied /me/copy of big.txt.'], ['move', 'Moving big.txt…', 'Moved /me/copy of big.txt.']]) {
+        await choose(action);
+        await press(at('#files-paste'));
+        assert.deepEqual([during, status()], [meanwhile, done]);
+    }
+    await choose('delete');
+    await press(doc.body.querySelector('[data-confirm-ok]'));
+    assert.deepEqual([during, status(), 'big.txt' in disk], ['Deleting big.txt…', 'File deleted: big.txt.', false]);
 });
 
 test('a browser has no program to open a file in: Download stands alone', async () => {

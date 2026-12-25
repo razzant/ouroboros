@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import errno
+import functools
 import logging
 import mimetypes
 import os
@@ -16,6 +17,7 @@ from urllib.parse import quote
 
 log = logging.getLogger(__name__)
 
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -364,7 +366,23 @@ def _file_preview_payload(
     return payload
 
 
-async def api_files_list(request: Request) -> JSONResponse:
+# Every Files route does its disk work in a thread: a big folder takes minutes, a lost network drive never answers, and
+# all windows, Telegram and a page's Panic share the server's one loop. The threads are Starlette's own, where it also runs
+# a plain ``def`` endpoint: Files can use up those, never the pool that the other routes' work waits in.
+def _change(act: Any) -> Any:
+    """The route of one change: its JSON body is read on the loop, the change is made in a thread."""
+
+    @functools.wraps(act)
+    async def route(request: Request) -> Response:
+        try:
+            payload = await request.json()
+        except Exception:
+            return json_error("Invalid JSON payload.", status=400)
+        return await run_in_threadpool(act, request, payload)
+    return route
+
+
+def api_files_list(request: Request) -> JSONResponse:
     rel_path = request.query_params.get("path") or "."
     # The browser's filter, matched before the cap below cuts the list: a folder longer than its list is searched whole.
     needle = (request.query_params.get("filter") or "").strip().lower()
@@ -428,7 +446,7 @@ async def api_files_list(request: Request) -> JSONResponse:
         return json_error(str(exc), status=500)
 
 
-async def api_files_read(request: Request) -> JSONResponse:
+def api_files_read(request: Request) -> JSONResponse:
     rel_path = request.query_params.get("path", "")
     try:
         if not rel_path:
@@ -543,6 +561,15 @@ async def api_files_download(request: Request) -> Response:
     if "upload" in request.query_params:
         # A separate early authority: chat attachments never depend on the Files root.
         return await _serve_chat_upload(request)
+    return await run_in_threadpool(_file_of_root, request, shown=False)
+
+
+def api_files_content(request: Request) -> Response:
+    return _file_of_root(request, shown=True)
+
+
+def _file_of_root(request: Request, *, shown: bool) -> Response:
+    """One file of the Files root, to show in the page or to save under its own name."""
     rel_path = request.query_params.get("path", "")
     try:
         if not rel_path:
@@ -553,27 +580,8 @@ async def api_files_download(request: Request) -> Response:
         if not target.is_file():
             return JSONResponse({"error": f"Not a file: {rel_path}"}, status_code=400)
         if _is_owner_only_file(target):
-            return json_error("Owner-only state cannot be downloaded.", status=403)
-        return _file_response(target, filename=target.name)
-    except ValueError as exc:
-        return json_error(str(exc), status=400)
-    except Exception as exc:
-        return json_error(str(exc), status=500)
-
-
-async def api_files_content(request: Request) -> FileResponse | JSONResponse:
-    rel_path = request.query_params.get("path", "")
-    try:
-        if not rel_path:
-            return json_error("Missing path.", status=400)
-        _, _requested, target = _resolve_target(request, rel_path)
-        if not target.exists():
-            return JSONResponse({"error": f"Path not found: {rel_path}"}, status_code=404)
-        if not target.is_file():
-            return JSONResponse({"error": f"Not a file: {rel_path}"}, status_code=400)
-        if _is_owner_only_file(target):
-            return json_error("Owner-only state cannot be served.", status=403)
-        return _file_response(target, media_type=_guess_media_type(target))
+            return json_error(f"Owner-only state cannot be {'served' if shown else 'downloaded'}.", status=403)
+        return _file_response(target, **({"media_type": _guess_media_type(target)} if shown else {"filename": target.name}))
     except ValueError as exc:
         return json_error(str(exc), status=400)
     except Exception as exc:
@@ -590,12 +598,8 @@ def _holds(path: pathlib.Path, *texts: str) -> bool:
     return _read_prefix(path, max(map(len, wanted)) + 1) in wanted
 
 
-async def api_files_write(request: Request) -> JSONResponse:
-    try:
-        payload = await request.json()
-    except Exception:
-        return json_error("Invalid JSON payload.", status=400)
-
+@_change
+def api_files_write(request: Request, payload: Any) -> JSONResponse:
     try:
         rel_path = str(payload.get("path") or "")
         if not rel_path:
@@ -652,12 +656,8 @@ async def api_files_write(request: Request) -> JSONResponse:
         return json_error(str(exc), status=500)
 
 
-async def api_files_mkdir(request: Request) -> JSONResponse:
-    try:
-        payload = await request.json()
-    except Exception:
-        return json_error("Invalid JSON payload.", status=400)
-
+@_change
+def api_files_mkdir(request: Request, payload: Any) -> JSONResponse:
     try:
         rel_dir = str(payload.get("path") or ".")
         name = _sanitize_upload_filename(str(payload.get("name") or ""))
@@ -692,12 +692,14 @@ async def api_files_mkdir(request: Request) -> JSONResponse:
         return json_error(str(exc), status=500)
 
 
-async def api_files_delete(request: Request) -> JSONResponse:
-    try:
-        payload = await request.json()
-    except Exception:
-        return json_error("Invalid JSON payload.", status=400)
+def _gone_already(_act: Any, _path: Any, failure: Any) -> None:
+    """``rmtree``'s answer to an entry that another press or program removed first: that is what was asked for."""
+    if not isinstance(failure[1], FileNotFoundError):
+        raise failure[1]
 
+
+@_change
+def api_files_delete(request: Request, payload: Any) -> JSONResponse:
     try:
         rel_path = str(payload.get("path") or "")
         if not rel_path:
@@ -723,7 +725,7 @@ async def api_files_delete(request: Request) -> JSONResponse:
 
         rel = _relative_path(root_dir, target)
         if kind == "dir":
-            shutil.rmtree(target)
+            shutil.rmtree(target, onerror=_gone_already)
         else:
             target.unlink()
         return JSONResponse({"ok": True, "path": rel, "type": kind})
@@ -733,12 +735,8 @@ async def api_files_delete(request: Request) -> JSONResponse:
         return json_error(str(exc), status=500)
 
 
-async def api_files_transfer(request: Request) -> JSONResponse:
-    try:
-        payload = await request.json()
-    except Exception:
-        return json_error("Invalid JSON payload.", status=400)
-
+@_change
+def api_files_transfer(request: Request, payload: Any) -> JSONResponse:
     try:
         source_rel = str(payload.get("source_path") or "")
         dest_rel = str(payload.get("destination_dir") or ".")
@@ -785,10 +783,6 @@ async def api_files_transfer(request: Request) -> JSONResponse:
                                     return _CONTROL_PLANE_FILES_API_ERROR
             except OSError:
                 pass
-        elif _is_owner_only_file(destination_check):
-            return _OWNER_ONLY_FILES_API_ERROR
-        elif _is_skill_control_plane_api_target(destination_check):
-            return _CONTROL_PLANE_FILES_API_ERROR
         if not source.exists():
             return JSONResponse({"error": f"Path not found: {source_rel}"}, status_code=404)
         if not dest_dir.exists():
@@ -834,9 +828,16 @@ async def api_files_transfer(request: Request) -> JSONResponse:
         return json_error(str(exc), status=500)
 
 
-async def api_files_upload(request: Request) -> JSONResponse:
+async def api_files_upload(request: Request) -> Response:
     try:
         form = await request.form()
+    except Exception as exc:
+        return json_error(str(exc), status=400 if isinstance(exc, ValueError) else 500)
+    return await run_in_threadpool(_upload, request, form)
+
+
+def _upload(request: Request, form: Any) -> JSONResponse:
+    try:
         rel_dir = str(form.get("path") or ".")
         upload = form.get("file")
         if not isinstance(upload, UploadFile):
@@ -864,10 +865,7 @@ async def api_files_upload(request: Request) -> JSONResponse:
         bytes_written = 0
         try:
             with tmp_destination.open("xb") as handle:
-                while True:
-                    chunk = await upload.read(_FILE_BROWSER_UPLOAD_CHUNK_SIZE)
-                    if not chunk:
-                        break
+                while chunk := upload.file.read(_FILE_BROWSER_UPLOAD_CHUNK_SIZE):
                     bytes_written += len(chunk)
                     if bytes_written > _FILE_BROWSER_MAX_UPLOAD_BYTES:
                         raise FileBrowserPayloadTooLarge(
@@ -878,7 +876,7 @@ async def api_files_upload(request: Request) -> JSONResponse:
         except FileExistsError:  # taken while the bytes were arriving
             return _path_exists_error(f"File already exists: {filename}", filename)
         finally:
-            await upload.close()
+            upload.file.close()
             with suppress(OSError):
                 tmp_destination.unlink()
 
