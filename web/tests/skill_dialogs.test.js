@@ -244,7 +244,7 @@ test('a question about tools names a skill, its servers, a command and a refusal
         await connectSkillTools({ name: 'quill', title: 'Settings' }, { dialog, api: { skillMcpConnectPreview: async () => answer } });
     }
     await updateWithoutReview({ name: 'quill', install: { update_rejected: { version: '2.0', digest: 'd', reason: 'review_blockers' } } }, { dialog });
-    await openUpdateDialog({ name: 'quill', sourceName: 'Settings', update: { digest: '', version: '2.0-quill', author: 'quill' }, installedVersion: '1.0' }, { confirm: dialog });
+    await openUpdateDialog({ name: 'quill', sourceName: 'Settings', update: { digest: '', version: '2.0-quill', author: 'quill' }, installedVersion: '1.0' }, { dialog });
     assert.equal(drawn[0].querySelector('h3').textContent, 'Connect the tools of Settings?', 'a skill may be called Settings');
     assert.equal(drawn[0].querySelector('dt').textContent, 'Settings', 'and so may its server');
     const asked = page.asked();
