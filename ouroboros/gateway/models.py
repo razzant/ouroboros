@@ -22,8 +22,7 @@ from starlette.responses import JSONResponse
 
 from ouroboros.config import load_settings
 from ouroboros.llm_pricing import classify_openrouter_tariff, openrouter_catalog_price
-from ouroboros.net_transport import (
-    LOOPBACK_MOUNTS, ExtraCaBundleError, extra_ca_bundle, model_read_client_options, verify_kwargs)
+from ouroboros.net_transport import LOOPBACK_MOUNTS, ExtraCaBundleError, extra_ca_bundle, verify_kwargs
 from ouroboros.gateway._helpers import json_error, json_exception, request_json_or, run_sync_to_completion
 from ouroboros.observability import redact_projection
 from ouroboros.openrouter_attribution import is_public_openrouter_api, normalized_openrouter_api_base
@@ -1011,6 +1010,7 @@ _COMPATIBLE_PAIRS = {_DEDICATED_KEY: _DEDICATED_URL,
 
 async def api_openai_compatible_models(request: Request) -> JSONResponse:
     """Proxy the connection's model list so the onboarding wizard avoids browser CORS limits."""
+    from ouroboros.net_transport import model_read_client_options
     try:
         body = await request.json()
         base_url = str(body.get("baseUrl", "") or "").strip()
@@ -1124,6 +1124,7 @@ def _discover_provider_test_model(source_id: str, settings: dict) -> str:
 
     from ouroboros.llm_probe import _target_is_configured
     from ouroboros.llm_routing import resolve_target
+    from ouroboros.net_transport import model_read_client_options
     target = resolve_target(f"{source_id}::catalog", settings=settings)
     if not _target_is_configured(target):
         return ""
