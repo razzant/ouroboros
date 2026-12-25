@@ -2,7 +2,9 @@
 import atexit
 import json
 import sys
+import tempfile
 import threading
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -359,12 +361,10 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
                 assert callable(kwargs["js_api"].open_logs_folder) and callable(kwargs["js_api"].panic_stop)
             elif gesture == "browser_restart":
                 assert kwargs["url"] == "http://127.0.0.1:8125"
-                # Examine the real bridge resolver; don't start a download or write a file.
-                resolver, = (cell.cell_contents for cell in kwargs["js_api"].download_file_to_downloads.__closure__
-                             if getattr(cell.cell_contents, "__name__", None) == "_resolve_bridge_file_url")
-                assert resolver("/api/files/download") == "http://127.0.0.1:8125/api/files/download"
+                # The bridge asks the server serving now, no other; nothing is downloaded or written here.
+                assert kwargs["js_api"]._server_port() == 8125
                 with pytest.raises(ValueError, match="port must match"):
-                    resolver("http://127.0.0.1:8124/api/files/download")
+                    kwargs["js_api"]._fetch("http://127.0.0.1:8124/api/files/download")
             else:
                 assert (window, gesture) == ("setup", "close"), "no bare main page after dismissing the notice"
                 assert kwargs["url"] == "http://127.0.0.1:8124"
@@ -448,7 +448,10 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
     monkeypatch.setattr(launcher_onboarding, 'setup_recovery_menu', lambda *a: [])
     monkeypatch.setattr(launcher_onboarding, '_setup_page_status', lambda _port: 404 if window == "notice" else 405)
     monkeypatch.setattr(launcher_onboarding, '_main_page_status', lambda _port: 404 if window == "notice" else 200)
-    monkeypatch.setattr(launcher.tempfile, "gettempdir", lambda: str(tmp_path))
+    # What an earlier launcher's Open left in the system's temporary folder, by its own call: the person's changes may be in it.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    earlier = Path(tempfile.mkdtemp(prefix="ouroboros-open-")) / "report.docx"
+    earlier.write_bytes(b"my words")
     awaited = []
 
     def await_ready(*args, **kwargs):
@@ -535,6 +538,7 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
     for finalizer in finalizers:  # atexit, after main
         finalizer()
     assert type(app.delegate()).__name__ == "OuroborosAppDelegate", "installed at the setup window's before_show"
+    assert earlier.read_bytes() == b"my words", "no start clears a copy an earlier launcher opened"
     assert events.count("engine stop") == stops
     if stops:
         assert events.index("engine stop") < events.index("lock released")
