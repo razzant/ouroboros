@@ -69,7 +69,7 @@ jobs:
           fetch-depth: 0  # the history the base is chosen from and every commit a bisection probes
       - name: Choose the selection window for both systems
         id: base
-        timeout-minutes: 10
+        timeout-minutes: 20  # it reads every check since the held base: 183 s for 375 of them on 5 December
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
