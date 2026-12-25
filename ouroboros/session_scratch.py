@@ -738,9 +738,8 @@ def _accept_child_release(root: Any, task: str, record: pathlib.Path, live: Any,
     Once confirmed, the acceptance is irreversible; sync its record before off-lock deletion.
     Root and seat handoffs otherwise keep their own retirement contracts.
     """
-    from ouroboros.owner_keep import is_kept
+    from ouroboros.owner_keep import hold_ended, is_kept
     from ouroboros.store import acquisition_budget
-    from ouroboros.task_custody import task_custody_lock
     from ouroboros.utils import atomic_write_json, utc_now_iso
     from ouroboros.workspace_preflight import handoff_owner_unproven
 
@@ -761,7 +760,7 @@ def _accept_child_release(root: Any, task: str, record: pathlib.Path, live: Any,
             return PARENT_UNREADABLE
         with acquisition_budget(0), contextlib.ExitStack() as held:
             for member in sorted({task, basis[-1]}):
-                if not held.enter_context(task_custody_lock(root, member, timeout_sec=0)):
+                if not hold_ended(held, root, member):
                     return "busy"
             if is_kept(root, task):
                 return "owner_keep"

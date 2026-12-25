@@ -73,7 +73,7 @@ def test_e2e_tool_cancel_kills_live_worker_and_settles_with_cost(qenv, monkeypat
     assert ci.active_intent(qenv.drive, task_id) is not None
     assert load_task_result(qenv.drive, task_id)["status"] == STATUS_RUNNING
 
-    outcome = qenv.tl.cancel_task_custody(task_id)
+    outcome = qenv.q.drive_cancel_intent_scope(task_id)
 
     assert outcome == qenv.tl.CANCEL_CANCELLED
     assert not proc.is_alive(), "custody must actually kill the live worker"

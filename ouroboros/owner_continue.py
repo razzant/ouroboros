@@ -1507,11 +1507,11 @@ def claim_on_predecessor(drive_root: Any, predecessor_task_id: str, nonce: str, 
         outcome.update(claim=claim, created=True)
         return stamp_task_result_schema({**current, "continued_by": claim})
 
-    from ouroboros.task_custody import task_custody_lock
+    from ouroboros.owner_keep import claim_lock
 
-    # Take predecessor custody alone. Scratch release takes this same lock before
-    # accepting deletion, then removes bytes off-lock.
-    with task_custody_lock(drive_root, predecessor_task_id, timeout_sec=0) as locked:
+    # Take the predecessor's claim alone. Whoever accepts a deletion of its material takes this same
+    # lock first, then removes bytes off-lock; carrying its history home, which can take hours, does not.
+    with claim_lock(drive_root, predecessor_task_id) as locked:
         if not locked:
             raise ValueError("continuation_custody_busy")
         patch_document(pathlib.Path(drive_root), predecessor_task_id, update)
