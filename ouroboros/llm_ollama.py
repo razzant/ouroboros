@@ -39,7 +39,7 @@ from ouroboros.llm_stream import ProviderStreamError
 from ouroboros.local_role_order import (
     OLLAMA, alternating_sent, note_accepted, note_props, ordinary_accepted, role_order_refused, template_caution,
 )
-from ouroboros.net_transport import send_cut_scope
+from ouroboros.net_transport import send_cut_scope, through_proxy
 from ouroboros.physical_attempt_context import waited_admission
 from ouroboros.server_window import ollama_load, ollama_model_maximum, ollama_proxy_evidence, private_host, server_root
 from ouroboros.transport_custody import ProviderNotDispatched
@@ -262,7 +262,8 @@ def _metadata(target, path, body=None):
             error.kind = "transport_unavailable"
         else:
             error.kind = "provider_error"
-        error.probe_reason = "Timed out" if isinstance(cause, httpx.TimeoutException) else "Could not reach provider"
+        error.probe_reason = ("Timed out" if isinstance(cause, httpx.TimeoutException)
+                              else "Could not reach provider" + through_proxy(target))
         raise error from None
     try:
         return response.status_code, _document(response, method, path)
