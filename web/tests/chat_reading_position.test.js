@@ -1093,35 +1093,84 @@ test('a step a swipe took before the turn, read only after it, moves the place r
     assert.deepEqual(rested, wanted, 'at rest: the passage where the step left it, in the rows of the new width');
 });
 
+// The growth room with rows drawn at `rows` (their tops in the view) and a box that can change its height, the feed kept
+// within its end as an engine does; `lay`: the room's layout of the new box, the composer taking `more` px past the end.
+function sizeRoom(t, { scrollTop, rows: [above, at] }) {
+    const room = growthRoom(t, { scrollTop }), { feed, picture, row, reading, frame } = room;
+    endKept(feed);
+    feed.getBoundingClientRect = () => ({ top: 0, bottom: feed.clientHeight, left: 0, right: 400, width: 400, height: feed.clientHeight });
+    picture.y = scrollTop + above; row.y = scrollTop + at;
+    reading.remember(true); frame();
+    return { ...room, top: () => row.getBoundingClientRect().top,
+        box: (by) => { feed.clientHeight += by; feed.offsetHeight += by; },
+        lay: (more = 0) => reading.reflow(() => { feed.scrollHeight += more; }),
+        read: () => { reading.observe(); frame(); }, rest: () => { for (let i = 0; i < GLIDE_FRAMES; i++) frame(); } };
+}
+
 test('a keyboard that leaves while a gesture still owes its scrolls keeps the passage for its return: the end\'s pull is no step of the reader\'s, a step after it is', t => {
     // A taller box brings the feed's end nearer: the engine pulls the feed in, and the composer then takes 18 px past
-    // that end. The pull's own scroll is read before the box is laid out, or after it, wherever a frame puts them, and a
-    // write that changes nothing here (a state poll) comes while the resize waits for the gesture to end.
+    // that end. The pull's own scroll is read before the box is laid out, or after it, wherever a frame puts them, and
+    // writes that change nothing here (state polls) come before and while the resize waits for the gesture to end.
     // Far from the end nothing pulls: a step the engine has scrolled and the page not heard yet stays the reader's.
     const kept = [], wanted = [];
-    for (const gesture of ['wheel', 'touch', 'key']) for (const order of ['laid out first', 'read first', 'unheard step']) for (const step of [0, -60]) {
-        const { feed, row, reading, frame, finger, wheel, key } = growthRoom(t, { scrollTop: order === 'unheard step' ? 2000 : 2700 });
-        endKept(feed);
-        const box = (by) => { feed.clientHeight += by; feed.offsetHeight += by; };
-        const layOut = (room) => reading.reflow(() => { feed.scrollHeight += room; });
-        const read = () => { reading.observe(); frame(); };
+    for (const gesture of ['wheel', 'touch', 'key']) for (const order of ['laid out first', 'read first', 'written first', 'unheard step']) for (const step of [0, -60]) {
+        const { feed, reading, frame, finger, wheel, key, top, box, lay, read, rest, grow } =
+            sizeRoom(t, { scrollTop: order === 'unheard step' ? 2000 : 2700, rows: [-300, 40] });
         if (gesture === 'wheel') wheel(-20);
         else if (gesture === 'key') key('PageUp');
         else { finger('touchstart', 300); finger('touchmove', 340); finger('touchend'); }
         frame();
         feed.scrollTop -= 20; read();
         if (order === 'unheard step') feed.scrollTop -= 100;
-        let at = row.getBoundingClientRect().top;
+        let at = top();
         box(400);
-        if (order === 'read first') { read(); layOut(18); } else { layOut(18); read(); }
+        if (order === 'read first') read();
+        if (order === 'written first') reading.mutate(() => true);
+        lay(18);
+        if (order !== 'read first') read();
         reading.mutate(() => true);
-        if (step) { feed.scrollTop += step; read(); at = row.getBoundingClientRect().top; }
-        for (let i = 0; i < GLIDE_FRAMES; i++) frame();
-        box(-400); layOut(-18);
-        kept.push([gesture, order, step, row.getBoundingClientRect().top]);
-        wanted.push([gesture, order, step, at]);
+        if (step) { feed.scrollTop += step; read(); at = top(); }
+        rest();
+        box(-400); lay(-18);
+        const back = top();
+        grow(30); reading.mutate(() => true);  // the line itself is held, not only the feed left alone
+        kept.push([gesture, order, step, back, top()]);
+        wanted.push([gesture, order, step, at, at]);
     }
     assert.deepEqual(kept, wanted, 'back in its box: the passage read before the keyboard left, or where the later step left it');
+});
+
+test('a write that chose the place keeps it though a taller box still waits on a gesture: a desktop reply, a line told where to stand, Home', t => {
+    // DESIGN "Resizing": a reply in a taller desktop window keeps the passage shown at its arrival; a phone's goes on to
+    // the one read before.
+    for (const pointer of ['fine', 'coarse']) {
+        const { feed, reading, wheel, frame, top, box, lay, read, rest } = sizeRoom(t, { scrollTop: 2900, rows: [-300, 40] });
+        const { documentElement, defaultView: view } = feed.ownerDocument;
+        documentElement.dataset = { layout: 'docked', pointer };
+        Object.assign(view, { innerWidth: 620, innerHeight: 500, visualViewport: { height: 500, scale: 1 } });
+        reading.remember(true);
+        wheel(-20); frame(); feed.scrollTop -= 20; read();
+        const before = top();
+        view.innerHeight += 165; view.visualViewport.height += 165; box(165); lay(); read();
+        const shown = top();
+        reading.mutate(() => { feed.scrollHeight += 200; reading.replyArrived({ parentElement: feed }); return true; },
+            { remoteContent: true });
+        rest();
+        assert.deepEqual([shown - before, top()], [45, pointer === 'fine' ? shown : before], pointer);
+    }
+    const line = sizeRoom(t, { scrollTop: 1000, rows: [100, 400] });
+    line.wheel(-20); line.frame(); line.feed.scrollTop -= 20; line.read();
+    line.box(100); line.lay();
+    line.reading.mutate(() => { line.row.height += 180; line.feed.scrollHeight += 180; return true; }, { keep: line.row, keepViewportTop: 220 });
+    line.rest();
+    assert.equal(line.top(), 220, 'the line opened over the composer stands where its write put it');
+    const start = sizeRoom(t, { scrollTop: 600, rows: [-500, -200] });
+    start.key('Home'); start.frame(); start.feed.scrollTop = 300; start.read();
+    start.box(100); start.lay();
+    start.feed.scrollTop = 0; start.read();
+    start.reading.mutate(() => { start.picture.y += 700; start.row.y += 700; start.feed.scrollHeight += 700; return true; });
+    start.rest();
+    assert.equal(start.feed.scrollTop, 0, 'an older page landing as Home rests leaves the feed at its start');
 });
 
 test('rows are lazy only while the width keeps moving; once it holds, every row is laid out and the place re-applied', t => {

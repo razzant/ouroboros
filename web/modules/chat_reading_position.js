@@ -760,6 +760,8 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         if (top < anchor.inner && top >= box.scrollHeight - box.clientHeight - 1) return;
         anchor.offset -= anchor.shift; anchor.shift = 0; anchor.inner = top;
     };
+    // The feed moved toward its start since its last scroll was read, and onto its end: an end that came nearer pulled it.
+    const endPull = (top) => scrolledTo !== null && top < scrolledTo - 0.5 && top >= end() - 0.5;
     // The feed's scrolls noted since its place was last read (`observe`): read before anything places or captures it.
     // `own`: the app's own move (a jump to a row), whose place is where it moved, never geometry taken back.
     function readScroll(own = false) {
@@ -818,7 +820,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // and the reflow puts back the passage read before the resize. The animation's own travel is the reader's,
             // read as any (reflow).
             const travel = scrolledTo === null ? NaN : top - scrolledTo;
-            const pulled = travel < -0.5 && top >= end() - 0.5;
+            const pulled = endPull(top);
             const turned = relayout && (Math.abs(travel) <= 0.5 || pulled);
             // Rows a width wrapped anew that no reflow has laid out yet (chat.js hears the size a frame later) are read
             // nowhere. HTML runs a resize before the scroll steps, so a step the reader's gesture took before the width
@@ -906,7 +908,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         },
         remember(force = false, box = null) {
             viewportTop = null;
-            if (intent || !visible() || (!force && (width !== feed.clientWidth || (relayout && settledBox !== feedBox())))) return;
+            if (intent || !visible() || (!force && width !== feed.clientWidth)) return;
             const boxTop = box ? flowTop(box) : 0;
             if (box && !Number.isFinite(boxTop)) return;
             width = feed.clientWidth;
@@ -920,7 +922,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         reflow(writeGeometry) {
             catchUp();
             const previousRowsWidth = rowsWidth, from = reached();
-            const pulledIn = scrolledTo !== null && from < scrolledTo - 0.5 && from >= end() - 0.5;
+            const pulledIn = endPull(from);
             // The resize already changed layout. Apply reserves and any resulting composer remeasure before the one
             // restoration, not as a second capture/rebase over the same feed. This callback writes geometry only.
             if (writeGeometry) {
@@ -1047,9 +1049,11 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 : limited ? viewportAnchor : anchors.capture(excludeAnchorNode, { duringWrite: true });
             // Capture before the write. Only a newly drawn reply chooses this alternative;
             // the window, unlike the feed, does not grow when its content or scrollbar does.
-            const currentWindow = remoteContent && limited && anchorWindow && mountedOrdinaryRow(anchor) && desktopWindow();
-            const shown = currentWindow && (currentWindow.width !== anchorWindow.width
-                || currentWindow.height > anchorWindow.height) ? anchors.capture() : null;
+            const currentWindow = remoteContent && (limited || travels()) && anchorWindow && mountedOrdinaryRow(viewportAnchor)
+                && desktopWindow();
+            const outgrown = currentWindow && (currentWindow.width !== anchorWindow.width
+                || currentWindow.height > anchorWindow.height);
+            const shown = limited && outgrown ? anchors.capture() : null;
             // The line read (the words below a diagram that refits, a block a live part grows above, the row after one only
             // its padding brings into the band) is kept itself, else what followed it in its row (survivor); the
             // bookmark's row, its keys and the rows after it only once both are gone. The bookmark's node, and a box around
@@ -1074,7 +1078,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 // Exclude only the scroll the box spent keeping its line. Following newer lines and other inner
                 // movement still pass through restore as scroll. An older bookmark stays at its recorded position.
                 if (finishRebase) anchor.boxScrollTop += finishRebase();
-                const keepShown = shown && reply?.parentElement === feed;
+                const replied = reply?.parentElement === feed, keepShown = shown && replied;
                 reply = null;
                 if (visible()) {
                     // What the write put in or took out past a rubber band (a reply arriving below it) moved its
@@ -1111,12 +1115,16 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     if (grip && dragging === 'released' && state.top !== top) grip.placed = state.top;
                     // A write (a state poll, a live frame) captures whatever line is passing. A box the reader scrolls
                     // stays the place, moved by as far as the write moved the box itself (not by a lift the feed's limit
-                    // may not have applied); so does a row the limit still holds back. A box not laid out yet (a resize
+                    // may not have applied); so does a row the limit still holds back. A width not laid out yet (a resize
                     // waiting on an animation) is read nowhere: the place read before it is the one its reflow puts back.
+                    // Nor is a height, unless this write chose the place: a line it was told to keep, a reply in a desktop
+                    // window that grew (as at rest), or Home, whose place is the start.
+                    const waits = travels() && settledBox !== feedBox()
+                        && !keep?.isConnected && !(outgrown && replied) && !flight();
                     const boxKept = !dragging && box?.isConnected && feed.contains(box);
                     if (boxKept) viewportAnchor.offset += flowTop(box) - stood - unbanded;
                     if (keepShown) state.remember(true);
-                    else if (boxKept || (!follow && !dragging && heldByLimit(viewportAnchor))) viewportTop = null;
+                    else if (boxKept || (!follow && (waits || (!dragging && heldByLimit(viewportAnchor))))) viewportTop = null;
                     else state.remember();
                     see();
                     updateButton();
