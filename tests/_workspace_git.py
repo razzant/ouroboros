@@ -273,7 +273,7 @@ def saved_recovery_capture(source, folder, *, overlap, workspace_copy=None, inde
     recovery = retain_unapplied_file(source, recovery_path, folder, present=True)
     manifest = {
         "schema_version": 1, "status": "ready_with_changes", "workspace_root": str(source),
-        "base_ref": base, "base_head": base, "current_head": base, "exclude_rules_version": 4,
+        "base_ref": base, "base_head": base, "current_head": base, "exclude_rules_version": 5,
         "patch_name": patch.name, "manifest_name": "workspace_patch.json",
         "patch_size": record["size"], "sha256": record["sha256"],
         "tracked_changed": paths, "untracked_included": [], "untracked_excluded": [recovery],

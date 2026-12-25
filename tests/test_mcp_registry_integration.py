@@ -1,7 +1,7 @@
 """ToolRegistry surface tests for MCP-discovered tools.
 
 The registry must expose MCP tools through the same surface used by the
-agent loop: ``schemas()``, ``tool_policy.list_non_core_tools()``, ``get_schema_by_name()``,
+agent loop: ``schemas()``, the ``list_available_tools`` catalog, ``get_schema_by_name()``,
 ``get_timeout()``, and ``execute()``. These tests exercise that
 contract via the manager's injectable fake transport so no real MCP
 server is required.
@@ -18,8 +18,9 @@ import pytest
 from ouroboros import config, mcp_client, tool_effects
 from ouroboros.contracts.task_contract import build_task_contract
 from ouroboros.contracts.task_constraint import TaskConstraint
-from ouroboros.tool_policy import list_non_core_tools
+from ouroboros.tool_policy import initial_tool_schemas
 from ouroboros.tools.registry import ToolContext, ToolRegistry
+from ouroboros.tools.tool_discovery import list_available_tools
 from tests._safety_fixtures import supervisor as supervisor_fixture
 
 supervisor = supervisor_fixture
@@ -235,17 +236,21 @@ def test_enabled_server_with_no_tools_surfaces_capability_omission(registry):
     assert "svc" in server_ids
 
 
-def test_list_non_core_tools_names_an_unpinned_server_and_not_a_pinned_one(registry):
+def test_the_catalog_marks_an_unpinned_server_not_loaded_and_a_pinned_one_loaded(registry):
     fake = _FakeTransport(
         [{"name": "ping", "description": "Ping", "input_schema": {"type": "object", "properties": {}}}]
     )
     _wire_singleton(fake)
     mcp_client.reconfigure_from_settings(_settings(_good_server(id="svc")))
     mcp_client.get_manager().refresh_server("svc")
-    assert "mcp_svc__ping" in [item["name"] for item in list_non_core_tools(registry)]  # on demand (#2332)
+
+    def listed():
+        return list_available_tools(registry, registry._ctx, initial_tool_schemas(registry), namespace="mcp_svc")
+
+    assert "- 'ping' → mcp_svc__ping [not loaded]" in listed()  # on demand (#2332)
 
     mcp_client.reconfigure_from_settings(_settings(_good_server(id="svc", schemas_at_start=True)))
-    assert "mcp_svc__ping" not in [item["name"] for item in list_non_core_tools(registry)]
+    assert "- 'ping' → mcp_svc__ping [loaded]" in listed()
 
 
 def test_get_schema_by_name_returns_mcp_tool(registry):

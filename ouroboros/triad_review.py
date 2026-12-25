@@ -14,7 +14,7 @@ import json
 import pathlib
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from ouroboros.utils import append_jsonl, truncate_review_artifact, utc_now_iso
 
@@ -143,7 +143,7 @@ class ParsedTriadReview:
 
     @property
     def degraded_reasons(self) -> List[str]:
-        degraded = [r for r in self.actor_records if r.status in {"error", "parse_failure"}]
+        degraded = [r for r in self.actor_records if r.status in {"error", "parse_failure"} and not r.additional]
         if not degraded or not self.quorum_met:
             return []
         reasons = [f"{r.model_id}={r.status}" for r in degraded]
@@ -194,108 +194,6 @@ def _actor_record(
         review_wave_id=str(actor.get("review_wave_id") or ""),
         unvoted=unvoted_facts(actor.get("usage")),
     )
-
-
-def extract_json_array(
-    raw: str,
-    *,
-    normalize: bool = False,
-    unwrap_result: bool = False,
-    validate_fn: Optional[Callable[[List[Any]], bool]] = None,
-) -> Optional[List[Any]]:
-    """Best-effort extraction of a JSON array from model output."""
-    text = str(raw or "").strip()
-    candidates = [text]
-    if "```" in text:
-        for chunk in text.split("```"):
-            chunk = chunk.strip()
-            if chunk.startswith("json"):
-                chunk = chunk[4:].strip()
-            if chunk:
-                candidates.append(chunk)
-
-    for candidate in candidates:
-        try:
-            obj = json.loads(candidate)
-            if unwrap_result and isinstance(obj, dict) and "result" in obj:
-                candidate = str(obj["result"]).strip()
-                obj = json.loads(candidate)
-            if isinstance(obj, list):
-                return _accepted_json_array(obj, normalize=normalize, validate_fn=validate_fn)
-        except (json.JSONDecodeError, ValueError):
-            pass
-        except TypeError:
-            pass
-        ends: List[int] = []
-        search_from = 0
-        while True:
-            pos = candidate.find("]", search_from)
-            if pos == -1:
-                break
-            ends.append(pos)
-            search_from = pos + 1
-        for end in reversed(ends):
-            starts: List[int] = []
-            search_from = 0
-            while True:
-                pos = candidate.find("[", search_from)
-                if pos == -1 or pos > end:
-                    break
-                starts.append(pos)
-                search_from = pos + 1
-            for start in reversed(starts):
-                try:
-                    obj = json.loads(candidate[start:end + 1])
-                    if isinstance(obj, list):
-                        accepted = _accepted_json_array(obj, normalize=normalize, validate_fn=validate_fn)
-                        if accepted is not None:
-                            return accepted
-                except (json.JSONDecodeError, ValueError):
-                    continue
-    return None
-
-
-def _accepted_json_array(
-    obj: List[Any],
-    *,
-    normalize: bool,
-    validate_fn: Optional[Callable[[List[Any]], bool]],
-) -> Optional[List[Any]]:
-    if validate_fn is not None and not validate_fn(obj):
-        return None
-    return _normalize_items(obj) if normalize else obj
-
-
-def _normalize_items(items: List[Any]) -> List[Any]:
-    try:
-        from ouroboros.tools.review_helpers import normalize_reviewer_items
-        return normalize_reviewer_items(items)
-    except Exception:
-        return items
-
-
-def extract_fenced_json(text: str) -> Any:
-    """Best-effort parse of a fenced/embedded JSON object or array from model output.
-
-    Reviewers often wrap their verdict in a ```json ... ``` fence; a fenced JSON
-    OBJECT (e.g. {"verdict":"PASS","findings":[]}) would otherwise fail json.loads
-    and be missed by the array-only extractor, producing a false DEGRADED signal.
-    """
-    if "```" not in text:
-        return None
-    for chunk in text.split("```"):
-        candidate = chunk.strip()
-        if candidate.startswith("json"):
-            candidate = candidate[4:].strip()
-        if not candidate:
-            continue
-        try:
-            obj = json.loads(candidate)
-        except Exception:
-            continue
-        if isinstance(obj, (dict, list)):
-            return obj
-    return None
 
 
 # Output SHAPE per surface — the ONE form fact the retrieving-route canonicalizer,
@@ -356,21 +254,19 @@ def default_output_contract(shape: str) -> str:
 
 def two_part_payload(payload: Any) -> Optional[Dict[str, Any]]:
     """The two-part answer (contract B) as ONE object, or None when the payload is
-    not one. Form only: ``coupling`` must be a list of dicts; ``change`` (when
-    present) a list of dicts; ``change_clean`` (when present) a bool. A bare
+    not one. Form only: ``coupling`` and ``change`` (when present) are lists, whose
+    rows each part reads for itself; ``change_clean`` (when present) a bool. A bare
     ARRAY is accepted as the ``change`` answer alone — the seat spoke but left the
     coupling block out, which the gate records as ``coupling_block_missing``
     rather than as silence."""
     if isinstance(payload, list):
-        if not all(isinstance(item, dict) for item in payload):
-            return None
         return {"change": list(payload), "change_clean": not payload}
     if not isinstance(payload, dict) or not any(key in payload for key in TWO_PART_KEYS):
         return None
     out: Dict[str, Any] = {}
     for key in ("change", "coupling"):
         if key in payload:
-            if not isinstance(payload[key], list) or not all(isinstance(item, dict) for item in payload[key]):
+            if not isinstance(payload[key], list):
                 return None
             out[key] = list(payload[key])
     if "change_clean" in payload:
@@ -386,7 +282,7 @@ def two_part_payload(payload: Any) -> Optional[Dict[str, Any]]:
 _FENCE_LINE_END = re.compile(r"\r\n|\r|\n")
 
 
-def _whole_json(raw_text: str, *, unique_keys: bool = False, parse_float: Any = None) -> Any:
+def _whole_json(raw_text: str, *, parse_float: Any = None) -> Any:
     """The response as ONE JSON value — bare, or inside one code fence that opens
     on the first line and closes on the last; prose around the value is a
     non-response (the same discipline as the array contract). The whole text is
@@ -394,19 +290,18 @@ def _whole_json(raw_text: str, *, unique_keys: bool = False, parse_float: Any = 
     spelling inside a JSON string is content, never a split point. Lines end at
     CR/LF only and the body between the fence lines is parsed as written, so a
     U+0085/U+2028/U+2029 inside a JSON string (``str.splitlines`` cuts there) is
-    content too. A binding over the whole paired verdict may demand unique keys,
-    so a duplicate in B cannot silently replace a finding or a scope block. ``parse_float`` is ``json.loads``'s own
-    (a reader that must write the value back exactly may refuse a number; its ValueError makes no JSON value)."""
+    content too. A key said twice in one object makes no value: the decoder would keep the last and silently
+    replace a finding or a whole block. ``parse_float`` is ``json.loads``'s own (a reader that must write the value
+    back exactly may refuse a number; its ValueError makes no JSON value)."""
     def unique_object(pairs: list) -> dict:
         value = dict(pairs)
         if len(value) != len(pairs):
             raise ValueError("duplicate JSON key")
         return value
 
-    hook = unique_object if unique_keys else None
     text = str(raw_text or "").strip()
     try:
-        return json.loads(text, object_pairs_hook=hook, parse_float=parse_float)
+        return json.loads(text, object_pairs_hook=unique_object, parse_float=parse_float)
     except (json.JSONDecodeError, ValueError, TypeError):
         pass
     lines = _FENCE_LINE_END.split(text)
@@ -416,7 +311,7 @@ def _whole_json(raw_text: str, *, unique_keys: bool = False, parse_float: Any = 
     if tag and not tag.isalnum():
         return None
     try:
-        return json.loads(text[len(lines[0]):len(text) - len(lines[-1])].strip(), object_pairs_hook=hook,
+        return json.loads(text[len(lines[0]):len(text) - len(lines[-1])].strip(), object_pairs_hook=unique_object,
                           parse_float=parse_float)
     except (json.JSONDecodeError, ValueError, TypeError):
         return None
@@ -427,37 +322,94 @@ def finding_reason_value(entry: Dict[str, Any]) -> Any:
     return entry.get("reason") or entry.get("evidence") or ""
 
 
-def _change_items(entries: List[Dict[str, Any]], *, model_label: str, slot_id: str) -> List[Dict[str, Any]]:
-    items: List[Dict[str, Any]] = []
-    for entry in entries:
-        item = str(entry.get("item") or "")
-        verdict = str(entry.get("verdict") or "").upper()
-        if not item or verdict not in {"PASS", "FAIL"}:
-            continue
-        items.append({
-            "item": item, "verdict": verdict,
-            "severity": str(entry.get("severity") or "advisory").lower(),
-            "reason": str(finding_reason_value(entry)).strip(),
-            "model": model_label, "slot_id": slot_id,
-            **({"obligation_id": str(entry.get("obligation_id") or "")} if entry.get("obligation_id") else {}),
-        })
-    return items
+def _without_closing_line(text: str) -> str:
+    """The text without the array contract's own closing line, which a reviewer may write after a nonempty list too:
+    inside the list's fence or after it, and by a weak model with the line break spelled out (``\\n``)."""
+    body, line, rest = text.rpartition("NO_FINDINGS")
+    if not line or rest.strip() not in ("", "```"):
+        return text
+    body = body.rstrip()
+    while body.endswith("\\n"):
+        body = body[:-2].rstrip()
+    return body + ("\n```" if rest.strip() else "")
 
 
-def _change_answer(items: List[Dict[str, Any]], severity_policy: Any = None) -> Dict[str, Any]:
-    """``findings`` are the FAIL items (what the gate and the record reason over);
-    ``items`` is every normalized row, PASS included, for the actor record's
-    forensic ``parsed_items`` — stripped before the answer is recorded. A declared
-    ``severity_policy`` (a skill wave's checklist rule) decides each FAIL item's
-    severity, and so the seat's verdict, before anything reads it."""
+def whole_answer(raw_text: str, parts: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """The reply when the WHOLE of it is one answer in the form its ``parts`` were asked: ``{part: rows}``, with
+    contract B's ``change_clean``. None when it is words: a refusal, a story, a draft before a list, a citation after
+    it. Nothing is looked for inside words, on any delivery: a quoted example is no vote, and what the words mean is a
+    mind's to read. A single question's list may come as ``{"findings": [...]}``, the session schema's form; an empty
+    one is clean only as the contract writes it (``empty_array_is_verified_clean``) or with its closing line."""
+    asked, text = tuple(parts), str(raw_text or "")
+    if len(asked) != 1 or asked[0] == "coupling":
+        return _whole_object(text, asked)
+    if empty_array_is_verified_clean(text):
+        return {asked[0]: []}
+    bare = _without_closing_line(text)
+    value = _whole_json(bare)
+    if isinstance(value, dict) and set(value) == {"findings"}:
+        value = value["findings"]
+    return {asked[0]: value} if isinstance(value, list) and (value or bare != text) else None
+
+
+def _whole_object(text: str, asked: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """Contract B's one object as a whole value; a seat asked ``coupling`` alone may answer the bare matrix."""
+    value = _whole_json(text)
+    return two_part_payload({"coupling": value} if isinstance(value, list) and tuple(asked) == ("coupling",) else value)
+
+
+def _read_rows(entries: Sequence[Any], *, model_label: str, slot_id: str) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """``(rows, unread)`` of one list. A row names an item and says PASS or FAIL; its words are trimmed and its weight
+    is the reviewer's own ("" on a FAIL that states none; a PASS needs none). Any other entry is kept in its own
+    words, never counted."""
+    from ouroboros.tools.review_prompt_text import normalize_reviewer_items
+
+    rows, unread = [], []
+    for entry in normalize_reviewer_items(list(entries)):
+        given = entry if isinstance(entry, dict) else {}
+        verdict = str(given.get("verdict") or "").strip().upper()
+        row = {"item": str(given.get("item") or "").strip(), "verdict": verdict,
+               "severity": str(given.get("severity") or "").strip().lower() or ("advisory" if verdict == "PASS" else ""),
+               "reason": str(finding_reason_value(given)).strip(), "model": model_label, "slot_id": slot_id,
+               **({"obligation_id": str(given["obligation_id"])} if given.get("obligation_id") else {})}
+        if row["item"] and verdict in {"PASS", "FAIL"}:
+            rows.append(row)
+        else:
+            unread.append({**row, "reason": json.dumps(entry, ensure_ascii=False, default=str)})
+    return rows, unread
+
+
+def _list_answer(part: str, entries: Sequence[Any], *, model_label: str, slot_id: str, severity_policy: Any = None) -> Dict[str, Any]:
+    """One list's answer. ``findings`` are its FAIL rows (what the gate and the record reason over); ``items`` is every
+    row read, PASS included, for the actor record's forensic ``parsed_items``, stripped before the answer is recorded.
+    A declared ``severity_policy`` (a skill wave's checklist rule) weighs each FAIL before anything reads it. A
+    critical finding counts whatever stands beside it. Without one the list is an approval only when every row was
+    read and every FAIL says its weight; else the part is unanswered. What was not counted stays in ``discarded``."""
+    rows, unread = _read_rows(entries, model_label=model_label, slot_id=slot_id)
     if severity_policy:
         from ouroboros.review_ledger import apply_severity_policy
 
-        items = apply_severity_policy({"status": "", "findings": list(items)}, severity_policy)["findings"]
-    failed = [i for i in items if i["verdict"] == "FAIL"]
-    critical = [i for i in failed if i["severity"] == "critical"]
-    return {"status": "responded", "verdict": "FAIL" if critical else "PASS", "findings": failed,
-            "critical": len(critical), "coverage": "n/a", "items": list(items)}
+        rows = apply_severity_policy({"status": "", "findings": rows}, severity_policy)["findings"]
+    failed = [row for row in rows if row["verdict"] == "FAIL"]
+    critical = [row for row in failed if row["severity"] == "critical"]
+    unweighed = [row for row in failed if row["severity"] not in {"critical", "advisory"}]
+    lost = "; ".join(said for said in (
+        f"{len(unread)} of its {len(entries)} entries have no item or no PASS/FAIL verdict" if unread else "",
+        f"{len(unweighed)} FAIL did not say whether it is critical or advisory" if unweighed else "") if said)
+    if lost and not critical:
+        return {**_unanswered(part, lost), "discarded": [*failed, *unread]}
+    return {"status": "responded", "verdict": "FAIL" if critical else "PASS",
+            "findings": [row for row in failed if row not in unweighed], "critical": len(critical), "coverage": "n/a",
+            "items": rows, **({"findings_incomplete": True, "error": lost, "discarded": [*unweighed, *unread]} if lost else {})}
+
+
+def uncounted_row(part: str, answer: Dict[str, Any], row: Dict[str, Any]) -> str:
+    """One row the gate could not count, as its author reads it: the gate writes this line into the record, and the
+    history reader recognizes it there (``review_history.review_decision_aliases``)."""
+    error = str(answer.get("error") or "invalid")
+    why = error if answer.get("status") == "responded" else f"{part} answer unanswered: {error}"
+    return (f"not counted ({why}); the seat's {row.get('severity') or 'unweighted'} {row.get('verdict') or 'row'} "
+            f"said: {row.get('reason', '')}")
 
 
 def _unanswered(part: str, error: str = "") -> Dict[str, Any]:
@@ -471,7 +423,7 @@ def _unanswered(part: str, error: str = "") -> Dict[str, Any]:
 def parse_two_part_answer(raw_text: str, parts: Sequence[str], *, model_label: str = "reviewer",
                           slot_id: str = "") -> Optional[Dict[str, Dict[str, Any]]]:
     """Contract B → ``{part: answer}`` for the parts a seat was asked, or None when
-    the response is a non-response (no JSON value, prose around it, wrong form).
+    the response is a non-response (``_whole_object``).
     ``change: []`` is a clean answer only with ``change_clean: true``; a
     ``coupling`` block that fails the required matrix (``normalize_scope_items``)
     is ``unanswered`` with its ``error`` (its FAIL rows kept as ``discarded``
@@ -480,12 +432,7 @@ def parse_two_part_answer(raw_text: str, parts: Sequence[str], *, model_label: s
     unanswered (``coupling_block_missing``). A seat asked ``coupling`` alone may
     answer the object with only that key or the bare matrix array."""
     asked = [p for p in ("change", "coupling") if p in tuple(parts)]
-    value = _whole_json(raw_text)
-    if value is None:
-        return None
-    if isinstance(value, list) and asked == ["coupling"]:
-        value = {"coupling": value}
-    payload = two_part_payload(value)
+    payload = _whole_object(raw_text, asked)
     if payload is None:
         return None
     answers: Dict[str, Dict[str, Any]] = {}
@@ -495,15 +442,7 @@ def parse_two_part_answer(raw_text: str, parts: Sequence[str], *, model_label: s
         elif not payload["change"] and not payload.get("change_clean"):
             answers["change"] = _unanswered("change", "an empty change block needs change_clean: true")
         else:
-            items = _change_items(payload["change"], model_label=model_label, slot_id=slot_id)
-            if payload["change"] and not items:
-                # The seat wrote entries the gate cannot read (no ``item``, a verdict
-                # outside PASS/FAIL): that is no answer, not a clean one — whatever
-                # ``change_clean`` says beside it.
-                answers["change"] = _unanswered("change", (
-                    f"none of the {len(payload['change'])} change entries has an item and a PASS/FAIL verdict"))
-            else:
-                answers["change"] = _change_answer(items)
+            answers["change"] = _list_answer("change", payload["change"], model_label=model_label, slot_id=slot_id)
     if "coupling" in asked:
         if "coupling" not in payload:
             answers["coupling"] = _unanswered("coupling", "coupling_block_missing")
@@ -516,16 +455,18 @@ def parse_two_part_answer(raw_text: str, parts: Sequence[str], *, model_label: s
             covered = {str(i.get("item") or "") for i in (items or payload["coupling"]) if isinstance(i, dict)}
             n_required = sum(1 for item in SCOPE_REQUIRED_ITEMS if item in covered)
             coverage = "full" if n_required == len(SCOPE_REQUIRED_ITEMS) else "partial" if n_required else "missing"
-            critical, advisory = classify_scope_findings(items or [])
+            # A matrix the gate cannot count still keeps what every FAIL row of it said, an unknown question, a missing
+            # weight or a missing reason included.
+            critical, advisory = classify_scope_findings(payload["coupling"] if error else items)
             for finding in critical + advisory:  # the projection's placeholder model → this seat
                 finding.update(model=model_label, slot_id=slot_id)
-            if error or items is None:
+            if error:
                 # The matrix is not countable (contract §1.7: ``unanswered`` with
                 # its error), but the FAIL rows it did spell out are kept beside
                 # the error as ``discarded`` diagnostics — never counted, never
                 # silently lost (a critical in a broken matrix stays visible even
                 # when the panel's other seats carry the question to PASS).
-                answers["coupling"] = {**_unanswered("coupling", error or "coupling matrix invalid"),
+                answers["coupling"] = {**_unanswered("coupling", error),
                                        "coverage": coverage, "discarded": critical + advisory}
             else:
                 answers["coupling"] = {"status": "responded", "verdict": "FAIL" if critical else "PASS",
@@ -569,20 +510,9 @@ def parse_seat_answer(actor: Dict[str, Any], parts: Sequence[str], *, idx: int =
         if len(parts) == 1 and parts[0] != "coupling":
             # Contract A: the change question of a packet seat, and the one question of every
             # single-question seat (a result, a skill payload), answer the findings array.
-            parsed = extract_json_array(raw_text, normalize=True)
-            if parsed is None or (not parsed and not empty_array_is_verified_clean(raw_text)):
-                answers = None
-            else:
-                items = _change_items([e for e in parsed if isinstance(e, dict)], model_label=model_label,
-                                      slot_id=slot_id)
-                if parsed and not items:
-                    # The seat wrote entries the gate cannot read (no ``item``, a verdict outside
-                    # PASS/FAIL): no answer, not a clean one — the rule contract B applies to its
-                    # change block, for every contract-A part alike.
-                    answers = {parts[0]: _unanswered(parts[0], (
-                        f"none of the {len(parsed)} entries has an item and a PASS/FAIL verdict"))}
-                else:
-                    answers = {parts[0]: _change_answer(items, severity_policy)}
+            whole = whole_answer(raw_text, parts)
+            answers = whole and {parts[0]: _list_answer(parts[0], whole[parts[0]], model_label=model_label,
+                                                        slot_id=slot_id, severity_policy=severity_policy)}
         else:
             answers = parse_two_part_answer(raw_text, parts, model_label=model_label, slot_id=slot_id)
         if answers is None:
@@ -624,38 +554,17 @@ def parse_seat_answers(result_json: Dict[str, Any], row_parts: Dict[str, Sequenc
 
 
 def parse_review_findings(raw_text: str) -> tuple[Any, List[Dict[str, Any]], str]:
-    """Reviewer response -> (parsed, findings, signal), by the object/array ladder."""
-    text = str(raw_text or "").strip()
-    parsed: Any = None
-    findings: List[Dict[str, Any]] = []
-    signal = "UNKNOWN"
-    try:
-        parsed = json.loads(text)
-    except Exception:
-        parsed = extract_fenced_json(text)
-        if parsed is None:
-            extracted = extract_json_array(text)
-            if extracted is None:
-                # Keep non-JSON output untruncated; reviewer raw_text is still useful.
-                return None, [], "DEGRADED"
-            parsed = extracted
+    """``(parsed, findings, signal)`` of a request that names no question (an earlier version's surface): the generic
+    verdict object (``review_execution.review_output_contract``) or a findings array, as one whole value."""
+    parsed = _whole_json(raw_text)
+    if not isinstance(parsed, (dict, list)):
+        return None, [], "DEGRADED"
+    listed = parsed.get("findings") if isinstance(parsed, dict) else parsed
+    findings = [item for item in listed if isinstance(item, dict)] if isinstance(listed, list) else []
     if isinstance(parsed, dict):
-        signal = str(parsed.get("verdict") or parsed.get("status") or "UNKNOWN").upper()
-        raw_findings = parsed.get("findings") or []
-        if isinstance(raw_findings, list):
-            findings = [item for item in raw_findings if isinstance(item, dict)]
-    elif isinstance(parsed, list):
-        findings = [item for item in parsed if isinstance(item, dict)]
-        verdicts = {str(item.get("verdict") or item.get("status") or "").upper() for item in findings}
-        if "FAIL" in verdicts:
-            signal = "FAIL"
-        elif "PASS" in verdicts:
-            signal = "PASS"
-        elif "DEGRADED" in verdicts:
-            signal = "DEGRADED"
-        else:
-            signal = "UNKNOWN"
-    return parsed, findings, signal
+        return parsed, findings, str(parsed.get("verdict") or parsed.get("status") or "UNKNOWN").upper()
+    said = {str(item.get("verdict") or item.get("status") or "").upper() for item in findings}
+    return parsed, findings, next((word for word in ("FAIL", "PASS", "DEGRADED") if word in said), "UNKNOWN")
 
 
 # The review output contract lives beside the parser that enforces it: the

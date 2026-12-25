@@ -312,7 +312,12 @@ data stay; packages that lived only in the old venv do not.
 a missing password only warns and the gate then admits every request, so a
 published port without it exposes the whole owner surface. The recipes publish on
 `127.0.0.1`; set the password before publishing further, or keep the port
-unpublished. Packaging adds no stronger boundary of its own. To publish on another
+unpublished. Packaging adds no stronger boundary of its own. A start that cannot
+read `settings.json` keeps the last answer the gate knew: the same password, or
+the same open door. The very first start of this version knows no answer yet. If it meets
+an unreadable file and finds a session key of an earlier version (somebody used the sign-in
+form), nobody signs in from the network until the file is repaired or the server is started
+with `OUROBOROS_NETWORK_PASSWORD`; without such a key the door stays open. To publish on another
 address, pass a password of your own and replace `192.168.1.20` with the server's own
 address: the shell refuses this command while the variable is unset or empty, and
 without `--service-ports` only its own `-p` applies. Like every one-off below, it
@@ -896,8 +901,11 @@ deployment connects a destination of its own.
   processes. An unexpected failure — a task
   exception, a worker crash, an unhandled gateway request (HTTP 500), an
   uncaught thread exception — is a stdlib `logging` record with its traceback,
-  so a handler attached in that process receives it. Message text passes the
-  secret-redacting filter; tracebacks and structured extras do not.
+  so a handler attached in that process receives it. Message,
+  traceback and stack pass the secret-redacting filter as a handler formats them,
+  and so do the error and traceback of the crash rows in the JSON logs. Structured
+  extras do not, nor does the live exception (`record.exc_info`) for a handler that
+  reads it itself, as error trackers do.
 - File collectors (OpenTelemetry Collector, Vector, Fluent Bit) can ship durable
   JSONL under `logs/` and task drives without changing Ouroboros (`docs/PERSISTENCE.md`).
   The record passport, `ouroboros/contracts/record_contract.py`, defines guaranteed

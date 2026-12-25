@@ -1,6 +1,7 @@
 """Foreground Setting paths: only invented values and temporary task state."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import pathlib
@@ -149,6 +150,29 @@ def test_unsupported_target_or_access_refuses_before_writing(local, target, monk
 
 
 @NATIVE
+@pytest.mark.parametrize("place", ["git", "execution", "temp"])
+def test_an_unfit_place_is_not_called_an_invalid_setting_and_leaves_nothing(local, tmp_path, monkeypatch, place):
+    """The task's own folder inside a Git working tree or over the project, or the temp folder in a Git tree."""
+    registry, ctx, drive = local
+    if place == "git":
+        (tmp_path / ".git").mkdir()
+    elif place == "execution":
+        ctx.repo_dir = drive
+    else:
+        (tmp_path / "temp" / ".git").mkdir(parents=True)
+    args = {"cmd": [sys.executable, "-c", CONSUMER], **FILE_ARGS}
+    for _ in range(2):
+        with facts.process_environment_scope(ctx, "run_command", args) as refused:
+            assert (refused.status, refused.code) == ("error", "TOOL_ERROR")
+            assert "SECRET_FILES_PREPARATION_FAILED" in refused.text
+            assert ("overlaps the execution tree" if place == "execution" else "Git working tree") in refused.text
+            assert refused.meta["process_not_started"] and refused.meta["operation_outcome"] == "completed_no_effect"
+            assert WRITTEN not in refused.text and VALUE not in refused.text
+    left = list(_owner_home(drive).iterdir()) if _owner_home(drive).exists() else []
+    assert left == [] and not _notes(drive)
+
+
+@NATIVE
 @pytest.mark.parametrize("preparation_fails,keep,dispatch", [
     (False, "files", "registry"),
     (True, "files", "registry"),
@@ -181,7 +205,7 @@ def test_failed_cleanup_keeps_the_custody_record(local, monkeypatch, tmp_path, p
     def maybe_fail_open(path, flags, *args, **kwargs):
         if preparation_fails and prepared and path == str(prepared[0] / "setting-1"):
             assert (prepared[0] / "setting-0").read_bytes() == WRITTEN.encode()
-            raise OSError(f"synthetic preparation failure: {VALUE}")
+            raise OSError(errno.ENOSPC, f"synthetic preparation failure: {VALUE}")
         return real_open(path, flags, *args, **kwargs)
 
     def maybe_keep(path, *args, **kwargs):
@@ -211,6 +235,7 @@ def test_failed_cleanup_keeps_the_custody_record(local, monkeypatch, tmp_path, p
     assert result.status == ("error" if preparation_fails else "ok"), result.text
     if preparation_fails:
         assert result.code == "TOOL_ERROR" and "SECRET_FILES_PREPARATION_FAILED" in result.text
+        assert os.strerror(errno.ENOSPC) in result.text and VALUE not in result.text
         expected = CURRENT_PRODUCER_CONTRACTS["native:TOOL_ERROR:SECRET_FILES_PREPARATION_FAILED"]
         assert _published_answer("run_command", result) == expected
     else:

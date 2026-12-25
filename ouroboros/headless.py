@@ -64,12 +64,7 @@ from ouroboros.workspace_patch_rules import (  # noqa: F401
     _ANY_SEGMENT_EXCLUDE_DIRS,
     _LOCKFILE_MANIFESTS,
     _PATCH_EXCLUDE_RULES_VERSION,
-    _PATCH_JUNK_RE,
     _PATCH_MAX_UNTRACKED_FILE_BYTES,
-    _SENSITIVE_EXAMPLE_SUFFIXES,
-    _SENSITIVE_FILENAMES,
-    _SENSITIVE_KEY_NAMES,
-    _TOP_LEVEL_EXCLUDE_DIRS,
     _incidental_lockfile_excludes,
     _lockfile_manifest_for,
     _patch_exclude_reason,
@@ -857,15 +852,19 @@ def _build_deliverable_manifest(
     """
     from ouroboros.artifacts import stream_artifact_file
     from ouroboros.store import is_wal_index
+    from ouroboros.workspace_patch_rules import standing_store_reason
 
     contents: List[Dict[str, Any]] = []
-    excluded: List[Dict[str, Any]] = []  # a WAL index: shared memory never read, rebuilt from the log
+    excluded: List[Dict[str, Any]] = []  # a tool's own folder, unopened; a WAL index: shared memory never read
     def failed(exc: OSError) -> None:
         path = pathlib.Path(exc.filename) if exc.filename else workspace_root
         contents.append({"rel": path.relative_to(workspace_root).as_posix(), "type": "directory",
                          "status": "unavailable", "error": f"{type(exc).__name__}: {exc}"})
     for root, dirs, files in os.walk(workspace_root, onerror=failed):
-        dirs[:] = sorted(d for d in dirs if d not in _TOP_LEVEL_EXCLUDE_DIRS and d != ".git")
+        stores = {name: standing_store_reason(workspace_root, pathlib.Path(root) / name) for name in dirs if name != ".git"}
+        excluded.extend({"rel": (pathlib.Path(root) / name).relative_to(workspace_root).as_posix(), "type": "directory",
+                         "reason": why} for name, why in sorted(stores.items()) if why)
+        dirs[:] = sorted(name for name, why in stores.items() if not why)
         for fname in sorted(files):
             fpath = pathlib.Path(root) / fname
             entry = {"rel": fpath.relative_to(workspace_root).as_posix()}
@@ -1058,7 +1057,7 @@ def _finalize_task_artifacts_locked(parent_drive_root: pathlib.Path, task: Dict[
                 manifest["native_capture_sources"] = sources
                 manifest_path = artifact_dir / "workspace_patch.json"
                 atomic_write_json(manifest_path, manifest, trailing_newline=True)
-                patch_artifacts = [(_file_artifact("workspace_patch_manifest", manifest_path)
+                patch_artifacts = [({**row, **_file_artifact("workspace_patch_manifest", manifest_path)}
                                     if row["kind"] == "workspace_patch_manifest" else row) for row in patch_artifacts]
             artifacts.extend(patch_artifacts)
             artifact_status = str(manifest.get("status") or ARTIFACT_STATUS_READY_WITH_CHANGES)

@@ -232,7 +232,7 @@ def main(root, generation, mode, scenario="incoming", with_event_bus=False):
 
     async def panic(_request):
         from ouroboros.server_control import execute_panic_stop, PanicIngress
-        ingress = PanicIngress(lambda: execute_panic_stop(None, lambda: None, data_dir=h.data,
+        ingress = PanicIngress(lambda: execute_panic_stop(None, data_dir=h.data,
             panic_exit_code=73, log=logging.getLogger("isolated-panic")))
         assert ingress.request("/panic", source="web")
         return JSONResponse({"requested": True})

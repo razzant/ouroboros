@@ -47,9 +47,11 @@ def test_default_list_is_the_recommended_builtin_and_official_skills(setup):
 
 @pytest.mark.parametrize("value", [[], "[]"])
 def test_explicit_empty_starter_list_installs_nothing(setup, value, monkeypatch):
+    from ouroboros.config import settings_of_document
+
     drive, _hub, repo = setup
-    settings = {"OUROBOROS_STARTER_SKILLS": value}
-    monkeypatch.setattr("ouroboros.config.load_settings", lambda: settings)
+    settings = settings_of_document({"OUROBOROS_STARTER_SKILLS": value})
+    monkeypatch.setattr("ouroboros.config.load_settings", lambda **_: settings)
     assert skill_starter.starter_ids(drive, settings, repo_dir=repo) == []
     monkeypatch.setattr("ouroboros.skill_source_catalog.refresh_source",
                         lambda *a, **k: pytest.fail("an empty list needs no fetch"))

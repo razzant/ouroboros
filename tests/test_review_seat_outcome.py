@@ -71,7 +71,7 @@ def test_producer_consumer_and_cas_have_one_contract_truth(tmp_path, monkeypatch
 
     def no_parse(*_a, **_kw):
         pytest.fail("a consumer reparsed the producer's answer")
-    monkeypatch.setattr(triad_review, "extract_json_array", no_parse)
+    monkeypatch.setattr(triad_review, "whole_answer", no_parse)
     monkeypatch.setattr(triad_review, "parse_two_part_answer", no_parse)
     parsed = triad_review.parse_seat_answers({"results": [{**actor, "text": "malformed new settings"}]}, {"seat": ["change"]})
     assert parsed.actor_records[0].answers == outcome["answers"]
@@ -432,6 +432,18 @@ def test_an_answer_whose_save_fails_never_holds_its_waiter_and_lands_once_with_i
     assert entry.save_requested is None
     replay = coordinator.run(request, [slot]).actors[0]  # settled: the cached answer, nothing written or sent
     assert (replay["operation_id"], replay["outcome"]["status"], sends) == (operation_id, "responded", [operation_id])
+
+
+def test_an_answer_saved_on_a_retry_shows_the_reviewers_own_story_too(tmp_path):
+    """The receipt keeps the reading that votes; what anybody opens is the story with that reading after it."""
+    request = ReviewRequest(surface="multi_model_review", task_id="retry", goal="g", policy={"parts": ["result"]})
+    slot = ReviewSlot("seat", "test/model")
+    actor = ReviewActorRecord("seat", "test/model", "ok", raw_text="[]", operation_id="op-retry",
+                              usage={"verdict_method": "light_model_extraction"})
+    actor._producer_payload = {"message": {"content": "[]", "session_transcript": "I read it all. Nothing to report."}}
+    ReviewCoordinator(llm=object(), drive_root=tmp_path)._settle_actor(request, slot, actor)
+    assert actor.raw_text.startswith("I read it all. Nothing to report.") and actor.outcome["verdict"] == "PASS"
+    assert read_call_payload(tmp_path, **actor.outcome["source_ref"])[1]["message"]["content"] == "[]"
 
 
 def _held(tmp_path, monkeypatch, retry_first_sec, task):

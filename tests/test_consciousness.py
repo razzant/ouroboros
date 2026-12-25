@@ -430,6 +430,24 @@ def test_inline_inventory_migrates_to_a_base_of_the_transition_chain(clock, vers
     assert len(chain.names) == 1 and set(chain.state['inventory']) == {'old'}  # one base, the whole state
 
 
+def test_a_wake_that_could_not_read_the_chat_leaves_its_messages_to_the_next_one(clock, monkeypatch):
+    """A busy store, or an older archive still being imported: the wake's boundary holds no chat position, so the time
+    the next wake starts from must not pass what nobody read."""
+    from ouroboros import consciousness_wake as wake
+    from ouroboros.consciousness import OBSERVATION_BOOTSTRAP_STATE_KEY, OBSERVATION_STATE_KEY
+    from ouroboros.store import StoreBusy
+
+    _chat_row(root=clock.root, ts=_iso(T0 + 1), direction='in', chat_id=1, source='web', text='before the first wake')
+    with monkeypatch.context() as fault:
+        fault.setattr(wake, '_chat_window', lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy('busy')))
+        assert clock.clock.tick(T0 + FLOOR) == 'launched'
+    clock.finish('wake0001', True)
+    assert clock.store[OBSERVATION_STATE_KEY] and clock.store[OBSERVATION_BOOTSTRAP_STATE_KEY] == T0
+    clock.receipt['task_id'] = 'wake0002'
+    assert clock.clock.tick(clock.clock.next_wake_at) == 'launched'
+    assert 'before the first wake' in _observed(clock)
+
+
 @pytest.mark.parametrize(("restart", "failure"), [(False, 'readback'), (True, 'write'), (True, 'bootstrap_write')])
 def test_first_failed_source_preserves_intervening_events(clock, monkeypatch, failure, restart):
     from ouroboros import artifacts, chat_chain

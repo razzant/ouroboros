@@ -150,10 +150,10 @@ def test_combined_main_edit_projects_retained_tier_under_the_owner_write(
     writes = []
     writer = owner_settings.write_text_atomic
 
-    def capture(path, text):
+    def capture(path, text, **how):
         if path == config.SETTINGS_PATH:
             writes.append(json.loads(text))
-        return writer(path, text)
+        return writer(path, text, **how)
 
     monkeypatch.setattr(owner_settings, "write_text_atomic", capture)
     named = {"main": selection} if project_tier else {"main": selection, "light": "economy"}

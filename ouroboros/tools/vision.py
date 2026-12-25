@@ -295,7 +295,7 @@ def _vlm_failure(ctx: Any, label: str, error: BaseException, model: str, images:
     model, refusal, digests = refusal_identity(error, model, prepared_digests)
     if refusal is not None:
         record_image_refusal(getattr(ctx, "_accumulated_usage", None), model, digests,
-                             {**refusal, "via": "vlm", "model": str(model or "")})
+                             {**refusal, "via": "vlm", "model": str(model or ""), "images": 1})  # a call sends one
     status = getattr(capture, "provider_status_code", None) or getattr(error, "status_code", None)
     meta = {
         "model": str(model or ""),
@@ -338,7 +338,9 @@ def _vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
     candidates (active -> vision -> light -> main -> fallback): a confirmed yes
     first, then an unknown; a confirmed no and our own lanes that cannot carry
     images are passed over. A route that refused one of ``images`` earlier in
-    this task is passed over too, even when it was named explicitly. Work its
+    this task is passed over too, even when it was named explicitly; one image
+    alone may go where a refusal was not certainly its own, at once when that
+    route was named, else when no other is left. Work its
     routing rules keep on this computer (``route_rules.here_only``) asks only the
     owner's switch on its own card, or a requested model or vision slot that runs
     here: no other model off this computer."""
@@ -347,12 +349,13 @@ def _vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
     from ouroboros.vision_image_limits import prepare_query_images
     from ouroboros.vision_routing import choose_image_model, query_image_digests, refusal_check
 
-    def refused(model):
+    def refused(model, alone=True):
         try:
             prepared = prepare_query_images(images, model)
         except (OSError, ValueError) as exc:  # this route's known limits cannot carry the image
             return f"this image could not be prepared for the route's known limits: {exc}"
-        check = refusal_check(getattr(ctx, "_accumulated_usage", None), query_image_digests(prepared))
+        check = refusal_check(getattr(ctx, "_accumulated_usage", None), query_image_digests(prepared),
+                              alone=alone and len(prepared) == 1)
         return check(model) if check else ""
     wait = current_model_wait()
     override = wait.overrides.get("vision") if wait is not None else None
@@ -369,8 +372,9 @@ def _vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
     explicit = model_role_slot_override({"model_role": "vision"})  # None: the slot is empty and follows Main
     if held and explicit is not None and keeps_local(ctx, *explicit):  # the slot every work shares: not this one's
         return "", [(explicit[0], "this work's routing rules keep it on this computer")]
-    return choose_image_model([explicit or ""], () if held else _vision_capable_slot_candidates(client, ctx),
-                              refused=refused)
+    automatic = () if held else _vision_capable_slot_candidates(client, ctx)
+    chosen = choose_image_model([explicit or ""], automatic, refused=lambda model: refused(model, alone=False))
+    return chosen if chosen[0] else choose_image_model([explicit or ""], automatic, refused=refused)
 
 
 def _resolve_vlm_model(client: Any, requested_model: str = "", *, ctx: Any = None, images: Any = ()) -> str:
