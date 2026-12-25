@@ -180,9 +180,8 @@ from ouroboros.server_runtime import (
     has_startup_ready_provider,
     needs_local_model_autostart,
     setup_remote_if_configured,
-    start_ws_heartbeat,
+    start_settings, start_ws_heartbeat,
 )
-from ouroboros.settings_integrity import skill_settings
 
 _supervisor_ready = threading.Event()  # a live generation finished init: the API's `supervisor_ready`
 # Init reached ready or `_supervisor_error`. Stop before init is deliberately no outcome:
@@ -217,9 +216,9 @@ def _describe_bg_consciousness_state(requested_enabled: bool | None, *, behind: 
 
 
 def _start_supervisor_if_needed(settings: dict) -> bool:
-    """Start the supervisor once when runtime providers become available."""
+    """Start the supervisor once when runtime providers become available; a failed boot begins nothing until a restart."""
     global _supervisor_thread, _supervisor_error, _bootstrap_ok, _supervisor_starts
-    if not has_startup_ready_provider(settings):
+    if not has_startup_ready_provider(settings) or BOOT.phase() == "failed":
         return False
     with _readiness_lock:  # the live check, this generation's claim on readiness and its start: one step (#5136)
         if ((_supervisor_thread and _supervisor_thread.is_alive()) or _exit_signalled.is_set()
@@ -1086,28 +1085,28 @@ async def lifespan(app):
     if live:  # an imported ASGI app is admitted here; main() already settled the same pre-serve step
         admit_data_root(lifespan_drive_root)
         server_boot.prepare_process_scope(lifespan_drive_root)
-    held_reset = live and server_boot.hold_interrupted_reset(lifespan_drive_root, BOOT)
-    if held_reset:
-        settings, _, _ = apply_runtime_provider_defaults(load_settings())
-    else:
-        _event_loop = asyncio.get_running_loop()
-        ws_heartbeat_task = start_ws_heartbeat(_event_loop, _set_ws_event_loop, _has_ws_clients, broadcast_ws)
-        # Only an ordinary settings read persists the two compatibility upgrades. Boot
-        # applies the provider defaults in-process, as launcher_onboarding.prepare_first_run_settings does.
-        # The two normalizations are read-side: every reader applies the vocabulary
-        # through config.normalize_settings_raw; readers that need a route re-derive
-        # the provider defaults (task-start projection, Settings GET, onboarding and
-        # the context-fit route resolver). Boot must not be a second author of those defaults.
-        # Like the wizard, readiness takes operator input, not a previous projection.
-        settings, _, _ = apply_runtime_provider_defaults(
-            skill_settings(lambda: load_settings(migrate=True)))
+    _event_loop = asyncio.get_running_loop()
+    ws_heartbeat_task = start_ws_heartbeat(_event_loop, _set_ws_event_loop, _has_ws_clients, broadcast_ws)
+    held = live and server_boot.hold_interrupted_reset(lifespan_drive_root, BOOT)
+    # Only an ordinary settings read persists the two compatibility upgrades. Boot
+    # applies the provider defaults in-process, as launcher_onboarding.prepare_first_run_settings does.
+    # The two normalizations are read-side: every reader applies the vocabulary
+    # through config.normalize_settings_raw; readers that need a route re-derive
+    # the provider defaults (task-start projection, Settings GET, onboarding and
+    # the context-fit route resolver). Boot must not be a second author of those defaults.
+    # Like the wizard, readiness takes operator input, not a previous projection.
+    saved, unread = (load_settings(), "") if held else start_settings(partial(load_settings, migrate=True))
+    settings, _, _ = apply_runtime_provider_defaults(saved)
+    if unread and live:
+        held = server_boot.hold_boot(lifespan_drive_root, BOOT, "settings", unread)
     _apply_settings_to_env(settings)
     served_ui.apply(app, settings)  # the saved UI choice and process-local restart facts, before serving
     # Pin boot-time runtime-mode after env apply; save_settings compares to this owner baseline.
     from ouroboros.config import initialize_runtime_mode_baseline
     initialize_runtime_mode_baseline()
-    if held_reset:
+    if held:
         yield  # keep the owner controls available, with no store, old queue, supervisor or first-run setup
+        ws_heartbeat_task.cancel()
         return
     has_local = needs_local_model_autostart(settings)
 

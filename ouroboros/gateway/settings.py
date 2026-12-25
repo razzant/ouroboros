@@ -1032,10 +1032,8 @@ async def api_onboarding(request: Request) -> Response:
     if (refusal := onboarding_host._reset_interrupted_response(request)) is not None:
         return refusal
 
-    settings, bootstrap = onboarding_host._live_setup(request)
-    if has_startup_ready_provider(settings):
-        return Response(status_code=204)
-    return HTMLResponse(render_onboarding_html(bootstrap))
+    bootstrap = onboarding_host._due_setup(request)
+    return Response(status_code=204) if bootstrap is None else HTMLResponse(render_onboarding_html(bootstrap))
 
 
 def _apply_settings_save_side_effects(
