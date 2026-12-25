@@ -16,7 +16,7 @@ from ouroboros import dialogue_store, knowledge
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.gateway import recall
 from ouroboros.tools import chronicle
-from ouroboros.tools.chronicle import _chronicle_write, _memory_mark, _memory_read
+from ouroboros.tools.chronicle import _memory_mark, _memory_read
 from ouroboros.tools.control_runtime import _chat_history
 from ouroboros.tools.knowledge import _knowledge_read, _knowledge_write
 from tests.test_memory_members import addr, chat, ctx_for, write

@@ -22,11 +22,14 @@ question (``readable``): an actor without that very call gets neither text nor c
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Tuple
+
+import yaml
 
 from ouroboros import dialogue_words as dw
 
@@ -195,20 +198,25 @@ def _shelves(root: Path) -> Iterator[Any]:
         yield resolve_knowledge_address(root, "index", f"project:{project}")
 
 
-def _sections(note: Any) -> List[Tuple[int, int, str]]:
+def _sections(raw: bytes, path: Path) -> List[Tuple[int, int, str]]:
     """The note cut at each heading, whatever its level: ``(start_char, end_char, text)``; what stands before the first
-    heading, its title and summary included, is a section too. An unparsed note is one section."""
+    heading, its title and summary included, is a section too. A note that does not parse is one section."""
     from ouroboros.knowledge_versions import _char_offsets
+    from ouroboros.markdown_source import markdown_heading_starts
 
-    cuts = sorted({0, len(note.raw), *(heading.span.start_byte for heading in (note.source.headings if note.source else ()))})
-    chars = _char_offsets(note.raw, set(cuts))
-    return [(chars[a], chars[b], note.raw[a:b].decode("utf-8")) for a, b in zip(cuts, cuts[1:])]
+    try:
+        starts = markdown_heading_starts(raw, str(path))
+    except (yaml.YAMLError, ValueError):
+        starts = []
+    cuts = sorted({0, len(raw), *starts})
+    chars = _char_offsets(raw, set(cuts))
+    return [(chars[a], chars[b], raw[a:b].decode("utf-8")) for a, b in zip(cuts, cuts[1:])]
 
 
 def _note_hits(root: Path, query: dw.WordQuery, bound: Optional[Bound], gaps: List[str]) -> Tuple[List[NoteHit], int]:
     from datetime import datetime, timezone
 
-    from ouroboros.knowledge import _shelf_addresses, read_knowledge_note
+    from ouroboros.knowledge import _navigation_descriptor, _shelf_addresses
 
     maybe, found, outside, unread = _maybe(query), [], 0, 0
     since = bound_of({"date_from": bound.first}) if bound is not None and bound.first else None
@@ -220,8 +228,7 @@ def _note_hits(root: Path, query: dw.WordQuery, bound: Optional[Bound], gaps: Li
                     raw, stamp = address.path.read_bytes(), address.path.stat().st_mtime
                     if not maybe(dw.normalize(raw.decode("utf-8"))):
                         continue
-                    note = read_knowledge_note(address)
-                    held = tuple(each for each in _sections(note) if dw.match_text(query, each[2]))
+                    held = tuple(each for each in _sections(raw, address.path) if dw.match_text(query, each[2]))
                 except (OSError, UnicodeDecodeError):
                     unread += 1
                     continue
@@ -231,7 +238,8 @@ def _note_hits(root: Path, query: dw.WordQuery, bound: Optional[Bound], gaps: Li
                 if since is not None and not since.has(written):
                     outside += 1
                     continue
-                found.append(NoteHit(address.scope, topic, note.revision, written, note.state == "archived", held))
+                archived = _navigation_descriptor(address, raw).get("state") == "archived"
+                found.append(NoteHit(address.scope, topic, hashlib.sha256(raw).hexdigest(), written, archived, held))
         except OSError as exc:
             skipped.append(exc)
         if skipped:
