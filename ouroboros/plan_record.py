@@ -40,7 +40,7 @@ import re
 from hashlib import sha256
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
-from ouroboros.review_execution_projection import plan_reply_model, plan_request_model
+from ouroboros.review_execution_projection import plan_reply_model, plan_request_model, seat_marks
 from ouroboros.store import StoreError
 from ouroboros.task_result_schema import require_writable_task_result_schema, stamp_task_result_schema
 from ouroboros.task_store import patch_document, read_document
@@ -669,7 +669,7 @@ def read_view(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = N
                                                                "failure_code", "reported_cause", "reset_at", "unresolved",
                                                                "room_delivery", "room_read_coverage", "books_left_out")},
                                     "request_model": plan_request_model(p),
-                                    "awaits_dispatch": awaits_dispatch(p),
+                                    "awaits_dispatch": awaits_dispatch(p), **seat_marks(p),
                                     **({HELD_BEFORE_SEND: True, "repeats_choice": (p.get("superseded_operation_ids") or [None])[-1]}
                                        if recorded_send_hold(p) else {}),
                                     **({"settlement_deferred": True} if p.get("settlement_deferred") else {}),
