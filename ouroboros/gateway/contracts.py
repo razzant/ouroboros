@@ -1185,7 +1185,7 @@ class TaskDetailResponse(CompletionLineFields, ModelRoutingResultFields, total=F
     model_waits: Dict[str, Any]
     review_wait: Optional[Dict[str, Any]]  # opt-in exact live view only: task_id, chat_id, project_id, wait; never stored detail
     task_phase: Literal["finalizing"]  # A root's answer publication, or a child's exact held answer, is still owed; independent of status and Stop.
-    question_rooms: Dict[str, QuestionRoom]  # keyed by the exact owner_quiz id
+    question_rooms: Dict[str, QuestionRoom]  # keyed by the exact owner_quiz id; ``?quiz_id=`` answers task_id, owner_wait and that one question in both maps
     # "pending" means "Cancelling…"; running/scheduled stays truthful. Absent when settled or unrequested.
     cancel_state: str
     # Pending intent's recorded reason (owner text or subtree cause); absent if none (GR2-11).

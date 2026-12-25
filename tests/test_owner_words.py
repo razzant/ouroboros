@@ -206,6 +206,7 @@ def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_eve
     from ouroboros.chat_chain import row_address
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.owner_relay import inject_relay, stamped_refs, words_unseen_in
+    from ouroboros.store import StoreError
 
     origin = build_owner_message_ref(chat_id=1, client_message_id="msg-o", ts=_at(0), text="Start the Quotas project")
     room = _project(tmp_path, origin={"ref": origin, "text": "Start the Quotas project", "snapshot": {"projectable": True}})
@@ -245,7 +246,8 @@ def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_eve
     monkeypatch.setattr("ouroboros.chat_chain.room_rows", _raising(OSError("locked")))
     rows, absent, gaps = ow.work_words(ctx)
     assert ([row["carrier"] for row in rows], absent) == (["ctx", "went to other01", "origin", "marked"], "")
-    assert gaps == [f"[Host fact: my human's rows of room {room} could not be read here (OSError); chat_history reads that room.]"]
+    reader = f"the host's memory_read(room_id='{room}', rows=true) reads that room"  # whose reader it is, for every audience
+    assert gaps == [f"[Host fact: my human's rows of room {room} could not be read here (OSError); {reader}.]"]
     assert ow.render_owner_words(rows, audience="child", gaps=gaps).endswith("Main room words\n\n" + gaps[0])
     monkeypatch.setattr("ouroboros.chat_chain.room_rows",
                         lambda root, room_id, gaps=None, **_kw: gaps.add("appearances_deriving") or iter(()))
@@ -253,9 +255,14 @@ def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_eve
     rows, _absent, gaps = ow.work_words(ctx)
     assert [row["carrier"] for row in rows] == ["ctx", "went to other01", "marked"] and gaps == [
         f"[Host fact: my human's rows of room {room} read here may lack some (Rows this room shows but that were "
-        "written elsewhere are still being indexed); chat_history reads that room.]",
-        f"[Host fact: the origin rows the Project retained for room {room} could not be read here (KeyError); "
-        "chat_history reads that room.]"]
+        f"written elsewhere are still being indexed); {reader}.]",
+        f"[Host fact: the origin rows the Project retained for room {room} could not be read here (KeyError); {reader}.]"]
+    # Bindings that cannot be read now leave the room unknown: one line in place of a Project's rows and Main's marks.
+    monkeypatch.setattr("ouroboros.projects_registry.project_chat_for_task_tree", _raising(StoreError("bindings")))
+    rows, _absent, gaps = ow.work_words(ctx)
+    assert [row["carrier"] for row in rows] == ["ctx", "went to other01"] and gaps == [
+        "[Host fact: the room of this work could not be read here (its task bindings cannot be read now); "
+        "the host's memory_read(room_id='*') lists every open room.]"]
     monkeypatch.undo()
     # Every ingress branch, through its own seam. A root in Main: the door; owner mail with its chat row held and
     # without one; an answer with its row; a card frame; a direct delivery with a dated payload, an undated one
@@ -968,24 +975,28 @@ def test_a_damaged_binding_copy_makes_the_words_unknown_never_absent(tmp_path):
 
 
 def test_one_unreadable_mark_costs_only_itself_and_an_unreadable_mark_store_one_line(tmp_path, monkeypatch):
-    """Marks in force [good, raising, good]: the rows both good marks target are in the words, and one gap line names
-    the mark whose target could not be read, by its id. The other side: the mark store itself unreadable is one gap
-    line, and the rows of the tree and the room stay."""
+    """Marks in force [good, raising, good, answered by no row]: the rows both good marks target are in the words, and
+    one gap line each names the two others by the mark's id, its target's address and what the read said. A resolver
+    that returns no row is as much a gap as one that raises. The lines offer no reader: a reviewer and an external
+    session have none for a mark. The other side: the mark store itself unreadable is one gap line, and the rows of
+    the tree and the room stay."""
     from ouroboros import chronicle_store, dialogue_store as ds
-    from ouroboros.chat_chain import resolve_row, row_address
+    from ouroboros.chat_chain import format_address, resolve_row, row_address
     from ouroboros.chronicle_store import ChronicleStore
 
     room = _project(tmp_path)
     _chat(tmp_path, _in_row("Room words", "cm-room", ts=_at(1), chat_id=room),
-          *(_in_row(f"Marked {n}", f"cm-{n}", ts=_at(n + 1)) for n in (1, 2, 3)))
-    targets = {n: row_address(dict(ds.accepted_row(tmp_path, 1, f"cm-{n}").row)) for n in (1, 2, 3)}
+          *(_in_row(f"Marked {n}", f"cm-{n}", ts=_at(n + 1)) for n in (1, 2, 3, 4)))
+    targets = {n: row_address(dict(ds.accepted_row(tmp_path, 1, f"cm-{n}").row)) for n in (1, 2, 3, 4)}
     for n, target in targets.items():
         assert ChronicleStore(tmp_path).mark(target, f"keep {n}", MIND, room_id=str(room), record_id=f"mark-{n}").ok
     ctx = _ctx(tmp_path, metadata={"root_task_id": ROOT}, directives=[{"source": "initial_user", "content": "Fix it"}])
 
-    def resolve(root, target, *args, **kwargs):  # the second mark's target cannot be read here
+    def resolve(root, target, *args, **kwargs):  # the second mark's target cannot be read, the fourth's has no row
         if target.get("row_sha256") == targets[2]["row_sha256"]:
             raise ValueError("torn target")
+        if target.get("row_sha256") == targets[4]["row_sha256"]:
+            return None, {"status": "row_missing"}
         return resolve_row(root, target, *args, **kwargs)
 
     with monkeypatch.context() as broken:
@@ -993,11 +1004,10 @@ def test_one_unreadable_mark_costs_only_itself_and_an_unreadable_mark_store_one_
         rows, _absent, gaps = ow.work_words(ctx)
     assert [(row["carrier"], row["text"]) for row in rows] == [
         ("ctx", "Fix it"), ("room", "Room words"), ("marked", "Marked 1"), ("marked", "Marked 3")]
-    assert gaps == ["[Host fact: the row that mark mark-2 targets could not be read here (ValueError); "
-                    "memory_read reads that mark and its target.]"]
+    assert gaps == [f"[Host fact: the row that mark mark-{n} targets ({format_address(targets[n])}) could not be read "
+                    f"here ({why}).]" for n, why in ((2, "ValueError"), (4, "row_missing"))]
     with monkeypatch.context() as broken:
         broken.setattr(chronicle_store.ChronicleStore, "active_marks", _raising(OSError("locked")))
         rows, _absent, gaps = ow.work_words(ctx)
     assert [(row["carrier"], row["text"]) for row in rows] == [("ctx", "Fix it"), ("room", "Room words")]
-    assert gaps == ["[Host fact: the rows that marks in force target could not be read here (OSError); "
-                    "memory_read reads a mark and its target.]"]
+    assert gaps == ["[Host fact: the rows that marks in force target could not be read here (OSError).]"]
