@@ -71,6 +71,8 @@ OLD_MONOLITHS = {
         "h1": "# DEVELOPMENT.md — Development Principles & Module Guide",
     },
 }
+# The first lines that stand now: the handbook has another title than the monolith had.
+ENTRY_H1 = {"architecture": OLD_MONOLITHS["architecture"]["h1"], "development": "# DEVELOPMENT.md — Engineering Handbook"}
 
 
 # Architecture chapter 6 stood in these six parts when further ones began to be split off on branches of their own.
@@ -220,7 +222,7 @@ def test_entrypoint_keeps_its_h1_line_and_carries_only_the_membership(book_id):
     # its version token on every bump): the whole line stays pinned, and only
     # that token follows VERSION instead of the split-time 7.0.0.
     version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
-    assert lines[0] == OLD_MONOLITHS[book_id]["h1"].replace("v7.0.0", f"v{version}")
+    assert lines[0] == ENTRY_H1[book_id].replace("v7.0.0", f"v{version}")
     book = load_reference_book(REPO, book_id)
     # One `## Chapters` heading (and, for Architecture, the Reference Atlas of the
     # other books and specs) and nothing else: the entrypoint orients, the chapters
