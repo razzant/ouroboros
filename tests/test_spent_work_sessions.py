@@ -57,9 +57,13 @@ def test_an_unreadable_ledger_is_named_unreadable_never_spent_and_never_room(dat
 
 def test_a_spent_start_leaves_before_it_prepares_anything(tmp_path, monkeypatch):
     """One response asked for a file and for a session: the file's result stays, and the start says nothing was sent."""
+    from ouroboros import subagent_runtime
     from ouroboros.loop_tool_execution import StatefulToolExecutor, handle_tool_calls
+    from tests._helper_owner_words_shared import _session_row, _settings
 
     registry, engine = _delegating(tmp_path, monkeypatch)
+    reader = _settings({**_session_row("reader", target="some-route=weak-model", effort=""), "access": "readonly"})
+    monkeypatch.setattr(subagent_runtime, "runtime_subagent_settings", lambda **_kw: reader)
     helper = str(registry._ctx.task_id)
     _work(tmp_path, helper)
     scope = _scope(tmp_path, helper, helper, helper)
@@ -67,7 +71,8 @@ def test_a_spent_start_leaves_before_it_prepares_anything(tmp_path, monkeypatch)
     (tmp_path / "logs").mkdir(exist_ok=True)
     (tmp_path / "note.txt").write_text("what the note says", encoding="utf-8")
     calls = [{"id": name, "type": "function", "function": {"name": name, "arguments": arguments}} for name, arguments in (
-        ("read_file", '{"path": "note.txt"}'), ("delegate_start", '{"prompt": "Summarize the layout."}'))]
+        ("read_file", '{"path": "note.txt"}'),
+        ("delegate_start", '{"subagent_id": "reader", "prompt": "Summarize the layout."}'))]
     answers = []
     with ua.usage_scope(scope), pytest.raises(ua.BudgetExceeded):
         handle_tool_calls(calls, registry, tmp_path / "logs", helper, StatefulToolExecutor(), answers, {"tool_calls": []},
