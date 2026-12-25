@@ -477,20 +477,20 @@ def way_out(target: Mapping[str, Any]) -> tuple:
     return () if reaches_directly(target) else tuple(sorted(configured_proxies().items()))
 
 
-def through_proxy(route: Any) -> str:
+def through_proxy(route: Any, use_local: bool = False) -> str:
     """The words that name the proxy a request to ``route`` (a target, or a model's id) takes, for one that did not get
-    through; "" for a direct one. Host and port alone: the rest of a proxy's address may be a password."""
-    from ouroboros.llm_attempt import ConnectionUnavailable
+    through; "" for a direct one and for the built-in model (``use_local``). Host and port alone: the rest of a proxy's
+    address may be a password."""
     from ouroboros.llm_routing import resolve_target
 
     try:
         target = resolve_target(route) if isinstance(route, str) else route
-    except ConnectionUnavailable:
+        url, proxies = str(target.get("base_url") or ""), configured_proxies()
+        if use_local or not url or reaches_directly(target):
+            return ""
+        proxy = proxies.get(url.partition(":")[0].lower()) or proxies["all"]
+    except Exception:  # a connection or a proxy gone meanwhile: these words never end the wait they stand in
         return ""
-    url, proxies = str(target.get("base_url") or ""), configured_proxies()
-    if not url or reaches_directly(target):
-        return ""
-    proxy = proxies.get(url.partition(":")[0].lower()) or proxies["all"]
     return f" through the proxy {proxy.rpartition('@')[2].rpartition('://')[2].partition('/')[0]} set on this computer"
 
 

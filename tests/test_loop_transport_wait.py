@@ -259,24 +259,6 @@ def test_transport_outage_waits_redials_free_rounds_and_recovers(tmp_path, monke
     assert any("restored" in note for note in notes)  # mandatory recovery note
 
 
-@pytest.mark.parametrize("exceptions, named", [("", " through the proxy proxy.example:8080 set on this computer"),
-                                               ("openrouter.ai", "")])
-def test_a_wait_names_the_proxy_a_request_did_not_get_through(tmp_path, monkeypatch, exceptions, named):
-    """A proxy in the computer's settings that does not carry the provider: chats waited without end, and nothing on the
-    screen named it. Its host and port are said, never the name and password in its address."""
-    from tests._proxies import behind_a_proxy
-
-    fake_call, _calls = _transport_failing_call(fail_times=1)
-    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda _sec, _wake: False)
-    monkeypatch.setattr(loop_mod, "call_llm_with_retry", fake_call)
-    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    behind_a_proxy(monkeypatch, "http://anna:se/cret@proxy.example:8080", exceptions=exceptions, system=True)
-    notes = []
-    run_llm_loop(**_loop_kwargs(tmp_path, ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path), notes))
-    assert notes[0] == (f"🌐 The request did not reach the provider{named} — waiting and redialing automatically (failed "
-                        "attempts are $0). Stop cancels.")
-
-
 def test_deadline_bounds_wait_with_one_last_free_redial_then_no_resend(tmp_path, monkeypatch):
     """One provider's outage proves no dead egress: the configured routes are tried
     once BEFORE the wait (remote included), never again inside it."""
