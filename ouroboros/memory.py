@@ -476,9 +476,10 @@ class Memory:
         except Exception as error:
             # The atomic canonical write leaves the complete old file when it raises.
             failure = f"{type(error).__name__}: {error}"
-            append_jsonl(self.journal_path(), {
-                "ts": utc_now_iso(), "type": "block_fold_failed", "error": failure,
-                **({"entry_id": state["entry_id"]} if state.get("preserved") else {"fold_block": fold})})
+            if state.get("preserved") or not state:  # else the journal itself failed just now
+                append_jsonl(self.journal_path(), {
+                    "ts": utc_now_iso(), "type": "block_fold_failed", "error": failure,
+                    **({"entry_id": state["entry_id"]} if state else {"fold_block": fold})})
             raise ScratchpadFoldFailed("write_failed", failure) from error
         result = {"block": fold, **state}
         try:

@@ -337,7 +337,7 @@ def test_a_dialogue_that_cannot_be_read_takes_the_conversations_and_nothing_my_j
     else:
         assert short.story == whole.story and story == mv.render_story(whole)
     assert mv.snapshot_json(mv.snapshot_from_json(mv.snapshot_json(short))) == mv.snapshot_json(short)
-    if where == "under my other rooms":  # a helper reads none of them
+    if where != "the whole store":  # a helper reads neither my other rooms nor a body of this one
         return
     line = mv.working_sources_line(helper, mv.capture_memory_view(tmp_path, child, helper))
     loaded, missing = line.split("Not loaded: ")
