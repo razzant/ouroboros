@@ -1,6 +1,6 @@
 # 4. Server API Endpoints
 
-The page, CLI and skills reach me by these routes.
+The page and the command line reach me by these routes, collected in `gateway/router.py` (`/` and static files: `server.py`), skills by the Host Service (§12). `GET /api/contract` gives most shapes. Tests check that a route has its row, not what the row says: when I change a handler, I correct it myself.
 
 ### Who is let in
 

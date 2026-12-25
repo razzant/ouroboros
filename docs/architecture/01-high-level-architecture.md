@@ -1,8 +1,6 @@
 # 1. High-Level Architecture
 
-I look here for what runs where: launcher, server, supervisor, the workers in which I think, interface, command line, phone, and the folder that holds what I know. Clients reach me only through one gateway. My modules one by one: §1.1 to §1.3.
-
-My launcher can recover a broken start only while it can be loaded itself (§2), and the server must do little itself, because everybody waits for it (§5).
+What runs where, in the desktop app, as a Linux service or on Android: launcher, server, supervisor, the workers in which I think, the folder with all I know. Page, command line and phone reach me through one gateway. The server must do little, as everybody waits for it (§5); the launcher can repair a start only while it can be loaded itself (§2). My modules: §1.1 to §1.3.
 
 ### Runtime topology
 

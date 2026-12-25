@@ -1,6 +1,6 @@
 # 6.4 Agent Core — Self-Modification & Review Stack
 
-I change my body in an isolated copy (`prepare_self_change`), have the change reviewed and commit it (`commit_reviewed`); it runs once I adopt it at a restart. `review_change` judges a change, a result or the whole system, `skill_review` a skill and `plan_task` a plan.
+Outside Light I change my body in a copy (`prepare_self_change`), have it reviewed by the installed rules, commit it (`commit_reviewed`) past Git and preflight checks and adopt it at a restart; Cyber Pro also allows live edits (`in_place`). `review_change` judges a change or a result or, as `/review`, reads the whole system without a verdict; `skill_review` judges a skill, `plan_task` a plan.
 
 ### Own-body candidates
 

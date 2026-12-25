@@ -1,6 +1,6 @@
 # 3. Web UI Pages & Buttons
 
-I serve one page to the app, browsers, Telegram and phones; the server decides what is true.
+My human sees and steers me on one web page, in the desktop app, browsers, Docker, Telegram and on phones: Main, Projects, Circles, Files, Widgets, Extensions, Dashboard (logs, costs) and Settings. It has no build step. What it shows, the host decides: where a message belongs, how a work ended and whether it still runs.
 
 ```
 web/modules/ — the browser modules by what they do; my tool `query_code` gives the complete list (`module_map`). Chat: §3.1. Settings: §3.2. General words: §10.

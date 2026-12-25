@@ -1,6 +1,6 @@
 # 7. Configuration (ouroboros/config.py)
 
-All my settings, models by role, reviewers.
+All my settings: routes, models by role, reviewers, context mode, limits, paths. Each has one home and a default, shown here from `config.SETTINGS_DEFAULTS`.
 
 §7.1 covers where the settings are kept, how a setting gets its value, when a change takes effect and how it is saved, which key a call uses and what is special about single providers and my human's own servers.
 

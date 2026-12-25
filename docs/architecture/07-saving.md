@@ -1,6 +1,6 @@
 # 7.1 Saving, Keys & Providers
 
-How a setting gets its value, which key I use.
+How a setting gets its value (saved, environment, default, rules), who saves my human's (`gateway/owner_settings.py`), which key I use.
 
 `ouroboros/config.py` is the public face of the settings: other code reads them there. Behind it several modules each own one kind of value: `settings_defaults` the defaults, `settings_scales` the scales and limits, `model_slots` the models of the roles and their options, `review_model_routes` how many reviewers have to answer, `runtime_limits` the limits of running work, `update_channels` the sources of updates, and `settings_integrity` the checked reading of the file and the copy that a task takes (§10 invariant 3). The reviewers themselves are rows of the catalog of helpers (`ouroboros/reviewer_slot_config.py`).
 
