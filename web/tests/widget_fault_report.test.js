@@ -11,6 +11,7 @@ import { classifyLiveFrame } from '../modules/notifications.js';
 import { mountModuleWidget, WIDGET_FAULT_REPORTS_PER_MOUNT } from '../modules/widget_module.js';
 import { installCardDom } from './helpers/card_dom.js';
 import { joinFrame } from './helpers/fake_channel.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const flush = async () => { for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 const TAB = { key: 'clock:face', skill: 'clock', tab_id: 'face', revision: 'rev-1', ws_prefix: '', render: { kind: 'module', entry: 'widget.js' } };
@@ -229,4 +230,14 @@ test('a fault naming a file or route lease URL shows and reports it redacted', a
         server.restore();
         dom.restore();
     }
+});
+
+test('a module that did not load shows its route\'s answer as written: the sentence alone is asked for', async (t) => {
+    const page = overlayPage(t), prior = globalThis.fetch;
+    t.after(() => { globalThis.fetch = prior; });
+    globalThis.fetch = async () => ({ ok: false, status: 500, text: async () => 'quill.js: no such file' });
+    const mount = document.createElement('div');
+    await mountModuleWidget(mount, TAB, TAB.render);
+    assert.equal(page.read(mount).textContent, 'module load failed: quill.js: no such file');
+    assert.deepEqual(page.asked(), ['module load failed: {error}']);
 });

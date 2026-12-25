@@ -145,7 +145,6 @@ export function openSkipReviewDialog({ name, sourceName = '', owner = '', permis
  * owner's edit of these files. Resolves the mode or null.
  */
 export function openUpdateDialog({ name, sourceName = '', update = {}, installedVersion = '', currentVersion = '', baseKnown = true, editedByOwner = false }, { dialog = openConfirmDialog } = {}) {
-    const v = versionText(update.version) || 'the new version';
     const version = versionText(update.version) || { own: 'the new version' };
     const differ = `differ from ${installedVersion ? '{installed}' : 'the version'} you installed${currentVersion && currentVersion !== installedVersion ? ' (your copy says {current})' : ''}`;
     const lead = fmt(!baseKnown ? 'The original files of {name} aren’t known, so Ouroboros can’t tell whether this copy was changed here.'
@@ -166,13 +165,13 @@ export function openUpdateDialog({ name, sourceName = '', update = {}, installed
         choices: [
             { value: 'merge', label: 'Ask Ouroboros to update and keep my changes', confirmLabel: 'Ask Ouroboros', tone: 'primary',
                 detail: baseKnown
-                    ? `Ouroboros installs ${v}, re-applies your changes where they still fit and reviews the result. It tells you in chat what it could not keep.`
-                    : `Ouroboros compares your copy with ${v} and carries over what it can, then reviews the result. It tells you in chat what it could not keep.` },
+                    ? fmt('Ouroboros installs {version}, re-applies your changes where they still fit and reviews the result. It tells you in chat what it could not keep.', { version })
+                    : fmt('Ouroboros compares your copy with {version} and carries over what it can, then reviews the result. It tells you in chat what it could not keep.', { version }) },
             { value: 'replace', label: 'Update and replace my changes', confirmLabel: 'Replace my changes', tone: 'danger',
                 detail: replaced },
             // The host records the skipped release: this one is not offered again, a newer one is.
             { value: 'keep', label: 'Keep my version', confirmLabel: 'Keep my version', tone: 'default',
-                detail: `Stay on your changed copy. ${versionText(update.version) || 'This version'} isn’t offered again; a newer version will be.` },
+                detail: fmt('Stay on your changed copy. {version} isn’t offered again; a newer version will be.', { version: versionText(update.version) || { own: 'This version' } }) },
         ],
     });
 }

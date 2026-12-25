@@ -1020,6 +1020,19 @@ test('a finished phrase on the page changes its words in place when its translat
     });
 });
 
+test('a phrase given to another one as a word of the page goes back to English with it', () => {
+    const page = el('div', {});
+    return withBrowser(page, () => {
+        applyPayload({ ...RU, entries: { 'Dictate · {line}': { text: 'Диктовать · {line}' }, 'On {host}': { text: 'На {host}' } } });
+        const mic = el('p', { title: fmt('Dictate · {line}', { line: { own: fmt('On {host}', { host: 'quill.lan' }) } }) }, '');
+        mic.parentElement = page;
+        page.childNodes.push(mic);
+        assert.equal(mic.getAttribute('title'), 'Диктовать · На quill.lan');
+        applyPayload(EN);
+        assert.equal(mic.getAttribute('title'), 'Dictate · On quill.lan');
+    });
+});
+
 test('a line of facts is translated and asked for fact by fact, and an entry for the whole line still answers first', () => {
     applyPayload({ ...RU, entries: { 'Built in': { text: 'Встроенный' }, '{n} files': { forms: { one: '{n} файл', few: '{n} файла', many: '{n} файлов' } },
         'Official · {n} votes': { text: 'Официальный, голосов: {n}', provenance: 'owner' } } });

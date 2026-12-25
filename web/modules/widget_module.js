@@ -233,7 +233,7 @@ export async function mountModuleWidget(mount, tab, render, mountSignal = null, 
     }
     if (mountSignal?.aborted) { revokeWidgetAssetLease(lease); return; }
     if (resp && !resp.ok) {
-        mount.innerHTML = `<div class="skills-load-error">module load failed: ${escapeHtml(moduleSource || `HTTP ${resp.status}`)}</div>`;
+        mount.innerHTML = `<div class="skills-load-error">${escapeHtml(fmt('module load failed: {error}', { error: moduleSource || `HTTP ${resp.status}` }))}</div>`;
         return;
     }
     const expectedPrefix = extensionRoutePrefix(tab.skill);

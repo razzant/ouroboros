@@ -258,7 +258,11 @@ function lookupRenderedString(text, element, entries = state.entries, earlier = 
 function sayAgain(text) {
     const line = text.trim(), core = madeOf(line) ? line : line.replace(/[.!?…:]$/, ''), [key, params, template] = madeOf(core) || [];
     if (key === undefined) return text;
-    const again = ([name, value]) => [name, typeof value === 'string' && keyText(value) !== keyText(core) ? sayAgain(value) : value];
+    const again = ([name, value]) => {
+        const words = value?.own ?? value;
+        if (typeof words !== 'string' || keyText(words) === keyText(core)) return [name, value];
+        return [name, value === words ? sayAgain(words) : { own: sayAgain(words) }];
+    };
     return text.replace(core, () => fmt(key, Object.fromEntries(Object.entries(params).map(again)), template).trim());
 }
 

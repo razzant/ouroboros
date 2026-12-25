@@ -72,10 +72,13 @@ test('canonical parser accepts object or JSON and refuses unknown saved fields',
     const unknown = parseAvailableSubagentsSetting({ ...setting(), surprise: true });
     assert.equal(unknown.setting, null);
     assert.match(unknown.error, /unknown field: surprise/);
-    // A damaged value may show a piece of itself in the parser's words: the sentence is asked for, never the piece.
-    const { page, asked } = overlaid(() => `<p>${parseAvailableSubagentsSetting('{"note": Alice}').error}</p>`);
-    assert.match(page.textContent, /^saved value is not valid JSON: .+/);
-    assert.deepEqual(asked, ['saved value is not valid JSON: {error}']);
+    // A damaged value shows a piece of itself, a field or a stable ID of the owner's: the sentence is asked for, never those.
+    const damaged = ['{"note": Alice}', { ...setting(), alice: 1 }, setting([{ ...apiRow(), alice: 1 }]), setting([apiRow({ route: { ...apiRow().route, alice: 1 } })]),
+        setting([apiRow({ subagent_id: 'alice' }), apiRow({ subagent_id: 'alice' })])];
+    const { page, asked } = overlaid(() => damaged.map((saved) => `<p>${parseAvailableSubagentsSetting(saved).error}</p>`).join(''));
+    assert.match(page.textContent, /saved value is not valid JSON: .+saved value is invalid: Subagent 2 repeats stable ID “alice”\.$/);
+    assert.deepEqual(asked.filter((key) => /alice/i.test(key)), []);
+    for (const key of ['saved value is not valid JSON: {error}', 'row {n} has unknown field: {field}', 'Subagent {n1} repeats stable ID “{quoted2}”.']) assert.ok(asked.includes(key), key);
 
     const rowUnknown = parseAvailableSubagentsSetting(setting([{ ...apiRow(), role: 'scout' }]));
     assert.equal(rowUnknown.setting, null);

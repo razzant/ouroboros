@@ -1437,9 +1437,9 @@ function mountEditor(container, { path, ctx }, entry) {
     return read().then(() => handle);  // the shell titles the page once the read names the server
 }
 
-// A saved server's page is titled by its name as written, and one ID several entries share by that ID; Add's by its own words (`title` below).
+// A server's page is titled by its name as written, a held draft's too, and one ID several entries share by that ID; Add's by its own words (`title` below).
 function nameEditor(server) {
-    const { ctx, entry, path } = editorView, name = server ? isLive(server) && serverName(server) : twinsOf(entry).length > 1 && entry;
+    const { ctx, entry, path } = editorView, name = server ? (isLive(server) || heldDrafts.get(entry) === server) && serverName(server) : twinsOf(entry).length > 1 && entry;
     if (name) ctx.setLiteralTitle?.(name); else ctx.refreshTitle?.(path);
 }
 function serverOfPage(id) {

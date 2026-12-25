@@ -115,7 +115,7 @@ function rowParseError(row, index) {
     const at = `row ${index + 1}`;
     if (!row || typeof row !== 'object' || Array.isArray(row)) return `${at} must be an object`;
     const rowUnknown = ownUnknownKeys(row, ROW_KEYS);
-    if (rowUnknown.length) return `${at} has unknown field: ${rowUnknown[0]}`;
+    if (rowUnknown.length) return fmt('row {n} has unknown field: {field}', { n: index + 1, field: rowUnknown[0] });
     if (typeof row.subagent_id !== 'string') return `${at} stable ID must be a string`;
     if (row.name !== undefined && typeof row.name !== 'string') return `${at} name must be a string`;
     if (typeof row.recommended_use !== 'string') return `${at} recommended use must be a string`;
@@ -126,7 +126,7 @@ function rowParseError(row, index) {
     if (row.processing_preference != null && typeof row.processing_preference !== 'string') return `${at} processing must be a string`;
     if (!row.route || typeof row.route !== 'object' || Array.isArray(row.route)) return `${at} needs a route object`;
     const routeUnknown = ownUnknownKeys(row.route, ROUTE_KEYS);
-    if (routeUnknown.length) return `${at} route has unknown field: ${routeUnknown[0]}`;
+    if (routeUnknown.length) return fmt('row {n} route has unknown field: {field}', { n: index + 1, field: routeUnknown[0] });
     if (typeof row.route.kind !== 'string') return `${at} route kind must be a string`;
     if (typeof row.route.target_id !== 'string') return `${at} route target must be a string`;
     if (row.route.credential_profile_id != null && typeof row.route.credential_profile_id !== 'string') return `${at} account pin must be a string`;
@@ -165,7 +165,7 @@ export function parseAvailableSubagentsSetting(value) {
     }
     const setting = { enabled: input.enabled, items: canonicalItems };
     const errors = validateAvailableSubagentsSetting(setting);
-    if (errors.length) return refuse(`saved value is invalid: ${errors[0]}`);
+    if (errors.length) return refuse(fmt('saved value is invalid: {error}', { error: { own: namedSentence(errors[0]) } }));
     return { setting, error: '' };
 }
 
@@ -734,7 +734,7 @@ export function createAvailableSubagentsEditor({
     const current = () => state.setting.items.find((row) => row.subagent_id === state.entryId) || null;
     // In Settings a saved agent's on/off and marks write at once; an unsaved one keeps them as fields of its form.
     const live = (row) => Boolean(page) && row.subagent_id !== state.unsavedId;
-    const said = (text, seat) => (page ? namedRows(text, state, seat) : text);
+    const said = (text, seat) => (page ? namedRows(text, state, seat) : namedSentence(text));
 
     let root = null;  // a page of Settings keeps its root: a level put aside leaves the document (section_levels.js), and its write settles there
     const host = () => (root = getDoc()?.getElementById?.(hostId) || (page && root) || null);
@@ -1156,7 +1156,7 @@ export function createAvailableSubagentsEditor({
                         || '<div class="available-subagents-empty">No subagents configured, so the main model is the one agent. Add one to choose others.</div>'
                     : unloaded}
             </div>
-            ${renderListBelowHtml({ ...pool, allowEmpty: state.allowEmptyReviewPool, validation: errors[0] || '' })}`;
+            ${renderListBelowHtml({ ...pool, allowEmpty: state.allowEmptyReviewPool, validation: said(errors[0] || '') })}`;
         }
         container.querySelector('[data-subagents-enabled]')?.addEventListener('change', (event) => {
             state.setting.enabled = Boolean(event.target.checked);

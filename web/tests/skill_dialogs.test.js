@@ -244,11 +244,12 @@ test('a question about tools names a skill, its servers, a command and a refusal
         await connectSkillTools({ name: 'quill', title: 'Settings' }, { dialog, api: { skillMcpConnectPreview: async () => answer } });
     }
     await updateWithoutReview({ name: 'quill', install: { update_rejected: { version: '2.0', digest: 'd', reason: 'review_blockers' } } }, { dialog });
+    await openUpdateDialog({ name: 'quill', sourceName: 'Settings', update: { digest: '', version: '2.0-quill', author: 'quill' }, installedVersion: '1.0' }, { confirm: dialog });
     assert.equal(drawn[0].querySelector('h3').textContent, 'Connect the tools of Settings?', 'a skill may be called Settings');
     assert.equal(drawn[0].querySelector('dt').textContent, 'Settings', 'and so may its server');
     const asked = page.asked();
     assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
     for (const key of ['Connect the tools of {skill}?', 'Ouroboros adds {servers} to MCP servers.', 'It turns MCP on.', 'Folder', 'one process per call',
         'Turning MCP on also starts {n} server previously enabled in Settings: {names}.', '{skill} can’t connect its tools yet', 'What stops it',
-        '{conflict}. Remove or rename that server in Extensions → MCP servers.', 'Update {name} to {version} without review?']) assert.ok(asked.includes(key), `${key} is asked for`);
+        '{conflict}. Remove or rename that server in Extensions → MCP servers.', 'Update {name} to {version} without review?', 'Update {name} to {version} by {author}?']) assert.ok(asked.includes(key), `${key} is asked for`);
 });

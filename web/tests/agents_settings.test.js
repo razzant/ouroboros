@@ -605,6 +605,10 @@ test('an agent\'s name, a snapshot and the server\'s diagnostics are never asked
         'No credentials in this install for {models}: those seats cannot answer.', 'snapshot {file}']) assert.ok(said.includes(part), `${part} is asked for`);
     for (const key of ['Add agent', 'Keep one per model', 'Reviewer origin']) assert.ok(asked.includes(key), `${key} is asked for`);
     assert.equal(namedSentence('At most 10 rows.', () => 'Quill'), 'At most 10 rows.', 'a sentence that names no card is left to the page');
+    // What a sentence quotes is the owner's (a stable ID), in setup too, which keeps the card's number.
+    const twins = overlaid(() => `<p>${namedSentence('Subagent 2 repeats stable ID “quill”.', () => 'Settings')}</p><p>${namedSentence('Subagent 2 repeats stable ID “quill”.')}</p>`);
+    assert.deepEqual([twins.page.textContent, twins.asked.sort()], ['Settings repeats stable ID “quill”.Subagent 2 repeats stable ID “quill”.',
+        ['Subagent {n1} repeats stable ID “{quoted2}”.', '{agent1} repeats stable ID “{quoted2}”.']]);
 });
 
 test('an agent\'s page is titled by its name as written: the name may spell the account it is pinned to', async (t) => {

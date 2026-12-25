@@ -1041,9 +1041,9 @@ export function initSkills(ctx = {}) {
         // The host refuses when the candidate or the local files changed since this card was read.
         const result = await skillSourcesApi.updateSkill(name, mode, update.digest, skill.content_hash || '', { author: update.author, version: update.digest ? '' : update.version, sourceKey: update.source_key });
         const version = versionText(update.version);
-        const words = { replace: '{name}: updating to {version}', keep: version ? '{name}: you keep your version; {version} isn’t offered again' : '{name}: you keep your version; this version isn’t offered again',
+        const words = { replace: version ? '{name}: updating to {version}' : '{name}: updating to the newest version', keep: version ? '{name}: you keep your version; {version} isn’t offered again' : '{name}: you keep your version; this version isn’t offered again',
             merge: result?.base_available === false ? '{name}: Ouroboros is merging your changes into the update without the original version — see chat' : '{name}: Ouroboros is updating it and keeping your changes — see chat' };
-        say(fmt(words[mode] || '{name}: updated', { name, version: version || { own: 'the newest version' } }), 'ok');
+        say(fmt(words[mode] || '{name}: updated', { name, version }), 'ok');
         emitSkillLifecycle('update', name, result);
         return true;
     }

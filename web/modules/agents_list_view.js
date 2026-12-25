@@ -10,6 +10,7 @@ import { comparisonRow } from './agent_computer_field.js';
 import { observeLayout } from './capsule.js';
 import { harnessIdentityMarkup, identityPartsHtml, META_PART_SEPARATOR } from './harness_presentation.js';
 import { fmt } from './i18n.js';
+import { madeOf } from './i18n_phrases.js';
 import { DEFAULT_API_PROVIDER, connectionParts, routeModelFields } from './route_editor_primitives.js';
 import { outcomeLine, setButtonBusy } from './settings_controls.js';
 import { isRestoringFocus } from './scroll_fade.js';
@@ -97,19 +98,24 @@ export function renderListFactsHtml({ readProblem = '', diagnostics = '' } = {})
 
 /**
  * A sentence that numbers setup's cards ("Subagents 2 and 3 are copies …"), said with the agents' own names
- * (`nameOf(number)`). The names and the sentence's other numbers are values of one template, so the translation memory
- * is asked for the sentence and never for a name. A sentence that names no card comes back as it is.
+ * (`nameOf(number)`; setup keeps its numbers). The names, what the sentence quotes and its other numbers are values of
+ * one template, so the translation memory is asked for the sentence and never for a name. A sentence that names no card
+ * and quotes nothing comes back as it is, and so does a phrase already said.
  */
-export function namedSentence(text, nameOf) {
+export function namedSentence(text, nameOf = null) {
+    if (madeOf(text)) return text;
     const values = {};
     const slot = (kind, value) => {
         const key = `${kind}${Object.keys(values).length + 1}`;
         values[key] = value;
         return `{${key}}`;
     };
-    const template = String(text || '').replace(/Subagents? (\d+(?:(?:, | and )\d+)*)|\d+/g, (number, cards) => (cards
-        ? cards.replace(/\d+/g, (card) => slot('agent', nameOf(Number(card)))) : slot('n', number)));
-    return /\{agent/.test(template) ? fmt(template, values) : String(text || '');
+    const template = String(text || '').replace(/Subagents? (\d+(?:(?:, | and )\d+)*)|“([^”]*)”|\d+/g, (part, cards, quoted) => {
+        if (quoted !== undefined) return `“${slot('quoted', quoted)}”`;
+        if (!cards) return slot('n', part);
+        return nameOf ? cards.replace(/\d+/g, (card) => slot('agent', nameOf(Number(card)))) : part.replace(/\d+/g, (card) => slot('n', card));
+    });
+    return /\{(?:agent|quoted)/.test(template) ? fmt(template, values) : String(text || '');
 }
 
 export function renderListAboveHtml(above = {}) {
@@ -258,7 +264,7 @@ export function projectAgentsList(state, {
             allowEmpty: Boolean(state.allowEmptyReviewPool),
             copies: pool.copies ? said(pool.copies, seat) : '',
             keepOne: pool.keepOne !== false,
-            validation: errors[0] || '',
+            validation: said(errors[0] || ''),
         },
     };
 }
