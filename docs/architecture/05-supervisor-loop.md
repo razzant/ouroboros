@@ -1,6 +1,6 @@
 # 5. Supervisor Loop
 
-My supervisor takes messages, assigns work and wakes me. `manage_schedules` changes bookings.
+My supervisor takes messages, assigns work and wakes me. `manage_schedules` books it.
 
 The loop runs in `server.py::_run_supervisor()`. `start_task` starts work, `schedule_followup` books it for later, and `query_data` (`queue_snapshot`) shows the queue.
 
