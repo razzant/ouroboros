@@ -90,7 +90,7 @@ def test_an_idle_install_shows_the_level_now_that_its_next_task_gets(tmp_path, m
     assert shown()[0] == ("full", "full", "default", False)
 
 
-def test_settings_get_exposes_policy_state_in_existing_meta(monkeypatch):
+def test_settings_get_exposes_policy_state_in_existing_meta(tmp_path, monkeypatch):
     import ouroboros.gateway.settings as gateway
 
     settings = {
@@ -100,8 +100,6 @@ def test_settings_get_exposes_policy_state_in_existing_meta(monkeypatch):
     monkeypatch.setattr(gateway, "settings_read_view", lambda **_: (dict(settings), {}))
     monkeypatch.setattr(gateway, "apply_runtime_provider_defaults", lambda value: (value, False, []))
     monkeypatch.setattr(gateway, "_build_network_meta", lambda *_args: {})
-    monkeypatch.setattr(gateway, "_port_file", lambda _request: SimpleNamespace(exists=lambda: False))
-    monkeypatch.setattr(gateway, "_default_port", lambda _request: 8765)
     monkeypatch.setattr(gateway, "_has_started_agent_tasks", lambda: False)
     monkeypatch.setattr(gateway, "_build_policy_state", lambda _value, **_: {
         "access": {"configured": "cyber_pro", "effective": "advanced", "current_process": "advanced", "next_task": "cyber_pro", "restart_required": True, "applies": "restart"},
@@ -111,7 +109,7 @@ def test_settings_get_exposes_policy_state_in_existing_meta(monkeypatch):
     scope = {
         "type": "http", "method": "GET", "path": "/api/settings",
         "headers": [], "query_string": b"", "client": ("test", 1),
-        "app": SimpleNamespace(state=SimpleNamespace()),
+        "app": SimpleNamespace(state=SimpleNamespace(port_file=tmp_path / "server_port")),  # not written yet
     }
     response = asyncio.run(gateway.api_settings_get(Request(scope)))
     payload = json.loads(response.body)

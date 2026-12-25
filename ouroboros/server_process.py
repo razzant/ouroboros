@@ -229,19 +229,16 @@ def _windows_service_creation_time(pid: int) -> str:
 def record_service_binding(drive_root: pathlib.Path, service: str, host: str, port: int,
                            *, pid: int, model_launch: dict | None = None) -> dict:
     """Publish the observed endpoint and, for the built-in model, its optional exact launch evidence."""
-    from ouroboros.platform_layer import process_start_time
-    from ouroboros.process_custody import _live_cmd_sha256
+    from ouroboros.process_custody import process_fingerprint
 
     if service not in _BOUND_SERVICES or not host or not 0 < int(port) < 65536 or pid <= 0:
         raise ValueError("invalid runtime service binding")
     if os.name == "nt":
         fingerprint = {"source": "windows_creation_time", "creation_time": _windows_service_creation_time(pid)}
-    else:
-        started = process_start_time(pid)
-        if not started:
+    else:  # the custody rows' own pair: a client in another language or time zone still knows this process
+        fingerprint = {"source": "process_start_time", **process_fingerprint(pid)}
+        if not (fingerprint.get("start_time_boot") or fingerprint["start_time"]):
             raise RuntimeError("runtime service process identity is unavailable")
-        fingerprint = {"source": "process_start_time", "start_time": started,
-                       "cmd_sha256": _live_cmd_sha256(pid)}
     binding = {"pid": int(pid), "host": str(host), "port": int(port), "fingerprint": fingerprint}
     if service == "local_model" and model_launch is not None:
         binding["model_launch"] = model_launch
@@ -567,9 +564,14 @@ class _SignalStopServer(uvicorn.Server):
 
 
 def _launcher_stop_backstop(source: str) -> None:
-    """The ordinary stop outlived the launcher's own grace: nobody else will end this process."""
+    """The ordinary stop outlived the launcher's own grace: nobody but an accepted Panic will end this process."""
+    from ouroboros.server_control import panic_termination_requested
+
+    if panic_termination_requested():
+        return
     log.critical("Ordinary stop (%s) did not finish within the launcher grace; exiting", source)
-    os._exit(1)
+    if not panic_termination_requested():  # accepted while that was being written
+        os._exit(1)
 
 
 def _arm_stop_backstop(source: str, action: Optional[Callable[[str], None]] = None) -> None:
@@ -593,7 +595,9 @@ def _fault_backstop(source: str) -> None:
         log.info("Fault backstop (%s) defers to the accepted Panic, which owns this process's exit", source)
         return
     log.critical("Fault stop (%s) did not finish within the launcher grace; taking the fault exit now", source)
-    os._exit(fault_exit())
+    code = fault_exit()
+    if not panic_termination_requested():  # accepted while that was being decided
+        os._exit(code)
 
 
 def latch_fault_stop(cause: str) -> None:

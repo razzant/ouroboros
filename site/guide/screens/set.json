@@ -1,0 +1,241 @@
+{
+  "state": {
+    "bg_consciousness_state": {
+      "enabled": true,
+      "level": "act",
+      "status": "waiting",
+      "detail": "Waiting",
+      "position": "Also on its own and in places",
+      "position_short": "Also on its own"
+    },
+    "accounting": {"available": true}
+  },
+  "answers": {
+    "/api/claudexor/maintenance/harnesses": {
+      "harnesses": [
+        {
+          "harness": "codex",
+          "selection": {"path": "/usr/local/bin/codex"},
+          "newest": {"status": "available"},
+          "updateAvailable": "no",
+          "observedAt": "2026-12-16T08:00:00Z",
+          "operation": null
+        },
+        {
+          "harness": "claude",
+          "selection": {"path": "/usr/local/bin/claude"},
+          "newest": {"status": "available"},
+          "updateAvailable": "no",
+          "observedAt": "2026-12-16T08:00:00Z",
+          "operation": null
+        },
+        {
+          "harness": "cursor",
+          "selection": {"path": "/usr/local/bin/cursor"},
+          "newest": {"status": "available"},
+          "updateAvailable": "no",
+          "observedAt": "2026-12-16T08:00:00Z",
+          "operation": null
+        },
+        {
+          "harness": "agy",
+          "selection": {"path": "/usr/local/bin/agy"},
+          "newest": {"status": "available"},
+          "updateAvailable": "no",
+          "observedAt": "2026-12-16T08:00:00Z",
+          "operation": null
+        }
+      ]
+    },
+    "/api/extensions/live_conversation/config": {
+      "enabled": true,
+      "provider": "gemini_live:gemini",
+      "model": "",
+      "voice": "Aoede",
+      "instructions": "",
+      "pause": "normal",
+      "interruptions": true,
+      "thinking": "",
+      "search": true,
+      "catalogs": [
+        {
+          "id": "gemini_live:gemini",
+          "label": "Gemini · Google",
+          "models": [
+            {
+              "id": "gemini-3.8-live",
+              "label": "gemini-3.8-live — Google’s live voice model",
+              "default": true,
+              "voices": [{"id": "Puck", "label": "Puck"}, {"id": "Aoede", "label": "Aoede"}],
+              "honours": ["pause", "interruptions", "thinking", "search"],
+              "thinking_levels": ["minimal", "low", "medium", "high"],
+              "thinking_default": "minimal",
+              "vision": true,
+              "facts": {"conversation_window_tokens": 128000, "basis": "provider", "source": ""},
+              "notes": []
+            }
+          ]
+        }
+      ]
+    },
+    "/api/ui/contributions": {
+      "contributions": [
+        {
+          "key": "browser_speech:stt",
+          "skill": "browser_speech",
+          "skill_label": "Browser speech",
+          "label": "Browser speech",
+          "provides": "stt",
+          "runtime": "server",
+          "route_url": "/api/extensions/browser_speech/stt",
+          "formats": ["audio/webm", "audio/mp4"],
+          "destination": "host",
+          "revision": "1"
+        },
+        {
+          "key": "device_voice:tts",
+          "skill": "device_voice",
+          "skill_label": "Device voice",
+          "label": "This device",
+          "provides": "tts",
+          "runtime": "client",
+          "destination": "device",
+          "revision": "1"
+        },
+        {
+          "key": "live_conversation:call",
+          "skill": "live_conversation",
+          "skill_label": "Calls (beta)",
+          "label": "Live Conversation",
+          "kind": "live_conversation",
+          "provides": "conversation",
+          "placement": "providers",
+          "revision": "1",
+          "runtime": "client",
+          "render": {"kind": "host", "url": "/skills/live_conversation/ui/index.js"}
+        }
+      ],
+      "offers": {},
+      "preferences": {"voice": {"stt": "browser_speech:stt", "tts": "device_voice:tts", "tts_voice": "samantha"}},
+      "voice": {},
+      "icons": [],
+      "problems": {}
+    }
+  },
+  "screens": {
+    "accounts": {
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"settings\"]"],
+        ["tap", "#page-settings [data-settings-open=\"accounts\"]"],
+        ["tap", "#page-settings [data-accounts-check]"]
+      ]
+    },
+    "agents": {
+      "answers": {
+        "/api/review-pool": {"rows": []},
+        "/api/model-catalog": {
+          "errors": [],
+          "read_state": "ok",
+          "model_sources": [
+            {"id": "codex", "label": "Codex", "credentialHarness": "codex"},
+            {"id": "claude", "label": "Claude Code", "credentialHarness": "claude"},
+            {"id": "cursor", "label": "Cursor", "credentialHarness": "cursor"},
+            {"id": "agy", "label": "Antigravity", "credentialHarness": "agy"}
+          ],
+          "items": [
+            {
+              "provider_id": "claudexor",
+              "source_id": "codex",
+              "id": "gpt-6.3-astra",
+              "name": "gpt-6.3-astra",
+              "value": "claudexor::codex=gpt-6.3-astra"
+            },
+            {"provider_id": "claudexor", "source_id": "codex", "id": "gpt-6.2-sol", "name": "gpt-6.2-sol", "value": "claudexor::codex=gpt-6.2-sol"},
+            {
+              "provider_id": "claudexor",
+              "source_id": "claude",
+              "id": "claude-opus-5-6",
+              "name": "claude-opus-5-6",
+              "value": "claudexor::claude=claude-opus-5-6"
+            },
+            {
+              "provider_id": "claudexor",
+              "source_id": "claude",
+              "id": "claude-sonnet-5-6",
+              "name": "claude-sonnet-5-6",
+              "value": "claudexor::claude=claude-sonnet-5-6"
+            },
+            {
+              "provider_id": "claudexor",
+              "source_id": "claude",
+              "id": "claude-fable-5-2",
+              "name": "claude-fable-5-2",
+              "value": "claudexor::claude=claude-fable-5-2"
+            },
+            {"provider_id": "claudexor", "source_id": "cursor", "id": "grok-4.7", "name": "grok-4.7", "value": "claudexor::cursor=grok-4.7"},
+            {"provider_id": "claudexor", "source_id": "agy", "id": "gemini-4-neon", "name": "gemini-4-neon", "value": "claudexor::agy=gemini-4-neon"},
+            {
+              "provider_id": "openrouter",
+              "id": "anthropic/claude-sonnet-5-6",
+              "name": "anthropic/claude-sonnet-5-6",
+              "value": "openrouter::anthropic/claude-sonnet-5-6"
+            },
+            {
+              "provider_id": "openrouter",
+              "id": "anthropic/claude-opus-5-6",
+              "name": "anthropic/claude-opus-5-6",
+              "value": "openrouter::anthropic/claude-opus-5-6"
+            },
+            {"provider_id": "openrouter", "id": "openai/gpt-6.2-sol", "name": "openai/gpt-6.2-sol", "value": "openrouter::openai/gpt-6.2-sol"},
+            {"provider_id": "openrouter", "id": "google/gemini-4-neon", "name": "google/gemini-4-neon", "value": "openrouter::google/gemini-4-neon"}
+          ]
+        }
+      },
+      "do": [["nav"], ["tap", "[data-nav-page=\"settings\"]"], ["tap", "#page-settings [data-settings-open=\"agents\"]"]]
+    },
+    "appearance": {"do": [["nav"], ["tap", "[data-nav-page=\"settings\"]"], ["tap", "#page-settings [data-settings-open=\"appearance\"]"]]},
+    "calls": {
+      "answers": {
+        "/api/sign-in/status": {},
+        "/api/skills/lifecycle-queue": {"active": null, "events": []},
+        "/api/skill-sources": {
+          "sources": [
+            {"id": "builtin", "name": "Built in", "kind": "builtin", "trust": "trusted", "confirmed": true},
+            {"id": "ouroboros", "name": "Ouroboros", "kind": "hub", "trust": "trusted", "confirmed": false},
+            {"id": "ouroboros-community", "name": "Ouroboros Community", "kind": "hub", "trust": "review", "confirmed": false},
+            {"id": "clawhub", "name": "ClawHub", "kind": "registry", "trust": "review", "confirmed": true},
+            {"id": "my-folder", "name": "My skills", "kind": "local", "trust": "review", "confirmed": true}
+          ],
+          "problem": "",
+          "suggestions": []
+        }
+      },
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"settings\"]"],
+        ["tap", "#page-settings [data-settings-open=\"voice\"]"],
+        ["tap", "#page-settings [data-setting-row=\"voice:skill:live_conversation\"]"]
+      ]
+    },
+    "computer": {"do": [["nav"], ["tap", "[data-nav-page=\"settings\"]"], ["tap", "#page-settings [data-settings-open=\"computer\"]"]]},
+    "home": {"size": {"desk": [1120, 1244], "phone": [390, 1587]}, "do": [["nav"], ["tap", "[data-nav-page=\"settings\"]"]]},
+    "keys": {
+      "like": "accounts",
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"settings\"]"],
+        ["tap", "#page-settings [data-settings-open=\"accounts\"]"],
+        ["tap", "#page-settings [data-accounts-check]"],
+        ["top", "#page-settings [data-setting-row=\"OUROBOROS_CONNECTIONS\"]"]
+      ]
+    },
+    "models": {"do": [["nav"], ["tap", "[data-nav-page=\"settings\"]"], ["tap", "#page-settings [data-settings-open=\"models\"]"]]},
+    "notifications": {"do": [["nav"], ["tap", "[data-nav-page=\"settings\"]"], ["tap", "#page-settings [data-settings-open=\"notifications\"]"]]},
+    "permissions": {
+      "answers": {"/api/logs/events": {}},
+      "do": [["nav"], ["tap", "[data-nav-page=\"settings\"]"], ["tap", "#page-settings [data-settings-open=\"permissions\"]"]]
+    },
+    "rules": {"do": [["nav"], ["tap", "[data-nav-page=\"settings\"]"], ["tap", "#page-settings [data-settings-open=\"rules\"]"]]}
+  }
+}

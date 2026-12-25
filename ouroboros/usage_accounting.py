@@ -23,7 +23,7 @@ from ouroboros.physical_attempt_context import PhysicalAttemptContext, dispatche
 from ouroboros.pricing import (cloudru_cost, cloudru_request_tariff, estimate_cost_optional, ordinary_reservation_second_look,
                               pin_cloudru_request)
 from ouroboros._usage_response import (
-    _plain, _provider_exception_facts, _reported_token_count, chat_usage_fields,
+    _plain, _provider_exception_facts, chat_usage_fields,
     observed_processing_mode, physical_failure_evidence,
     physical_timing_fields, provider_cost_value, refusal_conflicts, refusal_failure_payload, usage_from_failure, usage_from_response,
 )
@@ -944,10 +944,10 @@ def record_subscription_session(
     }
     return _record_one_shot(root, row)
 def _transition(reservation: AttemptReservation, state: str, **fields: Any) -> Dict[str, Any]:
-    from ouroboros._usage_wait import retry_presend
+    from ouroboros._usage_wait import once_more, retry_presend
     # The claim/consumer stay fixed; each retry reloads the same row with fresh field flags.
     transition = lambda: _transition_once(reservation, state, **fields)
-    return retry_presend(transition) if state == "dispatched" else transition()
+    return retry_presend(transition) if state == "dispatched" else once_more(transition) if state == "settled" else transition()
 
 
 def _transition_once(reservation: AttemptReservation, state: str, **fields: Any) -> Dict[str, Any]:
@@ -1104,21 +1104,16 @@ def terminalize_abandoned_attempt(
     reservation: AttemptReservation,
     *,
     reason: str,
-    usage: Optional[Dict[str, Any]] = None,
     expected_seq: Optional[int] = None,
     expected_revision: Optional[int] = None,
 ) -> str:
     """Close proven abandonment in one transaction without pricing its bound.
 
     An expected sequence or revision leaves a concurrent settlement authoritative. A real late receipt may
-    replace this nonfinal administrative row. Without usage, the reserved evidence (a pinned tariff) survives."""
-    normalized = dict(usage or {})
-    measured = any(_reported_token_count(normalized, *keys) for keys in (
-        ("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")))
-    fields = _settlement_fields(reservation, normalized, None, False) if measured else {
-        "cost_usd": None, "cost_final": False, "settle_reason": "abandoned"}
+    replace this nonfinal administrative row. The reserved evidence (a pinned tariff) survives."""
     row = _transition(reservation, "settled", _abandon_reason=str(reason or "owner_task_terminal"),
-                      _expected_seq=expected_seq, _expected_revision=expected_revision, **fields)
+                      _expected_seq=expected_seq, _expected_revision=expected_revision,
+                      cost_usd=None, cost_final=False, settle_reason="abandoned")
     return str(row["state"])
 
 
@@ -1259,13 +1254,15 @@ def record_received_attempt(request: AttemptRequest, usage: Dict[str, Any], *, c
                reservation_upper_bound_usd=None, pricing_known=False, reservation_basis="receipt_already_received",
                candidate_measurement_kind="opaque", cost_evidence=copy.deepcopy(request.cost_evidence or {}),
                physical_context=asdict(request.physical_context) if request.physical_context else None)
-    with _locked(root) as view:
-        current = None
-        for state in (("reserved", "dispatched") if pending else ("reserved", "dispatched", "settled")):
-            row = {**row, "state": state, **(fields if state == "settled" else {})}
-            current = view.write(row, current)
-    collector = _ATTEMPT_COLLECTOR.get()
-    if collector is not None:
+    from ouroboros._usage_wait import once_more
+    def record():
+        with _locked(root) as view:
+            if (current := view.attempt(reservation.attempt_id)) is not None:
+                return  # a first try that landed unseen
+            for state in (("reserved", "dispatched") if pending else ("reserved", "dispatched", "settled")):
+                current = view.write({**row, "state": state, **(fields if state == "settled" else {})}, current)
+    once_more(record)
+    if (collector := _ATTEMPT_COLLECTOR.get()) is not None:
         collector.append(reservation.attempt_id)
     return reservation
 

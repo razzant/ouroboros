@@ -1217,15 +1217,14 @@ def local_deadline_remaining(tool_ctx: Any, limit_ctx: Any = None) -> Optional[f
 def _maybe_deadline_local_finalize(
     ctx: _RoundLimitContext, tools: ToolRegistry
 ) -> Optional[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
-    """Loop-local graceful finalization on a REAL task deadline or explicit execution budget.
+    """Loop-local graceful finalization on an explicit task deadline or execution budget.
 
-    Headless runs (benchmarks, harbor) often get no supervisor finalize_now:
-    the process is killed at the bound, discarding any best-effort artifact.
-    With less than the finalization-grace window left on an explicit calendar
-    ``deadline_at`` or API/CLI ``execution_timeout_sec`` (#939), self-finalize
-    one tool-less best answer — independent of the supervisor — so a bound
-    NEVER returns emptiness. Never fires without one (no synthesized deadline;
-    leaderboard timeouts stay legal); confirmed waits extend only the execution budget."""
+    When a round boundary enters the finalization reserve on an explicit calendar
+    ``deadline_at`` or API/CLI ``execution_timeout_sec`` (#939) — and neither an
+    elapsed bound nor a lost answer bars a fresh send — ask for a final answer
+    without executing ordinary host tools. If a bound interrupts an in-flight model
+    call, this loop skips its host tools and makes no further answer request. Never fires
+    without an explicit bound; confirmed waits extend only the execution budget."""
     remaining = local_deadline_remaining(tools._ctx, ctx)
     if remaining is None or remaining > task_pacing.effective_finalization_reserve_sec(tools._ctx):
         return None
@@ -1419,7 +1418,7 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
 
 
 def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, slack: int = 0, telling_floor: bool = False,
-                         tellings_only: bool = False, measured: bool = False) -> bool:
+                         tellings_only: bool = False, measured: bool = False, last_forms: bool = False) -> bool:
     """Narrow memory beside the actual transcript without inventing a smaller route window.
 
     Memory and ordinary host forms pay the slack. Whole-or-outline sections pay only excess.
@@ -1446,7 +1445,8 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
             refused_tokens=(int(saving) if saving or (saving == 0 and slack)
                             else max(1, int(measurement.capacity_deficit_tokens or 0))),
             **({"slack_tokens": int(room)} if room else {}),
-            unsent_start=unread, **{name: True for name, asked in (("telling_floor", telling_floor), ("tellings_only", tellings_only)) if asked},
+            unsent_start=unread, **{name: True for name, asked in (
+                ("telling_floor", telling_floor), ("tellings_only", tellings_only), ("last_forms", last_forms)) if asked},
         )
     def carried(view):  # what a request holds of memory: its system text and the program data row beside the transcript
         return view.system_content_json, getattr(view, "room_data", "")

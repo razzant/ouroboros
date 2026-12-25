@@ -204,8 +204,10 @@ class FactPage:
         return page
 
     def terminals(self):
+        blob = self.terminal_blob
         if self._terminal is None:
-            self._terminal = sorted(_load(self.terminal_blob), key=_SEQ)
+            self._terminal = sorted(_load(blob), key=_SEQ)
+            self.terminal_blob = None  # the rows stay for the capture; the bytes they came from have no other reader
         return self._terminal
 
     def _ordinary(self):

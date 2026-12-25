@@ -70,15 +70,15 @@ def gigachat_effective_access_token(target: Mapping[str, Any]) -> str:
     """The access token a GigaChat ``target``'s client will actually use: the one rule readiness, the client cache
     identity and Provider Test share. An explicit ``access_token`` field is authoritative even when empty (it
     suppresses the environment); a NAMED connection without one isolates itself from the built-in environment; the
-    BUILT-IN connection without one keeps the operator's headless ``GIGACHAT_ACCESS_TOKEN`` (the library reads it via
-    its ``env_prefix="GIGACHAT_"``)."""
+    BUILT-IN connection without one keeps the operator's headless ``GIGACHAT_ACCESS_TOKEN``, taken where the settings
+    loader takes its environment (``settings_integrity.read_environ``): a read bound to another one asks that one."""
     if "access_token" in target:
         return str(target.get("access_token") or "")
     if str(target.get("connection") or "").strip():
         return ""
-    import os
+    from ouroboros.settings_integrity import read_environ
 
-    return os.environ.get("GIGACHAT_ACCESS_TOKEN", "")
+    return read_environ().get("GIGACHAT_ACCESS_TOKEN", "")
 
 
 def target_credentials(target: Mapping[str, Any]) -> dict:

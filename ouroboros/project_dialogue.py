@@ -590,6 +590,9 @@ ROUTING_REFUSAL_CAUSES: Dict[str, str] = {
     "skill_repair_admission_unwritable": "the skill repair request could not be recorded",
     "repair_promotion_failed": "the skill repair request could not be started",
     "task_acceptance_fence": "the task tree is closing after its author stopped it",
+    "restart_intake_closed": "a restart is under way and takes no new work",
+    "restart_admission_unconfirmed": "a restart began before the queue could save it",
+    "billing_authority_unavailable": "the spending record could not be read",
     "invalid_task_depth": "the task depth was invalid",
     # Work a linked Ouroboros's letter began may not start separately billed work outside that
     # letter's ceiling and billing group (peer_letters.separate_work_refusal); the owner starts it.
@@ -756,6 +759,7 @@ TASK_CAUSE_PHRASES = {
     "plan_review_unreadable": "The plan record could not be read, so the state of the plan review is unknown.",
     "host_child_status_suffix": "A child task had not settled when the answer was delivered",
     "invalid_delivery_control_after_repair": "Ouroboros's final delivery instruction could not be read even after repair, so the answer stands as delivered.",
+    "calls_disabled": "Calls (beta) were switched off",
     "budget_exhausted": "The task ran out of budget before it could finish cleanly",
     "billing_authority_unreadable": "Ouroboros could not read this task's billing authority, so it admitted no further paid call; budget exhaustion was not established",
     "control_authority_unreadable": "Ouroboros could not read a control this task needs before a call, so it admitted none; budget exhaustion was not established",

@@ -237,14 +237,12 @@ def parse_reply(text: str) -> tuple[Optional[Dict[str, Any]], str]:
     every objection in it stands (of one id the last wording) and nothing in it withdraws one."""
     raw = str(text or "")
     payload, others = _reply_object(raw)
+    if others:  # before the last one is checked: a list it mistyped costs no objection that stands beside it
+        listed = [item for value in (*others, payload) if isinstance(value.get("objections"), list) for item in value["objections"]]
+        return _told_whole(raw, listed, ["withdrawn"], "the text holds several reply objects; read it")
     reply, error = _read_reply(payload) if payload is not None else (
         None, "no reply object found (no JSON object carrying prose, objections or withdrawn)")
-    if reply is None:
-        return _damaged_reply(raw, error)
-    if not others:
-        return reply, ""
-    listed = [item for value in (*others, payload) if isinstance(value.get("objections"), list) for item in value["objections"]]
-    return _told_whole(raw, listed, ["withdrawn"], "the text holds several reply objects; read it")
+    return (reply, "") if reply is not None else _damaged_reply(raw, error)
 
 
 def _told_whole(raw: str, listed: Any, lost: List[str], reason: str) -> tuple[Dict[str, Any], str]:
@@ -669,7 +667,7 @@ def read_view(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = N
                                                                "owner_marked", "status", "dispatched", "executions",
                                                                "not_dispatched_reason", "error", "parse_error",
                                                                "failure_code", "reported_cause", "reset_at", "unresolved",
-                                                               "room_delivery", "room_read_coverage")},
+                                                               "room_delivery", "room_read_coverage", "books_left_out")},
                                     "request_model": plan_request_model(p),
                                     "awaits_dispatch": awaits_dispatch(p),
                                     **({HELD_BEFORE_SEND: True, "repeats_choice": (p.get("superseded_operation_ids") or [None])[-1]}

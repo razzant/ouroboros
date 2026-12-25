@@ -50,7 +50,7 @@ export function updateRejectionSentence(release) {
         review_unfinished: "its review didn't finish",
         landing_failed: "it couldn't be installed",
     }[release.reason] || 'it did not complete';
-    return `Update to ${release.version}: ${cause}; the previous version runs.`;
+    return `Update to ${release.version}${release.author ? ` by ${release.author}` : ''}: ${cause}; the previous version runs.`;
 }
 
 /** With no catalog candidate (including registries), the host pins and checks the rejected release. */
@@ -274,9 +274,16 @@ export function grantPhrases(permissions = []) {
     return phrases;
 }
 
-// The confirming list keeps each exact requested name beside its meaning, unlike the card's summary.
+// Settings that hold keys inside, which their names do not say.
+const KEYED_SETTINGS = Object.freeze({
+    MCP_SERVERS: 'your MCP servers and any tokens or sign-in headers saved with them',
+    OUROBOROS_CONNECTIONS: 'your model connections and any keys saved with them',
+});
+
+// A requested name beside its meaning: the card asks for a key in these words, and the confirming list keeps each
+// exact name, unlike the card's summary of permissions.
 export function grantItemLabel(id) {
-    const [phrase] = grantPhrases([id]);
+    const phrase = Object.hasOwn(KEYED_SETTINGS, id) ? KEYED_SETTINGS[id] : grantPhrases([id])[0];
     return phrase && phrase !== id ? `${phrase} (${id})` : id;
 }
 

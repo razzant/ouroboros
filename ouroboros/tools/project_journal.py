@@ -19,7 +19,7 @@ import pathlib
 from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple
 
-from ouroboros.dialogue_provenance import PRESENCE_BINDING_AUTHORITY_KEY, is_presence_task, presence_caller_binding
+from ouroboros.dialogue_provenance import is_presence_task, presence_caller_binding
 from ouroboros.focus import normalize_focus
 from ouroboros.project_facts import (
     explicit_project_id_ok,
@@ -93,20 +93,20 @@ def _focus_root(ctx: ToolContext) -> pathlib.Path:
     return pathlib.Path(str(metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", "") or getattr(ctx, "drive_root", "")))
 
 
-def _bound_continue_root(ctx: ToolContext) -> bool:
-    """A Continue of a place-bound work, admitted into a Project: it inherits the binding but speaks nowhere and is
-    that Project's own root. Focus-only: its other journal scopes stay those of work acting for a binding."""
-    metadata, task, child, _role, _root = _actor_facts(ctx)
-    return bool(not child and not is_presence_task(task) and isinstance(metadata.get(PRESENCE_BINDING_AUTHORITY_KEY), dict)
-                and _admitted_continuation(metadata) and _bound_project(_focus_root(ctx), str(getattr(ctx, "task_id", "") or "")))
+def _place_work(ctx: ToolContext) -> bool:
+    """An independent work a confirmed place started, never the turn that answers there (it carries its event's identity).
+    Focus-only: its other journal scopes stay those of work acting for a binding."""
+    from ouroboros.tool_access_roots import scoped_read_actor
+
+    return scoped_read_actor(ctx) == "place" and not _actor_facts(ctx)[0].get("presence_event_identity")
 
 
 def may_publish_focus(ctx: ToolContext) -> bool:
-    """Whether this actor's focus line is its own to publish: an independent root or a bound Continue
-    (``_bound_continue_root``), never a child or a speaker (``_update_focus``'s rule; its one exception, a
+    """Whether this actor's focus line is its own to publish: an independent root, a place's work included
+    (``_place_work``), never a child or a place's answering turn (``_update_focus``'s rule; its one exception, a
     Project-bound inline speaker, is Presence).
     The round's facts name an absent line only for such an actor in the pool (a live direct turn answers in chat)."""
-    return _scope_authority(ctx)[0] == "root" or _bound_continue_root(ctx)
+    return _scope_authority(ctx)[0] == "root" or _place_work(ctx)
 
 
 def _project_scope(ctx: ToolContext, explicit: Any, *, write: bool = False, journal: bool = True) -> tuple[str, str, str]:
@@ -585,7 +585,7 @@ def _update_focus(ctx: ToolContext, text: str, work_name: Any = "", source_ref: 
     inline = bool(authority == "presence" and is_presence_task(task) and task_id
                   and metadata.get("presence_event_identity") and not metadata.get("parent_task_id")
                   and _bound_project(canonical, task_id))
-    if not inline and (authority != "root" or is_presence_task(task)) and not _bound_continue_root(ctx):
+    if not inline and (authority != "root" or is_presence_task(task)) and not _place_work(ctx):
         return "⚠️ TOOL_FORBIDDEN (update_focus): only an independent project/root task may publish focus"
     if not task_id:
         return "⚠️ TOOL_ARG_ERROR (update_focus): task_id is required"
@@ -742,10 +742,9 @@ def get_tools() -> List[ToolEntry]:
             {
                 "name": "journal_write",
                 "description": (
-                    "Append a milestone entry to the current project's durable journal. "
-                    "kind: start | checkpoint | blocked | done | note. The journal is the "
-                    "project's long-term progress memory (survives task restarts; feeds "
-                    "the owner-visible project digest)."
+                    "Append a milestone entry to the current project's durable journal, the "
+                    "project's long-term memory of its progress: it survives restarts, and later work here starts "
+                    "with its latest entries in view. Writing it sends nobody a message."
                 ),
                 "parameters": {
                     "type": "object",

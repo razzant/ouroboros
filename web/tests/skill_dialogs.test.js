@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    connectSkillTools, createMySkillsDestination, firstStartTrustHtml, sourceProbeWarning, sourceProblemsHtml, sourceTarget, sourceViewSentence,
+    connectSkillTools, createMySkillsDestination, firstStartTrustHtml, openUpdateDialog, sourceProbeWarning, sourceProblemsHtml, sourceTarget, sourceViewSentence,
     updateWithoutReview,
 } from '../modules/skill_dialogs.js';
 import { skillSourcesApi } from '../modules/api_client.js';
@@ -23,6 +23,25 @@ test('rejected update confirms its exact version and sends only that release aft
         });
         assert.deepEqual(calls, decision === true ? [['demo', 'replace', 'd'.repeat(64), '', { skipReview: true }]] : []);
         assert.deepEqual(result, decision === true ? { ok: true } : null);
+    }
+});
+
+test('the author chosen with a rejected update is named before its release may run without review', async () => {
+    const asked = [];
+    await updateWithoutReview({ name: 'weather', install: { update_rejected: { version: '2.0', digest: 'd', reason: 'review_blockers', author: 'bob' } } },
+        { dialog: async (model) => { asked.push(model); return false; } });
+    assert.equal(asked[0].title, 'Update weather to 2.0 by bob without review?');
+    assert.match(asked[0].body, /^Update to 2\.0 by bob: its review found problems;/);
+});
+
+test('a changed ClawHub copy is replaced whole or left: no merge is offered, and nothing goes without a literal yes', async () => {
+    for (const [answer, mode] of [[true, 'replace'], [false, null], [undefined, null]]) {
+        const asked = [];
+        assert.equal(await openUpdateDialog({ name: 'weather', update: { version: '2.0', digest: '', author: 'steipete' }, baseKnown: false },
+            { dialog: async (model) => { asked.push(model); return answer; } }), mode);
+        assert.equal(asked[0].title, 'Update weather to v2.0 by steipete?');
+        assert.match(asked[0].body, /^The original files of weather aren’t known.* published by steipete\. Your current copy is kept as a backup you can restore\.$/);
+        assert.equal(asked[0].confirmLabel, 'Replace this copy', 'nobody is told of changes nobody knows of');
     }
 });
 

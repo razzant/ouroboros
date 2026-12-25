@@ -11,9 +11,8 @@ produce. It validates SHAPE, not truth: the maintainer still reads the
 evidence.
 
 The array is accepted bare, inside a ```json fence, or embedded in the
-reviewer's surrounding prose — extraction reuses the runtime's own
-`extract_json_array`, so what the project's scope parser would read is what
-gets validated.
+reviewer's surrounding prose (`scope_review_contract.pasted_checklist`, the
+reader the pull-request check uses too).
 
 Usage:
     python scripts/validate_scope_receipt.py path/to/receipt.json
@@ -44,15 +43,12 @@ def main(argv: list[str]) -> int:
         return 1
 
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-    from ouroboros.tools.scope_review_contract import normalize_scope_items
-    from ouroboros.triad_review import extract_json_array
+    from ouroboros.tools.scope_review_contract import normalize_scope_items, pasted_checklist
 
     try:
         items = json.loads(raw)
     except json.JSONDecodeError:
-        items = extract_json_array(raw, validate_fn=lambda candidate: not normalize_scope_items(candidate)[1])
-        if items is None:
-            items = extract_json_array(raw)
+        items = pasted_checklist(raw)
         if items is None:
             print("invalid: no JSON array found in the receipt "
                   "(bare, fenced, or embedded)", file=sys.stderr)

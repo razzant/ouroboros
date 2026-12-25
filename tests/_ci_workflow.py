@@ -14,10 +14,11 @@ class _Needs(dict):
 
 
 def workflow_value(expression, *, event, ref, base="", schedule="", cancelled=False, attempt=1,
-                   repository="razzant/ouroboros", e2e_live="false", scope="", macos=False):
+                   repository="razzant/ouroboros", e2e_live="false", scope="", macos=False, run_live_lane=""):
     """Evaluate the workflow's small expression vocabulary against real event shapes.
 
-    ``scope``/``macos`` are dispatch inputs; a tag push carries none (``inputs`` is empty there).
+    ``scope``/``macos``/``run_live_lane`` are dispatch inputs; a push carries none (``inputs`` is empty there).
+    ``github.event.inputs`` holds the same as text, where an unticked box reads "false".
     """
     expression = expression.strip()
     if not expression:
@@ -27,11 +28,13 @@ def workflow_value(expression, *, event, ref, base="", schedule="", cancelled=Fa
     expression = " ".join(expression.split()).replace("&&", " and ").replace("||", " or ")
     expression = re.sub(r"!(?!=)", "not ", expression)
     expression = re.sub(r"needs\.([\w-]+)", lambda match: f"needs[{match[1]!r}]", expression)
-    inputs = SimpleNamespace(e2e_live=e2e_live, scope=scope, macos=macos)
+    inputs = SimpleNamespace(e2e_live=e2e_live, scope=scope, macos=macos, run_live_lane=run_live_lane)
     github = SimpleNamespace(
         event_name=event, ref=ref, base_ref=base, run_id=77, run_attempt=attempt, repository=repository,
         event=SimpleNamespace(
-            schedule=schedule, inputs=inputs, before="previous-tip",
+            schedule=schedule, before="previous-tip",
+            inputs=SimpleNamespace(**{key: str(value).lower() if type(value) is bool else value
+                                      for key, value in vars(inputs).items()}),
             pull_request=SimpleNamespace(number=42, base=SimpleNamespace(sha="pr-base")),
         ),
     )

@@ -145,8 +145,8 @@ def test_scope_receipt_validator_reuses_the_runtime_contract(tmp_path, capsys):
 
 def test_scope_receipt_validator_accepts_fenced_and_embedded_arrays(tmp_path, capsys):
     """CONTRIBUTING's compact instruction asks for the array plus surrounding
-    narrative — the validator must read what the runtime scope parser would
-    read (extract_json_array), not only a bare file."""
+    narrative — the validator reads the pasted checklist (pasted_checklist, the
+    pull-request check's own reader), not only a bare file."""
     import json
 
     from ouroboros.tools.scope_review_contract import SCOPE_REQUIRED_ITEMS
@@ -184,8 +184,7 @@ def test_scope_receipt_validator_cli_edges(tmp_path, capsys):
 def test_scope_receipt_survives_trailing_markdown_checkboxes(tmp_path, capsys):
     import json
     from scripts.validate_scope_receipt import main
-    from ouroboros.tools.scope_review_contract import SCOPE_REQUIRED_ITEMS
-    from ouroboros.triad_review import extract_json_array
+    from ouroboros.tools.scope_review_contract import SCOPE_REQUIRED_ITEMS, pasted_checklist
 
     rows = [{"item": item, "verdict": "FAIL" if i == 0 else "PASS", "severity": "advisory",
              "reason": f"Checked the concrete {item} source and its consumers."}
@@ -200,4 +199,4 @@ def test_scope_receipt_survives_trailing_markdown_checkboxes(tmp_path, capsys):
     assert main(["validate", str(path)]) == 1
     path.write_text("- [ ] Only a checkbox")
     assert main(["validate", str(path)]) == 1
-    assert extract_json_array("[]") == []
+    assert pasted_checklist("[]") == [] and pasted_checklist("See [the note].") is None

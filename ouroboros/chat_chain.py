@@ -17,7 +17,7 @@ import json
 import pathlib
 import re
 from functools import cache
-from itertools import islice
+from itertools import islice, pairwise
 from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Tuple
 
 from ouroboros import dialogue_store as ds, dialogue_positions as dp
@@ -283,34 +283,60 @@ def resolve_history_row(root, address, *, strict_transient=False):
 
 
 def rows_by_address(root: Any, addresses: Iterable[Any], *, stream: str = "chat") -> Dict[str, Dict[str, Any]]:
-    """``resolve_row``'s row for each address, keyed by its ``row_sha256`` (as given, or as normalized from
-    the text form); the hinted ones are read together (by SQL coordinate, or by legacy ``(gen, line)``)
-    and accepted on the same identity check, an address its hint does not answer is resolved alone, as
-    ``resolve_row`` goes on to do, and the first address of a key that resolves answers for it."""
+    """``read_by_address``' rows held together, keyed by ``row_sha256``."""
+    return dict(read_by_address(root, addresses, stream=stream))
+
+
+def read_by_address(root: Any, addresses: Iterable[Any], *, stream: str = "chat") -> Iterator[Tuple[str, Dict[str, Any]]]:
+    """``resolve_row``'s row for each address, with its ``row_sha256`` (as given, or as normalized from the text form);
+    the hinted ones are read together (by SQL coordinate, then by legacy ``(gen, line)``) and accepted on the same
+    identity check, an address its hint does not answer is resolved alone, as ``resolve_row`` goes on to do, and the
+    first address of a key that resolves answers for it.
+
+    The rows at coordinates are read before this returns, in one transaction, and parsed as their pairs are asked for:
+    a caller that prints a row and lets it go never holds the bodies of its selection together."""
     wanted: Dict[str, list] = {}
+    at: Dict[int, list] = {}  # a coordinate and the addresses its row may answer
     for address in addresses:
         norm = _normalized(address)
         key = str(address["row_sha256"]) if isinstance(address, dict) and "row_sha256" in address else norm["row_sha256"]
         wanted.setdefault(key, []).append(norm)
-    norms = [norm for listed in wanted.values() for norm in listed]
-    coordinates = [norm["hint"]["seq"] for norm in norms if type(norm["hint"].get("seq")) is int]
-    pairs = [_legacy_hint(norm) for norm in norms if type(norm["hint"].get("seq")) is not int and stream == "chat"
-             and _legacy_hint(norm)]
-    at = ds.rows_at(root, stream, coordinates) if coordinates else {}
+        if type(norm["hint"].get("seq")) is int:
+            at.setdefault(norm["hint"]["seq"], []).append((key, norm))
+    pages: list = []
+    if at:
+        with ds.transaction(root, write=False) as conn:
+            pages = ds._pages_at(conn, stream, sorted(at))
+    return _answers(root, stream, wanted, at, pages)
+
+
+def _answers(root: Any, stream: str, wanted: Dict[str, list], at: Dict[int, list],
+             pages: list) -> Iterator[Tuple[str, Dict[str, Any]]]:
+    """``read_by_address``' pairs: first the keys whose one address its row answers, as the rows are parsed, then the
+    others in the order asked. A row is kept only for a key that several addresses name."""
+    kept: Dict[int, ds.Row] = {}
+    for record in ds._records(pages):
+        entry = ds._row(record)
+        for key, norm in at.pop(entry.seq):
+            if len(wanted[key]) > 1:
+                kept[entry.seq] = entry
+            elif _hint_answers(entry.row, norm):
+                del wanted[key]
+                yield key, entry.row
+    pairs = [_legacy_hint(norm) for listed in wanted.values() for norm in listed
+             if type(norm["hint"].get("seq")) is not int and stream == "chat" and _legacy_hint(norm)]
     legacy = ds.legacy_candidates_of(root, pairs) if pairs else {}
-    found: Dict[str, Dict[str, Any]] = {}
     for key, listed in wanted.items():
         for norm in listed:
             seq = norm["hint"].get("seq")
-            hinted = (([at[seq]] if seq in at else []) if type(seq) is int
+            hinted = (([kept[seq]] if seq in kept else []) if type(seq) is int
                       else legacy.get(_legacy_hint(norm), []) if stream == "chat" else [])
             row = next((entry.row for entry in hinted if _hint_answers(entry.row, norm)), None)
             if row is None:
                 row, _found = resolve_row(root, norm, stream=stream)
             if row is not None:
-                found[key] = row
+                yield key, row
                 break
-    return found
 
 
 def _legacy_hint(norm: Dict[str, Any]) -> Optional[Tuple[str, int]]:
@@ -820,12 +846,12 @@ def dated_rows(root: Any, *, upper: int, matches: Callable[[str], bool]) -> Iter
     yield from _bodies(root, "chat", chosen, 500, 500)  # ``dialogue_store.iter_rows``' page
 
 
-def _newest_first(root: Any, keys: list, upper: int) -> Iterator[list]:
+def _newest_first(root: Any, keys: list, upper: int, **within: Any) -> Iterator[list]:
     """The keys' chat candidates below ``upper``, newest first: one, then batches that double, so a room whose newest
     candidate is its own decodes that one and a run of another room's rows costs few reads."""
     size = 1
     while True:
-        rows = ds.probe_rows(root, "chat", keys, before=upper, limit=size)
+        rows = ds.probe_rows(root, "chat", keys, before=upper, limit=size, **within)
         yield rows
         if len(rows) < size:
             return
@@ -894,6 +920,18 @@ def last_room_position(root: Any, room_id: Any) -> int:
             if seq in kept:
                 return pos
     return found
+
+
+def last_reply_position(root: Any, room_id: Any, lineage: Dict[str, Any]) -> int:
+    """The position of my last spoken reply in the room, told or not (-1 for none): the newest of its outgoing rows that is
+    one (a shared account's sends arrive as incoming ones), read back from the end in stretches, each four times as long."""
+    from ouroboros.dialogue_provenance import row_class
+
+    keys, _openings, admits, upper = room_keys(root, room_id, include_origin_rows=False)
+    ends = [upper, *(upper - (4 ** n << 20) for n in range(32) if 4 ** n << 20 < upper), 0]
+    return next((pos for before, lower in pairwise(ends) for page in _newest_first(root, keys, before, lower=lower, direction="out")
+                 for _address, row, pos in addressed_rows(root, page) if admits(row)
+                 and (said := row_class(row, pos=pos, **lineage))["lane"] == 1 and said["author"]["kind"] == "ouroboros"), -1)
 
 
 def held_from(root: Any, room_id: Any, entries: Iterable[tuple], lower: int, *, start_pos: Optional[int] = None) -> set:
@@ -1022,7 +1060,8 @@ def _scalars(text: Any) -> list:
     return [(time, order, int(seq)) for seq, time, order in json.loads(text or "[]")]
 
 
-def reading_tail(root: Any, *, upper: int, want: int, skip: int = 0) -> Optional[Tuple[list, int]]:
+def reading_tail(root: Any, *, upper: int, want: int, skip: int = 0, coordinates: Optional[Dict[int, int]] = None,
+                 ) -> Optional[Tuple[list, int]]:
     """``(rows, total)``: the last ``want`` rows of ``dialogue_provenance.in_reading_order`` over every chat row below
     ``upper`` outside A2A (an unfiltered ``chat_history`` page), oldest first, less their newest ``skip`` (an offset),
     and how many rows that order holds. A ``skip`` of at least ``min(want, total)`` leaves no row: ``([], total)``
@@ -1040,7 +1079,8 @@ def reading_tail(root: Any, *, upper: int, want: int, skip: int = 0) -> Optional
     once its next entry is older than the page; at worst it visits the untimed entries the count already does), so a run
     of timed rows behind them is not walked. Python fetches and decodes only the returned rows' bodies; SQL's ``keys``
     may evaluate body-derived fields, and the exact count visits every room-index entry. Times
-    and orders compare as the host writes them (text and integers)."""
+    and orders compare as the host writes them (text and integers). ``coordinates`` receives each returned row's
+    stored coordinate by its ``id``."""
     from ouroboros.place_arrivals import import_rooms_in
 
     sql = _tail_sql()
@@ -1060,9 +1100,11 @@ def reading_tail(root: Any, *, upper: int, want: int, skip: int = 0) -> Optional
         else:
             page = sorted(json.loads(conn.execute(sql["newest"], (upper, size)).fetchone()[0]))
         page = page[:max(0, len(page) - skip)]
-        coordinates = sorted(page)  # by coordinate: a page decodes at a time, its rows in the order they always did
-        pages = ds._pages_at(conn, "chat", coordinates)
+        # By coordinate: a page decodes at a time, its rows in the order they always did.
+        pages = ds._pages_at(conn, "chat", sorted(page))
     rows = {record["seq"]: ds._row(record).row for record in ds._records(pages)}
+    if coordinates is not None:
+        coordinates.update((id(rows[seq]), seq) for seq in page)
     return [rows[seq] for seq in page], total
 
 
