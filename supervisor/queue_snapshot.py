@@ -462,7 +462,7 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
         _queue().DRIVE_ROOT, transaction=transaction, cause=stop_door, waiting=waiting)
     if handoffs is not None:
         handoffs.update({str(task["id"]): source["from_attempt"] for task in recovered
-                         if isinstance(source := task.get("_working_recovery"), dict)
+                         if isinstance(source := task.get("_working_recovery") or task.get(SEED_RETURN), dict)
                          and source.get("source_task_id") == task["id"] and source.get("from_attempt")})
     parked += recovered
     unseen.update(str(task.get("id") or "") for task in parked
@@ -1358,8 +1358,7 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
             retry["fences"] = fences
         restored, changed = _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences,
             unseen_pauses, prior_roots, restored, direct_roots.get("incomplete", False),
-            selected_running=(handoffs.keys() | {str(row["id"]) for row in snapshot_pending if row.get(SEED_RETURN)})
-            & set(transaction.get("return_ids") or ()),
+            selected_running=handoffs.keys() & set(transaction.get("return_ids") or ()),
             wait_looks=receipt.get("verified_wait_looks"))
         if not any(fences[1:]) and (snapshot_pending or restored or not stale):
             if retry:  # its late pass sweeps these very latches, once their trees are dead in the live queue

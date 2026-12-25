@@ -1083,7 +1083,7 @@ def test_a_read_that_fails_at_the_start_never_drops_a_turn_its_stop_gave_back(tm
     """The stop proved that nothing of the turn ran and named it. A read that fails once at the start is asked again.
     One that keeps failing ends the start with the queue and the receipt whole, and the next start gives the turn back."""
     from ouroboros import delegate_recovery as dr, task_results, usage_accounting, utils
-    from ouroboros.store import StoreBusy
+    from ouroboros.usage_ledger import UsageLockUnavailable
     from supervisor import queue_snapshot, restart_retention as rr, task_admission
     from tests.test_restart_saved_work import _ack
 
@@ -1110,7 +1110,7 @@ def test_a_read_that_fails_at_the_start_never_drops_a_turn_its_stop_gave_back(tm
     def unanswered(*args, **kwargs):
         if inside and (persistent or not faults) and (gap != "outbox" or Path(args[0]).name == "terminal_deliveries.json"):
             faults.append(gap)
-            raise StoreBusy("another writer holds it") if gap == "ledger" else PermissionError(13, "in use")
+            raise UsageLockUnavailable("busy", reason="contention") if gap == "ledger" else PermissionError(13, "in use")
         return read(*args, **kwargs)
 
     with monkeypatch.context() as start:
