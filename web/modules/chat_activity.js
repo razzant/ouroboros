@@ -111,7 +111,7 @@ export function isLiveLineExpandable(item) {
 export function cardRowEvidenceRef(msg) {
     const source = msg?.late_evidence?.kind === 'merge_review' && msg.late_evidence.review_source;
     if (source?.task_id && source.record_id && source.seat_id && /^[0-9a-f]{64}$/.test(source.sha256 || ''))
-        return { href: taskReviewSourceUrl(source.task_id, source.record_id, source.seat_id, source), label: 'Download the reviewer’s report' };
+        return { href: taskReviewSourceUrl(source.task_id, source.record_id, source.seat_id, source), filename: 'review.txt', label: 'Download the reviewer’s report' };
     const evidence = msg?.late_evidence && typeof msg.late_evidence === 'object'
         ? taskSourceDownloadUrl(String(msg.task_id || '').trim(), msg.late_evidence.source_ref) : '';
     return evidence ? { href: evidence, label: 'Download the review record' } : null;
@@ -122,7 +122,7 @@ export function evidenceLinkHtml(evidenceRef) {
     const href = typeof evidenceRef?.href === 'string' && evidenceRef.href.startsWith('/api/tasks/') ? evidenceRef.href : '';
     if (!href) return '';
     const english = evidenceRef.label || 'Download the review record';
-    return `<p class="chat-live-line-evidence"><a class="md-link" href="${escapeHtmlAttr(href)}" data-english="${escapeHtmlAttr(english)}" download data-live-line-evidence>${escapeHtml(tx(english))}</a></p>`;
+    return `<p class="chat-live-line-evidence"><a class="md-link" href="${escapeHtmlAttr(href)}" data-english="${escapeHtmlAttr(english)}" download${evidenceRef.filename ? `="${escapeHtmlAttr(evidenceRef.filename)}"` : ''} data-live-line-evidence>${escapeHtml(tx(english))}</a></p>`;
 }
 
 // A placed row's first line heads; card_row_id keeps identity, and late reviews

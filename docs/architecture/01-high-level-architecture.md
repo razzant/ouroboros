@@ -167,7 +167,8 @@ Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` register
 │   │   ├── supervisor.jsonl ← workers/supervisor, cancel trail
 │   │   └── task_reflections.jsonl ← early reflections, late-settlement rows
 │   ├── archive/ ← rotated logs, rescue snapshots, archived repos; never GC'd
-│   └── uploads/
+│   ├── uploads/
+│   └── opened_files/ ← chat documents opened in other programs, the person's edits included
 ├── projects/ ← genesis (`OUROBOROS_SUBAGENT_PROJECTS_ROOT`), never GC'd
 ├── subagent_worktrees/ ← (`OUROBOROS_SUBAGENT_WORKTREE_ROOT`), GC'd; `copies.noindex/`
 ├── Deliverables/ ← bare `user_files` (`OUROBOROS_DELIVERABLES_ROOT`), never GC'd

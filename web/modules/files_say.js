@@ -6,8 +6,9 @@ import { fmt, isEnglish, lookupString, missKeyFor, withPassiveLookups } from './
 import { formatBytes, isSize, number } from './storage_format.js';
 import { setInlineStatus } from './ui_primitives.js';
 
-/** The code the writers answer 409 with when the target exists (gateway/files.py PATH_ALREADY_EXISTS). */
+/** The codes the writers answer 409 with: the target exists, or the file is no longer the text a Save began from (gateway/files.py). */
 export const PATH_ALREADY_EXISTS = 'path_already_exists';
+export const FILE_CHANGED = 'file_changed';
 
 /** One sentence: `template` is the English the memory is keyed by, `params` its values; a value that is itself a fact
  *  is said first and stands in the sentence like any other value. */
