@@ -229,6 +229,12 @@ def test_a_document_opened_from_chat_is_the_persons_and_the_data_beside_it_is_no
         assert (result.status == "ok") == (mode == "cyber_pro") and not kept, result.text
         result, kept = corrected(f"bare{number}", "edit_text", {key: edit[key] for key in edit if key != "root"}, own)
         assert (result.status == "ok") == (mode != "light" and not cap) and not kept, result.text
+    if way_out.is_symlink():  # nor does a link put in that folder's stead make theirs what it leads to
+        (data / "opened_files").rename(base / "moved")
+        (data / "opened_files").symlink_to(data, target_is_directory=True)
+        own = data / "memory" / "WORLD.md"
+        result, kept = corrected("stead", "edit_text", _change("edit_text", str(own), "second", "third one", "user_files"), own)
+        assert (result.status == "ok") == (mode == "cyber_pro" and not cap) and not kept, result.text
 
 
 @pytest.mark.parametrize("mode, cap", [("advanced", ""), ("cyber_pro", ""), ("cyber_pro", "light")])

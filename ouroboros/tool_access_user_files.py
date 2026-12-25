@@ -144,9 +144,11 @@ def opened_files_dir(ctx: Any) -> pathlib.Path:
 
 
 def opened_from_chat(ctx: Any, target: pathlib.Path) -> bool:
-    """Whether a resolved ``target`` lies among the documents a person opened from chat, in any letter case."""
-    access, place = _tool_access(), opened_files_dir(ctx)
-    return access.path_is_relative_to(target, place) or access._path_is_relative_to_casefold(target, place)
+    """Whether ``target`` really lies among the documents a person opened from chat, in any letter case. The place is
+    taken where it stands: a link put there in its stead leads out of it, and what it leads to is not theirs by that."""
+    place = opened_files_dir(ctx).parts
+    return tuple(part.casefold() for part in pathlib.Path(target).resolve(strict=False).parts[:len(place)]) == tuple(
+        part.casefold() for part in place)
 
 
 def ouroboros_owns(ctx: Any, target: pathlib.Path) -> bool:
