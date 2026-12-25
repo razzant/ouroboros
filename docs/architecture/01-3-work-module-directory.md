@@ -360,11 +360,11 @@ ouroboros/skill_loader.py — finds the skills in `data/skills` and connected fo
 ouroboros/skill_discovery_reuse.py — lets one process reuse its list of skills while none of the files behind it has changed (§13 "Skill gates")
 ouroboros/skill_identity.py — computes the release digest of a skill, one hash over its files and declared packages (§13 "Skill review authority")
 ouroboros/skill_catalogue.py — writes the answer of `list_skills` and the full text of skills that stand in my context (§13)
-ouroboros/skill_readiness.py — tells whether a skill can run now and names each blocker with the step that removes it (§6.5 "Skills and extensions")
+ouroboros/skill_readiness.py — tells whether a skill can run now and names each blocker with the step that removes it (§13 "Skill gates")
 ouroboros/skill_conflicts.py — decides which skills that are switched on exclude each other (§13 "Skill gates")
 ouroboros/skill_peer_inventory.py — reads for the check of conflicts what the other skills declare and their switch (`SkillPeer`, §13 "Skill gates")
 ouroboros/skill_dependencies.py — reads which packages a skill declares; has them installed once its files are accepted (§13 "Sources, installs and dependencies")
-ouroboros/skill_payload_binding.py — finds the folder a file tool means by a skill's name; closes a `.seed-origin` copy to edits (§6.5 "Skills and extensions")
+ouroboros/skill_payload_binding.py — finds the folder a file tool means by a skill's name; closes a `.seed-origin` copy to edits (§13 "Extension import and isolation")
 ouroboros/skill_context_snapshot.py — adds to a root's request the facts a granted extension keeps in a local file (§6.5 "Skills and extensions")
 ouroboros/skill_schedule_suggestions.py — shortens the schedules a skill's manifest suggests for the list of skills
 ouroboros/skill_mcp.py — writes the MCP servers a skill declares into `MCP_SERVERS` after a preview (§6.5 "MCP and browser-facing external tools")
@@ -381,7 +381,7 @@ ouroboros/skill_review_output.py — writes the text of a skill's review that I 
 ouroboros/skill_review_history.py — finds earlier reviews of a skill for the Skills page and the chat card, also in the old `review_history.jsonl`
 ouroboros/skill_candidate.py — copies a local replacement for a skill and ties its review to exactly these files (§13 "Skill review authority")
 ouroboros/skill_candidate_activation.py — puts a reviewed replacement in the place of a skill and undoes a failed change (§13 "Skill review authority")
-ouroboros/skill_repair_admission.py — refuses a skill repair's next write if the files have changed otherwise (`base_content_hash`, §6.5 "Skills and extensions")
+ouroboros/skill_repair_admission.py — refuses a skill repair's next write if the files have changed otherwise (`base_content_hash`, §13 "Extension import and isolation")
 ouroboros/skill_lifecycle_queue.py — lets one change of an installed skill run at a time in all processes (`state/skill_lifecycle.lock`, §13 "Skill gates")
 ouroboros/skill_lifecycle_actions.py — carries out a switch, a grant, a Skip or a deletion for the Skills page and for me (§6.5 "Skills and extensions")
 ouroboros/skill_grant_follow.py — keeps which keys and permissions were granted for which files; lets keys follow a reviewed repair (§13 "Skill review authority")
