@@ -1008,8 +1008,8 @@ def _dispatch_forced_work_replies(
         commit_forced_work_replies(tools, llm_trace)
 
 
-UNREAD_WORDS = ("⚠️ Newer words or files reached this work after this answer was written, and it has not read them. "
-                "Ask again if the answer should take them in.")
+_NOT_READ = "Newer words or files reached this work after this answer was written, and it has not read them."
+UNREAD_WORDS = f"⚠️ {_NOT_READ} Ask again if the answer should take them in."
 
 
 def _publish_stale_forced_candidate(
@@ -1021,6 +1021,7 @@ def _publish_stale_forced_candidate(
     *, degraded_reason: str = "",
 ) -> Optional[DeliveryCandidate]:
     """Preserve old text beside the record it was prepared on, never as current."""
+    from ouroboros.loop_delivery import _PARTIAL_EVIDENCE_PREFIX
 
     tools = getattr(ctx, "tools", None)
     if tools is None:
@@ -1052,19 +1053,16 @@ def _publish_stale_forced_candidate(
     candidate.degraded_reason = degraded_reason or reason_code
     _loop()._publish_delivery_candidate(tools, candidate, llm_trace)
     ctx.delivery_candidate = candidate
-    published = llm_trace["delivery_candidate"]
-    detail = " ".join(part for part in (
-        "" if published["owner_source_current"] else
-        "Newer words or files came after the preserved answer, and it has not read them.",
-        "" if published["evidence_current"] else
-        "The current task evidence differs from the record for the preserved answer."
-        if complete and fingerprint != stale_candidate.evidence_fingerprint else
-        "The host could no longer read or verify all of the current task evidence.") if part) or (
-        "The preserved answer is tied to an earlier completion observation.")
-    set_terminal_host_notice(ctx.accumulated_usage, suffix,
-        f"\n\n⚠️ STALE-EVIDENCE NOTICE — RESUME REQUIRED (host): {detail} The preserved answer has not been "
-        "regenerated or accepted against the current evidence and does not claim to incorporate it. "
-        "Resume the task to produce and review a complete answer against the latest evidence.")
+    published, earlier = llm_trace["delivery_candidate"], stale_candidate.evidence_fingerprint
+    both_whole = complete and earlier and not earlier.startswith(_PARTIAL_EVIDENCE_PREFIX)  # only then a difference is a change
+    cause = " ".join(part for part in (
+        "" if published["owner_source_current"] else _NOT_READ,
+        "" if published["evidence_current"] or both_whole and fingerprint == earlier else
+        "A result, check or review this answer rests on changed after it was written." if both_whole else
+        "Some of what this answer rests on could not be read, so a change in it may have gone unseen.") if part) or (
+        "This answer was written at an earlier step of the work.")
+    set_terminal_host_notice(ctx.accumulated_usage, suffix, f"⚠️ {cause} The answer may be out of date and was not checked again. "
+                             "Continue the work or run it again for an up-to-date answer.")
     return candidate
 
 
