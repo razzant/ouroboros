@@ -627,11 +627,15 @@ def forced_completion_selection(parsed: Any, malformed: bool, candidate: Any, *,
     ``consume_completion_request``; nothing is staged, executed or acknowledged here."""
     from ouroboros.loop_messages import OWNER_REPLY_OWED_REFUSAL, owner_reply_owed
     from ouroboros.place_reply import _focus_turn, records_only_now
+    from ouroboros.tools.arg_feedback import full_row_arguments
     from ouroboros.tools.control_runtime import completion_request
 
     if malformed or not isinstance(parsed, dict) or getattr(parsed, "duplicate_keys", set()):
         return None, None, "invalid_completion_request: one exact JSON object of finish_task arguments"
-    request, error = completion_request(tool_ctx, {key: value for key, value in parsed.items() if key not in envelope_keys})
+    arguments = {key: value for key, value in parsed.items() if key not in envelope_keys}
+    if tool_ctx is not None:
+        full_row_arguments(tool_ctx, "finish_task", arguments)  # as at its dispatch; an id that names no row stays as it came
+    request, error = completion_request(tool_ctx, arguments)
     if error:
         return None, None, "invalid_completion_request: " + error
     text, error = selected_completion_text(request, candidate, messages or [], held_sha256)

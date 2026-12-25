@@ -400,13 +400,14 @@ def latch_final_marker(ctx: Any, msg: dict) -> None:
     """Latch this round's FINAL ANSWER marker (``loop_messages._latch_final_answer_marker``) from a tool round or a
     reply the loop could deliver as final; a commentary or a cut, one with calls included, latches (and withdraws)
     nothing, since a deadline, budget end or Stop would publish the latched words as the answer."""
+    from ouroboros.chat_chain import written_out
     from ouroboros.llm_messages import shown_content
     from ouroboros.loop_messages import _visible_round_text
 
     tool_ctx = ctx.tools._ctx
     if not (_intermediate(tool_ctx, msg) or unfinished_finish(tool_ctx, msg) or _cut_call_finish(tool_ctx, msg)):
         shown = shown_content({"role": "assistant", **msg})
-        _loop()._latch_final_answer_marker(ctx.llm_trace, _visible_round_text(shown, strip=False))
+        _loop()._latch_final_answer_marker(ctx.llm_trace, written_out(tool_ctx, _visible_round_text(shown, strip=False)))
 
 
 def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> Any:

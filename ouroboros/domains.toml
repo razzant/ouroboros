@@ -503,6 +503,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/memory_form_facts.py" = "D03"  # captured memory forms and their provenance
 "ouroboros/memory_fold_receipt.py" = "D03"  # what a fold returns to its writer
 "ouroboros/memory_view_work.py" = "D03"  # captured memory forms and their provenance
+"ouroboros/memory_view_rows.py" = "D03"  # how a view names a chat row: its time once, its short id
 "ouroboros/memory_view_conversation_forms.py" = "D03"  # captured memory forms and their provenance
 "ouroboros/memory_view_events.py" = "D03"  # ordinary place event facts and their catalogue readers
 "ouroboros/memory_view_legacy.py" = "D03"  # how my story names a retold old record: what its address holds

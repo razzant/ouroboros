@@ -7,6 +7,7 @@ A relay that quotes my human's words belongs to no work: no gist stands for them
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_rows import bound_numbers, printed, row_facts, row_mark, row_time, run_mark
 from ouroboros.text_sentences import first_sentence as first_sentence
 
 
@@ -21,7 +22,7 @@ def stored_row_fields(entries):
     from ouroboros.chat_chain import format_address
 
     ends = (min(entries, key=entry_reader_rank), max(entries, key=entry_reader_rank))
-    fields = {"stored_bounds": [format_address(entry[0]) for entry in ends]}
+    fields = {"stored_bounds": [format_address(entry[0]) for entry in ends], **bound_numbers(*(e[0] for e in ends))}
     if ends[0] is not entries[0] or ends[1] is not entries[-1] or any(
             "_reader_rank" in meta for _address, meta, _pos in entries):
         fields.update(stored_rank=[entry_reader_rank(entry) for entry in ends],
@@ -67,11 +68,6 @@ def stored_row_extents(items):
     return edge(0), edge(1)
 
 
-def row_range(first, last):
-    """Source coordinates carry the chat they were written in and their time; a single row needs one address."""
-    return first if first == last else f"{first} → {last}"
-
-
 def told_by_count(room, gone):
     """The words a Project's root lists though they left the open conversation, where a level shows them by count
     (``memory_forms.last_forms``): not those that govern this work, nor a gap's line."""
@@ -82,7 +78,7 @@ def row_reader(room_id=None):
     """How a row address reads: in the room that shows it, the projection its membership gives (one room's line
     names it; a place conversation's several rooms are the chats in their addresses), which is not always the
     chat the address was written in -- a work moved from Main into a Project keeps its ``row:1@…`` addresses."""
-    room = f"'{room_id}'" if room_id is not None else "<the room showing them, not always the chat in the address>"
+    room = f"'{room_id}'" if room_id is not None else "<the room showing them, not always the chat named with them>"
     return (f"Read row addresses with memory_read(room_id={room}, rows=true, from=<first>, to=<last>); "
             "for a single row use its address for both endpoints.")
 
@@ -92,8 +88,10 @@ def gist_address(gist, rooms):
     it), else with the reader of the room the capture read it in."""
     room = gist.get("room_id")
     if room is None or str(room) in {str(item) for item in rooms}:
-        return gist["address"]
-    return f"memory_read(room_id='{room}', rows=true, from='{gist['address']}', to='{gist['address']}')"
+        return row_mark(gist, chat=len(rooms) > 1)
+    shown, = printed([gist], gist["address"])
+    when = "" if shown == gist["address"] else f"{row_time(gist.get('ts'))}; "
+    return f"{when}memory_read(room_id='{room}', rows=true, from='{shown}', to='{shown}')"
 
 
 def speech_facts(row, author):
@@ -176,7 +174,7 @@ def model_room(snapshot, level, *, floor_note="", opening_address="", observe=No
         if kind in ("room_row", "conversation_row"):
             word, = sources  # both row renderers bind these forms to exactly one source
             if _program_note(word):
-                address = word["address"]
+                address = row_mark(word)
                 if word.get("program_source") == "late_result":
                     out = [f"[{address}] Late program message retained; read by address."]
                     form = "address"
@@ -216,7 +214,7 @@ def gists(by_room, format_address, *other_sources):
                 proofs["written", task, attempt] = min(pos, proofs.get(("written", task, attempt), pos))
             if pos >= found.get(task, {}).get("pos", -1):
                 found[task] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
-                               "room_id": room, "address": format_address(address), "pos": pos,
+                               "room_id": room, "address": format_address(address), "pos": pos, **row_facts(address, room),
                                **({"finish_attempt": attempt} if type(attempt) is int else {})}
                 proofs["told", task] = attempt
     return found, proofs
@@ -306,12 +304,11 @@ def works(room):
 
 
 def work_line(rows):
-    first, last = rows[0]["address"], rows[-1]
-    end = last["address"]
+    last, ends = rows[-1], [(row.get("ts"), row["address"]) for row in (rows[0], rows[-1])]
     # A time-sorted room can reverse display endpoints even without a rank override.
     if all(type(row.get("pos")) is int for row in rows):
-        (_, first), (_, end) = stored_row_extents(rows)
-    return (f"[{row_range(first, end)}; work {last.get('task_id') or 'relay'}] "
+        ends = stored_row_extents(rows)
+    return (f"[{run_mark(rows, *ends)}; work {last.get('task_id') or 'relay'}] "
             f"«{last['gist']['summary']}»; {len(rows)} replies, {sum(r['chars'] for r in rows)} chars")
 
 

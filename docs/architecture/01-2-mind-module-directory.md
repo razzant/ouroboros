@@ -226,6 +226,7 @@ ouroboros/memory_view_work.py — ties a finished work's replies to its gist, wh
 ouroboros/memory_view_telling.py — shows a telling in my story and leaves out what it stands in place of (§6.11 "The memory view")
 ouroboros/memory_view_account.py — shows an account I selected, the records it replaces and my corrections below it (§6.11 "Tellings and older records")
 ouroboros/memory_view_legacy.py — shows the memory from before the chronicle, one line per room when space is short (§6.11 "The older kinds, and what the host writes")
+ouroboros/memory_view_rows.py — names a row in my view by its time and short id, and says once how both read (§6.11 "The memory view")
 ouroboros/memory_view_parts.py — holds what the files `memory_view*.py` share, such as the frame of a story record (§6.11 "How the view is built")
 ouroboros/memory_room_activity.py — finds a room's running works and its finishes without a message, which count as considered (§6.11 "What counts as read, and what waits for me")
 ouroboros/memory_forms.py — lists my memory's shorter forms in order: distant conversations yield first, my human's words last (§6.11 "What yields first in a tight window")
@@ -389,7 +390,7 @@ ouroboros/tools/tool_context.py — holds what a running tool knows of its task,
 ouroboros/tools/tool_catalog.py — describes one tool by name, schema, handler and Safety policy (`ToolEntry`)
 ouroboros/tools/tool_result.py — gives every tool result one form, its text apart from the host's notes (`ToolResult`, §11.1)
 ouroboros/tools/tool_discovery.py — registers `list_available_tools`, `enable_tools`, `call_tool` and the older `call_mcp_tool`; none of these tools grants a right (§6.1)
-ouroboros/tools/arg_feedback.py — words what a tool did not obey: an option passed over, a refused value and its repair (DEVELOPMENT "LLM-first affordances")
+ouroboros/tools/arg_feedback.py — words what a tool did not obey: an option passed over, a refused value and its repair; writes a row's short id out in full (DEVELOPMENT "LLM-first affordances")
 ouroboros/tools/extension_dispatch.py — runs extension and MCP tools under their time limit, guards and Safety (§13 "Extension import and isolation")
 ouroboros/tools/process_facts.py — passes a command's exit code, signal and duration to the loop, with `check_output_views` and the source of a `run_script`
 ouroboros/tools/__init__.py — makes the folder the package in which the registry finds a module by its `get_tools()` (§11.1)
