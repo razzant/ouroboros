@@ -324,7 +324,7 @@ def test_a_waiting_parents_child_waits_out_critical_pressure_visibly_stoppably_a
     machine(monkeypatch, 9, pressure=True, calls=calls)
     for tid in ("child", "stopped"):
         write_task_result(assigning.root, tid, "scheduled")
-        workers.PENDING.append(child(tid))
+        workers.PENDING.append({**child(tid), "admitted_dispatch": "none"})
     for _tick in range(3):
         workers.assign_tasks()
     assert not assigning.created and [row["id"] for row in workers.PENDING] == ["child", "stopped"]
@@ -342,6 +342,7 @@ def test_a_waiting_parents_child_waits_out_critical_pressure_visibly_stoppably_a
                next(row for row in owner if row.startswith("memory_admission: ")))
     cancel_intents.request_cancel(assigning.root, "stopped", reason="owner stop while it waited")
     workers.assign_tasks()
+    queue.drive_cancel_intent_scope("stopped")  # its Stop's own custody ends it, not the pass
     assert [row["id"] for row in workers.PENDING] == ["child"] and not assigning.created
     assert load_task_result(assigning.root, "stopped")["status"] == "cancelled", "Stop ended a waiting row"
     monkeypatch.setattr(conversation_lane, "reconcile_conversation_lane", _REAL_LANE_RECONCILE)
@@ -1462,6 +1463,16 @@ def test_a_slots_wait_flag_counts_the_same_for_the_owner_and_child_caps(assignin
 # ---- the owner's number: optional, read live, migration A ----------------------------------------------------------
 
 _WORKERS, _PER_ROOT = "OUROBOROS_MAX_WORKERS", "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"
+_WAKE_MAX = "OUROBOROS_BG_WAKEUP_MAX"
+
+
+def _owner_number(key):
+    """The marker and the reader of one of the owner's optional numbers."""
+    from ouroboros import runtime_limits, settings_scales
+
+    return {_WORKERS: (settings_scales.OWNER_CAP_FORMAT_KEY, runtime_limits.get_max_workers),
+            _PER_ROOT: (settings_scales.SUBAGENT_CAP_FORMAT_KEY, runtime_limits.get_max_active_subagents_per_root),
+            _WAKE_MAX: (settings_scales.WAKE_MAX_FORMAT_KEY, runtime_limits.get_bg_wakeup_max_sec)}[key]
 
 
 @pytest.fixture
@@ -1492,15 +1503,20 @@ def cap_settings_path(tmp_path, monkeypatch):
     (_PER_ROOT, "abc", False, 6),  # a typo is finite, never "no number"
     (_PER_ROOT, 0, False, 6),
     (_PER_ROOT, 6, True, 6),  # a 6 the new Settings saved carries the marker and is the owner's
+    # The longest wait between wake-ups, seconds: every save wrote the shipped four hours before it became optional.
+    (_WAKE_MAX, 14400, False, None),
+    (_WAKE_MAX, "14400", False, None),
+    (_WAKE_MAX, 3600, False, 3600),  # the owner's own hour stays
+    (_WAKE_MAX, "", False, None),
+    (_WAKE_MAX, "abc", False, 14400),  # a typo is finite, never "no longest wait"
+    (_WAKE_MAX, 0, False, 14400),
+    (_WAKE_MAX, 14400, True, 14400),  # four hours typed since is the owner's
 ])
 def test_a_saved_worker_number_reads_as_migration_a_says_and_never_repeats(cap_settings_path, monkeypatch, key, saved, marked,
                                                                          read):
     from ouroboros import config
-    from ouroboros.runtime_limits import get_max_active_subagents_per_root, get_max_workers
-    from ouroboros.settings_scales import OWNER_CAP_FORMAT_KEY, SUBAGENT_CAP_FORMAT_KEY
 
-    marker, getter = {_WORKERS: (OWNER_CAP_FORMAT_KEY, get_max_workers),
-                      _PER_ROOT: (SUBAGENT_CAP_FORMAT_KEY, get_max_active_subagents_per_root)}[key]
+    marker, getter = _owner_number(key)
     path = cap_settings_path
     path.write_text(json.dumps({key: saved, **({marker: 1} if marked else {})}), encoding="utf-8")
     monkeypatch.delenv(key, raising=False)
@@ -1532,15 +1548,12 @@ def test_an_earlier_release_document_reads_its_saved_six_as_no_number(cap_settin
 
 
 @pytest.mark.parametrize("provenance", [False, True])
-@pytest.mark.parametrize("key, legacy", [(_WORKERS, 10), (_PER_ROOT, 6)])
+@pytest.mark.parametrize("key, legacy", [(_WORKERS, 10), (_PER_ROOT, 6), (_WAKE_MAX, 14400)])
 def test_legacy_worker_cap_projection_does_not_undo_migration(cap_settings_path, monkeypatch, provenance, key, legacy):
     from ouroboros import config
-    from ouroboros.runtime_limits import get_max_active_subagents_per_root, get_max_workers
     from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV
-    from ouroboros.settings_scales import OWNER_CAP_FORMAT_KEY, SUBAGENT_CAP_FORMAT_KEY
 
-    marker, getter = {_WORKERS: (OWNER_CAP_FORMAT_KEY, get_max_workers),
-                      _PER_ROOT: (SUBAGENT_CAP_FORMAT_KEY, get_max_active_subagents_per_root)}[key]
+    marker, getter = _owner_number(key)
     path = cap_settings_path
     path.write_text(json.dumps({key: legacy}), encoding="utf-8")
     inherited = {}

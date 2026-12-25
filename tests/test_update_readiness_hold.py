@@ -207,11 +207,19 @@ def test_an_empty_boot_pool_cannot_prove_resolver_readiness(tmp_path, monkeypatc
     assert not worker_chat_lane._PROOF_HOLD[0]
 
 
+def _bound(system) -> list:
+    """The saved rows that belong to this Apply's cut; my human's other words are saved beside them, bound to none."""
+    from supervisor import update_quiz_turn
+
+    return [task for task in system.queue.PENDING if update_quiz_turn.WINDOW in (task.get("metadata") or {})]
+
+
 @pytest.mark.parametrize("exit_from_wait", [
     "expired", "replaced", "stopped", "unknown-control", "recover-control", "recover-marker",
 ])
-def test_boot_slot_wait_saves_only_the_verified_apply_late_answer(tmp_path, monkeypatch, exit_from_wait):
-    """The bridge can already route a genuine answer while the detached finalizer awaits a project slot."""
+def test_boot_slot_wait_binds_only_the_verified_apply_late_answer(tmp_path, monkeypatch, exit_from_wait):
+    """The bridge can already route a genuine answer while the detached finalizer awaits a project slot. Everything my
+    human writes then is saved and nothing starts; only the answer proved to be this Apply's is bound to its cut."""
     from ouroboros import server_boot, server_restart
     from ouroboros.task_results import load_task_result
     from supervisor import git_ops, git_ops_updates, queue_publication, update_quiz_turn, update_recovery, worker_chat_lane
@@ -304,7 +312,7 @@ def test_boot_slot_wait_saves_only_the_verified_apply_late_answer(tmp_path, monk
                 with reading.context() as stale:
                     stale.setattr(update, "read_update_tx_strict", lambda: (status, {**row, "attempt_id": "other"}))
                     assert worker_chat_lane.handle_chat_direct(*args, **kwargs) is None
-                assert not system.queue.PENDING
+                assert len(system.queue.PENDING) == 2 and not _bound(system)
                 if exit_from_wait == "stopped":
                     self.set()  # the same lifespan's now-stopped proof is not an admission
                 _press_late_answer(client, "q1", "waiting-answer")
@@ -312,17 +320,18 @@ def test_boot_slot_wait_saves_only_the_verified_apply_late_answer(tmp_path, monk
                 assert worker_chat_lane.handle_chat_direct(*args, **kwargs) is None
                 _press_late_answer(client, "q1", "waiting-answer")
                 assert not _dequeued_turns(tmp_path, bridge)
+            assert len(system.queue.PENDING) == 3 and notices == ["restart_notice"] * 3
+            assert not any(system.workers.repo_writer_task_allowed(task) for task in system.queue.PENDING)
             if exit_from_wait in {"stopped", "unknown-control"}:
-                assert not system.queue.PENDING and notices == ["managed_update_notice"] * 3
+                assert not _bound(system)
                 self.set()
             else:
-                [seed] = system.queue.PENDING
-                assert notices == ["managed_update_notice", "managed_update_notice", "restart_notice"]
+                [seed] = _bound(system)
                 assert seed["metadata"][update_quiz_turn.WINDOW] > 0
                 assert seed["origin_message_ref"] == kwargs["task_metadata"]["origin_message_ref"]
                 assert seed["metadata"]["late_answer"] == kwargs["task_metadata"]["late_answer"]
                 assert load_task_result(tmp_path, seed["id"], strict=True)["status"] == "scheduled"
-                assert not system.workers.repo_writer_task_allowed(seed) and not system.queue.RUNNING
+                assert not system.queue.RUNNING
             if exit_from_wait == "replaced":
                 update.write_update_tx({**tx, "attempt_id": "other"})
             elif exit_from_wait == "expired":
@@ -341,11 +350,12 @@ def test_boot_slot_wait_saves_only_the_verified_apply_late_answer(tmp_path, monk
     if exit_from_wait in {"expired", "replaced"}:
         expected = "unknown_assisted_state" if exit_from_wait == "expired" else "deferred_assisted_transaction_changed"
         assert result["reason"] == expected
-        assert len(system.queue.PENDING) == 1 and not update.read_update_tx().get("resolution_attempts")
+        assert len(_bound(system)) == 1 and not update.read_update_tx().get("resolution_attempts")
     elif recovering:
-        assert result == {} and len(system.queue.PENDING) == 1 and marker.read_bytes() == original
+        assert result == {} and len(_bound(system)) == 1 and marker.read_bytes() == original
     else:
-        assert result == {} and not system.queue.PENDING
+        assert result == {} and not _bound(system)
+    assert len(system.queue.PENDING) == 3
 
 
 @pytest.mark.parametrize("path", ["restage", "rollback", "phase-write", "version-backfill", "held-projection"])
@@ -355,7 +365,7 @@ def test_a_boot_resume_holds_the_window_from_its_proof_through_staging_or_its_ro
     while the conflicts are written again and, when that fails, while the boot rollback restores the checkout (its
     durable phase moves on; the transaction is the same). Then the durable ``assisted_resolution`` keeps the window
     shut on its own, or the restored checkout opens it. In this same window, a recorded quiz answer is saved once
-    for the eventual cut without starting the turn, borrowing a return ID, or admitting an ordinary message."""
+    for the eventual cut without starting the turn or borrowing a return ID; an ordinary message is only saved."""
     from ouroboros import server_restart
     from ouroboros.task_results import load_task_result
     from supervisor import git_ops, update_quiz_turn, worker_chat_lane, worker_pool_lifecycle
@@ -418,7 +428,7 @@ def test_a_boot_resume_holds_the_window_from_its_proof_through_staging_or_its_ro
             door.setattr(git_ops, "rescue_git_capture", lambda *a, **k: pytest.fail("quiz route probed Git"))
             door.setattr(git_ops, "git_capture", lambda *a, **k: pytest.fail("quiz route probed Git"))
             assert worker_chat_lane.handle_chat_direct(1, "ordinary message") is None
-            assert not system.queue.PENDING
+            assert [task["text"] for task in system.queue.PENDING] == ["ordinary message"]
 
             # Same resolver fingerprint, different Apply: neither the phase nor the gate prefix proves a match.
             with client:
@@ -428,15 +438,15 @@ def test_a_boot_resume_holds_the_window_from_its_proof_through_staging_or_its_ro
                 with door.context() as stale:
                     stale.setattr(update_merge, "read_update_tx_strict", lambda: (status, {**marker, "attempt_id": "other"}))
                     assert worker_chat_lane.handle_chat_direct(*args, **kwargs) is None
-                assert not system.queue.PENDING
+                assert len(system.queue.PENDING) == 2 and not _bound(system)
 
                 _press_late_answer(client, "q1", "one-answer")
                 [(args, kwargs)] = _dequeued_turns(tmp_path, bridge)
                 assert worker_chat_lane.handle_chat_direct(*args, **kwargs) is None
                 _press_late_answer(client, "q1", "one-answer")  # already accepted: must not open a second turn
                 assert not _dequeued_turns(tmp_path, bridge)
-        assert notices == ["managed_update_notice", "managed_update_notice", "restart_notice"]
-        [seed] = system.queue.PENDING
+        assert len(system.queue.PENDING) == 3 and notices == ["restart_notice"] * 3
+        [seed] = _bound(system)
         assert seed["metadata"][update_quiz_turn.WINDOW] > 0
         assert seed["origin_message_ref"] == kwargs["task_metadata"]["origin_message_ref"]
         assert seed["metadata"]["late_answer"] == kwargs["task_metadata"]["late_answer"]

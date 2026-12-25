@@ -319,7 +319,7 @@ def test_sign_in_refresh_and_revocation_reach_the_authorization_server_through_t
     started = asyncio.run(mcp_oauth.begin(cfg))  # resource and issuer metadata, dynamic registration
     assert provider.counts["register"] == 1
     returned = mcp_oauth.parse_return(_owners_browser(started, tls.ca["extra"]))
-    assert asyncio.run(mcp_oauth.complete(cfg, **returned))["ok"] is True
+    assert asyncio.run(mcp_oauth.complete(cfg, **returned))[0]["ok"] is True
     assert provider.codes == {} and [seen for seen in app.seen if seen[1] == "/token"] == [("POST", "/token")]
     assert manager.refresh_server("bank")["ok"] is True
     called = manager._call_tool_result("mcp_bank__echo", {"text": "hi"})
@@ -362,7 +362,7 @@ def test_a_return_stopped_before_the_exchange_is_typed_and_finished_again_from_t
 
     (app, provider), base = tls(_authorizing_app)
     settings = _settings({"id": "bank", "enabled": True, "url": base + "/mcp"})
-    monkeypatch.setattr(config, "load_settings", lambda: settings)
+    monkeypatch.setattr(config, "load_settings", lambda **_options: settings)
     manager = mcp_client.get_manager()
     manager.reconfigure(settings)
     cfg = manager.server_config("bank")
@@ -614,7 +614,7 @@ def test_a_certificate_refused_at_begin_is_a_typed_no_change_whose_words_name_on
     (app, provider), base = tls(_authorizing_app)
     settings = _settings({"id": "bank", "enabled": True, "url": base + "/mcp"},
                          {"id": "byname", "enabled": True, "url": base.replace("127.0.0.1", "localhost") + "/mcp"})
-    monkeypatch.setattr(config, "load_settings", lambda: settings)
+    monkeypatch.setattr(config, "load_settings", lambda **_options: settings)
     mcp_client.get_manager().reconfigure(settings)
     with patch("ouroboros.gateway.mcp.load_settings", return_value=settings), TestClient(
             Starlette(routes=gateway_mcp.mcp_routes())) as client:
@@ -691,14 +691,13 @@ def test_certificate_words_offer_the_bundle_only_where_it_can_cure_and_never_nam
 
 
 def test_a_mistyped_address_never_stops_the_other_rows_or_the_status(monkeypatch, tmp_path):
-    from unittest.mock import patch
-
     from starlette.applications import Starlette
     from starlette.testclient import TestClient
 
     from ouroboros.gateway import mcp as gateway_mcp
 
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.delenv("OUROBOROS_EXTRA_CA_BUNDLE", raising=False)
     listed = []
 
@@ -708,14 +707,14 @@ def test_a_mistyped_address_never_stops_the_other_rows_or_the_status(monkeypatch
 
     settings = _settings({"id": "typo", "enabled": True, "url": "https://127.0.0.999/mcp"},  # admitted, never valid
                          {"id": "bank", "enabled": True, "url": "https://127.0.0.1:9/mcp"})
+    config.SETTINGS_PATH.write_text(json.dumps(settings), encoding="utf-8")
     mcp_client.reset_manager_for_tests()
     try:
         manager = mcp_client.get_manager()
         manager._async_list_tools = list_tools
         manager.configuration_changed(settings, reason="startup")
         assert manager.discovery.wait(20) and sorted(listed) == ["bank", "typo"]
-        with patch("ouroboros.gateway.mcp.load_settings", return_value=settings), TestClient(
-                Starlette(routes=gateway_mcp.mcp_routes())) as client:
+        with TestClient(Starlette(routes=gateway_mcp.mcp_routes())) as client:
             status = client.get("/api/mcp/status")
         assert status.status_code == 200 and {row["id"] for row in status.json()["servers"]} >= {"typo", "bank"}
     finally:

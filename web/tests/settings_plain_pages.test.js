@@ -14,7 +14,9 @@ import { policyValueLabel } from '../modules/settings_policy.js';
 import { HOME_ROWS, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { forgetUnsavedRules, rulesSaveWords, spareWords } from '../modules/settings_safety.js';
 import { tunePermissionRows, voiceFacts } from '../modules/settings_ui.js';
+import { pendingMisses } from '../modules/i18n.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { ENGLISH, RUSSIAN, overlaid, speak } from './helpers/overlay_page.js';
 
 const MY_PAGES = ['permissions', 'permissions/second-check', 'rules', 'appearance', 'notifications', 'voice', 'computer', 'computer/advanced', 'computer/about'];
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
@@ -317,6 +319,7 @@ test('lowering a Safety level asks first and raising one does not', async (t) =>
     const page = await open(t, 'permissions');
     await page.press(page.option('OUROBOROS_SAFETY_MODE', 'light'));
     assert.deepEqual(page.asked.map((dialog) => [dialog.title, dialog.danger]), [['Lower a safety level', true]]);
+    assert.match(page.asked[0].body, /not every unchecked step has a log entry/, 'the question promises no fuller log than its row');
     assert.match(page.asked[0].body, /^Lower the safety level for work you gave it from \+ Commands to Outgoing\?/);
     assert.deepEqual(page.server.writes('/api/owner/safety-mode'), [{ mode: 'light' }]);
     assert.equal(page.line('OUROBOROS_SAFETY_MODE'), 'Saved · applies to new tasks · was + Commands');
@@ -396,6 +399,101 @@ test('Permissions and checks: three questions and what it is trusted with, doors
     await kept.press(kept.option(CAP, '4'));
     assert.deepEqual(kept.server.writes('/api/settings'), [{ [CAP]: '5' }, { [CAP]: '4' }]);
 });
+
+async function openHeldSecondCheck(t, { initial = {} } = {}) {
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { mountSecondCheckPage } = await import('../modules/settings_safety.js');
+    const { createModelCatalogStore } = await import('../modules/model_catalog_store.js');
+    const { env } = world(t);
+    const host = new Stub(); env.document.body.append(host);
+    const catalog = createModelCatalogStore();
+    const ceiling = deferred();
+    const server = fakeServer(env.routes, initial);
+    const calls = [];
+    env.routes.set('/api/model-catalog?view=sources', () => {
+        calls.push('/api/model-catalog?view=sources');
+        return ceiling.promise;
+    });
+    const editor = mountSecondCheckPage(host, { ctx: { readSettings: async () => {
+        const doc = server.document();
+        doc._meta.setup_contract = { scopedModelCatalogs: true };
+        return doc;
+    } }, catalog });
+    t.after(() => editor.unmount());
+    await settle();
+    const find = (selector) => host.querySelector(`[data-${selector}]`);
+    return { editor, catalog, server, ceiling, calls, writes: () => server.writes('/api/owner/safety-model').map(({ settings }) => settings),
+        source: find('recheck-source'), model: find('recheck-model'), account: find('recheck-account'),
+        tier: find('recheck-processing'), save: find('editor-save'), off: find('recheck-off') };
+}
+
+function secondCheckSettings(model, account, tier) {
+    return { OUROBOROS_MODEL_SAFETY_RECHECK: model, OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: account,
+        OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: tier };
+}
+
+test('Second check uses fresh subscription source evidence at selection and at Save', async (t) => {
+    const { source, model, tier, save, ceiling, calls, writes } = await openHeldSecondCheck(t);
+    source.value = 'subscription:claude';
+    await source.fire('change', { target: source });
+    assert.ok(tier.querySelector('option[value="fast"]'), 'unknown evidence does not exclude Fast');
+    model.value = 'fixture';
+    await model.fire('input', { target: model });
+    assert.deepEqual(calls, ['/api/model-catalog?view=sources']);
+    tier.value = 'fast';
+    const attempt = save.fire('click');
+    assert.deepEqual(writes(), [], 'Save waits for the already requested ceiling');
+    ceiling.resolve(response({ items: [], model_sources_complete: true, model_sources: [{ id: 'claude', processingPreferences: [] }] }));
+    await attempt;
+    assert.deepEqual(writes(), [], 'even a stale field value cannot save an unsupported tier');
+    assert.equal(model.value, 'fixture');
+    assert.equal(tier.querySelector('option[value="fast"]').hasAttribute('disabled'), true, 'the incompatible draft remains visible');
+    tier.value = 'standard';
+    await tier.fire('change', { target: tier });
+    assert.deepEqual(tier.querySelectorAll('option').map((item) => item.getAttribute('value')), ['', 'standard']);
+    await save.fire('click');
+    assert.deepEqual(writes(), [secondCheckSettings('claudexor::claude=fixture', '', 'standard')]);
+});
+
+for (const change of ['none', 'account', 'clear', 'edit and revert', 'read', 'off', 'unmount']) {
+    test(`Second check binds a pending Save to its press: ${change}`, async (t) => {
+        const route = 'claudexor::codex=fixture';
+        const { account, tier, save, off, ceiling, calls, writes, editor, catalog, server } = await openHeldSecondCheck(t, {
+            initial: secondCheckSettings(route, 'first', 'fast'),
+        });
+        const attempt = save.fire('click');
+        assert.deepEqual(writes(), [], 'no POST before the requested source evidence arrives');
+        const editAccount = async (value) => { account.value = value; await account.fire('input', { target: account }); };
+        if (change === 'account') await editAccount('second');
+        if (change === 'clear') await editAccount('');
+        if (change === 'edit and revert') { await editAccount('second'); await editAccount('first'); }
+        if (change === 'read') {
+            server.values.OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT = 'second';
+            globalThis.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'permissions/second-check' } }));
+            await settle();
+            assert.equal(account.value, 'second', 'the clean editor adopted a different saved account');
+        }
+        if (change === 'off') await off.fire('click');
+        if (change === 'unmount') editor.unmount();
+        const known = change !== 'clear';
+        const sources = [{ id: 'codex', ...(known ? { processingPreferences: ['fast'] } : {}) }];
+        ceiling.resolve(response({ items: [], model_sources_complete: true, model_sources: sources }));
+        await attempt;
+        assert.deepEqual(catalog.index().tiers({ model: route, use_local: false })?.ceiling ?? null, known ? ['fast'] : null);
+        if (change === 'off') assert.deepEqual(writes(), [secondCheckSettings('', '', '')]);
+        else if (change === 'none') assert.deepEqual(writes(), [secondCheckSettings(route, 'first', 'fast')]);
+        else {
+            assert.deepEqual(writes(), [], 'a different draft or a closed page cannot turn the old press into a write');
+            if (change !== 'unmount') {
+                assert.equal(tier.value, 'fast');
+                await save.fire('click');
+                const expected = { account: 'second', clear: '', 'edit and revert': 'first', read: 'second' }[change];
+                assert.deepEqual(writes(), [secondCheckSettings(route, expected, 'fast')]);
+            }
+        }
+        assert.deepEqual(calls, ['/api/model-catalog?view=sources'], 'every allowed press uses the same source read');
+    });
+}
 
 test('Second check says its state in one phrase and opens the dedicated permissions/second-check page', async (t) => {
     const page = await open(t, 'permissions', { values: { OUROBOROS_SUBAGENTS: { enabled: true, items: [] } } });
@@ -788,6 +886,10 @@ test('Voice and calls says the saved choices and opens the form of whoever regis
         store: talking, forms: [{ skill: 'some_call_skill' }, { skill: 'whisper-voice' }], title,
     });
     assert.deepEqual([facts.dictation, facts.readAloud], ['Whisper', 'Milena · This device']);
+    // A person names a voice of their own: the word beside it is translated, the name is never asked for.
+    const own = overlaid(() => `<p>${voiceFacts({ speech: hub({ voice: 'milena', reader: { key: 'device:tts', label: 'This device', available: true,
+        impl: { voices: () => voices } } }), store: store([]), forms: [], title }).readAloud}</p>`, { ...RUSSIAN, entries: { 'This device': { text: 'Это устройство' } } });
+    assert.deepEqual([own.page.textContent, own.asked], ['Milena · Это устройство', []]);
     assert.deepEqual(facts.calls, [{ skill: 'some_call_skill', name: 'Calls (beta)' }],
         'one door per skill that registered a live conversation and a form, named by the form\'s own title');
     assert.deepEqual(voiceFacts({ speech: hub({}), store: talking, forms: [], title }).calls, [], 'no form known, no door to open');
@@ -1333,6 +1435,28 @@ test('Your rules follows the reads made anywhere: its own fails while a newer on
     assert.deepEqual(facts(), ['Ask before paying.', false, ''], 'the read that lands is the page\'s too');
 });
 
+test('a refused or lost Reset shows the server\'s own words as written and never asks the translator for them', async (t) => {
+    const about = await open(t, 'computer/about', { routes: { '/api/reset': { status: 'none' } } });
+    speak(RUSSIAN);
+    t.after(() => speak(ENGLISH));
+    const press = async (answer) => {
+        about.routes.set('/api/reset/v1', answer);
+        about.container.querySelector('[data-reset-all]').fire('click');
+        await settle();
+        const confirm = globalThis.document.body.querySelector('[role="dialog"]');
+        await confirm.parentElement.fire('click', { target: confirm.querySelector('[data-confirm-ok]') });
+        await settle();
+    };
+    await press(async () => response({ error: 'Quill holds /Users/quill/data' }, 409));
+    const alert = globalThis.document.body.querySelector('[role="dialog"]'), body = alert.querySelector('[data-confirm-body]');
+    assert.deepEqual([body.textContent, body.dataset.i18nFmt], ['Quill holds /Users/quill/data', '{error}'], 'marked: the page never reads it');
+    await alert.parentElement.fire('click', { target: alert.querySelector('[data-confirm-ok]') });
+    await press(async () => { throw new Error('Quill hung up'); });
+    assert.match(globalThis.document.body.textContent, /Reset was not confirmed\. Check the app before trying again\. Quill hung up/);
+    assert.ok(pendingMisses().includes('Reset was not confirmed. Check the app before trying again. {error}'));
+    assert.deepEqual(pendingMisses().filter((key) => /quill/i.test(key)), []);
+});
+
 test('About takes up the Reset it accepted on the page-shown event, and holds every other answer off it', async (t) => {
     const about = await open(t, 'computer/about', { routes: { '/api/reset': { status: 'complete', deleted: ['memory'],
         retained_logs: [], projects_set_aside: null, projects_set_aside_path: null } } });
@@ -1432,4 +1556,42 @@ test('About takes a bare none for what an ordinary open may read, and names an u
     await about.shown();
     assert.equal(result().textContent, 'The last Reset could not be confirmed.',
         'an unreadable witness is a different answer, and it is shown as unknown rather than as that none');
+});
+test('Safety says its models, accounts and refusals inside its own sentences: the translator is asked for those, never for a name', async (t) => {
+    const { mountSecondCheckPage, safetyFacts, secondCheckWords } = await import('../modules/settings_safety.js');
+    const { Stub, world } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    speak(RUSSIAN);
+    t.after(() => speak(ENGLISH));
+    const roster = (row) => JSON.stringify({ enabled: true, items: [{ subagent_id: 'quill', enabled: true, rechecks_flags: true, delivery: 'packet',
+        route: { kind: 'api_model', target_id: 'quill/quill-large' }, ...row }] });
+    const lines = [safetyFacts({ OUROBOROS_MODEL_LIGHT: 'quill/quill-small' }).supervisor, safetyFacts({ OUROBOROS_MODEL: 'quill/quill-big', USE_LOCAL_MAIN: true }).supervisor,
+        safetyFacts({ OUROBOROS_SUBAGENTS: roster({}) }).secondCheck,
+        secondCheckWords(null, { OUROBOROS_MODEL_SAFETY_RECHECK: 'openai::quill-1', OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: 'quill-01', OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: 'flex' }),
+        spareWords([{ answered: { model: 'quill/quill-spare' } }, { answered: null }], 4, 'in the last 24 h'),
+        rulesSaveWords({ state: 'saved', message: 'Quill could not write its audit.' }).text];
+    assert.deepEqual(lines.slice(0, 4), ['Uses Light: quill/quill-small', 'Uses Main (via Light): quill/quill-big (local)', 'quill/quill-large (from Agents)', 'quill-1 · account quill-01 · flex']);
+    const host = new Stub();
+    env.document.body.append(host);
+    const settings = { OUROBOROS_SUBAGENTS: roster({ effort: 'medium' }), _meta: { tokens: {} } };
+    let answer = null;
+    const editor = mountSecondCheckPage(host, { ctx: { readSettings: async () => settings }, save: async () => { throw answer; },
+        catalog: { index: () => ({ tiers: () => null, omits: () => false }), subscribe: () => () => {}, readSources: async () => {} } });
+    t.after(() => editor.unmount());
+    await settle();
+    lines.push(host.querySelector('[data-recheck-legacy]').textContent);
+    assert.match(lines.at(-1), /^Currently using legacy Agents mark \(quill\/quill-large, medium effort\)/);
+    for (const [status, body] of [[400, { error: 'No key named quill' }], [409, { error: 'quill saved first', code: 'settings_changed_elsewhere' }], [500, { error: 'quill is read-only', saved: true }]]) {
+        answer = Object.assign(new Error(body.error), { status, body });
+        await host.querySelector('[data-editor-save]').fire('click');
+        await settle();
+        lines.push(host.querySelector('[data-editor-result]').textContent);
+    }
+    assert.deepEqual(lines.slice(-3), ['Not saved. No key named quill', 'Changed elsewhere. quill saved first', 'Saved, with a follow-up error: quill is read-only']);
+    const templates = pendingMisses();
+    assert.deepEqual(templates.filter((said) => /quill/i.test(said)), []);
+    for (const words of ['Uses Light: {model}', 'Uses Main (via Light): {model} (local)', '{agent} (from Agents)', '{model} · account {account} · flex', 'Not saved. {message}',
+        'Changed elsewhere. {message}', 'Saved, with a follow-up error: {message}']) assert.ok(templates.includes(words), words);
+    // What reaches the page is one finished phrase each: the overlay asks for its words alone, never for the line.
+    assert.deepEqual(overlaid(() => lines.map((words) => `<p>${words}</p>`).join('')).asked.filter((said) => !templates.includes(said)), []);
 });

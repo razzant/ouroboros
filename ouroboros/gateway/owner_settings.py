@@ -62,6 +62,7 @@ from ouroboros.context_mode_compat import normalize_context_mode_compat
 from ouroboros.control_actor import PAUSE_AUTHORS
 from ouroboros.gateway._helpers import json_error, request_drive_root
 from ouroboros.gateway.owner_authorship import changed_keys, in_force, landed_document, mark_scalar_inverses, saved_document
+from ouroboros.redaction import saved_key_values
 from ouroboros.safety_config import SUPERVISOR_AXES
 from ouroboros.settings_integrity import (
     SettingsDocumentUnknown, SettingsIntegrityError, read_settings_json_strict, read_settings_json_verified,
@@ -143,8 +144,8 @@ class SettingsDocumentUnreadable(SettingsPreconditionFailed, SettingsDocumentUnk
 
 
 UNREADABLE_SETTINGS_REFUSAL = (
-    "settings.json exists but could not be read as a settings document, so a write would replace what "
-    "it holds; nothing was written. Repair or move the file, then try again."
+    "Ouroboros could not read settings.json, so nothing was saved: saving would overwrite what it holds. Repair the file or "
+    "restore a copy of it, then try again. Do not move or delete it: the keys and the network password are in it."
 )
 
 
@@ -573,9 +574,9 @@ def setting_tokens(document: dict, keys: Sequence[str], *, raw: dict | None = No
     """Bind stored values, their choice markers and the effective facts a dependent edit stands on. Never hash a scalar secret."""
     from hashlib import sha256
     from hmac import digest
-    from ouroboros.config import normalize_settings_raw, retained_tier_fact, tier_edit_facts
+    from ouroboros.config import FLAG_SETTING_KEYS, normalize_settings_raw, retained_tier_fact, tier_edit_facts
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, MODEL_ROLE_OPTION_KEYS, _parse_model_list
-    from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, apply_runtime_provider_defaults
+    from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, apply_runtime_provider_defaults, settings_read_catalog
     from ouroboros.settings_defaults import explicit_blank_choices
     from ouroboros.settings_launch_inputs import LAUNCH_LIST_KEYS, has_role_map_layer, list_layer_key
     from ouroboros.settings_scales import LOCAL_FALLBACK_ONLY_KEY as only
@@ -595,7 +596,8 @@ def setting_tokens(document: dict, keys: Sequence[str], *, raw: dict | None = No
     for key in keys:
         if _withheld(key, {}) == "secret":
             continue
-        facts = [key in canonical, canonical.get(key)]
+        entries = source if key in FLAG_SETTING_KEYS else canonical
+        facts = [key in entries, entries.get(key)]
         if key in LAUNCH_LIST_KEYS:
             if effective is None:
                 effective = settings_in_place_of(document)
@@ -604,6 +606,11 @@ def setting_tokens(document: dict, keys: Sequence[str], *, raw: dict | None = No
             if effective is None:
                 effective = settings_in_place_of(source)
             facts.extend((has_role_map_layer(canonical, key), effective.get(key)))
+        elif key == "OUROBOROS_SUBAGENTS" and not str(facts[1] or "").strip():
+            # No roster is saved: an edit stands on the one the read shows, which moves with Main and access.
+            if effective is None:
+                effective = settings_in_place_of(source)
+            facts.append(settings_read_catalog(effective))
         elif key.startswith("USE_LOCAL_") or key in (
             *SAVED_MODEL_ROLE_KEYS, "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_WEBSEARCH_MODEL",
         ):
@@ -810,11 +817,18 @@ def settings_read_view(*, strict: bool = False, snapshot_out: Optional[dict] = N
         if strict:
             raise SettingsDocumentUnreadable(UNREADABLE_SETTINGS_REFUSAL) from exc
         raw, unreadable = None, True
-    if snapshot_out is not None:
-        snapshot_out.update(raw=raw, unreadable=unreadable)
     present = raw is not None or unreadable or (reader is read_settings_json_verified and config.SETTINGS_PATH.exists())
+    observed = raw
     raw = normalize_context_mode_compat(raw, settings_path=config.SETTINGS_PATH, warn_ambiguous=True) if isinstance(raw, dict) else None
-    return config.settings_of_document(raw, present=present), config.normalize_settings_raw(raw or {})
+    document = config.normalize_settings_raw(raw or {})
+    launch = {} if snapshot_out is not None else None
+    view = config.settings_of_document(raw, present=present, sources_out=launch)
+    if snapshot_out is not None:
+        from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS
+
+        snapshot_out.update(raw=observed, unreadable=unreadable,
+                            role_models_authored=[key for key in SAVED_MODEL_ROLE_KEYS if key in document or key in launch])
+    return view, document
 
 
 def settings_in_place_of(document: dict) -> dict:
@@ -1255,6 +1269,7 @@ def _owner_update_settings(
                 to_write, authored_keys=authored_keys, unset=unset,
                 allow_context_lowering=allow_context_lowering,
                 allow_safety_lowering=allow_safety_lowering,
+                explicit_role_options=dict.fromkeys(decided.intersection(MODEL_ROLE_OPTION_KEYS), role_options),
                 drive_root=drive_root, whole_document=whole_document,
                 judge=judge_prepared)
         except SettingsDocumentUnknown as exc:
@@ -1273,7 +1288,7 @@ def _owner_update_settings(
             with _config._settings_integrity.settings_publication_boundary(
                 drive_root if drive_root is not None else _config.DATA_DIR
             ):
-                write_text_atomic(_config.SETTINGS_PATH, _config.serialize_settings(to_write))
+                write_text_atomic(_config.SETTINGS_PATH, _config.serialize_settings(to_write), fsync=True)
                 committed = to_write
                 if boundary is not None:
                     boundary.commit()
@@ -1308,6 +1323,7 @@ def _owner_update_settings(
         _config._release_settings_lock(fd)
         if committed is not None:
             _retire_unserved_prior_routes(committed)
+            saved_key_values()  # a key this write brought is hidden in this process's logs from here
 
 
 PRIOR_ROUTE_REFUSAL = (
@@ -1366,6 +1382,9 @@ def _committed_changes(saved: dict, written: dict, before: dict, after: dict, *,
         _receipt_tier_entry(entries, effective)
     old, new = (config.coerce_settings_raw(apply_runtime_provider_defaults(dict(view))[0]) for view in (before, after))
     prior = before_document or {}
+    # Generic string coercion merges an inherited null with a saved JSON false. Use the held raw entries.
+    held.update((key, prior[key]) for key in config.FLAG_SETTING_KEYS if key in prior)
+    put.update((key, written[key]) for key in config.FLAG_SETTING_KEYS if key in written)
     for key in SUPERVISOR_AXES:
         if key not in prior:
             held.pop(key, None)

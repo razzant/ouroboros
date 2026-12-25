@@ -229,7 +229,7 @@ READ_MID = """async () => {
     const textOf = (row) => { const walk = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
         for (let node = walk.nextNode(); node; node = walk.nextNode()) if (node.data.includes('Reading row')) return node; };
     // The words read in a row's text: the character just below the band's top, a few pixels into the block holding
-    // it (its nearest box that is not inline), as the engine's caret finds it there (ARCHITECTURE §3 "Reading position").
+    // it (its nearest box that is not inline), as the engine's caret finds it there (ARCHITECTURE §3.1 "Reading position").
     window.__wordAt = (row) => {
         const text = textOf(row); let block = text?.parentElement;
         while (block && getComputedStyle(block).display === 'inline') block = block.parentElement;
@@ -396,7 +396,7 @@ def test_warm_settings_return_keeps_measured_offscreen_rows_and_a_width_change_l
         assert sum(1 for moved in relaid if moved > 0.5) >= 3, (
             'measured again at the new width, the far rows took other sizes', facts)
         # A width wraps every row anew, the message read too: its own top moves by whatever wrapped above the words read,
-        # and the words read stay where they were seen (DESIGN "Resizing"; ARCHITECTURE §3 "Reading position").
+        # and the words read stay where they were seen (DESIGN "Resizing"; ARCHITECTURE §3.1 "Reading position").
         assert not change['readingGone'] and abs(change['wordTop'] - returned['wordTop']) <= 2, (
             'one window jump keeps the words being read where they were', facts)
         assert not change['writes'], ('the jump rewrites no row', facts)

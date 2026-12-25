@@ -511,6 +511,183 @@ def test_an_older_room_named_through_a_link_of_the_services_own_answers_as_its_m
     assert get_project(data, "room")["working_dir"] == named
 
 
+@pytest.mark.parametrize("alias_kind", ["policy", "service"])
+def test_automatic_allocation_reserves_a_moved_mapped_project_by_its_old_alias(
+        data, tmp_path, deploy, alias_kind):
+    from ouroboros import projects_registry as registry
+    from ouroboros.launch_roots import WorkRootUnavailable
+    from ouroboros.project_sources import project_allocation_root
+    from ouroboros.project_volume import registered_project_children
+
+    host = _folder(tmp_path, "work")
+    door = host.with_name("alias")
+    door.symlink_to(host)
+    former = host / "app"
+    former.mkdir()
+    (former / "draft.txt").write_text("keep", encoding="utf-8")
+    deploy((door if alias_kind == "policy" else host, "/work"))
+    registry.create_project(data, "room", name="App", working_dir=str(door / "app"))
+    registry.update_project(data, "room", name="Orchard")
+    saved = registry.get_project(data, "room")
+    moved = former.rename(tmp_path / "moved")
+
+    root = project_allocation_root(door)
+    assert root == host
+    reserved = registered_project_children(root, drive_root=data, mapped=True)
+    assert reserved("app")
+    assert not reserved("app_1") and not reserved("App")  # exact spelling in the mapped namespace
+    with pytest.raises(WorkRootUnavailable, match="registered project folder"):
+        registered_project_children(root / "app" / "new-projects", drive_root=data, mapped=True)
+    assert not former.exists() and (moved / "draft.txt").read_text(encoding="utf-8") == "keep"
+    assert registry.get_project(data, "room") == saved
+
+
+def test_mapped_reservation_shares_service_prefix_reads_without_following_work_links(
+        data, tmp_path, monkeypatch, deploy):
+    from ouroboros import project_admission, work_domain
+    from ouroboros.project_volume import registered_project_children
+
+    host = _folder(tmp_path, "work")
+    root, work_link = host / "projects", host / "work-link"
+    work_link.symlink_to(root)
+    door, deep_door, absent = (host.with_name(name) for name in ("door", "deep-door", "absent"))
+    door.symlink_to(host)
+    deep_door.symlink_to(work_link)
+    deploy((host, "/work"))
+    assert work_domain.managed()  # pin the deployment before counting reservation reads
+    rows = [door / "projects" / name for name in ("alpha", "beta")]
+    rows += [door / "work-link" / "other", deep_door / "other"]
+    rows += [parent / str(i) / "alpha" for parent in (host / "sibling", absent) for i in range(100)]
+    reads, probes = [], []
+
+    def reservations(drive):
+        reads.append(drive)
+        return [{"working_dir": str(path)} for path in rows]
+
+    original = pathlib.Path.lstat
+
+    def lstat(path):
+        probes.append(path)
+        return original(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_admission, "reserved_rooms", reservations)
+        patch.setattr(pathlib.Path, "lstat", lstat)
+        reserved = registered_project_children(root, drive_root=data, mapped=True)
+    assert reserved("alpha") and reserved("beta")
+    assert not reserved("other")
+    assert reads == [data]
+    assert probes.count(door) == probes.count(absent) == 1
+    assert len(probes) == len(set(probes)) and not any(path.is_relative_to(host) for path in probes)
+
+
+@pytest.mark.parametrize("prefix", ["missing", "file"])
+def test_service_alias_keeps_its_mapped_address_after_a_prefix_before_parent_traversal_disappears(
+        data, tmp_path, monkeypatch, deploy, container, prefix):
+    from ouroboros import projects_registry as registry
+    from ouroboros.project_volume import registered_project_children
+    from ouroboros.workspace_admission import (
+        resolve_room_workspace, room_chat_lens_dir, unavailable_workspace_address,
+    )
+
+    host, cache = _folder(tmp_path, "work"), _folder(tmp_path, "cache")
+    former = host / "projects" / "other"
+    former.mkdir(parents=True)
+    (former / "draft.txt").write_text("keep", encoding="utf-8")
+    door = host.with_name("door")
+    door.symlink_to("cache/../work/projects")
+    deploy((host, "/work"))
+    named = door / "other"
+    registry.create_project(data, "room", name="Other", working_dir=str(named))
+    registry.update_project(data, "room", name="Orchard")
+    moved = former.rename(host / "moved")
+    cache.rmdir()
+    if prefix == "file":
+        cache.write_text("no longer a directory", encoding="utf-8")
+
+    resolve = pathlib.Path.resolve
+
+    def guarded(path, *args, **kwargs):
+        assert path != named, "the service tried to resolve the saved work alias"
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "resolve", guarded)
+    reserved = registered_project_children(former.parent, drive_root=data, mapped=True)
+    assert reserved("other") and not reserved("other_1")
+    replacement = former.with_name("other_1")
+    replacement.mkdir()
+    registry.create_project(data, "replacement", name="Other", working_dir=str(replacement))
+    container.git = (0, b"false\n/work/projects/other_1\n", b"")
+    roots = {"system_repo_dir": REPO, "drive_root": data}
+    assert resolve_room_workspace(project_id="replacement", **roots) == (str(replacement), "")
+    resolved, error = resolve_room_workspace(project_id="room", **roots)
+    assert not resolved and "not an available mapped directory" in error
+    address, note = room_chat_lens_dir(data, "room", system_repo_dir=REPO)
+    assert address == str(former) and note
+    assert unavailable_workspace_address(named, **roots) == str(former)
+    assert container.calls == [(GIT_PROBE, str(replacement))]
+    assert registry.get_project(data, "room")["working_dir"] == str(named)
+    assert not former.exists() and (moved / "draft.txt").read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.parametrize(("parent_traversal", "repair"), [(False, ""), (True, "clear"), (True, "choose")])
+def test_old_service_alias_cannot_admit_a_replacement_project_through_a_work_link(
+        data, tmp_path, deploy, container, parent_traversal, repair):
+    from ouroboros import project_folder, projects_registry as registry
+    from ouroboros.project_volume import registered_project_children
+    from ouroboros.workspace_admission import resolve_room_workspace, room_chat_lens_dir
+
+    host = _folder(tmp_path, "work")
+    former = host / "projects" / "other"
+    former.mkdir(parents=True)
+    (former / "draft.txt").write_text("keep", encoding="utf-8")
+    work_link = host / "work-link"
+    target = former.parent
+    work_link.symlink_to(target.relative_to(host))
+    door = host.with_name("deep-door")
+    link = work_link.relative_to(door.parent)
+    door.symlink_to(link)
+    deploy((host, "/work"))
+    named = str(door / "other")
+    registry.create_project(data, "room", name="Other", working_dir=named)
+    registry.update_project(data, "room", name="Orchard")
+    if parent_traversal:
+        seed = target / "seed"
+        seed.mkdir()
+        work_link.unlink()
+        work_link.symlink_to(seed.relative_to(host))
+        door.unlink()
+        door.symlink_to(link / "..")
+    moved = former.rename(host / "moved")
+    assert not registered_project_children(former.parent, drive_root=data, mapped=True)("other")
+    former.mkdir()
+    registry.create_project(data, "replacement", name="Other", working_dir=str(former))
+    container.git = (0, b"false\n/work/projects/other\n", b"")
+    roots = {"system_repo_dir": REPO, "drive_root": data}
+
+    assert resolve_room_workspace(project_id="replacement", **roots) == (str(former), "")
+    resolved, error = resolve_room_workspace(project_id="room", **roots)
+    assert not resolved and error
+    address, note = room_chat_lens_dir(data, "room", system_repo_dir=REPO)
+    assert address == ("" if parent_traversal else str(work_link / "other")) and note
+    assert container.calls == [(GIT_PROBE, str(former))]
+    assert registry.get_project(data, "room")["working_dir"] == named
+    assert (moved / "draft.txt").read_text(encoding="utf-8") == "keep"
+    if repair:
+        view = _view(data)
+        assert view["state"] == "unusable" and "parent traversal" in view["reason"]
+        assert view["actions"] == ["clear", "choose"]
+        container.git = (0, b"false\n/work/moved\n", b"")
+        outcome = project_folder.change_folder(
+            data, "room", action=repair, expected=view["expected"], repo_dir=REPO, actor="owner", path=str(moved),
+        )
+        assert outcome["status"] == "changed" and outcome["receipt"]["recorded"]
+        expected_dir, expected_state = ("", "none") if repair == "clear" else (str(moved), "usable")
+        assert (outcome["view"]["folder"], outcome["view"]["state"]) == (expected_dir, expected_state)
+        assert registry.get_project(data, "replacement")["working_dir"] == str(former)
+        assert (moved / "draft.txt").read_text(encoding="utf-8") == "keep"
+
+
 @pytest.mark.parametrize("now", ["whole", "gone", "link"])
 def test_a_direct_rooms_tools_use_its_mapped_folder_by_its_spelling(data, tmp_path, monkeypatch, deploy, now):
     """A direct room's tools reach its mapped folder as the deployment spells it, and the service resolves nothing
@@ -873,10 +1050,10 @@ def test_a_local_git_root_with_trailing_space_is_not_its_sibling(data, tmp_path)
 
 
 def test_an_executor_git_root_with_trailing_space_is_not_its_sibling(data, tmp_path, deploy, container):
-    from ouroboros.workspace_admission import WorkspaceRootError
+    from ouroboros.workspace_admission import WorkspaceRootError, child_source_hint
 
     host = _folder(tmp_path, "work")
-    (host / "app").mkdir()
+    (host / "app" / "docs").mkdir(parents=True)
     (host / "app ").mkdir()
     deploy((host, "/work"))
     container.git = (0, b"false\n/work/app \n", b"")
@@ -885,6 +1062,15 @@ def test_an_executor_git_root_with_trailing_space_is_not_its_sibling(data, tmp_p
         _admit(host / "app", data)
     assert str(refused.value).endswith("/work/app ")
     assert container.calls == [(GIT_PROBE, str(host / "app"))]
+    # The repair names the root as a call can: in the service's spelling. It names none that a call cannot: a root no
+    # mapping reaches, or one whose outer space the call would lose and so write into the neighbour.
+    assert child_source_hint(refused.value) == ""
+    for root, offered in ((b"/work/app", f"write_root={host / 'app'},"), (b"/", "")):
+        container.git = (0, b"false\n" + root + b"\n", b"")
+        with pytest.raises(WorkspaceRootError, match="must be the git worktree root") as refused:
+            _admit(host / "app" / "docs", data)
+        hint = child_source_hint(refused.value)
+        assert offered in hint and bool(hint) is bool(offered), hint
 
 
 @pytest.mark.parametrize("name", ["donn\u00e9es", "\u041f\u0440\u043e\u0435\u043a\u0442 \u0401"], ids=["latin", "cyrillic"])

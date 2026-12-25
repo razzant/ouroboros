@@ -17,26 +17,28 @@ folded (``memory_inventory.legacy_units``), as a part's member does: it is no st
 progress counts it, and its room's line still names the telling (``sections_under``, ``folded_here``). A room whose rows a telling homed elsewhere
 took names that telling (``rooms_of``, ``sealed_line``), as it names a conversation page another room holds.
 
-What changes below a telling after it froze a record shows beside it, as beside an account (``change_lines``):
-whole and as its lead; an address carries no change, as a part's address carries none.
+What changes below a telling after it froze a record shows beside it, as beside an account (``change_lines``): whole,
+and beside its lead with my acceptances as one count; an address carries no change, as a part's address carries none.
 
 Where it stands is a fact its write recorded (``over.scope``, ``tools/chronicle_telling._scope``), read here and
 never guessed (``scope_of``): ``conversation`` when everything under it lies in one conversation, ``across``
-otherwise. Every doubt reads as ``across``, the scope whose telling keeps its words whole on every window.
+otherwise. Every doubt reads as ``across``, the scope whose telling never stands by its address alone.
 On a window too tight for the whole view (``memory_forms.list_elements``) a telling within one conversation takes
 the forms a page and a part take, by the same rungs and at the same stages: whole, then its lead, then its
-address, then the count; a telling across conversations has no shorter form, as a selected account has none,
-once it is the mind's own choice as that account is: one the mind wrote or accepted (``kept_whole``). A helper's
-telling still in draft steps down as a page does whatever its scope, so an undecided draft never holds a window
-that my own pages and my human's words must then yield. No rung, threshold or count is the telling's own.
+address, then the count. A telling across conversations that the mind wrote or accepted takes the first of those
+steps and no other, as a selected account does (``keeps_lead``): whole while it fits, then its first sentence with
+my human's quotes, its later changes and its address (owner, 22.12.2026), a helper that drafted it and a bad ending
+of that work named beside them (``ending_lines``). A helper's telling still in draft takes a page's every form
+whatever its scope. No rung, threshold or count is the telling's own.
 
 Only facts of the records. Nothing here reads a file, and nothing here imports ``memory_view``.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set
 
-from ouroboros.memory_view_account import _source_lines, source_entries
+from ouroboros.memory_view_account import change_lines, source_entries
 from ouroboros.memory_view_parts import mapping
 
 # The story's line about tellings: it follows the story's opening lines from the first telling on, and a story
@@ -68,11 +70,11 @@ def scope_of(record: Mapping[str, Any]) -> str:
     return "conversation" if alone else "across"
 
 
-def kept_whole(entry: Mapping[str, Any]) -> bool:
-    """Whether a story entry has no shorter form on any window: a telling across conversations that the mind
-    wrote or accepted. Its scope and its label stay the facts they are while it is a helper's undecided draft;
-    only its forms are a page's until I decide."""
-    return entry.get("scope") == "across" and entry.get("status") != "draft"
+def keeps_lead(entry: Mapping[str, Any]) -> bool:
+    """Whether a story entry goes no lower than its first sentence on any window, never to an address alone nor to a
+    count: a selected account, and a telling across conversations that the mind wrote or accepted. Its scope and its
+    label stay the facts they are while it is a helper's undecided draft; only its forms are a page's until I decide."""
+    return entry.get("kind") == "account" or entry.get("scope") == "across" and entry.get("status") != "draft"
 
 
 def facts(record: Mapping[str, Any], label: Callable[..., str], fixes: Mapping[str, List[Dict[str, Any]]],
@@ -179,8 +181,8 @@ def told_heading(told: Iterable[Mapping[str, Any]]) -> str:
 
 def counted(entries: Iterable[Mapping[str, Any]]) -> str:
     """What a count of story records standing by address counts: pages and parts, and tellings where one is among
-    them (one within a single conversation, or still a helper's draft: it steps down as a page does; mine or one I
-    accepted across conversations never does)."""
+    them (one within a single conversation, or still a helper's draft; mine or one I accepted across conversations
+    keeps its first sentence, ``keeps_lead``)."""
     return "pages, parts and tellings" if any(entry.get("kind") == "telling" for entry in entries) else "pages and parts"
 
 
@@ -188,12 +190,12 @@ def _n(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
 
 
-def change_lines(entry: Mapping[str, Any]) -> List[str]:
-    """What changed below a telling since it froze the records it holds, beside its words as beside an account's:
-    my later correction or rejection of one, a draft since accepted, changes inside what that record holds in
-    turn (``memory_view_account._source_lines``). The telling's own text is never rewritten. [] for any other entry
-    and for a telling nothing changed under."""
-    return _source_lines(entry, "telling") if entry.get("kind") == "telling" else []
+def ending_lines(entry: Mapping[str, Any]) -> List[str]:
+    """What stands beside the first sentence of a record that goes no lower (``keeps_lead``) of how its writer's work ended:
+    the linked terminal rows (``memory_sealing._terminal_line``: ``host summary (failed, final=true)``) that name anything
+    but a completed work, or no ending this reads. A sentence that reads well must not stand without them."""
+    return [line for line in entry.get("terminal_links") or () if keeps_lead(entry) and set(re.findall(
+        r"(?:host summary|task final report) \(([^,)]*)", line) or ["not read"]) - {"completed", "status not recorded"}]
 
 
 def lines(entry: Mapping[str, Any]) -> List[str]:

@@ -448,6 +448,7 @@ def test_verified_service_binding_is_a_live_regular_record(tmp_path):
     server."""
     from ouroboros import server_process
     from ouroboros.cli import ConnectionCLIError
+    from ouroboros.process_custody import process_fingerprint
 
     path = tmp_path / "state" / "server_port.bindings.json"
     with pytest.raises(ConnectionCLIError):
@@ -458,10 +459,11 @@ def test_verified_service_binding_is_a_live_regular_record(tmp_path):
         server_process.read_verified_service_binding(tmp_path, "host_service")
     ended = int(subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True,
                                text=True, check=True, timeout=60).stdout)
-    # The process identity the platform records: Windows names its creation time, POSIX its start time (QUAL-18).
-    started = "creation_time" if main["fingerprint"].get("source") == "windows_creation_time" else "start_time"
+    # The process identity the platform records: Windows names its creation time, POSIX its birth (QUAL-18).
+    another = ({"creation_time": "another-start"} if main["fingerprint"].get("source") == "windows_creation_time"
+               else process_fingerprint(os.getppid()))
     for record in ({"main": {**main, "pid": ended}},
-                   {"main": {**main, "fingerprint": {**main["fingerprint"], started: "another-start"}}}):
+                   {"main": {**main, "fingerprint": {**main["fingerprint"], **another}}}):
         path.write_text(json.dumps(record), encoding="utf-8")
         with pytest.raises(ConnectionCLIError):
             server_process.read_verified_service_binding(tmp_path)

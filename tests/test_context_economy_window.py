@@ -15,7 +15,6 @@ import copy
 import dataclasses
 import json
 import math
-import queue
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +24,7 @@ from ouroboros.capability_evidence import utc_now_iso
 from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR
 from ouroboros.memory_inventory import VIEW_TRACE_KEY
 from ouroboros.tools.tool_result import ToolResult
+from tests._native_model_testing import run_simulated_model_loop as _run
 from tests._tool_result_delivery_shared import measured_fit
 from tests._usage_store_testing import attempt_rows_in_start_order
 from tests.test_llm_claudexor import MODEL, ROUTE, result
@@ -436,9 +436,10 @@ def test_a_rebind_keeps_a_view_exactly_when_the_rounds_carried_input_fits_it(tmp
     send's preparation put ``prepared`` estimator tokens between its bytes (B = U) and its transcript's P, as a
     caption longer than the image proxy (+30,000) or a withheld image or shorter caption (-5,000) would. The rebind
     sized the view at P' * U / B: it kept a Low view the round's own U + (P' - P) * U / B overfilled by 15,006, or
-    lowered Low to Nano where that estimate fits. A view is kept exactly when the round's measurement of it fits, and
-    what is sent fits; an added caption stays tokens at U / B, never a density. Another account's anchor, an
-    estimator window (raw, as the round) and an unknown window change nothing."""
+    lowered Low to Nano where that estimate fits. A view is kept exactly when the round's measurement of it fits; an
+    added caption stays tokens at U / B, never a density. This window holds a Low start, so a view over it narrows its
+    memory and stays Low: what is left over the line is the transcript's, for the round's own passes. Another account's
+    anchor, an estimator window (raw, as the round) and an unknown window change nothing."""
     from ouroboros import capability_evidence as ce, loop
     from ouroboros.context_anchor import record_input_anchor
 
@@ -467,7 +468,8 @@ def test_a_rebind_keeps_a_view_exactly_when_the_rounds_carried_input_fits_it(tmp
 
     kept, sent = round_fit(shown, "low"), round_fit(messages, mode)
     assert kept.predicted_capacity_miss is (route == "same" and prepared > slack)
-    assert event["view_kept"] is not kept.predicted_capacity_miss and not sent.predicted_capacity_miss
+    assert event["view_kept"] is not kept.predicted_capacity_miss and mode == "low"
+    assert (sent.measurement.estimated_input_tokens < kept.measurement.estimated_input_tokens) is kept.predicted_capacity_miss
     assert (sent.measurement.capacity_total_tokens is None) is (route == "unknown")
     if route == "same":
         # Preparation changes the input by a signed offset, not the learned tokenizer density.
@@ -542,12 +544,14 @@ def test_a_route_handover_fits_the_view_in_the_effort_its_next_send_carries(tmp_
     assert bool((getattr(ctx, ORIGINS_ATTR, None) or [])[seams:]) is rebinds  # only a rebind names a view seam
 
 
-@pytest.mark.parametrize("holds_reply,after", [(False, "low"), (True, "nano")], ids=["unproved-total", "total-holds-reply"])
-def test_a_held_low_view_steps_down_to_nano_only_where_nano_makes_room(tmp_path, monkeypatch, holds_reply, after):
-    """A Low view the work holds meets a window that cannot hold its transcript even with the shortest memory. On a
-    total that holds the reply, Nano's smaller reply reserve is real room and the view steps down. On a total nothing
-    has proved, Low and Nano are admitted to the same input: stepping down would cost the mode (and its reply
-    allowance) for no room, so the view stays Low and the round's own passes take bodies (review round 2)."""
+@pytest.mark.parametrize("holds_reply,after", [(False, "low"), (True, "low"), (None, "nano")],
+                         ids=["unproved-total", "total-holds-reply", "no-low-start"])
+def test_a_held_low_view_steps_down_to_nano_only_where_the_window_holds_no_low_start(tmp_path, monkeypatch, holds_reply, after):
+    """A Low view the work holds meets a window that cannot hold its transcript even with the shortest memory. That window
+    holds a Low start of this work, so what overfills it is the work's length: the view stays Low and the round's own
+    passes take bodies, on a total that holds the reply too, where Nano's smaller reserve would be room (owner,
+    23.12.2026), and on one nothing has proved, where it would not even be that (review round 2). Only a window that holds
+    no Low start steps the view down, as before."""
 
     _core, plan = _built(tmp_path / "w", monkeypatch)
     low = plan(1_000_000, preferred="low", tool_schemas=[])
@@ -555,9 +559,9 @@ def test_a_held_low_view_steps_down_to_nano_only_where_nano_makes_room(tmp_path,
     raw = low.reproject_for_route(window_tokens=1_000_000, known_window=True, ratio=1.0, output_reserve=65_536, tool_schemas=[],
                                   start_mode="low", current_messages=messages).projection("low").estimated_tokens
     # The line each reading admits is 10,000 under the shown bytes: more than this view's memory can give.
-    window = raw + (65_536 if holds_reply else 8_192) - 10_000
-    _rebound, mode, event = _rebind(monkeypatch, tmp_path / "n", low, messages, window=window, holds_reply=holds_reply)
-    assert mode == after and event["view_kept"] is False
+    window = 80_000 if holds_reply is None else raw + (65_536 if holds_reply else 8_192) - 10_000
+    rebound, mode, event = _rebind(monkeypatch, tmp_path / "n", low, messages, window=window, holds_reply=holds_reply is not False)
+    assert mode == after and event["view_kept"] is False and rebound.low_start is (after == "low")
 
 
 def test_only_a_main_reading_keeps_low_where_nano_admits_no_more(tmp_path, monkeypatch):
@@ -577,13 +581,14 @@ def test_only_a_main_reading_keeps_low_where_nano_admits_no_more(tmp_path, monke
 
 
 @pytest.mark.parametrize("owner,ran,mode", [
-    ("low", None, "low"), ("max", "nano", "nano"), ("max", "unknown", "max")],
+    ("low", None, "low"), ("max", "nano", "low"), ("max", "unknown", "max")],
     ids=["owner-low", "max-task-local-nano", "unknown-mode"])
 def test_a_cold_restore_sends_the_new_capture_at_its_own_level_not_refolded_to_the_restored_tail(tmp_path, monkeypatch,
                                                                                                   owner, ran, mode):
     """The production owner-wait cold restore (the saved route restored onto the task, then its rebind). The new
-    capture is sent in the mode the task ran in, never above the owner's current one: a task-local Low or Nano under
-    the owner's Max is not raised back to Max; a saved value that names no mode leaves the owner's."""
+    capture is sent in the mode the task ran in, never above the owner's current one: a task-local Low under the owner's
+    Max is not raised back to Max; a saved value that names no mode leaves the owner's. A window's Nano saved before the
+    restart (an update's too) goes on in Low where this route holds a Low start: that view is drawn here, not relabelled."""
     import ouroboros.context
     import ouroboros.loop
     from ouroboros import context_fit
@@ -608,10 +613,14 @@ def test_a_cold_restore_sends_the_new_capture_at_its_own_level_not_refolded_to_t
     *_route, active, _round, rebound = resume_native_loop(registry, state, messages, {}, {}, set())
     assert active == mode == registry._ctx.active_context_mode == rebound.initial_mode
     assert messages[1:len(restored)] == restored[1:]  # the restored tail, then the restart notice
-    assert messages[0] == fresh.projection(mode).system_message()  # the new capture, never the old bytes
     # One resident Body Map in every mode (no mode has books of its own to give back): the new capture's Map rides.
     assert any(fresh.core.body_map[:200] in block["text"] for block in messages[0]["content"])
-    assert rebound.projection(mode).memory_facts == fresh.projection(mode).memory_facts
+    if ran == "nano":
+        assert rebound.projection("low").memory_facts["floor"]["mode"] == "low" and "Nano" not in json.dumps(messages[0])
+        assert messages[0] == rebound.projection("low").system_message()
+    else:
+        assert messages[0] == fresh.projection(mode).system_message()  # the new capture, never the old bytes
+        assert rebound.projection(mode).memory_facts == fresh.projection(mode).memory_facts
 
 
 def test_a_cold_restore_keeps_the_tasks_own_start_not_the_restore_fit(tmp_path, monkeypatch):
@@ -751,14 +760,6 @@ def _unobserved_upstream(monkeypatch):
 
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_a: False)
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: {})
-
-
-def _run(ctx, tools, events, plan):
-    from ouroboros import loop
-
-    ctx.context_fit_plan = tools._ctx.context_fit_plan = plan
-    return loop.run_llm_loop(ctx.messages, tools, ctx.llm, ctx.drive_logs, lambda *_a, **_kw: None, queue.Queue(),
-                             task_id="task-one", drive_root=ctx.drive_root, event_queue=events, initial_effort="high")
 
 
 def _drained(events):
@@ -1023,8 +1024,8 @@ def test_an_owner_max_task_in_task_local_low_rebinds_a_fallback_and_its_return_f
     overflow lowered it). The primary's outcome is unknown, its upstream unobserved; its fallback answers on another
     account and calls switch_model back; the primary answers. Both rebinds start from the mode the task shows. On a
     window that holds Low every request repeats the previous one byte for byte and Max's whole Map never returns;
-    on one that cannot hold Low even with my shortest memory, Nano narrows the shown Low view, and the
-    primary's roomier window keeps Nano: a route never raises the mode."""
+    on one that cannot hold Low even with my shortest memory, Nano narrows the shown Low view, and the primary's
+    roomier window, which holds a Low start, takes the work back into Low by itself, never into Max."""
     from ouroboros.memory_view import snapshot_json
     from ouroboros.send_clock import CLOCK_NOTE_PREFIX
     from ouroboros.tool_policy import initial_tool_schemas
@@ -1053,28 +1054,33 @@ def test_an_owner_max_task_in_task_local_low_rebinds_a_fallback_and_its_return_f
                                {"role": "assistant", "content": "Returning.", "tool_calls": [back]}),
                        _answer(ROUTE, {"role": "assistant", "content": "Primary answered after return."})]
     gateway.dispatch = ["unknown", "response_received", "response_received"]
+    from ouroboros import loop
+
+    plans, rebind = [], loop._rebind_context_fit_plan
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **kw: plans.append(rebind(*a, **kw)) or plans[-1])
     text, _usage, _trace = _run(ctx, tools, events, built)
 
     payloads = [payload["messages"] for payload, _key in gateway.uploads]
     assert text == "Primary answered after return." and len(payloads) == 3
     rebound = [row for row in _drained(events) if row.get("checkpoint_kind") == "context_fit_route_rebound"]
-    mode = {"roomy": "low", "tight": "nano"}[fallback]
+    away = {"roomy": "low", "tight": "nano"}[fallback]
     assert [(row["preferred_mode"], row["effective_mode"], row["books"], row["view_kept"]) for row in rebound] == [
-        ("max", mode, "body_map", fallback == "roomy"), ("max", mode, "body_map", True)]  # a Low for the window is Low (21.11)
-    assert tools._ctx.active_context_mode == mode and tools._ctx.context_fit_plan.preferred_mode == "max"
-    assert tools._ctx.messages[0] == tools._ctx.context_fit_plan.projection(mode).system_message()
-    assert ("cannot hold Max with even the shortest view of my memory; this task runs in Nano."  # kept by the return
-            in json.dumps(tools._ctx.messages[0], ensure_ascii=False)) is (fallback == "tight")
-    for earlier, later in zip(payloads[1 if fallback == "tight" else 0:], payloads[2 if fallback == "tight" else 1:]):
+        ("max", away, "body_map", fallback == "roomy"), ("max", "low", "body_map", fallback == "roomy")]  # a Low for the window is Low (21.11)
+    assert tools._ctx.active_context_mode == "low" and tools._ctx.context_fit_plan.preferred_mode == "max"
+    assert tools._ctx.messages[0] == tools._ctx.context_fit_plan.projection("low").system_message()
+    assert ["cannot hold Max with even the shortest view of my memory; this task runs in Nano." in json.dumps(payload, ensure_ascii=False)
+            for payload in payloads] == [False, fallback == "tight", False]
+    notices = [next(i for i, row in enumerate(payload) if str(row["content"]).startswith("[SYSTEM NOTICE]")) for payload in payloads]
+    for (earlier, at), (later, then) in zip(zip(payloads, notices), zip(payloads[1:], notices[1:])):
         assert earlier[-1]["content"].startswith(CLOCK_NOTE_PREFIX)
-        assert later[:len(earlier) - 1] == earlier[:-1]  # resent, then appended
-    if fallback == "tight":  # only the shown view changed (system items, notice); it narrows the Low one
-        notice = next(i for i, row in enumerate(payloads[0]) if str(row["content"]).startswith("[SYSTEM NOTICE]"))
-        assert payloads[1][notice + 1:len(payloads[0]) - 1] == payloads[0][notice + 1:-1]
-        assert payloads[1][:notice + 1] != payloads[0][:notice + 1]
+        kept = [row for row in earlier[at + 1:-1] if not str(row["content"]).startswith("[CONTEXT_FACTS]")]
+        assert [row for row in later[then + 1:] if row in kept] == kept  # the work's own rows resent as they were, under either view
+        assert later[:len(earlier) - 1] == earlier[:-1] or fallback == "tight"  # with the same view the whole request is
+        assert (later[:then + 1] == earlier[:at + 1]) is (fallback == "roomy")  # only the shown view (system items, notice) changed
+    if fallback == "tight":  # the fallback's Nano narrows the Low it was shown
+        [nano] = [plan for plan, mode in plans if mode == "nano"]
         addressed = _addressed(built, "low")
-        assert addressed <= _addressed(tools._ctx.context_fit_plan, "nano")
-        assert not _unfolded(built, addressed, tools._ctx.messages[0])
+        assert addressed <= _addressed(nano, "nano") and not _unfolded(built, addressed, nano.projection("nano").system_message())
 
 
 # --- the floor's memory step still narrows when the estimate fits -----------------------------------
@@ -1703,10 +1709,12 @@ def test_an_unasked_output_past_the_window_goes_out_at_once_and_max_keeps_its_vi
     assert [row for row in before if row["role"] == "system"] == [row for row in after if row["role"] == "system"]
 
 
+@pytest.mark.parametrize("twice", [False, True], ids=["its-nano-answers", "its-nano-is-refused-too"])
 def test_a_chosen_read_on_an_unknown_window_stays_whole_after_an_unmeasured_engine_refusal(
-        main_call, monkeypatch, tmp_path):
-    """Claudexor's private engine message is no provider-authored numeric limit. With no usable-input
-    fact the chosen body stays whole, including on the configured fallback's larger known window."""
+        main_call, monkeypatch, tmp_path, twice):
+    """Claudexor's private engine message is no provider-authored numeric limit. With no usable-input fact neither it
+    nor an estimate cuts a chosen body nobody has seen: the same model is asked in Nano, the body whole there. Only a
+    refusal of that request too sends the body to its address, still on this model, and no other one is asked."""
     import functools
 
     from ouroboros.context_budget import OWNER_LOW_TARGET_TOKENS
@@ -1730,13 +1738,14 @@ def test_a_chosen_read_on_an_unknown_window_stays_whole_after_an_unmeasured_engi
         {"path": "giant.txt", "start_line": 1, "max_lines": 30_000})}}
     gateway.results = [
         _answer(ROUTE, {"role": "assistant", "content": "Reading it.", "tool_calls": [read]}),
-        result(outcome="failed", problem={"code": "context_length_exceeded", "message": "This model's maximum context "
-               "length is 272000 tokens. However, your messages resulted in 352113 tokens."}),
+        *[result(outcome="failed", problem={"code": "context_length_exceeded", "message": "This model's maximum context "
+                 "length is 272000 tokens. However, your messages resulted in 352113 tokens."}) for _ in range(1 + twice)],
         _answer(ROUTE, {"role": "assistant", "content": "LAST LINE: keep the old API alive"})]
-    gateway.dispatch = ["response_received"] * 3
+    gateway.dispatch = ["response_received"] * (3 + twice)
     text, _usage, trace = _run(ctx, tools, events, built)
 
-    first, refused, retry = (payload["messages"] for payload, _key in gateway.uploads)
+    sends = [payload["messages"] for payload, _key in gateway.uploads]
+    refused, nano = sends[1:3]
     delivery = trace["tool_result_delivery"][0]
     shown = next(row["content"] for row in refused if row.get("tool_call_id") == "giant-read")
     # The chosen page went out whole although the target's room could not hold it, and the unknown was named.
@@ -1750,14 +1759,17 @@ def test_a_chosen_read_on_an_unknown_window_stays_whole_after_an_unmeasured_engi
     facts_rows = [row["content"] for row in refused if str(row["content"]).startswith("[CONTEXT_FACTS]")]
     assert any("window unknown" in row for row in facts_rows)
     assert "free unknown" in facts_rows[-1] and "over target" in facts_rows[-1]
-    # No fact justified cutting the chosen body; the configured fallback holds it whole.
-    assert text == "LAST LINE: keep the old API alive" and len(gateway.creates) == 3
-    assert [payload["account"]["profileId"] for payload, _key in gateway.uploads] == ["account-a", "account-a", "account-b"]
-    assert next(row["content"] for row in retry if row.get("tool_call_id") == "giant-read") == shown
+    # No fact justified cutting the chosen body: it is whole in the model's own Nano too, and only a refusal there moves it.
+    assert text == "LAST LINE: keep the old API alive" and len(gateway.creates) == 3 + twice
+    assert [payload["account"]["profileId"] for payload, _key in gateway.uploads] == ["account-a"] * (3 + twice)
+    assert any("| mode nano |" in str(row["content"]) for row in nano)
+    assert next(row["content"] for row in nano if row.get("tool_call_id") == "giant-read") == shown
     # The owner's operative words are the same bytes in every send.
-    task = [[row for row in sent if task_text in json.dumps(row, ensure_ascii=False)] for sent in (first, refused, retry)]
-    assert task[0] == task[1] == task[2] and len(task[0]) == 1
-    assert "Late source-only rescue" not in json.dumps(retry)
+    task = [[row for row in sent if task_text in json.dumps(row, ensure_ascii=False)] for sent in sends]
+    assert all(rows == task[0] for rows in task) and len(task[0]) == 1
+    # The body is in every request until then, and in the last one its exact address instead.
+    assert [rows[0].split("\t", 1)[1] in json.dumps(sent, ensure_ascii=False) for sent in sends] == [False, True, True] + [False] * twice
+    assert [json.dumps(sent).count("Late source-only rescue") for sent in sends] == [0, 0, 0] + [1] * twice
     assert len(runs) == 1 and [call["tool"] for call in trace["tool_calls"]] == ["read_file"]
 
 

@@ -59,6 +59,7 @@ from devtools.benchmarks.common.run_roots import assert_outside_repo, live_repo_
 from devtools.benchmarks.common.secrets import load_secret_env, redacted_env_summary
 from devtools.benchmarks.common.model_slots import (
     configured_subagents_snapshot,
+    declared_review_delivery,
     single_model_subagents_setting,
 )
 from ouroboros.context_mode_compat import normalize_context_mode_compat
@@ -115,7 +116,7 @@ def _litellm_model(model: str) -> str:
 
 
 def render_run_settings(base_path: pathlib.Path, run_dir: pathlib.Path, *, solve_model: str,
-                        evolution: bool, total_budget: float | None) -> dict:
+                        evolution: bool, total_budget: float | None, template: dict | None = None) -> dict:
     """Render the per-run settings template into ``<run>/_run_settings.json``.
 
     The on-disk copy blanks every secret-shaped value and the added keys' rows, whose
@@ -124,7 +125,8 @@ def render_run_settings(base_path: pathlib.Path, run_dir: pathlib.Path, *, solve
     run's DECLARED Ouroboros configuration; see the manifest ``fidelity`` block for
     which keys the pinned external adapter actually enforces.
     """
-    settings = json.loads(pathlib.Path(base_path).expanduser().read_text(encoding="utf-8"))
+    settings = (dict(template) if template is not None
+                else json.loads(pathlib.Path(base_path).expanduser().read_text(encoding="utf-8")))
     if ("OUROBOROS_CONTEXT_MODE" in settings
             and "OUROBOROS_CONTEXT_MODE_AUTO_LOW" not in settings):
         # A benchmark template mode is an explicit operator declaration.
@@ -136,10 +138,10 @@ def render_run_settings(base_path: pathlib.Path, run_dir: pathlib.Path, *, solve
     bare = _bare_model(solve_model)
     for key in _PINNED_MODEL_KEYS:
         settings[key] = bare
-    settings["OUROBOROS_SUBAGENTS"] = single_model_subagents_setting(bare)
-    # Reviewer roster: honor an explicit template declaration (e.g. a single
-    # low-effort reviewer for a campaign); default to the triple-slot parity
-    # roster only when the template does not declare one.
+    settings["OUROBOROS_SUBAGENTS"] = single_model_subagents_setting(
+        bare, review_delivery=declared_review_delivery(settings.get("OUROBOROS_SUBAGENTS")))
+    # Carry the legacy reviewer list for the external adapter; the structured
+    # roster above is the current runtime's authority and has one Auto seat.
     if not str(settings.get("OUROBOROS_REVIEW_MODELS") or "").strip():
         settings["OUROBOROS_REVIEW_MODELS"] = ",".join([bare] * 3)
     else:
@@ -375,7 +377,10 @@ def _fidelity_report(settings: dict, args: argparse.Namespace,
             "model_slots": _bare_model(args.model) + " (adapter pins every active slot in-container)",
             "OUROBOROS_MAX_WORKERS": int(settings.get("OUROBOROS_MAX_WORKERS") or 1),
             "OUROBOROS_POST_TASK_EVOLUTION": settings.get("OUROBOROS_POST_TASK_EVOLUTION"),
-            "OUROBOROS_EFFORT_TASK": args.effort + " (env; adapter applies uniformly to all effort knobs)",
+            "OUROBOROS_EFFORT_TASK": (
+                f"{args.effort} (task effort via env; when the generated Auto reviewer is used, "
+                "it defaults to the runtime's effort ceiling)"
+            ),
             "OUROBOROS_OR_PROVIDER": args.or_provider,
             "TOTAL_BUDGET": settings.get("TOTAL_BUDGET"),
             # Same test as the three knobs above: the pinned adapter hard-sets `advanced`, but
@@ -713,7 +718,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--evolution", action="store_true",
                         help="enable post-task self-evolution (OFF by default; a separately-disclosed condition)")
     parser.add_argument("--cadence", default="every_n:1", help="post-task evolution cadence (with --evolution)")
-    parser.add_argument("--effort", default="", help="uniform reasoning effort (default: settings OUROBOROS_EFFORT_TASK)")
+    parser.add_argument("--effort", default="", help=(
+        "task reasoning effort (default: settings OUROBOROS_EFFORT_TASK or low); "
+        "the Auto reviewer defaults to the runtime's effort ceiling"))
     parser.add_argument("--or-provider", default="", help="OpenRouter provider routing (default: settings OUROBOROS_OR_PROVIDER)")
     parser.add_argument("--task-timeout-sec", type=int, default=900)
     parser.add_argument("--total-budget", type=float, default=None,
@@ -826,12 +833,19 @@ def main(argv: list[str] | None = None) -> int:
 
     # --- POST-ADMISSION: preflight, settings rendering, the external runner ---------------
     with finalize_run_manifest(manifest_path, manifest) as final:
+        settings_template = json.loads(pathlib.Path(args.settings).expanduser().read_text(encoding="utf-8"))
+        try:
+            declared_review_delivery(settings_template.get("OUROBOROS_SUBAGENTS"))
+        except ValueError:
+            final.update({"outcome": "refused", "exit_code": 1,
+                          "refusal": {"stage": "settings_template", "reason": "invalid_subagents", "exit_code": 1}})
+            print("[clb] invalid OUROBOROS_SUBAGENTS in the settings template", file=sys.stderr)
+            return 1
         # The launcher's own provenance is a GIT SUBPROCESS probe. Evaluated in the admission
         # call's argument list it would have run before the seam was even entered (Python
         # evaluates arguments first) — the same shape phase P1 was blocked on. It is attached
         # to the RETAINED manifest here instead, which `finalize_run_manifest` writes.
         manifest["extra"]["launcher_provenance"] = repo_provenance(REPO)
-        settings_template = json.loads(pathlib.Path(args.settings).expanduser().read_text(encoding="utf-8"))
         args.model = args.model or str(settings_template.get("OUROBOROS_MODEL") or "")
         args.effort = args.effort or str(settings_template.get("OUROBOROS_EFFORT_TASK") or "low")
         args.or_provider = args.or_provider or str(settings_template.get("OUROBOROS_OR_PROVIDER") or "")
@@ -861,7 +875,8 @@ def main(argv: list[str] | None = None) -> int:
             check_clone(execution_clone)
 
         rendered = render_run_settings(pathlib.Path(args.settings), out, solve_model=args.model,
-                                       evolution=args.evolution, total_budget=args.total_budget)
+                                       evolution=args.evolution, total_budget=args.total_budget,
+                                       template=settings_template)
         # RE-SNAPSHOT the slots from the settings the engines are actually handed. Admission
         # declared this path, but the file did not exist yet at that moment, so `model_slots`
         # described only the launcher's environment — for the docker engine, which gets a fresh

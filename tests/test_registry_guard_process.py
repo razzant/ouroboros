@@ -3,15 +3,16 @@ from __future__ import annotations
 import inspect
 import os
 import pathlib
-import subprocess
 from types import SimpleNamespace
+
+import pytest
 
 import ouroboros.tools.registry as registry_module
 import ouroboros.tools.registry_guard_process as process_guard
 import ouroboros.tools.registry_guards as registry_guards
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.tools.tool_result import LegacyTextResultAdapter, ToolResult
-from tests._workspace_git import git_repository
+from tests._workspace_git import git, git_repository
 
 
 # Semantic mention detectors were removed; execution and observation owners remain.
@@ -316,26 +317,67 @@ def test_light_repo_snapshot_names_each_file_as_it_is_named_and_sees_an_untracke
             in shown), shown  # one line; a CR and an LF print apart
 
 
-def test_git_ref_snapshot_detects_a_ref_only_change(tmp_path):
-    repo = git_repository(tmp_path / "repo", unborn=True)
-    (repo / "tracked.txt").write_text("content\n", encoding="utf-8")
-    subprocess.run(["git", "add", "tracked.txt"], cwd=repo, check=True)
-    subprocess.run(
-        [
-            "git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-            "commit", "-qm", "fixture",
-        ],
-        cwd=repo,
-        check=True,
-    )
+def _shared_worktree(tmp_path) -> tuple[pathlib.Path, pathlib.Path]:
+    """A repository and a helper's own detached worktree of it: two HEADs over one set of branches and tags."""
+    repo = git_repository(tmp_path / "repo", identity=True)
+    worktree = tmp_path / "copy"
+    git(repo, "worktree", "add", "-q", "--detach", str(worktree))
+    return repo, worktree
 
-    before = process_guard._git_ref_snapshot(repo)
-    subprocess.run(["git", "tag", "fixture-tag"], cwd=repo, check=True)
-    after = process_guard._git_ref_snapshot(repo)
 
-    assert before is not None and after is not None
-    assert before["head"] == after["head"]
-    assert before["digest"] != after["digest"]
+def test_git_ref_snapshot_reads_only_this_worktrees_own_head(tmp_path):
+    repo, worktree = _shared_worktree(tmp_path)
+    before = process_guard._git_ref_snapshot(worktree)
+    git(repo, "tag", "fixture-tag")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "neighbour")
+    assert before is not None and process_guard._git_ref_snapshot(worktree) == before
+    git(worktree, "commit", "-q", "--allow-empty", "-m", "own")
+    after = process_guard._git_ref_snapshot(worktree)
+    assert after is not None and after["head"] == git(worktree, "rev-parse", "HEAD").decode().strip() != before["head"]
+    assert process_guard._git_ref_snapshot(tmp_path) is None  # no repository: nothing to compare
+
+
+@pytest.mark.parametrize("tool, answer, outcome", [
+    ("run_command", "exit_code=0\nSTDOUT:\n44 passed", ("ok", "OK")),
+    ("run_script", "⚠️ SHELL_EXIT_ERROR: command failed", ("error", "SHELL_EXIT_ERROR")),
+], ids=["succeeded", "failed"])
+def test_a_helpers_command_keeps_its_outcome_and_only_its_own_moved_head_is_noted(
+    tmp_path, monkeypatch, tool, answer, outcome,
+):
+    """The whole door of an isolated helper: a neighbour's commit during the command is not its business; its own moved
+    HEAD is told as a fact with both commits, after the answer, and neither one changes how the command ended."""
+    from ouroboros import safety
+    from ouroboros.contracts.task_constraint import TaskConstraint
+
+    repo, worktree = _shared_worktree(tmp_path)
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setattr(safety, "check_safety", lambda *_args, **_kwargs: (True, ""))
+    registry = ToolRegistry(repo_dir=repo, drive_root=data)
+    registry.set_context(ToolContext(
+        repo_dir=repo, drive_root=data, task_id="helper", workspace_root=str(worktree), workspace_mode="self_worktree",
+        task_constraint=TaskConstraint(mode="acting_subagent", surface="self_worktree", write_root=str(worktree)),
+    ))
+    args = {"cmd": ["echo", "ok"]} if tool == "run_command" else {"interpreter": "python", "script": "print(1)"}
+
+    def run_while(moving):
+        def handler(_ctx, _resolved_binding=None, **_kwargs):
+            git(moving, "commit", "-q", "--allow-empty", "-m", "during the command")
+            return answer
+        registry.override_handler(tool, handler)
+        return registry.execute_result(tool, args)
+
+    started = git(worktree, "rev-parse", "HEAD").decode().strip()
+    neighbour = run_while(repo)
+    assert neighbour.text == answer and (neighbour.status, neighbour.code) == outcome, neighbour
+    assert "workspace_git_refs_changed" not in neighbour.meta
+
+    own = run_while(worktree)
+    moved = git(worktree, "rev-parse", "HEAD").decode().strip()
+    assert (own.status, own.code) == outcome and own.meta["workspace_git_refs_changed"] is True, own
+    assert own.text.startswith(f"{answer}\n\n⚠️ WORKSPACE_GIT_REF_CHANGED: HEAD of this workspace moved from ")
+    assert f"from {started} to {moved} while {tool} ran" in own.text
 
 
 def test_process_post_checks_append_every_tripwire_note_after_the_payload(
@@ -344,8 +386,8 @@ def test_process_post_checks_append_every_tripwire_note_after_the_payload(
     """Every tripwire ANNOTATES and none rolls back (#447 В12/H1).
 
     Line 1 stays with the command payload, so the failure classifier still reads
-    the producer's own first line; the settings tripwire is a typed fact, not a
-    status change, because the host never proved the command caused the write."""
+    the producer's own first line; each tripwire is a typed fact, not a status
+    change, because the host never proved the command caused the write."""
     stub = _RegistryStub(tmp_path)
     events: list[str] = []
 
@@ -357,7 +399,7 @@ def test_process_post_checks_append_every_tripwire_note_after_the_payload(
     def ref_snapshot(repo_dir):
         assert repo_dir == tmp_path
         events.append("ref_snapshot")
-        return {"head": "same", "digest": "refs-after"}
+        return {"head": "head-after"}
 
     def settings_snapshot():
         events.append("settings_snapshot")
@@ -378,7 +420,7 @@ def test_process_post_checks_append_every_tripwire_note_after_the_payload(
             meta={"exit_code": 1},
         ),
         light_repo_before={"digest": "light-before", "paths": []},
-        workspace_refs_before={"head": "same", "digest": "refs-before"},
+        workspace_refs_before={"head": "head-before"},
         settings_before='{"owner":"before"}',
         tool_name="run_script",
     )
@@ -396,11 +438,11 @@ def test_process_post_checks_append_every_tripwire_note_after_the_payload(
         "Ouroboros repository after run_script. The execution result is preserved and no "
         "automatic rollback was attempted to avoid overwriting concurrent human edits. "
         "Affected/dirty paths: changed.py. Inspect these changes against the task contract.\n\n"
-        "⚠️ WORKSPACE_GIT_REF_CHANGED: run_command changed git HEAD or refs inside the "
-        "external workspace. External workspace runs must leave changes as files/patch "
-        "artifacts, not commits/tags/resets."
+        "⚠️ WORKSPACE_GIT_REF_CHANGED: HEAD of this workspace moved from head-before to head-after "
+        "while run_script ran. This isolated copy's result is collected as a patch against the commit "
+        "the copy started from, and any other HEAD at that moment makes the patch invalid."
     )
-    assert (result.status, result.code) == ("blocked", "WORKSPACE_GIT_REF_CHANGED")
+    assert (result.status, result.code) == ("ok", "SHELL_NO_MATCH")
     assert dict(result.meta) == {
         "exit_code": 1,
         "tripwire": "owner_settings_changed",

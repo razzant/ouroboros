@@ -274,6 +274,17 @@ def _dead_job_is_current(job: dict) -> bool:
     return True
 
 
+def _ending_left_the_dead_slot(job: dict) -> bool:
+    """Called under queue lock for a job that is not current. The worker died after it had sent its result or its
+    park, and that took the captured row while this job waited; it leaves a reaping slot, busy still, to the reaper (a
+    timeout lets it go: that slot is its own job's). The work is not judged again: what the dead process itself still
+    held is given back, and its slot replaced."""
+    w, task_id = job["worker"], job["task_id"]
+    return (str(_pool().DRIVE_ROOT) == job["drive_root"] and _pool().WORKERS.get(job["worker_id"]) is w
+            and isinstance(job["meta"], dict) and bool(task_id) and str(w.busy_task_id or "") == task_id
+            and task_id not in _pool().RUNNING and not w.proc.is_alive())
+
+
 def recover_confirmed_dead_worker(job: dict) -> None:
     """Recover exact saved terminal bytes before applying the old crash policy.
 
@@ -293,10 +304,11 @@ def recover_confirmed_dead_worker(job: dict) -> None:
     )
 
     with _queue_lock:
-        if not _dead_job_is_current(job):
+        ended = not _dead_job_is_current(job)
+        if ended and not _ending_left_the_dead_slot(job):
             return
         w = job["worker"]
-        task_id = job["task_id"] if w.busy_task_id else ""  # a released reservation was never a Presence carrier
+        task_id = job["task_id"] if ended or w.busy_task_id else ""  # a released reservation was never a Presence carrier
     task = job["task"]
     root = pathlib.Path(job["drive_root"])
     retry_prepared = "_prepared_scheduled_crash_retry" in job
@@ -307,14 +319,15 @@ def recover_confirmed_dead_worker(job: dict) -> None:
         settle_ended_turn(task_id)  # its Host waiter, already answered from the queue's custody, settles now
     from ouroboros.conversation_lease import owner_conversation_key
 
-    if not retry_prepared and task_id and isinstance(task, dict) and (task.get("_presence_turn") or owner_conversation_key(task)):
+    if not retry_prepared and not ended and task_id and isinstance(task, dict) and (
+            task.get("_presence_turn") or owner_conversation_key(task)):
         try:  # the dead carrier was a Presence author or an owner turn's reader: its intake fact dies with it
             from ouroboros.conversation_lease import close_author_intake
 
             close_author_intake(root, task_id)
         except Exception:
             log.debug("author intake of %s not closed after its carrier died", task_id, exc_info=True)
-    if task_id and task:
+    if task_id and task and not ended:
         if not retry_prepared:
             try:
                 from ouroboros.tools.services import archive_task_service_logs
@@ -330,11 +343,14 @@ def recover_confirmed_dead_worker(job: dict) -> None:
                  and str(current.get("status") or "") in _TRULY_TERMINAL_STATUSES
                  and terminal_task_files_ready(root, task, current))
         with _queue_lock:
-            if not _dead_job_is_current(job):
+            ended = not _dead_job_is_current(job)
+            if ended and not _ending_left_the_dead_slot(job):
                 return
-            if not retry_prepared:
+            if not ended and not retry_prepared:
                 _retire_dead_model_consumers(job)
-        if ready:
+        if ended:
+            pass  # its own ending settled it meanwhile
+        elif ready:
             _finish_self_finalized_task(
                 queue, _pool(), task, task_id, str(task.get("type") or ""),
                 str(current["status"]), current, terminal_task_metadata(task.get("metadata")),
@@ -352,6 +368,14 @@ def recover_confirmed_dead_worker(job: dict) -> None:
 
             with nullcontext() if conversation_row(job["meta"]) else defer_packed_parts():
                 _recover_crashed_task_without_terminal(job, queue, current=current)
+    if ended:
+        if task.get("_presence_turn"):  # its park answers the Host waiter and leaves the place to the carrier's own end;
+            from ouroboros.presence_carrier import settle_ended_turn  # a resumed turn waits until the slot lets it go
+
+            settle_ended_turn(task_id, answered=True)
+        with _queue_lock:
+            _retire_dead_model_consumers(job)
+            w.busy_task_id = None
     if not job.get("skip_respawn"):
         with _queue_lock:
             owned = (_pool().WORKERS.get(job["worker_id"]) is w
@@ -613,10 +637,11 @@ def crash_terminal(root: pathlib.Path, task: dict, task_id: str, attempt: int, *
         reason_code = "worker_crash_owner_wait"
         result_text = fixed_source(reason_code)
     else:
+        crashes = int(task.get("_worker_crashes") or 0) + 1
         log.warning("Task %s exceeded crash retry limit (%d/%d) — marking failed",
-                    task_id, attempt, _pool().QUEUE_MAX_RETRIES)
+                    task_id, crashes, _pool().QUEUE_MAX_RETRIES)
         reason_code, result_text = "worker_crash_retry_exhausted", (
-            f"❌ Task failed after {attempt} crash(es) (exit {exitcode}). "
+            f"❌ Task failed after {crashes} crash(es) (exit {exitcode}). "
             "Worker process died repeatedly — likely a platform-level issue. "
             "Please try again or use a different approach.")
     from ouroboros.task_carrier import admitted_opening
@@ -709,6 +734,33 @@ def _retry_tree_owns_stop(root: pathlib.Path, task_id: str, current: Optional[di
         return isinstance(exc.__cause__, StoreBusy)  # a broken or superseded pair never holds a crash
 
 
+_OUTBOX_RETRY_SEC = 30.0  # how long one dead work's custody asks again for a registry the system does not open
+
+
+def outbox_read(job: dict, root: pathlib.Path) -> Any:
+    """The one read of the delivery registry a dead work is judged by, as ``registered_answer`` takes it; ``job`` keeps
+    the time from look to look. A read refused just now decides nothing: the caller asks again. A registry that stays
+    shut keeps neither the slot nor its person waiting: after ``_OUTBOX_RETRY_SEC`` it counts as unreadable, as a
+    damaged one does at once."""
+    from ouroboros.terminal_outbox import _read_registry
+    from ouroboros.utils import JsonDamaged
+    from supervisor.task_reaper import TerminalFileRecoveryPending
+
+    try:
+        document = _read_registry(root)
+    except Exception as exc:
+        failure = exc
+        if (isinstance(exc, OSError) and not isinstance(exc, JsonDamaged)
+                and time.monotonic() < job.setdefault("_outbox_retry_until", time.monotonic() + _OUTBOX_RETRY_SEC)):
+            raise TerminalFileRecoveryPending("the delivery registry could not be read") from exc
+
+        def unreadable():
+            raise failure
+        return unreadable
+    job.pop("_outbox_retry_until", None)
+    return lambda: document
+
+
 def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Optional[dict] = None) -> None:
     """The previous crash outcome/retry policy, running on the existing reaper."""
     from supervisor.worker_owner_wait import has_owner_wait_checkpoint
@@ -723,6 +775,7 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     # bound and replay-unsafe states are terminal. ``worker_crash_signal`` stays readable for old rows.
     crash_signal = -exitcode if isinstance(exitcode, int) and exitcode < 0 else None
     attempt = int(task.get("_attempt") or 1)
+    crashes = int(task.get("_worker_crashes") or 0) + 1  # a return by a Restart or a Resume raises only the attempt
     # A `pausing` row without a checkpoint yet (death during the drain), or an
     # UNREADABLE pause record, fences the ordinary retry exactly like an
     # owner-wait checkpoint: completed work is never replayed (#1196).
@@ -740,10 +793,12 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
 
     # Label the already-selected answer; the retry and checkpoint rails keep their queue ordinal.
     physical_attempt = captured_task_attempt(task, meta.get("attempt"))
+    registry_root = pathlib.Path(task.get("budget_drive_root") or root)
+    registry = outbox_read(job, registry_root)
     try:
         adopted = adopt_registered_answer(
             root, task, task_id, attempt=attempt if physical_attempt is None else physical_attempt, cause="worker_crash",
-            registry_root=pathlib.Path(task.get("budget_drive_root") or root),
+            registry_root=registry_root, registry=registry,
         )
     except Exception as exc:
         raise TerminalFileRecoveryPending("registered-answer finalization could not be stored") from exc
@@ -781,7 +836,7 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
             return
 
     terminal_event = None
-    if attempt > _pool().QUEUE_MAX_RETRIES or replay_unsafe:
+    if crashes > _pool().QUEUE_MAX_RETRIES or replay_unsafe:
         closed = execution_close(task, meta, now=job.get("observed_dead_at"))
         terminal_event = ("failed", crash_terminal(root, task, task_id, attempt, budget_pausing=budget_pausing,
                                                    replay_unsafe=replay_unsafe, exitcode=exitcode,
@@ -808,7 +863,7 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
         prepared_retry = job.get("_prepared_scheduled_crash_retry")
         if prepared_retry is None:
             prior_task, task = task, dict(task)
-            task["_attempt"] = attempt + 1
+            task["_attempt"], task["_worker_crashes"] = attempt + 1, crashes
             # The existing same-ID retry continues the saved work, not the original prompt.
             from ouroboros.working_checkpoint import attach_recovery
             if working:

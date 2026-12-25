@@ -101,7 +101,7 @@ test('suspension cancels queued arrivals and their newest fallback while preserv
     p.pager.acceptRecent(newestPage());
     const pending = p.pager.read(), queued = p.pager.read();
     await Promise.resolve();
-    p.pager.suspend();
+    assert.equal(p.pager.suspend(), true, 'it says arrivals were cut');
     answer(arrivedRows(['chat:2'], 'after:2'));
     await Promise.all([pending, queued]);
     assert.deepEqual(p.arrivals, []);

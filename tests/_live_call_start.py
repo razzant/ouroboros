@@ -29,6 +29,7 @@ def adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, *, window=
     from ouroboros import capability_evidence as ce, config, context, live_conversation
     from ouroboros.call_peers import LiveCallHub
     from ouroboros.call_protocol import CallSpec
+    from ouroboros.contracts.realtime import RealtimeSetupError
     from ouroboros.realtime_setup import session_candidate
     from ouroboros.tool_policy import initial_tool_schemas
     from ouroboros.tools.registry import ToolRegistry
@@ -109,6 +110,9 @@ def adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, *, window=
         return providers[provider]["session"](*args, connect=connect, **kwargs)
     try:
         return session_candidate(host, factory, session_options(host), observation_fp=scope), attempts
+    except RealtimeSetupError as refused:
+        refused.measured = host.trace.get("fit_refusal", {}).get("fit", {}).get("measurement")  # what the call recorded of its size
+        raise
     finally:
         asyncio.run(host.finish())
         host.wire.close()

@@ -117,6 +117,20 @@ def test_minted_id_leaves_clean_ascii_names_and_the_hash_fallback_alone():
     assert sanitize_project_id("ML Conf 2 доклад Ouroboros") == "ml-conf-2--------ouroboros"
 
 
+@pytest.mark.parametrize("first, second, same", [
+    ("Garden Notes", " garden -- notes ", True),
+    ("Київ", "Київ", True),
+    ("Київ", "Львів", False),
+    ("x" * 80, "X" * 80, True),
+    ("x" * 64 + " one", "x" * 64 + " two", False),  # one id, two names
+    ("", "", False),
+])
+def test_same_project_name_reads_past_the_id(first, second, same):
+    from ouroboros.project_facts import same_project_name
+
+    assert same_project_name(first, second) is same_project_name(second, first) is same
+
+
 def test_sanitize_project_id_is_path_safe():
     assert "/" not in sanitize_project_id("a/b/../c")
     assert sanitize_project_id("..") == ""
@@ -173,11 +187,12 @@ def test_generic_tools_deny_project_store_live(tmp_path, monkeypatch):
     ctx = ToolContext(repo_dir=tmp_path / "repo", drive_root=cfg.DATA_DIR)
 
     # read/list/write deny the project store (incl. ./ and traversal forms)
-    assert "ACCESS_DENIED" in core._data_read(ctx, "projects/proj_x/knowledge/secret.md")
-    assert "ACCESS_DENIED" in core._data_read(ctx, "./projects/proj_x/knowledge/secret.md")
-    assert "ACCESS_DENIED" in core._data_read(ctx, "memory/../projects/proj_x/knowledge/secret.md")
-    assert "ACCESS_DENIED" in core._data_list(ctx, "projects")
-    assert "ACCESS_DENIED" in core._data_write(ctx, "projects/proj_x/k.md", "data")
+    assert "ACCESS_DENIED" in core._read_file(ctx, "projects/proj_x/knowledge/secret.md", root="runtime_data")
+    assert "ACCESS_DENIED" in core._read_file(ctx, "./projects/proj_x/knowledge/secret.md", root="runtime_data")
+    traversal = core._read_file(ctx, "memory/../projects/proj_x/knowledge/secret.md", root="runtime_data")
+    assert "PROJECTSECRET" not in traversal and "⚠️" in traversal, traversal
+    assert "ACCESS_DENIED" in core._list_files(ctx, "projects", root="runtime_data")
+    assert "ACCESS_DENIED" in core._write_file(ctx, path="projects/proj_x/k.md", content="data", root="runtime_data")
 
 
 @pytest.mark.parametrize("mode", ["light", "advanced", "pro"])
@@ -261,7 +276,7 @@ def test_project_store_refusal_hint_reaches_the_target_only_within_existing_auth
     (store / "workpad.md").write_text("WORKPADMARKER", encoding="utf-8")
     ctx = ToolContext(repo_dir=tmp_path / "repo", drive_root=cfg.DATA_DIR)
 
-    refusal = core._data_read(ctx, "projects/proj_x/workpad.md")
+    refusal = core._read_file(ctx, "projects/proj_x/workpad.md", root="runtime_data")
     assert "WORKPADMARKER" not in refusal
     assert "knowledge_read" not in refusal
     assert "workpad_read(project_id='proj_x') reads it" in refusal
@@ -315,7 +330,7 @@ def test_project_store_write_refusal_names_the_writer_and_its_current_project_li
     from ouroboros.tools.registry import ToolContext
 
     ctx = ToolContext(repo_dir=tmp_path / "repo", drive_root=cfg.DATA_DIR)
-    refusal = core._data_write(ctx, "projects/proj_x/workpad.md", "OVERWRITE")
+    refusal = core._write_file(ctx, path="projects/proj_x/workpad.md", content="OVERWRITE", root="runtime_data")
     assert "ACCESS_DENIED" in refusal and "knowledge_write" not in refusal
     assert "workpad_write(project_id='proj_x', mode=..., expected_revision=...) writes it" in refusal
     assert "it writes it only as a root task placed in no project (such as Main)" in refusal

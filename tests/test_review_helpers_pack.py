@@ -36,15 +36,6 @@ def _get_module(name):
     return importlib.import_module(name)
 
 
-def test_review_thoroughness_is_count_free_and_evidence_bound():
-    helpers = _get_module("ouroboros.tools.review_helpers")
-    block = helpers.REVIEW_THOROUGHNESS_BLOCK
-
-    assert "5 bugs" not in block
-    assert "zero, one, or many findings are all valid" in block
-    assert "Never invent a finding to increase the count" in block
-
-
 # ---------------------------------------------------------------------------
 # review_helpers tests
 # ---------------------------------------------------------------------------
@@ -386,7 +377,7 @@ class TestGitWiring:
         from ouroboros.review_ledger import CouplingOutcome
         pr_mod = _get_module("ouroboros.tools.parallel_review")
 
-        review_err = "⚠️ REVIEW_BLOCKED: Only 1 of 3 review models responded successfully"
+        review_err = "⚠️ REVIEW_BLOCKED: Only 1 of 3 review models gave a readable verdict"
         coupling = CouplingOutcome(
             verdict="FAIL", blocked=True, status="responded",
             critical_findings=[{"verdict": "FAIL", "item": "intent_alignment",
@@ -533,8 +524,7 @@ class TestTriadPromptCountercheck:
         assert "Anti pattern-lock guard" in tpl
         assert "exactly one FAIL" not in tpl
         helper = _get_module("ouroboros.tools.review_helpers")
-        guard = helper.anti_pattern_lock_guard("body")
-        assert guard == helper.anti_pattern_lock_guard("core")
+        guard = helper.REPO_ANTI_PATTERN_LOCK_GUARD
         # Normalize whitespace so prompt reflow doesn't break the contract.
         import re
         flat = re.sub(r"\s+", " ", f"{tpl}\n{guard}")
@@ -634,7 +624,7 @@ class TestTriadPackExclusions:
         assert excluded == {"VERSION", "uv.lock", "docs/ARCHITECTURE.md", "docs/DEVELOPMENT.md"}
         assert "pyproject.toml" not in excluded and "app.py" not in excluded
         assert note.startswith("⚠️ PACK EXCLUSION NOTE: full text withheld for 4 touched file(s)")
-        assert "VERSION_CARRIER_SPANS" in note and "version_carrier_desyncs" in note
+        assert "VERSION_CARRIER_SPANS" in note and "release_metadata_findings" in note
         assert "uv.lock" in note and "byte-identical" in note and "docs/DEVELOPMENT.md" in note
         # The pack renders the cut through the builder's own marker + omitted list.
         pack, omitted = mod.build_touched_file_pack(repo, paths, exclude_paths=excluded)

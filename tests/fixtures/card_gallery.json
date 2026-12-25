@@ -7937,14 +7937,14 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI4OTYsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyODk2LCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXRhc2stZmFpbGVkIjo4fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI5MDYsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyOTA2LCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXRhc2stZmFpbGVkIjo4fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
           "coverage": {
             "spans": {
               "chat": {
                 "chain": "dialog",
                 "from": 0,
                 "gaps": [],
-                "to": 2896
+                "to": 2906
               },
               "progress": {
                 "chain": "dialog",
@@ -7954,7 +7954,7 @@
               }
             },
             "upper": {
-              "chat": 2896,
+              "chat": 2906,
               "progress": 1006
             },
             "v": 1,
@@ -8059,7 +8059,7 @@
                 "schema_version": 1
               },
               "outcome_final": true,
-              "outcome_phase": "error",
+              "outcome_phase": "cancelled",
               "reason_code": "provider_unavailable",
               "reply_author_default": true,
               "reply_author_label": "Ouroboros",
@@ -8188,7 +8188,7 @@
                 "schema_version": 1
               },
               "outcome_final": true,
-              "outcome_phase": "error",
+              "outcome_phase": "cancelled",
               "reason_code": "provider_unavailable",
               "reply_author_default": true,
               "reply_author_label": "Ouroboros",
@@ -8253,7 +8253,7 @@
               "cost_with_children_partial": false,
               "historical_terminal": {
                 "convertible_to_project": false,
-                "phase": "error",
+                "phase": "cancelled",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
                 "status": "failed",
@@ -8317,7 +8317,7 @@
                 "schema_version": 1
               },
               "outcome_final": true,
-              "outcome_phase": "error",
+              "outcome_phase": "cancelled",
               "quiet_effective": false,
               "reason_code": "provider_unavailable",
               "reply_author_default": true,
@@ -8325,7 +8325,7 @@
               "reserved_usd": 0.0,
               "role": "system",
               "rounds": 2,
-              "row_address": "row:1@2026-11-20T12:00:30+00:00#b82ba4a560c0",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#b36aac0f1e65",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -8352,7 +8352,7 @@
             }
           ],
           "next_cursor": null,
-          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI4OTYsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI4OTYsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
+          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI5MDYsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI5MDYsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
             "latest_message": {

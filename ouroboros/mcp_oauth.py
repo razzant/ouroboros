@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
 import functools
 import ipaddress
 import logging
 import os
 import re
+import secrets
 import urllib.parse
 from typing import Any, Dict, Optional
 
@@ -38,7 +40,7 @@ from ouroboros import config, oauth_engine
 from ouroboros.net_transport import ExtraCaBundleError
 from ouroboros.oauth_engine import SIGN_IN_REQUIRED, SIGNED_IN
 from ouroboros.oauth_engine import parse_return  # noqa: F401 -- MCP's route, tool and tests read a paste here
-from ouroboros.utils import read_json_dict, utc_now_iso
+from ouroboros.utils import read_json_dict, read_json_strict, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -47,14 +49,26 @@ class MCPAuthRequired(oauth_engine.SignInRequired):
     """The server needs the owner's sign-in; the server ran nothing for this request."""
 
     code = "MCP_AUTH_REQUIRED"
+    observed_consent: tuple | None = None  # private state immediately after a refusal, while holding the grant lock
 
-    def __init__(self, server_id: str, reason: str, detail: str = "") -> None:
+    def __init__(self, server_id: str, reason: str, detail: str = "", *, redirect_uri: str = "") -> None:
         self.server_id = server_id
+        self.redirect_uri = redirect_uri
         super().__init__(reason, detail, message=(
             f"MCP_AUTH_REQUIRED: server {server_id!r} needs the owner's sign-in ({reason}"
             f"{': ' + detail if detail else ''}). Nothing ran there. The owner can press Sign in on its card in "
-            f"Extensions → MCP servers, or remote_mcp_sign_in(server={server_id!r}, action='begin') (enable_tools loads it) issues "
-            "a sign-in link to give them."))
+            f"Extensions → MCP servers (to give the owner that card as a button here: send_links with place "
+            f"mcp-server/{server_id}), or remote_mcp_sign_in(server={server_id!r}, action='begin') (enable_tools loads it) "
+            "issues a sign-in link to give them."))
+
+
+class StaleRequest(RuntimeError):
+    """The connection or sign-in changed while this request was in progress."""
+
+    code = "MCP_REFRESH_STALE"
+
+    def __init__(self) -> None:
+        super().__init__("The MCP connection or sign-in changed. Reload it before trying again.")
 
 
 NOT_SENT = "not_sent"  # the reason of a sign-in step stopped here before anything changed at the provider
@@ -107,43 +121,70 @@ def _upgrade(doc: Dict[str, Any]) -> Dict[str, Any]:
     return doc
 
 
-_DRAFT: "contextvars.ContextVar[bool]" = contextvars.ContextVar("mcp_oauth_draft", default=False)
+_TEST_TARGET = contextvars.ContextVar("mcp_test_target", default=None)
 
 
 @contextlib.contextmanager
-def drafting():
-    """A Settings Test of an unsaved draft: it uses (and refreshes) the grant of its own address, and never
-    writes over the file of another address, such as the saved server's grant beside an edited URL."""
-    token = _DRAFT.set(True)
+def testing(*, saved: bool):
+    """A draft uses its own address's grant. Only a saved Test can record a first challenge over a stale address."""
+    token = _TEST_TARGET.set("saved" if saved else "draft")
     try:
         yield
     finally:
-        _DRAFT.reset(token)
+        _TEST_TARGET.reset(token)
 
 
-def _grant(cfg: Any) -> oauth_engine.Grant:
-    """The server's file as the engine's grant: bound to the server's address (a file written for another
-    address of the same id is not its grant), refused with ``MCPAuthRequired``, and written unless a draft
-    would replace another address's grant (a saved address always writes: Save prunes). Its authorization
-    server is reached with the trust of the server itself (``mcp_headers.reads_trust``)."""
+def _saved_sign_in_address(cfg: Any, *, exact: bool = False) -> bool:
+    """Prove a replacement address (for Test, the probed row) without waiting for the Settings writer."""
+    from ouroboros.mcp_client import normalize_server_config, raw_server_id
+    from ouroboros.settings_integrity import read_settings_json_strict
+
+    raw = read_settings_json_strict(config.SETTINGS_PATH)
+    settings = config.settings_of_document(raw, present=raw is not None)
+    matches = [row for row in settings.get("MCP_SERVERS") or [] if raw_server_id(row) == cfg.id]
+    target = normalize_server_config(matches[0], settings=settings) if len(matches) == 1 else None
+    return target is not None and applies(target) and (
+        target == cfg if exact else (target.url, target.transport) == (cfg.url, cfg.transport))
+
+
+def _grant(cfg: Any, *, beginning: tuple | None = None, first_challenge: bool = False, refusal=None) -> oauth_engine.Grant:
+    """An address-bound file. Explicit begin or the first challenge at a saved replacement may displace
+    a record left by deferred pruning. Begin also binds the exact consent it observed before discovery."""
     from ouroboros.mcp_headers import reads_trust
 
     path = _path(cfg.id)
 
     def may_write(_doc: Dict[str, Any]) -> bool:
-        recorded = (read_json_dict(path) or {}).get("url") if _DRAFT.get() else None
-        return not recorded or recorded == cfg.url
+        doc = read_json_dict(path) or {}  # grant writers call this with the same lock as pruning
+        address = doc.get("url") or cfg.url
+        if beginning is not None:
+            if (address, _consent_key(doc)) != beginning and (doc or beginning[0] == cfg.url):
+                raise StaleRequest()  # the other address may have been pruned, but never replaced meanwhile
+            if beginning[0] != cfg.url and not _saved_sign_in_address(cfg):
+                raise StaleRequest()
+            return True
+        test = _TEST_TARGET.get()
+        if address != cfg.url and (test == "draft" or (test == "saved" and not first_challenge)):
+            return False
+        # A first saved Test challenge can outlive a Settings edit even when pruning removed the old file.
+        if address != cfg.url or (test == "saved" and first_challenge):
+            if not (first_challenge and _saved_sign_in_address(cfg, exact=test == "saved")):
+                raise StaleRequest()
+        return True
 
     return oauth_engine.Grant(path=path, lock=f"mcp/oauth/server-{cfg.id}.lock", binding={"url": cfg.url},
-                              refusal=functools.partial(MCPAuthRequired, cfg.id), may_write=may_write,
+                              refusal=refusal or functools.partial(MCPAuthRequired, cfg.id), may_write=may_write,
                               format_version=_FORMAT, upgrade=_upgrade, extra_ca=reads_trust(cfg))
 
 
-def _load(cfg: Any) -> Dict[str, Any]:
-    doc = oauth_engine.load(_grant(cfg))
+def _with_resource_scope(doc: Dict[str, Any]) -> Dict[str, Any]:
     if demand := oauth_engine.resource_scope_requirement(doc):
         doc["resource_required_scope"] = demand  # keep a legacy 403's explicit demand even if a later 401 replaces the challenge
     return doc
+
+
+def _load(cfg: Any) -> Dict[str, Any]:
+    return _with_resource_scope(oauth_engine.load(_grant(cfg)))
 
 
 def _save(cfg: Any, doc: Dict[str, Any]) -> None:
@@ -153,11 +194,6 @@ def _save(cfg: Any, doc: Dict[str, Any]) -> None:
 def _locked(cfg: Any):
     """One refresh or sign-in step at a time per server (``oauth_engine.locked``)."""
     return oauth_engine.locked(_grant(cfg))
-
-
-def _required(cfg: Any, doc: Dict[str, Any], reason: str, detail: str = "", **facts: Any) -> MCPAuthRequired:
-    """Record that sign-in is needed (with what the server said) and return the refusal to raise."""
-    return oauth_engine.required(_grant(cfg), doc, reason, detail, **facts)
 
 
 def status(cfg: Any) -> Optional[Dict[str, Any]]:
@@ -178,8 +214,10 @@ def status(cfg: Any) -> Optional[Dict[str, Any]]:
     elif doc.get("required_scope"):
         out.update(reason="insufficient_scope", required_scope=doc["required_scope"],
                    required_scope_since=doc.get("required_scope_since"))
-    if doc.get("pending"):
+    if pending := doc.get("pending"):
         out["pending"] = True
+        if pending.get("pending_id"):
+            out["pending_id"] = pending["pending_id"]
     return out
 
 
@@ -190,15 +228,20 @@ def secret_values(server_id: str) -> tuple:
 
 def prune(configs: list) -> None:
     """Configuration-event remover (beside ``mcp_catalog.prune_catalogs``): a removed server, or one whose
-    address changed, loses its sign-in file. Its lock file is never touched here: the holder removes it on
-    release, and a refresh still holding it must keep later steps waiting until its own write is done."""
+    address changed, loses its sign-in file unless its writer is busy. Never wait under the manager lock;
+    the previous address's file stays unusable for the replacement."""
+    from ouroboros import store
+
     directory = config.DATA_DIR / "state" / "mcp" / "oauth"
     wanted = {cfg.id: cfg.url for cfg in configs}
-    with contextlib.suppress(OSError):
-        for path in directory.glob("server-*.json"):
-            server_id = path.name[len("server-"):-len(".json")]
-            if wanted.get(server_id) != (read_json_dict(path) or {}).get("url"):
-                path.unlink(missing_ok=True)
+    for path in directory.glob("server-*.json"):
+        expected = wanted.get(path.stem[len("server-"):])
+        with contextlib.suppress(OSError, store.StoreBusy):  # not read: a configured server's sign-in is not "another's"
+            if expected and expected == (read_json_strict(path) or {}).get("url"):
+                continue
+            with store.name_lock(config.DATA_DIR, f"mcp/oauth/{path.stem}.lock", timeout_sec=0):
+                if not expected or expected != (read_json_strict(path) or {}).get("url"):
+                    path.unlink(missing_ok=True)
 
 
 async def current_token(cfg: Any, rejected: Optional[str] = None) -> str:
@@ -229,15 +272,54 @@ def _challenge_with_discovery(challenge: Dict[str, Any], doc: Dict[str, Any]) ->
     return {"resource_metadata": address, **challenge} if address and "resource_metadata" not in challenge else challenge
 
 
+_LISTING = contextvars.ContextVar("mcp_listing_consent", default=None)
+
+
+def _active_consent(doc: Dict[str, Any]) -> str:
+    return oauth_engine.consent_ref(doc) if (doc.get("tokens") or {}).get("access_token") else ""
+
+
 def _consent_key(doc: Dict[str, Any]) -> tuple:
-    """An active consent survives rotation. Before nonces, its stable fields were the issuer and client ID."""
-    token = (doc.get("tokens") or {}).get("access_token")
-    nonce = doc.get("consent_nonce")
-    if token:
-        if nonce:
-            return ("consent", nonce)
-        return ("legacy", doc.get("issuer"), (doc.get("client") or {}).get("client_id"))
-    return ("unsigned", nonce, (doc.get("sign_in") or {}).get("reason") == "signed_out")
+    """Include a new pending sign-in and sign-out, but not rotation of the same active consent."""
+    active = _active_consent(doc)
+    return (active, (doc.get("pending") or {}).get("nonce"), doc.get("issuer") if active else None,
+            (doc.get("sign_in") or {}).get("reason") == "signed_out", doc.get("consent_nonce"))
+
+
+def listing_consent(cfg: Any) -> Optional[str]:
+    """Private proof of the active consent (empty for unsigned, None when OAuth does not apply)."""
+    observed = listing_snapshot(cfg)
+    return observed[0] if observed is not None else None
+
+
+def listing_snapshot(cfg: Any) -> tuple | None:
+    return _consent_key(_load(cfg)) if applies(cfg) else None
+
+
+@contextlib.contextmanager
+def listing_scope(cfg: Any, consent: tuple | None):
+    """Bind the discovery transport (including SDK child tasks), leaving ordinary calls and Test alone."""
+    token = _LISTING.set((cfg.id, cfg.url, consent) if consent is not None else None)
+    try:
+        yield
+    finally:
+        _LISTING.reset(token)
+
+
+@contextlib.contextmanager
+def consent_publication(cfg: Any, consent: tuple | None):
+    """Serialize compare-and-publish with grant writers, never with the request's network I/O.
+
+    A busy writer leaves publication unconfirmed; never block on its refresh.
+    """
+    with contextlib.ExitStack() as held:
+        if consent is not None:
+            try:
+                held.enter_context(oauth_engine.lock_all([_grant(cfg)]))
+            except oauth_engine.SignInRequired:  # lock_all only refuses a busy lock
+                yield False
+                return
+        yield True
 
 
 class StoredBearer(httpx.Auth):
@@ -251,6 +333,8 @@ class StoredBearer(httpx.Auth):
 
     def __init__(self, cfg: Any) -> None:
         self.cfg, self.refusal, self.clients, self.reached = cfg, None, [], 0
+        listing = _LISTING.get()
+        self._listing_consent = listing[2] if listing and listing[:2] == (cfg.id, cfg.url) else None
 
     def _own_challenge(self, response: httpx.Response) -> Dict[str, Any]:
         from ouroboros.mcp_headers import origin_of
@@ -273,31 +357,56 @@ class StoredBearer(httpx.Auth):
                 await client.aclose()
         return exc
 
-    async def _fresh(self, rejected: Optional[str] = None, consent: Optional[str] = None) -> Dict[str, Any]:
-        """Return the grant snapshot that supplied the token; with ``consent``, only a grant of that consent.
-        Refuse when sign-in is needed or the refresh never left: a bundle that cannot serve, or the issuer's
-        certificate refused while connecting. Other failures pass as is."""
+    def _observed_refusal(self, reason: str, detail: str = "") -> MCPAuthRequired:
+        exc = MCPAuthRequired(self.cfg.id, reason, detail)
+        exc.observed_consent = _consent_key(_load(self.cfg))
+        return exc
+
+    @staticmethod
+    def _check_consent(sent: Dict[str, Any], doc: Dict[str, Any]) -> None:
+        if _consent_key(doc) != _consent_key(sent):
+            raise StaleRequest()
+
+    async def _fresh(self, sent: Dict[str, Any], rejected: Optional[str] = None) -> Dict[str, Any]:
+        """Renew only the observed grant; a parallel rotation in that consent may supply the token instead."""
         try:
-            return await oauth_engine.current_grant(_grant(self.cfg), rejected, consent=consent)
-        except (MCPAuthRequired, ExtraCaBundleError, httpx.ConnectError) as exc:
+            return await oauth_engine.current_grant(_grant(self.cfg, refusal=self._observed_refusal), rejected,
+                                                    check=functools.partial(self._check_consent, sent))
+        except (MCPAuthRequired, StaleRequest, ExtraCaBundleError, httpx.ConnectError) as exc:
             if isinstance(exc, httpx.ConnectError) and not oauth_engine.certificate_refused(exc):
                 raise
             raise await self._refused(exc) from None
 
-    async def _unauthorized(self, sent: Dict[str, Any], challenge: Dict[str, Any], *, retried: bool = False) -> None:
+    async def _record_challenge(self, sent: Dict[str, Any], challenge: Dict[str, Any], *,
+                                retried: bool = False, step_up: bool = False) -> None:
         rejected = (sent.get("tokens") or {}).get("access_token")
-        async with _locked(self.cfg):
-            doc = _load(self.cfg)
-            reason = "token_rejected" if rejected else (doc.get("sign_in") or {}).get("reason") or "not_signed_in"
-            exc = MCPAuthRequired(self.cfg.id, reason)
-            if _consent_key(doc) == _consent_key(sent):
+        # For Test, only the first Bearer 401 can displace an older address's file.
+        first_challenge = not sent and not (step_up and _TEST_TARGET.get() == "saved")
+        grant = _grant(self.cfg, first_challenge=first_challenge, refusal=self._observed_refusal)
+        try:
+            async with oauth_engine.locked(grant):
+                doc = _load(self.cfg)
+                self._check_consent(sent, doc)
                 challenge = _challenge_with_discovery(challenge, doc)
-                if not rejected or (retried and (doc.get("tokens") or {}).get("access_token") == rejected):
-                    exc = _required(self.cfg, doc, reason, challenge=challenge)
+                if step_up:
+                    if demand := oauth_engine.union(doc.get("resource_required_scope"), challenge.get("scope")):
+                        doc["resource_required_scope"] = demand
+                    wanted = oauth_engine.union((doc.get("tokens") or {}).get("scope"), doc.get("required_scope"),
+                                                challenge.get("scope"))
+                    since = doc.get("required_scope_since") if doc.get("required_scope") else utc_now_iso()
+                    oauth_engine.save(grant, {**doc, "challenge": challenge, "required_scope": wanted,
+                                              "required_scope_since": since})
+                    exc = self._observed_refusal("insufficient_scope", challenge.get("scope") or "")
+                elif rejected and not retried:
+                    oauth_engine.save(grant, {**doc, "challenge": challenge})
+                    return  # try the refresh / current rotation once
                 else:
-                    _save(self.cfg, {**doc, "challenge": challenge})
-                    if not retried:
-                        return
+                    if rejected and (doc.get("tokens") or {}).get("access_token") != rejected:
+                        raise StaleRequest()  # the refusal did not concern the now-current token
+                    reason = "token_rejected" if rejected else (doc.get("sign_in") or {}).get("reason") or "not_signed_in"
+                    exc = oauth_engine.required(grant, doc, reason, challenge=challenge)
+        except StaleRequest as changed:
+            exc = changed
         raise await self._refused(exc) from None
 
     async def async_auth_flow(self, request: httpx.Request):
@@ -305,10 +414,12 @@ class StoredBearer(httpx.Auth):
 
         own = origin_of(request.url) == origin_of(self.cfg.url)
         sent = _load(self.cfg) if own else {}
+        if own and self._listing_consent is not None and _consent_key(sent) != self._listing_consent:
+            raise await self._refused(StaleRequest()) from None
         tokens = sent.get("tokens") or {}
         token = tokens.get("access_token")
         if token and not oauth_engine.fresh(tokens, None):
-            sent = await self._fresh()
+            sent = await self._fresh(sent)
             token = sent["tokens"]["access_token"]
         if token:
             request.headers["Authorization"] = f"Bearer {token}"
@@ -316,27 +427,17 @@ class StoredBearer(httpx.Auth):
         response = yield request
         challenge = self._answered(response)
         if response.status_code == 401 and challenge:
-            await self._unauthorized(sent, challenge)
-            sent = await self._fresh(rejected=token, consent=oauth_engine.consent_ref(sent))
+            await self._record_challenge(sent, challenge)
+            sent = await self._fresh(sent, rejected=token)
             token = sent["tokens"]["access_token"]
             request.headers["Authorization"] = f"Bearer {token}"
             self.reached += 1
             response = yield request
             challenge = self._answered(response)
             if response.status_code == 401 and challenge:
-                await self._unauthorized(sent, challenge, retried=True)
+                await self._record_challenge(sent, challenge, retried=True)
         if response.status_code == 403 and challenge.get("error") == "insufficient_scope":
-            async with _locked(self.cfg):
-                doc = _load(self.cfg)
-                if _consent_key(doc) == _consent_key(sent):
-                    if demand := oauth_engine.union(doc.get("resource_required_scope"), challenge.get("scope")):
-                        doc["resource_required_scope"] = demand
-                    wanted = oauth_engine.union((doc.get("tokens") or {}).get("scope"), doc.get("required_scope"),
-                                                challenge.get("scope"))
-                    since = doc.get("required_scope_since") if doc.get("required_scope") else utc_now_iso()
-                    _save(self.cfg, {**doc, "challenge": _challenge_with_discovery(challenge, doc),
-                                     "required_scope": wanted, "required_scope_since": since})
-            raise await self._refused(MCPAuthRequired(self.cfg.id, "insufficient_scope", challenge.get("scope") or ""))
+            await self._record_challenge(sent, challenge, step_up=True)
 
 
 # -- the two sign-in steps ----------------------------------------------------------------------
@@ -491,20 +592,23 @@ async def _client_for(cfg: Any, doc: Dict[str, Any], metadata: Any, issuer: str,
         return document
     raise MCPAuthRequired(cfg.id, "no_self_registration",
                           f"the provider registers no apps itself: register one there for the return address "
-                          f"{redirect}, then enter its client ID (and secret) under Sign in on this server's card "
-                          "in Extensions → MCP servers")
+                          f"{redirect}, then enter its client ID (and secret) under Sign-in options on this server's card "
+                          "in Extensions → MCP servers", redirect_uri=redirect)
 
 
 async def begin(cfg: Any, *, return_base: str = "", client_id: str = "", client_secret: str = "") -> Dict[str, Any]:
-    """Start one sign-in; returns ``{server, url, redirect_uri}`` — the provider page the owner opens. Until the
+    """Start one sign-in; returns ``{server, url, redirect_uri, pending_id}`` for the page the owner opens. Until the
     pending sign-in is saved nothing here is written; a certificate refused while connecting (discovery reads only
     metadata, and a registration that meets it never left) is ``oauth_engine.CertificateRefused``."""
     from mcp.client.auth.utils import get_client_metadata_scopes
     from mcp.shared.auth_utils import resource_url_from_server_url
 
-    doc = _load(cfg)
+    observed = oauth_engine.load(dataclasses.replace(_grant(cfg), binding={}))
+    address = observed.get("url") or cfg.url
+    grant = _grant(cfg, beginning=(address, _consent_key(observed)))
+    doc = _with_resource_scope(observed) if address == cfg.url else {}
     try:
-        async with oauth_engine.http_client(extra_ca=_grant(cfg).extra_ca) as http:
+        async with oauth_engine.http_client(extra_ca=grant.extra_ca) as http:
             prm, metadata, endpoints, issuer = await _discover(cfg, doc, http)
             stored = doc.get("client") or {}  # an owner's app returns where it was registered, at its own issuer only
             redirect = (stored["redirect_uri"] if stored.get("source") == "owner" and stored.get("issuer") == issuer
@@ -513,7 +617,7 @@ async def begin(cfg: Any, *, return_base: str = "", client_id: str = "", client_
                                        return_base)
     except httpx.ConnectError as exc:
         if refusal := oauth_engine.certificate_refused(exc):
-            raise oauth_engine.CertificateRefused(exc, refusal, bundle=_grant(cfg).extra_ca) from exc
+            raise oauth_engine.CertificateRefused(exc, refusal, bundle=grant.extra_ca) from exc
         raise  # any other failure keeps its own path: a registration may have reached the provider
     # A step-up keeps what the grant already allows and adds what the server asked for (MCP step-up flow); the saved
     # grant counts only at its own issuer; the resource's explicit demand remains. A document client asks for
@@ -526,15 +630,18 @@ async def begin(cfg: Any, *, return_base: str = "", client_id: str = "", client_
     # RFC 8707: the resource the server published (PRM), else, for a document client, the server's canonical URI.
     resource = str(prm.resource) if prm and prm.resource else (
         resource_url_from_server_url(cfg.url) if documented else None)
-    url = await oauth_engine.authorize(_grant(cfg), endpoints, client, scope, {},
+    # A second window can replace a pending sign-in without changing the server. The UI matches its
+    # link by a public label independent of the state nonce. Only the OAuth engine validates a return.
+    pending_id = secrets.token_hex(16)
+    url = await oauth_engine.authorize(grant, endpoints, client, scope, {},
                                        functools.partial(oauth_engine.state, "mcp", cfg.id), issuer=issuer,
-                                       resource=resource)
-    return {"server": cfg.id, "url": url, "redirect_uri": client["redirect_uri"]}
+                                       resource=resource, facts={"pending_id": pending_id})
+    return {"server": cfg.id, "url": url, "redirect_uri": client["redirect_uri"], "pending_id": pending_id}
 
 
 async def complete(cfg: Any, *, state: str, code: str = "", iss: Optional[str] = None, error: str = "",
-                   error_description: str = "") -> Dict[str, Any]:
-    """Finish the pending sign-in from the provider's return; returns ``{ok, server, scope}``."""
+                   error_description: str = "") -> tuple[Dict[str, Any], str]:
+    """Finish the pending sign-in. Return public facts and a separate private reference to the grant just filed."""
     if server_of(state) != cfg.id:
         raise ValueError("not a sign-in return for this MCP server")
     doc = await oauth_engine.complete(_grant(cfg), {"state": state, "code": code, "iss": iss, "error": error,
@@ -542,7 +649,7 @@ async def complete(cfg: Any, *, state: str, code: str = "", iss: Optional[str] =
     from ouroboros import mcp_catalog  # after the sign-in lock: the two locks never nest
 
     mcp_catalog.clear_sign_in_refusal(cfg)
-    return {"ok": True, "server": cfg.id, "scope": doc["tokens"]["scope"] or ""}
+    return {"ok": True, "server": cfg.id, "scope": doc["tokens"]["scope"] or ""}, oauth_engine.consent_ref(doc)
 
 
 async def sign_out(cfg: Any) -> Dict[str, Any]:
@@ -552,12 +659,11 @@ async def sign_out(cfg: Any) -> Dict[str, Any]:
         doc = _load(cfg)
         tokens = doc.pop("tokens", None) or {}
         doc.pop("pending", None)
-        if doc:
-            challenge = doc.get("challenge") or {}
-            if doc.get("required_scope") or doc.get("resource_required_scope") or challenge.get("error") == "insufficient_scope":
-                oauth_engine.clear_scope_requirement(doc)
-            doc["sign_in"] = oauth_engine.required_state(doc, "signed_out")
-            _save(cfg, doc)
+        challenge = doc.get("challenge") or {}
+        if doc.get("required_scope") or doc.get("resource_required_scope") or challenge.get("error") == "insufficient_scope":
+            oauth_engine.clear_scope_requirement(doc)
+        doc["sign_in"] = oauth_engine.required_state(doc, "signed_out")
+        _save(cfg, doc)  # even a first sign-out supersedes an unsigned request already in flight
     try:
         revoked = await oauth_engine.revoke((doc.get("metadata") or {}).get("revocation_endpoint"),
                                             doc.get("client") or {}, tokens, extra_ca=_grant(cfg).extra_ca)

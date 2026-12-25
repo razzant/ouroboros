@@ -331,8 +331,8 @@ def test_skill_form_draft_and_opener_survive_rail_switch_and_nested_return(subsc
     field.focus()
     assert page.evaluate("() => window.__ouroSettings.open('accounts')") is not False
     settings_page(page, "accounts").wait_for()
-    assert page.evaluate("() => window.__ouroSettings.open('tools/new')") is not False
-    settings_page(page, "tools/new").wait_for()
+    assert page.evaluate("() => window.__ouroSettings.open('tools/+new')") is not False
+    settings_page(page, "tools/+new").wait_for()
     assert original.evaluate("el => !el.isConnected"), "the other visit displaces the retained editor"
     header_back(page).click()
     settings_page(page, "accounts").wait_for()
@@ -715,7 +715,7 @@ def test_skill_save_preserves_edits_until_their_own_save(subscription_ui, edited
 def test_new_mcp_server_survives_back_until_discard(subscription_ui):
     page, _ = _page(subscription_ui, 1360, 900)
     page.goto(subscription_ui["url"] + "/#skills")
-    editor = open_settings(page, "tools/new")
+    editor = open_settings(page, "tools/+new")
     name = editor.locator('[data-mcp-field="name"]')
     name.fill("Draft server")
     header_back(page).click()
@@ -774,8 +774,8 @@ def test_retained_form_survives_accounts_then_another_extension(subscription_ui,
     assert page.evaluate("() => window.__ouroSettings.open('accounts')") is not False
     settings_page(page, "accounts").wait_for(state="visible")
     first_return = page.evaluate("() => window.__ouroLayers.returnPage().id")
-    assert page.evaluate("() => window.__ouroSettings.open('tools/new')") is not False
-    settings_page(page, "tools/new").locator('[data-mcp-card]').wait_for(state="visible")
+    assert page.evaluate("() => window.__ouroSettings.open('tools/+new')") is not False
+    settings_page(page, "tools/+new").locator('[data-mcp-card]').wait_for(state="visible")
     assert page.evaluate("() => !window.__retainedS.isConnected"), "T displaces S, so custody must preserve it off DOM"
     page.set_viewport_size({"width": end_width, "height": 844})
     page.locator(f"{EXTENSIONS} [data-extensions-rail]").wait_for(state="visible" if end_width == 1087 else "hidden")
@@ -830,8 +830,8 @@ def test_map_choice_releases_clean_mcp_origin_and_keeps_existing_unsaved_draft(s
     page.evaluate("""window.__retainedS = document.querySelector('[data-settings-page="tools/docs"]')""")
     page.evaluate("() => window.__ouroSettings.open('accounts')")
     settings_page(page, "accounts").wait_for(state="visible")
-    page.evaluate("() => window.__ouroSettings.open('tools/new')")
-    settings_page(page, "tools/new").locator('[data-mcp-card]').wait_for(state="visible")
+    page.evaluate("() => window.__ouroSettings.open('tools/+new')")
+    settings_page(page, "tools/+new").locator('[data-mcp-card]').wait_for(state="visible")
     _nav(page, "chat")
     assert page.evaluate("() => window.__ouroLayers.returnPage() === null")
     page.set_viewport_size({"width": 1087, "height": 844})

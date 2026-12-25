@@ -472,7 +472,7 @@ def test_renderer_open_rechecks_inside_the_detached_worker(linux, monkeypatch, t
 
     in_worker = False
     monkeypatch.setattr(server_process, "read_service_bindings", read)
-    for name, value in {"DATA_DIR": tmp_path, "_agent_proc": proc, "_generation_port": 8765,
+    for name, value in {"DATA_DIR": tmp_path, "_agent_proc": proc, "_generation_at": ("127.0.0.1", 8765),
                         "_generation_binding": None if change == "legacy" else (proc, binding),
                         "_shutdown_event": world.background.shutdown, "_agent_start": None,
                         "_agent_stopping": None}.items():
@@ -582,7 +582,7 @@ def test_a_failure_face_names_no_address_and_keeps_its_details(linux, tmp_path, 
 
     monkeypatch.setattr(launcher_startup_failure, "open_path_external", refused)
     press(window, "Open logs folder")
-    assert status(window) == "The logs folder did not open. Its path is in the details."
+    assert status(window) == f"The logs folder did not open: {tmp_path}", "a notice's details hold only an address"
 
 
 def test_the_startup_failed_window_is_watched_with_its_facts_before_the_backend_starts(tmp_path):

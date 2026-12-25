@@ -146,14 +146,15 @@ def test_early_acknowledgement_is_shown_and_does_not_suppress_the_result(tmp_pat
     assert (result["outcome"], result["text"]) == ("message", "Here are the Q1 figures.")
 
 
-def test_declared_useful_partial_survives_failure_and_owed_child_stays_pollable(tmp_path, monkeypatch):
-    handoff = {"status": "scheduled", "task_id": "later-work"}
+@pytest.mark.parametrize("status,said", [("queued", "it was queued"), ("scheduled", "it is scheduled")], ids=["queued", "saved-before"])
+def test_declared_useful_partial_survives_failure_and_owed_child_stays_pollable(tmp_path, monkeypatch, status, said):
+    handoff = {"status": status, "task_id": "later-work", "routing_token": "tok-later"}
     result, stored, calls, _text = _run(tmp_path, monkeypatch, _forced("deferred", "Started the full audit."),
                                         handoff=handoff)
-    assert "deferred = acknowledge work that was actually scheduled (it was)" in str(calls[-1][-1]["content"])
+    assert f"deferred = acknowledge separate work you started ({said})" in str(calls[-1][-1]["content"])
     assert (result["outcome"], result["text"], result["work_ref"]) == ("deferred", "Started the full audit.", "later-work")
     silent, _stored, _calls, _text = _run(tmp_path / "silent", monkeypatch, RECORD, handoff=handoff)
-    # No declaration: nothing new is said, but the admitted child is still owed.
+    # No declaration: nothing new is said, but the started child is still owed.
     assert (silent["outcome"], silent["text"], silent["work_ref"]) == ("deferred", "", "later-work")
 
 
@@ -166,56 +167,21 @@ def test_ordinary_forced_final_is_unchanged(tmp_path, monkeypatch):
     assert "presence_declaration" not in (stored.get("metadata") or {})
 
 
-def test_acceptance_subject_refusal_keeps_the_literal_answer_and_declaration(tmp_path, monkeypatch):
-    """A refused acceptance subject degrades binding, not the selected literal answer."""
+def test_an_older_copy_of_the_code_beside_a_declaration_changes_nothing(tmp_path, monkeypatch):
+    """A transcript an older version wrote may still ask for ``acceptance_subject``: the record and the declaration
+    stand as if it were not there, and nothing reports a refusal."""
     traces = []
     forced = _forced("message", "I can help.",
                      acceptance_subject={"owner_source_sha256": "0" * 64})
     result, stored, _calls, text = _run(tmp_path, monkeypatch, forced, traces=traces)
     trace, _events = traces[0]
 
-    assert trace["forced_acceptance_subject"]["applied"] is False
+    assert trace["forced_completion_request"]["status"] == "selected" and "forced_acceptance_subject" not in trace
+    assert trace["delivery_candidate"]["degraded_reason"] == "round_limit"
     assert result["outcome"] == "message" and result["text"] == "I can help."
     assert stored["metadata"]["presence_declaration"] == {"status": "declared"}
     assert stored["metadata"]["presence_result_text"] == _cached_result(tmp_path, "presence-loop").text == "I can help."
     assert text == RECORD and stored["result"].startswith(RECORD)
-
-
-def test_a_refused_offered_draft_is_not_sent_or_spoken(tmp_path, monkeypatch):
-    """An offered draft needs its fresh source acknowledgement before selection."""
-    from tests.test_delivery_forced_finalization import _arm_latch_with_candidate, _forced_test_context
-
-    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    forced_loop, registry, limit_ctx, trace = _forced_test_context(tmp_path)
-    ctx = registry._ctx
-    ctx.task_contract = {"capability_ceiling": presence_ceiling_payload(_admission().capability_ceiling)}
-    ctx.task_metadata = {**ctx.task_metadata, "presence": _presence()}
-    _arm_latch_with_candidate(forced_loop, registry, limit_ctx, trace, text=EARLIER)
-    draft = "A draft offered while the owner input was unread."
-    ctx._completion_offered = {"answer_sha256": hashlib.sha256(draft.encode()).hexdigest(),
-                               "answer": draft, "refusal": "owner_input_changed"}
-    reply = json.dumps({"action": "finish", "answer_sha256": ctx._completion_offered["answer_sha256"],
-                        "acceptance_subject": {"owner_source_sha256": "0" * 64},
-                        "presence_finish": {"outcome": "message", "message": "Fresh reply"}})
-    monkeypatch.setattr(forced_loop, "call_llm_with_retry",
-                        lambda *_a, **_k: ({"role": "assistant", "content": reply}, 0.0))
-
-    text, usage, trace = forced_loop._forced_final_answer(
-        limit_ctx, prompt="finalize", fallback_text="fallback", reason_code="round_limit")
-    task = {"id": "parent1", "type": "presence", "_presence_turn": True, "chat_id": 7, "text": "Please help",
-            "metadata": {"presence": _presence()}, "_skip_post_task_synthesis": True}
-    events = []
-    pipeline.emit_task_results(SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path), None, None,
-                               events, task, text, usage, trace, 0.0, tmp_path / "logs", ctx=ctx)
-    result = next(row for row in events if row["type"] == "presence_result")
-    stored = load_task_result(tmp_path, "parent1")
-
-    assert trace["forced_acceptance_subject"]["applied"] is False
-    assert text.startswith(EARLIER) and stored["result"].startswith(EARLIER)  # the retained record
-    assert draft not in text
-    assert (result["outcome"], result["text"]) == ("silent", "")
-    assert stored["metadata"]["presence_declaration"] == {
-        "status": "invalid", "reason": "the delivery-control envelope was rejected"}
 
 
 def test_promoted_work_result_reaches_the_work_endpoint_as_declared(tmp_path, monkeypatch):
@@ -306,7 +272,7 @@ def test_a_child_holding_the_inherited_binding_authority_still_answers_only_its_
     assert [event["type"] for event in traces[0][1]].count("presence_result") == 0
 
 
-def test_duplicate_subject_evidence_survives_the_presence_arm_and_declares_nothing(tmp_path, monkeypatch):
+def test_a_key_repeated_deep_in_the_envelope_declares_nothing(tmp_path, monkeypatch):
     duplicated = ('{"action": "finish", "answer": "%s", "acceptance_subject": '
                   '{"owner_source_sha256": "aaa", "owner_source_sha256": "bbb"}, '
                   '"presence_finish": {"outcome": "message", "message": "Here are the figures."}}' % RECORD)
@@ -314,14 +280,10 @@ def test_duplicate_subject_evidence_survives_the_presence_arm_and_declares_nothi
     result, stored, calls, text = _run(tmp_path, monkeypatch, duplicated, traces=traces)
 
     assert len(calls) == 2
-    # The resolver saw the original bytes: the ambiguous subject is refused as a duplicate,
-    # not silently collapsed to its last value and judged as a different source.
-    assert traces[0][0]["forced_acceptance_subject"] == {
-        "applied": False, "reason": "acceptance_subject requires an exact owner source and optional criteria/tool indices"}
     assert (result["outcome"], result["text"]) == ("silent", "")
     assert stored["metadata"]["presence_declaration"] == {"status": "invalid",
                                                           "reason": "the forced envelope repeats a key"}
-    assert text == RECORD  # the record keeps its ordinary degraded-subject handling
+    assert text == RECORD  # its unread older field leaves the record alone
 
 
 def test_a_duplicate_inside_the_declaration_voids_only_the_declaration(tmp_path, monkeypatch):

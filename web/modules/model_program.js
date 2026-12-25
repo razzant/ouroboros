@@ -7,6 +7,7 @@ import { claudexorStatus, familyLabel } from './claudexor_status_store.js';
 import { daemonAnswered } from './harness_accounts.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
 import { harnessPresentation } from './harness_presentation.js';
+import { fmt } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 /** Account copies of the same list contribute one fact; distinct producer versions stay explicit. */
@@ -97,16 +98,17 @@ export function modelProgramMarkup(program, view = {}, lead = '', { install = tr
     // A press the engine never received keeps its reason and offers Update again; only a failed read withholds it.
     else if (needsUpdate && action?.available) button = `<button type="button" class="btn btn-default" data-program-action="${press}"${disabled ? ' disabled' : ''}>${verb}</button>`;
     const failure = maintenanceProblemText(operation?.problem);
+    // The engine's own words (a refusal, a limitation, the installer's last line) are shown as written, never translated.
     return `<div class="harness-model-program ui-field-help" data-program="${escapeHtml(program.harness)}">
         <span>${escapeHtml(lead)}${latest ? `\u00a0· <span class="harness-model-latest">${escapeHtml(latest)}</span>` : ''}</span>${button}
-        ${needsUpdate && action && !action.available ? `<span>${escapeHtml(action.reason)}</span>` : ''}
+        ${needsUpdate && action && !action.available ? `<span data-i18n-authored>${escapeHtml(action.reason)}</span>` : ''}
         ${operation ? `<span role="status">${escapeHtml(maintenanceOperationLine(operation, {missing: !entry?.selection?.path && !operation.before?.path}))}</span>` : ''}
         ${blockedText ? `<span data-tone="warn">${escapeHtml(blockedText)}</span>` : ''}
-        ${failure ? `<span data-tone="warn">${escapeHtml(failure)}</span>` : ''}
+        ${failure ? `<span data-tone="warn" data-i18n-authored>${escapeHtml(failure)}</span>` : ''}
         ${missing?.byHand && byHandHtml(entry, operation) ? `<span>${byHandHtml(entry, operation)}</span>` : ''}
         ${error ? `<span data-tone="warn">${escapeHtml(error)}</span>` : ''}
-        ${(operation?.limitations || []).map((line) => `<span>${escapeHtml(line)}</span>`).join('')}
-        ${operation?.progress?.length ? `<span>${escapeHtml(operation.progress.at(-1))}</span>` : ''}
+        ${(operation?.limitations || []).map((line) => `<span data-i18n-authored>${escapeHtml(line)}</span>`).join('')}
+        ${operation?.progress?.length ? `<span data-i18n-authored>${escapeHtml(operation.progress.at(-1))}</span>` : ''}
     </div>`;
 }
 
@@ -251,7 +253,7 @@ export function bindFamilyPrograms({ harnesses = [], store = claudexorStatus, vi
         if (!serving()) {
             const woke = await store.wake();
             if (!woke?.ok) {
-                findError = `Could not start the agent daemon: ${woke?.error || 'request failed'}`;
+                findError = fmt('Could not start the agent daemon: {error}', { error: woke?.error || { own: 'request failed' } });
                 finding = false; onChange();
                 return;
             }

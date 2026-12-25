@@ -43,7 +43,10 @@ from ouroboros.skill_token import SkillToken
 # 2.8: model routing and host model/source calls: ``register_model_router``
 #      (``model_router``) and, inside a bound tool or router call, ``ask_model`` (``ask_model``) and ``read_source``
 #      (``read_sources``) through the host, which keeps the keys, the payment, Stop and the recipient check.
-PLUGIN_API_VERSION = "2.8"
+# 2.9: no method changes; the host reads a top-level ``web_search_provider`` block (a built-in web_search Source) and
+#      keeps the tool of that name out of every tool list. A payload that must still load on an older host declares an
+#      older minimum and registers that tool only when ``get_runtime_info`` reports 2.9 or later.
+PLUGIN_API_VERSION = "2.9"
 # The generation an extension WITHOUT the manifest field binds against —
 # "absent ≡ 1.3 by construction" (owner-ratified §6.1-Δ; deliberately NOT 1.4).
 LEGACY_PLUGIN_API_GENERATION = "1.3"
@@ -219,6 +222,7 @@ def plugin_api_surface_fingerprint() -> str:
 # change without a version bump) refuses negotiation until the version is
 # bumped and the new fingerprint recorded here.
 PLUGIN_API_SURFACE_FINGERPRINTS: Dict[str, str] = {
+    "2.9": "a28c6cab0249fb9b96b0c924ab1be0affcf6af94b7e85b87d8db6552236b273e",
     "2.8": "84fb3f85982f4a166880bafd485ae6ecb29d2072374b0e58939376746bf2bcde",
     "2.7": "6c8caf340396e1e1f091a54a401c846c19635cc45156c8d20a91712f667996cc",
     "2.6": "0f47e50817ed993991d5cf163af8bbc4de737d454fdb8f09eb962ed6bf2cf8fa",

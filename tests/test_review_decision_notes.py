@@ -341,18 +341,23 @@ def test_actual_inspect_pair_remains_in_newer_tail_without_echoing_original_reas
     assert LONG not in str(after), text_paths(after, LONG)
 
 
-@pytest.mark.parametrize('known_renderer', [True, False])
-def test_discarded_answer_uses_exact_producer_mirror_unknown_renderer_stays_full(known_renderer):
+@pytest.mark.parametrize('known_renderer, counted', [(True, False), (False, False), (True, True)])
+def test_discarded_answer_uses_exact_producer_mirror_unknown_renderer_stays_full(known_renderer, counted):
+    """``counted``: the row that says no weight stands beside a critical finding that did count."""
     import hashlib
-    item = {'item': 'D01->D02', 'reason': LONG, 'verdict': 'FAIL', 'severity': 'critical', 'model': 'fixture'}
+    item = {'item': 'D01->D02', 'reason': LONG, 'verdict': 'FAIL', 'severity': '' if counted else 'critical', 'model': 'fixture'}
     answer = {'status': 'unanswered', 'verdict': '', 'critical': 0, 'coverage': 'missing',
               'error': 'matrix invalid', 'findings': [], 'discarded': [item]}
+    if counted:
+        answer.update(status='responded', verdict='FAIL', error='1 FAIL did not say its weight',
+                      findings=[{**item, 'severity': 'critical', 'reason': 'Counted.'}], critical=1)
     raw = json.dumps(answer).encode('utf-8')
     source = {'ref': {'kind': 'task_source', 'root': 'artifact_store', 'path': 'source_handles/critic.json',
                       'size': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}}
     mirror = {'severity': 'advisory', 'item': item['item'], 'verdict': 'FAIL', 'model': 'fixture',
               'tag': 'triad' if known_renderer else 'future_renderer',
-              'reason': "not counted (coupling answer unanswered: matrix invalid); the seat's critical FAIL said: " + LONG}
+              'reason': ("not counted (1 FAIL did not say its weight); the seat's unweighted FAIL said: " if counted else
+                         "not counted (coupling answer unanswered: matrix invalid); the seat's critical FAIL said: ") + LONG}
     history = {'rounds': [{'review_record_id': 'record', 'verdict': {'aggregate': 'UNANSWERED', 'advisory_findings': [mirror]},
         'reviewers': [{'seat_id': 'seat', 'requested': {'model': 'fixture'}, 'response': {'source': source},
                        'answers': {'coupling': answer}}]}], 'decision_rows': [{
@@ -365,7 +370,7 @@ def test_discarded_answer_uses_exact_producer_mirror_unknown_renderer_stays_full
         {'bound_decision': binding, 'remark': 'The matrix is not countable.', 'reason': 'Recorded concerns remain diagnostics.'}])
     assert applied and not missing and history == canonical
     assert shown['rounds'][0]['verdict']['aggregate'] == 'UNANSWERED'
-    assert shown['rounds'][0]['reviewers'][0]['answers']['coupling']['critical'] == 0
+    assert shown['rounds'][0]['reviewers'][0]['answers']['coupling']['critical'] == int(counted)
     if known_renderer:
         assert LONG not in str(shown)
         assert not view.preserved_review_fields(history)

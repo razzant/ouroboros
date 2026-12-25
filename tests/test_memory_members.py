@@ -77,11 +77,12 @@ def members(ctx, **args) -> str:
 
 
 def install(root: pathlib.Path):
-    """A page with its lead over rows 1-2 (the lead rule recorded), then a note written without it."""
+    """A page with its lead over rows 1-2 (the lead rule recorded; my human's row 2 named as told), then a note written
+    without it."""
     rows, ctx = chat(root), ctx_for(root)
     with calls.invocation_scope({"chronicle_lead_rule": 1}):
         page = write(ctx, kind="page", text="I found the build red. Then I fixed it.",
-                     covers={"from": addr(rows[1]), "to": addr(rows[2])})
+                     covers={"from": addr(rows[1]), "to": addr(rows[2])}, told=[addr(rows[2])])
     note = write(ctx, kind="note", text="Remember the flaky test. Its name is in the log.")
     return ctx, rows, page["node_id"], note["node_id"]
 
@@ -272,7 +273,8 @@ def test_no_address_and_other_modes_are_argument_errors(tmp_path):
                  {"room_id": "1", "rows": True}, {"node_id": page, "revision": page}, {"room_id": "1", "after_seq": 2},
                  {"room_id": "1", "story": True}, {"room_id": "1", "from": "row:1@x#abc"}):
         assert "TOOL_ARG_ERROR" in members(ctx, **args), args
-    assert "TOOL_ARG_ERROR" in _memory_read(ctx, room_id="1", words=["build"])  # words filter a members listing
+    refused = _memory_read(ctx, room_id="1", words=["build"])  # words filter a members listing; messages have their own reader
+    assert "TOOL_ARG_ERROR" in refused and "chat_history(words=[…], room_id=…)" in refused
     for args in ({"room_id": "1"}, {"node_id": page}, {"room_id": "1", "start": 3}):
         assert "TOOL_ARG_ERROR" not in members(ctx, **args), args
 
@@ -320,14 +322,13 @@ def test_the_schema_carries_members_and_words_and_its_lead_names_them():
     stays inside its budget with both (tests/test_nano_tool_policy.py)."""
     schema = next(entry.schema for entry in chronicle.chronicle_tools() if entry.name == "memory_read")
     properties = schema["parameters"]["properties"]
-    assert properties["members"] == {"type": "boolean", "description": "true: list what stands under room_id or node_id."}
+    assert properties["members"] == {"type": "boolean"}
     assert properties["words"]["type"] == "array" and properties["words"]["items"] == {"type": "string"}
-    assert properties["words"]["description"] == ("members: keep records whose own text or one correction matches an "
-                                                  "item (word prefixes, any order; quotes exact).")
+    assert properties["words"]["description"] == "Only with members=true; matches any item (word prefixes, any order; quotes exact)."
     assert ("members=true with room_id lists the room's tellings in publication order, then its untold rows as runs; "
             "with node_id, what that record seals, folds, cites, replaces or retells. Each record line shows its "
-            "opening and readers. words keeps records whose own text or one correction matches; runs of rows are not filtered."
-            ) in schema["description"]
+            "opening and readers. With members=true, words keeps the records whose own text or one correction matches; "
+            "runs of rows are not filtered, and chat_history finds words in messages.") in schema["description"]
     assert "members=true" in _memory_read(ctx_for(pathlib.Path("/nonexistent")), node_id="x", rows=True)
 
 

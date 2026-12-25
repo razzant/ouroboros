@@ -14,7 +14,7 @@ import { mappedRuns, ownLiveDetail, paintLiveDetail, resetChildStart } from './t
 import { fmt, tr, tx } from './i18n.js';
 import { retriedOnStandardWords, signalStandardRetry, standardRetryStands, takeExecution } from './standard_retry.js';
 import { receiptWords } from './processing_choice.js';
-import { ownerMessageBubble } from './chat_history_replay.js';
+import { CHILD_REPORT_PARTS, owesFullRead, ownerMessageBubble, shownLine } from './chat_history_replay.js';
 import { placeIngressNote } from './chat_attachments.js';
 import { hostRowDisplayText, hostSentenceText, hostWords, noticeBody, noticeLine } from './host_notice_text.js';
 import { rawTimestampEpoch } from './chat_timeline_order.js';
@@ -27,6 +27,7 @@ import {
     renderMarkdown,
 } from './utils.js';
 import { formatLimitUsd } from './storage_format.js';
+import { captureQuestionTurn } from './confirm_dialog.js';
 import { renderSkillIcon } from './page_icons.js';
 import { keepSelection, restoreSelection, ownFootEnd, ownLiveActionsEl, paintCardFactMarkup, paintCardFactRows, timelineReplyAttrs } from './chat_render_batch.js';
 export { ownLiveActionsEl, resayLiveCard } from './chat_render_batch.js';
@@ -103,7 +104,7 @@ export function isLiveLineExpandable(item) {
         || (item.fullBody && item.fullBody !== item.body)
         // P3: even when the preview equals the capped body, a server-truncated line
         // with a fetch ref has MORE to show (the genuinely-full output on demand).
-        || (item.truncated && item.fullRef)
+        || (item.fullRef && (item.truncated || item.fetchedFull))
     );
 }
 
@@ -111,7 +112,7 @@ export function isLiveLineExpandable(item) {
 export function cardRowEvidenceRef(msg) {
     const source = msg?.late_evidence?.kind === 'merge_review' && msg.late_evidence.review_source;
     if (source?.task_id && source.record_id && source.seat_id && /^[0-9a-f]{64}$/.test(source.sha256 || ''))
-        return { href: taskReviewSourceUrl(source.task_id, source.record_id, source.seat_id, source), label: 'Download the reviewer’s report' };
+        return { href: taskReviewSourceUrl(source.task_id, source.record_id, source.seat_id, source), filename: 'review.txt', label: 'Download the reviewer’s report' };
     const evidence = msg?.late_evidence && typeof msg.late_evidence === 'object'
         ? taskSourceDownloadUrl(String(msg.task_id || '').trim(), msg.late_evidence.source_ref) : '';
     return evidence ? { href: evidence, label: 'Download the review record' } : null;
@@ -122,7 +123,7 @@ export function evidenceLinkHtml(evidenceRef) {
     const href = typeof evidenceRef?.href === 'string' && evidenceRef.href.startsWith('/api/tasks/') ? evidenceRef.href : '';
     if (!href) return '';
     const english = evidenceRef.label || 'Download the review record';
-    return `<p class="chat-live-line-evidence"><a class="md-link" href="${escapeHtmlAttr(href)}" data-english="${escapeHtmlAttr(english)}" download data-live-line-evidence>${escapeHtml(tx(english))}</a></p>`;
+    return `<p class="chat-live-line-evidence"><a class="md-link" href="${escapeHtmlAttr(href)}" data-english="${escapeHtmlAttr(english)}" download${evidenceRef.filename ? `="${escapeHtmlAttr(evidenceRef.filename)}"` : ''} data-live-line-evidence>${escapeHtml(tx(english))}</a></p>`;
 }
 
 // A placed row's first line heads; card_row_id keeps identity, and late reviews
@@ -159,7 +160,11 @@ function lineScope(record) {
     return `${lineScopes.get(el)}-`;
 }
 
-export function buildTimelineItemHtml(item, record) {
+const CHILD_READ_GAPS = { result: 'The full result is unavailable.', trace: 'The full trace is unavailable.',
+    error: 'The full error details are unavailable.' };
+
+export function buildTimelineItemHtml(line, record) {
+    const item = shownLine(line, record);
     if (item.resultArtifacts) return resultFilesItemHtml(item);
     // A delegated observation renders its per-seq projection; one wholly shown by
     // an earlier row, or folded into a silent stretch, keeps only its keyed slot.
@@ -175,24 +180,30 @@ export function buildTimelineItemHtml(item, record) {
         ? item.fetchedCause : { ...item.fetchedCause, ...item.childCause });
     const fetched = facts ? [item.fetchedFull, childLineCause(facts).detail].filter(Boolean).join('\n\n') : item.fetchedFull;
     const displayBody = item.remainderFact ? remainderText(item, expanded)
-        : expanded ? (item.fullReadError || fetched || item.fullBody || item.body) : item.body;
+        : expanded ? (item.fullField && item.fullReadError || fetched || item.fullBody || item.body) : item.body;
     const replyWords = item.replyAddress && item.outputPreview
         && displayBody !== item.outputPreview && String(item.dedupeKey || '').startsWith('subagent-result:')
         ? item.outputPreview.slice(0, 200) : '';
-    const loadingFull = expanded && Boolean(item.truncated && item.fullRef && !item.fetchedFull && !item.fullReadError);
     // The line unfolds in place under the card's Details and chevron; a full text not read yet keeps its own command,
     // which reads it (chat.js fetchFullLineOutput) and stays until a read succeeds. Both words are the install's, read
-    // through the seam (the overlay skips the card), and Details is the card's own code.
-    const readOwed = !expanded && Boolean(item.truncated && item.fullRef && !item.fetchedFull);
+    // through the seam (the overlay skips the card), and Details is the card's own code. Open and still owed, a line says
+    // it is loading only while its read runs; a child's cut words stay above what a refused one came to.
+    const owed = owesFullRead(line, record), readOwed = owed && !expanded;
+    const readNote = !owed || !expanded ? '' : item._fetchingFull ? tr('chat.live.loading_full', 'Loading full output…')
+        : item.report && (item.fullReadError || item.fetchedParts)
+            ? (item.missingParts ?? CHILD_REPORT_PARTS.filter(part => item.report[`${part}Cut`]))
+                .map(part => tx(CHILD_READ_GAPS[part])).join(' ') : !item.fullField && item.fullReadError || '';
+    const readAction = expanded && owed && !item._fetchingFull && item.report
+        ? `<button type="button" class="btn btn-default btn-sm" data-live-line-read="${escapeHtmlAttr(item.lineKey)}">${escapeHtml(tr('chat.live.show_full', 'Show full'))}</button>` : '';
     // A late-review row offers its exact applied review record (`cardRowSummary`).
     const evidenceHtml = item.serviceStop ? serviceOutputLinksHtml(item.serviceStop.links) : evidenceLinkHtml(item.evidenceRef);
     const plainBody = item.bodyFormat === 'text' || item.cardReview?.kind === 'merge_review' || Boolean(item.serviceStop);
     const bodyHtml = !displayBody ? '' : plainBody
-        ? escapeHtml(displayBody) : markdownPart(item, 'body', displayBody);
+        ? escapeHtml(displayBody) : markdownPart(line, 'body', displayBody);
     const richTitle = !item.hostProjection && !delegated && (item.phase === 'working' || item.phase === 'thinking');
     const bodyId = `chat-live-line-body-${lineScope(record)}${String(record.groupId || 'task').replace(/[^A-Za-z0-9_-]/g, '-')}-${String(item.lineKey || '').replace(/[^A-Za-z0-9_-]/g, '-')}`;
     const headContent = `
-        <span class="chat-live-line-title"${richTitle ? ' data-chat-markdown-enhanced' : ''}>${richTitle ? markdownPart(item, 'title', displayHeadline) : escapeHtml(displayHeadline)}</span>
+        <span class="chat-live-line-title"${richTitle ? ' data-chat-markdown-enhanced' : ''}>${richTitle ? markdownPart(line, 'title', displayHeadline) : escapeHtml(displayHeadline)}</span>
         <span class="chat-live-line-repeat" ${item.count > 1 ? '' : 'hidden'}>${item.count > 1 ? `${item.count}x` : ''}</span>
         ${item.ts ? `<span class="chat-live-line-time">${escapeHtml(item.ts)}</span>` : ''}
     `;
@@ -223,7 +234,8 @@ export function buildTimelineItemHtml(item, record) {
         >
             ${headHtml}
             ${delegated ? `<div class="chat-live-line-body chat-delegated-activity" id="${escapeHtmlAttr(bodyId)}">${delegatedActivityBodyHtml(delegated, { expanded })}</div>`
-        : displayBody || evidenceHtml ? `<div class="chat-live-line-body${showingFetched ? ' chat-live-line-body-full scroll-fade-y' : ''}"${plainBody ? ' data-body-format="text"' : ''} id="${escapeHtmlAttr(bodyId)}">${bodyHtml}${evidenceHtml}${loadingFull ? `<div class="chat-live-line-loading">${escapeHtml(tr('chat.live.loading_full', 'Loading full output…'))}</div>` : ''}</div>` : ''}
+        : displayBody || evidenceHtml ? `<div class="chat-live-line-body${showingFetched ? ' chat-live-line-body-full scroll-fade-y' : ''}"${plainBody ? ' data-body-format="text"' : ''} id="${escapeHtmlAttr(bodyId)}">${bodyHtml}${evidenceHtml}</div>` : ''}
+            ${readNote ? `<div class="chat-live-line-loading" role="status">${escapeHtml(readNote)}</div>` : ''}${readAction}
         </div>
     `;
 }
@@ -353,13 +365,14 @@ async function readLiveActivities() {
  * destructive command for a later reconnect.
  */
 export async function confirmAndSendRestart({ openConfirmDialog, ws, readActivities = readLiveActivities }) {
+    const newest = captureQuestionTurn();  // the census may answer late: a key meant for what was opened meanwhile restarts nothing
     let activities = null;
     try {
         activities = await readActivities();
     } catch {
         activities = null;
     }
-    const confirmed = await openConfirmDialog({
+    const asks = newest(), confirmed = asks && await openConfirmDialog({ ...asks,
         title: 'Restart agent', body: restartConfirmBody(activities), details: RESTART_FACTS, confirmLabel: 'Restart', danger: true,
     });
     if (!confirmed) return 'cancelled';
@@ -413,10 +426,11 @@ export function liveLineRowToggleKey(target, selection = null) {
 export function bindLiveCardTimeline(el, onActivate) {
     if (!el) return () => {};
     const onClick = (event) => {
-        const lineKey = liveLineRowToggleKey(event.target, el.ownerDocument?.getSelection?.() || globalThis.getSelection?.());
+        const read = event.target?.closest?.('[data-live-line-read]')?.dataset.liveLineRead;
+        const lineKey = read || liveLineRowToggleKey(event.target, el.ownerDocument?.getSelection?.() || globalThis.getSelection?.());
         if (!lineKey) return;
         event.stopPropagation();
-        onActivate(lineKey, event);
+        onActivate(lineKey, event, Boolean(read));
     };
     const onKeydown = (event) => {
         if (event.key !== 'Enter' && event.key !== ' ') return;
@@ -692,7 +706,8 @@ export function taskCostProjection(payload = {}, rawTs = '') {
 }
 
 /**
- * Sticky per-card cost precedence (v6.82 P1). Rank unavailable < pending < final:
+ * Sticky per-card cost precedence (v6.82 P1). The wider scope wins first: the root tree, a rollup, the task's own.
+ * Within one scope rank unavailable < pending < final:
  * an honest reading always outranks an unknown (one transient ledger-read failure
  * must not pin the card for the whole run) and a settled value outranks both.
  * Among equal rank the newer raw source timestamp wins, so an older history replay
@@ -734,7 +749,7 @@ export function clearStickyCardState(record) {
     // A recycled slot must not inherit the previous cycle's finalizing hold —
     // nor the outcome observed under it (#1110), which would otherwise paint the
     // new cycle's chip with the old cycle's Failed.
-    Object.assign(record, { finalizingHold: false, censusPhase: '', observedOutcome: '', workView: null });
+    Object.assign(record, { finalizingHold: false, censusPhase: '', observedOutcome: '', observedCause: null, workView: null });
     // The activity clock is cycle state too: a recycled slot ('active') would
     // otherwise open showing the previous cycle's "updated" time.
     record.latestActivityTs = '';
@@ -764,7 +779,7 @@ export function clearStickyCardState(record) {
     record.historicalUnconfirmed = false;
     record.historicalTerminal = null;
     record.replayedEnding = null;
-    record.cardAttempt = record.attemptMetrics = record.quietEffective = undefined;
+    record.cardAttempt = record.attemptMetrics = record.quietEffective = record.spokeElsewhere = undefined;
     record.lastLiveObservedAt = 0;
     return record;
 }
@@ -786,6 +801,16 @@ export const COLLAPSED_ACTIVITY_MAX = 240;
 export function wholeActivityText(value = '') {
     return plainActivityText(value).replace(/\s+/g, ' ').trim();
 }
+
+/** What a frame says of an ending before its wrap-up closes: the outcome takes the chip and its cause, where it says one,
+ *  the line. A calm Stopped beside Finalizing… never stands over the work's last step as if that were why. */
+export function noteObservedEnding(record, { observedOutcome, observedCause }) {
+    if (record.finished || !observedOutcome) return;
+    Object.assign(record, { observedOutcome, observedCause: { outcome: observedOutcome, text: boundActivityPreview(observedCause) } });
+}
+/** The cause of the outcome a card says beside Finalizing…, '' in every other state. */
+export const observedCauseOf = ({ finished, finalizingHold, observedOutcome, observedCause }) => (!finished && finalizingHold
+    && observedCause?.outcome === observedOutcome && observedCause?.text) || '';
 
 export function boundActivityPreview(value = '') {
     const candidate = wholeActivityText(value);

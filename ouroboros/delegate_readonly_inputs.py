@@ -51,12 +51,12 @@ ADDRESS_HEX = 16  # the content folder is the sha256's first 16 hex (receipts ke
 INPUT_FILE_ROOTS = ("active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store",
                     "user_files", "subagent_projects", "deliverables")
 INPUT_FILES_CONTRACT = (
-    "Read-only inputs, every entry mandatory. File {path, root?} from "
-    + ", ".join(INPUT_FILE_ROOTS) + " (skill_payload and others refuse). Omit root to infer from absolute path "
-    "or use active_workspace. {git_range:{base,head,root?,repository?,path?}}: each end is a local commit or "
-    f"{STAGED_INDEX} (snapshot only the index). Empty repository/path use defaults. Full patch and manifest. "
-    "Nonempty selection replaces folderless lineage; omit/null/[] keep it. Bound folders and plan threads keep "
-    "their scope; native read reach governs absolute copies. Preparation is not a read. Documents: attachment_paths.")
+    "Files to read, copied as they are now; if one cannot be taken, nothing starts. {path, root?}: a relative path without "
+    "root is read from active_workspace. {git_range: {base, head, …}}: the patch and file list between two local commits, one of "
+    f"which may be {STAGED_INDEX} for what is staged now; repository says where in root the worktree lies, path keeps it to one "
+    "file or folder. A session without a folder would get this tree's files by itself; a list with an entry replaces them, [] does "
+    "not. In one with a folder the copies lie outside it, so the agent must be able to read there. Sent is not read. Documents: "
+    "attachment_paths.")
 
 
 class InputSelectionError(ValueError):

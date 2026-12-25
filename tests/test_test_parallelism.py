@@ -56,7 +56,12 @@ def test_physical_headroom_parent_slots_and_other_runs_cap_the_same_budget(monke
     for vm in (None, alarming):
         monkeypatch.setattr(budget, "physical_memory", lambda vm=vm: host_memory.MemorySnapshot(
             10 * peak, 4 * peak, False, vm))
-        assert budget.admission(requested, env=env) == budget.Admission(expected, host or budget.HostRuns()), vm
+        admitted = budget.admission(requested, env=env)
+        assert admitted == budget.Admission(expected, host or budget.HostRuns()), vm
+        assert admitted.room_bytes == max(0, 3 - (host.held if host else 0)) * peak  # the same subtraction, kept for the division
+    monkeypatch.setattr(budget, "other_runs", lambda: pytest.fail("the most a run may take asks nothing of other runs"))
+    most = budget.admission(requested, env=env, alone=True)
+    assert (most.workers, most.room_bytes) == (min(requested, inherited or 3, 3), 3 * peak)
 
 
 def test_top_level_test_admission_uses_admission_room_bytes_with_floor_one_and_spares_nested_budget(
@@ -236,14 +241,16 @@ def test_the_ledger_counts_live_leases_and_the_census_counts_unleased_roots(tmp_
     ledger, me = tmp_path / "slots", os.getpid()
     monkeypatch.setattr(budget, "_ledger_dir", lambda: ledger)
     monkeypatch.delenv(budget.NESTED_WORKERS_ENV, raising=False)
-    births = {100: "b100", 300: "b300-reborn", 400: "b400", me: "me"}
+    births = {100: "win-filetime:100", 300: "win-filetime:301", 400: "win-filetime:400", me: "win-filetime:9"}
     monkeypatch.setattr(pl, "pid_is_alive", lambda pid: pid in births)
     monkeypatch.setattr(pl, "process_start_time", lambda pid: births.get(pid, ""))
+    monkeypatch.setattr(pl, "process_start_time_legacy", lambda pid: "a date" if pid == me else "")
     ledger.mkdir()
-    for row in ({"pid": 100, "birth": "b100", "workers": 6, "command": "run_tests.py overlapped"},
+    for row in ({"pid": 100, "birth": "Thu Dec 24 15:28:35 2026", "workers": 6,  # an older checkout wrote ps's date
+                 "command": "run_tests.py overlapped"},
                 {"pid": 200, "birth": "gone", "workers": 4, "command": "dead"},
-                {"pid": 300, "birth": "b300", "workers": 4, "command": "reborn pid"},
-                {"pid": 400, "birth": "b400", "workers": 9, "command": "my own ancestor"}):
+                {"pid": 300, "birth": "win-filetime:300", "workers": 4, "command": "reborn pid"},
+                {"pid": 400, "birth": "win-filetime:400", "workers": 9, "command": "my own ancestor"}):
         (ledger / f"{row['pid']}.json").write_text(json.dumps(row), encoding="utf-8")
     (ledger / "garbage.json").write_text("{not json", encoding="utf-8")
     python, worker = "/opt/py/bin/python3", "import sys;exec(eval(sys.stdin.readline()))"
@@ -274,7 +281,8 @@ def test_the_ledger_counts_live_leases_and_the_census_counts_unleased_roots(tmp_
     lease = budget.SlotLease(3, "run_tests.py node")
     assert {path.name for path in ledger.glob("*.json")} == {"100.json", "400.json", f"{me}.json"}
     assert json.loads((ledger / f"{me}.json").read_text(encoding="utf-8")) == {
-        "pid": me, "birth": "me", "workers": 3, "command": "run_tests.py node"}
+        "pid": me, "birth": "a date" if pl.IS_MACOS else births[me],  # what an older checkout there compares
+        "kernel_birth": births[me], "workers": 3, "command": "run_tests.py node"}
     lease.close()
     assert sorted(path.name for path in ledger.glob("*.json")) == ["100.json", "400.json"]
     # A child with a parent allocation holds no row. An unreadable table is disclosed, never a silent zero,
@@ -432,7 +440,7 @@ def test_preflight_keeps_the_admission_it_measured_before_the_run(tmp_path, monk
     assert env[budget.NESTED_WORKERS_ENV] == "2"
     # The admission's facts travel with the run's evidence (`result.json` `workers`).
     assert preflight_runner.recorded_admission(tmp_path) == {
-        "workers": 2, "held_by_other_runs": 4, "leases": [[100, "run_tests.py overlapped"]],
+        "workers": 2, "room_bytes": 0, "held_by_other_runs": 4, "leases": [[100, "run_tests.py overlapped"]],
         "unleased_roots": [[700, "python3 -m pytest"]], "note": "", "memory_wait": None}
 
 

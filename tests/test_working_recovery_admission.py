@@ -406,6 +406,8 @@ def test_invalid_governing_resume_refuses_without_falling_back(host, tmp_path, m
         assert not task_admission.record_project_dispatch_possible(row), "the final projector refuses"
     workers.assign_tasks()
     workers.assign_tasks()
+    if fault == "stop":  # the pass leaves a row that ran to its Stop, which saves its work first
+        queue.drive_cancel_intent_scope("held")
     assert len(sent) == 1, "no handoff and no fallback to the earlier saved work"
     stored, pause = load_task_result(host.root, "held"), budget_pause.budget_pause_row(host.root, "held")
     assert stored["admitted_dispatch_attempt"] == (3 if fault == "newer_mark" else 2)

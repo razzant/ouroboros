@@ -242,6 +242,43 @@ def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str, recorded: A
     return reason, detail, facts
 
 
+def _authority_refusal(exc: Any) -> Dict[str, Any]:
+    """Refused before any START row or POST; not a budget limit."""
+    return {"reason": "billing_authority_unavailable", "billing_authority": exc.kind, "detail": (
+        f"{exc}. No delegated session was started. "
+        + ("This task's billing lineage is missing or not its own; neither waiting nor a budget change repairs it."
+           if exc.kind == "refused" else
+           "The authority could not be read; a later start rereads it once the cause is fixed."))}
+
+
+def spent_work_refusal(drive: pathlib.Path, task_id: str) -> Dict[str, Any]:
+    """The first question of a fresh start, before it prepares anything: what a reservation asks for every model call
+    of the tree, since a subscription session reserves no money and nothing else asked it. ``BudgetExceeded`` leaves
+    for a work whose own limit is spent, so the caller rests as on its next model call. The installation's total pays
+    for no subscription and is not read. A ledger that cannot be read is the refusal returned here, never room. A
+    replay, a lookup and an adoption start nothing new and do not ask."""
+    from ouroboros import usage_accounting as ua, usage_store
+    from ouroboros._usage_wait import retry_presend
+    from ouroboros.usage_admission import authority_unavailable, raise_work_refusal
+    from ouroboros.usage_ledger import BillingAuthorityUnavailable, UsageAccountingError
+
+    def ask() -> None:
+        _request, scope = ua._merge_scope(ua.AttemptRequest(model="", provider="", task_id=task_id, drive_root=drive))
+        with usage_store.read(ua._drive_root(scope.drive_root)) as view:
+            raise_work_refusal(view, scope, stash=False)
+
+    try:
+        retry_presend(ask, check=False)
+    except ua.BudgetExceeded as spent:
+        spent.effect_not_started = True  # the calls beside it in one response keep their results (``batch_member_text``)
+        raise
+    except BillingAuthorityUnavailable as exc:
+        return _authority_refusal(exc)
+    except UsageAccountingError as exc:
+        return _authority_refusal(authority_unavailable("unreadable", task_id, f"read_failed:{type(exc).__name__}"))
+    return {}
+
+
 def claimed_start_request(
     drive: pathlib.Path, *, actor_ctx: Any = None, initial_bootstrap: bool = False,
     after_initial_refusal: str = "",
@@ -297,12 +334,7 @@ def claimed_start_request(
                 return False, refusal
             return _claimed(drive, actor_ctx, initial_bootstrap, request_row, serving_store_id, after_initial_refusal)
     except BillingAuthorityUnavailable as exc:
-        # Refused before any START row or POST; not a budget limit.
-        return False, {"reason": "billing_authority_unavailable", "billing_authority": exc.kind, "detail": (
-            f"{exc}. No delegated session was started. "
-            + ("This task's billing lineage is missing or not its own; neither waiting nor a budget change repairs it."
-               if exc.kind == "refused" else
-               "The authority could not be read; a later start rereads it once the cause is fixed."))}
+        return False, _authority_refusal(exc)
 
 
 def _replay_denied(drive: pathlib.Path, gateway: Any, row: Dict[str, Any], serving_store_id: Any) -> Dict[str, Any]:

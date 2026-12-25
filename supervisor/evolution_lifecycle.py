@@ -20,7 +20,7 @@ from ouroboros.host_notice import fields, fixed_source, phrase
 from ouroboros.cost_projection import honest_cost_pair_amount
 from ouroboros.evolution_fingerprint import canonical_objective_fingerprint
 from ouroboros.outcomes import normalize_outcome_axes
-from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
+from ouroboros.utils import JsonDamaged, atomic_write_json, read_json_dict, read_json_strict, utc_now_iso
 from supervisor.evolution_cleanup import _cleanup_worktree_after_cycle, cleanup_fields, publish_cleanup
 
 log = logging.getLogger(__name__)
@@ -55,6 +55,7 @@ def _read_evolution_campaign(drive_root: Optional[pathlib.Path] = None) -> Dict[
 # state flag and whether or not cancellation finished. Only an owner-sourced successful
 # ``start_evolution_campaign`` clears them.
 _STOP_LATCH = {"stopped": False}
+_CAMPAIGN_UNREAD = {"said": ""}  # the failure the idle tick last logged: said once, not at every tick
 _OWNER_START_SOURCES = frozenset({"owner", "owner_chat"})
 
 
@@ -166,13 +167,27 @@ def enqueue_evolution_task_if_needed() -> None:
     owner_chat_id = st.get("owner_chat_id")
     if not owner_chat_id:
         return
-    campaign = q._read_evolution_campaign()
+    damaged = False
+    try:
+        campaign = read_json_strict(_evolution_campaign_path()) or {}
+        _CAMPAIGN_UNREAD["said"] = ""
+    except JsonDamaged:  # it says nothing any more, and a new campaign is not written over it
+        campaign, damaged = {}, True
+    except OSError as exc:  # not read is no campaign that ended: nothing is turned off below, and the next tick asks again
+        if _CAMPAIGN_UNREAD["said"] != str(exc):
+            _CAMPAIGN_UNREAD["said"] = str(exc)
+            log.warning("Evolution waits: its campaign was not read: %s", exc)
+        return
     if evolution_stop_reason(campaign):
         return
     has_authority = all(str(campaign.get(key) or "").strip() for key in ("id", "source"))
     if campaign.get("status") != "active" or not has_authority:
-        q.disable_evolution_authority("bare_flag_disabled", campaign_id=str(campaign.get("id") or ""))
-        text, said = phrase("evolution_authority_missing", "Evolution stayed off: the enable flag had no active "
+        q.disable_evolution_authority("campaign_damaged" if damaged else "bare_flag_disabled",
+                                      campaign_id=str(campaign.get("id") or ""))
+        text, said = phrase("evolution_campaign_damaged", "Evolution stayed off: its saved campaign can't be read. Restore "
+                            "state/evolution_campaign.json from a copy or delete that file, then use /evolve start."
+                            ) if damaged else phrase(
+                            "evolution_authority_missing", "Evolution stayed off: the enable flag had no active "
                             "campaign authority. Use /evolve start to begin a fresh campaign.")
         q.send_with_budget(
             int(owner_chat_id), f"🧬 {text}", progress_meta=said,
@@ -192,7 +207,7 @@ def enqueue_evolution_task_if_needed() -> None:
     # pause once; entry points already refuse new starts up front.
     block = q.evolution_block_reason()
     if block:
-        q.pause_evolution_campaign("blocked in light runtime mode")
+        q.pause_evolution_campaign("access_light")
         q.disable_evolution_projection()
         q.send_with_budget(int(owner_chat_id), block, progress_meta=evolution_light_notice(),
                            role="system", system_type="evolution_notice")
@@ -262,7 +277,7 @@ def enqueue_evolution_task_if_needed() -> None:
             if transaction.get("admission_refused", {}).get("reason") != reason:
                 log.warning("evolution cycle %s was not admitted (%s); retrying on the next pass", tid, reason)
             return
-        q.pause_evolution_campaign(f"admission_refused:{reason}")
+        q.pause_evolution_campaign(reason)
         q.disable_evolution_projection()
         q.send_with_budget(  # the admission's code and detail are the notice's details (DESIGN principle 7)
             int(owner_chat_id), fixed_source("evolution_admission_refused"),
@@ -345,10 +360,8 @@ def _write_evolution_campaign(
             state.release_file_lock(lock_path, lock_fd)
 
 
-_LIGHT_MODE_BLOCK = ("Evolution campaigns are self-modification work and require runtime "
-                     "mode 'advanced' or 'pro'. The runtime is in 'light' mode "
-                     "(self-modification is disabled), so no campaign was started. Switch "
-                     "the runtime mode in Settings to evolve.")
+_LIGHT_MODE_BLOCK = ("Evolution campaigns are self-modification work and need Access above Light, so none runs now. "
+                     "Choose a higher level in Settings › Permissions and checks and restart Ouroboros.")
 
 
 def evolution_light_notice() -> dict:
@@ -438,6 +451,7 @@ def start_evolution_campaign(objective: str = "", *, source: str = "owner", orig
             campaign.update({k: v for k, v in consciousness_origin_metadata(origin).items() if not campaign.get(k)})
             campaign["status"] = "active"
             campaign.pop("pause_reason", None)
+            campaign.pop("pause_detail", None)
             campaign["updated_at"] = now
         generation = current_evolution_boot_generation()
         if generation:
@@ -455,14 +469,15 @@ def start_evolution_campaign(objective: str = "", *, source: str = "owner", orig
         state.release_file_lock(state.STATE_LOCK_PATH, lock_fd)
 
 
-def pause_evolution_campaign(reason: str = "") -> Dict[str, Any]:
+def pause_evolution_campaign(reason: str = "", detail: str = "") -> Dict[str, Any]:
     """Pause the active evolution campaign without deleting its state.
 
     RESUMABLE: a later ``/evolve start`` resumes the SAME campaign in place
     (start_evolution_campaign treats ``paused`` as resumable). Used by the system
-    breakers (light mode, a refused consciousness admission, blocked bootstrap or
-    restart) — NOT by an owner stop. For an owner stop use
-    ``complete_evolution_campaign`` (terminal).
+    breakers (light mode, a refused consciousness admission, a blocked bootstrap or
+    its own restart) — NOT by an owner stop. For an owner stop use
+    ``complete_evolution_campaign`` (terminal). ``reason`` is a code, said in words by the
+    Evolution page (``PAUSED_BY`` in evolution.js); ``detail`` is what a refusal said, its first line.
     """
     from supervisor import state
 
@@ -476,6 +491,7 @@ def pause_evolution_campaign(reason: str = "") -> Dict[str, Any]:
             campaign["status"] = "paused"
             campaign["updated_at"] = utc_now_iso()
             campaign["pause_reason"] = str(reason or "")
+            campaign["pause_detail"] = (str(detail or "").splitlines() or [""])[0]
             if not _write_evolution_campaign(campaign, _state_lock_held=True):
                 return {}
         return campaign
@@ -536,6 +552,7 @@ def complete_evolution_campaign(
                 campaign.pop("active_transaction", None)
             campaign.pop("post_task_backlog_id", None)
             campaign.pop("pause_reason", None)
+            campaign.pop("pause_detail", None)
             campaign["status"] = str(status or "stopped")
             campaign["updated_at"] = now
             campaign["completed_at"] = now

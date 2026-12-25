@@ -407,7 +407,7 @@ def test_split_review_continuity_keeps_local_marker_and_canonical_history(tmp_pa
                     review_status_host_section(load_state(canonical), repo, canonical, execution_root=own)):
         for text in (section.full_text, section.operative_view):
             assert "invalidated_by=task child-editor" in text
-        assert ("commit=reviewed" in section.full_text) == canonical_history
+        assert ("subject=reviewed" in section.full_text) == canonical_history
 
 
 @pytest.mark.parametrize("damage", ["missing", "no checkout"])

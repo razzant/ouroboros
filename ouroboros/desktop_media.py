@@ -35,6 +35,7 @@ LINUX_DESKTOP_KEYS = (
 )
 _HOST_PREFIX = "OUROBOROS_DESKTOP_HOST_"
 _HOST_SAVED = "OUROBOROS_DESKTOP_ENV_SAVED"
+HOST_GLES = "libGLESv2.so.2"  # never shipped: scripts/bundle_linux_gtk.py HOST_LIBRARIES
 
 
 def host_environment(base=None) -> dict[str, str]:
@@ -159,6 +160,20 @@ def attach_media_permissions(window, origin):
     return window
 
 
+def _window_past_the_proxy() -> None:
+    """WebKitGTK asks the environment's proxy for 127.0.0.1 too, so behind one the window of a healthy server stays
+    empty. This computer's names join the environment's own exceptions; the server and its children inherit them, which
+    on Linux hides no other proxy settings (``loopback_http`` says where it would)."""
+    from urllib.request import getproxies_environment
+
+    if not {"http", "all"} & set(getproxies_environment()):  # the window opens plain http
+        return
+    for name, other in (("no_proxy", "NO_PROXY"), ("NO_PROXY", "no_proxy")):  # programs differ in which they read
+        own = [part.strip() for part in os.environ.get(name, os.environ.get(other, "")).split(",")]
+        if "*" not in own:
+            os.environ[name] = ",".join(dict.fromkeys([*filter(None, own), "localhost", "127.0.0.1"]))
+
+
 def prepare_linux_bundle(bundle_dir) -> None:
     """Restore the shipped GTK resource paths after frozen GI runtime hooks.
 
@@ -170,6 +185,7 @@ def prepare_linux_bundle(bundle_dir) -> None:
     import os
     from pathlib import Path
 
+    _window_past_the_proxy()
     root = Path(bundle_dir) / "linux-gtk"
     if not (root / "manifest.json").is_file():
         return
@@ -193,6 +209,23 @@ def prepare_linux_bundle(bundle_dir) -> None:
     os.environ["XDG_DATA_DIRS"] = ":".join([share, *(p for p in existing if p != share)])
     os.environ["PYWEBVIEW_GUI"] = "gtk"
     os.chdir(root)
+
+
+def require_host_gles() -> None:
+    """Refuse the packaged window before GTK starts when this computer's GLES library does not load.
+
+    The shipped libepoxy opens it at the first GLES call and abort()s the
+    launcher on failure, which no later handler can turn into the browser
+    fallback. GTK and Qt outside the package keep their own answer.
+    """
+    if os.environ.get(_HOST_SAVED) != "1":
+        return
+    import ctypes
+
+    try:
+        ctypes.CDLL(HOST_GLES)
+    except OSError as exc:  # the frozen launcher's ctypes keeps the loader's own reason in __cause__
+        raise OSError(f"this computer's {HOST_GLES} does not load: {exc.__cause__ or exc}") from exc
 
 
 def display_ready(backend) -> tuple[bool, str]:

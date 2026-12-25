@@ -180,16 +180,6 @@ _SETTLE_UNTIL: List[float] = [0.0]  # the monotonic end of the current stop's on
 _queue_lock = MeasuredRLock()
 
 
-class QueueReadTimeout(RuntimeError):
-    """A bounded observation could not take Q; it did not sample the queue."""
-
-
-def queue_read_options(deadline: float) -> dict[str, bool | float]:
-    """Spend the remaining monotonic budget; let Q record the actual acquisition site."""
-    remaining = deadline - _monotonic() if deadline else 0.0
-    return {"timeout": remaining} if remaining > 0 else {"blocking": False}
-
-
 class QueueReturnCut(list):
     """The rows the door could actually see, and whether the saved queue still owed rows then."""
 
@@ -782,8 +772,7 @@ def enqueue_task(
     return t
 
 
-_INTAKE_CLOSED = {"_admission_blocked": "restart_intake_closed",
-                  "_admission_detail": "a restart took its returns before this admission's receipt"}
+_INTAKE_CLOSED = {"_admission_blocked": "restart_intake_closed"}
 _RECEIPT_MISSING = {"_admission_blocked": "scheduled_result_persist_failed",
                     "_admission_detail": "its durable scheduled receipt could not be persisted"}
 _RECORD_TAKEN = {"_admission_blocked": "duplicate_task_id", "_admission_detail": "another record holds this task id"}
@@ -1160,7 +1149,8 @@ def _consciousness_admission_block(task: Dict[str, Any], window: Optional[Dict[s
         spent = "unknown" if known is None else f"${float(known):.2f}{at_least}"
         return ("consciousness_allowance_exhausted", (
             f"{spent} of ${window['limit_usd']:.2f} "
-            f"known spend in the last 24 h{holds}; resets at {window['resets_at'] or 'unknown'}"
+            f"known spend in the last 24 h{holds}; a cost leaves this count at most 24 h after it was made, the oldest "
+            f"counted call by {window['resets_at'] or 'an unknown time'}"
         ))
     return None
 
@@ -1451,7 +1441,7 @@ def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]]
         detail = "Global budget exhausted: no new cycle starts until the limit allows one. The campaign stays on."
     elif enabled and (PENDING or project):
         status = "waiting_for_idle"
-        detail = "Waiting for active tasks to finish before the next evolution cycle."
+        detail = "The next cycle starts once no other task is left, paused ones included. Activity lists them."
     elif enabled:
         status = "idle_ready"
         detail = "Idle and ready to queue the next evolution cycle."

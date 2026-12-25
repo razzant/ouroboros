@@ -4,8 +4,8 @@ Extracted whole from ``context.py`` at its module ceiling (v7 leaf) so the
 facts the runtime section renders keep one home: the project room a task sits in,
 the budget rails it runs under, how the run learns the time (its capture instant
 labels the Recent/Drive snapshots), the body's own dated facts (``vitals_fact``, beside
-``storage_fact``; ``admission_observation`` beside an unconfirmed start's receipt), and the
-configured delegation route with its honestly-labeled historical observations.
+``storage_fact``), and the configured delegation route with its honestly-labeled historical
+observations.
 Each returns a plain projection and reads no context state, so nothing here can
 change what the section MEANS — only what it reports. ``context`` re-exports the
 start-of-task builders, so historical imports and monkeypatch targets keep working
@@ -15,12 +15,14 @@ unchanged; ``round_clock_fact`` is the per-round time segment of the facts line
 
 from __future__ import annotations
 
+import json
 import logging
 import pathlib
 from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.task_pacing import in_task_cost_ceiling_disclosure as _in_task_cost_ceiling
 from ouroboros.config import runtime_setting
+from ouroboros.utils import one_line
 
 log = logging.getLogger(__name__)
 
@@ -115,11 +117,13 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
     Calendar time since this task's clock origin and execution time (the carried
     offset, quota waits, budget pauses and warm sleep excluded) are named apart; the
     execution limit names its basis; the calendar deadline stays its own axis; the
-    host's local finalization instant exists only for an explicit deadline or
+    host's conditional finalization reserve exists only for an explicit deadline or
     execution budget (``loop_round_limits._maybe_deadline_local_finalize``). A
     missing start is unknown, never zero; every value is as of the one sample
     instant, with the live wait owner's clock when it owns this task and otherwise
     the same carriers ``model_wait.execution_window_remaining_for_context`` reads.
+    A turn that answers a person counts from their message, not from its own start
+    (``_person_clock``), and names its working time only beside a limit that spends it.
     An owner turn in this process ends the segment with its own wait so far
     (``_owner_wait_fact``); a wake, a pooled task or a resume has none.
     """
@@ -129,7 +133,7 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
     from ouroboros.context_budget import delta_segment, with_gloss
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.model_wait import budget_paused_seconds, current_model_wait, execution_elapsed_seconds
-    from ouroboros.task_pacing import effective_finalization_reserve_sec
+    from ouroboros.task_pacing import effective_finalization_reserve_sec, finalization_reserve_fact
 
     def stamp(epoch: float) -> str:
         return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -149,7 +153,9 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
             paused = budget_paused_seconds(getattr(ctx, "budget_pause_resume", None) or {})
         executed = execution_elapsed_seconds({**meta, "started_at": start, "budget_paused_sec": paused}, now)
         left = None if limit is None else max(0.0, limit - executed)
-    if start is None:
+    if asked := _person_clock(ctx, meta, now, carried, delta_state):
+        parts.append(asked)
+    elif start is None:
         if carried is not None and delta_state is not None:
             delta_segment(parts, carried, delta_state, "clock_start", "wall elapsed unknown (no recorded start)")
         else:
@@ -162,7 +168,9 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
             parts.append(f"wall {max(0.0, now - start) / 60:.1f} min since start {start_iso}")
             if delta_state is not None:
                 delta_state["clock_start"] = start_iso
-    if executed is None:
+    if asked and limit is None:
+        pass  # nothing here spends my working time, and beside the person's clock it only misleads
+    elif executed is None:
         if carried is not None and delta_state is not None:
             delta_segment(parts, carried, delta_state, "clock_exec_state", "execution elapsed unknown")
         else:
@@ -195,10 +203,63 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
         parts.append(f"deadline {stamp(deadline.timestamp())}, {(deadline.timestamp() - now) / 60:.1f} min left")
     if bounds:
         grace = effective_finalization_reserve_sec(ctx)
-        parts.append(f"host requests one tool-less final answer at ~{stamp(now + max(0.0, min(bounds) - grace))} "
-                     f"({grace / 60:.1f} min before the nearer explicit bound)")
+        nearest = min(bounds)
+        head, gloss = finalization_reserve_fact(
+            nearest, grace, at_iso=stamp(now + nearest - grace) if nearest > grace else None)
+        parts.append(with_gloss(carried, delta_state, "clock_finalize", head, gloss))
     parts.extend(filter(None, [_owner_wait_fact(ctx)]))
     return "; ".join(parts)
+
+
+def _person_clock(ctx: Any, meta: Dict[str, Any], now: float, carried: Optional[Dict[str, str]],
+                  delta_state: Optional[Dict[str, Any]]) -> str:
+    """The clock of a place's turn a person opened: how long ago they wrote (as the connector recorded it, by the
+    arrival's own rule: a time later than its receipt is none), how long the message was on its way to me and whether
+    this turn tried to write there. The date and the way are said once. "" for a program's message or a mere change,
+    for any other work and for a message whose time nobody recorded. A fact without a threshold or advice: what the
+    wait asks of me is my judgment."""
+    from ouroboros.dialogue_provenance import AUTHOR_LABEL_MAX, MACHINE_ORIGIN
+    from ouroboros.place_guard import message_calls
+    from ouroboros.place_intake import observed_change
+    from ouroboros.presence_history import instant
+
+    presence = meta.get("presence") if meta.get("presence_event_identity") else None
+    if not isinstance(presence, dict):
+        return ""
+    event = presence.get("event") or {}
+    message, actor = event.get("message") or {}, (meta.get("focus") or {}).get("actor") or event.get("actor") or {}
+    if actor.get("is_bot") or actor.get("origin") == MACHINE_ORIGIN or observed_change(message):
+        return ""
+    wrote, reached = instant(message.get("sent_at")), instant(presence.get("recorded_at"))
+    if wrote and reached and wrote > reached:
+        wrote = None
+    since = wrote or reached
+    if since is None:
+        return ""
+
+    def minutes(at: Any) -> str:
+        return f"{max(0.0, now - at.timestamp()) / 60:.1f} min ago"
+
+    # Their name is their own words: one quoted line, bounded, without control characters or the row's ``|``.
+    names = (one_line(actor.get(key)).replace("|", "/") for key in ("display_name", "username", "platform_actor_id"))
+    who = json.dumps(next(filter(None, names), "a person")[:AUTHOR_LABEL_MAX], ensure_ascii=False)
+    calls, mine = message_calls(ctx, str(event.get("conversation_key") or "")), ""
+    if getattr(ctx, "_message_address_unknown", False):
+        calls = None  # some words left without naming a conversation: whether and when they landed here is not known
+    if last := instant(calls[-1].get("at")) if calls else None:
+        mine = f"; this turn last tried to write here {minutes(last)}"  # a call, not proof of delivery
+    elif calls == [] and int(getattr(ctx, "task_attempt", None) or 1) == 1 and not getattr(ctx, "_restored_send_unknown", False):
+        mine = "; no message from this turn here is on record yet"  # unsaid where one may have left unseen
+    at = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+    head = f"opened by {who}, " + (f"who wrote {minutes(since)}" if wrote else f"whose message reached me {minutes(since)}")
+    if carried is not None and delta_state is not None and carried.get("clock_start") == at:
+        return head + mine
+    if delta_state is not None:
+        delta_state["clock_start"] = at
+    way = f"{max(0.0, (reached - wrote).total_seconds()) / 60:.1f}" if wrote and reached else "0.0"
+    once = (f"{at}; when it was written is unknown" if not wrote else
+            f"{at}; it reached me {way} min after that" if way != "0.0" else at)
+    return f"{head} ({once}){mine}"
 
 
 def _owner_wait_fact(ctx: Any) -> str:
@@ -503,7 +564,7 @@ def storage_fact(data_root: Any, *, observed_at: Optional[str] = None) -> Option
     data folder's disk, read fresh with or without a count, in bytes and the Storage page's decimal GB with
     when it was read (``disk_view``) and the preceding dated reading (``previous_free``); what every retirer holds and why
     (``holds``: by remover, each class with its count, one example and since when, from the job rows the
-    server's five retirer passes and the copy-retirement pass's engine record keep; never an engine call while a
+    five retirer passes and the copy-retirement pass's engine record keep; never an engine call while a
     turn is prepared) and what the last pass of each released; the last finished storage count when there
     is one (when it was counted, what Ouroboros owns and how many items it could not read, the growth since
     the count before, flagged when either count had unreadable items, and the task containers' write amplification
@@ -833,16 +894,30 @@ def _runtime_facts(root: pathlib.Path) -> Tuple[str, str]:
 
 
 def _last_update(root: pathlib.Path) -> str:
-    """The retained managed update in one line: outcome and target, the first model call's waits before
+    """The retained managed update in one line: outcome and target; for one that did not land its reason, what
+    blocked it and the restart it still asks of this very server; the first model call's waits before
     and after (from acceptance where measured, and the handler's), RSS before and after (named peak when a
     side only knew its high-water mark), the duty overruns the newest side counted; "" without a retained attempt."""
+    from ouroboros.gateway.update_progress import STATE_KEY, _generation
     from ouroboros.update_generation_facts import first_call_words, projection
+    from ouroboros.utils import read_json_dict
 
-    facts = projection(drive_root=root)
+    state = read_json_dict(root / "state" / "state.json") or {}
+    facts = projection(state=state)
     if not isinstance(facts, dict):
         return ""
     sides = [(name, facts[name]) for name in ("before", "after") if isinstance(facts.get(name), dict)]
     text = f"{facts.get('outcome')} {str(facts.get('target_sha') or '')[:12]}"
+    if facts.get("outcome") != "applied":
+        record = state[STATE_KEY]
+        blockers = record.get("blockers") or []  # the first five, as the panel's own notice shows them
+        why = [" ".join(str(item).split()) for item in (record.get("reason") or record.get("error"), *blockers[:5]) if item]
+        if len(blockers) > 5:
+            why.append(f"{len(blockers) - 5} more")
+        if record.get("restart_required") and record.get("generation") == _generation():
+            why.append("needs a restart")
+        if why:
+            text += f" ({'; '.join(why)})"
     if not sides:
         return text
     text += ": first model call " + " → ".join(
@@ -935,30 +1010,6 @@ def vitals_fact(data_root: Any, *, observed_at: str, captured_at: Optional[str] 
         log.debug("vitals fact unavailable", exc_info=True)
         return None
     return fact
-
-
-def admission_observation(data_root: Any, *, observed_at: str) -> str:
-    """The body as recorded beside an admission not confirmed in time, each source with its own clock.
-    The published queue gives running and waiting counts at the snapshot's stamp and age
-    (``_queue_context_fact``; a correspondent's Presence turn is not the owner's work). The newest
-    ``supervisor_load`` row gives observed max event waits in its past window and backlog at its sample
-    stamp, not the lag now. Use the same bounded readers as Runtime once per receipt; no HTTP, no history
-    scan, no verdict. An absent source is unknown, never zero. Never raises."""
-    root = pathlib.Path(data_root)
-    try:
-        queue = _queue_context_fact({"budget_drive_root": str(root)})
-        running, waiting, age = queue.get("running_count"), queue.get("pending_count"), queue.get("age_sec")
-        clock = _clock(queue.get("ts"), observed_at)
-        when = f"at {clock} UTC ({_sec(age)} old)" if clock and age is not None else "at an unreadable time"
-        parts = ["Queue: unknown (no readable snapshot)." if running is None else
-                 f"Queue as recorded {when}: {running} running, {'unknown' if waiting is None else waiting} waiting."]
-        load = _supervisor_tail(root).get("load")
-        parts.append(f"Server load as recorded {_event_waits(load, observed_at)}." if isinstance(load, dict)
-                     else "Server load: unknown (no supervisor_load row in the journal's recent tail).")
-    except Exception:  # a fact beside a receipt never breaks the receipt
-        log.debug("admission observation unavailable", exc_info=True)
-        return "Queue and server load: unknown (unreadable)."
-    return " ".join(parts)
 
 
 def body_facts(data_root: Any, *, observed_at: str) -> Dict[str, Any]:

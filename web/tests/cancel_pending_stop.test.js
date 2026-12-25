@@ -11,6 +11,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
+import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { taskTerminalSummary } from '../modules/log_events.js';
 import { ElementStub, installDom, restoreDom, toastMessages, walkCard } from './chat_dom_fixture.js';
 
@@ -135,6 +136,15 @@ test('control: a Stop the server refuses raises the Cancel failed toast in the s
         seen.toasts);
 });
 
+test('on another interface language that toast asks for its words, never for the server\'s reason', async (t) => {
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: {} });
+    t.after(() => applyPayload({ language: '', english: true, entries: {} }));
+    const seen = await stopNowAnsweredWith('quill-root', 503, { error: 'Quill 7 holds this task', task_id: 'quill-root' });
+    assert.deepEqual(seen.toasts.filter((text) => /Quill/.test(text)).map((text) => tx(text)), ['Cancel failed: Quill 7 holds this task']);
+    assert.deepEqual(pendingMisses().filter((key) => /quill|^cancel failed/i.test(key)), ['Cancel failed: {reason}']);
+});
+
 // Each answer a Stop can get: accepted while task_done publication is lost, already
 // gone, refused. All three read the durable record through one reconcile, so the cases
 // that exercise that reconcile's own decisions need only the accepted path.
@@ -160,7 +170,7 @@ const CASES = [
     { answers: ALL, when: 'a detail read answered with an error proves nothing', detail: null, card: UNREAD },
     { answers: ALL, when: 'a detail read that gets no answer proves nothing', detail: new Error('offline'), card: UNREAD },
     { answers: [ACCEPTED], when: 'a failed record shows its own outcome and cause', detail: CAUSED,
-        card: { finished: '1', phase: 'Failed', line: taskTerminalSummary(CAUSED).activityPreview } },
+        card: { finished: '1', phase: 'Stopped', line: taskTerminalSummary(CAUSED).activityPreview } },
     { answers: [ACCEPTED], when: 'the terminal alias done closes the card', detail: { status: 'done' },
         card: { finished: '1', phase: 'Done' } },
     { answers: [ACCEPTED], when: 'the card stays open while post-task synthesis is open',

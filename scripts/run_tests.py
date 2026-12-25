@@ -5,6 +5,11 @@
     python scripts/run_tests.py --selected --base HEAD  commit/PR floor + affected tests, with both lanes
     python scripts/run_tests.py --selected --keep-going ...  the same, but a red lane does not skip the next
     python scripts/run_tests.py --selected --each-commit ...  also what each first-parent commit since --base changed
+    python scripts/run_tests.py --selected --plan ...  the machines that share its xdist pass; --part K/N runs one share of
+                                                 it, --parts N --parts-from DIR takes over what they finished and does the rest
+    python scripts/run_tests.py --whose --base B [TESTS]  a change's affected tests (or the named ones); each red runs again
+                                                 alone, then on B, and the last lines say what the change broke and what
+                                                 was red before it (--screens: the browser tests it touches)
     python scripts/run_tests.py --node            only the complete Node lane (CI runs it as its own step)
     python scripts/run_tests.py --evidence-dir DIR  pytest diagnostics in DIR/<phase>, passed by argv; with --node, DIR/node.json
     python scripts/run_tests.py tests/test_x.py  focused run; every argument is forwarded to pytest
@@ -32,11 +37,12 @@ Conftest isolates test roots.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
-import platform
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -60,6 +66,14 @@ _INTERRUPT_EXPORT_SEC, _INTERRUPT_TERM_SEC = 7, 2  # busy xdist workers already 
 # selected run sets it aside with an attempt's files; the producer and its readers take it from this file
 # (tests/ci_verdicts.py), which is why this module's top level stays stdlib imports and definitions.
 SESSION_UNAVAILABLE = "evidence-session-unavailable"
+# The test source one machine of post-merge.yml takes on (``--plan``). The slowest hosted Windows machine seen needs six to
+# seven minutes a megabyte (AMD family 25, four workers, 24 December 2026; the newest needs under two), so a share takes it
+# less than two thirds of the step's 280 minutes. It runs its share in so many passes: one that a dead worker breaks off costs
+# the machine that answers for them all a part of a share, and a further pass costs the slowest machine two or three minutes.
+MACHINE_BYTES, MACHINE_PASSES = 25_000_000, 4
+# How many times an xdist pass goes on after a test took its worker with it (``_goes_on``). Each costs a quarter of an hour for a
+# test that hangs and some minutes for what it left, and beside its share the slowest machine has about an hour.
+FURTHER_ROUNDS = 3
 
 
 def _cpu_default() -> int:
@@ -83,20 +97,6 @@ def _pass_slots(argv: list[str], workers: int) -> int:
         if arg == "--workers" and index + 1 < len(argv) and argv[index + 1].isdecimal():
             return min(int(argv[index + 1]), workers)
     return 1
-
-
-def _github_identity() -> dict:
-    """The commit, run and attempt this invocation runs under, spelled as tests/ci_evidence.py `_identity` writes them
-    (empty strings outside Actions). selection.json carries it: a pass that lost its public journal and export still
-    leaves its private inventory here, and this record alone says which run wrote it."""
-    return {name: os.environ.get("GITHUB_" + name.upper(), "") for name in ("sha", "run_id", "run_attempt")}
-
-
-def _system() -> str:
-    """linux, windows or the host's lowercase name, as tests/ci_verdicts.py `platform_name` spells a session's system
-    (spelled out here: this module's top level stays stdlib, and a fixture checkout may lack that file)."""
-    value = platform.system().lower()
-    return "linux" if value.startswith("linux") else "windows" if value.startswith(("win", "cygwin")) else value
 
 
 def _fold(current: int, code: int) -> int:
@@ -329,15 +329,16 @@ def _node_only(evidence: pathlib.Path | None) -> int:
 
 
 def _retain_selected_evidence(root: pathlib.Path) -> None:
-    """Park the previous battery's fixed files together before any lane can replace them.
+    """Park the files an earlier run left here (``--selected``, ``--whose``) together before any lane can replace them.
 
     The shared suffix pairs private inventory and selection with each pass's public export and
     journal. No archived file takes a current filename, even when the new run skips a pass.
     """
     from uuid import uuid4
 
-    labels = ("parallel", "serial")
-    paths = [root / "selection.json", *(root / f"inventory-{label}.jsonl" for label in labels),
+    labels = sorted({"parallel", "serial", *(path.stem.removeprefix("inventory-") for path in root.glob("inventory-*.jsonl")
+                                             if ".previous-" not in path.name)})
+    paths = [root / "selection.json", root / "whose.json", *(root / f"inventory-{label}.jsonl" for label in labels),
              *(root / label / name for label in labels for name in ("results.json", "events.jsonl", SESSION_UNAVAILABLE))]
     previous = [path for path in paths if path.is_symlink() or path.is_file()]
     if not previous:
@@ -359,10 +360,112 @@ def _retain_selected_evidence(root: pathlib.Path) -> None:
     print(f"=== selected: earlier evidence kept with suffix {suffix}", flush=True)
 
 
-def _selected(args, evidence) -> int:
-    from ouroboros.preflight_inventory import inventory_problem, launch_args, read_inventory, selection_passes
-    from ouroboros.preflight_probe import probe_dir, record_admission, write_worker_probe
+def _keep(path: pathlib.Path, record: dict) -> None:
+    """Put ``record`` in the place of the one at ``path``: a run cut here leaves the last whole one. Its draft holds raw test
+    ids too, and the dot of its name keeps it out of every artifact."""
+    draft = path.with_name("." + path.name)
+    draft.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    draft.replace(path)
+
+
+def _select(args):
+    """The selection the options ask for. A --defer-full leg, escalated or not, runs every web test; its Python scope is this."""
     from ouroboros.test_selection import select_tests
+
+    return select_tests(REPO, base=args.base or "HEAD", extra_tests=args.extra_test, full_tests=args.full_tests,
+                        test_reason=args.test_reason, each_commit=args.each_commit, whole_node=args.defer_full)
+
+
+def _plan(args) -> int:
+    """``--plan``: the machines that share this selection's xdist pass beside the one that answers for it, as the numbers of
+    a workflow's matrix: one for each ``MACHINE_BYTES`` of its modules begun, none where one machine is enough."""
+    summary = os.environ.pop("GITHUB_STEP_SUMMARY", "")  # what is deferred, the run that answers for the selection says once
+    selection = _select(args)
+    if args.defer_full and selection.tier == "full":
+        selection = _defer_full(selection)
+    size = sum((REPO / path).stat().st_size for path in selection.files)
+    count = -(-size // MACHINE_BYTES)
+    numbers = list(range(1, count + 1)) if count > 1 else []
+    said = (f"{len(selection.files)} modules, {size / 1e6:.1f} MB of tests: "
+            + (f"{count} machines share the parallel pass" if numbers else "one machine is enough"))
+    print(f"=== {said}", flush=True)
+    for destination, text in ((os.environ.get("GITHUB_OUTPUT"), f"parts={json.dumps(numbers)}\nmachines={len(numbers)}\n"),
+                              (summary, said + "\n")):
+        if destination:
+            with open(destination, "a", encoding="utf-8") as stream:
+                stream.write(text)
+    return 0
+
+
+def _sealed(inventory: dict) -> dict:
+    """``inventory`` as a machine hands it on: each test by its module and a digest of its raw id. The id may hold a value
+    made at collection, which the public evidence leaves out (tests/ci_evidence.py), and its reader only compares them."""
+    seal = lambda node: f"{node.split('::', 1)[0]}::{hashlib.sha256(node.encode('utf-8', 'replace')).hexdigest()}"  # noqa: E731
+    return {key: [seal(node) for node in value] if key in ("expected", "executed", "skipped", "failed", "in_flight") else value
+            for key, value in inventory.items()}
+
+
+def _goes_on(spec, code, inventory, root):
+    """The pass over the tests ``spec`` still owed when one took its worker with it, which ends the session there; nothing after
+    any other end, whose tests stay unmeasured. ``inventory`` then names that pass in the place of its problem (``went_on``,
+    empty where no test was left), and the post-merge check adds the two up."""
+    from ouroboros.preflight_inventory import IDS_DIFFER, failed_reports, repeat_pass
+
+    killers = failed_reports({"": inventory})["worker_lost"]
+    if not (spec.parallel and killers and code == inventory["exitcode"] == 1 and inventory.get("problem") == IDS_DIFFER):
+        return None
+    label, _, turn = spec.label.partition("-round-")
+    left, turn = set(inventory["expected"]) - set(inventory["executed"]) - set(killers), int(turn or 1)
+    if left and turn > FURTHER_ROUNDS:
+        return None
+    del inventory["problem"]
+    inventory["went_on"] = f"{label}-round-{turn + 1}" if left else ""
+    if not left:
+        return None
+    print(f"=== {spec.label}: a test took its worker with it; the {len(left)} test(s) it left run in {inventory['went_on']}, "
+          "after the other passes", flush=True)
+    return repeat_pass(spec, left, inventory["went_on"], alone=False, temp_root=root, inventory_dir=root)
+
+
+def _taken_over(source, machines, root, held, record) -> set:
+    """Put the passes that the machines sharing this run finished (``--part``) beside its own: their labels.
+
+    A pass counts when the post-merge check would count it had it run here, with each round it went on in. What one that broke
+    off saw stays under ``cut/`` for that check (no second run excuses a crash), and its modules run here. ``record["shared"]``
+    says of each pass why it runs here, or nothing."""
+    from scripts.post_merge_check import rounds, unfinished
+
+    shared, record["cut"] = dict.fromkeys(held, "no record of it came from another machine"), {}
+    numbers = lambda path: [int(part) for part in path.parent.name.split("-") if part.isdecimal()]  # noqa: E731
+    for path in sorted(source.glob("*/selection.json"), key=numbers, reverse=True):  # a later attempt of a machine comes first
+        try:
+            theirs = json.loads(path.read_text(encoding="utf-8"))
+            if (theirs["part"][1], theirs["files"]) != (machines, record["files"]):
+                continue  # an earlier attempt over another range
+            passes = theirs["outcomes"]
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            continue
+        for label in [label for label in passes if shared.get(label)]:
+            why = unfinished(path.parent, label) or ("" if (path.parent / label).is_dir() else "left no files")
+            shared[label] = why and f"on its machine: {why}"
+            for name in rounds(theirs["inventory"], label):
+                folder = f"cut/{path.parent.name}/{name}" if why else name
+                if (left := path.parent / name).is_dir():
+                    shutil.copytree(left, root / folder, dirs_exist_ok=True)
+                    if why:
+                        record["cut"][folder] = label
+                if not why:
+                    record["outcomes"][name], record["inventory"][name] = passes[name], theirs["inventory"][name]
+    record["shared"], record["machines"] = shared, machines
+    for label, why in shared.items():
+        print(f"=== {label}: " + (f"left to this machine ({why})" if why else "done on another machine"), flush=True)
+    return {label for label, why in shared.items() if not why}
+
+
+def _selected(args, evidence) -> int:
+    from ouroboros.preflight_inventory import in_parts, inventory_problem, launch_args, parts, read_inventory, selection_passes
+    from ouroboros.preflight_probe import probe_dir, record_admission, write_worker_probe
+    from ouroboros.test_parallelism import admission
 
     if evidence is not None:
         try:
@@ -370,10 +473,8 @@ def _selected(args, evidence) -> int:
         except OSError as exc:
             print(f"could not retain previous selected evidence: {exc}", file=sys.stderr)
             return 2
-    try:  # a --defer-full leg, escalated or not, runs every web test; its Python scope is the selection's
-        selection = select_tests(REPO, base=args.base or "HEAD", extra_tests=args.extra_test,
-                                 full_tests=args.full_tests, test_reason=args.test_reason,
-                                 each_commit=args.each_commit, whole_node=args.defer_full)
+    try:
+        selection = _select(args)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f"selection failed: {exc}", file=sys.stderr)
         return 2
@@ -385,60 +486,89 @@ def _selected(args, evidence) -> int:
     # Retained diagnostics; process ownership belongs to _run, as in the full CLI.
     root = evidence or pathlib.Path(tempfile.mkdtemp(prefix="ouroboros-selected-"))
     root.mkdir(parents=True, exist_ok=True)
-    # What binds this invocation's files to the run (see `_github_identity`); the deferral below keeps it.
-    identity = {"github": _github_identity(), "system": _system()}
-    record = {**selection.record(), **identity}
+    record = selection.record()
     record["inventory"] = {}
-    record["outcomes"] = {"parallel": "skipped", "serial": "skipped"}
+    # One reading divides the xdist pass; each part then reserves for itself, and a run that holds slots now may have ended.
+    admitted = admission(_cpu_default(), alone=True)
+    number, machines = args.part or (0, args.parts)  # a machine that shares the run does its passes of the xdist pass and no more
+
+    def held() -> dict:  # the modules of each part of the xdist pass this run answers for
+        divided = parts(selection.files, admitted, machines * MACHINE_PASSES)
+        return {label: files for place, (label, files) in enumerate(divided.items(), 1) if not number or place % machines == number % machines}
+
+    record["outcomes"] = dict.fromkeys((*held(), *(() if number else ("serial",))), "skipped")
     output = root / "selection.json"
-    output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    _keep(output, record)
     print(f"=== selection evidence: {output}", flush=True)
     if args.defer_full and selection.tier == "full":
         fell_back = []
         selection = _defer_full(selection, fell_back)
-        record = {**selection.record(), **identity, "inventory": {}, "outcomes": record["outcomes"], "deferred_full": True,
+        outcomes = dict.fromkeys((*held(), *(() if number else ("serial",))), "skipped")
+        record = {**selection.record(), "inventory": {}, "outcomes": outcomes, "deferred_full": True,
                   **({"selection_problem": fell_back[0]} if fell_back else {})}
-        output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    code, node = _node_lane(selection.node_tests) if selection.node_tests else _node_lane()  # (): its glob finds none
+        _keep(output, record)
+    taken, warmed, code, node = set(), selection.files, 0, ""
+    if number:
+        record["part"], warmed = [number, machines], [path for files in held().values() for path in files]
+    else:
+        if machines and args.parts_from:
+            taken = _taken_over(args.parts_from, machines, root, held(), record)
+            _keep(output, record)  # whatever cuts this run, their reds stand
+        code, node = _node_lane(selection.node_tests) if selection.node_tests else _node_lane()  # (): its glob finds none
+        record["node"] = "success" if code == 0 else "failure"
     carried = [node] if node else []  # the passes run the Node the lane ran
-    record["node"] = "success" if code == 0 else "failure"
     if code and (not node or code != 1):
         record["node_problem"] = f"the {lane} did not run to completion (runner exit {code})"
     # The typed Node outcome is written before the warm: a warm interrupted or stopped on its way (its memory
     # wait, its walk) exits the run before the passes write the record again, and the observed Node result
     # must not die with it.
-    output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    _keep(output, record)
     if code == 0 or args.keep_going:
-        _warm_bytecode(selection.files, root)
-    red = code  # with --keep-going a later lane runs on, but never hides an earlier red
+        _warm_bytecode(warmed, root)
+    # With --keep-going a later lane runs on, but never hides an earlier red, one another machine saw included.
+    red = code or int("failure" in (record["outcomes"][label] for label in taken))
     previous = os.environ.get("PYTHONPATH")
     completed = False
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(probe_dir(root)), previous)))
     try:
         probe = write_worker_probe(root)  # its admission is the one its pass reserves
-        for spec in selection_passes(selection, probe_module=probe, temp_root=root) if code == 0 or args.keep_going else []:
+        passes = in_parts(selection_passes(selection, probe_module=probe, temp_root=root), selection.files, admitted,
+                          temp_root=root, count=machines * MACHINE_PASSES) if code == 0 or args.keep_going else []
+        for spec in passes:
+            if spec.label in taken or number and spec.label not in record["outcomes"]:
+                continue  # another machine's
+            if red and not args.keep_going and not spec.parallel:
+                break  # a red ends the run before its next pass
             command = [sys.executable, "-m", "pytest", *launch_args(spec.args),
                        "--ci-evidence-dir", str(root / spec.label)]
+            if args.test_seconds:
+                command.append(f"--timeout={args.test_seconds}")  # the last one given is pytest-timeout's
             if probe in command:
                 command = lambda admitted, command=command: record_admission(root, admitted) or command  # noqa: E731
             code = _run(spec.label, command, REPO, *carried)
             inventory, problem = read_inventory(root, spec.label)
             if inventory.get("exitcode") is not None and inventory["exitcode"] != code and not inventory.get("problem"):
                 problem = inventory["problem"] = f"runner exit {code} disagrees with pytest exit {inventory['exitcode']}"
-            record["inventory"][spec.label] = inventory
+            if args.keep_going and (further := _goes_on(spec, code, inventory, root)):
+                passes.append(further)  # this loop reaches it after the passes that are still to come
+                record["outcomes"][further.label] = "skipped"
+            record["inventory"][spec.label] = _sealed(inventory) if number else inventory
             record["outcomes"][spec.label] = "success" if code in (0, _PYTEST_EXIT_NO_TESTS) and not problem else "failure"
-            output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+            _keep(output, record)
             if problem and (inventory.get("problem") or code in (0, _PYTEST_EXIT_NO_TESTS)):
                 print(f"{spec.label} inventory failed: {problem}", file=sys.stderr)
+            tests_failed = code == inventory.get("exitcode") == 1 and not inventory.get("problem")
             if code in (0, _PYTEST_EXIT_NO_TESTS):
                 code = int(bool(problem))
             if code:
                 red = _fold(red, code)  # a later abnormal status is never hidden by an earlier normal red
-                if not args.keep_going:
-                    break
+                if not (args.keep_going or tests_failed):
+                    break  # only failed tests let the other parts of their pass run, as one pass would
         code = red or code
-        # A test failure and a missing floor can coexist. Check the floor only against readable collections.
-        if code == 0 or (args.keep_going and all(row.get("collection_reports") for row in record["inventory"].values())):
+        # A test failure and a missing floor can coexist. Check the floor only against readable collections, and those of
+        # every lane: a machine that shares the run holds a part of one.
+        if not number and (code == 0 or args.keep_going and all(
+                row.get("collection_reports") for row in record["inventory"].values())):
             if problem := inventory_problem(selection, record["inventory"]):
                 record["floor_problem"] = problem
                 print(problem, file=sys.stderr)
@@ -450,13 +580,187 @@ def _selected(args, evidence) -> int:
         else:
             os.environ["PYTHONPATH"] = previous
         record["outcome"] = "success" if completed and code == 0 else "failure"
-        output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        _keep(output, record)
         if destination := os.environ.get("GITHUB_OUTPUT"):
             with open(destination, "a", encoding="utf-8") as stream:
                 for label, outcome in record["outcomes"].items():
                     stream.write(f"{label}_outcome={outcome}\n")
     print(f"=== {selection.tier} battery: {'GREEN' if code == 0 else 'RED'}", flush=True)
     return code
+
+
+def _change_passes(args, named, root) -> tuple:
+    """``(selection, passes, web test files, notes)`` of a ``--whose`` run: the test modules or tests its caller named,
+    else those the change affects; with ``--screens`` the browser tests of either (``scripts/browser_select.py``), in one
+    session. ``notes``: what the change also reaches and this run leaves out."""
+    from ouroboros import preflight_runner as gate
+    from ouroboros.preflight_inventory import repeat_pass, selection_passes
+    from ouroboros.preflight_node import candidate_node_tests
+    from ouroboros.preflight_probe import write_worker_probe
+    from ouroboros.test_selection import TestSelection, _git, policy_digest, select_from_paths, select_tests
+
+    if missing := [path for path in named if not (REPO / path.split("::", 1)[0]).is_file()]:
+        raise ValueError("this checkout has no " + ", ".join(missing))
+    probe, notes = write_worker_probe(root), []
+    base = _git(REPO, "merge-base", args.base or "HEAD", "HEAD").decode().strip()  # a branch means where this one left it
+    if not named and not args.screens:
+        selection = select_tests(REPO, base=base, extra_tests=args.extra_test, full_tests=args.full_tests,
+                                 test_reason=args.test_reason, whole_node=args.defer_full)
+        if args.defer_full and selection.tier == "full":
+            notes.append("the whole suite, which the check after the merge runs ("
+                         + "; ".join(f"{path}: {reason}" for path, reason in selection.reasons if _escalates(reason)) + ")")
+            selection = select_from_paths(REPO, selection.changed, base=base, extra_tests=selection.extra_tests,
+                                          test_reason=selection.test_reason, whole_node=True, escalate=False)
+        return (selection, selection_passes(selection, probe_module=probe, temp_root=root),
+                candidate_node_tests(REPO) if selection.node_tests is None else list(selection.node_tests), notes)
+    tests = [path for path in named if not path.startswith("web/")]
+    web = sorted({path.split("::", 1)[0].removeprefix("web/") for path in named if path.startswith("web/") and not args.screens})
+    if args.screens and not named:
+        from scripts import browser_select
+
+        tests, notes = browser_select.plan(base)
+    modules = tuple(sorted({path.split("::", 1)[0] for path in tests}))
+    selection = TestSelection("selected", base, modules, (), (), policy_digest(), len(modules))
+    screens = ["tests/", "-m", "ui_browser", "--continue-on-collection-errors", "-p", "timeout", "--timeout=900", "-vv",
+               "--tb=short", "-p", ""]
+    specs = [gate._make_pass("screens", screens)] if args.screens else selection_passes(selection, probe_module=probe)
+    return selection, [repeat_pass(spec, tests, spec.label, alone=False, temp_root=root, inventory_dir=root)
+                       for spec in specs if tests], web, notes
+
+
+def _whose(args, evidence, named) -> int:
+    """Run a change's tests and say whose each red is: the commit gate's own comparison (``ouroboros/preflight_whose.py``).
+
+    What is red runs again alone, then on ``--base`` in a tree of its own, since this checkout is its author's. The last
+    lines are the answer; ``whose.json`` and the job's summary keep it. Only a red the change broke, one that got no
+    answer and a run that did not finish fail.
+    """
+    from ouroboros import preflight_whose as whose
+    from ouroboros.preflight_inventory import inventory_problem, launch_args, read_inventory
+    from ouroboros.preflight_lanes import Lanes, Stopped
+    from ouroboros.preflight_node import run_node_tests
+    from ouroboros.preflight_probe import probe_dir, record_admission
+    from ouroboros.test_evidence import EVIDENCE_POINTER, TEST_DURATIONS_ENV
+    from ouroboros.test_parallelism import reserve
+    from ouroboros.test_selection import NOT_CHOSEN, _release_versions, _version_only_change
+
+    for stream in (sys.stdout, sys.stderr):  # a Windows console's encoding lacks what a test may say
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+    root = evidence or pathlib.Path(tempfile.mkdtemp(prefix="ouroboros-whose-"))
+    root.mkdir(parents=True, exist_ok=True)
+    os.environ.pop(TEST_DURATIONS_ENV, None)  # a file asked only for its red tests is no weight
+    try:
+        _retain_selected_evidence(root)
+        selection, passes, web, notes = _change_passes(args, named, root)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(f"nothing ran: {exc}", file=sys.stderr)
+        return 2
+    print(f"=== whose: {len(selection.files)} Python modules, {len(web)} web test files; base {selection.base}", flush=True)
+    scratch, unfinished = pathlib.Path(tempfile.mkdtemp(prefix="whose-")), []
+    (scratch / EVIDENCE_POINTER).write_text(str(root), encoding="utf-8")
+
+    def run_pytest(spec, _left, *node):
+        command = [sys.executable, "-m", "pytest", *launch_args(spec.args), "--ci-evidence-dir", str(root / spec.label)]
+        code = _run(spec.label, lambda admitted: record_admission(root, admitted) or command, lanes.worktree, *node)
+        if code not in (0, 1, _PYTEST_EXIT_NO_TESTS):  # a repeat too: it was cut, or left a process behind
+            unfinished.append(f"{spec.label} ended with {code}")
+        return code, "", ""
+
+    def run_web(_left, files, alone=False):
+        admitted, lease = reserve("run_tests.py node", _cpu_default(), slots=lambda found: 1 if alone else found.workers,
+                                  say=lambda text: print(f"=== node: {text}", flush=True))
+        try:
+            record_admission(scratch, admitted)
+            result = run_node_tests(lanes.worktree, scratch, None, 20_000, files, alone=alone) or {}
+        finally:
+            lease.close()
+        print(f"\n=== node: {len(files)} file(s), exit {result.get('returncode')}\n{result.get('error') or ''}", flush=True)
+        return result
+
+    class Beside(Lanes):
+        def _set_to(self, commit):  # the base stands beside the author's checkout, which stays as it is
+            if subprocess.run(["git", "diff", "--quiet", commit, "--", "uv.lock"], cwd=str(REPO)).returncode and (
+                    not _version_only_change(REPO, commit, "uv.lock", _release_versions(REPO, commit))):
+                return "the change moves the packages of uv.lock, and only one set of them is installed here"
+            if problem := self._forget_built():
+                return problem
+            self.worktree = scratch / "base"
+            os.environ["OUROBOROS_REPO_DIR"] = str(self.worktree)  # safe_test named the author's to every test
+            added = subprocess.run(["git", "worktree", "add", "--detach", "--quiet", str(self.worktree), commit], cwd=str(REPO),
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace")
+            return "" if added.returncode == 0 else added.stderr.strip() or f"git exited {added.returncode}"
+
+    lanes = Beside({"path": root}, REPO, root, None, 20_000, run_pytest=run_pytest, run_web=run_web, run_git=None)
+    lanes.shared = pathlib.Path(os.environ.get("OUROBOROS_TEST_TEMP_ROOT") or root)
+    outer = {key: os.environ.get(key) for key in ("PYTHONPATH", "OUROBOROS_REPO_DIR")}
+    red, inventory, record, node = [], {}, None, {}
+    ran, skipped, met = 0, 0, set()
+    os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(probe_dir(root)), outer["PYTHONPATH"])))
+    try:
+        if web:
+            node = lanes.web(web)
+            lanes.node = [node["node"]] if node.get("node") else []  # the passes run the Node the lane ran
+            if node.get("returncode") != 0 or node.get("reap_error"):
+                found = None if node.get("reap_error") else whose.red_session(node.get("returncode"), node.get("journal"))
+                if found:
+                    red.append((None, found))
+                else:
+                    unfinished.append(f"the Node lane ended with {node.get('returncode')} and its record does not say why"
+                                      + (f"; {node['reap_error']}" if node.get("reap_error") else ""))
+        for spec in passes:
+            code = lanes.pytest(spec)[0]
+            journal = root / f"inventory-{spec.label}.jsonl"
+            session, (inventory[spec.label], problem) = whose.read_session(journal, code), read_inventory(root, spec.label)
+            ran, skipped = ran + len(session.finished - session.skipped), skipped + len(session.skipped)
+            met |= session.expected | session.skipped | session.failures.keys()
+            if code == 1 and session.whole:
+                red.append((spec, session))
+            elif (problem or not session.whole) and code in (0, 1, _PYTEST_EXIT_NO_TESTS):
+                unfinished.append(f"{spec.label} ended with {code}: {problem or 'its record says otherwise'}")
+        if red:
+            record = lanes.without_change(lanes.with_change(red), [selection.base])
+        if not named and not args.screens and (problem := inventory_problem(selection, inventory, record)):
+            unfinished.append(problem)
+    except Stopped as stopped:
+        unfinished.append(str(stopped))
+    finally:
+        for key, value in outer.items():
+            os.environ.pop(key, None) if value is None else os.environ.update({key: value})
+        subprocess.run(["git", "worktree", "remove", "--force", str(scratch / "base")], cwd=str(REPO), capture_output=True)
+        shutil.rmtree(scratch, ignore_errors=True)  # else the run's own root is kept for what this left in it
+    if not ran and not node.get("ran") and not record:
+        unfinished.append("no test ran")
+    notes += [f"{name}: this job has no such test" for name in named if not name.startswith("web/") and not (
+        {name, name.split("::", 1)[0]} & met or any(node.startswith((name + "::", name + "[")) for node in met))]
+    notes += [f"{name} by itself: a web test runs with its whole file" for name in named if web and name.startswith("web/") and "::" in name]
+    count = {key: len((record or {}).get(key, ())) for key in ("broken", "before", "flaky", "unsettled")}
+    among = ("only the named ones" if named else "only the screens that name a changed file and the sentinels" if args.screens else
+             f"from {len(selection.files):,} of {selection.available:,} test modules"
+             + ("" if selection.tier == "full" else f"; {NOT_CHOSEN}"))
+    text = "\n".join([*([whose.render(record, 200_000)] if record else []), *(f"DID NOT FINISH: {why}" for why in unfinished),
+                      *(f"NOT RUN HERE: {note}" for note in notes),
+                      f"Against {selection.base[:12]}: {count['broken']} broken by this change, {count['before']} red before it, "
+                      f"{count['flaky']} red once, {count['unsettled']} not established; {ran:,} Python tests ran"
+                      + (f", {skipped:,} skipped (they check nothing here)" if skipped else "") + f", {among}."])
+    (root / "whose.json").write_text(json.dumps({"base": selection.base, "ran": ran, "skipped": skipped, "unfinished": unfinished,
+                                                 "not_run": notes, "reds": record}, indent=1) + "\n", encoding="utf-8")
+    print(f"\n=== whose\n{text}", flush=True)
+    if destination := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(destination, "a", encoding="utf-8") as stream:
+            stream.write(f"```text\n{text[:60_000]}\n```\n")
+    return int(bool(unfinished or record and whose.stops(record)))
+
+
+def _share(value: str) -> tuple[int, int]:
+    number, slash, count = value.partition("/")
+    if not (slash and number.isdecimal() and count.isdecimal() and 1 <= int(number) <= int(count)):
+        raise argparse.ArgumentTypeError(f"{value!r} is not K/N with 1 <= K <= N")
+    return int(number), int(count)
+
+
+def _escalates(reason: str) -> bool:
+    return reason in ("verification apparatus changed", "body cutover/recovery changed") or reason.startswith("author requested full")
 
 
 def _defer_full(selection, fell_back=None):
@@ -474,11 +778,8 @@ def _defer_full(selection, fell_back=None):
 
     from ouroboros.test_selection import FLOOR_TESTS, select_from_paths
 
-    escalating = ("verification apparatus changed", "body cutover/recovery changed")
-
     def forcing(reasons):  # the (changed path, reason) pairs the selector recorded as forcing full
-        return [(path, reason) for path, reason in reasons
-                if reason in escalating or reason.startswith("author requested full")]
+        return [(path, reason) for path, reason in reasons if _escalates(reason)]
 
     named, problems, files = forcing(selection.reasons), [], ()
     aside = {path for path, _reason in named}
@@ -532,6 +833,22 @@ def main(argv: list[str] | None = None, *, caller_dir: pathlib.Path | None = Non
     parser.add_argument("--each-commit", action="store_true",
                         help="with --selected: also select what each first-parent commit since --base changed, "
                              "which their net diff hides once a later commit reverts it (the post-merge window)")
+    parser.add_argument("--test-seconds", type=int, default=0, metavar="N",
+                        help="with --selected: how long one test may take, where a slow machine is no hang (default: the pass's own bound)")
+    parser.add_argument("--plan", action="store_true",
+                        help="with --selected: run nothing, name the machines that share the xdist pass (`parts` of GITHUB_OUTPUT)")
+    parser.add_argument("--part", type=_share, metavar="K/N",
+                        help="with --selected: only what machine K of N does of the xdist pass, in a few passes of its own")
+    parser.add_argument("--parts", type=int, default=0, metavar="N",
+                        help="with --selected: divide the xdist pass as the N machines of --part did")
+    parser.add_argument("--parts-from", type=pathlib.Path, metavar="DIR",
+                        help="with --selected --parts: the evidence those machines left, one directory each; what no machine "
+                             "finished runs here")
+    parser.add_argument("--whose", action="store_true",
+                        help="run the change's affected tests, or the named modules and tests, then each red again alone and on "
+                             "--base: what the change broke fails, what was red before it is named")
+    parser.add_argument("--screens", action="store_true",
+                        help="with --whose: the browser tests of the change (scripts/browser_select.py), or the named ones")
     parser.add_argument("--node", action="store_true", help="only the complete Node lane, owned like every pass")
     parser.add_argument("--lane-pass", choices=("parallel", "exclusive"),
                         help="one CI pass over test targets; keeps the gate's -m, process and timeout policy")
@@ -548,9 +865,20 @@ def main(argv: list[str] | None = None, *, caller_dir: pathlib.Path | None = Non
         print(f"{REPO} is not an Ouroboros checkout (no tests/conftest.py)", file=sys.stderr)
         return 2
     point_at_durations()
+    only_selected = args.plan or args.part or args.parts or args.parts_from or args.test_seconds
+    if args.whose:
+        if args.selected or args.node or args.lane_pass or args.each_commit or only_selected or any(arg.startswith("-") for arg in pytest_args):
+            parser.error("--whose takes --base, --screens, --defer-full, widening and test modules")
+        return _whose(args, evidence, [pathlib.PurePath(arg).as_posix() for arg in pytest_args])
+    if args.screens:
+        parser.error("--screens requires --whose")
     if not args.selected and (args.base or args.extra_test or args.full_tests or args.test_reason or args.defer_full
                               or args.keep_going or args.each_commit):
-        parser.error("--base, --defer-full, --keep-going, --each-commit and widening options require --selected")
+        parser.error("--base, --defer-full, --keep-going, --each-commit and widening options require --selected or --whose")
+    if only_selected and not args.selected:
+        parser.error("--plan, --part, --parts, --parts-from and --test-seconds require --selected")
+    if bool(args.plan) + bool(args.part) + bool(args.parts or args.parts_from) > 1:
+        parser.error("--plan, --part and --parts are three different runs")
     if args.node:
         if args.selected or pytest_args or args.lane_pass:
             parser.error("--node runs only the Node lane")
@@ -558,7 +886,9 @@ def main(argv: list[str] | None = None, *, caller_dir: pathlib.Path | None = Non
     if args.selected:
         if pytest_args or args.lane_pass:
             parser.error("--selected cannot be combined with --lane-pass or arbitrary pytest arguments")
-        return _selected(args, evidence)
+        if args.part:
+            os.environ.pop("GITHUB_STEP_SUMMARY", None)  # as in _plan
+        return _plan(args) if args.plan else _selected(args, evidence)
     if args.lane_pass:
         pytest_args = _lane_target_args(parser, pytest_args, caller_dir or pathlib.Path.cwd())
         pytest_args = [*lane_pass_args(args.lane_pass), *pytest_args]

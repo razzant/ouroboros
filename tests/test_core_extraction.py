@@ -15,6 +15,7 @@ import pathlib
 
 from ouroboros.tools import core, core_artifacts, core_file_tools, core_task_mail
 from ouroboros.tools.registry import ToolContext
+from tests._file_tools import repo_list, repo_read
 
 
 REPO = pathlib.Path(__file__).parents[1]
@@ -25,13 +26,10 @@ _MOVED_NAMES = frozenset({
     "_MAX_DOCUMENT_FILE_BYTES",
     "_MAX_PHOTO_FILE_BYTES",
     "_MAX_VIDEO_FILE_BYTES",
-    "_MEMORY_AT_DRIVE_MEMORY",
     "_SKILL_OWNER_STATE_FILENAMES",
     "_access_or_block",
     "_coerce_line_window",
     "_coerce_start_char",
-    "_data_list",
-    "_data_read",
     "_detect_document_mime",
     "_detect_image_mime",
     "_detect_video_mime",
@@ -41,12 +39,9 @@ _MOVED_NAMES = frozenset({
     "_list_dir",
     "_list_files",
     "_list_user_files_dir",
-    "_normalize_data_read_path",
     "_profile_roots_hint",
     "_read_file",
     "_render_line_slice",
-    "_repo_list",
-    "_repo_read",
     "_root_display_path",
     "_send_file",
     "_send_photo",
@@ -203,8 +198,24 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # do, wait_for_answer the wait mechanics and late answers; 0 structure drift (22e79504... before).
     # Rolled for #5761: only the escalate.request_id description changed (aa39f275... before).
     # The key deduplicates root cards. Check delivery before resending mail to a parent.
+    # Rolled for an MCP server's card as a send_links place: only send_links's description changed, naming
+    # `mcp-server/<server>` and its neutral label without a sign-in fact (bf875031... before).
+    # Rolled for search_code's description alone: it promised context that it never returned, and repeated what its
+    # max_results parameter says (74eb86a3... before).
+    # send_links alone (#5956, #5963): the first sentence now names both HTTP(S) links and cards;
+    # the full description identifies the owner's sign-in place (5ea89fc7... before).
+    # Rolled for a person's former version: write_file says that it stays and where the copy is named; its force and
+    # edit_text say in fewer words what they did, so the first request grows by nothing (ac4ea2f8... before).
+    # Rolled for write_file alone: Python and JSON are checked on the repository roots only, and a person's former
+    # version is kept by every file tool, not by this one (f67c17db... before).
+    # Rolled for read_file, write_file and edit_text: each fact once, where it is in time; what left stands in SYSTEM.md
+    # (artifact_store) or in the tool's own answer (the diff after an overwrite); 0 structure drift (a59299f1... before).
+    # Rolled for write_file alone: that the folder of results appears with its first file is back, in plain words; it is
+    # no repeat, for until then list_files finds no directory there (7e1727dd... before).
+    # Rolled for escalate alone: its first paragraph names the whole call, since it is called from the map of tools, and each
+    # field says its own fact once, in the first person; 0 structure drift (188089e1... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "bf875031961eace537161b3f3620b24d90268defd94658c04db4936ac5284c69"
+        "b5127f3ea0f05e98abd958e799b3f601f2e534f75668384c3df1875058a1dd51"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
@@ -250,9 +261,9 @@ def test_extracted_read_and_list_result_bytes_are_stable(tmp_path):
     (repo / "nested" / "child.txt").write_text("inside\n", encoding="utf-8")
     ctx = ToolContext(repo_dir=repo, drive_root=data)
 
-    assert core_file_tools._repo_read(ctx, "sample.txt").encode() == (
+    assert repo_read(ctx, "sample.txt").encode() == (
         b"# sample.txt \xe2\x80\x94 lines 1\xe2\x80\x932 of 2\n     1\talpha\n     2\tbeta\n"
     )
-    assert core_file_tools._repo_list(ctx, ".").encode() == (
+    assert repo_list(ctx, ".").encode() == (
         b'[\n  "nested/",\n  "sample.txt"\n]'
     )

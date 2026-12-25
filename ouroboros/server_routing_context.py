@@ -257,27 +257,29 @@ def _chat_running_tasks(ctx: Any, chat_id: int) -> list:
 
 
 STOP_REASON_LABEL = "the stopping author's own account, not an owner instruction"
-_REFERENCE_KEYS = ("task_id", "status", "title", "authority_source", "outcome", "cause", "cancelled_by", "earlier_stop",
+_REFERENCE_KEYS = ("task_id", "status", "title", "authority_source", "outcome", "stopped_by", "cause", "cancelled_by", "earlier_stop",
                    "ended_at", "continuation_offer", "stop_reason", "read_error")
 
 
 def _ended_work_facts(row: Dict[str, Any], task_id: str) -> Dict[str, Any]:
     """How this result's work ended, as the consciousness wake reads it (``consciousness_wake``'s terminal line):
-    the card's word, the recorded cause, the terminal time, the Continue offer (``owner_continue.offer_view``, the
-    one projection ``get_task_result``'s short views share) and an author stop's own reason verbatim, labelled as
-    that author's account. Computed on the LOADED row, whose stop the stripped projection no longer holds; a row
-    these facts cannot be read from is unknown, never ``author_finished``."""
+    the card's word and who ended a Stopped one, the recorded cause, the terminal time, the Continue offer
+    (``owner_continue.offer_view``, the one projection ``get_task_result``'s short views share) and an author stop's
+    own reason verbatim, labelled as that author's account. Computed on the LOADED row, whose stop the stripped
+    projection no longer holds; a row these facts cannot be read from is unknown, never ``author_finished``."""
     try:
-        from ouroboros.outcomes import normalize_outcome_axes, recorded_cause
+        from ouroboros.outcome_ending import stopped_by
+        from ouroboros.outcomes import normalize_outcome_axes
         from ouroboros.owner_continue import offer_view
         from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, outcome_phase
         from ouroboros.review_records import recorded_stop_rationale
+        from ouroboros.task_finalization import typed_cause
         from ouroboros.terminal_time import terminal_time_fact
 
         ended = {**row, "root_phase_checkpoint": {}}  # an open post-task synthesis is not how the work ended
         facts: Dict[str, Any] = {
             "outcome": "Interrupted" if row.get("status") == "interrupted" else OUTCOME_PHASE_HEADLINE[outcome_phase(ended, {})],
-            "cause": recorded_cause(row), "ended_at": terminal_time_fact(row).get("occurred_at")}
+            "cause": typed_cause(row), "ended_at": terminal_time_fact(row).get("occurred_at")}
         origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
         if row.get("status") == "cancelled":
             execution = normalize_outcome_axes(row)["execution"]
@@ -299,6 +301,9 @@ def _ended_work_facts(row: Dict[str, Any], task_id: str) -> Dict[str, Any]:
         offer = offer_view(row, task_id)
         if offer is not None:
             facts["continuation_offer"] = offer
+        who = stopped_by(ended)
+        if who:
+            facts["stopped_by"] = who
         reason = recorded_stop_rationale(row)
         if reason:
             facts["stop_reason"] = {"verbatim": reason, "label": STOP_REASON_LABEL}
@@ -361,7 +366,7 @@ def _task_result_ground_truth(row: Dict[str, Any]) -> Dict[str, Any]:
         out["workspace_git_at_start"] = {
             "head": str(git.get("head") or ""),
             "branch": str(git.get("branch") or ""),
-            "dirty": bool(git.get("dirty")),
+            "dirty": git.get("dirty"),
         }
     origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
     if origin:

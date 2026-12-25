@@ -19,6 +19,11 @@ from tests._chronicle_pages import read_everything
 CLOSED = {"at": "2026-10-01T10:00:00Z", "by": "ouroboros:one", "note": "The work is finished."}
 
 
+def _mine(room, text, minute=0):
+    """A reply of mine in a project's room: what its closing page seals."""
+    return {"chat_id": int(room), "direction": "out", "ts": f"2026-09-06T00:0{minute}:30+00:00", "text": text, "task_id": "ta9"}
+
+
 def context(root):
     return SimpleNamespace(task_id="one", drive_root=root / "execution", budget_drive_root=root,
                            task_metadata={}, task_contract={}, event_queue=queue.Queue())
@@ -258,6 +263,8 @@ def test_open_projects_are_listed_oldest_first_after_dialogue_activity_and_befor
     everything = _list_projects(context(room))
     assert "closed=false" in everything and '"note": "The work is finished."' in everything
     assert "running" not in everything
+    [deleting] = [line for line in everything.splitlines() if "lifecycle=" in line]  # an active room names none
+    assert deleting.startswith("- deleted ") and deleting.endswith("lifecycle=deleting")
 
 
 @pytest.mark.parametrize("closed,oldest_first,limit", [
@@ -485,6 +492,11 @@ def test_closing_a_project_makes_its_note_the_rooms_page_and_links_its_own_notic
     alpha = str(rooms["alpha"])
     ds.append(tmp_path, "chat", {"chat_id": int(alpha), "direction": "in", "ts": "2026-09-06T00:00:00+00:00",
                                  "text": "is the export done?", "source": "web", "client_message_id": "alpha-late"})
+    ds.append(tmp_path, "chat", _mine(alpha, "The export works."))
+    # The closing focus read the room it closes: the page's read floor is not this test's subject (its own are below).
+    ctx = read_everything(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="one", current_chat_id=1))
+    asked = [chat_chain.format_address(entry[0]) for entry in mi.open_room_rows(tmp_path, alpha) if entry[1]["direction"] == "in"]
+    assert json.loads(chronicle._chronicle_write(ctx, kind="telling", text="They asked for the export; it is done.", told=asked))["ok"]
     opened = {entry[0]["row_sha256"] for entry in mi.open_room_rows(tmp_path, alpha)}
     delivered = {}
 
@@ -503,8 +515,6 @@ def test_closing_a_project_makes_its_note_the_rooms_page_and_links_its_own_notic
             deliver({"chat_id": room, "text": "closed", "delivery_id": kw.get("closure_delivery", "")})
             return publish(root, store, author, room, text, covers, **kw)
         monkeypatch.setattr(chronicle, "publish_covered_page", landed_first)
-    # The closing focus read the room it closes: the page's read floor is not this test's subject (its own are below).
-    ctx = read_everything(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="one", current_chat_id=1))
     note = "Finished: the export works; nothing is left open."
     said = _close_project(ctx, "alpha", note)
     assert said.startswith("OK: project alpha is closed.") and "is its room's page" in said, said
@@ -538,6 +548,38 @@ def test_closing_a_project_makes_its_note_the_rooms_page_and_links_its_own_notic
     assert gamma in held()  # reopening removes the record: its notices are the room's open rows again
 
 
+def test_closing_a_project_leaves_my_humans_untold_messages_open_and_names_them(tmp_path, monkeypatch):
+    """The closing note tells none of them: its page seals the rest and the reply lists them; a room of their words
+    alone gets no page and says why. The project closes in every case, and they stay in my view until I tell them."""
+    from ouroboros import chat_chain, memory_inventory as mi, memory_view as mv
+    from ouroboros.tools.chronicle import _chronicle_write
+    from ouroboros.tools.registry import ToolContext
+    from tests import _memory_inventory_shared as shared
+
+    alpha, beta = (str(room) for room in shared.world(tmp_path).values())
+    ds.append(tmp_path, "chat", _mine(alpha, "Alpha is answered."))
+    monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome", lambda *_a, **_kw: terminal_delivery.ENQUEUE_QUEUED)
+    ctx = read_everything(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="one", current_chat_id=1))
+    his = {room: [chat_chain.format_address(entry[0]) for entry in mi.open_room_rows(tmp_path, room) if entry[1]["direction"] == "in"]
+           for room in (alpha, beta)}
+    assert [len(his[room]) for room in (alpha, beta)] == [1, 1] and len(mi.open_room_rows(tmp_path, alpha)) == 2
+
+    def standing():
+        task = {"id": "main0001", "type": "task", "chat_id": 1}
+        view = mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path))
+        return {word["address"] for group in view.conversations for room in group["rooms"] for word in room["words"]}
+
+    mixed, alone = _close_project(ctx, "alpha", "Finished."), _close_project(ctx, "beta", "Beta is done.")
+    assert mixed.startswith("OK: project alpha is closed.") and "sealing 1 open rows." in mixed
+    stands = f"0 quoted whole, 0 named as told; open in their own words, the ordinary outcome: room {alpha}: 1\n- {his[alpha][0]} ("
+    assert stands in mixed
+    assert alone.startswith("OK: project beta is closed.") and "No page: only my human's own words are open there." in alone
+    assert f"- {his[beta][0]} (" in alone and registry.get_project(tmp_path, "beta")["closed"]["note"] == "Beta is done."
+    assert {*his[alpha], *his[beta]} <= standing()
+    assert json.loads(_chronicle_write(ctx, kind="telling", text="Both asked again; both are answered.", told=[*his[alpha], *his[beta]]))["ok"]
+    assert not {*his[alpha], *his[beta]} & standing()
+
+
 def test_closure_stands_when_its_page_write_is_unconfirmed(tmp_path, monkeypatch):
     from ouroboros import chronicle_store
     from ouroboros.tools.chronicle import _memory_read
@@ -545,8 +587,7 @@ def test_closure_stands_when_its_page_write_is_unconfirmed(tmp_path, monkeypatch
     from tests import _memory_inventory_shared as shared
 
     alpha = str(shared.world(tmp_path)["alpha"])
-    ds.append(tmp_path, "chat", {"chat_id": int(alpha), "direction": "in", "ts": "2026-09-06T00:00:00+00:00",
-                                 "text": "is the export done?", "source": "web", "client_message_id": "alpha-late"})
+    ds.append(tmp_path, "chat", _mine(alpha, "The export is done."))
     monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
                         lambda *_a, **_kw: terminal_delivery.ENQUEUE_QUEUED)
     append = chronicle_store.append_jsonl
@@ -577,8 +618,7 @@ def test_a_closing_page_keeps_the_lead_mark_of_the_invocation_that_closed_the_pr
     from tests import _memory_inventory_shared as shared
 
     alpha = str(shared.world(tmp_path)["alpha"])
-    ds.append(tmp_path, "chat", {"chat_id": int(alpha), "direction": "in", "ts": "2026-09-06T00:00:00+00:00",
-                                 "text": "is the export done?", "source": "web", "client_message_id": "alpha-late"})
+    ds.append(tmp_path, "chat", _mine(alpha, "The export is done."))
     monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
                         lambda _root, _event, **_kw: terminal_delivery.ENQUEUE_QUEUED)
     ctx = read_everything(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="one", current_chat_id=1))
@@ -590,13 +630,17 @@ def test_a_closing_page_keeps_the_lead_mark_of_the_invocation_that_closed_the_pr
 
 
 def _alpha_with_open_rows(tmp_path, monkeypatch):
-    """``(the Alpha project's room, its open rows oldest first)``; the closure's notice is queued, never stored."""
+    """``(the Alpha project's room, its open rows oldest first)``, all of them mine: what my human said there is told
+    already, as no closing note takes it. The closure's notice is queued, never stored."""
     from ouroboros import memory_inventory as mi
+    from ouroboros.chronicle_store import ChronicleStore
     from tests import _memory_inventory_shared as shared
 
     alpha = str(shared.world(tmp_path)["alpha"])
-    ds.append(tmp_path, "chat", {"chat_id": int(alpha), "direction": "in", "ts": "2026-09-06T00:00:00+00:00",
-                                 "text": "is the export done?", "source": "web", "client_message_id": "alpha-late"})
+    said = [entry[0]["row_sha256"] for entry in mi.open_room_rows(tmp_path, alpha)]
+    assert ChronicleStore(tmp_path).publish_telling(room_id=alpha, text="They asked again.", author=shared.MIND, rooms={alpha: said}).ok
+    for minute, text in enumerate(("The export runs.", "The export is done.")):
+        ds.append(tmp_path, "chat", _mine(alpha, text, minute))
     monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
                         lambda _root, _event, **_kw: terminal_delivery.ENQUEUE_QUEUED)
     opened = sorted(mi.open_room_rows(tmp_path, alpha), key=lambda entry: entry[2])
@@ -708,7 +752,7 @@ def resumed_close_room(room, monkeypatch):
     chat = registry.get_project(room, "alpha")["chat_id"]
     delayed = shared.msg("2026-11-29T00:03:00Z", "Delayed import.", chat_id=chat,
                          source="presence:test", type="place_arrival", historical_import={"authorship": "platform_account"})
-    live = shared.msg("2026-11-29T00:02:00Z", "Continued live.", chat_id=chat, source="web")
+    live = shared.msg("2026-11-29T00:02:00Z", "Continued live.", chat_id=chat, direction="out", task_id="ta9")
     chronicle = _resume_import_for_closure(
         room, monkeypatch, shared.msg("2026-11-29T00:01:00Z", "Outside this project."), delayed, live)
     # Keep the closure's own System notice out of the synthetic chronology.

@@ -196,18 +196,18 @@ def _cancel_result_fields(
     *,
     existing: Optional[Dict[str, Any]] = None,
     result: str,
-    artifact_capture: str = "never_started",
+    artifact_capture: str,
     **fields: Any,
 ) -> Dict[str, Any]:
     """Terminal-cancel result fields, artifact-honest per A4 (owner batch-1 9=A).
 
-    Workspace artifact truth on a cancel comes from the REAL tree: the running
-    kill path runs ``finalize_task_artifacts`` first (``artifact_capture=
-    "attempted"``) and any terminal artifact status it recorded is PRESERVED
-    here, never overwritten with a blanket "missing". Only when no capture
-    evidence exists does the stamp depend on how far the task got: a task that
-    never started honestly has ``missing`` artifacts, while an attempted capture
-    that left nothing terminal is a capture FAILURE. Cancel-path captures of a
+    Workspace artifact truth on a cancel comes from the REAL tree: every writer
+    looks at the folder of a task that may have run before it calls here
+    (``ended_work_helpers.save_before_stop``) and says what the look came to in
+    ``artifact_capture``, which has no default: a silent writer once lost the edits.
+    Any terminal artifact status the look recorded is PRESERVED here. Without one,
+    a task that never started honestly has ``missing`` artifacts, while an attempted
+    capture that left nothing terminal is a capture FAILURE. Cancel-path captures of a
     shared workspace tree carry ``artifact_attribution: "shared_unproven"`` —
     the tree was not quiesced through the normal patch-capture seam, so the diff
     cannot prove which actor authored it (until the phase-C run isolation).
@@ -219,8 +219,11 @@ def _cancel_result_fields(
     payload: Dict[str, Any] = {**fields, "result": result, **queued_address(task, existing)}
     if not (_is_workspace_task_record(task) or _is_workspace_task_record(existing)):
         return payload
+    if (existing or {}).get("native_capture_pending"):
+        payload["native_capture_pending"] = {}  # a cancelled task's owed capture is never made: it only holds the copy
     try:
         from ouroboros.headless import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_MISSING
+        from ouroboros.headless_status import CAPTURE_GAP_NOT_SAVED_AT_STOP
         from ouroboros.outcomes import artifact_bundle_from_result, normalize_outcome_axes
         from ouroboros.task_status import ARTIFACT_TERMINAL_STATUSES
 
@@ -231,22 +234,22 @@ def _cancel_result_fields(
             # A4: a real capture already recorded its terminal truth (patch,
             # no-changes, or failed) — keep it; only annotate attribution.
             payload["artifact_attribution"] = "shared_unproven"
+            if existing_artifact_status == ARTIFACT_STATUS_FAILED:
+                payload["workspace_capture_gap"] = CAPTURE_GAP_NOT_SAVED_AT_STOP
             return payload
-        if str(artifact_capture or "") == "attempted":
+        if artifact_capture != "never_started":
+            payload["workspace_capture_gap"] = CAPTURE_GAP_NOT_SAVED_AT_STOP
+        if artifact_capture in {"attempted", "owed_no_result"}:
+            # A4: also when the kill caught a RUNNING workspace task before its durable row existed and
+            # nothing could be captured safely: a FAILURE (the tree may hold uncaptured work), never ``missing``.
             capture_status = ARTIFACT_STATUS_FAILED
-            capture_error = "Workspace artifact capture did not complete during cancellation teardown."
-        elif str(artifact_capture or "") == "owed_no_result":
-            # A4: the kill caught a RUNNING workspace task before its durable row
-            # existed, so the owed capture could not run safely — a capture
-            # FAILURE (the tree may hold uncaptured work), never ``missing``.
-            capture_status = ARTIFACT_STATUS_FAILED
-            capture_error = (
-                "Workspace artifact capture was owed but could not run: the task was "
-                "killed before its durable result row existed."
-            )
+            capture_error = "The changes in the task's folder could not be saved when it was stopped."
         else:
             capture_status = ARTIFACT_STATUS_MISSING
             capture_error = "Task cancelled before workspace patch finalization."
+            if artifact_capture == "session_at_work":
+                capture_error = ("The task was stopped while a session could still be writing in its folder, so the changes "
+                                 "are not in the result. They are still in the folder.")
         base: Dict[str, Any] = {}
         if isinstance(existing, dict):
             base.update(existing)
@@ -768,7 +771,7 @@ def _recover_cascade_retry_leaf(q, task_id, intent, outcomes) -> bool:
         return False
 
 
-def _stop_open_tree_runs(q: Any, task_id: str, intent: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _stop_open_tree_runs(q: Any, task_id: str, intent: Optional[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
     """The cascade's verdict over its tree's open delegated runs, before its postcondition.
 
     A member killed by the sweep cancels its own runs behind the owner's verdict, but a member that
@@ -776,10 +779,11 @@ def _stop_open_tree_runs(q: Any, task_id: str, intent: Optional[Dict[str, Any]])
     so a settled tree whose only live writer is such a run stays live. The owner's Stop of the tree
     is that verdict: ``stop_tree_runs`` cancels them attach-only, and the settled owners' stored
     custody disclosures are refreshed, as the kill path's fast lane does. A failure is logged and
-    judged by the postcondition. Return the observations for Logs only.
+    judged by the postcondition. The observations go to Logs and to the parked members' own Stops, which
+    wait for a session that is ending; None: no order was given, and each of those members gives its own.
     """
     root = pathlib.Path(q.DRIVE_ROOT)
-    outcomes = []
+    outcomes = None
     try:
         from ouroboros.delegate_custody_reconcile import stop_tree_runs
         from ouroboros.delegate_terminal import refresh_terminal_reconciliation
@@ -803,6 +807,7 @@ class CascadeObservation:
         self.member_waits: Dict[str, str] = {}
         self.carriers: Dict[str, Tuple[dict, tuple]] = {}
         self.descendants: frozenset[str] = frozenset()
+        self.sessions: Optional[List[Dict[str, Any]]] = None  # the engine's answer to this sweep's order to the tree
         self.episode: Optional[Dict[str, Any]] = None
 
     def witnessed_carrier(self, task_id: str, running: Any) -> str:
@@ -839,7 +844,7 @@ def _carrier_stamp(meta: dict) -> tuple:
 
 
 _PRODUCER_WAITS = frozenset({"post_task_synthesis", "review_operation", "review_controller_unverified",
-                             "delegated_run", "inline_presence", "inline_executor"})
+                             "delegated_run", "inline_presence", "inline_executor", "helpers_still_stopping"})
 # Best-effort suppression of unchanged diagnostics, not durable state or input to Stop. No I/O under this lock.
 _cascade_wait_lock = Lock()
 _cascade_waits: OrderedDict = OrderedDict()
@@ -1062,10 +1067,18 @@ def live_presence_row(row: Any) -> bool:
             and not queue_kept(row))
 
 
+def _open_ordinary_runs(root: pathlib.Path, task_id: str) -> set[str]:
+    """The gone author's own runs that custody still holds open. Finishing normally also closes one; an unread author
+    verdict is not enough to speak for a review panel or a lookup-only recovered start."""
+    from ouroboros.delegate_custody_current import task_snapshot
+
+    return {run.run_id for run in task_snapshot(root, task_id)["runs"].values()
+            if not run.settled and not run.review_owned and run.resume_start_state is None}
+
+
 def _stop_bound_runs_after_copyback_failure(q: Any, task_id: str, intent: Optional[Dict[str, Any]]) -> None:
     """A claimed Stop can reach the gone author's own runs without deciding its result."""
     from ouroboros import cancel_intents as ci
-    from ouroboros.delegate_custody_current import task_snapshot
     from ouroboros.delegate_custody_reconcile import reconcile_task_runs
     from ouroboros.task_results import STATUS_CANCELLED
 
@@ -1077,14 +1090,14 @@ def _stop_bound_runs_after_copyback_failure(q: Any, task_id: str, intent: Option
                 or any(current.get(key) != intent.get(key) for key in ("request_id", "generation"))
                 or q.task_has_live_ownership(task_id)):
             return
-        # Finishing normally also closes an ordinary run. An unread author verdict is not enough
-        # to speak for a review panel or a lookup-only recovered start.
-        run_ids = {run.run_id for run in task_snapshot(root, task_id)["runs"].values()
-                   if not run.settled and not run.review_owned and run.resume_start_state is None}
+        run_ids = _open_ordinary_runs(root, task_id)
         if run_ids:
             reconcile_task_runs(root, task_id, deliberate_terminal=STATUS_CANCELLED, run_ids=run_ids)
     except Exception:
         log.warning("Could not reconcile bound runs while copy-back for %s is pending", task_id, exc_info=True)
+
+
+_OUTBOX_WAITS: Dict[str, dict] = {}  # task id -> since when its outbox could not be read (``outbox_read``)
 
 
 class MissCopybackPending(RuntimeError):
@@ -1198,6 +1211,12 @@ def _copy_back_on_miss(q, task_id, current, intent, stamp, *, verify_only=False)
         return None  # the producer is gone and its exact source has no current terminal
     if source_recovery == "absent_only":
         raise MissCopybackPending("retry handoff proves no physical attempt and source absence is unconfirmed")
+    if ended and prepared["terminal_source_present"] is False:
+        # The read found no terminal ending and the producer is gone: nothing to copy, and the drive keeps its own debt.
+        # An ordinary run the gone author left holds the Stop; a claimed pass refused here then tries to stop it.
+        if _open_ordinary_runs(root, task_id):
+            raise MissCopybackPending("an ordinary delegated run is still open")
+        return current
     if prepared["error"] or not terminal_task_files_ready(root, task, prepared["result"]):
         raise MissCopybackPending("terminal source or file receipt still unconfirmed")
     return prepared["result"]
@@ -1209,7 +1228,8 @@ def _settled_retry_files_ready(q, physical) -> bool:
     current, stamp = load_task_result(q.DRIVE_ROOT, physical, strict=True, signed=True)
     if not task_result_ended(current):
         return False
-    _copy_back_on_miss(q, physical, current, {}, stamp)  # returns only after proving readiness or raises
+    # Raises unless the files are ready, or none are owed and the gone author left no ordinary run open.
+    _copy_back_on_miss(q, physical, current, {}, stamp)
     return True
 
 
@@ -1250,6 +1270,7 @@ def _finalize_cancel_intent_on_miss(
     "no salvageable output" notice: that attempt is finalized from the answer.
     """
     from ouroboros.cancel_intents import SCOPE_CASCADE, SETTLED_NOT_FOUND
+    from supervisor.queue_publication import saved_queue_blocks_absence
     from supervisor.queue_transitions import settled_status_of, single_stop_miss_queue_blocked
     from supervisor.task_lifecycle import (
         SETTLED_ALREADY,
@@ -1283,7 +1304,11 @@ def _finalize_cancel_intent_on_miss(
             settled = _settle_intent(q, task_id, outcome=SETTLED_NOT_FOUND,
                                      detail="no durable task result for this id", intent=intent)
             return CANCEL_NOT_FOUND if cascade or settled else CANCEL_FAILED
-        if live_presence_row(existing):
+        kept = (q.RUNNING.get(task_id) or {}).get("retained_for_boot")  # its author is dead, and the next start returns it
+        if live_presence_row(existing) and not kept:
+            if saved_queue_blocks_absence():  # this start still owes its restore: a turn that comes back may stand there
+                _release_intent_claim(q, task_id, error="queue custody unresolved after Stop miss", intent=intent)
+                return CANCEL_FAILED
             # A live Presence turn runs on its own thread outside every supervisor
             # map: nothing here can capture it, and a cancelled write would only
             # strand a turn that keeps spending. The row stays its runner's and
@@ -1356,23 +1381,29 @@ def _finalize_cancel_intent_on_miss(
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
                                      outcome=SETTLED_ALREADY, detail=settled)
             return CANCEL_ALREADY_SETTLED
+        from supervisor.ended_work_helpers import save_before_stop, sessions_ending
+
+        note, text, path, captured = save_before_stop(q, existing, task_id, told=sessions_ending(audit))
+        if captured != "never_started":  # that look wrote what it found on the row the cancelled write keeps it from
+            existing = load_task_result(q.DRIVE_ROOT, task_id, strict=True) or existing
         cost_fields = _reconstructed_cost_fields(q, task_id, existing)
         from ouroboros.store import StoreBusy, acquisition_budget
         from ouroboros.working_checkpoint import adopt_registered_answer, registered_answer
         from supervisor.task_reaper import _deferred_reap_jobs
+        from supervisor.worker_health import outbox_read
         registry_root = pathlib.Path(existing.get("budget_drive_root") or q.DRIVE_ROOT)
-        # A direct restore fence keeps a positively held answer, like dead-worker recovery.
-        # Other cancel paths (including pooled restore) keep their existing outcome.
-        owner = existing.get("execution_owner")
-        adopt = (isinstance(owner, dict) and owner.get("kind") == "direct"
-                 and bool(shutdown_cancel_text(active))
-                 and registered_answer(registry_root, task_id).get("basis") in {"owed", "exhausted", "delivered"})
-        if not deliver and not adopt:
-            # The cascade owes the message; keep this attempt's text before its row settles.
-            _, text, path = _salvage_cancelled_output(q, existing, task_id)
-            if text and not path:
-                _release_intent_claim(q, task_id, error="cascade salvage not preserved", intent=intent)
-                return CANCEL_FAILED
+        # A direct restore fence keeps a positively held answer, like dead-worker recovery and by the same one read: a
+        # refused one returns the claim. Other cancel paths (including pooled restore) keep their existing outcome.
+        owner, registry = existing.get("execution_owner"), None
+        adopt = isinstance(owner, dict) and owner.get("kind") == "direct" and bool(shutdown_cancel_text(active))
+        if adopt:
+            registry = outbox_read(_OUTBOX_WAITS.setdefault(task_id, {}), registry_root)
+            _OUTBOX_WAITS.pop(task_id, None)
+            adopt = registered_answer(registry_root, task_id, registry=registry).get("basis") in {
+                "owed", "exhausted", "delivered"}
+        if not deliver and not adopt and text and not path:  # the cascade owes the message
+            _release_intent_claim(q, task_id, error="cascade salvage not preserved", intent=intent)
+            return CANCEL_FAILED
         adopted: Optional[Dict[str, Any]] = None
         fresh_child = False
 
@@ -1391,7 +1422,7 @@ def _finalize_cancel_intent_on_miss(
                 if not replaying and adopt:
                     adopted = adopt_registered_answer(q.DRIVE_ROOT, existing, task_id, cause="app_stop",
                                                       attempt=int(existing.get("task_attempt") or 0),
-                                                      registry_root=registry_root)
+                                                      registry_root=registry_root, registry=registry)
                 if not replaying and not adopted:
                     stored = write_task_result(
                         q.DRIVE_ROOT, task_id, STATUS_CANCELLED, _field_projector=observe_transition,
@@ -1402,7 +1433,7 @@ def _finalize_cancel_intent_on_miss(
                             # R2/R4: the audited list AND its envelope ride this single
                             # cancelled write — a clean audit clears a stale stored list.
                             **_custody_disclosure_fields(audit),
-                            result=_miss_lane_cancel_text(active),
+                            result=_miss_lane_cancel_text(active) + note, artifact_capture=captured,
                         ),
                     )
         except StoreBusy:  # Q never waits on the store: the open intent returns to the watchdog

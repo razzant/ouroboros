@@ -383,15 +383,19 @@ def test_normal_stop_finishes_the_prefix_before_the_last_display_pass(monkeypatc
     assert consumers.finish_telemetry(time.monotonic() + 1) and bus.stops == 1
 
 
+@pytest.mark.parametrize("carried", ["_TICK_FLIGHT", "_VIEW_FLIGHT"], ids=["check", "display-read"])
 @pytest.mark.parametrize("door", ["display", "restart", "fault"])
-def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatch, door):
+def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatch, door, carried):
+    """The check may write, so it ends before the last display pass. The display's read writes nothing: a long one never
+    takes that pass's time, and only the census ahead of a store switch waits for it, after every other pass."""
     import server
     from ouroboros import consciousness, startup_historical_audit
     from ouroboros.consciousness_controls import TickFlight
     from supervisor import workers
 
-    flight = TickFlight()
-    monkeypatch.setattr(consciousness, "_TICK_FLIGHT", flight)
+    flight, read = TickFlight(), carried == "_VIEW_FLIGHT"
+    finish = flight.finish
+    monkeypatch.setattr(consciousness, carried, flight)
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
     touched, releasing, closed = threading.Event(), threading.Event(), threading.Event()
     seen, outcomes = [], []
@@ -400,7 +404,7 @@ def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatc
     def finish_clock(bound):
         assert bound == deadline
         touched.set()
-        return flight.finish(bound)
+        return finish(bound)
 
     def telemetry(bound):
         seen.append(("telemetry", bound))
@@ -413,11 +417,11 @@ def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatc
     monkeypatch.setattr(consumers, "_TELEMETRY", SimpleNamespace(thread=SimpleNamespace(is_alive=still_alive)))
 
     def display(bound):
-        assert not flight.active()
+        assert flight.active() is read
         seen.append(("display", bound))
         return True
 
-    monkeypatch.setattr(consciousness, "finish_tick", finish_clock)
+    monkeypatch.setattr(flight, "finish", finish_clock)
     for module in (server_control, server):
         monkeypatch.setattr(module, "_half_of_the_grace_left", lambda: deadline)
         monkeypatch.setattr(module, "finish_supervisor_telemetry", telemetry)
@@ -450,45 +454,53 @@ def test_stop_uses_the_shared_grace_to_finish_an_in_flight_clock_pass(monkeypatc
         outcomes.append(action())
         closed.set()
 
+    ends = [(kind, deadline) for kind in ("telemetry", *(["display", "socket"] if door == "display" else ["owned", "display"]))]
     assert flight.take()
     writer = threading.Thread(target=in_flight)
     closer = threading.Thread(target=stop)
     writer.start()
     closer.start()
     try:
-        assert touched.wait(5) and not closed.is_set()
-        assert seen == [("telemetry", deadline)]
+        if read and door == "display":
+            assert closed.wait(5) and flight.active() and not touched.is_set()
+        else:
+            assert touched.wait(5) and not closed.is_set()
+        assert seen == (ends if read else ends[:1])
     finally:
         releasing.set()
         writer.join(5)
         closer.join(5)
     assert closed.is_set() and not writer.is_alive() and not closer.is_alive()
-    tail = ["display", "socket"] if door == "display" else ["owned", "display"]
-    assert seen == [(kind, deadline) for kind in ["telemetry", *tail]]
+    assert seen == ends
     if door != "display":
         assert outcomes[0]["consciousness_pass_alive"] is False
         assert outcomes[0]["telemetry_pass_alive"] is (door == "fault")
 
 
-def test_clock_teardown_cannot_renew_an_expired_pass_and_panic_takes_no_lock(monkeypatch):
+@pytest.mark.parametrize("carried", ["_TICK_FLIGHT", "_VIEW_FLIGHT"], ids=["check", "display-read"])
+def test_clock_teardown_cannot_renew_an_expired_pass_and_panic_takes_no_lock(monkeypatch, carried):
     from ouroboros import consciousness
     from ouroboros.consciousness_controls import TickFlight
 
+    def finish(deadline):  # the door that waits for each
+        return (server_control.finish_consciousness_tick(deadline) if carried == "_TICK_FLIGHT"
+                else not consciousness.tick_in_flight(deadline))
+
     flight = TickFlight()
-    monkeypatch.setattr(consciousness, "_TICK_FLIGHT", flight)
+    monkeypatch.setattr(consciousness, carried, flight)
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
     assert flight.take()
     with monkeypatch.context() as patch:
         patch.setattr(flight._changed, "wait", lambda *a, **k: pytest.fail("expired clock grace must not wait"))
-        assert not server_control.finish_consciousness_tick(time.monotonic() - 1)
-        assert not server_control.finish_consciousness_tick(time.monotonic() + 100)
+        assert not finish(time.monotonic() - 1)
+        assert not finish(time.monotonic() + 100)
         with monkeypatch.context() as panic:
             panic.setattr(server_control, "_restart_stop_requested", True)
             panic.setattr(flight, "_changed", None)  # even acquiring the synchronization lock would fail here
-            assert not server_control.finish_consciousness_tick(time.monotonic() + 100)
+            assert not finish(time.monotonic() + 100)
     assert consciousness.tick_in_flight()
     flight.done()
-    assert server_control.finish_consciousness_tick(None)
+    assert finish(None)
     assert flight.take()
     assert flight._finish_by is None  # a different pass/renewed supervisor does not inherit the prior deadline
     flight.done()

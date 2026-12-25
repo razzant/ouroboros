@@ -7,6 +7,7 @@ supervisor state is touched, so the module runs in the serial lane.
 from __future__ import annotations
 
 import contextlib
+import json
 import pathlib
 import subprocess
 import threading
@@ -208,7 +209,7 @@ def test_blocked_copy_keeps_event_dispatch_responsive_then_admits_once(env, monk
     acting = env.request("act1", root="root-a")
     with env.copy_blocked():
         assert env.dispatch_returns(acting), "the event loop waited on the workspace copy"
-        env.wait_phase("act1", "copying")  # the FIFO thread is inside the copy, held at its snapshot
+        env.wait_phase("act1", "copying")  # its thread is inside the copy, held at its snapshot
         # Unrelated work and owner controls progress through the real handler meanwhile.
         assert env.dispatch_returns(env.readonly("ro1"))
         env.wait_phase("ro1", "admitted")  # the admission lane never waits behind the held copy
@@ -309,6 +310,7 @@ def test_control_during_copy_refuses_typed_and_disposes_its_copy_only_after_the_
 
 
 def test_queued_preparation_never_starts_once_its_generation_closes(env, monkeypatch):
+    env.gen._width[prep.COPY_LANE] = 1  # one copy at a time: the next order waits its turn
     calls = spy_provisions(monkeypatch)
     with env.copy_blocked():
         assert env.dispatch_returns(env.request("first", root="r1"))
@@ -339,6 +341,7 @@ def test_preparation_captures_the_current_tree_when_it_runs_not_when_requested(e
     (src / "a.txt").write_bytes(b"base\nedited before the request\n")
     (src / "notes.txt").write_bytes(b"untracked eligible input\n")
     head = git(src, "rev-parse", "HEAD").strip().decode()
+    env.gen._width[prep.COPY_LANE] = 1  # one copy at a time: the next order waits its turn
     with env.copy_blocked():
         assert env.dispatch_returns(env.request("blocker", root="rb"))
         env.wait_phase("blocker", "copying")
@@ -359,9 +362,46 @@ def test_preparation_captures_the_current_tree_when_it_runs_not_when_requested(e
     assert git(src, "rev-parse", "HEAD").strip().decode() == head
 
 
+def test_a_parent_sees_what_its_writer_waits_for_and_what_its_copy_took(env):
+    """A requested writer says in its parent's wait whether its own folder waits, is being copied or is ready, and since
+    when; a child without a folder of its own says none of it. The admitted child keeps how long its copy took."""
+    from ouroboros.tools.control import _wait_for_task
+
+    def seen(tid):
+        text = _wait_for_task(SimpleNamespace(drive_root=env.data), tid, timeout_sec=0)
+        found = json.loads(text.partition("[CHILD_PROJECTION]")[2].partition("[/CHILD_PROJECTION]")[0])
+        return found["execution_observation"]
+
+    env.gen._width[prep.COPY_LANE] = 1  # one copy at a time: the next order waits its turn
+    with env.copy_blocked():
+        assert env.dispatch_returns(env.request("first", root="r1"))
+        env.wait_phase("first", "copying")
+        second, ordered = env.request("second", root="r2"), "2026-12-22T12:00:00+00:00"
+        write_task_result(env.data, "second", STATUS_REQUESTED, created_at=ordered)  # as its producer stamps it
+        assert env.dispatch_returns(second)
+        copying, waiting = seen("first"), seen("second")
+        marker = env.row("first")["workspace_preparation"]
+        assert (copying["state"], copying["reason"], copying["since"]) == (
+            "waiting", "copying_own_folder", marker["updated_at"])
+        assert (waiting["state"], waiting["reason"], waiting["since"]) == (
+            "waiting", "waiting_for_own_folder", ordered)
+        from ouroboros.workspace_copies import own_folder_wait
+        ready = {**marker, "phase": "ready", "resource": {"path": "/copy"}}
+        assert own_folder_wait({**env.row("first"), "workspace_preparation": ready})["reason"] == "own_folder_ready"
+        for other in ({**ready, "resource": None}, {**ready, "phase": "admitting"}):  # about to be refused; cut short
+            assert own_folder_wait({**env.row("first"), "workspace_preparation": other}) == {}
+        env.request("existing", surface="external_workspace")
+        assert seen("existing")["state"] == "unknown"
+    assert env.gen.wait_idle(_WAIT_SEC)
+    row, [record] = env.row("first"), [entry for entry in trees.list_worktrees() if entry["task_id"] == "first"]
+    assert row["status"] == STATUS_SCHEDULED and own_folder_wait(row) == {}
+    assert row["workspace_copy"]["provisioning_sec"] == record["provisioning_sec"] > 0
+
+
 def test_head_moved_while_queued_keeps_the_typed_base_refusal(env):
     src = env.source
     head = git(src, "rev-parse", "HEAD").strip().decode()
+    env.gen._width[prep.COPY_LANE] = 1  # one copy at a time: the next order waits its turn
     with env.copy_blocked():
         assert env.dispatch_returns(env.request("blocker", root="rb"))
         env.wait_phase("blocker", "copying")

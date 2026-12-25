@@ -16,7 +16,7 @@ from typing import NamedTuple
 
 import pytest
 
-from ouroboros import body_git_store, maintenance, maintenance_jobs
+from ouroboros import body_git_store, maintenance, maintenance_jobs, store
 from ouroboros.process_census import INSTALL_SCOPE_PREFIX, mint_marker
 from supervisor import git_ops
 
@@ -110,6 +110,7 @@ def world(tmp_path, monkeypatch):
         f"M 100644 inline f{n % 7}.txt\ndata {len(str(n))}\n{n}\n" for n in range(40)))
     git(tmp_path, "clone", "-q", server.as_uri(), str(body))
     git(body, "config", "maintenance.auto", "false")  # a test's own fetch starts no upkeep in the background
+    git(body, "config", "gc.pruneExpire", "never")  # a pass was here before
     (body / ".git" / "ouroboros-managed.json").write_text(json.dumps(
         {"managed_repo_dir": str(body), "managed_remote_url": server.as_uri()}), encoding="utf-8")
     (root / "state").mkdir(parents=True)
@@ -175,7 +176,8 @@ def test_an_object_nobody_can_bring_keeps_the_mark_and_waits_for_new_packs(world
 
 def test_nothing_a_marked_store_holds_is_pruned(world):
     """Git takes what a filtered commit names for the remote's promise, also when the store holds it and that remote is
-    gone, and prunes it after two weeks although it is in use."""
+    gone, and prunes it by the person's term although it is in use."""
+    git(world.body, "config", "gc.pruneExpire", "2.weeks.ago")
     named = world.foreign("named")
     world.filtered(f"{named}:refs/remotes/x/named")
     old = [git(world.body, "hash-object", "-w", "--stdin", data=text).stdout.strip() for text in ("named\n", "idle\n")]
@@ -187,7 +189,106 @@ def test_nothing_a_marked_store_holds_is_pruned(world):
             world.one_more_pack(f"object {last} {n}\n")
         assert world.pass_() == "done" and not world.marked() and world.reads(named, "named")
         held = git(world.body, "cat-file", "-e", old[1], check=False).returncode == 0
-        assert held is not last, "what nothing refers to goes by Git's rule once the store is whole"
+        assert held is not last, "what nothing refers to goes by the person's term once the store is whole"
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+def test_what_a_shared_clone_uses_stays_whoever_collects(world, tmp_path, by_hand):
+    """A branch the clone was made from is deleted here, and its commits grow older than Git's two weeks."""
+    git(world.body, "config", "--unset", "gc.pruneExpire")
+    git(world.body, "config", "gc.worktreePruneExpire", "never")  # another term: it says nothing about objects
+    assert world.due() and world.pass_() == "done" and not world.due(), "a store at rest gets the setting, once"
+
+    git(world.body, "fetch", "-q", "--no-tags", world.url, f"{world.foreign('work')}:refs/heads/work")
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", "--shared", "--branch", "work", str(world.body), str(clone))
+    git(clone, "commit", "-q", "--allow-empty", "-m", "the clone's own")
+    git(clone, "remote", "remove", "origin")
+    git(world.body, "branch", "-D", "work")
+    objects = world.body / ".git" / "objects"
+    for entry in objects.rglob("*"):
+        if entry.is_file():
+            os.utime(entry, (1700000000, 1700000000))
+    world.crowd()
+    if by_hand:
+        git(world.body, "gc", "-q")  # as any Git command in the checkout starts it
+    assert world.pass_() == "done" if not by_hand else True
+    assert len(world.packs()) <= 2
+    git(clone, "fsck", "--connectivity-only")
+    assert git(clone, "show", "HEAD:new/work.txt").stdout == "work\n"
+
+
+def test_a_clock_that_cannot_be_stopped_is_named_and_does_not_run_in_the_pass(world):
+    git(world.body, "config", "--unset", "gc.pruneExpire")
+    idle = git(world.body, "hash-object", "-w", "--stdin", data="idle\n").stdout.strip()
+    os.utime(world.body / ".git" / "objects" / idle[:2] / idle[2:], (1700000000, 1700000000))
+    lock = world.body / ".git" / "config.lock"  # what a killed `git config` leaves
+    lock.touch()
+    world.crowd()
+    assert world.pass_() == "failed" and len(world.packs()) <= 2 and not world.due()
+    assert world.row()["errors"][0].startswith("old history can still go by Git's clock: ")
+    git(world.body, "cat-file", "-e", idle)
+    lock.unlink()
+    world.one_more_pack("later")
+    assert world.due() and world.pass_() == "done" and not world.due() and not world.row()["errors"]
+
+
+def test_a_pass_that_failed_before_the_term_existed_does_not_hold_it_back(world, monkeypatch):
+    """The row an older body left names no clock; the failed collection itself still waits for other packs."""
+    world.crowd()
+    left = {key: value for key, value in body_git_store._seen(world.body).items() if key != "expires"}
+    maintenance_jobs.record(world.root, LANE, state="failed", left=left, errors=["no space"])
+    assert not world.due()
+    git(world.body, "config", "--unset", "gc.pruneExpire")
+    monkeypatch.setattr(body_git_store, "_collect", None)
+    assert world.due() and world.pass_() == "failed" and not world.due() and world.row()["errors"] == ["no space"]
+    assert git(world.body, "config", "--local", "gc.pruneExpire").stdout == "never\n"
+
+
+def test_a_term_taken_away_during_the_pass_wakes_the_next_one(world, monkeypatch):
+    world.crowd()
+    collect = body_git_store._collect
+    monkeypatch.setattr(body_git_store, "_collect", lambda repo: (
+        collect(repo), git(repo, "config", "--unset", "gc.pruneExpire"))[0])
+    assert world.pass_() == "done" and world.due()
+    monkeypatch.setattr(body_git_store, "_collect", collect)
+    assert world.pass_() == "done" and not world.due()
+    assert git(world.body, "config", "--local", "gc.pruneExpire").stdout == "never\n"
+
+
+def test_the_row_of_a_long_pass_waits_while_others_write_the_store(world, monkeypatch):
+    record, refusals = maintenance_jobs.record, ["contention", "contention"]
+
+    def refused(*args, **facts):
+        if refusals:
+            raise store.StoreBusy("busy", reason=refusals.pop(0))
+        return record(*args, **facts)
+    monkeypatch.setattr(maintenance_jobs, "record", refused)
+    monkeypatch.setattr(body_git_store.time, "sleep", lambda _seconds: None)
+    world.crowd()
+    assert world.pass_() == "done" and world.row()["left"]["packs"] <= 2
+    refusals.append("uninspectable")  # waiting would not end this one
+    world.crowd("later")
+    assert world.pass_() == "pending" and not refusals
+
+
+@pytest.mark.parametrize("text, says", [
+    ("[gc]\n\tpruneExpire = never\n", "never"), ("[gc] pruneexpire=2.weeks.ago", "2.weeks.ago"),
+    ('[gc]\r\n\tPRUNEEXPIRE = "Never" # kept\r\n', "never"), ("[gc]\n\tpruneExpire = now\n\tpruneExpire = never\n", "never"),
+    ("[core]\n\tbare = false\n[gc]\n\tauto = 1\n\tpruneExpire = 1.year.ago\n[alias]\n\tx = y\n", "1.year.ago"),
+    ("[gc]\n\tworktreePruneExpire = never\n[alias]\n\tpruneExpire = config gc.pruneExpire\n", ""),
+    ("[gc]\n\t# pruneExpire = never\n", ""), (None, "")])
+def test_the_term_a_repositorys_own_configuration_names(tmp_path, text, says):
+    if text is not None:
+        (tmp_path / "config").write_bytes(text.encode("utf-8"))
+    assert body_git_store.term(tmp_path) == says
+
+
+def test_a_term_the_look_could_not_read_is_not_replaced_and_wakes_one_pass(world, monkeypatch):
+    git(world.body, "config", "gc.pruneExpire", "1.year.ago")
+    monkeypatch.setattr(body_git_store, "term", lambda _git_dir: "")
+    assert world.due() and world.pass_() == "done" and not world.due()
+    assert git(world.body, "config", "--local", "gc.pruneExpire").stdout == "1.year.ago\n"
 
 
 def test_completing_a_store_changes_no_ref_whatever_the_persons_fetch_settings_say(world):
@@ -483,7 +584,7 @@ def test_a_store_is_collected_past_a_pack_whose_removal_was_killed(world):
     git(world.body, "multi-pack-index", "write")
     gone((pack / goes).with_suffix(".idx"))
     refused = git(world.body, "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet", check=False)
-    assert "unable to add cruft objects" in refused.stderr and len(world.packs()) > body_git_store.PACKS
+    assert refused.returncode and len(world.packs()) > body_git_store.PACKS, "Git alone gives up here, in words of its version"
 
     assert world.pass_() == "done" and len(world.packs()) <= 3 and not world.due() and not world.row()["errors"]
 
@@ -679,8 +780,11 @@ def test_its_child_runs_the_git_the_server_chose_and_reaches_the_network_as_it_d
         unit = maintenance.MaintenanceChild(lane)
         assert unit.tick(world.root, world.body)
         unit._thread.join(10)
-    given = {name.upper() if os.name == "nt" else name: value for name, value in given.items()}  # as Windows keeps them
-    assert spawned["trash"] is None and given.items() <= spawned[LANE].items()
+
+    def named(env):  # Windows finds a name whatever its case: its environment capitalizes one, a marker keeps its own spelling
+        return {name.upper() if os.name == "nt" else name: value for name, value in env.items()}
+
+    assert spawned["trash"] is None and named(given).items() <= named(spawned[LANE]).items()
     assert not {"GIT_DIR", "OPENAI_API_KEY"} & set(spawned[LANE])
 
 

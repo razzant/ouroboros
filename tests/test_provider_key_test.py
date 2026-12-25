@@ -145,7 +145,7 @@ def test_uncapped_test_still_checks_its_deadline_after_accounting(install, monke
     monkeypatch.setattr(client, '_new_remote_client', lambda target: peer)
     monkeypatch.setattr(slots, '_queue_root', lambda: tmp_path / 'slots')
 
-    def after_accounting(request, send):
+    def after_accounting(request, send, **_options):
         clock.sleep(0.25)
         return send()
 
@@ -166,7 +166,7 @@ def _bypass_accounting(monkeypatch):
 
     observed = []
 
-    def execute(request, send):
+    def execute(request, send, **_options):
         observed.append((request, current_usage_scope()))
         return send()
 
@@ -685,6 +685,36 @@ def test_catalog_is_used_only_for_compatible_discovery(monkeypatch):
     assert probes[-1] == "openai-compatible::catalog-first"
 
 
+@pytest.mark.parametrize("failure, reason, by_the_proxy", [
+    (httpx.ProxyError, "Could not reach provider", True),
+    (httpx.ConnectTimeout, "Timed out", True),  # a proxy of an old VPN is silent, it refuses nothing
+    (httpx.ReadTimeout, "Timed out", False),  # connected: the server itself is slow
+])
+@pytest.mark.parametrize("model, host, exceptions", [
+    ("", "llm.example.com", ""),  # no model chosen yet: its list is read first
+    ("openai-compatible::own", "llm.example.com", ""),
+    ("openai-compatible::own", "192.168.1.5", ""),  # a server at home is asked its name first
+    ("openai-compatible::own", "192.168.1.5", "192.168.1.5"),
+], ids=["list", "send", "home", "excepted"])
+def test_a_failed_test_names_the_proxy_its_request_took(install_http, monkeypatch, model, host, exceptions, failure,
+                                                        reason, by_the_proxy):
+    """A proxy that does not carry the server: the Test said "Could not reach provider" or "Timed out", and nothing
+    named the proxy."""
+    from tests._proxies import behind_a_proxy
+
+    settings = {"OPENAI_COMPATIBLE_BASE_URL": f"http://{host}:8000/v1", "OPENAI_COMPATIBLE_API_KEY": "test-only",
+                "OUROBOROS_MODEL": model}
+
+    def refused(request):
+        raise failure("the fixture's own words", request=request)
+
+    install_http(refused)
+    behind_a_proxy(monkeypatch, "http://anna:secret@proxy.example:8080", exceptions=exceptions, system=True)
+    said = provider_api._run_provider_test_with_settings("openai-compatible", settings)
+    assert said == {"ok": False, "error": reason + (
+        " through the proxy proxy.example:8080 set on this computer" if by_the_proxy and not exceptions else "")}
+
+
 @pytest.mark.parametrize(
     "discovery,error",
     [
@@ -1109,12 +1139,12 @@ def _response_call(arguments='{"ok":true}', **fields):
 _THOUGHT = {"type": "reasoning", "id": "rs_1", "summary": []}
 
 
-def _openai_refusal(message, *, param, code="unsupported_value"):
+def _openai_refusal(message, *, param, code="unsupported_value", **beside):
     """The SDK's own HTTP 400 for a refused request form, as the direct OpenAI client raises it."""
     import openai
 
     body = {"message": message, "type": "invalid_request_error", "param": param, "code": code}
-    response = httpx.Response(400, json={"error": body},
+    response = httpx.Response(400, json={"error": body, **beside},
                               request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"))
     return openai.BadRequestError(f"Error code: 400 - {json.dumps({'error': body})}", response=response, body=body)
 
@@ -1269,12 +1299,14 @@ def test_slot_timeout_reports_only_the_chat_forms_that_reached_the_sender(
 
 
 def test_provider_test_resends_nothing_but_an_exact_rung_refusal(monkeypatch):
-    """Any other answer ends the test where it stands: a refusal of another field, a key refusal, a rate limit, a
-    reasoning refusal that names no tool dialect, or a connection broken after the send is never followed by
-    another form."""
+    """Any other answer ends the test where it stands: a refusal of another field, a key refusal, an exact one that
+    counts tokens already spent, a rate limit, a reasoning refusal that names no tool dialect, or a connection broken
+    after the send is never followed by another form."""
     observed = _bypass_accounting(monkeypatch)
     for first in (_openai_refusal("Unsupported parameter: 'max_completion_tokens'", param="max_completion_tokens"),
-                  _openai_refusal("Incorrect API key provided", param=None, code="invalid_api_key")):
+                  _openai_refusal("Incorrect API key provided", param=None, code="invalid_api_key"),
+                  _openai_refusal(*_CUSTOM_REFUSED[:1], param=_CUSTOM_REFUSED[1],
+                                  usage={"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11})):
         peer = _Remote([first])
         client = LLMClient()
         monkeypatch.setattr(client, "_new_remote_client", lambda _target, peer=peer: peer)
@@ -1300,7 +1332,7 @@ def test_provider_test_resends_nothing_but_an_exact_rung_refusal(monkeypatch):
         assert [_chat_form(call) for call in peer.calls] == [("custom", None), ("function", None)]  # no third form
         assert result["applied"] == {"api": "chat_completions", "tool_dialect": "function",
                                      "effort": "provider_default", "rung": "provider_rejected_tool_dialect"}
-    assert len(observed) == 2 + 2 * len(after_custom)
+    assert len(observed) == 3 + 2 * len(after_custom)
 
 
 def test_the_settings_button_says_works_without_claiming_reasoning(monkeypatch, caplog):
@@ -1447,7 +1479,7 @@ def test_aimlapi_settings_test_is_one_small_accounted_request_to_its_fixed_host(
 
 
 def test_the_aimlapi_client_confines_every_construction_to_its_own_key_and_authority(monkeypatch):
-    """Sync and async SDK clients, ``copy()`` and ``with_options()`` alike: the key of the selected route, the
+    """The SDK client, its ``copy()`` and ``with_options()`` alike: the key of the selected route, the
     route's own header (kept), no ambient organization, project, custom header or key, no redirect followed."""
     from ouroboros.net_transport import new_openai_client, sdk_environment_identity
 
@@ -1469,18 +1501,6 @@ def test_the_aimlapi_client_confines_every_construction_to_its_own_key_and_autho
     for request in seen:
         _assert_only_the_routes_own_credentials(request, {"x-route": "kept"})
     assert seen[3].headers["x-extra"] == "1"
-
-    async def run_async():
-        async_client = new_openai_client(
-            target, async_client=True, http_client=httpx.AsyncClient(transport=httpx.MockTransport(answer)), **kwargs)
-        for variant in (async_client, async_client.copy(), async_client.with_options(timeout=5)):
-            await variant.chat.completions.create(**payload)
-        await async_client.close()
-
-    asyncio.run(run_async())
-    assert len(seen) == 7
-    for request in seen[4:]:
-        _assert_only_the_routes_own_credentials(request, {"x-route": "kept"})
 
 
 def test_the_aimlapi_client_refuses_a_redirect_following_http_client_before_any_request(monkeypatch):

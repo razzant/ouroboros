@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 from hashlib import sha256
-
+from typing import Any
 
 COPY_EVENT = "copied_owner_event_sha256"  # presentation only; not a corpus identity or a Safety source (it only withholds: unconfirmed_words)
 CONTINUE_SPANS = "continuation_objective_word_spans"
@@ -29,7 +29,12 @@ CARD_FACTS = "answered_card_facts"  # what an answer's own snapshot gives beyond
 # A Reply target's producer's proof that its text opens with its message's authored words (``chat_references.
 # authored_source``): the row digest, word count in characters and word digest. A whole read also records its author.
 AUTHORED_SOURCE = "authored_source"
-REPLY_FACTS = (REPLY_ADDRESS, "reply_beside", CARD_FACTS, AUTHORED_SOURCE)  # what a row keeps beside a Reply; presentation only
+PEER_CAPTURE = "peer_letter_capture"  # context alone: accepted words bound to the exact letter part
+PEER_REFERENCE = "peer_letter_reference"
+PEER_BODY_POINTER = "_peer_body_pointer"  # ephemeral render fact: another block in this request holds the exact body
+SPOKEN = "recognized_speech"  # which recognition of speech in a call the words are (``owner_source.SPEECH``); presentation only
+# What a row keeps wherever it is carried by value, and a twin of it supplies: no part of its identity.
+REPLY_FACTS = (REPLY_ADDRESS, "reply_beside", CARD_FACTS, AUTHORED_SOURCE, PEER_CAPTURE, PEER_REFERENCE, SPOKEN)
 _CARD_TEXT = "answered_card_text"  # a card's text before its answer's facts (``with_card_facts``); presentation only
 _ATTACHMENTS = ("[ATTACHMENTS]\n", "\n[END_ATTACHMENTS]")  # candidate suffix of a door note, not attachment evidence
 _PLAIN = {"origin_message", "initial_user", "owner_mailbox", "direct_incoming", "room_message", "marked_message"}
@@ -213,6 +218,11 @@ def _told(row, told, typed_stamps=True):
     """``row`` as a pointer to its whole block that another host part of this request printed under this very stamp
     (``told_rows``), or ``None``: that version, or an answered card as it was printed before its answer's facts
     (``with_card_facts``), which then follow the pointer, so the question and answer are not printed twice."""
+    from ouroboros.peer_letter_reply import captured, is_key
+
+    peer = is_key(row.get("ref"))
+    if peer and not captured(row):
+        return None  # a block that printed the same unavailable fact did not print the source
     if row_version(row, typed_stamps) in told:
         added = ""
     elif _CARD_TEXT in row and row_version({**row, "text": row[_CARD_TEXT]}, typed_stamps) in told:
@@ -220,6 +230,7 @@ def _told(row, told, typed_stamps=True):
     else:
         return None
     return {**row, "source": _printed(row, typed_stamps)[0], "answer_input": None,
+            **({PEER_BODY_POINTER: True} if peer else {}),
             "text": "(Host: full text under this same stamp in this request's message.)" + added}
 
 
@@ -434,10 +445,45 @@ def named_by_adjacency(rows):
     return out
 
 
+def same_passage(prior, citation) -> bool:
+    """Two carriers' records of one selected reply: the exact address and passage (offsets refer to the rendered
+    body, so the selections are compared to each other, never to raw Markdown) and one source actor. Each reader
+    labels a person its own way (``You`` and ``User [source=web]``), so the host's role for the replied row decides
+    when both recorded it, else the label itself; an identity is never read out of a label."""
+    actor = "role" if prior.get("role") and citation.get("role") else "author"
+    return all(prior.get(key) == citation.get(key) for key in ("address", "excerpt", actor))
+
+
+def _reply_body_key(address: Any, view: Any = None, author: Any = None) -> tuple:
+    """A stored row can supply a whole-row notice and a distinct authored body (or no readable body)."""
+    return str(address or ""), str(view or ""), str(author or "author not recorded") if view else ""
+
+
+def _reply_bodies(rows: list) -> dict:
+    from ouroboros.owner_words import REPLY_TARGET
+
+    return {_reply_body_key(row["ref"], row.get("reply_view"), row.get("author")): row
+            for row in rows if row["source"] == REPLY_TARGET}
+
+
+def _carried_selection(citation: Any, bodies: dict, *, attachments: bool = False) -> dict:
+    """Rejoin one reply's citation to its by-value source view, never to an ordinary Reply's display."""
+    from ouroboros.answer_facts import _mapping
+
+    citation = _mapping(citation)
+    if not (address := citation.get("address")):
+        return {}
+    # An older field did not distinguish the target's views; never infer authored words from that row.
+    author, view = citation.get("author") or "", citation.get("reply_view")
+    body = bodies.get(_reply_body_key(address, view, author), {}) if view else {}
+    return {"address": address, "author": author, "excerpt": citation.get("excerpt"), "text": body.get("text", ""),
+            **({"attachments": body["attachments"]} if attachments and body.get("attachments") else {})}
+
+
 def _with_targets(rows):
     """``(position, row, the message it replies to)`` per row of a printed set: the target the row's own record names,
     never the one beside it; else ``None``. A target no row names stands as its own row, so what is owed keeps it."""
-    from ouroboros.owner_words import REPLY_TARGET, _reply_bodies, _reply_body_key
+    from ouroboros.owner_words import REPLY_TARGET
 
     def named(row):
         cited, answered = row.get("reply_citation") or {}, row.get("answer_input") or {}
@@ -451,6 +497,21 @@ def _with_targets(rows):
             yield i, row, next((bodies[key] for key in keys[i] if key in bodies), None)
 
 
+def named_parts(rows):
+    """``rows`` as a flat section prints them, each whole Reply to a letter part naming that part by its locator
+    (``peer_letter_reply.quote_context``) where the part's own block does not follow it: an earlier Reply's block of the
+    same part stands for both (``owner_words._deduped``), or the list prints no targets (``owner_words.project_words``).
+    The name comes from the row's own ``REPLY_ADDRESS``, so nothing is read; a line ``project_rows`` gave the row stays."""
+    from ouroboros.peer_letter_reply import is_key, quote_context
+
+    named = list(rows)
+    for i, row in enumerate(named):
+        part = row.get(REPLY_ADDRESS)
+        if is_key(part) and not row.get("reply_beside") and (i + 1 == len(named) or named[i + 1].get("ref") != part):
+            named[i] = {**row, "reply_beside": quote_context({"address": part}, True).strip()}
+    return named
+
+
 def frame_version(row, target=None, identity=None):
     """All that one live frame gives of a row: its identity (``owner_relay._member_identity``), whether it was addressed
     to this work or held as context (``owner_row_standing``) and where it went, its kind, words, fields, selected passage
@@ -461,6 +522,7 @@ def frame_version(row, target=None, identity=None):
     from ouroboros.context_input_selection import owner_row_standing
     from ouroboros.owner_relay import SOURCE_AVAILABLE, _member_identity
     from ouroboros.owner_words import OWNER_CARD_INPUT, OWNER_PRESS, unread_target
+    from ouroboros.peer_letter_reply import captured as peer_capture, is_key as peer_key
 
     def given(one):
         source, _stamp, body = _printed({**one, "attachments": None})
@@ -468,7 +530,9 @@ def frame_version(row, target=None, identity=None):
     carrier = str(row.get("carrier") or "")
     went = carrier.removeprefix("went to ") if carrier.startswith("went to ") else ""
     replied = [str(target.get(key) or "") for key in ("ref", "author", "reply_view")] + given(target) if target else []
-    if target and target.get(SOURCE_AVAILABLE) is True and target.get("text") == unread_target({**target, SOURCE_AVAILABLE: False}):
+    if target and peer_key(target.get("ref")):
+        replied.append({"peer_letter_part_read": peer_capture(target) is not None})
+    elif target and target.get(SOURCE_AVAILABLE) is True and target.get("text") == unread_target({**target, SOURCE_AVAILABLE: False}):
         replied.append(True)  # only values whose printable body could be the unread marker need a distinct key
     return _sha(json.dumps([*(identity or _member_identity(row)), owner_row_standing(row), went, *given(row), replied],
                            ensure_ascii=False))[:32]
@@ -536,7 +600,7 @@ def capture_rows(rows, evidence, *, typed_stamps=True, shown=None):
             continue
         source, stamp, body = _printed(row, typed_stamps)
         evidence.setdefault("keys", set()).add(key := delivery_key(row, source, body, typed_stamps=typed_stamps))
-        whole = view.get("text") == row.get("text")
+        whole = view.get("text") == row.get("text") and not view.get(PEER_BODY_POINTER)
         if whole or row.get("source") != REPLY_TARGET:  # a target's pointer is no second block under its stamp
             evidence.setdefault("stamps", Counter())[stamp] += 1
         if not whole:

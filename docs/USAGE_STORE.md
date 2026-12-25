@@ -93,7 +93,8 @@ types match its encoding. No network work runs in the transaction.
   import): `reserved → dispatched | released`; `dispatched → settled |
   unresolved`, or `released` only with a `before_dispatch_failed:` reason;
   `unresolved` and an abandoned settlement accept ONE late receipt
-  (`settle_reason="late_receipt"`) or a typed never-started release. Ordinary
+  (`settle_reason="late_receipt"`) or a typed never-started release (a living
+  sender applies its own proof only to the row it dispatched). Ordinary
   terminal rows are immutable; an identical repeat returns the stored row, a
   conflicting one is refused. A bound exact-attempt provider-price receipt can
   finalize a nonfinal `settled` price, including after an error reply with a
@@ -413,18 +414,20 @@ At normal interpreter exit the pool closes before Python clears the inode regist
 and its locks; thread exit closes that thread's connections earlier.
 
 - `enforced`: SQLite locks. Reservations and local claims probe `hold` immediately;
-  `_usage_wait.retry_presend` paces rolled-back contention off locks. Direct turns recheck their bound.
-  Final submission expiry proves no handoff and permits release. Unsent Live replacements (§13) read
-  published money under that same bound; open sockets do not. Delivery claims commit without waiting;
-  ordinary COMMIT can drain readers and maintenance retains its own wait.
+  `_usage_wait.retry_presend` paces rolled-back contention off locks until the work's own controls end it,
+  whatever opened the work. Unsent Live replacements (§13) read published money under a window of
+  their own; open sockets do not. Delivery claims commit without waiting;
+  ordinary COMMIT can drain readers and maintenance retains its own wait. The write that settles a paid answer
+  is tried once more with the numbers already computed (`_usage_wait.once_more`): the answer cannot be asked for
+  again, and the unresolved row a caller falls back to holds no bill for the next admission to count.
 - `name` (the probe's name tier: Drive, FUSE, NFS without kernel locks):
   SQLite opens with `unix-none`/`win32-none` (no locking of its own) and EVERY
   access, reads included, runs inside the existing name-protocol money lock
-  (`usage_ledger._named_lock`, owner-aware stale handling). On Windows a probe
-  refused while a holder deletes the name, or refused persistently (an
-  unreadable lock file, a restricted directory), counts as contention: an
-  owned pre-send wait continues until the task's own controls end it, an
-  unowned one raises after its bound.
+  (`usage_ledger._named_lock`, owner-aware stale handling). On Windows a stale
+  file open elsewhere, or a probe refused during a deletion or persistently (an
+  unreadable lock file or directory), counts as contention: an owned pre-send
+  wait continues until the task's own controls end it, an unowned one raises
+  after its bound.
 
 The probe's refusals that mean the filesystem takes no kernel locks at all
 are exactly `EOPNOTSUPP`/`ENOTSUP`/`ENOSYS` (on Windows `ERROR_INVALID_FUNCTION`
@@ -737,13 +740,13 @@ claim before dispatch. Only a proven release of that row leaves a new send
 available; a claim, a missing row or a zero price never proves non-dispatch.
 Diagnostic events carry `stream_incomplete`
 beside monetary custody state; typed terminal local rejection keeps its existing
-provider-error policy. Async first-generation binding runs in a joined worker;
-failed binding can recover from the stream receipt using the explicit attempt
-reservation after ambient accounting context is cleared.
-Generation binding is a post-dispatch evidence write: synchronous binding and
-its joined async worker use the existing bounded money-lock acquisition (up to
-45 seconds), not the sliced pre-send wait. Stop/cancellation may wait for that
-bound at this point; no new timeout or retry policy is introduced.
+provider-error policy. A failed first-generation binding can recover from the
+stream receipt using the explicit attempt reservation after ambient accounting
+context is cleared.
+Generation binding is a post-dispatch evidence write: it uses the existing
+bounded money-lock acquisition (up to 45 seconds), not the sliced pre-send wait.
+Stop/cancellation may wait for that bound at this point; no new timeout or retry
+policy is introduced.
 
 Only the operator's explicit, separately authorized action on live history
 fetches a generation or applies a price. Fetch-only previews make no changes.

@@ -1,0 +1,139 @@
+{
+  "id": "messages",
+  "name": ["Сообщения: цитаты, пересылка, команды", "Messages: quotes, sharing, commands"],
+  "sub": [
+    "Ответ на цитату, меню сообщения, `Share`, готовые запросы и команды чата.",
+    "Replying to a quote, the message menu, `Share`, ready prompts and chat commands."
+  ],
+  "min": 3,
+  "what": [
+    "В чате с Ouroboros можно ответить на отдельную фразу, скопировать сообщение, прослушать его или передать другому человеку. Частые запросы лежат в меню `+`, а программой можно управлять командами с косой черты в начале.",
+    "In a chat with Ouroboros you can reply to a single phrase, copy an answer, listen to it or pass it to another person. Frequent requests are in the `+` menu, and commands starting with a slash control the app."
+  ],
+  "need": [],
+  "when": [
+    ["Нужно уточнить одну фразу из длинного ответа.", "You want to ask about one phrase in a long answer."],
+    [
+      "Хочется отправить ответ коллеге текстом, картинкой или файлом.",
+      "You want to send an answer to a colleague as text, a picture or a file."
+    ],
+    ["Вы часто пишете один и тот же запрос.", "You often write the same request."]
+  ],
+  "table": {
+    "title": ["Команды чата", "Chat commands"],
+    "head": [
+      ["Команда", "Command"],
+      ["Что делает", "What it does"]
+    ],
+    "rows": [
+      [
+        ["`/status`", "`/status`"],
+        [
+          "Показывает, какие задачи идут, что в очереди и сколько потрачено",
+          "Shows running tasks, the queue and spending"
+        ]
+      ],
+      [
+        ["`/restart`", "`/restart`"],
+        ["Перезапускает Ouroboros", "Restarts Ouroboros"]
+      ],
+      [
+        ["`/panic`", "`/panic`"],
+        ["Сразу останавливает всю работу", "Stops all work at once"]
+      ],
+      [
+        ["`/bg start`, `/bg stop`", "`/bg start`, `/bg stop`"],
+        [
+          "Включает и выключает [[consciousness|фоновую работу]]",
+          "Turns [[consciousness|background work]] on and off"
+        ]
+      ],
+      [
+        ["`/evolve on`, `/evolve off`", "`/evolve on`, `/evolve off`"],
+        [
+          "Запускает и останавливает [[evolution|изменение собственного кода]]",
+          "Starts and stops [[evolution|changes to its own code]]"
+        ]
+      ],
+      [
+        ["`/review`", "`/review`"],
+        [
+          "Запускает глубокую проверку самого Ouroboros и готовит отчёт",
+          "Runs a deep review of Ouroboros itself and writes a report"
+        ]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Напишите сообщение", "Write a message"],
+      "p": [
+        "`Enter` отправляет сообщение, `Shift+Enter` начинает новую строку. Снимок экрана можно вставить прямо в поле ввода: `Cmd+V` на macOS, `Ctrl+V` на Windows и Linux.",
+        "`Enter` sends the message, `Shift+Enter` starts a new line. You can paste a screenshot right into the message field with `Cmd+V` on macOS or `Ctrl+V` on Windows and Linux."
+      ]
+    },
+    {
+      "t": ["Ответьте на отдельную фразу", "Reply to a single phrase"],
+      "p": [
+        "Выделите слова в сообщении и нажмите `Reply to quote`. Цитата появится над полем ввода: допишите вопрос и нажмите `Send`.",
+        "Select words in a message and click `Reply to quote`. The quote appears above the message field: type your question and click `Send`."
+      ]
+    },
+    {
+      "t": ["Откройте меню сообщения", "Open the message menu"],
+      "p": [
+        "Нажмите на сообщение правой кнопкой мыши, на телефоне удерживайте палец. В меню есть `Reply`, `Copy`, `Read aloud` и `Share`.",
+        "Right-click a message, or touch and hold it on a phone. The menu has `Reply`, `Copy`, `Read aloud` and `Share`."
+      ]
+    },
+    {
+      "t": ["Передайте ответ другому человеку", "Pass an answer to someone else"],
+      "p": [
+        "Нажмите `Share` и выберите формат: `Text`, `Card` (картинка) или `File`. Передаётся только этот ответ, без вашего вопроса и остальной переписки. Для `Text` и `Card` есть кнопка `Choose excerpt`: она оставляет только нужную часть.",
+        "Click `Share` and choose a format: `Text`, `Card` (a picture) or `File`. Only this answer is shared, without your question or the rest of the chat. For `Text` and `Card`, `Choose excerpt` keeps just the part you need."
+      ]
+    },
+    {
+      "t": ["Возьмите готовый запрос", "Use a ready prompt"],
+      "p": [
+        "В меню `+` есть `Explain simpler`, `Summarize this chat` и `Check my text`. Кнопка вставляет текст в поле ввода, а отправляете его вы. `Make a button…` добавляет в меню ваш собственный запрос.",
+        "The `+` menu has `Explain simpler`, `Summarize this chat` and `Check my text`. A button puts the text into the message field, and you send it. `Make a button…` adds a prompt of your own to the menu."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Клавиша `↑` в начале поля ввода возвращает сообщения, которые вы отправляли раньше.",
+      "The `↑` key at the start of the message field brings back messages you sent earlier."
+    ],
+    [
+      "На телефоне сообщение можно смахнуть влево, чтобы ответить на него.",
+      "On a phone, swipe a message to the left to reply to it."
+    ],
+    [
+      "Те же команды работают в личном [[phone|боте Telegram]]. Настройка `Command mode` в навыке `Telegram` может их ограничить, но `/panic` работает всегда.",
+      "The same commands work in your personal [[phone|Telegram bot]]. The `Command mode` setting of the `Telegram` skill can restrict them, but `/panic` always works."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Кнопка `Reply to quote` не появляется", "The `Reply to quote` button does not appear"],
+      "a": [
+        "Она появляется, когда слова выделены внутри одного сообщения. На телефоне сначала удерживайте палец на сообщении и выберите `Select text`.",
+        "It appears when the selected words are inside one message. On a phone, first touch and hold the message and choose `Select text`."
+      ]
+    },
+    {
+      "q": ["Картинка `Card` не копируется", "The `Card` picture cannot be copied"],
+      "a": [
+        "Не каждый браузер умеет копировать картинки. Нажмите `Download` или выберите формат `Text`.",
+        "Not every browser can copy pictures. Click `Download` or choose the `Text` format."
+      ]
+    }
+  ],
+  "rel": ["main", "work", "composer", "voice"],
+  "keys": [
+    "поделиться, переслать, цитата, процитировать, копировать, скопировать, горячие клавиши, слэш, команда, перенос строки, скриншот, статус, шаблон",
+    "share, forward, quote, copy, shortcut, hotkey, slash, command, new line, screenshot, status, template, prompt"
+  ]
+}

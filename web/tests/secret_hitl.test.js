@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { NodeStub, turn } from './chat_decision_fixture.js';
 import { allowLines, createSecretRequestForms, readerLine, secretRequestOf } from '../modules/secret_hitl.js';
+import { shellStack } from './helpers/shell_stack.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
 
 const CANARY = 'zq7-CANARY-Ωlj3~p0+kx/2';
@@ -286,8 +287,8 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
 const keyNowSet = () => reply(409, { ok: false, saved: false, reason_code: 'secret_key_state_changed', state: 'open',
     decision_id: DECISION, keys: [{ id: 'botToken', setting_key: 'TELEGRAM_BOT_TOKEN', configured: true }], consumers: READERS });
 
-test('Close waits for a save in flight like Escape and a click outside; its refusal leaves a live form', async () => {
-    const held = deferred();
+test('Close waits for a save in flight like Escape, Back and a click outside; its refusal leaves a live form, which Back hides', async (t) => {
+    const layers = shellStack(t), held = deferred();
     const fx = setup({ save: () => held.promise });
     try {
         await opened(fx);
@@ -299,7 +300,8 @@ test('Close waits for a save in flight like Escape and a click outside; its refu
         close.click();
         dismiss.click();
         fx.focus.at(-1).onEscape();
-        assert.equal(fx.host.children.length, 1, 'the form waits for the reply that settles it');
+        layers.back('host-back');
+        assert.deepEqual([fx.host.children.length, layers.size()], [1, 1], 'the form waits for the reply that settles it');
         held.resolve(keyNowSet());
         await turn();
         assert.equal(ok(fx).textContent, 'Replace');
@@ -307,6 +309,8 @@ test('Close waits for a save in flight like Escape and a click outside; its refu
         assert.equal(q(fx.host, 'secret-request-check').hidden, true);
         assert.deepEqual([close.disabled, dismiss.disabled, q(fx.card, 'chat-secret-open').disabled], [false, false, false]);
         assert.equal(input(fx).value, CANARY);
+        layers.back('host-back');
+        assert.deepEqual([fx.host.children.length, layers.size()], [0, 0]);
     } finally { fx.restore(); }
 });
 
@@ -429,24 +433,30 @@ for (const [name, stall] of [['fetch', (held) => held.promise], ['response body'
     });
 }
 
-test('a late success after Close still settles the card; Close during the unknown wait empties the controls', async () => {
-    const held = stalled();
-    const fx = setup({ save: () => held.promise });
-    try {
-        await opened(fx);
-        type(input(fx), CANARY);
-        ok(fx).click();
-        await sleep(WAIT * 3);
-        q(fx.host, 'secret-request-close').click();
-        assert.equal(fx.host.children.length, 0, 'Close is available once the wait ended');
-        assert.match(q(fx.card, 'chat-secret-status').textContent, /result is unknown/);
-        held.resolve(reply(200, saved()));
-        await sleep(5);
-        assert.equal(fx.accepted.at(-1).state, 'answered');
-        assert.match(q(fx.card, 'chat-secret-status').textContent, /^Saved to Settings: botToken\./);
-        assert.ok(!everything(fx.card).includes(CANARY));
-    } finally { fx.restore(); }
-});
+for (const way of ['Close', 'Back']) {
+    test(`a late success after ${way} still settles the card; ${way} during the unknown wait empties the controls`, async (t) => {
+        const layers = shellStack(t), held = stalled();
+        const fx = setup({ save: () => held.promise });
+        try {
+            await opened(fx);
+            const field = input(fx);
+            type(field, CANARY);
+            ok(fx).click();
+            await sleep(WAIT * 3);
+            assert.deepEqual([fx.card.dataset.submission, layers.size()], ['unknown', 1]);
+            if (way === 'Back') layers.back('host-back');
+            else q(fx.host, 'secret-request-close').click();
+            assert.deepEqual([fx.host.children.length, layers.size(), field.value], [0, 0, ''], `${way} is available once the wait ended`);
+            assert.match(q(fx.card, 'chat-secret-status').textContent, /result is unknown/);
+            held.resolve(reply(200, saved()));
+            await sleep(5);
+            assert.equal(fx.accepted.at(-1).state, 'answered');
+            assert.match(q(fx.card, 'chat-secret-status').textContent, /^Saved to Settings: botToken\./);
+            assert.ok(!everything(fx.card).includes(CANARY));
+            assert.deepEqual([fx.host.children.length, layers.size(), posts(fx).length], [0, 0, 1], 'no form comes back, nothing is saved again');
+        } finally { fx.restore(); }
+    });
+}
 
 test('a late refusal for the live form ends the doubt; for a reopened form it changes nothing', async () => {
     const first = stalled(), second = stalled();

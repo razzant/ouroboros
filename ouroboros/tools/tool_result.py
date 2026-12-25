@@ -77,563 +77,158 @@ class ToolCodeSpec:
 
     status: ToolStatus
     outcome_bucket: str
-    ui_severity: Literal["info", "warning", "error"]
-    recovery: str
 
     def __post_init__(self) -> None:
         if self.status not in _TOOL_STATUSES:
             raise ValueError(f"invalid tool status: {self.status!r}")
         if not self.outcome_bucket:
             raise ValueError("outcome_bucket must be non-empty")
-        if self.ui_severity not in {"info", "warning", "error"}:
-            raise ValueError(f"invalid UI severity: {self.ui_severity!r}")
-        if not isinstance(self.recovery, str) or not self.recovery:
-            raise TypeError("recovery must be non-empty descriptive text")
-
-
-def _code_spec(
-    status: ToolStatus,
-    outcome_bucket: str,
-    ui_severity: Literal["info", "warning", "error"],
-    recovery: str,
-) -> ToolCodeSpec:
-    return ToolCodeSpec(status, outcome_bucket, ui_severity, recovery)
 
 
 TOOL_CODE_SPECS: Mapping[str, ToolCodeSpec] = MappingProxyType(
     {
-        "OK": _code_spec("ok", "ok", "info", "none"),
-        "SAFETY_WARNING": _code_spec(
-            "ok",
-            "ok",
-            "warning",
-            "review the safety warning before continuing",
-        ),
-        "SHELL_REGEX_AUTO_CORRECTED": _code_spec(
-            "ok",
-            "ok_autocorrected",
-            "warning",
-            "inspect the corrected command when relevant",
-        ),
-        "SHELL_NO_MATCH": _code_spec(
-            "ok",
-            "ok",
-            "info",
-            "none",
-        ),
-        "OWNER_STATE_RESTORED": _code_spec(
-            "ok",
-            "ok",
-            "warning",
-            "inspect the attempted owner-state mutation",
-        ),
-        "REVIEW_BLOCKED": _code_spec(
-            "ok",
-            "review_blocked",
-            "warning",
-            "address or rebut the review findings",
-        ),
-        "GIT_ERROR": _code_spec(
-            "ok",
-            "git_error",
-            "warning",
-            "inspect the version-control refusal",
-        ),
+        "OK": ToolCodeSpec("ok", "ok"),
+        "SAFETY_WARNING": ToolCodeSpec("ok", "ok"),
+        "SHELL_REGEX_AUTO_CORRECTED": ToolCodeSpec("ok", "ok_autocorrected"),
+        "SHELL_NO_MATCH": ToolCodeSpec("ok", "ok"),
+        "OWNER_STATE_RESTORED": ToolCodeSpec("ok", "ok"),
+        "REVIEW_BLOCKED": ToolCodeSpec("ok", "review_blocked"),
+        "GIT_ERROR": ToolCodeSpec("ok", "git_error"),
         # #1969: an apply that had to prepare its capture returns it for inspection
         # and applies nothing. The protocol worked, so the call is no error; its own
         # bucket stays outside the success set, so no integration effect is claimed.
-        "INTEGRATION_INSPECTION_REQUIRED": _code_spec(
-            "ok",
-            "inspection_required",
-            "info",
-            "read the retained capture, then decide it with a later apply",
-        ),
-        "LEGACY_WARNING": _code_spec(
-            "ok",
-            "ok",
-            "warning",
-            "inspect the warning before continuing",
-        ),
-        "LEGACY_UNTYPED": _code_spec(
-            "ok",
-            "untyped",
-            "warning",
-            "migrate the dynamic producer before consuming typed status",
-        ),
+        "INTEGRATION_INSPECTION_REQUIRED": ToolCodeSpec("ok", "inspection_required"),
+        "LEGACY_WARNING": ToolCodeSpec("ok", "ok"),
+        "LEGACY_UNTYPED": ToolCodeSpec("ok", "untyped"),
         # Owner decision (batch #4, 2026-08-16): the cognitive redirect is a hint,
         # not a failure. It carried an `error` flag that the outcome classifier
         # then had to skip by name; the flag is removed at the source instead.
-        "COGNITIVE_TOOL_REQUIRED": _code_spec(
-            "ok",
-            "ok",
-            "warning",
-            "use the cognitive tool named in the result text",
-        ),
-        "ACCESS_BLOCKED": _code_spec(
-            "blocked",
-            "blocked",
-            "warning",
-            "use an authority permitted by the task contract",
-        ),
+        "COGNITIVE_TOOL_REQUIRED": ToolCodeSpec("ok", "ok"),
+        "ACCESS_BLOCKED": ToolCodeSpec("blocked", "blocked"),
         # ``body_candidate.CandidateRefused``: the task's own-body candidate could not be
         # prepared, resumed or isolated; prior invocation effects are not erased.
-        **{code: _code_spec("blocked", "blocked", "warning", "inspect or repair the retained body candidate")
-           for code in (
+        **{code: ToolCodeSpec("blocked", "blocked") for code in (
             "CANDIDATE_UNAVAILABLE", "CANDIDATE_PATH_OCCUPIED", "CANDIDATE_MISSING",
             "CANDIDATE_OWNER_LIVE", "CANDIDATE_OWNER_PROCESSES_LIVE", "CANDIDATE_OWNER_CHANGED",
             "CANDIDATE_NOT_APPLICABLE", "CANDIDATE_ALREADY_OWNED", "CANDIDATE_OWNER_UNKNOWN",
             "CANDIDATE_ENVIRONMENT_UNAVAILABLE",
         )},
-        "CORE_PROTECTION_BLOCKED": _code_spec(
-            "blocked",
-            "protected_blocked",
-            "warning",
-            "use the reviewed protected-write path",
-        ),
-        "MANAGED_BY_DEPLOYMENT": _code_spec(  # the serving checkout or a required extension (deployment_policy)
-            "blocked",
-            "protected_blocked",
-            "warning",
-            "author in a body candidate or another workspace; the administrator deploys the serving program "
-            "and the extensions it requires",
-        ),
+        "CORE_PROTECTION_BLOCKED": ToolCodeSpec("blocked", "protected_blocked"),
+        "MANAGED_BY_DEPLOYMENT": ToolCodeSpec("blocked", "protected_blocked"),  # the serving checkout or a required extension (deployment_policy)
         # The two demanded roots are DISTINCT codes and the merged `ROOT_REQUIRED`
         # parent is retired: the recovery walk credits a retry only when the write
         # lands on the root the redirect named, so a merged code makes that branch
         # unreachable, and leaving the parent published-by-nobody invites a future
         # reader to "simplify" the split back out.
-        "ROOT_REQUIRED_USER_FILES": _code_spec(
-            "blocked",
-            "root_required_user_files",
-            "warning",
-            "retry the same write with root='user_files'",
-        ),
-        "ROOT_REQUIRED_ACTIVE_WORKSPACE": _code_spec(
-            "blocked",
-            "root_required_active_workspace",
-            "warning",
-            "retry the same write with root='active_workspace'",
-        ),
+        "ROOT_REQUIRED_USER_FILES": ToolCodeSpec("blocked", "root_required_user_files"),
+        "ROOT_REQUIRED_ACTIVE_WORKSPACE": ToolCodeSpec("blocked", "root_required_active_workspace"),
         # Distinct for the same structural reason, and the merged `RESOURCE_BLOCKED`
         # parent retires with `ROOT_REQUIRED`: only these two names demote a
         # resource block on a read-only tool to ignored telemetry.
-        "RESOURCE_CONSTRAINT_BLOCKED": _code_spec(
-            "blocked",
-            "resource_constraint_blocked",
-            "warning",
-            "use a resource the task contract allows",
-        ),
-        "RESOURCE_POLICY_BLOCKED": _code_spec(
-            "blocked",
-            "resource_policy_blocked",
-            "warning",
-            "use a resource the resource policy allows",
-        ),
-        "WORKSPACE_BLOCKED": _code_spec(
-            "blocked",
-            "workspace_blocked",
-            "warning",
-            "repair or select a valid workspace binding",
-        ),
-        "SHELL_CWD_BLOCKED": _code_spec(
-            "blocked",
-            "cwd_blocked",
-            "warning",
-            "select a working directory within an allowed root",
-        ),
-        "SUDO_INTERACTIVE_BLOCKED": _code_spec(
-            "blocked",
-            "blocked",
-            "warning",
-            "use non-interactive elevation or report the environment limitation",
-        ),
-        "SUBAGENT_SECRET_READ_BLOCKED": _code_spec(
-            "blocked",
-            "blocked",
-            "warning",
-            "use a gated read surface without accessing owner secrets",
-        ),
-        "ELEVATION_BLOCKED": _code_spec(
-            "blocked",
-            "elevation_blocked",
-            "warning",
-            "request an owner-controlled setting change",
-        ),
-        "CONTEXT_MODE_SELF_LOWERING_BLOCKED": _code_spec(
-            "blocked",
-            "blocked",
-            "warning",
-            "ask the owner to select the cognitive context mode",
-        ),
+        "RESOURCE_CONSTRAINT_BLOCKED": ToolCodeSpec("blocked", "resource_constraint_blocked"),
+        "RESOURCE_POLICY_BLOCKED": ToolCodeSpec("blocked", "resource_policy_blocked"),
+        "WORKSPACE_BLOCKED": ToolCodeSpec("blocked", "workspace_blocked"),
+        "SHELL_CWD_BLOCKED": ToolCodeSpec("blocked", "cwd_blocked"),
+        "SUDO_INTERACTIVE_BLOCKED": ToolCodeSpec("blocked", "blocked"),
+        "SUBAGENT_SECRET_READ_BLOCKED": ToolCodeSpec("blocked", "blocked"),
+        "ELEVATION_BLOCKED": ToolCodeSpec("blocked", "elevation_blocked"),
+        "CONTEXT_MODE_SELF_LOWERING_BLOCKED": ToolCodeSpec("blocked", "blocked"),
         # The reference's scope-floor self-lowering code is deliberately absent:
         # that owner setting and its shell guard were retired outright in the
         # 7.0 ABI window (owner Q10=A), so the code has no producer on this
         # tree — and a code nothing publishes is a name a later reader mistakes
         # for a live outcome.
-        "SAFETY_MODE_SELF_LOWERING_BLOCKED": _code_spec(
-            "blocked",
-            "blocked",
-            "warning",
-            "ask the owner to select the safety mode",
-        ),
-        "OWNER_SKILL_ATTESTATION_SELF_CALL_BLOCKED": _code_spec(
-            "blocked",
-            "blocked",
-            "warning",
-            "ask the owner to attest the eligible skill",
-        ),
-        "SKILL_STATE_WRITE_BLOCKED": _code_spec(
-            "blocked",
-            "skill_state_blocked",
-            "warning",
-            "use the reviewed skill lifecycle or owner controls",
-        ),
-        "GIT_VIA_SHELL_BLOCKED": _code_spec(
-            "blocked",
-            "git_via_shell_blocked",
-            "warning",
-            "use the reviewed repository mutation path for the Ouroboros runtime",
-        ),
-        "LIGHT_MODE_BLOCKED": _code_spec(
-            "blocked",
-            "light_mode_blocked",
-            "warning",
-            "use a permitted target or owner-selected mode",
-        ),
-        "LIGHT_MODE_REPO_WRITE_BLOCKED": _code_spec(
-            "blocked",
-            "light_mode_blocked",
-            "warning",
-            "use advanced, pro, or cyber_pro mode for repository writes",
-        ),
-        "WORKSPACE_GIT_REF_CHANGED": _code_spec(
-            "blocked",
-            "workspace_blocked",
-            "warning",
-            "leave external workspace changes as files or patch artifacts",
-        ),
-        "HEAL_MODE_BLOCKED": _code_spec(
-            "blocked",
-            "heal_mode_blocked",
-            "warning",
-            "stay within the admitted repair surface",
-        ),
+        "SAFETY_MODE_SELF_LOWERING_BLOCKED": ToolCodeSpec("blocked", "blocked"),
+        "OWNER_SKILL_ATTESTATION_SELF_CALL_BLOCKED": ToolCodeSpec("blocked", "blocked"),
+        "SKILL_STATE_WRITE_BLOCKED": ToolCodeSpec("blocked", "skill_state_blocked"),
+        "GIT_VIA_SHELL_BLOCKED": ToolCodeSpec("blocked", "git_via_shell_blocked"),
+        "LIGHT_MODE_BLOCKED": ToolCodeSpec("blocked", "light_mode_blocked"),
+        "LIGHT_MODE_REPO_WRITE_BLOCKED": ToolCodeSpec("blocked", "light_mode_blocked"),
+        "WORKSPACE_GIT_REF_CHANGED": ToolCodeSpec("blocked", "workspace_blocked"),
+        "HEAL_MODE_BLOCKED": ToolCodeSpec("blocked", "heal_mode_blocked"),
         # A completed command's observation, never a refusal: the call is no error, and
         # its own bucket keeps the note readable in the journal and the trace.
-        "ARTIFACT_OUTPUT_UNDECLARED": _code_spec(
-            "ok",
-            "artifact_output_undeclared",
-            "warning",
-            "register a named file if it is a result for the human; otherwise none",
-        ),
+        "ARTIFACT_OUTPUT_UNDECLARED": ToolCodeSpec("ok", "artifact_output_undeclared"),
         # Family parents. Each carries the legacy status of the family the loop
         # chain matched by text prefix, so the whole family keeps landing in the
         # policy-denial partition instead of degrading execution health.
-        "INTEGRATION_BLOCKED": _code_spec(
-            "blocked",
-            "integration_blocked",
-            "warning",
-            "resolve the patch integration refusal before retrying",
-        ),
-        "WRITE_FILE_BLOCKED": _code_spec(
-            "blocked",
-            "write_file_blocked",
-            "warning",
-            "correct the write target or content and retry",
-        ),
-        "EDIT_TEXT_BLOCKED": _code_spec(
-            "blocked",
-            "edit_text_blocked",
-            "warning",
-            "re-read the file and retry the edit",
-        ),
-        "EDIT_OPS_BLOCKED": _code_spec(
-            "blocked",
-            "edit_ops_blocked",
-            "warning",
-            "re-read the file and retry the patch or batch",
-        ),
-        "DATA_BLOCKED": _code_spec(
-            "blocked",
-            "data_blocked",
-            "warning",
-            "use a data surface the task contract allows",
-        ),
-        "SKILL_PAYLOAD_BLOCKED": _code_spec(
-            "blocked",
-            "skill_payload_blocked",
-            "warning",
-            "write inside the selected skill payload",
-        ),
-        "USER_FILES_PATH_BLOCKED": _code_spec(
-            "blocked",
-            "user_files_path_blocked",
-            "warning",
-            "use a path inside the owner's user files",
-        ),
-        "RUN_SCRIPT_BLOCKED": _code_spec(
-            "blocked",
-            "run_script_blocked",
-            "warning",
-            "use a permitted interpreter and script path",
-        ),
-        "SAFETY_VIOLATION": _code_spec(  # old records only: the Supervisor now returns a call or holds it
-            "blocked",
-            "safety_violation",
-            "error",
-            "choose a safe alternative",
-        ),
-        "SAFETY_RETURNED": _code_spec(  # its exit (the mind's repeat or the owner's card) is the one its text states
-            "blocked", "safety_returned", "warning",
-            "check the sources named in the return (text, account, recipient), then change or drop the call, or use "
-            "the exit this return states",
-        ),
-        "SAFETY_UNAVAILABLE": _code_spec(  # one code, two next steps: its text names which cause held the call
-            "unavailable", "safety_unavailable", "warning",
-            "follow the stated cause: a check that did not answer takes the identical call in a later step; a size "
-            "hold or a route's size refusal takes only the change its text names, none where the host's own evidence "
-            "is what does not fit",
-        ),
-        "LEGACY_BLOCKED": _code_spec(
-            "blocked",
-            "blocked",
-            "warning",
-            "follow the refusal text",
-        ),
+        "INTEGRATION_BLOCKED": ToolCodeSpec("blocked", "integration_blocked"),
+        "WRITE_FILE_BLOCKED": ToolCodeSpec("blocked", "write_file_blocked"),
+        "EDIT_TEXT_BLOCKED": ToolCodeSpec("blocked", "edit_text_blocked"),
+        "EDIT_OPS_BLOCKED": ToolCodeSpec("blocked", "edit_ops_blocked"),
+        "DATA_BLOCKED": ToolCodeSpec("blocked", "data_blocked"),
+        "SKILL_PAYLOAD_BLOCKED": ToolCodeSpec("blocked", "skill_payload_blocked"),
+        "USER_FILES_PATH_BLOCKED": ToolCodeSpec("blocked", "user_files_path_blocked"),
+        "RUN_SCRIPT_BLOCKED": ToolCodeSpec("blocked", "run_script_blocked"),
+        "SAFETY_VIOLATION": ToolCodeSpec("blocked", "safety_violation"),  # old records only: the Supervisor now returns a call or holds it
+        "SAFETY_RETURNED": ToolCodeSpec("blocked", "safety_returned"),  # its exit (the mind's repeat or the owner's card) is the one its text states
+        "SAFETY_UNAVAILABLE": ToolCodeSpec("unavailable", "safety_unavailable"),  # one code, two next steps: its text names which cause held the call
+        "LEGACY_BLOCKED": ToolCodeSpec("blocked", "blocked"),
         # Refusal codes preserve authority and phase separately. Only the
         # positive pre-entry variant proves that this handler never ran.
-        "OWNER_LAUNCH_AUTHORITY_UNAVAILABLE": _code_spec(
-            "unavailable", "unavailable", "warning", "follow the reported phase and reconcile prior effects before retry",
-        ),
-        "STOP_ACTION_CONFLICT": _code_spec(
-            "blocked", "blocked", "warning", "retry the original Stop action unchanged",
-        ),
-        "OWNER_PAUSE_NOT_STARTED": _code_spec(
-            "blocked",
-            "blocked",
-            "info",
-            "issue the call again after the owner resumes the task",
-        ),
-        "OWNER_OPERATION_REFUSED": _code_spec(
-            "blocked", "blocked", "warning", "reconcile prior effects before repeating the call",
-        ),
-        "TOOL_ADMISSION_UNAVAILABLE": _code_spec(
-            "unavailable", "unavailable", "warning", "inspect the reported admission cause",
-        ),
-        "CAPABILITY_UNAVAILABLE": _code_spec(
-            "unavailable",
-            "unavailable",
-            "warning",
-            "enable or configure the capability",
-        ),
-        "IMAGE_RATE_LIMITED": _code_spec(
-            "unavailable",
-            "unavailable",
-            "warning",
-            "retry after the image window resets; the text lane is unaffected",
-        ),
-        "IMAGE_OUTCOME_UNKNOWN": _code_spec(
-            "error",
-            "error",
-            "error",
-            "call recover_image for the original request_id; never blind-retry generation",
-        ),
+        "OWNER_LAUNCH_AUTHORITY_UNAVAILABLE": ToolCodeSpec("unavailable", "unavailable"),
+        "STOP_ACTION_CONFLICT": ToolCodeSpec("blocked", "blocked"),
+        "OWNER_PAUSE_NOT_STARTED": ToolCodeSpec("blocked", "blocked"),
+        "OWNER_OPERATION_REFUSED": ToolCodeSpec("blocked", "blocked"),
+        "TOOL_ADMISSION_UNAVAILABLE": ToolCodeSpec("unavailable", "unavailable"),
+        "CAPABILITY_UNAVAILABLE": ToolCodeSpec("unavailable", "unavailable"),
+        "IMAGE_RATE_LIMITED": ToolCodeSpec("unavailable", "unavailable"),
+        "IMAGE_OUTCOME_UNKNOWN": ToolCodeSpec("error", "error"),
         # Direct image APIs (gateways/image_api.py): the request never left the
         # host (nothing billed; a new call is safe), the provider answered with a
         # terminal refusal, or the paid response arrived but part of it could not
         # be retained (recover from the retained response, never regenerate).
-        "IMAGE_NOT_DISPATCHED": _code_spec(
-            "unavailable",
-            "unavailable",
-            "warning",
-            "repair connectivity and call again; nothing was sent or billed",
-        ),
-        "IMAGE_PROVIDER_REJECTED": _code_spec(
-            "error",
-            "error",
-            "error",
-            "correct the request or choose another route; the provider refused this one",
-        ),
-        "IMAGE_RESULT_INCOMPLETE": _code_spec(
-            "error",
-            "error",
-            "error",
-            "call recover_image for the original request_id; inspect retained artifacts; do not generate again",
-        ),
-        "VIDEO_GENERATION_PENDING": _code_spec("ok", "video_generation_pending", "info", "observe the original job with recover_video"),
-        "VIDEO_OUTCOME_UNKNOWN": _code_spec("error", "error", "error", "use recover_video for the original order; never repeat the create to check its outcome"),
-        "VIDEO_ARTIFACT_UNAVAILABLE": _code_spec("error", "error", "error", "recover the result of the same video job"),
-        "VIDEO_GENERATION_ENDED": _code_spec("error", "error", "error", "read the provider's final state"),
-        "VIDEO_NOT_DISPATCHED": _code_spec("unavailable", "unavailable", "warning", "repair the original connection or pre-dispatch cause"),
-        "VIDEO_RATE_LIMITED": _code_spec("unavailable", "unavailable", "warning", "observe the provider limit; do not switch payers"),
-        "VIDEO_PROVIDER_REJECTED": _code_spec("error", "error", "error", "read the original provider refusal"),
-        "VIDEO_DOWNLOAD_FAILED": _code_spec("error", "error", "error", "do not start generation to repair a download"),
-        "VIDEO_ROUTE_UNAVAILABLE": _code_spec("unavailable", "unavailable", "warning", "inspect documented connection eligibility"),
-        "VIDEO_TASK_REQUIRED": _code_spec("unavailable", "unavailable", "warning", "use a task with its own attempt records"),
-        "VIDEO_RECIPIENT_UNPROVEN": _code_spec("blocked", "blocked", "warning", "keep the original account bound; no transfer"),
-        "VIDEO_POLICY_UNSUPPORTED": _code_spec("blocked", "blocked", "warning", "keep the owner's constraints"),
-        "VIDEO_INPUT_INVALID": _code_spec("error", "error", "error", "check the generation inputs and selected connection"),
-        "PATH_BLOCKED": _code_spec(
-            "blocked",
-            "blocked",
-            "warning",
-            "select an input file inside the task's readable resource roots and grants",
-        ),
-        "MCP_CATALOG_UNAVAILABLE": _code_spec(
-            "unavailable", "unavailable", "warning", "refresh or repair the MCP listing; tool absence is unknown",
-        ),
-        "MCP_UNAVAILABLE": _code_spec(
-            "unavailable",
-            "unavailable",
-            "warning",
-            "enable or repair the MCP provider",
-        ),
-        "SKILL_REVIEW_CONNECTION_UNAVAILABLE": _code_spec(
-            "unavailable", "unavailable", "warning", "check the reviewer connection under Settings › Accounts and keys, then run Review",
-        ),
-        "SKILL_REVIEW_AUTH_REQUIRED": _code_spec(
-            "unavailable", "unavailable", "warning", "add a key or sign in for the reviewer, then run Review",
-        ),
-        "MCP_AUTH_REQUIRED": _code_spec(
-            "unavailable",
-            "unavailable",
-            "warning",
-            "the owner signs in (Extensions → MCP servers, or a link from remote_mcp_sign_in)",
-        ),
-        "EXTENSION_UNAVAILABLE": _code_spec(
-            "unavailable",
-            "unavailable",
-            "warning",
-            "enable or repair the extension",
-        ),
-        "LEGACY_UNAVAILABLE": _code_spec(
-            "unavailable",
-            "unavailable",
-            "warning",
-            "inspect availability and retry when restored",
-        ),
-        "TOOL_TIMEOUT": _code_spec(
-            "timeout",
-            "timeout",
-            "error",
-            "the outcome is unknown: check what the original call did before repeating it (a plain read needs no check)",
-        ),
-        "MCP_TIMEOUT": _code_spec(
-            "timeout",
-            "timeout",
-            "error",
-            "reconcile the remote outcome before retrying",
-        ),
-        "EXTENSION_TIMEOUT": _code_spec(
-            "timeout",
-            "timeout",
-            "error",
-            "inspect extension health before retrying",
-        ),
-        "TOOL_ARG_ERROR": _code_spec(
-            "error",
-            "argument_error",
-            "error",
-            "correct the tool arguments",
-        ),
-        "UNKNOWN_TOOL": _code_spec(
-            "error",
-            "unknown_tool",
-            "error",
-            "select a registered visible tool",
-        ),
+        "IMAGE_NOT_DISPATCHED": ToolCodeSpec("unavailable", "unavailable"),
+        "IMAGE_PROVIDER_REJECTED": ToolCodeSpec("error", "error"),
+        "IMAGE_RESULT_INCOMPLETE": ToolCodeSpec("error", "error"),
+        "VIDEO_GENERATION_PENDING": ToolCodeSpec("ok", "video_generation_pending"),
+        "VIDEO_OUTCOME_UNKNOWN": ToolCodeSpec("error", "error"),
+        "VIDEO_ARTIFACT_UNAVAILABLE": ToolCodeSpec("error", "error"),
+        "VIDEO_GENERATION_ENDED": ToolCodeSpec("error", "error"),
+        "VIDEO_NOT_DISPATCHED": ToolCodeSpec("unavailable", "unavailable"),
+        "VIDEO_RATE_LIMITED": ToolCodeSpec("unavailable", "unavailable"),
+        "VIDEO_PROVIDER_REJECTED": ToolCodeSpec("error", "error"),
+        "VIDEO_DOWNLOAD_FAILED": ToolCodeSpec("error", "error"),
+        "VIDEO_ROUTE_UNAVAILABLE": ToolCodeSpec("unavailable", "unavailable"),
+        "VIDEO_TASK_REQUIRED": ToolCodeSpec("unavailable", "unavailable"),
+        "VIDEO_RECIPIENT_UNPROVEN": ToolCodeSpec("blocked", "blocked"),
+        "VIDEO_POLICY_UNSUPPORTED": ToolCodeSpec("blocked", "blocked"),
+        "VIDEO_INPUT_INVALID": ToolCodeSpec("error", "error"),
+        "PATH_BLOCKED": ToolCodeSpec("blocked", "blocked"),
+        "MCP_CATALOG_UNAVAILABLE": ToolCodeSpec("unavailable", "unavailable"),
+        "MCP_UNAVAILABLE": ToolCodeSpec("unavailable", "unavailable"),
+        "SKILL_REVIEW_CONNECTION_UNAVAILABLE": ToolCodeSpec("unavailable", "unavailable"),
+        "SKILL_REVIEW_AUTH_REQUIRED": ToolCodeSpec("unavailable", "unavailable"),
+        "MCP_AUTH_REQUIRED": ToolCodeSpec("unavailable", "unavailable"),
+        "EXTENSION_UNAVAILABLE": ToolCodeSpec("unavailable", "unavailable"),
+        "LEGACY_UNAVAILABLE": ToolCodeSpec("unavailable", "unavailable"),
+        "TOOL_TIMEOUT": ToolCodeSpec("timeout", "timeout"),
+        "MCP_TIMEOUT": ToolCodeSpec("timeout", "timeout"),
+        "EXTENSION_TIMEOUT": ToolCodeSpec("timeout", "timeout"),
+        "TOOL_ARG_ERROR": ToolCodeSpec("error", "argument_error"),
+        "UNKNOWN_TOOL": ToolCodeSpec("error", "unknown_tool"),
         # A route's physical ceiling on schemas per request: the tools stay callable.
-        "TOOL_SCHEMA_LIMIT": _code_spec(
-            "unavailable",
-            "resource_constraint_blocked",
-            "warning",
-            "load fewer schemas at once, or work on a route without the ceiling",
-        ),
-        "TOOL_ERROR": _code_spec(
-            "error",
-            "error",
-            "error",
-            "inspect the tool error and correct the call",
-        ),
-        "TOOL_INTERNAL_ERROR": _code_spec(
-            "error",
-            "error",
-            "error",
-            "inspect the internal tool contract",
-        ),
-        "EXECUTOR_ERROR": _code_spec(
-            "error",
-            "executor_error",
-            "error",
-            "inspect executor health and custody",
-        ),
-        "SHELL_ERROR": _code_spec(
-            "error",
-            "shell_error",
-            "error",
-            "correct the command or environment",
-        ),
-        "SHELL_EXIT_ERROR": _code_spec(
-            "error",
-            "non_zero_exit",
-            "error",
-            "inspect the command result before retrying",
-        ),
-        "RUN_SCRIPT_ERROR": _code_spec(
-            "error",
-            "run_script_error",
-            "error",
-            "correct the script or environment",
-        ),
-        "ARTIFACT_OUTPUT_ERROR": _code_spec(
-            "error",
-            "artifact_output_error",
-            "error",
-            "repair artifact registration",
-        ),
-        "MCP_ERROR": _code_spec(
-            "error",
-            "mcp_error",
-            "error",
-            "inspect the MCP response and provider health",
-        ),
-        "EXTENSION_ERROR": _code_spec(
-            "error",
-            "extension_error",
-            "error",
-            "inspect the extension response and health",
-        ),
+        "TOOL_SCHEMA_LIMIT": ToolCodeSpec("unavailable", "resource_constraint_blocked"),
+        "TOOL_ERROR": ToolCodeSpec("error", "error"),
+        "TOOL_INTERNAL_ERROR": ToolCodeSpec("error", "error"),
+        "EXECUTOR_ERROR": ToolCodeSpec("error", "executor_error"),
+        "SHELL_ERROR": ToolCodeSpec("error", "shell_error"),
+        "SHELL_EXIT_ERROR": ToolCodeSpec("error", "non_zero_exit"),
+        "RUN_SCRIPT_ERROR": ToolCodeSpec("error", "run_script_error"),
+        "ARTIFACT_OUTPUT_ERROR": ToolCodeSpec("error", "artifact_output_error"),
+        "MCP_ERROR": ToolCodeSpec("error", "mcp_error"),
+        "EXTENSION_ERROR": ToolCodeSpec("error", "extension_error"),
         # `SAFETY_ERROR` retires with them: its only publisher was the separator
         # count this change removed, and a code nothing publishes is a name a
         # later reader mistakes for a live outcome.
-        "TOOL_REPORTED_FAILURE": _code_spec(
-            "error",
-            "tool_reported_failure",
-            "error",
-            "inspect the structured tool failure",
-        ),
-        "VLM_ERROR": _code_spec(
-            "error",
-            "vlm_error",
-            "error",
-            "inspect the image or vision-model requirement",
-        ),
-        "LEGACY_TOOL_ERROR": _code_spec(
-            "error",
-            "error",
-            "error",
-            "follow the legacy failure text",
-        ),
+        "TOOL_REPORTED_FAILURE": ToolCodeSpec("error", "tool_reported_failure"),
+        "VLM_ERROR": ToolCodeSpec("error", "vlm_error"),
+        "LEGACY_TOOL_ERROR": ToolCodeSpec("error", "error"),
         # Unreachable from core producers (none spells a violation now; an old
         # SAFETY_VIOLATION record is claimed by an exact branch), but a skill or
         # MCP payload can emit an arbitrary ``⚠️ X_VIOLATION`` and the legacy
         # chain gave it its own status. Ported rather than folded into `error`.
-        "LEGACY_VIOLATION": _code_spec(
-            "error",
-            "violation",
-            "error",
-            "follow the reported violation text",
-        ),
+        "LEGACY_VIOLATION": ToolCodeSpec("error", "violation"),
     }
 )
 

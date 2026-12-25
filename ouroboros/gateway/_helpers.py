@@ -93,6 +93,20 @@ def request_drive_root(request: Request) -> pathlib.Path:
     return pathlib.Path(drive_root) if drive_root is not None else pathlib.Path(DATA_DIR)
 
 
+async def take_panic(request: Any, words: str, ingress: str, client_surface: Any = None) -> bool | None:
+    """A page's or a program's Panic: None where nobody here can stop, else whether the stop it started is saved.
+
+    Its door comes here before everything else it may load for a request: this needs only what came with the server."""
+    from ouroboros.server_control import loaded_bridge, panic_input_confirmed, request_panic
+
+    root = request_drive_root(request)  # the folder this door's publication is saved in
+    if not request_panic(loaded_bridge(), words, data_dir=root,
+                         startup_owner_command=getattr(request.app.state, "startup_owner_command", None),
+                         evidence={"ingress": ingress, "client_surface": client_surface, "peer": {"address": request.client}}):
+        return None
+    return await panic_input_confirmed(data_dir=root)
+
+
 def request_profile_scope(request: Request) -> str:
     """The serving generation's data-profile scope, frozen when it applied (``ServedUI.serving_profile_scope``, #3294);
     ``""`` on an app that applied none. Read from memory: no disk I/O on the request."""
@@ -178,6 +192,13 @@ def boot_precondition(body: dict) -> JSONResponse | None:
     if expected != BOOT.snapshot(jobs=False)["since"]:
         return json_error("Ouroboros restarted before this command arrived.", 409, accepted=False, reason_code="boot_changed")
     return None
+
+
+def unopened_error(app_state: Any, setup: str) -> JSONResponse:
+    """The 409 of a door that found no open dialogue: a held start's own reason, else what ``setup`` still asks for."""
+    from ouroboros.server_liveness import held_reason
+
+    return json_error(held_reason(app_state) or setup, 409, accepted=False)
 
 
 def migrating_error(drive_root: Any) -> JSONResponse | None:

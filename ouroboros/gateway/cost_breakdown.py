@@ -168,17 +168,10 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
             log.exception("Project day costs unavailable")
             return {"available": False, "selector": selector, "error_code": "ledger_unavailable"}
 
-    def _route_preferences_view() -> List[Dict[str, Any]]:
-        try:
-            from ouroboros.serving_preferences import list_serving_preferences_view
-
-            return list_serving_preferences_view(drive_root=data_dir)
-        except Exception:
-            log.debug("Serving preferences unreadable for cost breakdown", exc_info=True)
-            return []
-
     def _cost_breakdown_response(period: str = "", selector: Optional[str] = None, days: str = "7",
                                  view: str = "") -> JSONResponse:
+        from ouroboros.serving_preferences import route_preferences_view
+
         if view == "project_days":  # the room card's own read: its view alone, never the page's totals again
             return JSONResponse({"project_days": _project_days_view(selector or "", days)})
         try:
@@ -231,13 +224,13 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
                 ),
                 "accounting": accounting,
                 "unattributed": unattributed,
-                "route_preferences": _route_preferences_view(),
+                **route_preferences_view(data_dir),
                 **({"period": _period_view(period)} if period else {}),
                 **({"project_days": _project_days_view(selector, days)} if selector is not None else {}),
             })
         except Exception:
             log.exception("Physical-attempt accounting unavailable")
-            prefs = _route_preferences_view()
+            prefs = route_preferences_view(data_dir)
             return JSONResponse({
                 "error": "Physical-attempt accounting unavailable",
                 "accounting": {
@@ -246,7 +239,7 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
                     "cost_final": False,
                     "error_code": "ledger_unavailable",
                 },
-                **({"route_preferences": prefs} if prefs else {}),
+                **{key: value for key, value in prefs.items() if value},
                 **({"project_days": {"available": False, "selector": selector, "error_code": "ledger_unavailable"}}
                    if selector is not None else {}),
             }, status_code=503)

@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { bindLanguageSettings, describeStatus, languageBlockHtml, languageOptions, ENGLISH_VALUE, OTHER_VALUE } from '../modules/settings_language.js';
+import { bindLanguageSettings, describeStatus, earlierExportNote, languageBlockHtml, languageOptions, ENGLISH_VALUE, OTHER_VALUE } from '../modules/settings_language.js';
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -32,6 +32,9 @@ test('the status line states the source, or the language with its counts and a d
     assert.equal(describeStatus(null), '');
     assert.equal(describeStatus({ english: true, chosen: false }), 'English, the source text; no language chosen yet.');
     assert.equal(describeStatus({ english: true, chosen: true }), 'English, the source text.');
+    assert.equal(describeStatus({ english: true, chosen: true, entries: { Send: { text: 'Go' } } }), 'English, the source text. Your own words: 1.');
+    assert.equal(describeStatus({ english: true, chosen: true, entries: {}, memory_error: 'bad json' }),
+        'English, the source text. The file of your own words cannot be read.');
     assert.equal(describeStatus({ english: false, language: 'ru', profile: { label: 'Русский' }, stats: { entries: 1200, pending: 3, stale: 2 } }),
         'Русский: 1200 translated · 3 pending · 2 stale');
     assert.equal(describeStatus({ english: false, language: 'qya', stats: { entries: 0 }, memory_error: 'bad json' }),
@@ -104,10 +107,11 @@ function page() {
         importFile: new Stub('input', { 'data-i18n-import-file': '' }),
         exportButton: new Stub('button', { 'data-i18n-export': '' }),
         regenerateButton: new Stub('button', { 'data-i18n-regenerate': '' }),
+        cleaned: new Stub('span', { 'data-i18n-cleaned': '' }),
     };
     parts.other.hidden = true;
     parts.other.children = [parts.otherInput, parts.otherApply, parts.note];
-    root.children = [parts.select, parts.other, parts.status, parts.importButton, parts.importFile, parts.exportButton, parts.regenerateButton];
+    root.children = [parts.select, parts.other, parts.status, parts.importButton, parts.importFile, parts.exportButton, parts.regenerateButton, parts.cleaned];
     const doc = new Stub('div');
     doc.children = [root];
     return { doc, ...parts };
@@ -261,7 +265,7 @@ test('import reads the chosen file into the import endpoint and reloads; export 
     const client = fakeClient({ ...ENGLISH, language: 'ru', english: false, chosen: true, profile: { label: 'Русский' }, stats: { entries: 10, pending: 0 } });
     const toasts = [];
     const opened = [];
-    bindLanguageSettings(p.doc, { client, toast: (m, k) => toasts.push([m, k]), navigatorLanguages: [], openUrl: (url) => opened.push(url) });
+    bindLanguageSettings(p.doc, { client, toast: (...said) => toasts.push(said), navigatorLanguages: [], openUrl: (url) => opened.push(url) });
     await settle();
     assert.equal(p.status.textContent, 'Русский: 10 translated');
 
@@ -282,6 +286,8 @@ test('import reads the chosen file into the import endpoint and reloads; export 
     p.importFile.fire('change');
     await settle();
     assert.equal(toasts.at(-1)[1], 'error');
+    assert.match(toasts.at(-1)[0], /not json/);
+    assert.deepEqual(toasts.at(-1)[2], { translate: 'server' }, 'a refusal may quote the file: only a sentence the program spells is bought');
 
     p.exportButton.fire('click');
     assert.deepEqual(opened, ['/api/ui/i18n/export?language=ru']);
@@ -293,6 +299,13 @@ test('import reads the chosen file into the import endpoint and reloads; export 
     assert.deepEqual(regen[1], { language: 'ru' });
     assert.equal(client.calls.filter(([name]) => name === 'uiI18n').length, readsBeforeRegen + 1, 'regenerate re-reads the memory once');
     assert.equal(toasts.at(-1)[1], 'success');
+
+    const { currentPayload } = await import('../modules/i18n.js');
+    const held = currentPayload();
+    client.set({ language: '', chosen: false, english: true, entries: {}, revision: 0, memory_error: 'busy', languages: [] });
+    p.regenerateButton.fire('click');
+    await settle();
+    assert.equal(currentPayload(), held, 'a read that brings no dictionary takes none away');
 }));
 
 for (const oldEntry of [true, false]) {
@@ -339,6 +352,26 @@ for (const oldEntry of [true, false]) {
         }
     }));
 }
+
+test('a dictionary that lost names and amounts asks for a new export once, in this browser, and only then', () => withDocument(async () => {
+    const at = new Date(Date.now() - 864e5).toISOString(), day = new Date(at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+    const note = new RegExp(`^A file exported before this update \\(${day}\\) may hold names, addresses and amounts from your screens\\. Export again`);
+    const cleaned = { cleaned: { at, removed: 7 } }, days = (n) => Date.parse(at) + n * 864e5;
+    assert.match(earlierExportNote(cleaned, '', days(29)), note);
+    assert.equal(earlierExportNote(cleaned, '', days(31)), '', 'the line goes by itself after a month');
+    assert.equal(earlierExportNote(cleaned, at, days(1)), '');
+    for (const payload of [null, {}, { cleaned: null }, { cleaned: { at, removed: 0 } }, { cleaned: { at: '', removed: 7 } }]) assert.equal(earlierExportNote(payload), '');
+    const rows = new Map(), opened = [];
+    globalThis.localStorage = { getItem: (key) => rows.get(key) ?? null, setItem: (key, value) => rows.set(key, value) };
+    const p = page(), ru = { ...ENGLISH, language: 'ru', english: false, chosen: true, stats: { entries: 10, pending: 0 }, cleaned: { at, removed: 7 } };
+    const dispose = bindLanguageSettings(p.doc, { client: fakeClient(ru), navigatorLanguages: [], openUrl: (url) => opened.push(url) });
+    await settle();
+    assert.match(p.cleaned.textContent, note);
+    assert.equal(p.cleaned.hidden, false);
+    p.exportButton.fire('click');
+    assert.deepEqual([opened.length, p.cleaned.hidden, [...rows.keys()].filter((key) => key.includes('exported'))], [1, true, ['ouro.i18n.exported.ru']]);
+    dispose();
+}));
 
 test('with a real document and window the binder reads once and re-renders on the event without a fetch', () => {
     const win = syncWindow();

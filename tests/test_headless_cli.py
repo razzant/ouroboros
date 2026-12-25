@@ -9,9 +9,11 @@ entry point itself plus the benchmark adapters that drive it.
 """
 from __future__ import annotations
 
+import io
 import json
 import importlib.util
 import pathlib
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -27,7 +29,7 @@ from tests._headless_cli_shared import (  # noqa: F401  (autouse fixture applies
 
 
 def test_cli_patch_downloads_http_artifact():
-    from ouroboros.cli import _patch_from_result
+    from ouroboros.cli import _patch_bytes_from_result
 
     class FakeClient:
         def __init__(self):
@@ -40,12 +42,12 @@ def test_cli_patch_downloads_http_artifact():
     client = FakeClient()
     result = {"artifact_status": "ready", "artifacts": [{"kind": "workspace_patch", "name": "workspace.patch"}]}
 
-    assert _patch_from_result(client, "task-1", result, strict=True).startswith("diff --git")
+    assert _patch_bytes_from_result(client, "task-1", result, strict=True).startswith(b"diff --git")
     assert client.paths == ["/api/tasks/task-1/artifacts/workspace.patch"]
 
 
 def test_cli_patch_falls_back_to_workspace_patch_name():
-    from ouroboros.cli import _patch_from_result
+    from ouroboros.cli import _patch_bytes_from_result
 
     class FakeClient:
         def __init__(self):
@@ -58,12 +60,12 @@ def test_cli_patch_falls_back_to_workspace_patch_name():
     client = FakeClient()
     result = {"artifact_status": "ready", "artifacts": [{"kind": "task_artifact", "name": "workspace.patch"}]}
 
-    assert _patch_from_result(client, "task-1", result, strict=True).startswith("diff --git")
+    assert _patch_bytes_from_result(client, "task-1", result, strict=True).startswith(b"diff --git")
     assert client.paths == ["/api/tasks/task-1/artifacts/workspace.patch"]
 
 
 def test_cli_patch_strict_rejects_empty_artifact():
-    from ouroboros.cli import PatchCLIError, _patch_from_result
+    from ouroboros.cli import PatchCLIError, _patch_bytes_from_result
 
     class FakeClient:
         def get_bytes(self, path):
@@ -71,7 +73,7 @@ def test_cli_patch_strict_rejects_empty_artifact():
 
     result = {"artifact_status": "ready", "artifacts": [{"kind": "workspace_patch", "name": "workspace.patch"}]}
     with pytest.raises(PatchCLIError, match="empty"):
-        _patch_from_result(FakeClient(), "task-1", result, strict=True)
+        _patch_bytes_from_result(FakeClient(), "task-1", result, strict=True)
 
 
 def test_cli_terminal_success_uses_outcome_axes():
@@ -143,10 +145,20 @@ def test_source_server_start_is_blocked_in_packaged_cli_env(monkeypatch):
         cli._start_local_server("http://127.0.0.1:8765")
 
 
-def test_packaged_cli_run_start_scan_skips_timeout_value():
+def test_the_apps_command_finds_start_after_any_option_that_takes_a_value():
+    """Only the outer command can open the app, so it must see `--start` wherever the inner parser would."""
+    from ouroboros.cli import build_parser
     from ouroboros.packaged_cli import _run_start_index
 
-    assert _run_start_index(["run", "--timeout", "5", "--start", "hello"], 0) == 3
+    run = build_parser()._subparsers._group_actions[0].choices["run"]
+    taking_a_value = [name for action in run._actions if action.nargs is None for name in action.option_strings]
+    assert {"--timeout", "--prompt-file", "--patch-out", "--result-json-out"} <= set(taking_a_value)
+    for option in taking_a_value:
+        assert _run_start_index(["run", option, "5", "--start", "hello"], 0) == 3, option
+    for flag in (name for action in run._actions if action.nargs == 0 for name in action.option_strings if name != "--start"):
+        assert _run_start_index(["run", flag, "--start", "hello"], 0) == 2, flag
+    assert _run_start_index(["run", "--title", "--start", "hello"], 0) is None  # the word after --title is its value
+    assert _run_start_index(["run", "tell me about", "--start"], 0) is None  # and here it is part of the prompt
 
 
 def test_cli_run_no_stream_waits_without_jsonl(monkeypatch, capsys):
@@ -197,6 +209,42 @@ def test_cli_exports_task_result_posix_names_in_json_and_jsonl(tmp_path, monkeyp
         assert r'"report-\udcff.txt"' in wire and r'"report-\\udcff.txt"' in wire and "файл🪶.txt" in wire
 
 
+@pytest.mark.parametrize("jsonl", [False, True])
+@pytest.mark.parametrize("failing", ["no_changes", "download", "patch_folder", "result_folder"])
+def test_a_run_delivery_that_fails_is_named_and_hides_no_other(tmp_path, monkeypatch, capsys, jsonl, failing):
+    import http.client
+
+    from ouroboros import cli
+
+    status = "ready_no_changes" if failing == "no_changes" else "ready"
+    result = {"status": "completed", "result": "the answer", "artifact_status": status,
+              "artifacts": [{"kind": "workspace_patch", "name": "workspace.patch"}]}
+
+    class Body(io.BytesIO):
+        def read(self, *args):
+            if failing == "download":
+                raise http.client.IncompleteRead(b"diff", 900)
+            return super().read(*args)
+
+    client = cli.OuroborosHTTPClient("http://127.0.0.1:1")
+    monkeypatch.setattr(client, "request", lambda method, *_a, **_kw: {"task_id": "done"} if method == "POST" else result)
+    monkeypatch.setattr(cli, "open_url", lambda *_a, **_kw: Body(b"diff --git a/a b/a\n"))
+    monkeypatch.setattr(cli, "_client", lambda *args, **kwargs: client)
+    absent = tmp_path / "ab\\sent"  # a backslash on every system: the path is told as it is, ready to copy
+    patch = (absent if failing == "patch_folder" else tmp_path) / "result.patch"
+    saved = (absent if failing == "result_folder" else tmp_path) / "result.json"
+    flags = ["--jsonl"] if jsonl else []
+    assert cli.main(["run", "--no-stream", *flags, "--patch-out", str(patch), "--result-json-out", str(saved), "hello"]) == 1
+    said = capsys.readouterr()
+    answer = json.loads(said.out.splitlines()[-1])["result"]["result"] if jsonl else said.out.strip()
+    assert answer == "the answer"
+    assert saved.exists() is (failing != "result_folder") and patch.exists() is (failing == "result_folder")
+    problems = [line for line in said.err.splitlines() if line.startswith("error: ")]
+    assert len(problems) == 1 and "task done" in problems[0]
+    assert {"no_changes": "no changes", "download": "broke off", "patch_folder": str(patch),
+            "result_folder": str(saved)}[failing] in problems[0]
+
+
 @pytest.mark.parametrize("command", ["tail", "follow"])
 def test_cli_logs_output_keeps_posix_names_and_literal_spelling_distinct(command, monkeypatch, capsysbinary):
     from ouroboros import cli
@@ -212,8 +260,7 @@ def test_cli_logs_output_keeps_posix_names_and_literal_spelling_distinct(command
             raise KeyboardInterrupt
 
         monkeypatch.setattr(cli.time, "sleep", stop_after_one_page)
-        with pytest.raises(KeyboardInterrupt):
-            cli.main(["logs", command, "events"])
+        assert cli.main(["logs", command, "events"]) == 130  # Ctrl+C ends a follower without a traceback
     lines = capsysbinary.readouterr().out.decode("utf-8").splitlines()
     assert [json.loads(line) for line in lines] == entries
 
@@ -473,6 +520,24 @@ def test_swebench_helper_records_cli_timeout_with_continue(tmp_path, monkeypatch
     assert run_timeouts == [68]
     assert (logs_dir / "inst1" / "ouroboros.stdout").read_text(encoding="utf-8") == "partial-out"
     assert (logs_dir / "inst1" / "ouroboros.stderr").read_text(encoding="utf-8") == "partial-err"
+
+
+def test_swebench_helper_takes_a_patch_in_any_encoding(tmp_path, monkeypatch):
+    """``run --patch`` prints a patch as it is, and the files of a repository may be in any encoding: read as strict
+    UTF-8, the first other byte ended the whole paid run, with every instance after it."""
+    from devtools.benchmarks.swe_bench import swebench_predictions as helper
+
+    workspace, rows, command, output = (tmp_path / name for name in ("workspace", "rows.jsonl", "command.py", "predictions.jsonl"))
+    workspace.mkdir()
+    rows.write_text(json.dumps({"instance_id": "inst1", "workspace_root": str(workspace), "problem_statement": "fix"}) + "\n", encoding="utf-8")
+    command.write_text(r'import sys; sys.stdout.buffer.write(b"+caf\xe9\n")', encoding="utf-8")
+    run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kwargs: run(cmd, **kwargs) if cmd[0] != "git" else
+                        subprocess.CompletedProcess(cmd, 0, stdout="abc\n" if cmd[1] == "rev-parse" else "", stderr=""))
+    monkeypatch.setattr(sys, "argv", ["swebench_predictions.py", "--allow-dirty-seed", "--input", str(rows), "--output", str(output),
+                                      "--cli", shlex.join([sys.executable, str(command)])])
+    assert helper.main() == 0
+    assert [json.loads(line)["model_patch"] for line in output.read_text(encoding="utf-8").splitlines()] == ["+caf\ufffd\n"]
 
 
 def test_terminal_bench_harbor_adapter_imports_without_harbor():

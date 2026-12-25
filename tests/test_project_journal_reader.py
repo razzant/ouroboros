@@ -161,16 +161,15 @@ def test_another_logs_or_an_invented_cursor_is_refused_before_any_row_is_parsed(
 
 
 @both_logs
-def test_a_refused_cursor_is_typed_as_the_readers_own_report_in_the_text_a_focus_reads(actor, source):
-    """A page is an ordinary read. A cursor the log no longer holds is the reader's own refusal, typed as one, while
-    its text, whose prefix a retained focus reads as a refusal, stays as it was."""
+def test_a_refused_cursor_is_typed_as_the_readers_own_report(actor, source):
+    """A page is an ordinary read. A cursor the log no longer holds is the reader's own refusal, typed as one, with
+    the text it always had."""
     path = _append(source, *range(3))
     page, typed = _typed(actor, source, limit=2)
     assert (typed.status, typed.code, typed.text) == ("ok", "OK", page)
     path.write_bytes(path.read_bytes().replace(b"row-0001", b"row-9001"))
     refused, typed = _typed(actor, source, limit=2, offset=1, snapshot=_cursor(page))
     assert refused.startswith("JOURNAL_READ_SNAPSHOT_CHANGED: ") and _rows(refused) == []
-    assert refused.startswith(project_journal._FOCUS_SOURCE_REFUSAL_PREFIXES)  # a focus source still refuses it
     assert (typed.status, typed.code, typed.text) == ("error", "TOOL_REPORTED_FAILURE", refused)
     assert typed.meta["operation_outcome"] == "completed_no_effect"
 

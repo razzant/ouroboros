@@ -8,7 +8,6 @@ result and a Continue. Only the router (a plugin's) and the work's sources stay 
 """
 from __future__ import annotations
 
-import asyncio
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
@@ -949,10 +948,8 @@ def test_a_queue_wait_and_an_engines_gates_ask_the_rules_again_and_a_helper_keep
     assert refused.value.code == llm_attempt.ROUTING_WITHHELD
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("prepared_anew", [False, True])
-def test_a_lead_whose_accounting_waited_asks_the_rules_again_with_its_slot_free(
-        world, monkeypatch, asynchronous, prepared_anew):
+def test_a_lead_whose_accounting_waited_asks_the_rules_again_with_its_slot_free(world, monkeypatch, prepared_anew):
     """Ledger contention after the lead's send was prepared is a wait too: its physical sender asks the rules again
     before anything leaves, though no slot was waited for, and so does a sender prepared anew after that wait. An edit
     that leaves the lead its approval still sends."""
@@ -967,18 +964,15 @@ def test_a_lead_whose_accounting_waited_asks_the_rules_again_with_its_slot_free(
     def send():
         sent.append(True)
 
-    async def send_async():
-        send()
-
     def leave(**change):
         with route_rules.lead_send(ctx, "acme/large", False, nullcontext()):
-            sender = model_concurrency.limit_physical_send(route, send_async if asynchronous else send)
+            sender = model_concurrency.limit_physical_send(route, send)
             _usage_wait._note_presend_wait()
             for key, value in change.items():  # while its dispatch waited for the ledger
                 setattr(world, key, value)
             if prepared_anew:  # another protocol, or its request sealed again: a new sender with nothing to wait for
-                sender = model_concurrency.limit_physical_send(route, send_async if asynchronous else send)
-            asyncio.run(sender()) if asynchronous else sender()
+                sender = model_concurrency.limit_physical_send(route, send)
+            sender()
 
     leave()
     leave(revision="r2")
@@ -1510,8 +1504,6 @@ def test_a_start_from_ruled_work_hands_its_rules_to_that_work_alone(ruled, monke
 
     root = ruled.root
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
-    monkeypatch.setattr("ouroboros.tools.control_events._wait_for_promotion_admission",
-                        lambda *a, **kw: {"status": "scheduled"})
     monkeypatch.setattr(workers, "get_event_q", lambda: thread_queue.Queue())
     revision = routing_policy.policy_revision()
     events = []
@@ -1522,7 +1514,7 @@ def test_a_start_from_ruled_work_hands_its_rules_to_that_work_alone(ruled, monke
                                          REVISION: revision})
     named = {"project_name": "Orchard Plans"} if where == "new room" else {}
     text = _start_task(ctx, "Sort the seeds", title="Seeds", workspace="none", **named)
-    assert text.startswith("OK: task"), text
+    assert text.startswith("Queued to start: separate task"), text
     assert ("routing rules choose that work's model" in text) is (where != "its own ruled room")
     [event] = events
     host = SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **kw: True,
@@ -1561,8 +1553,6 @@ def test_a_rooms_rules_bind_a_start_as_its_own_model_does(ruled, monkeypatch):
 
     root = ruled.root
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
-    monkeypatch.setattr("ouroboros.tools.control_events._wait_for_promotion_admission",
-                        lambda *a, **kw: {"status": "scheduled"})
     monkeypatch.setattr(workers, "get_event_q", lambda: thread_queue.Queue())
     host = SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **kw: True,
                            load_state=lambda **kw: {"owner_chat_id": 1}, DRIVE_ROOT=root, REPO_DIR=config.REPO_DIR)
@@ -1579,13 +1569,13 @@ def test_a_rooms_rules_bind_a_start_as_its_own_model_does(ruled, monkeypatch):
     text, events = start("studio")  # an uncited model does not displace my human's rules there
     assert "binds" in text and not events, (text, projects_registry.get_project(root, "studio"), events)
     text, events = start("studio", cited=True)
-    assert text.startswith("OK: task"), text
+    assert text.startswith("Queued to start: separate task"), text
     assert events[0]["metadata"][LEAD] == {"source": "owner_words", "cited": "Use the other route", "model": OPUS,
                                            "use_local": False}
     # Rules chosen in a room between a start and its admission bind it too.
     projects_registry.create_project(root, "beta", origin="owner_ui")
     text, events = start("beta")
-    assert text.startswith("OK: task"), text
+    assert text.startswith("Queued to start: separate task"), text
     _choose(ruled.client, {"kind": "rules", "project_id": "beta", "routing_revision": ruled.settings})
     assert queue.reserve_task_admission(events[0]["task_id"], events[0]["routing_token"],
                                         drive_root=root)["status"] == "reserved"
@@ -1602,7 +1592,6 @@ def test_a_start_declared_own_never_inherits_routing_rules(ruled, monkeypatch, s
     from supervisor import queue, state, workers
 
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
-    monkeypatch.setattr("ouroboros.tools.control_events._wait_for_promotion_admission", lambda *a, **k: {"status": "scheduled"})
     monkeypatch.setattr(workers, "get_event_q", Queue)
     state.save_state({"bg_consciousness_enabled": True, "owner_chat_id": 1})
     revision, events = routing_policy.policy_revision(), []
@@ -1613,7 +1602,7 @@ def test_a_start_declared_own_never_inherits_routing_rules(ruled, monkeypatch, s
                           project_id="studio", task_id="ruled-turn", task_metadata=meta)
     room = {"project_id": "studio"} if scheduled else {"project_name": "Own Orchard"}
     text = control_routing._start_task(ctx, "Sort the seeds", title="Seeds", workspace="none", mine=True, **room)
-    assert text.startswith("OK: task") and "routing rules choose" not in text, text
+    assert text.startswith("Queued to start: separate task") and "routing rules choose" not in text, text
     [event] = events
     assert is_declared_own(event) and INTENT not in event.get("metadata", {})
     if not scheduled:  # the previous producer could carry the policy into an already-emitted own start

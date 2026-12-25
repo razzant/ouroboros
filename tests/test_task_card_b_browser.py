@@ -88,10 +88,10 @@ def _log(task_id, kind, ts, **extra):
     return ("log", {"chat_id": 1, "data": {"type": kind, "task_id": task_id, "ts": ts, **extra}})
 
 
-def _done(task_id, ts, status="completed", **extra):
+def _done(task_id, ts, status="completed", axes=None, **extra):
     return _log(task_id, "task_done", ts, status=status, task_terminal_status=status,
-                outcome_axes={"lifecycle": {"status": status}, "execution": {"status": "ok" if status == "completed" else "failed"}},
-                **extra)
+                outcome_axes={"lifecycle": {"status": status},
+                              "execution": {"status": "ok" if status == "completed" else "failed"}, **(axes or {})}, **extra)
 
 
 def _ended(task_id, ts, **extra):
@@ -1497,8 +1497,7 @@ ORIGIN_HISTORY = [
     _born_end("named", suggested_name="Look at the export button report", place_origin=_origin(), wake_summary=FILED),
     # The host's admission title is the place's label: the line must not say the place again.
     _born("titled", "Reading the thread", suggested_name="GitHub · Tidepool", place_origin=TIDEPOOL),
-    _born_end("titled", suggested_name="GitHub · Tidepool", wake_silent=True, quiet_effective=True,
-              text="Done · no message", place_origin=TIDEPOOL),
+    _born_end("titled", suggested_name="GitHub · Tidepool", place_origin=TIDEPOOL),
     _born("long", "Reading the review request", suggested_name=REVIEWED, place_origin=LONG_ORIGIN),
     _born_end("long", suggested_name=REVIEWED, wake_summary=REVIEWED, place_origin=LONG_ORIGIN),
     # Work no place called: the card it always was.
@@ -1584,11 +1583,6 @@ def test_a_place_born_card_says_the_place_what_called_it_and_who_under_its_name(
         room["emit"]([("chat", _born("live", "Reading your message", suggested_name="Answer the direct message",
                                      place_origin=DIRECT))])
         page.locator('.chat-live-card[data-task-id="live"] .chat-live-origin').wait_for()
-        # Completed background cards in Main share a stack. Open it before measuring the cards behind the front.
-        assert page.locator('.chat-live-card[data-task-id="named"]').get_attribute("data-deck-tucked") == "1"
-        page.locator('.chat-live-card[data-deck="closed"] .chat-relay-act:visible').click()
-        page.locator('.chat-live-card[data-task-id="named"] .chat-live-origin').wait_for(state="visible")
-        page.locator(".chat-deck-pictures").wait_for(state="detached")  # the moving copy still has the front card's id
         seen = {task: page.evaluate(ORIGIN_CARD, task) for task in ("named", "titled", "long", "owner", "live")}
         assert seen["named"]["text"] == ORIGIN_SEP.join(["GitHub · Lanternworks", "new issue", "pike-meadow"]), seen["named"]
         assert seen["titled"]["title"] == "GitHub · Tidepool"

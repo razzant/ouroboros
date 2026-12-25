@@ -40,13 +40,12 @@ from typing import Any, Dict, Optional, Tuple
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from ouroboros.gateway._helpers import request_drive_root, request_json_or, run_sync_to_completion
+from ouroboros.gateway._helpers import UTF8JSONResponse, request_drive_root, request_json_or, run_sync_to_completion
 from ouroboros.task_results import resolve_task_lineage, validate_task_id
 
 log = logging.getLogger(__name__)
 
 _REQUEST_ID_MAX = 128
-_COMMENT_MAX = 2000
 _SERVED_FAMILIES = {"quiz", "routing"}
 _KNOWN_FAMILIES = {"quiz", "routing", "interaction"}
 
@@ -437,8 +436,8 @@ async def _close_quiz_decision(root: pathlib.Path, task_id: str, quiz_id: str,
 
     # One tap closes: the owner's words are optional, and their absence records the standard sentence.
     reason = body.get("reason", "")
-    if not isinstance(reason, str) or len(reason) > _COMMENT_MAX:
-        return _refused("a closure reason is text of at most 2000 characters", 400, reason_code="close_reason_invalid")
+    if not isinstance(reason, str):
+        return _refused("a closure reason is text", 400, reason_code="close_reason_invalid")
     if "option_index" in body or "comment" in body:
         return _refused("closure carries a reason, without an answer", 400, reason_code="close_payload_invalid")
     try:
@@ -546,17 +545,8 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
     raw_comment = body.get("comment")
     if raw_comment is not None and not isinstance(raw_comment, str):
         return _refused("comment must be a string", 400, reason_code="comment_invalid")
-    # VERBATIM: the owner's exact characters, edges included, reach the
-    # projection and the frame — the only transformations are validation.
+    # VERBATIM and whole, edges included: an answer is my human's message and, like any message, has no length limit.
     comment = raw_comment or ""
-    if len(comment) > _COMMENT_MAX:
-        # VERBATIM contract: the frame signs the comment as the owner's exact
-        # words — refuse instead of silently truncating them.
-        return _refused(
-            f"comment is {len(comment):,} characters (limit {_COMMENT_MAX:,}) — "
-            "shorten it; it is delivered verbatim",
-            400, reason_code="comment_too_long",
-        )
     action = body.get("action", "answer")
     if action not in {"answer", "close", "dismiss"}:
         return _refused("action must be answer, close or dismiss", 400, reason_code="action_invalid")
@@ -777,29 +767,29 @@ _FINAL_ROWS = {"quiz_answer": ({"owner_quiz_answer"}, "answered"),
                "quiz_closed": ({"owner_question_close", "model_question_close"}, "closed")}
 
 
-def _recorded_quiz(drive_root: pathlib.Path, decision_id: str) -> Optional[Dict[str, Any]]:
-    """The question's record as stored now: its projection block, else, once that bounded projection let a settled
-    answer or closure go (``owner_quiz._QUIZ_CAP``), the one its canonical history row keeps (``_FINAL_ROWS``), less
-    the delivery that row froze when written (today's is not known there); ``{}`` when none holds it. A read that
-    fails raises (unknown, never absent)."""
+def _recorded_quiz(drive_root: pathlib.Path, decision_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """The task's document and the question's record as one read finds them, ``{}`` for either that is not there. The
+    record is that document's projection block, else, once that bounded projection let a settled answer or closure go
+    (``owner_quiz._QUIZ_CAP``), the one its canonical history row keeps (``_FINAL_ROWS``), less the delivery that row
+    froze when written (today's is not known there). A read that fails raises (unknown, never absent)."""
     from ouroboros import dialogue_store as ds
     from ouroboros.task_store import read_document
 
     _family, task_id, quiz_id = _parse_quiz_decision_id(decision_id)
-    document = read_document(drive_root, task_id) if task_id else None
-    quiz = (document.get("owner_quiz") or {}).get(quiz_id) if isinstance(document, dict) else None
+    document = (read_document(drive_root, task_id) if task_id else None) or {}
+    quiz = (document.get("owner_quiz") or {}).get(quiz_id)
     if isinstance(quiz, dict):
-        return dict(quiz)
+        return document, dict(quiz)
     if not task_id or not ds.present(drive_root):
-        return {}
+        return document, {}
     ids = [("client_message_id", f"{kind}:{task_id}:{quiz_id}") for kind in _FINAL_ROWS]
     for entry in ds.probe_rows(drive_root, "chat", ids, limit=8):
         row, kept = entry.row, entry.row.get("quiz")
         sources, state = _FINAL_ROWS.get(row.get("type"), ((), ""))
         if (row.get("source") in sources and row.get("direction") == "system" and row.get("task_id") == task_id
                 and isinstance(kept, dict) and kept.get("quiz_id") == quiz_id and kept.get("state") == state):
-            return {key: value for key, value in kept.items() if key != "delivery"}
-    return {}
+            return document, {key: value for key, value in kept.items() if key != "delivery"}
+    return document, {}
 
 
 def _absence_unproven(drive_root: pathlib.Path) -> bool:
@@ -814,6 +804,56 @@ def _absence_unproven(drive_root: pathlib.Path) -> bool:
     return not bool(dialogue_import.coverage(drive_root, "chat").get("imported"))
 
 
+def _proven_quiz(drive_root: pathlib.Path, decision_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """``_recorded_quiz`` whose missing record is a proven absence. A miss the still-importing history leaves open
+    (``_absence_unproven``) raises, like a read that failed. After complete coverage both are read once more, so a
+    record that arrived between the two reads comes with the document of its own read; a hit pays for no extra read."""
+    document, quiz = _recorded_quiz(drive_root, decision_id)
+    if not quiz:
+        if _absence_unproven(drive_root):
+            raise LookupError("the question's history is still importing")
+        document, quiz = _recorded_quiz(drive_root, decision_id)
+    return document, quiz
+
+
+def question_response(drive_root: pathlib.Path, task_id: str, quiz_id: str) -> JSONResponse:
+    """``GET /api/tasks/{task_id}?quiz_id=``: one question as its task's detail states it (its block, its room, the
+    task's wait) from the stored document alone: no effective result, reviews, files or cost are worked out for it. A
+    final record its bounded projection let go comes from its history row; an allow still pending in either shows the
+    result learned since, as history does (``quiz_history_view``). 404 is a proven absence, or an empty id, which names
+    no question and reads nothing; 503 a record that cannot be read now, also a miss whose task is known (its index row
+    stands, or the import set its file aside) but has no body to read. It writes nothing and no outcome is cached."""
+    from ouroboros import store_import, task_store
+    from ouroboros.chat_uploads import public_quiz_block
+    from ouroboros.gateway.main_decisions import addressed_question_rooms
+    from ouroboros.secret_requests import consent_result_pending, quiz_history_view
+    from ouroboros.store import StoreMigrating
+
+    try:
+        document, quiz = _proven_quiz(drive_root, f"quiz:{task_id}:{quiz_id}") if quiz_id else ({}, {})
+        if consent_result_pending(quiz):
+            project, _evidence = quiz_history_view(drive_root, lambda _task_id: {"quizzes": {quiz_id: quiz}})
+            quiz = project({"task_id": task_id, "quiz": quiz}, None)
+        if quiz:
+            wait = document.get("owner_wait")
+            status, payload = 200, {
+                "task_id": task_id, "owner_quiz": {quiz_id: public_quiz_block(quiz)},
+                "question_rooms": addressed_question_rooms(drive_root, task_id, {quiz_id: quiz}),
+                **({"owner_wait": {key: wait[key] for key in ("quiz_id", "state", "resume_reason") if key in wait}}
+                   if isinstance(wait, dict) else {})}
+        elif quiz_id and not document and (task_store.exists(drive_root, task_id)
+                                           or store_import.occupied_reason(drive_root, task_id)):
+            raise LookupError("the task is known, but the body that may have held the question is not there to read")
+        else:
+            status, payload = _refused("quiz not found" if document or not quiz_id else "task not found", 404)
+    except StoreMigrating:
+        status, payload = _refused("the task store is importing; retry shortly", 503, reason_code="migrating")
+    except Exception:
+        log.debug("question unavailable: %s/%s", task_id, quiz_id, exc_info=True)
+        status, payload = _refused("the question could not be read", 503)
+    return UTF8JSONResponse(payload, status_code=status, headers={"Cache-Control": "no-store"})
+
+
 def answer_holds_uploads(drive_root: pathlib.Path, body: Dict[str, Any], refs: list) -> bool:
     """Whether this decision's recorded winner names the upload copies just stored for it (``answer_decision``
     records them with this request only), or its record cannot be read: an unknown outcome keeps them. Readable and
@@ -823,7 +863,7 @@ def answer_holds_uploads(drive_root: pathlib.Path, body: Dict[str, Any], refs: l
     if not new:
         return False
     try:
-        quiz = _recorded_quiz(drive_root, str(body.get("decision_id") or ""))
+        _document, quiz = _recorded_quiz(drive_root, str(body.get("decision_id") or ""))
     except Exception:
         return True
     return any(isinstance(ref, dict) and ref.get("upload") in new for ref in quiz.get("attachments") or ())
@@ -836,26 +876,14 @@ def rejoin_decision(drive_root: pathlib.Path, body: Dict[str, Any]) -> Tuple[int
     ``request_not_recorded`` when it is not, its ``state`` saying which (``answered``: another request's definite
     winner, whatever its words or bytes; ``closed``: its closure; an open state: none yet; absent: no record holds
     the question), a final one with the fields a losing answer learns (the winner's option, words and files, the
-    closure's reason); 503 when the record cannot be read, and also when no record holds the question while the
-    canonical chat store's import is not yet complete — the miss then proves no absence (``_absence_unproven``), and
-    the bridge reads it as unknown, downloading nothing. When that coverage says the import IS complete the miss is
-    read once more, so a row that arrived between the two reads is the record and a miss re-read after complete
-    coverage is the 404's absence; a hit pays for no extra read. The coverage read behind that miss needs the store
-    too, so its own failure is the SAME typed 503, never an uncaught store failure. It writes nothing and
-    delivers nothing: an owed delivery stays with recovery."""
+    closure's reason); 503 when the record cannot be read or its absence is not proven yet (``_proven_quiz``): the
+    bridge reads it as unknown, downloading nothing. It writes nothing and delivers nothing: an owed delivery stays
+    with recovery."""
     request_id, decision_id = str(body.get("request_id") or "").strip(), str(body.get("decision_id") or "").strip()
     if set(body) - {"request_id", "decision_id", "rejoin"} or not request_id or not _parse_quiz_decision_id(decision_id)[1]:
         return _refused("a rejoin names only its request and question", 400, reason_code="rejoin_invalid")
     try:
-        quiz = _recorded_quiz(drive_root, decision_id)
-        # An indexed miss is not an absence until the canonical history's coverage says it is: an unavailable
-        # or still-importing store leaves the miss unproven (the same typed 503). With complete coverage the
-        # miss is read once more, so a segment committing between the two reads is a hit; a miss re-read after
-        # that coverage read is the absence the 404 claims. A hit pays for no extra read.
-        if not quiz:
-            if _absence_unproven(drive_root):
-                return _refused("The answer record could not be read.", 503, reason_code="quiz_answer_unconfirmed")
-            quiz = _recorded_quiz(drive_root, decision_id)
+        _document, quiz = _proven_quiz(drive_root, decision_id)
     except Exception:
         return _refused("The answer record could not be read.", 503, reason_code="quiz_answer_unconfirmed")
     if quiz.get("state") != "answered" or str(quiz.get("request_id") or "") != request_id:
@@ -958,4 +986,4 @@ async def recover_question_deliveries(drive_root: pathlib.Path, *, limit: int = 
 
 
 __all__ = ["answer_decision", "answer_holds_uploads", "api_decision_answer", "deliver_as_owner_message",
-           "recover_question_deliveries", "rejoin_decision"]
+           "question_response", "recover_question_deliveries", "rejoin_decision"]

@@ -46,7 +46,7 @@ def _query(started: dict) -> dict:
 
 
 def _complete(cfg, started: dict, seen) -> dict:
-    return asyncio.run(mcp_oauth.complete(cfg, state=_query(started)["state"], code="synthetic-code", iss=seen.issuer))
+    return asyncio.run(mcp_oauth.complete(cfg, state=_query(started)["state"], code="synthetic-code", iss=seen.issuer))[0]
 
 
 def _file(cfg) -> dict:
@@ -196,6 +196,17 @@ def test_resource_metadata_covering_the_server_signs_in_at_its_own_issuer(monkey
 # -- which client a begin chooses ----------------------------------------------------------------------------------
 
 
+def test_status_identifies_the_current_provider_page_without_sharing_its_state(monkeypatch, tmp_path):
+    cfg, _, _seen = in_memory_provider(monkeypatch, tmp_path, registration=None)
+    first = _begin(cfg)
+    assert first["pending_id"] == mcp_oauth.status(cfg)["pending_id"]
+    second = _begin(cfg)
+    status = mcp_oauth.status(cfg)
+    assert status["pending"] and first["pending_id"] != status["pending_id"] == second["pending_id"]
+    assert second["pending_id"] not in second["url"]
+    assert _file(cfg)["pending"]["nonce"] not in str(status)
+
+
 def test_a_provider_with_both_keeps_dynamic_registration(monkeypatch, tmp_path):
     cfg, _metadata, seen = in_memory_provider(monkeypatch, tmp_path)
     started = _begin(cfg)
@@ -279,6 +290,7 @@ def test_a_document_needs_a_json_true_flag_and_none_in_a_published_methods_list(
     cfg, _metadata, _seen = in_memory_provider(monkeypatch, tmp_path, registration=None, cimd=cimd, methods=methods)
     refused = _refused(cfg)
     assert refused.reason == "no_self_registration" and mcp_oauth.redirect_uri("") in str(refused)
+    assert refused.redirect_uri == mcp_oauth.redirect_uri("")
 
 
 def test_an_omitted_methods_list_leaves_the_document_eligible(monkeypatch, tmp_path):
@@ -459,9 +471,28 @@ def test_a_403_that_arrives_after_its_grant_ended_refuses_the_call_and_leaves_th
         return httpx.Response(403, headers={
             "WWW-Authenticate": 'Bearer error="insufficient_scope", scope="files:write"'})
 
-    refused = bearer_call(cfg, server)
-    assert (refused.reason, refused.detail) == ("insufficient_scope", "files:write")
+    with pytest.raises(mcp_oauth.StaleRequest):
+        bearer_call(cfg, server)
     assert _file(cfg) == settled
+
+
+def test_begin_for_a_previous_address_leaves_the_current_pending_sign_in(monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    from ouroboros import config
+
+    cfg, _metadata, _seen = in_memory_provider(monkeypatch, tmp_path, registration=None)
+    current = replace(cfg, url=cfg.url + "?current=1")
+    settings_path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings_path)
+    settings_path.write_text(json.dumps({"MCP_SERVERS": [
+        {"id": current.id, "enabled": True, "url": current.url},
+    ]}), encoding="utf-8")
+    mcp_oauth._save(current, {"pending": {"nonce": "synthetic-current-pending"}})
+    kept = _file(current)
+    with pytest.raises(mcp_oauth.StaleRequest):
+        _begin(cfg)
+    assert _file(current) == kept
 
 
 @pytest.mark.parametrize("tokens", [
@@ -486,7 +517,8 @@ def test_a_401_refreshes_only_the_consent_its_request_used(monkeypatch, tmp_path
 
     monkeypatch.setattr(oauth_engine, "current_grant", filed_meanwhile)
     exchanged = len(seen.tokens)
-    assert bearer_call(cfg, server).reason == "sign_in_superseded"
+    with pytest.raises(mcp_oauth.StaleRequest):
+        bearer_call(cfg, server)
     assert sent == ["Bearer access-1"] and len(seen.tokens) == exchanged  # no retry, no refresh
     assert _file(cfg) == replacement  # the new consent's record is untouched
 

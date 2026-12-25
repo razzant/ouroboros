@@ -37,18 +37,13 @@ function hold(stack, held) {
     if (stack.id === 'toast-stack') setPageHeld(held);
 }
 
-/** Whether a notice the page's column would show now waits unseen: under a blocking surface (ui_helpers `modalSurfaces`) or
- *  held by its last sync (the column exists once a notice mounts). */
+// An empty column can keep its last modal's marker after its watch stops; only room still owed can hold an empty column.
 export function pageNoticesHeld(doc = globalThis.document) {
-    return Boolean(doc?.getElementById?.('toast-stack')?.hasAttribute?.('data-held')) || modalSurfaces(doc).length > 0;
+    const stack = doc?.getElementById?.('toast-stack');
+    return Boolean((stack?.firstElementChild || roomless) && stack?.hasAttribute?.('data-held')) || modalSurfaces(doc).length > 0;
 }
 
-function anyToastMounted(doc) {
-    for (const stack of doc?.querySelectorAll?.('.toast-stack') || []) {
-        if (stack.firstElementChild) return true;
-    }
-    return false;
-}
+const anyToastMounted = (doc) => [...(doc?.querySelectorAll?.('.toast-stack') || [])].some((stack) => stack.firstElementChild);
 
 function disconnectModalWatch() {
     modalWatch?.disconnect();
@@ -135,11 +130,8 @@ function syncHeld() {
         pageCovered = surfaces.length > 0;
         setPageHeld(pageCovered || roomless);
     }
-    if (!(mounted || pageWatches > 0 || pendingOverflow) || typeof MutationObserver !== 'function') {
-        disconnectModalWatch();
-        return;
-    }
-    connectModalWatch(doc);
+    if (mounted || pageWatches > 0 || pendingOverflow) connectModalWatch(doc);
+    else disconnectModalWatch();
 }
 
 const openings = new WeakMap();  // a modal dialog -> whether its current opening has ended
@@ -261,11 +253,11 @@ function watchHistoryEdges(top) {
     for (const [edge] of edges) viewWatch.observe(edge);
 }
 
-// The column's box where it stands of itself; an empty one as the notice waiting for room would stand in it (held, or
-// too tall for the window it was given), so the end it waits on is still read as it was given.
+// The column's box where it stands of itself; an empty one as the notice waiting for room or sight would stand in it
+// (held, too tall for the window it was given, or not seen there), so what it waits on is still read as it was given.
 function naturalBox(stack) {
     if (stack.firstElementChild) return stack.getBoundingClientRect();
-    const fit = pendingFit || pendingOverflow?.box;
+    const fit = pendingFit || pendingCover?.box || pendingOverflow?.box;
     if (!fit) return null;
     const raw = stack.getBoundingClientRect();
     const rtl = globalThis.getComputedStyle?.(stack)?.direction === 'rtl';
@@ -336,7 +328,7 @@ function firstReach(toast) {
         + Math.max((Number(close?.offsetHeight) || 0) + reach, (parseFloat(words?.paddingTop) || 0) + line);
 }
 
-function placeStack() {
+function placeStack({ reconsider = true } = {}) {
     placing = false;
     const stack = globalThis.document?.getElementById?.('toast-stack');
     if (!stack?.style || typeof stack.getBoundingClientRect !== 'function') return;
@@ -390,7 +382,7 @@ function placeStack() {
     // Its cut is measured again where it now stands: a room that changed only in the shadow's padding (style.css caps
     // it to the room) resizes no content box the stack's own watch sees, and a notice let go shows no edge of the
     // column it waited in.
-    markCut(stack);
+    markCut(stack, { reconsider });
 }
 
 // Where a composer begins for the column (`at`) whose place starts at `top` (the sheets' bottom, or its own top): its
@@ -532,13 +524,13 @@ function downMoved() {
     } else if (!cramped && roomless) placeNoticesSoon();
 }
 
-// Deferred placement runs only for a page notice or one waiting for room, beside room sheets or composers, or a stack
-// still lowered. In particular, the column's own watch never re-places it inside its delivery.
+// Deferred placement runs only for a page notice or one waiting for room or sight, beside room sheets or composers, or a
+// stack still lowered. In particular, the column's own watch never re-places it inside its delivery.
 export function placeNoticesSoon() {
     const stack = globalThis.document?.getElementById?.('toast-stack');
-    if (placing || !(lowered || ((sheets.size || composers.size) && (pendingFit || pendingOverflow || stack?.firstElementChild)))) return;
+    if (placing || !(lowered || ((sheets.size || composers.size) && (pendingFit || pendingOverflow || pendingCover || stack?.firstElementChild)))) return;
     placing = true;
-    requestAnimationFrame(placeStack);
+    requestAnimationFrame(() => placeStack());
 }
 
 /** Keep page notices clear of an existing room surface while shown; `flow` for one that lies in the room's own flow and
@@ -597,35 +589,36 @@ function getStack(host = null) {
     return stack;
 }
 
-// What an `onlyIfVisible` notice must show to count as shown: its words and its one way on (an action).
-function readableParts(toast) {
-    return [toast.querySelector?.(':scope > .toast-words'), toast.querySelector?.(':scope > .toast-action')].filter(Boolean);
+// What an `onlyIfVisible` notice must show to count as shown: the boxes of its words and its one way on (an action).
+function readableBoxes(toast) {
+    return [':scope > .toast-words', ':scope > .toast-action'].map((part) => toast.querySelector?.(part)?.getBoundingClientRect?.())
+        .filter((r) => r?.width > 0 && r?.height > 0);
 }
 
 // The extent of a mounted notice's readable parts, from its top: read against the notice's own box, which carries the
 // same arrival glide (a translation) as they do, so the glide cancels out.
 function readableExtent(toast) {
     if (typeof toast?.getBoundingClientRect !== 'function') return 0;
-    const box = toast.getBoundingClientRect();
-    let end = 0;
-    for (const part of readableParts(toast)) {
-        const r = part.getBoundingClientRect?.();
-        if (r && r.height > 0) end = Math.max(end, r.bottom - box.top);
-    }
-    return end;
+    const { top } = toast.getBoundingClientRect();
+    return Math.max(0, ...readableBoxes(toast).map((r) => r.bottom - top));
 }
+
+// Where a notice ends in the column, where the last one not on its way out does, and where in the window the next follows.
+const endOf = (toast) => (Number(toast?.offsetTop) || 0) + (Number(toast?.offsetHeight) || 0);
+const liveEnd = (stack) => endOf([...(stack.children || [])].reverse().find((el) => !el.classList?.contains?.('is-hiding')));
+const nextAt = (stack) => (stack.getBoundingClientRect?.()?.top || 0) + liveEnd(stack);
 
 // Whether a mounted notice's words and action lie whole in the column's visible window (its scrollport: the
 // column clips at its padding box, so its shadow room below counts, never what is scrolled past). A notice a single
 // pixel row of which shows, or whose action the column's end cuts, is not shown: no one read it or can press it.
 // A laid-out notice in a column measured at no height (a window too short for any room) shows nothing; only a
-// column or notice without a measured box at all (no layout to read) is taken as it stands.
-function unreadableInScrollport(stack, toast) {
+// column or notice without a measured box at all (no layout to read) is taken as it stands. `lower`: that much under it.
+function unreadableInScrollport(stack, toast, lower = 0) {
     if (typeof stack?.clientHeight !== 'number' || !(Number(toast?.offsetHeight) > 0)) return false;
     const viewH = stack.clientHeight;
     if (!(viewH > 0)) return true;
     const from = Number(stack.scrollTop) || 0;
-    const top = Number(toast.offsetTop) || 0;
+    const top = (Number(toast.offsetTop) || 0) + lower;
     const end = top + readableExtent(toast);
     return top < from - 0.5 || end > from + viewH + 0.5;
 }
@@ -638,59 +631,64 @@ function unreadableInScrollport(stack, toast) {
 // that one real change asks for one try, whose own measure is kept again.
 const pageWidth = () => Number(globalThis.document?.documentElement?.clientWidth) || 0;
 function pendingFits(stack) {
-    if (!stack || !pendingOverflow) return false;
     if (Math.abs(pageWidth() - pendingOverflow.width) > 0.5) return true;
-    const last = [...(stack.children || [])].reverse().find((el) => !el.classList?.contains?.('is-hiding'));
+    const last = liveEnd(stack);
     const style = globalThis.getComputedStyle?.(stack);
     const gap = parseFloat(style?.rowGap || '0') || 0;
-    const top = last ? (Number(last.offsetTop) || 0) + (Number(last.offsetHeight) || 0) + gap : 0;
+    const top = last ? last + gap : 0;
     const cap = parseFloat(style?.maxHeight);  // `none` or no style read: no cap; a cap of 0 holds nothing
     const view = Number.isFinite(cap) ? Math.max(cap, 0) : Infinity;
     const from = Number(stack.scrollTop) || 0;
     return top >= from - 0.5 && top + pendingOverflow.need <= from + view + 0.5;
 }
 
+// A wait's listener, kept while it stands (`on`) and let go with it; asked again, an engine still keeps one.
+const listen = (on, target, type, hear) => target?.[on ? 'addEventListener' : 'removeEventListener']?.(type, hear);
+
 // While a notice waits for room the window's size is watched as well: a column shorter than its cap keeps its box as
 // the window grows, so the column's own watch says nothing then. The column's box with the notice (`box`) keeps the end
 // it was given in place while it waits (`naturalBox`).
-let overflowResize = null;
+function overflowResize() {
+    const stack = globalThis.document?.getElementById?.('toast-stack');
+    if (stack) markCut(stack); else reconsiderOverflow(null);
+}
 function setPendingOverflow(need, box = null) {
     pendingOverflow = need > 0 ? { need, width: pageWidth(), box } : null;
     const win = globalThis.window;
-    if (pendingOverflow && !overflowResize && typeof win?.addEventListener === 'function') {
-        overflowResize = () => {
-            const stack = globalThis.document?.getElementById?.('toast-stack');
-            if (stack) markCut(stack); else if (pendingOverflow) reconsiderOverflow(null);
-        };
-        win.addEventListener('resize', overflowResize);
-        win.visualViewport?.addEventListener?.('resize', overflowResize);
-    } else if (!pendingOverflow && overflowResize) {
-        win?.removeEventListener?.('resize', overflowResize);
-        win?.visualViewport?.removeEventListener?.('resize', overflowResize);
-        overflowResize = null;
-    }
+    for (const target of [win, win?.visualViewport]) listen(pendingOverflow, target, 'resize', overflowResize);
 }
 
-// An `onlyIfVisible` notice whose words or action something laid over the column covers where they stand (a menu opened
-// by a press over the column: it is what is seen and pressed there) is not shown either. It waits for that cover to
-// leave, hide or move off the place it needed; a popup elsewhere covers nothing and holds nothing. The cover is the
+// An `onlyIfVisible` notice whose words or action are not seen where they stand is not shown either, and waits. Where a
+// pinch or a phone's keyboard leaves another part of the window in sight: until that part holds them whole. Under a box
+// laid over the column (a menu opened by a press over it: it is what is seen and pressed there): until that cover
+// (`root`) leaves, hides or moves off the place; a popup elsewhere covers nothing and holds nothing. The cover is the
 // popup the hit lies in (ui.css `.ui-popup`), else the outermost box under <body> holding it, as a portal is.
 let pendingCover = null;
 let awaitingWords = false;  // an `onlyIfVisible` notice waits for the page's dictionary read (showToast)
 
-function coverOf(stack, toast) {
-    const doc = globalThis.document;
-    if (typeof doc?.elementFromPoint !== 'function') return null;
-    // Read where they stand, not where the notice's arrival glide (a translation, style.css `toast-in`) draws them now.
+// Where those boxes stand (`lower`: that much under it), not where the notice's arrival glide (a translation, style.css
+// `toast-in`) draws them now.
+function readablePlace(toast, lower = 0) {
     let dx = 0, dy = 0;
     try {
         const m = new DOMMatrixReadOnly(globalThis.getComputedStyle(toast).transform);
         [dx, dy] = [m.m41 || 0, m.m42 || 0];
     } catch { /* no transform read: the boxes as drawn */ }
-    const boxes = readableParts(toast).map((part) => part.getBoundingClientRect?.()).filter((r) => r?.width > 0 && r?.height > 0)
-        .map((r) => ({ left: r.left - dx, right: r.right - dx, top: r.top - dy, bottom: r.bottom - dy,
-            width: r.width, height: r.height }));
-    for (const r of boxes) {
+    return readableBoxes(toast).map((r) => ({ left: r.left - dx, right: r.right - dx, top: r.top - dy + lower,
+        bottom: r.bottom - dy + lower, width: r.width, height: r.height }));
+}
+
+// Whether any of that place lies outside the part of the window in sight, given in the same coordinates (none: all of it).
+function outOfSight(place) {
+    const { offsetLeft: x = 0, offsetTop: y = 0, width = Infinity, height = Infinity } = globalThis.window?.visualViewport || {};
+    return place.some((r) => r.left < x - 0.5 || r.right > x + width + 0.5 || r.top < y - 0.5 || r.bottom > y + height + 0.5);
+}
+
+function coverOf(stack, toast) {
+    const doc = globalThis.document, place = readablePlace(toast), box = lastNatural;
+    if (outOfSight(place)) return { place, box };
+    if (typeof doc?.elementFromPoint !== 'function') return null;
+    for (const r of place) {
         const inset = Math.min(2, r.width / 2, r.height / 2);
         for (const fx of [0, 0.25, 0.5, 0.75, 1]) for (const fy of [0, 0.5, 1]) {
             const hit = doc.elementFromPoint(r.left + inset + (r.width - 2 * inset) * fx, r.top + inset + (r.height - 2 * inset) * fy);
@@ -700,7 +698,7 @@ function coverOf(stack, toast) {
             if (!popup) while (root.parentElement && root.parentElement !== doc.body) root = root.parentElement;
             // The places it needed are its words and its action, each its own box: the empty corner between them is
             // not one of them, so a cover that moves there has left.
-            return { root, place: boxes };
+            return { root, place, box };
         }
     }
     return null;
@@ -708,23 +706,25 @@ function coverOf(stack, toast) {
 
 function coverGone() {
     const { root, place } = pendingCover;
+    if (!root) return !outOfSight(place);
     if (!root.isConnected || !root.getClientRects().length || root.closest('[hidden]')) return true;
     const r = root.getBoundingClientRect();
     return !place.some((p) => r.left < p.right && p.left < r.right && r.top < p.bottom && p.top < r.bottom);
 }
 
-// Watched while it waits: the cover's own attributes (a popup placed again writes its place there, a closing one its
-// state), its parent's and <body>'s children (a popup closes by leaving), and the window's size.
+// Watched while it waits, beside the column (`markCut`): the window's size; with no cover, the visible part as it moves or
+// changes size; else the cover's own attributes (a popup placed again writes its place there, a closing one its state)
+// and its parent's and <body>'s children (a popup closes by leaving).
 function setPendingCover(cover) {
     pendingCover?.watch?.disconnect();
-    if (pendingCover) globalThis.window?.removeEventListener?.('resize', refitCover);
     pendingCover = cover;
-    if (!cover) return;
-    globalThis.window?.addEventListener?.('resize', refitCover);
-    if (typeof MutationObserver !== 'function') return;
+    const win = globalThis.window, root = cover?.root;
+    listen(cover, win, 'resize', refitCover);
+    for (const type of ['scroll', 'resize']) listen(cover && !root, win?.visualViewport, type, reconsiderCover);
+    if (!root || typeof MutationObserver !== 'function') return;
     cover.watch = new MutationObserver(reconsiderCover);
-    cover.watch.observe(cover.root, { attributes: true });
-    for (const parent of new Set([cover.root.parentElement, globalThis.document?.body])) {
+    cover.watch.observe(root, { attributes: true });
+    for (const parent of new Set([root.parentElement, globalThis.document?.body])) {
         if (parent) cover.watch.observe(parent, { childList: true });
     }
 }
@@ -735,22 +735,23 @@ function offerAgain() {
     }
 }
 
-// The cover has gone from the place: the arrival is offered once more (no new status read).
+// The place is in sight, or the cover has gone from it: the arrival is offered once more (no new status read).
 function reconsiderCover() {
     if (pendingCover && coverGone()) refitCover();
 }
 
-// A new window size moves the column, not the popup: the place remembered no longer says where the notice would stand.
-// The wait ends and the arrival is measured again where it now stands; still covered, it waits again. The offer is
-// raised even under a blocking surface (a menu item that opened a dialog as the menu left): its owner then waits for
-// that hold's end itself, and shows nothing under it.
+// A new window size moves the column, not the popup; a notice that comes, leaves or grows, or the column placed elsewhere,
+// moves the arrival's place in it (`markCut`): the place remembered no longer says where the notice would stand. The wait
+// ends and the arrival is measured again where it now stands; still covered, it waits again. The offer is raised even
+// under a blocking surface (a menu item that opened a dialog as the menu left): its owner then waits for that hold's end
+// itself, and shows nothing under it.
 function refitCover() {
     if (!pendingCover) return;
     setPendingCover(null);
     offerAgain();
 }
 
-/** The arrival that waited for room is no longer wanted (withdrawn, claimed by a peer, its owner disposed): its wait,
+/** The arrival that waited for room or sight is no longer wanted (withdrawn, claimed by a peer, its owner disposed): its wait,
  *  and the window watch it kept, end, and the column is placed without it (the hold and the composers' watch it alone
  *  kept are let go). */
 export function releasePendingArrival() {
@@ -808,8 +809,7 @@ function fadeCutWords(stack, scrolls) {
 // size, where it is placed below a sheet and while it scrolls; room stacks keep their place.
 function markCut(stack, { reconsider = true } = {}) {
     if (stack.id !== 'toast-stack') return;
-    const last = [...(stack.children || [])].reverse().find((toast) => !toast.classList?.contains('is-hiding'));
-    const cut = Boolean(last) && last.offsetTop + last.offsetHeight > stack.clientHeight + 0.5;
+    const cut = liveEnd(stack) > stack.clientHeight + 0.5;
     if (!cut && stack.scrollTop > 0) stack.scrollTop = 0;
     fadeCutWords(stack, cut);
     for (const toast of stack.children || []) toast.keepTime?.();
@@ -822,10 +822,9 @@ function markCut(stack, { reconsider = true } = {}) {
             ['tabindex', 'role', 'aria-label'].forEach((name) => stack.removeAttribute(name));
         }
     }
-    if (reconsider) {
-        reconsiderOverflow(stack);
-        reconsiderCover();
-    }
+    if (!reconsider) return;
+    reconsiderOverflow(stack);
+    if (pendingCover && Math.abs(nextAt(stack) - pendingCover.at) > 0.5) refitCover(); else reconsiderCover();
 }
 
 /**
@@ -836,7 +835,7 @@ function markCut(stack, { reconsider = true } = {}) {
  * An error toast answers the owner's own action and plays Telegram's error haptic (haptics.js); a notice the owner did
  * not cause passes `{ haptic: false }`.
  * Optional `host` confines the stack to a room (above its composer) or to a blocking surface, whose page behind is inert.
- * Its owner calls the returned node's `dispose()` on teardown. `translate: false` keeps already composed words out of the overlay.
+ * Its owner calls the returned node's `dispose()` on teardown. `translate: false` keeps already composed words out of the overlay; `'server'` marks an answer of the server.
  */
 export function showToast(message, tone = 'info', { ttl = 6000, action = null, haptic: felt = true, dismissLabel = '', host = null, onlyIfVisible = false, replace = null, translate = true } = {}) {
     if (onlyIfVisible && !host && pageNoticesHeld()) return null;
@@ -851,6 +850,15 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
         return null;
     }
     const stack = getStack(host);
+    if (onlyIfVisible && !host && replace?.parentElement === stack && !replace.classList.contains('is-hiding')) {
+        // The new notice would stand after the column's last one, moved up by the room the older leaves. While that place,
+        // whole in the column, is out of sight, the older stays, with the focus it may hold.
+        const lower = liveEnd(stack) - endOf(replace), place = readablePlace(replace, lower);
+        if (!unreadableInScrollport(stack, replace, lower) && outOfSight(place)) {
+            setPendingCover({ place, at: nextAt(stack) });
+            return null;
+        }
+    }
     const observer = host ? null : stackObservers.get(stack) || null;
     const toast = document.createElement('div');
     const cleanTone = normalizeTone(tone || 'info', 'info');
@@ -860,23 +868,19 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
     // The words keep their own box beside the controls; the page column's shared edge masks only it.
     const words = document.createElement('span');
     words.className = 'toast-words scroll-fade-y';
-    if (!translate) words.setAttribute('data-i18n-skip', '');
+    if (translate !== true) words.setAttribute(translate === 'server' ? 'data-i18n-server' : 'data-i18n-skip', '');
     toast.append(words);
     words.textContent = message || '';
     let timer = 0;
     let removalTimer = 0;
     let hovered = false;
     let focused = false;
-    let observed = false;
     const clear = () => { if (timer) { clearTimeout(timer); timer = 0; } };
     const dispose = ({ quiet = false } = {}) => {
         clear();
         clearTimeout(removalTimer);
         globalThis.window?.removeEventListener?.('pagehide', onPageHide);
-        if (observed) {
-            observed = false;
-            observer.unobserve(toast);
-        }
+        if (toast.isConnected) observer?.unobserve(toast);
         toast.remove();
         if (quiet) return;
         syncHeld();
@@ -958,31 +962,26 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
     // A notice measured as shown is measured in the words the reader sees: the overlay translates it now, not at its
     // next frame, where longer words could carry its action past the column's end after it was counted.
     if (!host && onlyIfVisible) translateNow(toast);
-    if (observer) {
-        // A hold ending during placement can mount a notice before the column's watch is taken up again.
-        if (!rewatch) observer.observe(toast);
-        observed = true;
-    }
+    // A hold ending during placement can mount a notice before the column's watch is taken up again.
+    if (!rewatch) observer?.observe(toast);
     if (!host && onlyIfVisible && stack.scrollTop !== savedScroll) stack.scrollTop = savedScroll;
     syncHeld();
     markCut(stack, { reconsider: false });
-    if (!host) placeStack();
-    const held = onlyIfVisible && !host && Boolean(stack.hasAttribute?.('data-held'));
-    const overflowed = onlyIfVisible && !host && !held && unreadableInScrollport(stack, toast);
-    const covered = onlyIfVisible && !host && !held && !overflowed ? coverOf(stack, toast) : null;
-    if (held || overflowed || covered) {
-        if (held) pendingFit = lastNatural;
+    if (!host) placeStack({ reconsider: !onlyIfVisible });
+    if (onlyIfVisible && !host) {
+        const held = Boolean(stack.hasAttribute?.('data-held')), overflowed = !held && unreadableInScrollport(stack, toast);
+        const covered = held || overflowed ? null : coverOf(stack, toast);
         const need = overflowed ? (readableExtent(toast) || Number(toast.offsetHeight) || 1) : 0;
-        dispose({ quiet: true });
-        if (stack.scrollTop !== savedScroll) stack.scrollTop = savedScroll;
-        markCut(stack, { reconsider: false });
-        if (overflowed) setPendingOverflow(need, lastNatural);
+        if (held) pendingFit = lastNatural; else setPendingOverflow(need, lastNatural);
         setPendingCover(covered);
-        return null;
-    }
-    if (!host && onlyIfVisible) {
-        setPendingOverflow(0);
-        setPendingCover(null);
+        if (held || overflowed || covered) {
+            dispose({ quiet: true });
+            if (stack.scrollTop !== savedScroll) stack.scrollTop = savedScroll;
+            markCut(stack, { reconsider: false });
+            // The wait remembers the column as it stands without this try, whose own coming and leaving change nothing.
+            if (covered) { placeStack({ reconsider: false }); covered.at = nextAt(stack); }
+            return null;
+        }
     }
     if (ttl > 0) {
         toast.addEventListener('pointerenter', () => { hovered = true; clear(); });

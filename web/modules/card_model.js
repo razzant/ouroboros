@@ -26,7 +26,7 @@ import { renderLiveCardMeta } from './chat_activity.js';
 import { clampWithToggle, releaseClampFade } from './chat_reply_quote.js';
 import { observeLayout } from './capsule.js';
 import { computerMarkHtml } from './computers.js';
-import { fmt, tr, translateString } from './i18n.js';
+import { fmt, tr, translateString, tx } from './i18n.js';
 import { isCoarsePointer, isStackLayout } from './layout.js';
 import { modelCatalog } from './model_catalog_store.js';
 import { RULES_MARK } from './model_list.js';
@@ -58,6 +58,7 @@ const BASIS_WORDS = Object.freeze({
     owner_words: ['model.basis.owner_words', 'you asked for it'],
     owner_press: ['model.basis.owner_press', 'you pressed this option'],
     mind: ['model.basis.mind', 'Ouroboros switched to it'],
+    own: ['model.basis.own', 'Ouroboros chose it in Cyber Pro'],  // the work's own model by its decision (`lead.own`)
     place: ['model.basis.place', 'its place\'s model'],
     circle: ['model.basis.circle', 'its circle\'s model'],
     presence: ['model.basis.presence', 'started on Light'],
@@ -66,7 +67,7 @@ const BASIS_WORDS = Object.freeze({
 // The bases a card's face names: a model somebody, or the owner's model rules, chose for this work. An inherited one
 // (Main, its room, place or circle, a role it follows, Presence's Light) is the routine case, so its words stay in
 // the sheet, the fact's accessible name and Details.
-const FACE_BASES = new Set(['owner', 'owner_words', 'owner_press', 'mind', 'rules']);
+const FACE_BASES = new Set(['owner', 'owner_words', 'owner_press', 'mind', 'own', 'rules']);
 // A fallback's cause is the failed call's code (lead_fact.fallback_cause). The codes whose condition the wait card
 // already names are said in its words (model_wait.js), an API key's own refusal in its card's title. No card waits for
 // a server engine this computer may not send to yet, nor for a model that declined the request under its content
@@ -124,14 +125,14 @@ export function sendAct(act, target, requestId, body, { ask = (preview) => confi
 }
 
 /**
- * A refused act in the owner's words: `{ words, retry }`. `retry` is true for a 503, whose decision the server saved:
- * the same request id may be sent again. A code this page does not know keeps the server's own words.
+ * A refused act in the owner's words: `{ words, authored, retry }`. `retry` is true for a 503, whose decision the server
+ * saved: the same request id may be sent again. A code this page does not know keeps the server's sentence (`authored`).
  */
 export function refusalWords(error) {
     const code = String(error?.body?.reason_code || '');
     const known = REFUSAL_WORDS[code];
     const key = code === 'model_wake_failed' ? 'model.wake.unconfirmed' : `model.refused.${code}`;
-    return { words: known ? tr(key, known) : String(error?.message || error || ''),
+    return { words: known ? tr(key, known) : tx(error?.message || error, '', { said: 'server' }), authored: !known,
         retry: Number(error?.status) === 503 };
 }
 const nodeOf = (doc, tag, className, text) => {
@@ -209,8 +210,9 @@ export function leadView(lead, { index = null, since = '', queued = false, routi
     const facePrefix = cardFaceSourcePrefix(said, index, { forceDisambiguate });
     const modelWord = fallback && facePrefix ? `${facePrefix} · ${displayModel}` : displayModel;
     const parts = [fallback ? origin : facePrefix, modelWord, fallback && since ? fmt('since {time}', { time: since }) : ''];
-    // The basis the words name: a room's model nobody chose there is its initial one (`lead.copied`).
-    const basisKey = basis === 'room' && lead.copied === true ? 'copied' : basis;
+    // The basis the words name: a room's model nobody chose there is its initial one (`lead.copied`), and a primary
+    // Ouroboros chose itself (`lead.own`) is no passing switch.
+    const basisKey = basis === 'room' && lead.copied === true ? 'copied' : basis === 'mind' && lead.own === true ? 'own' : basis;
     // The chat's own model opened a work its rules could not choose for; a model picked since is said as that choice.
     const unruled = rulesUnapplied(routing) && ['main', 'room'].includes(basis) ? tr('model.basis.unruled', 'your model rules were not applied') : '';
     return {
@@ -380,8 +382,9 @@ function nextChoice({ lead, said, main }) {
     const pending = normalizeRoute(lead.pending);
     const basis = pending ? lead.pending.basis : said.basis;
     const follows = basis === 'main';
+    const own = (pending ? lead.pending : lead).own === true;
     return { route: pending || (follows && main) || said.said?.route || null, follows, pending,
-        explicit: EXPLICIT_LEADS.has(basis) && Boolean(pending || lead.cause !== 'wait_card') };
+        explicit: (own || EXPLICIT_LEADS.has(basis)) && Boolean(pending || lead.cause !== 'wait_card') };
 }
 
 function cardLeadView(record, lead, view, index) {
@@ -593,7 +596,7 @@ export function openCardModel(record) {
     // Unified saved-503 retry state on the owning card (`state.pendingRetry`), surviving focus dismissal,
     // repeated 503s, and out-of-order completions (`state.actSeq`), and keeping the original press's view
     // (`origin`) so a replayed historical receipt never overwrites newer published server state (`adoptAnswer`).
-    let transientRefusal = '';
+    let transientRefusal = null;  // `refusalWords` of an act that is not offered again
     function paintRefusal() {
         if (state.pendingRetry && state.pendingRetry.target !== state.view?.target) state.pendingRetry = null;
         if (state.pendingRetry) {
@@ -601,7 +604,7 @@ export function openCardModel(record) {
             retry.hidden = false;
             refusal.hidden = false;
         } else if (transientRefusal) {
-            write(refusalText, transientRefusal);
+            write(refusalText, transientRefusal.words);
             retry.hidden = true;
             refusal.hidden = false;
         } else {
@@ -630,7 +633,7 @@ export function openCardModel(record) {
         busy = true;
         const mySeq = (state.actSeq = (state.actSeq || 0) + 1);
         state.pendingRetry = null;
-        transientRefusal = '';
+        transientRefusal = null;
         const say = modalNotice(sheet?.el, deps.toast);  // named at the press: a tier's answer stands in the sheet it leaves open
         paintRefusal();
         sheet?.el.setAttribute('aria-busy', 'true');
@@ -660,15 +663,15 @@ export function openCardModel(record) {
             if (error?.declined || state.actSeq !== mySeq) return;  // declined or superseded: leave newer state untouched
             const said = refusalWords(error);
             state.pendingRetry = said.retry
-                ? { target: origin.target, action, route, requestId, tier, words: said.words, origin } : null;
+                ? { target: origin.target, action, route, requestId, tier, words: said.words, authored: said.authored, origin } : null;
             if (!closed) {
-                transientRefusal = said.retry ? '' : said.words;
+                transientRefusal = said.retry ? null : said;
                 paintRefusal();
                 sheet?.reposition();
             } else if (said.retry && openPopover?.record === record) {
                 openPopover.sync();  // sheet was already reopened while this saved 503 was in flight
             } else {
-                deps.toast(said.words, 'error');  // its sheet went while the answer was on its way
+                deps.toast(said.words, 'error', { translate: !said.authored || 'server' });  // its sheet went while the answer was on its way
             }
         } finally {
             busy = false;
@@ -696,7 +699,8 @@ export function openCardModel(record) {
                     : said.name, said.cause].filter(Boolean).join(' · ')
             : [tr('model.popover.title', 'Model for this work'), said.said ? (said.why || basisWords(said.basis)) : said.name,
                 said.pending].filter(Boolean).join(' · ');
-        if (said.cited && said.primary) heading += ` · ${basisWords(now.lead.primary.basis)}`;
+        const leftOwn = said.primary && now.lead.primary.own === true;
+        if (leftOwn || (said.cited && said.primary)) heading += ` · ${basisWords(leftOwn ? 'own' : now.lead.primary.basis)}`;
         const nextHead = JSON.stringify([heading, said.cited]);
         if (nextHead !== headKey) {
             headKey = nextHead;
@@ -837,7 +841,8 @@ export function openCardModel(record) {
             onRoute: pick,
             onPin: (route, pinned) => {
                 const pinSay = modalNotice(sheet?.el, deps.toast);
-                return store.setPinned(route, pinned).catch((error) => pinSay(error?.message || 'Could not change the pinned models.', 'error'));
+                return store.setPinned(route, pinned).catch((error) => pinSay(error?.message || 'Could not change the pinned models.', 'error',
+                    { translate: error?.status === undefined || 'server' }));
             },
         },
         tier: { onChoose: (tier) => run('processing', null, undefined, tier), view: tierView,

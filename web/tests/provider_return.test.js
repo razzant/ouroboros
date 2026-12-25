@@ -173,7 +173,8 @@ test('an MCP return stopped before anything changed at the provider is sent agai
         detail: 'OUROBOROS_EXTRA_CA_BUNDLE is not readable: /Users/synthetic-owner/bank-root.pem ([Errno 2] No such file or directory)' };
     const { root, nodes } = page();
     const sent = [];
-    const replies = [stopped, stopped, { ok: true, server: 'bank', scope: 'mcp' }];
+    const listed = { ok: true, complete: true, published: true, tool_count: 2 };  // a confirmed tool list (mcp_recovery.js)
+    const replies = [stopped, stopped, { ok: true, server: 'bank', scope: 'mcp', listing: listed }];
     let release = null;
     let held = null;
     const hosted = [];
@@ -215,6 +216,7 @@ test('an MCP return stopped before anything changed at the provider is sent agai
     await nodes.again.handlers.click();
     assert.deepEqual([sent.length, sent[1], sent[2]], [3, sent[0], sent[0]], 'the same return, from memory');
     assert.equal(nodes.status.textContent, 'Account connected');
+    assert.equal(nodes.detail.textContent, '2 tools discovered. Return to Ouroboros to use this account. You can close this tab.');
     assert.equal(nodes.account.textContent, 'bank');
     assert.equal(nodes.again.hidden, true);
     assert.equal(nodes.detail['data-i18n-authored'], undefined, 'the confirmation is the page\'s own words');
@@ -231,6 +233,97 @@ test('an MCP return stopped before anything changed at the provider is sent agai
         assert.equal(other.nodes.status.textContent, 'Could not finish connecting');
         assert.equal(other.nodes.home.target, undefined, 'any other failure keeps the way home in this tab');
     }
+});
+
+test('an MCP sign-in whose tool list was not confirmed says so, with Refresh as the next step and the host\'s words under Details', async () => {
+    const cases = [
+        [{ ok: false, complete: false, published: true, error: 'listing timed out after 30s' }, 'Listing failed.', 'listing timed out after 30s'],
+        [{ ok: false, retained_previous: true, tool_count: 4, error: 'HTTP 502' }, 'Listing failed. The previous tool list was kept.', 'HTTP 502'],
+        [{ ok: true, complete: true, published: true }, 'The tool list was not confirmed.', ''],  // no count is not zero
+        [{ ok: true, tool_count: 3 }, 'The tool list was not confirmed.', ''],  // an older host's answer
+        [undefined, 'The tool list was not confirmed.', ''],
+        [{ ok: true, complete: false, partial: true, published: true, tool_count: 1 }, 'Only part of its tool list arrived.', ''],
+        // Part of the list, and a catalog that was not published: both facts, both raw texts under Details.
+        [{ ok: true, complete: false, partial: true, published: false, tool_count: 1, error: 'stream closed', publication_error: 'disk full' },
+            'Only part of its tool list arrived. The catalog was not published.', 'stream closed\ndisk full'],
+    ];
+    for (const [listing, words, details] of cases) {
+        const { root, nodes } = page();
+        const asked = [];
+        await mountProviderReturn(root, { href: href(mcpState('notes')), history: null, lifecycle: null,
+            translate: (code, english) => { asked.push(code); return english; },
+            send: async () => ({ ok: true, json: async () => ({ ok: true, server: 'notes', listing }) }) });
+        assert.deepEqual([nodes.status.textContent, nodes.status.dataset.tone, nodes.detail.textContent],
+            ['Signed in · tool list not confirmed', 'warn', words], JSON.stringify(listing));
+        assert.equal(nodes.next.hidden, false);
+        assert.match(nodes.next.textContent, /press Refresh on this server’s page/);
+        assert.deepEqual([nodes.technical.hidden, nodes.said.textContent], [!details, details], 'raw words only under Details');
+        assert.equal(nodes.again.hidden, true, 'the sign-in itself finished: nothing to send again');
+        assert.ok(asked.every((code) => /^provider_return\./.test(code)), 'one catalog code per sentence');
+    }
+    // The exchange went through, but the server asked again or for more access before listing, or its settings changed
+    // meanwhile: each says what its sign-in is now and names its own step on the server's page.
+    const unsettled = [
+        [{ ok: false, code: 'MCP_AUTH_REQUIRED', error: 'HTTP 401 from the server' }, 'Sign-in not finished · the server asks again',
+            'The server asked for a sign-in or more access before listing its tools.', /sign in again on this server’s page/, 'HTTP 401 from the server'],
+        // A sign-in that stands but needs more access says so and how to give it; one the server refused is told apart.
+        [{ ok: false, code: 'MCP_AUTH_REQUIRED', reason: 'insufficient_scope', signed_in: true, error: 'HTTP 403 insufficient_scope' },
+            'Signed in · more access needed', 'The server needs more access before it lists its tools.',
+            /sign in again on this server’s page in Extensions › MCP servers to give it that access\.$/, 'HTTP 403 insufficient_scope'],
+        [{ ok: false, code: 'MCP_AUTH_REQUIRED', reason: 'token_rejected', signed_in: false, error: 'HTTP 401 from the server' },
+            'Sign-in not accepted · the server refused it', 'The server did not accept the sign-in, so it listed no tools.',
+            /sign in again on this server’s page/, 'HTTP 401 from the server'],
+        [{ not_started: true, code: 'MCP_REFRESH_STALE' }, 'Sign-in not confirmed · the connection changed',
+            'The connection or its access changed before its tools could be listed.', /check its current settings on this server’s page/, ''],
+        [{ ok: true, code: 'MCP_REFRESH_STALE' }, 'Sign-in not confirmed · the connection changed',
+            'The connection or its access changed while it was listing, so that list was set aside.', /check its current settings/, ''],
+        [{ ok: false, not_started: true }, 'Signed in · tool list not confirmed', 'Listing did not start.', /Check the current connection/, ''],
+        // Switched off meanwhile: the sign-in finished (so nothing here says one could still finish), and nothing lists it.
+        [{ ok: false, not_started: true, code: 'MCP_DISABLED' }, 'Signed in · tool list not confirmed',
+            'Listing did not start: this server or all MCP servers are off.', /^Check the current connection in Extensions › MCP servers\.$/, ''],
+    ];
+    for (const [listing, status, words, step, details] of unsettled) {
+        const { root, nodes } = page();
+        const asked = [];
+        await mountProviderReturn(root, { href: href(mcpState('notes')), history: null, lifecycle: null,
+            translate: (code, english) => { asked.push(code); return english; },
+            send: async () => ({ ok: true, json: async () => ({ ok: true, server: 'notes', listing }) }) });
+        assert.deepEqual([nodes.status.textContent, nodes.status.dataset.tone, nodes.detail.textContent], [status, 'warn', words], JSON.stringify(listing));
+        assert.equal(nodes.next.hidden, false);
+        assert.match(nodes.next.textContent, step);
+        if (listing.code) assert.doesNotMatch(nodes.next.textContent, /Refresh/, 'a server that asked again or changed is not sent to Refresh');
+        assert.deepEqual([nodes.technical.hidden, nodes.said.textContent], [!details, details]);
+        assert.ok(nodes.again.hidden);
+        assert.ok(asked.every((code) => /^provider_return\./.test(code)), 'one catalog code per sentence');
+    }
+    const { root, nodes } = page();
+    await mountProviderReturn(root, { href: href(mcpState('notes')), history: null, lifecycle: null,
+        send: async () => ({ ok: true, json: async () => ({ ok: true, server: 'notes', listing: { ok: true, complete: true, published: true, tool_count: 0 } }) }) });
+    assert.deepEqual([nodes.status.textContent, nodes.status.dataset.tone, nodes.next.hidden], ['Account connected', 'ok', true], 'zero tools, confirmed, is a list');
+    assert.equal(nodes.detail.textContent, '0 tools discovered. Return to Ouroboros to use this account. You can close this tab.', 'its count, none included');
+});
+
+test('an MCP return the host refused as its connection changed (409) points to the server\'s current page in the page\'s words, sending nothing again', async () => {
+    const { root, nodes } = page();
+    const asked = [];
+    let count = 0;
+    await mountProviderReturn(root, { href: href(mcpState('notes')), history: { replaceState() {} }, lifecycle: null,
+        translate: (code, english) => { asked.push(code); return english; },
+        send: async () => { count += 1; return { ok: false, status: 409, json: async () => ({ ok: false, code: 'MCP_REFRESH_STALE',
+            error: 'The MCP connection or sign-in changed. Reload it before trying again.' }) }; } });
+    assert.equal(count, 1);
+    assert.deepEqual([nodes.status.textContent, nodes.status.dataset.tone, nodes.detail.textContent], ['Sign-in not confirmed · the connection changed',
+        'warn', 'The connection or its access changed while this sign-in finished, so it is not confirmed.']);
+    assert.deepEqual([nodes.next.hidden, nodes.next.textContent], [false,
+        'Return to Ouroboros and check its current settings on this server’s page in Extensions › MCP servers, and sign in again there if it asks.']);
+    assert.deepEqual([nodes.again.hidden, nodes.technical.hidden, nodes.detail['data-i18n-authored']], [true, true, undefined], 'its code is spent');
+    assert.doesNotMatch(`${nodes.detail.textContent} ${nodes.next.textContent}`, /Reload/);
+    assert.deepEqual([nodes.home.href, nodes.home.target], ['https://example.test/instance/', undefined]);
+    assert.ok(asked.every((code) => /^provider_return\./.test(code)), 'one catalog code per sentence');
+    const skill = page();  // a skill's own return keeps its own refusal
+    await mountProviderReturn(skill.root, { href: href(), history: null, lifecycle: null,
+        send: async () => ({ ok: false, status: 409, json: async () => ({ ok: false, code: 'MCP_REFRESH_STALE', error: 'Changed.' }) }) });
+    assert.deepEqual([skill.nodes.status.textContent, skill.nodes.detail.textContent], ['Could not finish connecting', 'Changed.']);
 });
 
 test('consent repair keeps the three supported return destinations and their instance prefix', () => {

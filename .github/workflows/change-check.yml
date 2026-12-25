@@ -1,0 +1,187 @@
+# Check a change before it merges: the tests it affects on Linux and Windows and, when it touches the interface, its
+# screens in Chromium and WebKit (owner's choice, 2026-12-22). Ouroboros starts it when it thinks it worth it, as a rule
+# beside the first review; nothing starts it by itself and no merge waits for it. It replaces the one-off workflow files
+# that used to carry such a run.
+#
+# Each job ends its log, and its summary, with the answer of `scripts/run_tests.py --whose`, the commit gate's own
+# comparison: what this change broke, and what was red before it. A job is red only for the first, for a red whose
+# origin was not established and for a run that did not finish. It reads the repository and writes nothing: no issue, no
+# comment, no secret. After the merge, post-merge.yml still checks what landed.
+#
+# How to start it and read its answer: docs/development/14-build-and-ci.md, "Checking a change before its merge".
+
+name: Check a change
+run-name: Check ${{ github.ref_name }}${{ inputs.tests && ' (named tests)' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: The commit or branch the change starts from (default - where this branch left ouroboros)
+        required: false
+        type: string
+      tests:
+        description: Test modules or tests to run instead of the affected ones, space-separated
+        required: false
+        type: string
+      systems:
+        description: Which systems run the tests
+        required: false
+        type: choice
+        options: [linux windows, linux, windows]
+        default: linux windows
+  # GitHub starts a workflow by hand only once it knows it, and it reads the default branch (main) for that: a push that
+  # changes this file introduces it from `ouroboros`, and checks nothing.
+  push:
+    branches:
+      - ouroboros
+    paths:
+      - .github/workflows/change-check.yml
+
+permissions:
+  contents: read
+
+# A newer request for a branch replaces the one before it.
+concurrency:
+  group: change-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      base: ${{ steps.plan.outputs.base }}
+      legs: ${{ steps.plan.outputs.legs }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Name the starting commit and what to run
+        id: plan
+        env:
+          BASE: ${{ inputs.base }}
+          TESTS: ${{ inputs.tests }}
+          SYSTEMS: ${{ inputs.systems }}
+        run: |
+          set -euo pipefail
+          BASE="${BASE:-$(git merge-base origin/ouroboros HEAD)}"
+          base="$(git rev-parse --verify --quiet "$BASE^{commit}" || git rev-parse --verify "origin/$BASE^{commit}")"
+          base="$(git merge-base "$base" HEAD)"
+          if [[ "$base" == "$GITHUB_SHA" ]]; then
+            echo "::error::$base is the tip of $GITHUB_REF_NAME: there is no change to check; name its base"
+            exit 1
+          fi
+          echo "base=$base" | tee -a "$GITHUB_OUTPUT"
+          python3 -I -S scripts/browser_select.py --base "$base" --systems "$SYSTEMS" --tests="$TESTS" \
+            | tee -a "$GITHUB_OUTPUT"
+
+  check:
+    needs: plan
+    name: ${{ matrix.leg }} against ${{ needs.plan.outputs.base }}
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJSON(needs.plan.outputs.legs) }}
+    runs-on: ${{ matrix.leg == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 350  # inside GitHub's six hours for one job
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: ${{ needs.plan.outputs.base }}
+      TESTS: ${{ inputs.tests }}
+      # As post-merge.yml's legs, which check the same tests after the merge.
+      OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS: "1"
+      OUROBOROS_PREFLIGHT_REQUIRE_NODE: "1"
+      OUROBOROS_REQUIRE_REAL_SSHD: ${{ matrix.leg == 'linux' && '1' || '' }}
+      OUROBOROS_PREFLIGHT_TEST_WORKERS: ${{ matrix.leg == 'windows' && '4' || '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0  # the starting commit is checked out beside this one
+          persist-credentials: false
+      - name: Prepare OpenSSH for the disposable local test daemon
+        if: ${{ matrix.leg == 'linux' }}
+        run: |
+          if [[ ! -x /usr/sbin/sshd ]] && ! command -v sshd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+          sudo install -d -m 0755 /run/sshd
+      - name: Put Windows test temp on the work disk
+        if: ${{ matrix.leg == 'windows' }}
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      # Dependencies only: an installed checkout would let the starting commit's tests import this change's code.
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: ${{ matrix.leg == 'windows' && 'setup-python' || 'shipped' }}
+          install-project: 'false'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: ${{ matrix.leg != 'screens' }}
+        with:
+          node-version: '22'
+      - name: Set up Windows POSIX test utilities
+        if: ${{ matrix.leg == 'windows' }}
+        id: posix_tools
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+        with:
+          msystem: MSYS
+          release: false
+          update: true
+          install: rsync
+      - name: Select Windows POSIX test utilities
+        if: ${{ matrix.leg == 'windows' }}
+        shell: pwsh
+        run: '"${{ steps.posix_tools.outputs.msys2-location }}\usr\bin" >> $env:GITHUB_PATH'
+      - name: Install Chromium and WebKit
+        if: ${{ matrix.leg == 'screens' }}
+        timeout-minutes: 28
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: |
+          python -I -S scripts/ci_browser_install.py --attempt-seconds 180 --pinned-node --pinned-chromium chromium webkit
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Run the change's tests; what is red runs again, then on the starting commit
+        if: ${{ matrix.leg != 'screens' }}
+        timeout-minutes: 300  # inside the job's, so that the evidence of a run cut here is still kept
+        run: |
+          set -f  # a name with a bracket or a star is a name
+          # These compare the text of the runtime's sources with a list, so no import leads the selection to them. Of the 58
+          # merges that broke something from 14 to 23 December, 6 broke one of them, seen only after the merge (owner's choice,
+          # 2026-12-24). The text is the same on every system, so one asks: two minutes there, three and a half more on Windows.
+          beside=()
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            beside=(--test-reason "it reads the runtime's sources as text, so no import leads to it"
+                    --extra-test tests/test_module_handle_extraction.py --extra-test tests/test_code_shape_facts.py
+                    --extra-test tests/test_persistence_inventory.py)
+          fi
+          python scripts/run_tests.py --whose --defer-full "${beside[@]}" --base "$BASE" --evidence-dir "$RUNNER_TEMP/change-check" $TESTS
+      - name: Run the change's screens; what is red runs again, then on the starting commit
+        if: ${{ matrix.leg == 'screens' }}
+        timeout-minutes: 300
+        env:
+          OUROBOROS_RUN_UI_SMOKE: "1"
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          set -f
+          xvfb-run -a python scripts/run_tests.py --whose --screens --base "$BASE" --evidence-dir "$RUNNER_TEMP/change-check" $TESTS
+      - name: Upload the evidence
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: change-check-${{ matrix.leg }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/change-check/whose.json
+            ${{ runner.temp }}/change-check/*/results.json
+          retention-days: 14
+          if-no-files-found: ignore

@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.gateway.history import make_chat_history_endpoint
+from ouroboros.memory_inventory import terminal_status
 from ouroboros.utils import append_jsonl
 from supervisor import events_chat_delivery as delivery, message_bus
 from supervisor.terminal_delivery import (
@@ -169,6 +170,32 @@ def test_placement_reaches_the_stored_row_history_the_live_frame_and_the_skill_e
     assert localized["notice"]["line"] == translated and localized["text"] == SALVAGE_ENGLISH
 
 
+@pytest.mark.parametrize(("task", "origin", "own"), [
+    (CHILD_TASK, "model_final", True), (CHILD_TASK, "host_notice", False), (CHILD_TASK, "host_salvage", False),
+    (CHILD_TASK, "", False), ({"id": "root-1", "chat_id": 1}, "model_final", False),
+], ids=["child", "host-notice", "host-salvage", "no-origin", "root"])
+def test_only_a_childs_own_final_says_so_live_stored_and_on_replay(tmp_path, monkeypatch, task, origin, own):
+    """The origin makes the row the report an ending's notice may name (#1698); host words, a final whose author is not
+    recorded and a root's answer stay as they were, and the custody fact split off an answer is the host's own row.
+    An attempt the host ends later says so on that row, and the words keep their author."""
+    host, frames, _published = _wire(tmp_path, monkeypatch)
+    event = _worker_final(tmp_path, task, origin=origin, text="Found it.")
+    delivery._handle_send_message({**event, "terminal_custody_notice": "Open delegated execution: run-x."}, host)
+
+    live = [frame for frame in frames if frame.get("type") == "chat"]
+    for rows in (live, _stored_rows(tmp_path), _replayed_rows(tmp_path)):
+        assert [row.get("terminal_origin") for row in rows] == (["model_final", None] if own else [None, None])
+        assert (rows[0].get("system_type") or rows[0].get("type")) != "custody_notice"
+    assert [row.get("delivery_id") for row in _replayed_rows(tmp_path)] == [event["delivery_id"] if own else None, None]
+    if own:
+        report = _stored_rows(tmp_path)[0]
+        unmarked = {key: value for key, value in report.items() if key != "terminal_origin"}
+        assert terminal_status(report) is terminal_status(unmarked) is None, "memory reads the row as it did without the mark"
+        seed_result(tmp_path, task["id"], {**LINEAGE, "chat_id": 1, "status": "failed", "terminal_origin": "host_notice"})
+        ended = _replayed_rows(tmp_path)[0]
+        assert (ended["task_terminal_status"], ended["terminal_origin"]) == ("failed", "model_final")
+
+
 def test_root_salvage_row_stays_an_ordinary_system_row_end_to_end(tmp_path, monkeypatch):
     host, frames, _published = _wire(tmp_path, monkeypatch)
 
@@ -182,7 +209,7 @@ def test_root_salvage_row_stays_an_ordinary_system_row_end_to_end(tmp_path, monk
 
 
 @pytest.mark.parametrize("task", [CHILD_TASK, {"id": "root-1", "chat_id": 1}], ids=["child", "root"])
-@pytest.mark.parametrize("status, phase", [("failed", "error"), ("cancelled", "cancelled"), ("completed", "done")])
+@pytest.mark.parametrize("status, phase", [("failed", "cancelled"), ("cancelled", "cancelled"), ("completed", "done")])
 def test_a_host_notice_ends_its_task_on_replay_as_the_stored_result_did(tmp_path, monkeypatch, task, status, phase):
     """The host's own final (``host_notice``) is the one untyped System row a task's terminal producer writes, and with no
     other row of that task on the page it is the row that ends it: as the stored result ended, never a bare Done (#4549)."""

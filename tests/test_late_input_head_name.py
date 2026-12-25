@@ -168,8 +168,8 @@ def _lane(root, monkeypatch, coin="", *, hold=None, carrier=True):
     monkeypatch.setattr(project_naming, "llm_project_name",
                         lambda *args, **kwargs: namer(*args, **{**kwargs, "llm_client": light}))
     monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "light-test")
-    for send in ("chat", "chat_async"):  # any other model client of the lane sends nothing
-        monkeypatch.setattr(f"ouroboros.llm.LLMClient.{send}", lambda *_a, **_k: pytest.fail("no provider call"))
+    # Any other model client of the lane sends nothing.
+    monkeypatch.setattr("ouroboros.llm.LLMClient.chat", lambda *_a, **_k: pytest.fail("no provider call"))
     get_direct_activity_registry().clear()
     return SimpleNamespace(bridge=bridge, frames=frames, app=_decision_app(root, monkeypatch), light=light,
                            spare=spare, supervisor=_Supervisor(bridge))
@@ -689,8 +689,9 @@ def test_a_head_saved_for_restart_keeps_its_name_through_the_real_return(runtime
     runtime.queue.RETURNS_NAMED.clear()
     _stop_and_boot(runtime.queue, runtime.workers)
     restored = {row["id"]: dict(row) for row in runtime.queue.PENDING}
-    _, returned = worker(runtime, monkeypatch)
+    spare = install_lane_spare(runtime.workers)  # my human's saved words return where a conversation runs, not in a work's slot
     runtime.workers.assign_tasks()
+    returned = dispatched_tasks(spare)
     names = {work["work_id"]: work.get("name") for work in state_fields(root)["works"]}
     [handed] = [task for task in returned if task["id"] == saved["id"]]
     head = _Head(root)

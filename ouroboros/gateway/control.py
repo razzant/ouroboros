@@ -16,10 +16,12 @@ from starlette.background import BackgroundTask
 
 from ouroboros import deployment_policy as _deployment_policy, get_version
 from ouroboros.gateway._helpers import (boot_precondition, json_error, json_exception, request_drive_root,
-                                        request_json_or, request_repo_dir, run_sync_to_completion)
+                                        request_json_or, request_repo_dir, run_sync_to_completion, take_panic,
+                                        unopened_error)
 from ouroboros.gateway.ws import broadcast_ws_sync
 from ouroboros.gateway import update_progress
 from ouroboros.git_observation import local_git_objects
+from ouroboros.owner_commands import read_command
 from ouroboros.server_control import request_owner_restart, restart_consumer_is_live
 from ouroboros.utils import utc_now_iso
 from supervisor.git_ops_updates import boot_checkout_refusal, fetching_update_check
@@ -187,20 +189,26 @@ async def api_reset(request: Request) -> JSONResponse:
 async def api_command(request: Request) -> JSONResponse:
     try:
         body = await request.json()
-        # A real emergency stop outranks the note door: a body carrying an actual `/panic` command is handled as
-        # the command whatever else it names, while a note's own words (a `/panic` inside `text`) stay literal data.
-        if (isinstance(body, dict) and "author" in body
-                and not str(body.get("cmd", "")).strip().lower().startswith("/panic")):  # an agent's note: literal text, never a command (§15)
+        cmd = body.get("cmd", "")
+        # A real emergency stop outranks the note door and every load: a body carrying an actual `/panic` command is handled
+        # as the command whatever else it names, while a note's own words (a `/panic` inside `text`) stay literal data.
+        if read_command(cmd).name == "/panic":
+            from ouroboros.server_control import PANIC_UNCONFIRMED
+            surface = body.get("client_surface")
+            saved = await take_panic(request, cmd, "web_ui_http" if isinstance(surface, dict) else "other_http", surface)
+            if saved:
+                return JSONResponse({"status": "ok", "persisted": True})
+            return (json_error("Panic emergency owner is unavailable.", 503) if saved is None
+                    else json_error(PANIC_UNCONFIRMED, 503, code="panic_unconfirmed"))  # it runs either way
+        if "author" in body:  # an agent's note: literal text, never a command (§15)
             from ouroboros.gateway.agent_note import api_agent_note
             return await api_agent_note(request, body)
-        cmd = body.get("cmd", "")
-        if str(cmd).strip().lower().startswith("/panic"):
-            from ouroboros.panic_source import source_evidence
-            surface = body.get("client_surface")
-            kind = "web_ui_http" if isinstance(surface, dict) else "other_http"
-            panic_evidence = source_evidence(request, kind, client_surface=surface)
+        from ouroboros.peer_letter_reply import is_selection as selects_letter_part
 
-        if not isinstance(body.get("reply_to", ""), str):
+        target = body.get("reply_to", "")
+        if selects_letter_part(target):
+            return json_error("Commands cannot reply to a letter part.", 400, code="peer_letter_reply_command", accepted=False)
+        if not isinstance(target, str):
             return json_error("reply_to must be an address string", 400, accepted=False)
         if "cmd" not in body:  # neither a command nor a note (the author branch above took a note); an explicitly present empty cmd stays the old 200 no-op
             return json_error("cmd is required (an agent's note sends text and author)", 400, accepted=False)
@@ -211,13 +219,6 @@ async def api_command(request: Request) -> JSONResponse:
                 bridge = get_bridge()
             except AssertionError:
                 bridge = None
-            if str(cmd).strip().lower().startswith("/panic"):
-                from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
-                if request_panic(bridge, cmd, evidence=panic_evidence, data_dir=(root := request_drive_root(request)),
-                                 startup_owner_command=getattr(request.app.state, "startup_owner_command", None)):
-                    return (JSONResponse({"status": "ok", "persisted": True}) if await panic_input_confirmed(data_dir=root)
-                            else json_error(PANIC_UNCONFIRMED, 503, code="panic_unconfirmed"))  # it runs either way
-                return json_error("Panic emergency owner is unavailable.", 503)
             if (refused := boot_precondition(body)) is not None:
                 return refused
             from supervisor.message_ingress import ui_control_fact
@@ -263,13 +264,13 @@ async def api_command(request: Request) -> JSONResponse:
                 send_kwargs["task_metadata"].update(reply_excerpt=reply["excerpt"], reply_reference=reply)
             # Publication precedes readiness. Bind the independent owner, keeping
             # this transport's metadata if the supervisor becomes ready meanwhile.
-            if bridge is None or str(cmd).strip().lower() == "/restart":
+            if bridge is None or read_command(cmd).name == "/restart":
                 callback = getattr(request.app.state, "startup_owner_command", None)
                 action = callback(cmd, send_kwargs=send_kwargs) if callable(callback) else None
                 if action is not None:
                     return JSONResponse({"status": "ok"}, background=BackgroundTask(action))
             if bridge is None:
-                return json_error("Complete provider setup before sending this command.", 409, accepted=False)
+                return unopened_error(request.app.state, "Complete provider setup before sending this command.")
             bridge.ui_send(cmd, **send_kwargs)
             if visible_task_id:
                 _RECENT_VISIBLE_COMMANDS[visible_task_id] = time.monotonic()
@@ -347,9 +348,7 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
                          "reason": "ignored_files_at_risk", "outcome": "not_applied"}
         with local_git_objects():
             legacy_reader = git_capture(["git", "cat-file", "-e", f"{target_sha.strip()}:ouroboros/delegate_restart_records.py"])[0] != 0
-        blockers = _quiesce_repo_writers("manual_rollback")
-        if blockers:
-            fence = _fence_failure(blockers)
+        if (fence := _refused_stop("manual_rollback")) is not None:
             return fence.status_code, json.loads(fence.body)
         handoff = HistoryHandoff()
         try:
@@ -741,6 +740,7 @@ def _stop_repo_writers(reason: str) -> list[str]:
     )
     if survivors:
         return survivors
+    update_returns["quiesced"] = True  # every author ended: its saved work may go back, whatever service does not end
     try:
         from ouroboros.tools.services import kill_all_services
 
@@ -763,18 +763,36 @@ def _stop_repo_writers(reason: str) -> list[str]:
     except Exception as exc:
         custody_blockers = [f"custody_ledger:{type(exc).__name__}: {exc}"]
     blockers = [f"service:{label}" for label in failed] + custody_blockers
-    update_returns["quiesced"] = not blockers
     if not blockers and restart_transaction_id:  # a helper started after the returns were named (#3192);
         returns.name_late_returns(DRIVE_ROOT, restart_transaction_id)  # a stop that did not quiesce adds no names
     return blockers
 
 
+def _refused_stop(reason: str) -> JSONResponse | None:
+    """Stop the writers for one door (Update, Replace, Restore, ``vcs_rollback``): ``None``, or its refusal with the
+    work already given back. A service that did not end forbids the change of files, not the tasks, so the return asks
+    only that every worker of THIS attempt's pool ended. A survivor, an unsaved queue, a failed capture, an earlier
+    attempt's batch and the empty pool an earlier refused stop left prove no such thing: the gate stays closed."""
+    from supervisor import restart_retention as returns
+    from supervisor.workers import repo_writer_gate_held
+
+    earlier, held = returns._update_returns, repo_writer_gate_held()
+    blockers = _quiesce_repo_writers(reason)
+    if not blockers:
+        return None
+    log.warning("The repository writers did not all stop (%s): %s", reason, "; ".join(blockers))
+    batch = returns._update_returns
+    ended = not held and batch is not earlier and batch["quiesced"]
+    update_progress.refuse("update_writer_fence_blocked", blockers)  # the returned work may read it at once
+    return _fence_failure(blockers, returned=_respawn_workers_after_failed_update() if ended else None)
+
+
 def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool | None = None) -> JSONResponse:
     """What the refused stop left behind, said from facts only and for every door (Restore answers through it too).
     Restart is required while this server's writer gate is closed (work is held, by this attempt or by an earlier
-    refused stop) and when the one path that returns work after a teardown (RETURNED) left no pool to take it. An
-    open gate with no teardown means this attempt stopped nothing. A stash note speaks for the local files itself,
-    so no sentence beside one calls the repository unchanged."""
+    refused stop) and when the return of work after a teardown (RETURNED) left no pool to take it. An open gate
+    with no teardown means this attempt stopped nothing. A stash note speaks for the local files itself, so no
+    sentence beside one calls the repository unchanged."""
     from supervisor.workers import repo_writer_gate_held
 
     held = repo_writer_gate_held()
@@ -793,8 +811,9 @@ def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool 
             "stays paused until you resume it, and a review that is already running can still block the request."
         )
     elif returned:
-        error = (f"Nothing was applied.{files} The request released its hold on work, and the tasks it saved for "
-                 "return are back in the queue.")
+        error = (f"Nothing was applied.{files} Work goes on: saved tasks are back in the queue or wait for Resume. A "
+                 "task with nothing saved may have been interrupted, and services that were stopped stay stopped. The blockers "
+                 "name what may still be running.")
     else:
         error = ("Nothing was applied: background maintenance or a handoff had not settled. This attempt stopped "
                  f"no work.{files} Try again later.")
@@ -1288,9 +1307,8 @@ def _apply_smart_update_fenced(
 
             return JSONResponse({"error": assisted_dispatch_refusal()}, status_code=409)  # refused before any stop
         update_progress.begin(base_sha=expected_base_sha, target_sha=expected_target_sha)
-        blockers = _quiesce_repo_writers("smart")
-        if blockers:
-            return _fence_failure(blockers)
+        if (fence := _refused_stop("smart")) is not None:
+            return fence
         from ouroboros.gateway.history_reader import reader
         from supervisor.git_ops import BRANCH_DEV, DRIVE_ROOT
 
@@ -1413,9 +1431,8 @@ def _apply_replace_recovery_fenced(
         if at_risk := ignored_transition_refusal(expected_target_sha):
             return json_error(at_risk, 409, reason=_IGNORED_UPDATE_RISK, outcome="not_applied")
         update_progress.begin(base_sha=expected_base_sha, target_sha=expected_target_sha)
-        blockers = _quiesce_repo_writers("replace_recovery")
-        if blockers:
-            return _fence_failure(blockers)
+        if (fence := _refused_stop("replace_recovery")) is not None:
+            return fence
         update_progress.advance("preparing")
         plan2 = plan_managed_update_merge(fetch=False, build=False)
         if invalid := _update_plan_refusal(plan2, expected_base_sha, expected_target_sha, previous=plan, replace=True):

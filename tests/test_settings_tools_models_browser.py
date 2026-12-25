@@ -32,8 +32,7 @@ ROLE_MAPS = {"OUROBOROS_MODEL_ACCOUNTS", "OUROBOROS_MODEL_CONTEXT_WINDOWS", "OUR
 CHECKER_KEYS = {*ROLE_MAPS, "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL", "USE_LOCAL_LIGHT",
                 "USE_LOCAL_MAIN", "OUROBOROS_SUBAGENTS"}
 SERVERS = [
-    {"id": "slack", "name": "Slack", "enabled": True, "transport": "streamable_http", "url": "https://mcp.example.com/slack",
-     "auth_header": "Authorization", "auth_token": "xoxb...", "auth_configured": True},
+    {"id": "journalbox", "name": "Journalbox", "enabled": True, "transport": "streamable_http", "url": "https://mcp.example.com/journalbox"},
     {"id": "github", "name": "GitHub", "enabled": True, "transport": "streamable_http", "url": "https://mcp.example.com/github",
      "headers": {"X-API-Key": "***set***"}},
     {"id": "browser", "name": "Browser (Playwright)", "enabled": False, "transport": "stdio", "command": "npx",
@@ -87,8 +86,13 @@ class FakeSettings:
 
     def status(self):
         now = datetime.now(timezone.utc).isoformat()
-        rows = {"slack": {"tool_count": 38, "listed_at": now, "schema_tokens": 9200, "map_tokens": 310,
-                          "sign_in": {"state": "not_signed_in", "reason": "expired"},
+        saved = {entry["id"]: entry for entry in self.values["MCP_SERVERS"]}
+        # Journalbox signs in here (a remote server with no saved credential) and its sign-in expired: the row
+        # ouroboros/mcp_catalog.py:status_row writes for it, its switch following the saved list.
+        rows = {"journalbox": {"enabled": saved.get("journalbox", {}).get("enabled") is True, "transport": "streamable_http",
+                          "auth_configured": False, "header_names": [], "sign_in_supported": True,
+                          "tool_count": 38, "listed_at": now, "schema_tokens": 9200, "map_tokens": 310,
+                          "sign_in": {"state": "sign_in_required", "reason": "expired", "since": now, "issuer": "https://auth.example.com"},
                           "tools": [{"name": "search_messages", "description": "Search messages in channels."},
                                     {"name": "post_message", "description": "Post a message."}]},
                 "github": {"tool_count": 51, "listed_at": now, "schema_tokens": 14800, "map_tokens": 420, "tools": []},
@@ -179,7 +183,7 @@ FITS = """level => {
 # Each view with what it must show before it is measured.
 VIEWS = [
     ("tools", '[data-entry-id="browser"]'), ("tools/github", "[data-mcp-card] [data-editor-save]"), ("tools/browser", "[data-mcp-card] [data-editor-save]"),
-    ("tools/new", "[data-mcp-card] [data-editor-save]"), ("models", '[data-entry-id="fallback/3"]'), ("models/role/main", "[data-editor-save]"),
+    ("tools/+new", "[data-mcp-card] [data-editor-save]"), ("models", '[data-entry-id="fallback/3"]'), ("models/role/main", "[data-editor-save]"),
     ("models/role/vision", "[data-editor-save]"), ("models/role/fallback/2", "[data-editor-save]"), ("models/role/websearch", "[data-editor-save]"),
     ("models/local", "#btn-local-start"),
 ]
@@ -194,7 +198,7 @@ def test_both_lists_and_their_editors_fit_the_window_without_sideways_scroll(sub
         level = _settled(page, path)
         level.locator(ready).first.wait_for(state="visible")
         if path == "tools":
-            page.wait_for_function("() => /tools · listed/.test(document.querySelector('.page.active [data-entry-id=slack]')?.textContent || '')")
+            page.wait_for_function("() => /tools · listed/.test(document.querySelector('.page.active [data-entry-id=journalbox]')?.textContent || '')")
         if path == "models":
             page.wait_for_function("() => document.querySelector('#page-settings [data-setting-row=\"models:light\"] [data-row-value]')?.textContent")
         fits = level.evaluate(FITS)
@@ -220,7 +224,7 @@ def both_engines_ui(request, monkeypatch):
 ENDS = """level => {
     const box = (node) => { const r = node.getBoundingClientRect(); return [r.left, r.right, r.top, r.bottom]; };
     const head = (id) => level.querySelector(`[data-entry-id="${id}"]`);
-    const asking = head('slack'), plain = head('github'), signIn = asking.querySelector('[data-entry-sign-in]');
+    const asking = head('journalbox'), plain = head('github'), signIn = asking.querySelector('[data-entry-sign-in]');
     const at = box(signIn);
     return {rtl: getComputedStyle(asking).direction === 'rtl', row: box(asking), switch: box(asking.querySelector('.ui-switch')),
         plain: box(plain.querySelector('.ui-switch')), signIn: at, title: box(asking.querySelector('.ui-row-title')),
@@ -238,7 +242,7 @@ def test_on_a_phone_a_servers_switch_after_its_sign_in_ends_the_row(both_engines
     page.locator(f'{HOME} [data-settings-open="page:skills"]').click()
     page.locator('#page-skills [data-extensions-open="tools"]').click()
     level = _settled(page, "tools")
-    level.locator('[data-entry-id="slack"] [data-entry-sign-in]').wait_for(state="visible")
+    level.locator('[data-entry-id="journalbox"] [data-entry-sign-in]').wait_for(state="visible")
     # Playwright considers a level visible even at opacity zero, before its entrance starts moving it.
     level = page.locator('#page-skills [data-settings-page="tools"]:not([data-settings-arrive])')
     level.wait_for(state="visible")
@@ -258,12 +262,12 @@ def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refus
     page.locator(f'{HOME} [data-settings-open="page:skills"]').click()
     page.locator('#page-skills [data-extensions-open="tools"]').click()
     level = _settled(page, "tools")
-    slack = level.locator('[data-entry-id="slack"]')
-    slack.wait_for(state="visible")
-    page.wait_for_function("() => /38 tools · listed/.test(document.querySelector('.page.active [data-entry-id=slack]')?.textContent || '')")
+    journalbox = level.locator('[data-entry-id="journalbox"]')
+    journalbox.wait_for(state="visible")
+    page.wait_for_function("() => /38 tools · listed/.test(document.querySelector('.page.active [data-entry-id=journalbox]')?.textContent || '')")
     # The head: the name, the status's words, Sign in because the status asks, the switch. No refresh was started.
-    assert "Slack" in slack.inner_text() and "HTTP" in slack.inner_text()
-    assert slack.locator("[data-entry-sign-in]").inner_text() == "Sign in"
+    assert "Journalbox" in journalbox.inner_text() and "HTTP" in journalbox.inner_text()
+    assert journalbox.locator("[data-entry-sign-in]").inner_text() == "Sign in"
     assert level.locator('[data-entry-id="github"] [data-entry-sign-in]').count() == 0
     assert "Listing failed" in level.locator('[data-entry-id="browser"]').inner_text()
     assert "Main Low/Max estimate (tokens): map ≈730; schemas ≈0 at start, others on demand." in level.locator("[data-mcp-global]").inner_text()
@@ -275,7 +279,7 @@ def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refus
                            " && !document.querySelector('.page.active [aria-busy=\"true\"]')")
     [written] = server.writes()
     assert list(written) == ["MCP_SERVERS"]
-    assert [(entry["id"], entry["enabled"]) for entry in written["MCP_SERVERS"]] == [("slack", True), ("github", True), ("browser", True)]
+    assert [(entry["id"], entry["enabled"]) for entry in written["MCP_SERVERS"]] == [("journalbox", True), ("github", True), ("browser", True)]
     assert server.posts[0][2] == {"MCP_SERVERS": "MCP_SERVERS#0"}
     assert level.locator("[data-entry-result]").first.inner_text().strip() == ""
 
@@ -285,7 +289,7 @@ def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refus
     page.wait_for_function("() => /Changed on another device/.test(document.querySelector('#page-skills [data-entry-result]')?.textContent || '')")
     assert len(server.writes()) == 2, "one attempt, never a silent retry"
     assert level.locator('[data-entry-id="github"] [data-entry-switch]').is_checked(), "its own switch is back at the stored value"
-    assert not level.locator('[data-entry-id="slack"] [data-entry-switch]').is_checked(), "the other device's change is shown"
+    assert not level.locator('[data-entry-id="journalbox"] [data-entry-switch]').is_checked(), "the other device's change is shown"
 
     # The client's switch is a plain row that acts at once; the fold holds the two waits.
     assert commit_row_quiet(page, "MCP_ENABLED") == ""
@@ -349,7 +353,7 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     assert editor.locator("[data-editor-discard]").is_visible()
     assert press_editor_save(page) == "Saved"
     [written] = server.writes()
-    assert [entry["name"] for entry in written["MCP_SERVERS"]] == ["Slack", "GitHub (work)", "Browser (Playwright)"]
+    assert [entry["name"] for entry in written["MCP_SERVERS"]] == ["Journalbox", "GitHub (work)", "Browser (Playwright)"]
     assert written["MCP_SERVERS"][1]["headers"] == {"X-API-Key": "***set***"}, "an untouched saved value is kept as its mask"
     assert written["MCP_SERVERS"][0] == SERVERS[0], "the other entries are the fresh read's"
     assert server.posts[0][2] == {"MCP_SERVERS": "MCP_SERVERS#0"}
@@ -374,15 +378,15 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     dialog.get_by_role("button", name="Remove").click()
     page.wait_for_function("() => /Removed GitHub/.test(document.querySelector('#page-skills [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
     assert top_path(page) == "tools"
-    assert [entry["id"] for entry in server.writes()[-1]["MCP_SERVERS"]] == ["slack", "browser"]
+    assert [entry["id"] for entry in server.writes()[-1]["MCP_SERVERS"]] == ["journalbox", "browser"]
     # Add opens an unsaved server; its Save appends it, off, and the list says so.
     settings_page(page, "tools").locator("[data-tools-add]").click()
-    new = settings_page(page, "tools/new")
+    new = settings_page(page, "tools/+new")
     new.locator('[data-mcp-field="name"]').fill("Docs")
     new.locator('[data-mcp-field="url"]').fill("https://docs.example.com/mcp")
     new.locator("[data-editor-save]").click()
     page.wait_for_function("() => /Added Docs/.test(document.querySelector('#page-skills [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
-    assert [(entry["id"], entry["enabled"]) for entry in server.writes()[-1]["MCP_SERVERS"]] == [("slack", True), ("browser", False), ("docs", False)]
+    assert [(entry["id"], entry["enabled"]) for entry in server.writes()[-1]["MCP_SERVERS"]] == [("journalbox", True), ("browser", False), ("docs", False)]
     page.close()
 
 
@@ -394,7 +398,7 @@ def test_mcp_address_typed_after_save_belongs_to_the_next_save(subscription_ui, 
     first, second = "https://first.example.test/mcp", "https://second.example.test/mcp"
     existing = {"id": "notes", "name": "Notes", "url": "https://notes.example.test/mcp", "enabled": False}
     page, server = _page(subscription_ui, MCP_SERVERS=[] if new else [existing])
-    editor = open_settings(page, "tools/new" if new else "tools/notes")
+    editor = open_settings(page, "tools/+new" if new else "tools/notes")
     if new:
         editor.locator('[data-mcp-field="name"]').fill("Notes")
     address = '[data-mcp-field="url"]'

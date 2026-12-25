@@ -92,11 +92,13 @@ All committed bench settings templates share these disclosed defaults:
   profiles) disables the in-task hard stop AND the wrap-up affordability rail,
   so deadline/rounds own the bounds.
 
-- `OUROBOROS_MAX_WORKERS=4` — same-model subagent slots for decomposition
-  WITHIN one task (the root agent takes one lane). Never independent attempts
-  with selection, so pass@1 claims hold. Fixed-model profiles serialize exactly
-  one `api_model` row in `OUROBOROS_SUBAGENTS`; they cannot inherit a default
-  Light scout, second family, or agent-session route. The core default (10) is untouched.
+- `OUROBOROS_MAX_WORKERS=4` — worker capacity for decomposition within one
+  task (the root takes one lane), separate from the number of trials. The roster
+  and delegation settings decide which models are selectable. Terminal-Bench `run_tb.py --all-model` pins
+  the actor and review seats to the solve model; plain `--model` keeps enabled
+  host API review seats, which can also be selected for delegation when enabled.
+  The smoke wrapper generates one reviewer on the solve model. See
+  [model selection](terminal_bench/README.md#model-selection) before comparing runs.
 - `OUROBOROS_SAFETY_MODE=light` — bench containers/rendered data roots are
   disposable jails; deterministic guards stay, the LLM safety pass is kept for
   integration tools only. User defaults are untouched.
@@ -104,11 +106,9 @@ All committed bench settings templates share these disclosed defaults:
   SWE-bench Pro, ProgramBench, OSWorld). GAIA stays `light`: its solver runs
   without workspace isolation against a live repo, so pro would grant benchmark
   prompts write authority over the system body.
-- `claude_code_edit` disabled in every bench solve task — benches measure the
-  single-model Ouroboros harness; external agent-session delegates are a separate
-  experiment. (D10 retired the tool itself; the legacy name in these configs
-  stays meaningful because `disabled_tools=["claude_code_edit"]` also withholds
-  the successor `delegate_start`.)
+- `claude_code_edit` disabled in bench solve profiles — external agent-session
+  delegates are a separate experiment. (D10 retired the tool itself;
+  `disabled_tools=["claude_code_edit"]` also withholds the successor `delegate_start`.)
 
 Per-bench METHODOLOGY files carry the full rationale.
 

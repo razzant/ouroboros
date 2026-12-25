@@ -39,6 +39,7 @@ from ouroboros.contracts.skill_manifest import (
 )
 from ouroboros.contracts.plugin_api import ExtensionRegistrationError
 from ouroboros.extension_ui_validation import (
+    SEARCH_ADAPTER,
     validate_contributions,
     validate_settings_schema,
     validate_ui_render,
@@ -567,9 +568,10 @@ def _widget_entry_exists_finding(
 
 def _widget_schema_findings(skill_dir: pathlib.Path, manifest: Optional[SkillManifest]) -> List[Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
-    if manifest is not None and manifest.contributes:
+    if manifest is not None and (manifest.contributes or manifest.raw_extra.get(SEARCH_ADAPTER) is not None):
         _, problems = validate_contributions(manifest, skill_dir=skill_dir)
-        findings.append({"item": "contributions_schema", "source": "manifest.contributes",
+        source = "manifest.contributes" if manifest.contributes else f"manifest.{SEARCH_ADAPTER}"
+        findings.append({"item": "contributions_schema", "source": source,
                          "ok": not problems, "verified": True,
                          "detail": "; ".join(problems) if problems else "valid contributions"})
     if manifest is not None and manifest.raw_extra.get("sign_in") is not None:
@@ -590,10 +592,15 @@ def _widget_schema_findings(skill_dir: pathlib.Path, manifest: Optional[SkillMan
         if row.get("entry_type") != "module":
             continue
         if eligible is None:
-            from ouroboros.skill_loader import _iter_payload_files
+            from ouroboros.skill_loader import SkillPayloadUnreadable, _iter_payload_files
 
             root = skill_dir.resolve()
-            eligible = {p.relative_to(root).as_posix() for p in _iter_payload_files(root)}
+            try:
+                eligible = {p.relative_to(root).as_posix() for p in _iter_payload_files(root)}
+            except SkillPayloadUnreadable as exc:
+                findings.append({"item": "widget_assets_exist", "source": row["source"], "verified": True, "ok": False,
+                                 "detail": str(exc)})
+                continue
         paths = [row["entry"], *row["assets"]]
         missing = [p for p in paths if p not in eligible or any(
             part.is_symlink() for part in (root / p, *(root / p).parents)
@@ -601,6 +608,10 @@ def _widget_schema_findings(skill_dir: pathlib.Path, manifest: Optional[SkillMan
         findings.append({"item": "widget_assets_exist", "source": row["source"], "verified": True,
                          "ok": not missing, "detail": f"missing, excluded or symlink files: {missing}" if missing else "ok"})
     return findings
+
+
+_SILENT_TOOLS = ("ok; the manifest has no tools: list, so these tools read as writes: the Safety Supervisor checks their "
+                 "calls and the Advises level refuses them. Give effect: read to each tool that changes no data.")
 
 
 def _plugin_permission_findings(skill_dir: pathlib.Path, manifest: Optional[SkillManifest]) -> List[Dict[str, Any]]:
@@ -660,7 +671,7 @@ def _plugin_permission_findings(skill_dir: pathlib.Path, manifest: Optional[Skil
     findings: List[Dict[str, Any]] = []
     for perm, (line, proven) in sorted(seen.items()):
         if perm in declared:
-            detail = "ok"
+            detail = "ok" if perm != "tool" or "tools" in manifest.raw_extra else _SILENT_TOOLS
         elif proven:
             detail = f"plugin calls PluginAPI surface requiring permission {perm!r}"
         else:
@@ -775,9 +786,13 @@ def _handle_skill_preflight(
         for f in widget_findings
         if f.get("item") == "widget_entry_exists" and f.get("ok") and f.get("entry_type") != "module"
     }
-    esm_files = {(skill_dir / path).resolve() for f in widget_findings
-                 if f.get("item") == "widget_schema" and f.get("entry_type") == "module"
-                 for path in [f["entry"], *f["assets"]] if path.endswith((".js", ".mjs"))}
+    # A contributed page module is one too: the page imports it, and an older Node's plain --check refuses its `export`.
+    renders = [item.get("render") for item in (manifest.contributes if manifest else [])]
+    modules = [str(render.get("entry")) for render in renders if isinstance(render, dict) and render.get("kind") == "host"]
+    for f in widget_findings:
+        if f.get("item") == "widget_schema" and f.get("entry_type") == "module":
+            modules += [f["entry"], *f["assets"]]
+    esm_files = {(skill_dir / path).resolve() for path in modules if path.endswith((".js", ".mjs"))}
 
     # paths scopes recent edits; otherwise walk the reviewable payload surface.
     files_to_check: List[pathlib.Path] = []

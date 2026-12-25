@@ -120,48 +120,48 @@ test('closed/resumed questions defeat a stale required flag, and an unreadable q
     assert.equal(censusTaskPhase({ phase: 'working', required_question: { quiz_state: 'open' } }).mark, 'ring');
 });
 
-test('a known failed outcome keeps its dot beside the actual late phase, and the late fact never moves', () => {
+test('a known cut-off outcome keeps its dot beside the actual late phase, and the late fact never moves', () => {
     const base = { activity_id: 'failed', phase: 'finalizing', status: 'failed',
         root_phase_checkpoint: { post_task_synthesis: 'running' },
         outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed' } } };
     for (const [patch, connected, modelWaiting, secondary, mark] of [
-        [{}, true, false, 'Finalizing…', 'dot/failed'],
-        [{ phase: 'budget_paused' }, true, false, 'Paused', 'dot/failed'],
-        [{ phase: 'budget_pausing' }, true, false, 'Pausing…', 'dot/failed'],
-        [{}, true, true, 'Waiting for access', 'dot/failed'],
+        [{}, true, false, 'Finalizing…', 'dot/neutral'],
+        [{ phase: 'budget_paused' }, true, false, 'Paused', 'dot/neutral'],
+        [{ phase: 'budget_pausing' }, true, false, 'Pausing…', 'dot/neutral'],
+        [{}, true, true, 'Waiting for access', 'dot/neutral'],
         // The owner's question in the late phase is the owner's move: its amber dot outranks the outcome's.
         [{ owner_wait: { owner_wait_state: 'waiting', quiz_state: 'open' } }, true, false, 'Waiting for your answer', 'dot/owner'],
-        [{}, false, false, 'Activity unconfirmed', 'dot/failed'],
+        [{}, false, false, 'Activity unconfirmed', 'dot/neutral'],
     ]) {
         const row = { ...base, ...patch };
         const view = censusTaskPhase(row, null, connected, { waiting: modelWaiting });
-        assert.equal(view.text, 'Failed');
-        assert.equal(view.phase, 'error');
-        assert.equal(view.tone, 'failed');
+        assert.equal(view.text, 'Stopped');
+        assert.equal(view.phase, 'cancelled');
+        assert.equal(view.tone, 'neutral');
         assert.equal(view.secondary, secondary);
         const primary = element(), late = element(true);
         paintTaskPhase(primary, view, late);
-        assert.deepEqual([markOf(primary), primary.dataset.chipTone], [mark, 'failed']);
+        assert.deepEqual([markOf(primary), primary.dataset.chipTone], [mark, 'neutral']);
         assert.deepEqual([late.textContent, late.hidden, late.dataset.motion], [secondary, false, undefined]);
-        assert.equal(primary.getAttribute('aria-label'), `Task status: Failed, ${secondary}`);
+        assert.equal(primary.getAttribute('aria-label'), `Task status: Stopped, ${secondary}`);
     }
     const shared = censusTaskPhase(base);
     const full = { phaseEl: element(), phaseSecondaryEl: element(true),
-        finalizingHold: true, observedOutcome: 'error' };
+        finalizingHold: true, observedOutcome: 'cancelled' };
     const wanted = desiredLiveCardPhase(full);
     setLiveCardPhase(full, wanted.phase, wanted.text, wanted.className, wanted.secondary);
-    assert.equal(markOf(full.phaseEl), 'dot/failed');
+    assert.equal(markOf(full.phaseEl), 'dot/neutral');
     assert.deepEqual([full.phaseSecondaryEl.textContent, full.phaseSecondaryEl.hidden], ['Finalizing…', false]);
-    assert.deepEqual([shared.text, shared.secondary, flattened(shared)], ['Failed', 'Finalizing…', 'Failed · Finalizing…']);
+    assert.deepEqual([shared.text, shared.secondary, flattened(shared)], ['Stopped', 'Finalizing…', 'Stopped · Finalizing…']);
     setInertCardPresentation(full, true);
     assert.equal(full.phaseEl.hidden, true);
-    assert.equal(full.phaseEl.getAttribute('aria-label'), 'Task status: Failed, Finalizing…');
+    assert.equal(full.phaseEl.getAttribute('aria-label'), 'Task status: Stopped, Finalizing…');
     assert.equal(full.phaseSecondaryEl.textContent, 'Finalizing…');
     assert.equal(full.phaseSecondaryEl.hidden, true);
     setInertCardPresentation(full, false);
     // The finalization fact comes back with its card, as text beside the outcome.
     assert.deepEqual([full.phaseSecondaryEl.textContent, full.phaseSecondaryEl.hidden], ['Finalizing…', false]);
-    assert.equal(markOf(full.phaseEl), 'dot/failed');
+    assert.equal(markOf(full.phaseEl), 'dot/neutral');
 });
 
 test('the chat header says Finalizing… for ended work, never Working, while real work still wins', () => {
@@ -255,7 +255,7 @@ test('the common DOM writer neither rewrites nor re-announces an unchanged statu
     const view = censusTaskPhase({ phase: 'finalizing', status: 'failed' });
     assert.equal(paintTaskPhase(primary, view, late), true);
     const [mark, words] = primary.children;
-    assert.deepEqual([mark.className, words.nodeType, words.data], ['status-mark', 3, 'Failed']);
+    assert.deepEqual([mark.className, words.nodeType, words.data], ['status-mark', 3, 'Stopped']);
     const state = () => [writes, JSON.stringify(primary.dataset), primary.className, JSON.stringify(mark.dataset),
         mark.hidden, words.data, late.textContent, late.hidden];
     const before = state();
@@ -271,7 +271,7 @@ test('the common DOM writer neither rewrites nor re-announces an unchanged statu
     assert.equal(late.dataset.motion, undefined);
     assert.equal(primary.getAttribute('aria-live'), 'polite');
     assert.equal(primary.getAttribute('role'), 'status');
-    assert.equal(primary.getAttribute('aria-label'), 'Task status: Failed, Paused');
+    assert.equal(primary.getAttribute('aria-label'), 'Task status: Stopped, Paused');
 });
 
 // The mark is decorative, so the owner's move it shows is said in the chip's accessible name too, unless the word

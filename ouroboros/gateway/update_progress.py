@@ -347,17 +347,26 @@ def advance(stage: str) -> None:
 
 def link(tx: dict, *, keep_branch: str = "") -> None:
     """Bind this executor's attempt to its transaction BEFORE that transaction is written."""
+    _note(tx_attempt_id=str(tx.get("attempt_id") or ""), **({"keep_branch": str(keep_branch)} if keep_branch else {}))
+
+
+def refuse(reason: str, blockers: list[str]) -> None:
+    """Save why this executor's attempt did not land BEFORE its stopped work goes back: that work may be the mind that
+    asked, reading its next context before ``_finish`` completes this same record."""
+    _note(outcome="not_applied", reason=reason, blockers=list(blockers))
+
+
+def _note(**facts) -> None:
+    """Retain facts of this executor's own running attempt before its conclusion."""
     try:
         with _lock:
             if not _current.get("active") or _current.get("owner_thread") != threading.get_ident():
                 return
-            _current["tx_attempt_id"] = str(tx.get("attempt_id") or "")
-            if keep_branch:
-                _current["keep_branch"] = str(keep_branch)
+            _current.update(facts)
             record = {key: value for key, value in _current.items() if key != "owner_thread"}
         _persist(record)
     except Exception:
-        log.debug("Could not bind the update attempt", exc_info=True)
+        log.debug("Could not retain a fact of the update attempt", exc_info=True)
 
 
 def _executor_outcome(body: dict, code: int, error: Exception | None, mutating: bool) -> str:

@@ -793,7 +793,11 @@ def _track_sweep_threads(monkeypatch) -> list:
 
     from ouroboros import dialogue_retry, server_maintenance as sm
     from supervisor import active_activity, queue
+    from tests._budget_pause_exact_helpers import _install_fresh_supervisor_memory
 
+    # An owner Pause an earlier test left marked or fenced would start its own settlement thread on this tick.
+    _install_fresh_supervisor_memory(monkeypatch)
+    monkeypatch.setattr(queue, "BUDGET_ROOT_FENCES", {})
     # This fixture owns only the daemon-retry duty, with no cold actors, no maintenance child
     # (whose own thread would outlive the test; it has its own tests) and no finished-copy pass.
     monkeypatch.setattr(sm, "_tick_maintenance_child", lambda: None)
@@ -837,7 +841,6 @@ def _run_real_sweep(monkeypatch, manager, order: list) -> list:
     monkeypatch.setattr(sm, "_CUSTODY_SWEEP_LOCK", __import__("threading").Lock())  # own latch: a pass may outlive a test
     threads = _track_sweep_threads(monkeypatch)
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])  # 20 s cadence idle
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(pc, "reap_orphaned_processes", lambda root, **kw: order.append("reap") or [])
     monkeypatch.setattr(sm, "_reconcile_delegated_runs",
                         lambda live, **kwargs: order.append("reconcile"))
@@ -898,7 +901,6 @@ def test_periodic_sweep_retries_only_after_it_released_a_latch(monkeypatch, rele
     order: list = []
     threads = _track_sweep_threads(monkeypatch)
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])  # 20 s cadence idle
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(pc, "reap_orphaned_processes", lambda root, **kw: order.append("reap") or [])
     monkeypatch.setattr(sm, "_retry_latched_daemon_start", lambda: order.append("retry"))
     monkeypatch.setattr(sm, "_reconcile_delegated_runs",
@@ -927,7 +929,6 @@ def test_a_raising_reap_cannot_pin_the_latch(monkeypatch):
     order: list = []
     threads = _track_sweep_threads(monkeypatch)
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
 
     def raising_reap(root, **kw):
         order.append("reap")
@@ -967,7 +968,6 @@ def test_the_sweep_retry_runs_on_its_own_thread_and_never_blocks_the_tick(monkey
     monkeypatch.setattr(daemon_mod, "ensure_owned_gateway", slow_ensure)
     threads = _track_sweep_threads(monkeypatch)
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(pc, "reap_orphaned_processes", lambda root, **kw: [])
     monkeypatch.setattr(sm, "_reconcile_delegated_runs", lambda live, **kwargs: None)
     monkeypatch.setattr(sm, "_cursor_refresh_settled_terminals", lambda *a, **kwargs: None)

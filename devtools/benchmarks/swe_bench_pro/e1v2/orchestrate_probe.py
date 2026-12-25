@@ -30,6 +30,7 @@ SRC = pathlib.Path(__file__).resolve().parents[4]
 if str(SRC) not in sys.path:  # run standalone — put the repo root on the path for the shared helpers
     sys.path.insert(0, str(SRC))
 from devtools.benchmarks.common.run_roots import ensure_outside_repo
+from devtools.benchmarks.swe_bench_pro.e1v2.run_pro import SETTINGS_REFUSAL, SETTINGS_REFUSED_EXIT
 from ouroboros.platform_layer import kill_process_tree, subprocess_new_group_kwargs  # cross-platform process group/tree
 RUN_PRO = PRO / "run_pro.py"
 GRADE_PRO = PRO.parent / "grade_pro.py"
@@ -37,7 +38,7 @@ IMG_REPO = "jefzda/sweap-images"
 DEFAULT_DOCKER_HOST = os.environ.get("DOCKER_HOST", "")  # portable: respect the operator's DOCKER_HOST; never hardcode a host-specific socket
 
 
-def reap_timed_out_runpro(proc, worker: int, env: dict) -> None:
+def reap_timed_out_runpro(proc, worker: int, env: dict) -> int | None:
     """On a host timeout, kill the run_pro process TREE (cross-platform via platform_layer —
     not a raw POSIX os.killpg) AND reap any leaked solving container for THIS worker (run_pro
     names them ``obopro-w{worker}-*``). Factored out so it is unit-testable (review round-4)."""
@@ -45,8 +46,9 @@ def reap_timed_out_runpro(proc, worker: int, env: dict) -> None:
         kill_process_tree(proc)
     except Exception:
         pass
+    exit_code = None
     try:
-        proc.wait(timeout=30)
+        exit_code = proc.wait(timeout=30)
     except Exception:
         pass
     try:
@@ -56,6 +58,7 @@ def reap_timed_out_runpro(proc, worker: int, env: dict) -> None:
             subprocess.run(["docker", "rm", "-f", cid], capture_output=True, env=env, timeout=60)
     except Exception:
         pass
+    return exit_code
 
 
 def read_graded_verdict(eval_dir: pathlib.Path, instance_id: str) -> tuple[str, str]:
@@ -240,10 +243,16 @@ def main() -> int:
             proc = subprocess.Popen(cmd, stdout=lg, stderr=subprocess.STDOUT,
                                     env=dict(os.environ), **subprocess_new_group_kwargs())
             try:
-                proc.wait(timeout=args.solve_timeout + 3600)
+                exit_code = proc.wait(timeout=args.solve_timeout + 3600)
             except subprocess.TimeoutExpired:
                 print(f"[orch] w{w} t{idx} {iid[:36]}: HOST TIMEOUT — killing run_pro + reaping obopro-w{w}-* containers", file=sys.stderr)
-                reap_timed_out_runpro(proc, w, dict(os.environ))
+                exit_code = reap_timed_out_runpro(proc, w, dict(os.environ))
+        if exit_code == SETTINGS_REFUSED_EXIT:
+            with lock:
+                state.setdefault("refusal", {**SETTINGS_REFUSAL, "task_index": idx, "instance_id": iid})
+                stop.set()
+            print(f"[orch] w{w} t{idx}: run_pro refused its configuration; check the task log.", file=sys.stderr)
+            return
         spent = 0.0; patch_bytes = 0; infra = ""; pred = None
         tl = tdir / "timeline.jsonl"
         if tl.exists():
@@ -282,7 +291,7 @@ def main() -> int:
     def worker(w: int) -> None:
         for r in parts[w]:
             if stop.is_set():
-                print(f"[orch] w{w} stopping (budget)", file=sys.stderr); break
+                break
             run_task(w, r)
 
     threads = [threading.Thread(target=worker, args=(w,)) for w in range(args.workers)]
@@ -291,11 +300,13 @@ def main() -> int:
 
     results = sorted(state["results"], key=lambda x: x["idx"])
     preds = [r["pred"] for r in results if r["pred"]]
-    (out_dir / "predictions.jsonl").write_text(
-        "\n".join(json.dumps(p, ensure_ascii=False) for p in preds) + ("\n" if preds else ""), encoding="utf-8")
-    (out_dir / "timeline.jsonl").write_text(
-        "\n".join(json.dumps({k: v for k, v in r.items() if k != "pred"}, ensure_ascii=False) for r in results) + "\n",
-        encoding="utf-8")
+    refusal = state.get("refusal")
+    if not refusal:
+        (out_dir / "predictions.jsonl").write_text(
+            "\n".join(json.dumps(p, ensure_ascii=False) for p in preds) + ("\n" if preds else ""), encoding="utf-8")
+        (out_dir / "timeline.jsonl").write_text(
+            "\n".join(json.dumps({k: v for k, v in r.items() if k != "pred"}, ensure_ascii=False) for r in results) + "\n",
+            encoding="utf-8")
     try:
         repo_sha = subprocess.run(["git", "-C", str(SRC), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     except Exception:
@@ -311,10 +322,15 @@ def main() -> int:
         "n_tasks": len(results), "n_predictions": len(preds),
         "n_infra_skip": sum(1 for r in results if r["infra"]),
         "n_pass_new": npass, "cum_spent_usd": round(state["cum_spent"], 4),
-        "stopped_on_budget": stop.is_set(),
+        "stopped_on_budget": stop.is_set() and state["cum_spent"] >= args.total_budget,
         "results": [{k: v for k, v in r.items() if k != "pred"} for r in results],
     }
+    if refusal:
+        manifest.update(outcome="refused", exit_code=SETTINGS_REFUSED_EXIT, refusal=refusal,
+                        aggregates_written=False)
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    if refusal:
+        return SETTINGS_REFUSED_EXIT
     print(f"\n[orch] DONE: tasks={len(results)} preds={len(preds)} new_PASS={npass} "
           f"infra_skip={manifest['n_infra_skip']} spent=${state['cum_spent']:.2f} -> {out_dir}", file=sys.stderr)
     return 0

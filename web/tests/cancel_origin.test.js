@@ -48,7 +48,9 @@ test('retained origin does not replace a non-cancelled child frame', () => {
             status: 'cancelled', cancel_origin: { source: 'http_single' },
         });
         assert.doesNotMatch(view.body, /Stopped from/);
-        assert.equal(view.phase, subagent_event === 'failed' ? 'error' : 'working');
+        // The frame's own word stands: it was cut off, and its line says what broke, never that somebody stopped it.
+        assert.equal(view.phase, subagent_event === 'failed' ? 'cancelled' : 'working');
+        if (subagent_event === 'failed') assert.match(view.body, /Worker failed/);
     }
 });
 

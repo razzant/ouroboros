@@ -59,12 +59,12 @@ mkdir -p dist/Ouroboros/bin
 cp packaging/cli/ouroboros packaging/cli/install-ouroboros-cli dist/Ouroboros/bin/
 chmod +x dist/Ouroboros/bin/*
 "$PY" scripts/download_node_standalone.py --replace-playwright dist/Ouroboros
-bash scripts/build_appimage.sh
-cp dist/*.AppImage "$EVIDENCE/"
 cp dist/Ouroboros/_internal/linux-gtk/manifest.json "$EVIDENCE/gtk-manifest.json"
-# Production and diagnostic builds retain the same exact source closure.
+# Even failed attempts are uploaded. Capture matching sources before staging a binary.
 "$PY" -I -S scripts/capture_linux_sources.py dist/Ouroboros/_internal/linux-gtk \
     "$EVIDENCE/native-sources-linux.tar.gz"
+bash scripts/build_appimage.sh
+cp dist/*.AppImage "$EVIDENCE/"
 cp repo_bundle_manifest.json "$EVIDENCE/"
 sha256sum "$EVIDENCE/"*.AppImage > "$EVIDENCE/appimage.sha256"
 dpkg-query -W > "$EVIDENCE/builder-packages.tsv"
@@ -73,4 +73,4 @@ cp /etc/apt/sources.list "$EVIDENCE/apt-sources.list"
 "$BUILD_ENV/bin/python" -m pytest tests/test_appimage_packaging.py tests/test_desktop_media.py \
     tests/test_launcher_source_handoff.py tests/test_launcher_headless_fallback.py \
     tests/test_build_scripts.py tests/test_linux_desktop_environment.py \
-    tests/test_linux_native_source_capture.py tests/test_x11_window_identity.py -o addopts='' --junitxml="$EVIDENCE/focused-tests.xml"
+    tests/test_linux_native_source_capture.py tests/test_x11_window_identity.py -o addopts='' --ci-evidence-dir="$EVIDENCE/focused-tests"

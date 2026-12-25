@@ -10,9 +10,9 @@ shape never leaks into the native wire format or back out of it.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
+import os
 import re
 import time
 from collections import defaultdict
@@ -292,45 +292,6 @@ def anthropic_exposed_units(messages: list, wire: Sequence[Optional[str]]) -> tu
 
 class _AnthropicLaneMixin:
     """Native Anthropic request building, dispatch and response normalisation."""
-
-    async def _chat_anthropic_async(self, *args, **kwargs):
-        """Retain the requests worker and its capture through logical cancellation."""
-        from ouroboros.usage_accounting import adopt_physical_attempt_capture
-
-        pop_replay_omission()
-
-        def invoke():
-            adopt_physical_attempt_capture(None)
-            try:
-                result = self._chat_anthropic(*args, **kwargs)
-                return result, None, last_physical_attempt_capture(), pop_replay_omission()
-            except BaseException as exc:
-                capture = getattr(exc, "physical_attempt_capture", None) or last_physical_attempt_capture()
-                if capture is not None:
-                    exc.physical_attempt_capture = capture
-                return None, exc, capture, False
-
-        worker = asyncio.create_task(asyncio.to_thread(invoke))
-        cancellation = None
-        while not worker.done():
-            try:
-                await asyncio.shield(worker)
-            except asyncio.CancelledError as exc:
-                cancellation = exc
-        result, error, capture, omitted = worker.result()
-        adopt_physical_attempt_capture(capture)
-        if cancellation is not None:
-            cancellation.physical_attempt_capture = capture
-            if error is not None and hasattr(error, "stream_receipt"):
-                cancellation.stream_receipt = error.stream_receipt
-            elif result is not None and result[1].get("stream_receipt"):
-                cancellation.stream_receipt = result[1]["stream_receipt"]
-            raise cancellation from error
-        if error is not None:
-            raise error
-        # ContextVar writes in to_thread stay in its copy unless handed back explicitly.
-        note_replay_omission(omitted)
-        return result
 
     @staticmethod
     def _stringify_anthropic_content(value: Any) -> str:
@@ -746,7 +707,6 @@ class _AnthropicLaneMixin:
         max_tokens: int,
         tool_choice: str,
         temperature: Optional[float] = None,
-        no_proxy: bool = False,
         timeout: Optional[float] = None,
         allow_server_web_search: bool = False,
         stream: bool = False,
@@ -755,9 +715,13 @@ class _AnthropicLaneMixin:
 
         from ouroboros.credential_refusal import require_key
 
-        require_key(target)  # no x-api-key, no request: the sync and the async send both start here
+        require_key(target)  # no x-api-key, no request
         pop_replay_omission()
         reasoning_omitted = False
+        request_timeout = float(timeout) if timeout and timeout > 0 else 120
+        # A caller that leaves this lane its own two minutes is answered by a stream: they bound a silence then, not the
+        # time Claude thinks. One that allows less keeps the whole answer within its time.
+        asked, stream = stream, stream or request_timeout >= 120
         payload = self._build_remote_candidate(
             target, messages, reasoning_effort, max_tokens, tool_choice, temperature, tools,
             stream=stream,
@@ -770,7 +734,6 @@ class _AnthropicLaneMixin:
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
-        request_timeout = float(timeout) if timeout and timeout > 0 else 120
         prior_capture = None
         sent = None
 
@@ -780,6 +743,11 @@ class _AnthropicLaneMixin:
             request = _attempt_request(target, candidate, source="llm.anthropic")
 
             def _post():
+                from urllib.request import getproxies
+
+                from ouroboros.net_transport import reaches_directly, requests_verify_kwargs
+                from ouroboros.utils import transport_no_proxy
+
                 reject_redirects = single_physical_send_active() or target.get("follow_redirects") is False
                 t_dispatch = time.monotonic()
 
@@ -799,12 +767,17 @@ class _AnthropicLaneMixin:
                         if refusal is error:
                             raise error
                         raise refusal from error
-                    return consume_stream(stream_answered(sent), native=True, started_mono=t_dispatch) if candidate.get("stream") else sent
+                    if not candidate.get("stream"):
+                        return sent
+                    headers = getattr(sent, "headers", None) or {}
+                    if asked or "text/event-stream" in str(headers.get("content-type")).lower():
+                        return consume_stream(stream_answered(sent), native=True, started_mono=t_dispatch)
+                    getattr(sent, "content", None)  # a gateway that does not stream answers whole; read inside this send
+                    return sent
 
                 def post(sender):
                     nonlocal t_dispatch
                     t_dispatch = time.monotonic()
-                    from ouroboros.net_transport import requests_verify_kwargs
                     try:
                         out = receive(sender(url, headers={**headers, **processing_contract_headers(target, candidate)},
                                              json=candidate, timeout=physical_dispatch_timeout(request_timeout),
@@ -814,13 +787,17 @@ class _AnthropicLaneMixin:
                     except Exception as error:
                         stamp_physical_timing(error, t_dispatch)  # a refused send's measured time rides its error
                         raise
-                    if not candidate.get("stream"):
+                    if not isinstance(out, AssembledResponse):
                         stamp_physical_timing(out, t_dispatch)
                     return out
 
-                if no_proxy:
+                # ``requests`` asks for a proxy by itself; an address reached past one takes a session that does not and
+                # is told the certificates the environment names.
+                if (transport_no_proxy() or getproxies()) and reaches_directly(target):
                     with requests.Session() as session:
                         session.trust_env = False
+                        session.verify = (os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+                                          or True)
                         return post(session.post)
                 return post(requests.post)
 

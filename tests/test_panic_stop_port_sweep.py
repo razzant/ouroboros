@@ -27,7 +27,7 @@ class _ExitCalled(RuntimeError):
     pass
 
 
-def _harness(monkeypatch, tmp_path, *, port_kill=None):
+def _harness(monkeypatch, tmp_path):
     """Neutralize every destructive teardown op and record the panic timeline."""
     from ouroboros import server_control
 
@@ -39,11 +39,6 @@ def _harness(monkeypatch, tmp_path, *, port_kill=None):
     def _phase(name, *, request_only=False):
         _record(name + ("_request" if request_only else "_settlement"))
         return [{"requested": True, "scope": "group", "pid": 123}] if request_only else None
-
-    def _kill_port(port):
-        _record("kill_process_on_port", port)
-        if port_kill is not None:
-            port_kill(port)
 
     from ouroboros.startup_historical_audit import audit
 
@@ -62,7 +57,7 @@ def _harness(monkeypatch, tmp_path, *, port_kill=None):
     monkeypatch.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **kw: SimpleNamespace(
         panic_stop=lambda **kw: _phase("owned_daemon", **kw),
         stop_outcome=lambda: _phase("owned_daemon")))
-    monkeypatch.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", lambda **kw: _phase("shells", **kw))
+    monkeypatch.setattr("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", lambda **kw: _phase("shells", **kw))
     monkeypatch.setattr("ouroboros.workspace_executor.kill_all_foreground",
                         lambda *a, **kw: _phase("foreground", request_only=kw.get("request_only", False)))
     monkeypatch.setattr("ouroboros.tools.services.kill_all_services",
@@ -70,7 +65,6 @@ def _harness(monkeypatch, tmp_path, *, port_kill=None):
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda **kw: _phase("companions", **kw))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
     monkeypatch.setattr("ouroboros.platform_layer.force_kill_pid", lambda *a, **k: None)
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", _kill_port)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     before = set(threading.enumerate())
 
@@ -85,7 +79,7 @@ def _harness(monkeypatch, tmp_path, *, port_kill=None):
         raise _ExitCalled(code)
 
     monkeypatch.setattr(server_control.os, "_exit", exit_for_test)
-    return events, lambda **kw: _record("kill_workers", kw)
+    return events
 
 def _sentinel_listener():
     """A foreign process listening on a free loopback port; the caller stops it."""
@@ -97,26 +91,22 @@ def _sentinel_listener():
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the sentinel port probe uses POSIX lsof semantics")
 def test_panic_sweeps_no_port_and_a_foreign_listener_survives(monkeypatch, tmp_path):
-    """The removed sweeps targeted the bound main port and the Host Service port: a stranger
-    there survives Panic, and the real port primitive is never reached."""
+    """The removed sweeps targeted the bound main port and the Host Service port: a stranger there survives Panic."""
     import server
-    from ouroboros import platform_layer
 
     sentinel, port = _sentinel_listener()
     try:
-        # The recorder forwards to the REAL primitive: the old sweep would have killed the sentinel.
-        events, kill_workers = _harness(monkeypatch, tmp_path, port_kill=platform_layer.kill_process_on_port)
+        _harness(monkeypatch, tmp_path)
         monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: port)
         monkeypatch.setattr(server, "DEFAULT_PORT", port)
         monkeypatch.setattr(server, "DATA_DIR", tmp_path)
         with pytest.raises(_ExitCalled) as exit_info:
-            server._execute_panic_stop(SimpleNamespace(stop=lambda: None), kill_workers)
+            server._execute_panic_stop(SimpleNamespace(stop=lambda: None))
         assert exit_info.value.args[0] == server.PANIC_EXIT_CODE
         time.sleep(0.5)
         assert sentinel.poll() is None, "Panic killed an unrelated listener by port"
         with socket.create_connection(("127.0.0.1", port), timeout=2):
             pass
-        assert not any(event[0] == "kill_process_on_port" for event in events)
     finally:
         sentinel.kill()
         sentinel.wait(timeout=5)
@@ -129,7 +119,7 @@ def test_requests_precede_settlement_and_persistence_before_hard_exit(monkeypatc
     import server
     from ouroboros import server_control
 
-    events, kill_workers = _harness(monkeypatch, tmp_path)
+    events = _harness(monkeypatch, tmp_path)
     write = server_control._write_panic_flag
 
     def write_beside_requests(root):
@@ -142,11 +132,11 @@ def test_requests_precede_settlement_and_persistence_before_hard_exit(monkeypatc
     monkeypatch.setattr(server, "DATA_DIR", tmp_path)
     child = SimpleNamespace(pid=12345, _ouroboros_stop_backstop=None)
     monkeypatch.setattr("multiprocessing.active_children", lambda: [child])
-    monkeypatch.setattr("supervisor.worker_pool_lifecycle.kill_worker_tree",
-                        lambda pid, *, panic_process: events.append(("owned_worker_request", pid, panic_process)))
+    monkeypatch.setattr("ouroboros.platform_layer.request_process_tree_kill",
+                        lambda held: events.append(("owned_worker_request", held.pid, held)))
 
     with pytest.raises(_ExitCalled):
-        server._execute_panic_stop(SimpleNamespace(stop=lambda: None), kill_workers)
+        server._execute_panic_stop(SimpleNamespace(stop=lambda: None))
 
     names = [event[0] for event in events]
     direct_requests = {"local_model_request", "owned_daemon_request", "shells_request",
@@ -162,7 +152,6 @@ def test_requests_precede_settlement_and_persistence_before_hard_exit(monkeypatc
     assert {name for name in names if name.endswith("_settlement")} == {
         "local_model_settlement", "owned_daemon_settlement", "shells_settlement",
         "foreground_settlement", "services_settlement", "companions_settlement"}
-    assert not any(name == "kill_workers" for name in names)
     assert (tmp_path / "state" / "panic_stop.flag").read_text(encoding="utf-8") == "panic"
 
 
@@ -205,8 +194,6 @@ def test_emergency_process_cleanup_stays_a_separate_path_from_panic(monkeypatch,
     monkeypatch.setattr("supervisor.workers.kill_workers", lambda **kw: worker_calls.append(kw))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
     monkeypatch.setattr("ouroboros.platform_layer.force_kill_pid", lambda *a, **k: None)
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port",
-                        lambda _port: pytest.fail("the restart cleanup sweeps no port"))
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda: None)
 
     # Returns normally: no os._exit patch is needed, which is the whole point.

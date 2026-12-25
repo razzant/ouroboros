@@ -55,6 +55,93 @@ def test_settings_context_mode_posts_owner_endpoint(monkeypatch):
     assert seen["request"] == ("POST", "/api/owner/context-mode", {"mode": "low"})
 
 
+@pytest.mark.parametrize("extra,status,code,posted", [
+    ([], "needs_confirmation", 1, None),
+    (["--confirm", "binding-1"], "needs_confirmation", 0, {"websearch_confirmation_token": "binding-1"}),
+    ([], "ready", 0, {}),
+    (["--confirm", "binding-1"], "ready", 0, {"websearch_confirmation_token": "binding-1"}),
+])
+def test_settings_set_shows_who_a_skill_search_sends_to_and_saves_it_only_with_that_confirmation(
+        monkeypatch, capsys, extra, status, code, posted):
+    from ouroboros import cli
+
+    calls = []
+
+    class FakeClient:
+        def request(self, method, path, body=None, **_kwargs):
+            calls.append((method, path, body))
+            if method == "POST":
+                return {"status": "saved"}
+            source = {"id": "plugin:Finder", "status": status, "recipient": "https://finder.example"}
+            if status == "needs_confirmation":
+                source["confirmation_token"] = "binding-1"
+            return {"extension_source": source}
+
+    monkeypatch.setattr(cli, "_client", lambda _args: FakeClient())
+    assert cli.main(["settings", "set", "OUROBOROS_WEBSEARCH_BACKEND", '" plugin:Finder "', *extra]) == code
+    preview = [("GET", "/api/settings?websearch_preview=1&backend=plugin%3AFinder", None)]
+    save = [("POST", "/api/settings", {"OUROBOROS_WEBSEARCH_BACKEND": "plugin:Finder", **posted})] if posted is not None else []
+    assert calls == preview + save
+    shown = capsys.readouterr()
+    assert ("--confirm binding-1" in shown.err and "https://finder.example" in shown.out) is (code == 1)
+
+
+@pytest.mark.parametrize("value,extra", [("plugin:finder", []), ('" plugin:finder "', ["--confirm", "old-token"])])
+@pytest.mark.parametrize("preview,reason", [
+    ({"error": "Unknown web search source"}, "did not confirm support"),
+    ({"extension_source": {"id": "plugin:other", "status": "ready"}}, "did not confirm support"),
+    ({"extension_source": {"id": "plugin:finder", "status": "unavailable", "reason": "Turn it on in Skills."}},
+     "Turn it on in Skills."),
+    ({"extension_source": {"id": "plugin:finder", "status": "needs_confirmation", "recipient": "https://finder.example"}},
+     "no confirmation token"),
+    ({"extension_source": {"id": "plugin:finder", "status": "ready"}}, "did not confirm the recipient"),
+])
+def test_settings_set_refuses_unverified_skill_search_without_writing(monkeypatch, capsys, value, extra, preview, reason):
+    from ouroboros import cli
+
+    calls = []
+
+    def request(method, path, body=None):
+        calls.append((method, path, body))
+        return preview if method == "GET" else {"status": "saved"}
+
+    monkeypatch.setattr(cli, "_client", lambda _args: SimpleNamespace(request=request))
+    assert cli.main(["--url", "http://old.example", "settings", "set", "OUROBOROS_WEBSEARCH_BACKEND",
+                     value, *extra]) == 2
+    assert calls == [("GET", "/api/settings?websearch_preview=1&backend=plugin%3Afinder", None)]
+    assert reason in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("source", ["auto", "ddgs", "openrouter", '" DDGS "'])
+def test_settings_set_keeps_builtin_search_writes_compatible(monkeypatch, source):
+    from ouroboros import cli
+
+    calls = []
+
+    def request(*call):
+        calls.append(call)
+        return {"status": "saved"}
+
+    monkeypatch.setattr(cli, "_client", lambda _args: SimpleNamespace(request=request))
+    assert cli.main(["settings", "set", "OUROBOROS_WEBSEARCH_BACKEND", source]) == 0
+    assert calls == [("POST", "/api/settings", {"OUROBOROS_WEBSEARCH_BACKEND": source.strip('"')})]
+
+
+@pytest.mark.parametrize("argv,handler,fields", [
+    (["evolve", "start", "think"], "_evolve_command", {"objective": ["think"]}),
+    (["schedule", "remove", "reminder"], "_schedule_command", {"schedule_id": "reminder"}),
+    (["skills", "toggle", "finder", "--no-enabled"], "_skills_command", {"name": "finder", "enabled": False}),
+    (["local-model", "start", "finder"], "_local_model_command", {"source": "finder", "port": 8766}),
+    (["mcp", "test", "--server-id", "finder"], "_mcp_command", {"server_id": "finder"}),
+])
+def test_shared_cli_parser_handlers_keep_subcommand_arguments(argv, handler, fields):
+    from ouroboros import cli
+
+    args = cli.build_parser().parse_args(argv)
+    assert args.func is getattr(cli, handler)
+    assert {key: getattr(args, key) for key in fields} == fields
+
+
 @pytest.mark.parametrize("extra,answer,code", [
     ([], {"status": "preview", "repo": "example/code", "visibility": "private", "confirmation": "binding-1"}, 1),
     (["--confirm", "binding-1"], {"status": "saved", "repo": "example/code"}, 0),
@@ -169,6 +256,8 @@ def test_chat_history_without_limit_sends_no_quota(monkeypatch, capsys):
     (["preview", "ouroboros/weather"], "GET", "/api/skill-catalog/item/ouroboros/weather", None),
     (["install", "ouroboros/weather"], "POST", "/api/skill-catalog/install", {"id": "ouroboros/weather"}),
     (["update", "weather"], "POST", "/api/skills/weather/update", {"mode": "replace"}),
+    (["update", "weather", "--author", "steipete"], "POST", "/api/skills/weather/update",
+     {"mode": "replace", "author": "steipete"}),
     (["uninstall", "weather"], "POST", "/api/skills/weather/uninstall", {}),
 ])
 def test_marketplace_hub_alias_uses_source_routes(monkeypatch, hub, command, method, path, body):

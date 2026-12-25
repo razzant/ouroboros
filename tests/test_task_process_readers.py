@@ -174,7 +174,8 @@ def test_an_old_group_leader_does_not_add_a_storage_hold(tmp_path, monkeypatch, 
     monkeypatch.setattr(process_census, "read_identities", lambda pids: {PID: process_census._Identity("alive")})
     monkeypatch.setattr(pc, "pid_is_zombie", lambda pid: False)
     monkeypatch.setattr(pc, "process_command", lambda pid: "after-exec")
-    monkeypatch.setattr(pc, "process_start_time", lambda pid: "Sun Dec 31 16:00:00 2023")
+    for name in ("process_start_time", "process_start_time_legacy", "process_start_date"):
+        monkeypatch.setattr(pc, name, lambda pid: "Sun Dec 31 16:00:00 2023")
     assert lc.retained_processes(tmp_path, lc.read_custody(tmp_path), matches=lambda *_: True) == []
     assert _selected(tmp_path) == ["unknown"]
 
@@ -187,8 +188,12 @@ def test_independent_group_obligation_survives_leader_exit(tmp_path, monkeypatch
     assert _selected(tmp_path) == ["live"]
 
 
-def test_task_marker_on_windows_does_not_enter_the_singleton_path(tmp_path, monkeypatch, observed):
+@pytest.mark.parametrize("holder,expected", [(WINDOWS, ["live"]), ("win-filetime:133485408000000002", [])])
+def test_task_marker_on_windows_does_not_enter_the_singleton_path(tmp_path, monkeypatch, observed, holder, expected):
+    """The row answers by the birth of whoever bears its number now, read natively: a stranger there is no service."""
     monkeypatch.setattr(pc, "IS_WINDOWS", True)
+    monkeypatch.setattr(pc, "pid_is_zombie", lambda _pid: False)
+    monkeypatch.setattr(pc, "process_start_time", lambda _pid: holder)
 
     def unexpected(*args, **kwargs):
         pytest.fail("Windows launch entered POSIX census or singleton observation")
@@ -199,7 +204,7 @@ def test_task_marker_on_windows_does_not_enter_the_singleton_path(tmp_path, monk
     assert process_census.is_launch_marker(marker)
     _legacy(tmp_path, "service:test", scope_marker=marker, pgid=0, scope_birth=WINDOWS,
             fingerprint={"start_time": WINDOWS})
-    assert _selected(tmp_path) == ["live"]
+    assert _selected(tmp_path) == expected
 
 
 def test_relative_writer_address_needs_a_known_base(tmp_path, monkeypatch):

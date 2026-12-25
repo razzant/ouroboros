@@ -4,12 +4,14 @@ A pass reads each body once, signed by the store in the same transaction. A reus
 re-checks that signature — UNCHANGED, CHANGED or BUSY — without waiting under the
 queue RLock: a changed or unreadable row means unknown ownership, never permission
 to mutate, and a busy store is neither a change nor proof of sameness. Locked
-callers supply the reads they prepared before acquiring the lock. A diagnostic
+callers supply the reads they prepared before acquiring the lock. A drive's move
+brings its own signed rows and compares them all once, at its barrier. A diagnostic
 caller can check the exact store error on a fresh preparation even when the
 ownership predicate conservatively reports a holder.
 """
 from __future__ import annotations
 
+import copy
 import logging
 import pathlib
 import threading
@@ -43,9 +45,27 @@ def settlement_control_fields(row):
     return fields
 
 
+def without_stack(exc):
+    """The same refusal as a value to keep and raise again. The caught one holds its traceback, whose frames hold this
+    reader and every body it has read: a circle only a full collection opens, in a server a pass of bodies each time."""
+    try:
+        kept = copy.copy(exc)
+    except Exception:  # its class takes other arguments than it keeps
+        kept = type(exc).__new__(type(exc), *exc.args)
+        kept.__dict__.update(exc.__dict__)
+    if exc.__cause__ is not None:  # a busy store is told from damage by what lies under the error, named or not
+        kept.__cause__ = without_stack(exc.__cause__)
+    elif exc.__context__ is not None:
+        kept.__context__ = without_stack(exc.__context__)
+    return kept.with_traceback(None)
+
+
 class TaskOwnershipRead:
     def __init__(self, root, *, signed_result=None):
         self.root = pathlib.Path(root)
+        # A drive move's own signed reads (``drive_use.DriveUse.for_move``, their one caller): its barrier compares every
+        # stamp kept here, with its family's, in the transaction it moves under (``DriveUse.recheck``), so a reuse on the
+        # way there re-checks nothing. A caller that acts without such a barrier must not pass them.
         self.signed_result = signed_result
         self.rows = {}
         self.stamps = {}
@@ -63,9 +83,9 @@ class TaskOwnershipRead:
         from supervisor import queue
 
         if task_id in self.errors:
-            raise self.errors[task_id]
+            raise without_stack(self.errors[task_id])
         if task_id in self.rows:
-            state = self.recheck((task_id,))
+            state = self.recheck((task_id,))  # a drive move's: at its barrier
             if state == BUSY:  # unknown, not a change: the cause names the contention a sweep waits out
                 from ouroboros.store import StoreBusy
                 raise ValueError('ownership result busy during this pass') from StoreBusy(
@@ -84,9 +104,9 @@ class TaskOwnershipRead:
                 from ouroboros.owner_pause import read_fence
                 read_fence(self.root, task_id)  # Preserve missing/quarantined fence authority.
         except Exception as exc:
-            self.errors[task_id] = exc
+            kept = self.errors[task_id] = without_stack(exc)
             if self.store_error is None and isinstance(exc, StoreError):
-                self.store_error = exc
+                self.store_error = kept
             raise
         self.stamps[task_id] = stamp
         return self.rows[task_id]
@@ -100,25 +120,28 @@ class TaskOwnershipRead:
         return self.load(task_id)
 
     def recheck(self, task_ids):
-        """UNCHANGED, CHANGED or BUSY for prepared rows. Under the queue lock the signature
-        probe never waits (``acquisition_budget(0)``): a busy store is unknown."""
+        """UNCHANGED, CHANGED or BUSY for prepared rows (a drive move's: UNCHANGED, its barrier
+        compares them). Under the queue lock the signature probe never waits (``acquisition_budget(0)``): a busy store is unknown."""
         from contextlib import nullcontext
         from ouroboros.store import StoreBusy, StoreError, acquisition_budget
         from supervisor import queue
 
+        if self.signed_result is not None:
+            return UNCHANGED
         budget = acquisition_budget(0) if queue._queue_lock._is_owned() else nullcontext()
         try:
             with budget:
                 return UNCHANGED if all(self.stamps[tid] == self._stamp(tid) for tid in task_ids) else CHANGED
         except StoreError as exc:
             if self.store_error is None:
-                self.store_error = exc
+                self.store_error = without_stack(exc)
             if isinstance(exc, StoreBusy):
                 return BUSY
             raise
 
     def unchanged(self, task_ids):
-        """True only for a proven-unchanged set; busy or changed cannot authorize a mutation."""
+        """True only for a proven-unchanged set; busy or changed cannot authorize a mutation. A read of rows the mover signed
+        proves nothing here: its barrier does (``recheck``)."""
         return self.recheck(task_ids) == UNCHANGED
 
 

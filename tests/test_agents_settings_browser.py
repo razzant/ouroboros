@@ -4,7 +4,9 @@ One scene (consilium, astra's worry 4): an agent's page holds an unsaved descrip
 write at once: the last reviewer's asks first and sends the same body again with the flag, a re-check row's goes
 through the checker's endpoint like every roster write, and after leaving Settings and returning the switches hold
 and the unsaved description was published by none of them. Then the look: the list and the page at the owner's
-window and at 320 x 640, both themes, with no sideways scroll.
+window and at 320 x 640, both themes, with no sideways scroll. Reviewers is its own scene: who reviews is read there
+without a switch, and chosen for a moment by whole-row checks under a bar that hides neither the first agent, nor what
+the keyboard reaches, nor itself among the words passing under it; neither a press nor an ordinary answer moves a row.
 
 The roster's server half is a fake here, answering as PINS section 6 pins it (`_meta.tokens`, `if_unchanged`, a
 receipt in `changes`, the `empty_review_pool` refusal): marked LANE A below, to be run against the real endpoint on
@@ -18,7 +20,8 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests.settings_browser_helpers import (
-    LANGUAGES, go_back, install_language, open_entry, open_settings, press_editor_save, settings_page, top_path, wait_language)
+    LANGUAGES, SETTLED, go_back, install_language, open_entry, open_settings, press_editor_save, settings_page, top_path,
+    wait_language)
 from tests.settings_section_helpers import lead_name
 
 subscription_ui = setup_browser.subscription_ui
@@ -59,6 +62,11 @@ LOOK = [
     _session("a09", "codex=gpt-6-terra", "Balanced Codex agent for everyday tasks in projects."),
     _api("a10", "meta/llama-5-405b", "Open weights, for comparisons only.", enabled=False),
 ]
+
+# Reviewers longer than a screen, one of them switched off, and as many agents again that do not review.
+POOL = [{**row, "review_eligible": True} if row["subagent_id"] == "a10" else row for row in LOOK] + [
+    _api(f"b{number:02}", f"vendor/model-{number:02}", f"Neutral agent {number} of a list longer than a screen.",
+         **({"review_eligible": True} if number <= 8 else {})) for number in range(1, 21)]
 
 
 class RosterServer:
@@ -316,6 +324,278 @@ def test_the_list_and_an_agents_page_keep_their_shape(subscription_ui, width, he
     editor.locator("[data-editor-remove]").scroll_into_view_if_needed()
     _no_sideways_scroll(page, "agents/a05")
     setup_browser.capture(page, name.format("agent-end"))
+    assert not ui["errors"].unexpected(), ui["errors"].report()
+
+
+# While who reviews is chosen, in the window's pixels: the bar and the line it must clear (the end of the level's fade, or
+# the band that floats over the level), and what stands first under it, a line over the rows or an agent.
+CHOICE = """level => {
+    const at = (node) => node.getBoundingClientRect(), bar = at(level.querySelector('.agents-choice'));
+    const band = document.querySelector('#page-settings > .app-page-header');
+    const fade = at(level).top + parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--edge-length'));
+    const first = [...level.querySelectorAll('.agents-choice ~ :not(.settings-rows), .settings-head')].find((node) => node.getClientRects().length);
+    return { line: Math.max(fade, getComputedStyle(band).position === 'absolute' ? at(band).bottom : 0),
+        top: bar.top, bottom: bar.bottom, first: at(first).top, scroll: level.scrollTop };
+}"""
+# Whether a press at the middle of a control reaches it: false under anything, and outside the window.
+TAKES = """node => { const box = node.getBoundingClientRect();
+    return node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)); }"""
+# A stop of the keyboard put under the bar, and, once it was reached, how far below the bar it stands, an agent whole.
+UNDER = """(level, stop) => { const top = (part) => level.querySelector(part).getBoundingClientRect().top;
+    level.scrollTop += top(stop) - top('.agents-choice') - 4; }"""
+CLEAR = """(level, stop) => { const node = level.querySelector(stop);
+    return [document.activeElement === node, (node.closest('.settings-head') || node).getBoundingClientRect().top
+        - level.querySelector('.agents-choice').getBoundingClientRect().bottom]; }"""
+
+
+@pytest.mark.parametrize("engine,width,height,theme", [("chromium", 1100, 750, "light"), ("webkit", 1100, 750, "dark"),
+                                                       ("webkit", 390, 844, "dark")])
+def test_who_reviews_is_chosen_in_the_list_and_saved_as_one_write(request, monkeypatch, engine, width, height, theme):
+    from playwright.sync_api import expect
+
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    ui = request.getfixturevalue("subscription_ui")
+    ui["fixture"]["status"]["harnesses"][2]["models"] = [{"id": "grok-4.7-xhigh"}]
+    if engine == "chromium":  # a line of its own between the bar and the rows: Reviewer origin, while its receipt stands
+        ui["backend"]["review_pool"] = {"pool": [], "excluded": [], "last_executions": {}, "row_costs": {}, "config_error": "",
+                                        "migration": {"outcome": "factory", "source": "document", "snapshot": "state/1.json"}}
+    page, server, level = _agents(ui, POOL, viewport={"width": width, "height": height})
+    page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
+    name = f"agents-reviewers-{{}}-{width}x{height}-{theme}"
+    reviewers = [row["subagent_id"] for row in POOL if row.get("review_eligible")]
+    others = [row["subagent_id"] for row in POOL if not row.get("review_eligible")]
+    said = level.locator("[data-reviewers-said]")
+
+    def control(action):
+        return level.locator(f'[data-subagent-field="reviewers-{action}"]')
+
+    def head(agent_id):
+        return level.locator(f'[data-entry-id="{agent_id}"]')
+
+    def ids():
+        return level.locator("[data-entry-id]").evaluate_all("rows => rows.map((row) => row.dataset.entryId)")
+
+    def press(target):
+        target.tap() if width < 720 else target.click()
+
+    def measured(expression, *args):
+        page.evaluate(SETTLED)
+        return level.evaluate(expression, *args)
+
+    # At rest: the marked agents and how many of them are on, the one that is off named, no switch, a door at each row's end.
+    press(level.locator('[data-agents-filter="reviewers"]'))
+    assert ids() == reviewers and level.locator(".settings-head input").count() == 0
+    assert head("a10").locator(".agent-chip").all_inner_texts() == ["Off"]
+    assert level.locator(".agent-chip", has_text="Reviewer").count() == 0
+    assert said.inner_text().strip() == "13 of 14 enabled for review · 1 is Off, so reviews skip it"
+    _no_sideways_scroll(page, "agents")
+    setup_browser.capture(page, name.format("rest"))
+    press(head("a01").locator(".ui-row-actions > .ui-door-sign"))
+    settings_page(page, "agents/a01").wait_for(state="visible")
+    assert go_back(page) == "agents"
+    press(level.locator('[data-agents-filter="reviewers"]'))
+
+    # Edit, pressed where its line stands at the top: the bar is pinned there, over what comes next or close above it. The
+    # first thing there comes to its 8 px margin under it; one that stands clear of it already stays, and the list with it.
+    level.locator("[data-reviewers]").evaluate("node => node.scrollIntoView({ block: 'start' })")
+    before = measured("el => el.scrollTop")
+    press(control("edit"))
+    at = measured(CHOICE)
+    stood = at["first"] + at["scroll"] - before  # where it would stand, had the list not moved
+    assert at["first"] == pytest.approx(max(stood, at["bottom"] + 8), abs=1) and at["first"] <= at["bottom"] + 24, (before, at)
+    assert ids() == reviewers + others and said.inner_text().strip() == "14 chosen"
+    assert level.locator(".agents-choice-rest").inner_text().strip() == "Other agents"
+    _no_sideways_scroll(page, "agents")
+    setup_browser.capture(page, name.format("choice"))
+
+    # A press on a row's words, on its check or on its mark, and Space on the check, are one press of that check each:
+    # none opens the agent, and none moves the row.
+    check, place = head("a02").locator("input"), head("a02").bounding_box()
+    for count, part in enumerate((".agents-head-use", "input", ".settings-head-glyph", "")):
+        press(head("a02").locator(part)) if part else check.press("Space")
+        assert check.is_checked() is bool(count % 2), part
+        assert said.inner_text().strip() == ("14 chosen" if count % 2 else "13 chosen") and top_path(page) == "agents", part
+    assert head("a02").bounding_box() == place
+    press(head("a02").locator(".ui-row-title"))
+
+    # At the end of the list the bar stands on the line it must clear, and Save and Cancel take their presses.
+    level.evaluate("el => { el.scrollTop = el.scrollHeight; }")
+    press(head(others[-1]).locator(".ui-row-title"))
+    at = measured(CHOICE)
+    assert abs(at["top"] - at["line"]) <= 1 and control("cancel").evaluate(TAKES) and control("save").evaluate(TAKES), at
+    assert ids() == reviewers + others and said.inner_text().strip() == "14 chosen" and not check.is_checked()
+    _no_sideways_scroll(page, "agents")
+    setup_browser.capture(page, name.format("choice-end"))
+
+    def bar():
+        """The bar as it is drawn, inside its round corners."""
+        box = {side: round(value) for side, value in level.locator(".agents-choice").bounding_box().items()}
+        return page.screenshot(animations="disabled", clip={
+            "x": box["x"] + 20, "y": box["y"] + 2, "width": box["width"] - 40, "height": box["height"] - 4})
+
+    drawn = bar()
+    measured("el => { el.scrollTop -= 45; }")
+    unchanged = bar() == drawn
+    assert unchanged, "the words passing under the bar show through it"
+    if engine == "chromium":  # WebKit's Tab may pass over a check by the system's setting
+        for start, stop in ((others[8], f'[data-entry-id="{others[7]}"] input'), (reviewers[0], "[data-review-pool-history] > summary")):
+            level.evaluate(UNDER, stop)
+            head(start).locator("input").evaluate("node => node.focus({ preventScroll: true })")
+            page.keyboard.press("Shift+Tab")
+            focused, below = measured(CLEAR, stop)
+            assert focused and -1 <= below <= 24, (stop, focused, below)
+    before = measured("el => el.scrollTop")
+    control("save").evaluate("node => node.focus()")
+    assert measured("el => el.scrollTop") == before, "the bar is in view already: focus on it moves nothing"
+    assert server.posts == [], "nothing is written until Save"
+
+    # Another window meanwhile marks a04 and rewrites a06: Save writes its two marks alone, once, into that list.
+    server.agent("a04")["review_eligible"] = True
+    server.agent("a06")["recommended_use"] = "Rewritten in another window."
+    server.version += 1
+    expected = copy.deepcopy(server.roster)
+    for row in expected["items"]:
+        if row["subagent_id"] == "a02":
+            del row["review_eligible"]
+        elif row["subagent_id"] == others[-1]:
+            row["review_eligible"] = True
+    stored = [row["subagent_id"] for row in expected["items"] if row.get("review_eligible")]
+    press(control("save"))
+    expect(level.locator("[data-reviewers] [data-reviewers-result]")).to_have_text("Saved · applies to new tasks")
+    assert server.posts == [{"settings": {KEY: expected}, "if_unchanged": {KEY: "roster@1"}}]
+    assert not any(path == "/api/settings" for path, _body in ui["posts"]), "no roster write takes the generic save"
+    assert ids() == stored and said.inner_text().strip() == "14 of 15 enabled for review · 1 is Off, so reviews skip it"
+    page.evaluate(SETTLED)
+    assert control("edit").evaluate(TAKES), "the long list is gone: what it came to is in view, with the way back in"
+    _no_sideways_scroll(page, "agents")
+    setup_browser.capture(page, name.format("saved"))
+
+    # In the same visit the one taken out still stands on top. Edit, pressed by the keyboard with the list scrolled to its end:
+    # the first thing, in Chromium Reviewer origin, would stand far under the bar, and comes out from under it. Cancel writes
+    # nothing, and the keyboard goes on where it pressed.
+    if engine == "chromium":
+        level.locator("[data-review-pool-history]").wait_for()  # Reviewer origin is read again after the Save
+    control("edit").focus()
+    level.evaluate("el => { el.scrollTop = el.scrollHeight; }")
+    before = measured("el => el.scrollTop")
+    page.keyboard.press("Enter")
+    at = measured(CHOICE)
+    assert at["scroll"] < before and at["bottom"] <= at["first"] <= at["bottom"] + 24, (before, at)
+    assert page.evaluate("document.activeElement.dataset.subagentField") == "reviewers-cancel"
+    assert ids()[:len(stored) + 1] == sorted([*stored, "a02"]) and not check.is_checked()
+    check.press("Space")
+    control("cancel").press("Enter")
+    assert page.evaluate("document.activeElement.dataset.subagentField") == "reviewers-edit"
+    assert ids() == stored and len(server.posts) == 1
+    assert not ui["errors"].unexpected(), ui["errors"].report()
+
+
+# What a press and an answer leave where it is: the place in the list, its length, its rows and the bar's buttons.
+STANDS = """level => [level.scrollTop, level.scrollHeight, ...[...level.querySelectorAll('.settings-head, .agents-choice button')]
+    .map((node) => node.getBoundingClientRect().top)]"""
+# The bar, then each of its words that shows, from the top: left, top, right and bottom, with what its own box would cut off.
+SAYS = """level => {
+    const box = (node) => { const at = node.getBoundingClientRect();
+        return [at.left, at.top, at.left + Math.max(at.width, node.scrollWidth), at.top + Math.max(at.height, node.scrollHeight)]; };
+    const bar = level.querySelector('.agents-choice');
+    const words = [...bar.querySelectorAll('.agents-choice-title, [data-reviewers-said], .ui-status, .ui-result')]
+        .filter((node) => node.getClientRects().length && getComputedStyle(node).visibility === 'visible');
+    return [box(bar), ...words.map(box).sort((a, b) => a[1] - b[1])];
+}"""
+REFUSED = "Settings could not be written: the disk is full. Nothing was changed."
+LONGER = " ".join([REFUSED] * 3)  # taller than the air kept under the bar
+
+
+@pytest.mark.parametrize("engine,width,height", [("webkit", 390, 844), ("webkit", 320, 640), ("chromium", 320, 640)])
+def test_neither_a_press_nor_an_answer_moves_a_row_while_who_reviews_is_chosen(request, monkeypatch, engine, width, height):
+    """On a phone, with the bar over the first agent, at the top of the list and at its end: the one reviewer is taken out,
+    an agent that is Off is chosen alone, one that is on comes and goes, and the Save after every press is refused. The bar
+    warns exactly while nobody on is chosen, and says an answer whole, under that warning or in the count's place, until
+    the next press. At the top nothing can be scrolled out from under the bar: there the first agent, a name and a source
+    alone, stands clear of it whatever it says, and takes presses on its name and on its check. An answer taller than the
+    air under the bar moves the rows as it comes; the press that ends it, an ordinary answer after it and a list drawn anew
+    under it move none."""
+    from playwright.sync_api import expect
+
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    ui = request.getfixturevalue("subscription_ui")
+    # The reviewer, which says nothing of what it is for; an agent that is Off; and at the end one that is on.
+    rows = [{**LOOK[0], "recommended_use": ""}, LOOK[7], *LOOK[1:7], LOOK[8]]
+    page, server, level = _agents(ui, [{**row, "review_eligible": row is rows[0]} for row in rows],
+                                  viewport={"width": width, "height": height})
+    refusal = {"saved": False, "error": REFUSED}
+    page.route("**/api/owner/safety-model", lambda route: route.fulfill(status=400, json=refusal))
+    page.wait_for_load_state("networkidle")  # what the reads say of a row may still change its height
+    level.locator('[data-agents-filter="reviewers"]').tap()
+    level.locator('[data-subagent-field="reviewers-edit"]').tap()
+    count, warning, answer = (level.locator(f".agents-choice {part}")
+                              for part in ("[data-reviewers-said]", ".ui-status", "[data-reviewers-result]"))
+    name, check = ".ui-row-title", "input"
+    top, end = "el => { el.scrollTop = 0; }", "el => { el.scrollTop = el.scrollHeight; }"
+
+    def head(agent_id):
+        return level.locator(f'[data-entry-id="{agent_id}"]')
+
+    def measured(expression):
+        page.evaluate(SETTLED)
+        return level.evaluate(expression)
+
+    def refused(error):
+        refusal["error"] = error
+        level.locator('[data-subagent-field="reviewers-save"]').tap()
+        expect(answer).to_have_text(f"Not saved. {error}")
+
+    def stands_still(place, presses, error=REFUSED):
+        """Each press, and the count it leaves in the bar: none where the warning stands instead."""
+        stands = measured(STANDS)
+        for agent_id, part, chosen in presses:
+            head(agent_id).locator(part).tap()
+            for answered in (False, True):
+                if answered:
+                    refused(error)
+                at = (place, agent_id, part, chosen, answered)
+                assert measured(STANDS) == pytest.approx(stands, abs=1), at
+                assert [count.is_visible(), warning.is_visible(), answer.is_visible()] == [
+                    bool(chosen) and not answered, not chosen, answered], at
+                assert not chosen or count.text_content() == chosen, at
+                bar, *said = level.evaluate(SAYS)
+                assert all(upper[3] <= lower[1] + 1 for upper, lower in zip(said, said[1:])), (at, said)
+                assert all(bar[0] <= left and right <= bar[2] and bottom <= bar[3] for left, _top, right, bottom in said), (at, bar, said)
+                if place in ("top", "longer"):
+                    assert stands[0] == 0 and bar[3] <= head("a01").bounding_box()["y"], (at, bar, "the bar lies over the first agent")
+                    assert head("a01").locator(name).evaluate(TAKES) and head("a01").locator(check).evaluate(TAKES), at
+            assert answer.evaluate(TAKES), (at, "the rows pass under the answer too")
+            _no_sideways_scroll(page, "agents")
+            setup_browser.capture(page, f"agents-reviewers-refused-{place}-{'count' if chosen else 'alone'}-{width}x{height}-{engine}")
+
+    for place, scroll, presses in (
+            # The first head stands at the bar's edge, so an answer lies over it: the presses after it are on heads below.
+            ("first", "el => el.querySelector('.settings-head').scrollIntoView({ block: 'start' })",
+             (("a01", name, ""), ("a08", check, ""), ("a02", check, "2 chosen"), ("a02", name, ""))),
+            ("top", top, (("a01", name, "2 chosen"), ("a01", check, ""))),
+            ("end", end, (("a09", name, "2 chosen"), ("a09", check, "")))):
+        level.evaluate(scroll)
+        stands_still(place, presses)
+
+    # A taller answer: it comes in the count's place, then stands under the warning too.
+    level.evaluate(top)
+    head("a01").locator(check).tap()
+    length = measured("el => el.scrollHeight")
+    refused(LONGER)
+    assert measured("el => el.scrollHeight") > length + 16, "it needs more than the air holds"
+    stands_still("longer", (("a01", name, ""), ("a01", check, "2 chosen")), LONGER)
+    # An ordinary answer right after it, at the top of the list, where nothing but that room holds the rows.
+    stands = measured(STANDS)
+    refused(REFUSED)
+    assert measured(STANDS) == pytest.approx(stands, abs=1), "an ordinary answer keeps the room a taller one took"
+    # Another window's change of an agent's words draws the list anew under it, here at the list's end.
+    level.evaluate(end)
+    stands, agent = measured(STANDS), server.agent("a05")
+    agent["recommended_use"] = agent["recommended_use"].replace("maths", "Maths")
+    server.version += 1
+    refused(LONGER)
+    expect(head("a05").locator(".agents-head-use")).to_contain_text("Maths")
+    assert measured(STANDS) == pytest.approx(stands, abs=1), "a list drawn anew keeps the room a taller answer took"
     assert not ui["errors"].unexpected(), ui["errors"].report()
 
 

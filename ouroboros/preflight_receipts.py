@@ -13,9 +13,14 @@ containment reap). That runner reads it at its existing reuse
 seam after the baseline and assembly checks; adoption reads it for exactly its
 commit (``preflight_qualification.receipt_for_commit``).
 
+A run whose red tests are none of the change's (``preflight_whose``) is a complete
+run too. It never reads as "passed": its result is ``NO_NEW_RED`` and it names those
+tests and the commits they were asked on, for which alone it holds.
+
 A run of the full battery writes schema 1. A SELECTED run (owner choice A,
 21.10.2026: local adoption may rest on exact selected qualification) is durable
-only as an exact commit, the one subject adoption can name, as schema 2 with its
+only as an exact commit, the one subject adoption can name, or as an official update's
+resolution, which a restart may interrupt before its commit; as schema 2 with its
 selection scope (base, policy, changed paths, authored widening) in the identity:
 every full-only reader, of any version, accepts schema 1 alone and skips it.
 
@@ -29,7 +34,7 @@ only cannot accept or mint a receipt.
 
 Unsigned: the file is ordinary local writable state and a permitted writer can
 forge it; nothing here authenticates a writer or a malicious local edit. A
-receipt records one historical green execution, never "the latest attempt
+receipt records one historical accepted execution, never "the latest attempt
 passed", and a later red run deletes nothing.
 """
 
@@ -50,6 +55,8 @@ log = logging.getLogger(__name__)
 
 RECEIPT_SCHEMA = 1
 SELECTED_SCHEMA = 2  # a selected-tier record: never a full one, whatever reads it
+NO_NEW_RED = "no_new_red"  # an accepted run with red tests, none of them this change's; never worded as "passed"
+ACCEPTED = ("passed", NO_NEW_RED)
 RECEIPTS_DIR = "preflight_receipts"  # <canonical data root>/state/preflight_receipts/<key>.json
 
 # The executing implementation a server, worker or standalone review entry runs its
@@ -59,11 +66,6 @@ _SOURCE_FILES = ("server.py", "launcher.py")
 
 _baseline_lock = threading.Lock()
 _baseline: Optional[str] = None  # None: never captured; "": unavailable for this memory image
-_precommit_reader = None  # Bound with the executing generation, never imported by a gate attempt.
-
-
-def precommit_reader():
-    return _precommit_reader
 
 
 def canonical_data_root(ctx: Any) -> Optional[pathlib.Path]:
@@ -121,7 +123,7 @@ def capture_executing_source_baseline() -> str:
     because its PID changed. An unreadable inventory leaves this image permanently without
     a baseline — a later disk read is not the loaded generation.
     """
-    global _baseline, _precommit_reader
+    global _baseline
     if _baseline is None:
         with _baseline_lock:
             if _baseline is None:
@@ -131,12 +133,6 @@ def capture_executing_source_baseline() -> str:
                     log.warning("Executing-source baseline unavailable; durable test receipts are off",
                                 exc_info=True)
                     _baseline = ""
-                try:
-                    from ouroboros import preflight_reading
-
-                    _precommit_reader = preflight_reading
-                except Exception:  # Optional diagnostics cannot stop this generation from booting.
-                    log.warning("The executing generation's pre-commit diagnostic reader is unavailable", exc_info=True)
     return _baseline
 
 
@@ -252,7 +248,8 @@ def _record_problem(document: Any, identity: dict, node_tests) -> str:
     tests (``node_tests``, web-relative), a non-empty parallel lane on two observed workers
     (or the one the budget admitted), the serial lane — and the record must keep its run's
     provenance. A selected record also keeps its whole selection scope, and only a selected
-    one does; it names the web tests it ran, since its Node lane may be a floor of them.
+    one does; it names the web tests it ran, since its Node lane may be a floor of them. A
+    ``NO_NEW_RED`` record names the red tests it accepted, and only such a record does.
     """
     if not isinstance(document, dict):
         return "not a JSON object"
@@ -260,23 +257,27 @@ def _record_problem(document: Any, identity: dict, node_tests) -> str:
     if schema not in (RECEIPT_SCHEMA, SELECTED_SCHEMA) or (schema == SELECTED_SCHEMA) != (
             identity.get("tier") == "selected"):
         return "schema does not match"
-    for key, expected in (("schema", schema), ("identity", identity), ("result", "passed"),
-                          ("authenticity", "unsigned")):
+    result, kept = document.get("result"), document.get("not_this_change")
+    for key, expected in (("schema", schema), ("identity", identity), ("authenticity", "unsigned"),
+                          ("result", NO_NEW_RED if kept else "passed")):
         if document.get(key) != expected:
             return f"{key} does not match"
+    if kept and not (isinstance(kept, dict) and isinstance(kept.get("starts"), list) and bool(kept["starts"]) >= bool(kept.get("before"))
+                     and any(isinstance(kept.get(key), list) and kept[key] for key in ("before", "flaky"))):
+        return "the accepted red tests are not named"
     scope = identity.get("scope")
     if schema == SELECTED_SCHEMA and not (isinstance(scope, dict) and set(scope) == set(_SCOPE_TYPES) and all(
             type(scope[key]) is kind for key, kind in _SCOPE_TYPES.items()) and not scope["full_tests"]):
         return "the selection scope is incomplete"
     lanes, seconds = document.get("lanes"), document.get("pass_seconds")
-    if not isinstance(lanes, dict) or lanes.get("node") != ("passed" if node_tests else "absent"):
+    if not isinstance(lanes, dict) or lanes.get("node") != (result if node_tests else "absent"):
         return "the node lane does not match the recipe this candidate requires"
     if schema == SELECTED_SCHEMA and node_tests and lanes.get("node_tests") != _node_facts(node_tests):
         return "the node lane did not run the web tests this selection requires"
     # The live proof's rule: two observed workers, or the one the memory budget admitted.
     workers, admitted = lanes.get("parallel_workers"), lanes.get("admitted_workers", 2)
     if (type(workers) is not int or type(admitted) is not int or admitted < 1
-            or workers < min(2, admitted) or lanes.get("serial") not in ("passed", "empty")):
+            or workers < min(2, admitted) or lanes.get("serial") not in (result, "empty")):
         return "the parallel/serial lane evidence is incomplete"
     if (not isinstance(seconds, dict) or set(seconds) != {"parallel", "serial"}
             or any(type(value) not in (int, float) or value < 0 for value in seconds.values())):
@@ -293,8 +294,8 @@ class GateReceipt:
     ``status`` discloses what happened (``declined``, ``absent``, ``unreadable``,
     ``invalid``, ``reused``, ``published``, ``unwritten``); it is diagnostics, and no
     status ever turns a red or skipped gate green. ``origin`` is the reused record's own
-    provenance (when, by which task, in which phase that run happened) and
-    ``empty_lanes`` the lanes that run observed collecting no test.
+    provenance (when, by which task, in which phase that run happened), ``empty_lanes``
+    the lanes that run observed collecting no test and ``kept`` the red tests it accepted.
     """
 
     def __init__(self, path: Optional[pathlib.Path], identity: dict, reason: str = "", node_tests=()) -> None:
@@ -303,7 +304,7 @@ class GateReceipt:
         self.origin: dict = {}
         self.counts: dict = {}  # a selected record's selection size, disclosure only
         self.empty_lanes: Optional[list] = None
-        self.evidence = None
+        self.evidence, self.kept = None, None
 
     @classmethod
     def prepare(cls, ctx: Any, subject: Any, passes, probe_module: str, agent_python: str,
@@ -317,8 +318,9 @@ class GateReceipt:
         if [spec.label for spec in passes] != ["parallel", "serial"] or probe_module not in passes[0].args:
             return cls(None, {}, "not the complete default recipe")
         selected = subject.tier != "full"
-        if selected and (subject.selection is None or not subject.tree == subject.index_tree == pr._run_git(
-                worktree, ["rev-parse", "--verify", f"{subject.head}^{{tree}}"]).stdout.strip()):
+        if selected and (subject.selection is None or not subject.selection.official and not (
+                subject.tree == subject.index_tree == pr._run_git(
+                    worktree, ["rev-parse", "--verify", f"{subject.head}^{{tree}}"]).stdout.strip())):
             return cls(None, {}, "a selected run is durable only as an exact commit")
         root = canonical_data_root(ctx)
         if root is None:
@@ -345,8 +347,11 @@ class GateReceipt:
     def key(self) -> str:
         return self.path.stem if self.path is not None else ""
 
-    def covered(self) -> bool:
-        """Whether a coherent receipt of exactly this identity exists; any doubt reads as absent."""
+    def covered(self, starts=()) -> bool:
+        """Whether a coherent receipt of exactly this identity exists for a change from ``starts``; any doubt reads as
+        absent."""
+        from ouroboros.preflight_whose import still_holds
+
         if self.path is None:
             return False
         try:
@@ -358,26 +363,30 @@ class GateReceipt:
             self.status, self.reason = "unreadable", type(exc).__name__
             log.warning("Preflight receipt %s is unreadable; running the gate", self.path, exc_info=True)
             return False
-        problem = _record_problem(document, self.identity, self.node_tests)
+        problem = _record_problem(document, self.identity, self.node_tests) or (
+            "" if still_holds(document.get("not_this_change"), starts) else "its red tests were red before another commit")
         if problem:
             self.status, self.reason = "invalid", problem
             log.warning("Preflight receipt %s is not usable (%s); running the gate", self.path, problem)
             return False
         self.status, self.origin = "reused", {key: document[key] for key in _PROVENANCE}
-        self.evidence = document.get("evidence")
+        self.evidence, self.kept = document.get("evidence"), document.get("not_this_change")
         # Only a non-empty parallel lane is ever published; the serial lane may have been empty.
         self.empty_lanes = ["serial"] if document["lanes"]["serial"] == "empty" else []
         return True
 
     def publish(self, ctx: Any, temp_root: pathlib.Path, worktree: pathlib.Path, agent_python: str,
-                empty_passes: list, phase: str, timings: list, node_tests) -> None:
-        """Write the receipt after a complete green run whose identity held throughout.
+                empty_passes: list, phase: str, timings: list, node_tests, parts: list, kept=None) -> None:
+        """Write the receipt after a complete accepted run whose identity held throughout.
 
-        Called only once every lane is green and containment proven, its Node lane's
+        Called only once every lane is green or its reds are ``kept`` as none of the change's
+        (``preflight_whose.excused``), containment proven and its Node lane's
         proved files (``node_tests``) matched to the identity's. A source or
         installation that moved during the run, an empty parallel lane or fewer
         observed workers than the gate requires (two, or the one admitted) decline; a
-        write failure is logged. Neither changes the verdict the runner returns.
+        write failure is logged. Neither changes the verdict the runner returns. ``parts``
+        are the workers observed in each part of the xdist pass (None: it ran no test): the
+        record keeps the fewest and, of a divided pass, how many parts it went in.
         """
         from ouroboros import preflight_runner as pr
         from ouroboros.utils import atomic_write_json, utc_now_iso
@@ -385,7 +394,8 @@ class GateReceipt:
         if self.path is None:
             return
         try:
-            workers, admitted = len(pr.observed_worker_ids(temp_root)), pr.allocated_worker_count(temp_root)
+            workers = min((count for count in parts if count is not None), default=0)
+            admitted = pr.allocated_worker_count(temp_root)
             reason = ("the parallel pass collected no tests" if "parallel" in empty_passes else
                       f"{workers} observed xdist worker(s)" if workers < min(pr.MIN_PREFLIGHT_WORKERS, admitted) else "")
             if not reason:
@@ -400,13 +410,14 @@ class GateReceipt:
                 return
             self.evidence = getattr(ctx, "_preflight_test_evidence", None)
             # A full record keeps its historical lanes: its Node lane is every web test by construction.
-            selected = self.identity["schema"] == SELECTED_SCHEMA
+            selected, result = self.identity["schema"] == SELECTED_SCHEMA, NO_NEW_RED if kept else "passed"
             ran = {"node_tests": _node_facts(node_tests)} if selected and node_tests else {}
             atomic_write_json(self.path, {
-                "schema": self.identity["schema"], "identity": self.identity, "result": "passed",
-                "authenticity": "unsigned",
-                "lanes": {"node": "passed" if node_tests else "absent", **ran, "parallel_workers": workers,
-                          "admitted_workers": admitted, "serial": "empty" if "serial" in empty_passes else "passed"},
+                "schema": self.identity["schema"], "identity": self.identity, "result": result,
+                **({"not_this_change": kept} if kept else {}), "authenticity": "unsigned",
+                "lanes": {"node": result if node_tests else "absent", **ran, "parallel_workers": workers,
+                          "admitted_workers": admitted, "serial": "empty" if "serial" in empty_passes else result,
+                          **({"parallel_parts": len(parts)} if len(parts) > 1 else {})},
                 "pass_seconds": dict(timings), "phase": phase,
                 "task_id": str(getattr(ctx, "task_id", "") or ""), "created_at": utc_now_iso(),
                 "evidence": getattr(ctx, "_preflight_test_evidence", None),
@@ -432,7 +443,8 @@ class GateReceipt:
 # nobody supplied one for (a standalone ``review_change``, a legacy pending wave)
 # stays ``unobserved``. It enters no retry, reuse or contract identity.
 #
-# ``status`` is the proof claim alone (the ledger's ``tests`` is its projection);
+# ``status`` is the proof claim alone (the ledger's ``tests`` is its projection): ``passed``,
+# or ``no_new_red`` with the red tests in ``not_this_change``, or ``not_run``;
 # ``observed`` (present only when non-empty) keeps what a ``not_run`` would otherwise
 # erase: the latest run of this process that minted no green proof, a green run of
 # other bytes or another workload, a review-preparation finding the wave continued
@@ -450,7 +462,6 @@ _LISTED_FAILED = 10
 _PRIVATE = {"<test evidence>": "the run's evidence folder", "<test scratch>": "the run's disposable test root",
             "<repository>": "the author's checkout", "<data root>": "the installation's data root",
             "<home>": "the user's home directory"}
-_READING_CLASSES = ("leak", "worker_lost", "collection_error", "failed", "in_flight", "not_run")
 _FAILURES = {"failed": ("failed_tests", "failed_listed"), "worker_lost": ("worker_lost_tests", "worker_lost_listed"),
              "unclassified": ("unclassified_failed", "unclassified_listed")}
 
@@ -470,11 +481,50 @@ def _against_subject(tested: dict, subject: Optional[tuple]) -> dict:
     return {**tested, "worktree_vs_subject": relation}
 
 
+def accepted_reds(ctx: Any) -> dict:
+    """The red tests the live proof's run accepted as none of its change's (``preflight_whose.excused``), or ``{}``."""
+    from ouroboros.commit_admission import PreflightTestProof, preflight_proof_disclosure
+
+    proof = getattr(ctx, "_preflight_test_proof", None)
+    return dict(preflight_proof_disclosure(ctx, proof).get("not_this_change") or {}) if isinstance(proof, PreflightTestProof) else {}
+
+
+def reds_note(ctx: Any, commit: str) -> str:
+    """What the author is told beside ``commit`` when the run that accepted it was not all green, and how much of the suite
+    an official update's resolution ran; ``""`` when neither, or when the proof the task still holds is of another commit
+    (``skip_tests``)."""
+    from ouroboros.preflight_whose import summary
+    from ouroboros.test_selection import BOOT_WITNESS, NOT_CHOSEN
+
+    proof = getattr(ctx, "_preflight_test_proof", None)
+    if not commit or getattr(proof, "head", None) != commit:
+        return ""
+    said, selection = summary(accepted_reds(ctx)), getattr(proof, "selection", None)
+    lines = [f"no red test is known to be this change's ({said})."] if said else []
+    if getattr(selection, "official", False) and selection.tier != "full":
+        lines.append(f"{len(selection.files):,} of {selection.available:,} test modules were chosen by what this installation "
+                     f"has apart from the official version; {NOT_CHOSEN}.")
+    if getattr(selection, "unstarted", False):
+        lines.append(f"NO proof that its server starts: this tree lacks {BOOT_WITNESS}.")
+    return "\n\nTests: " + " ".join(lines) if lines else ""
+
+
+def _shown_reds(kept: dict) -> dict:
+    """``accepted_reds`` as a seat and a ledger record read them: names and texts without private paths or
+    credentials, ``_LISTED_FAILED`` of a kind and how many there are."""
+    from ouroboros.preflight_whose import label
+
+    lists = {key: kept[key] for key in ("before", "flaky", "reads_otherwise") if kept.get(key)}
+    return {"starts": list(kept["starts"]), "counts": {key: len(rows) for key, rows in lists.items()},
+            **{key: [label(row) if isinstance(row, str) else {name: label(text) for name, text in row.items()}
+                     for row in rows[:_LISTED_FAILED]] for key, rows in lists.items()}}
+
+
 def passed_test_fact(ctx: Any, subject: Optional[tuple]) -> dict:
     """The caller already matched the proof to this checkout; do not borrow a frozen wave's older proof."""
-    proof = getattr(ctx, "_preflight_test_proof", None)
-    tested = getattr(proof, "tested_checkout", None)
-    return {"policy": "run", "result": "passed", "proof": "candidate_bound",
+    tested, kept = getattr(getattr(ctx, "_preflight_test_proof", None), "tested_checkout", None), accepted_reds(ctx)
+    return {"policy": "run", "result": NO_NEW_RED if kept else "passed", "proof": "candidate_bound",
+            **({"not_this_change": _shown_reds(kept)} if kept else {}),
             **({"tested": _against_subject(tested, subject)} if tested else {})}
 
 
@@ -482,7 +532,8 @@ def execution_exhibit(ctx: Any, *, otherwise: str = "", staged: Optional[dict] =
                       subject: Optional[tuple] = None, skipped: bool = False) -> dict:
     """What the runner established for the candidate ``ctx.repo_dir`` holds NOW.
 
-    ``passed`` only while the runner's process-held proof still covers the live
+    ``passed`` (``no_new_red`` when that run accepted red tests as none of the change's)
+    only while the runner's process-held proof still covers the live
     candidate (the ``commit_gate._review_tests_facts`` rule), naming the tested
     HEAD/tree/index, the lanes and whether this process executed them, reused an
     identical earlier run of this process or reused an earlier run's unsigned
@@ -520,7 +571,7 @@ def execution_exhibit(ctx: Any, *, otherwise: str = "", staged: Optional[dict] =
     except Exception:
         bound = False
     if not bound:
-        return {"status": "not_run", "reason": "the green run's proof does not cover this candidate",
+        return {"status": "not_run", "reason": "the accepted run's proof does not cover this candidate",
                 "observed": [_green_run(ctx, proof, subject), *_host_runs(ctx, staged)]}
     event = preflight_proof_disclosure(ctx, proof)
     receipt = dict(event.get("receipt") or {})
@@ -533,7 +584,9 @@ def execution_exhibit(ctx: Any, *, otherwise: str = "", staged: Optional[dict] =
     empty = [lane for lane in recipe if lane in empty] if isinstance(empty, list) else None
     # The scope is the proof's own (its selection; the web test files its workload names), whatever the disclosure says.
     scope = {**scope_record(proof), **{key: event[key] for key in ("inventory",) if key in event}}
-    return {"status": "passed", "authenticity": "unsigned", "evidence": evidence, "tier": proof.tier,
+    kept = accepted_reds(ctx)
+    return {"status": NO_NEW_RED if kept else "passed", "authenticity": "unsigned", "evidence": evidence, "tier": proof.tier,
+            **({"not_this_change": _shown_reds(kept)} if kept else {}),
             **{key: scope[key] for key in ("base", "policy", "rule", "files", "reasons", "extra_tests",
                                            "full_tests", "test_reason", "expected_files", "omitted_files", "inventory") if key in scope},
             "node_lane": {"web_test_files": len(node[1]), "scope": "every" if getattr(proof.selection, "node_tests", None)
@@ -586,9 +639,10 @@ def _green_run(ctx: Any, proof: Any, subject: Optional[tuple]) -> dict:
     """A green run whose proof does not cover the live candidate: what it did cover."""
     from ouroboros.commit_admission import preflight_proof_disclosure, workload_fingerprint
 
-    event = preflight_proof_disclosure(ctx, proof)
+    event, kept = preflight_proof_disclosure(ctx, proof), accepted_reds(ctx)
     tested = _against_subject(proof.tested_checkout, subject)
-    return {"source": "hermetic_tests", "outcome": "passed", "repository": str(pathlib.Path(ctx.repo_dir).resolve()),
+    return {"source": "hermetic_tests", "outcome": NO_NEW_RED if kept else "passed",
+            **({"not_this_change": _shown_reds(kept)} if kept else {}), "repository": str(pathlib.Path(ctx.repo_dir).resolve()),
             "tier": proof.tier, **{key: event[key] for key in ("rule", "base", "policy") if event.get(key)},
             "tested": tested, "workload_fingerprint": workload_fingerprint(proof.workload),
             **({"evidence": event["evidence"]} if event.get("evidence") else {}), **_live_relation(ctx, tested, proof)}
@@ -635,47 +689,18 @@ def _masker(roots: list) -> tuple[Callable[[str], str], set]:
     return (lambda text: pattern.sub(place, text)), used
 
 
-def _pass_reading(terminal: Optional[dict], clean: Callable[[Any], str]) -> Optional[dict]:
-    """A pre-commit run's account of its blocked pass (``result.json`` ``reading``): the
-    gate's cause beside the reading's coverage and the gap that limits it, and the counts it
-    keeps (``None``: unknown, never zero). A pre-commit record without one says
-    ``not_recorded``; any other record carries none."""
-    from ouroboros.preflight_runner import PRE_COMMIT_PHASE
-
-    if terminal is None or terminal.get("phase") == "post_commit":
-        return None
-    reading = terminal.get("reading")
-    if not isinstance(reading, dict):
-        return {"coverage": "not_recorded"} if terminal.get("phase") == PRE_COMMIT_PHASE else None
-    counts = reading.get("counts") if isinstance(reading.get("counts"), dict) else {}
-    text = {name: clean(value) if isinstance(value := reading.get(name), str) else None
-            for name in ("pass", "cause", "coverage", "gap")}
-    return {**text, "coverage": text["coverage"] or "unknown",
-            "counts": {name: counts[name] for name in _READING_CLASSES
-                       if name in counts and (counts[name] is None or type(counts[name]) is int)}}
-
-
-def _failures(row: dict, reading: Any, clean: Callable[[Any], str]) -> dict:
-    """Prefer the blocked pass's usable reading, else the selection inventory's raw phases.
-
-    The reading's unknown counts stay unknown. Legacy inventory ids have no phase evidence.
-    """
+def _failures(row: dict, terminal: Optional[dict], clean: Callable[[Any], str]) -> dict:
+    """The red tests a stopped run leaves unexplained, by its selection inventory's raw phases (legacy ids have none).
+    A run that settled whose they are says so in its diagnosis, with why each stops it or does not."""
     from ouroboros.preflight_inventory import failed_reports
 
-    if isinstance(reading, dict) and reading.get("coverage") in ("final", "partial"):
-        counts = reading.get("counts") if isinstance(reading.get("counts"), dict) else {}
-        source, totals = "pass_reading", {kind: counts.get(kind) for kind in ("failed", "worker_lost")}
-        classes = {kind: [case["nodeid"] for case in reading.get(kind) or ()
-                          if isinstance(case, dict) and isinstance(case.get("nodeid"), str)] for kind in totals}
-    else:
-        source, classes = "inventory", failed_reports(row.get("inventory"))
-        totals = {kind: len(ids) for kind, ids in classes.items()}
-    found = {}
+    if (terminal or {}).get("whose"):
+        return {}
+    classes, found = failed_reports(row.get("inventory")), {}
     for kind, (key, listed) in _FAILURES.items():
         if ids := classes.get(kind):
-            found.update({key: [clean(node) for node in ids[:_LISTED_FAILED]],
-                          listed: totals[kind] if type(totals.get(kind)) is int else None})
-    return {"failures_from": source, **found} if found else {}
+            found.update({key: [clean(node) for node in ids[:_LISTED_FAILED]], listed: len(ids)})
+    return {"failures_from": "inventory", **found} if found else {}
 
 
 def _latest_run(ctx: Any, subject: Optional[tuple] = None) -> Optional[dict]:
@@ -735,9 +760,7 @@ def _latest_run(ctx: Any, subject: Optional[tuple] = None) -> Optional[dict]:
     def clean(text: Any) -> str:
         return _redacted(mask(str(text if text is not None else "")))
 
-    run.update(_failures(row, terminal.get("reading") if terminal is not None and not post_commit else None, clean))
-    if (account := _pass_reading(terminal, clean)) is not None:
-        run["pass_reading"] = account
+    run.update(_failures(row, terminal, clean))
     if terminal is not None and str(terminal.get("verdict") or ""):
         run["diagnosis"] = clean(terminal["verdict"])
     if not post_commit:
@@ -898,12 +921,13 @@ def bind_execution_exhibit(exhibit: Any, frozen: Any, *, public: bool = False) -
     observed = [dict(entry) for entry in exhibit.get("observed") or [] if isinstance(entry, dict)
                 and entry.get("source") not in ("host_test_run", "host_test_runs")]
     bound = {key: value for key, value in exhibit.items() if key != "observed"}
-    if exhibit.get("status") == "passed" and (tested.get("head"), tested.get("tree")) != subject:
+    if exhibit.get("status") in ACCEPTED and (tested.get("head"), tested.get("tree")) != subject:
         bound = {"status": "not_run", "reason": "the supplied test execution names another subject",
                  **{key: exhibit[key] for key in ("author_request",) if key in exhibit}}
-        observed.insert(0, {"source": "hermetic_tests", "outcome": "passed", "tier": exhibit.get("tier", "full"),
+        observed.insert(0, {"source": "hermetic_tests", "outcome": exhibit["status"], "tier": exhibit.get("tier", "full"),
+                            **{key: exhibit[key] for key in ("not_this_change",) if key in exhibit},
                             "tested": dict(tested), "lanes": list(exhibit.get("lanes") or [])})
-    if bound.get("status") == "passed" and tested:
+    if bound.get("status") in ACCEPTED and tested:
         bound["tested"] = _against_subject(tested, subject)
     root = str(getattr(getattr(frozen, "spec", None), "root", "") or "")
     kept = []
@@ -917,7 +941,7 @@ def bind_execution_exhibit(exhibit: Any, frozen: Any, *, public: bool = False) -
             entry.update(relation="other_bytes" if differs else "same_bytes", compared_with="the review subject",
                          differs=differs + [key for key in entry.get("differs") or [] if key in ("workload", "selection")])
         kept.append(entry)
-    if public and not kept and bound.get("status") != "passed":
+    if public and not kept and bound.get("status") not in ACCEPTED:
         return dict(UNOBSERVED)
     return {**bound, **({"observed": kept} if kept else {})}
 
@@ -930,6 +954,7 @@ _OUTCOMES = {
                       "was created, so neither a start nor its absence is claimed"),
     "no_terminal": "NO TERMINAL RECORD: its result could not be read, so no outcome is claimed",
     "passed": "PASSED",
+    NO_NEW_RED: "NO RED TEST OF ITS CHANGE: every red one is accounted for below",
 }
 
 
@@ -1035,9 +1060,9 @@ def _observation_lines(entry: dict) -> list:
     scope = str(entry.get("tier") or "unknown tier") + (
         f", {entry['selected_modules']} selected modules" if entry.get("selected_modules") is not None else "")
     line = f"- Hermetic tests ({scope}): {_OUTCOMES.get(str(entry.get('outcome')), str(entry.get('outcome')))}; {where}."
-    if entry.get("outcome") == "passed":
+    if entry.get("outcome") in ACCEPTED:
         line += " Not proof here: the status above is the only proof claim."
-    lines = [line, *_reading_lines(entry.get("pass_reading")), *_failure_lines(entry)]
+    lines = [line, *_reds_lines(entry.get("not_this_change"), "  "), *_failure_lines(entry)]
     if tested:
         lines.insert(1, "  " + _tested_checkout_line(tested))
     masked = [marker for marker in entry.get("masked_locations") or () if marker in _PRIVATE]
@@ -1055,39 +1080,10 @@ def _observation_lines(entry: dict) -> list:
     return lines
 
 
-def _reading_lines(reading: Any) -> list:
-    """The blocked pass as its reading recorded it: the gate's cause, then the reading's
-    coverage and gap beside it; a count the reading does not know is named unknown."""
-    if not isinstance(reading, dict):
-        return []
-    coverage = str(reading.get("coverage") or "unknown")
-    if coverage == "not_recorded":
-        return ["  No structured reading of the blocked pass was recorded with this run: none of its counts is known."]
-    counts = reading.get("counts") if isinstance(reading.get("counts"), dict) else {}
-
-    def quoted(value: Any) -> str:  # the record's own words stay JSON-quoted data
-        return json.dumps(value) if isinstance(value, str) and value else "unknown"
-
-    def count(name: str) -> str:
-        value = counts.get(name)
-        bound = "at least " if coverage == "partial" and name not in ("leak", "not_run") else ""
-        return f"{bound}{value}" if type(value) is int else "unknown"
-
-    known = coverage.upper() if coverage in ("final", "partial", "unavailable") else quoted(coverage)
-    gap = f", gap {quoted(reading['gap'])}" if reading.get("gap") else ""
-    return [f"  Blocked pass {quoted(reading.get('pass'))}, the gate's cause {quoted(reading.get('cause'))}; "
-            f"structured reading {known}{gap}; counts: "
-            + ", ".join(f"{name.replace('_', ' ')} {count(name)}" for name in _READING_CLASSES) + "."]
-
-
 def _failure_lines(entry: dict) -> list:
     """Failed reports by what they are; an exhibit frozen before reports kept their phase
     lists the inventory's ids as ``failed_tests`` with no ``failures_from``: unclassified."""
     source = entry.get("failures_from")
-    reading = entry.get("pass_reading") if isinstance(entry.get("pass_reading"), dict) else {}
-    bound = "at least " if source == "pass_reading" and reading.get("coverage") == "partial" else ""
-    whose = {"pass_reading": "the blocked pass's reading counted",
-             "inventory": "the selection inventory listed"}.get(str(source), "the record listed")
     kinds = (("failed_tests", "failed_listed", "Failed tests", ""),
              ("worker_lost_tests", "worker_lost_listed", "Tests a worker was running when it died",
               " These reports do not themselves establish a test failure."),
@@ -1099,8 +1095,24 @@ def _failure_lines(entry: dict) -> list:
     for key, listed, title, note in kinds:
         if ids := entry.get(key):
             total = entry.get(listed)
-            count = f"of {bound}{total} {whose}" if type(total) is int else "shown; total unknown"
+            count = (f"of {total} the {'selection inventory' if source == 'inventory' else 'record'} listed"
+                     if type(total) is int else "shown; total unknown")
             lines.append(f"  {title} ({len(ids)} {count}): {json.dumps(ids)}.{note}")
+    return lines
+
+
+def _reds_lines(kept: Any, indent: str = "") -> list:
+    """The accepted red tests of a run (``_shown_reds``): why none stopped it, and where the change altered one's text."""
+    if not isinstance(kept, dict):
+        return []
+    counts, starts = kept.get("counts") or {}, ", ".join(str(sha)[:12] for sha in kept.get("starts") or ())
+    lines = [f"{indent}- {title} ({len(kept[key])} of {counts.get(key, 'an unknown number')}): {json.dumps(kept[key])}."
+             for key, title in (("before", f"Red the same way without this change, on {starts}"),
+                                ("flaky", "Seen once with this change, and not again when asked alone")) if kept.get(key)]
+    if rows := kept.get("reads_otherwise"):
+        lines.append(f"{indent}- The change altered what {counts.get('reads_otherwise', len(rows))} of the first say while "
+                     "the failing statements stayed the same. Judge whether it added a failure of its own:")
+        lines += [f"{indent}    | {json.dumps(row)}" for row in rows]
     return lines
 
 
@@ -1139,8 +1151,8 @@ def commit_test_run(ctx: Any) -> dict:
     gate = getattr(ctx, "_tests_gate_outcome", None)
     if gate not in ("executed", "failed", "interrupted"):
         return {}
-    outcome = "passed" if gate == "executed" else gate
     exhibit = getattr(ctx, "_preflight_execution", None) or {}
+    outcome = gate if gate != "executed" else NO_NEW_RED if accepted_reds(ctx) else "passed"
     if gate == "executed" and exhibit.get("evidence") == "executed":
         return {"outcome": outcome, **_checkout_comparison(exhibit)}
     evidence = getattr(ctx, "_preflight_test_evidence", None)
@@ -1172,8 +1184,9 @@ def exhibit_summary(exhibit: Any, *, this_call: str = "") -> dict:
     the runs observed (a gap or a preparation finding is no run), each with its source,
     checkout comparison, outcome and exit, the counted ones as their counts; a count a record does not hold as a number, or
     observations that are not a list, make ``observed_runs`` ``"unknown"``; ``gaps``, only when there is one, are
-    the tasks' evidence the seats were told could not be listed. A passed gate's ``tier`` and ``node_lane`` (its
-    scope and web test file count) are the frozen ones, ``"unrecorded"`` where an exhibit frozen before them kept
+    the tasks' evidence the seats were told could not be listed. An accepted gate's ``tier``, ``node_lane`` (its
+    scope and web test file count) and ``not_this_change`` (the red tests it accepted) are the frozen ones,
+    ``"unrecorded"`` where an exhibit frozen before the first two kept
     none (never ``none`` or every file). ``tests_this_call`` (``observe_commit_tests``'s
     values, or ``"not run in this call"`` for a collected wave) says what this call's tests did, which on a
     replayed or collected wave is not what produced the exhibit."""
@@ -1188,8 +1201,8 @@ def exhibit_summary(exhibit: Any, *, this_call: str = "") -> dict:
     lane = ({"scope": node["scope"], "web_test_files": node["web_test_files"]}
             if node.get("scope") in ("floor", "every", "none") and type(node.get("web_test_files")) is int
             else "unrecorded")
-    passed = exhibit.get("status") == "passed"
-    covered = {"tier": str(exhibit.get("tier") or "unrecorded"), "node_lane": lane} if passed else {}
+    covered = {"tier": str(exhibit.get("tier") or "unrecorded"), "node_lane": lane,
+               **{key: exhibit[key] for key in ("not_this_change",) if key in exhibit}} if exhibit.get("status") in ACCEPTED else {}
     summary = {"status": exhibit.get("status") or "unobserved", "author_request": _author_test_choices(exhibit),
                **covered, **({"gaps": gaps} if gaps else {}),
                "observed_runs": sum(counts) if isinstance(observed, list) and all(
@@ -1241,7 +1254,7 @@ def observe_commit_tests(ctx: Any, before: tuple, skip_tests: bool, forced: bool
     if getattr(ctx, "_preflight_tests_passed", None) is not True:
         return None, "not run: the suite is disabled or no lane applies"
     if event.get("type") == "preflight_test_proof" and event.get("action") == "reused":
-        source = "an unsigned durable receipt" if (event.get("receipt") or {}).get("status") == "reused" else "a passing run of this process"
+        source = "an unsigned durable receipt" if (event.get("receipt") or {}).get("status") == "reused" else "an earlier run of this process"
         return None, f"not run: {source} already covers the candidate"
     executed = event.get("type") == "preflight_test_proof" and event.get("action") == "created"
     return "executed" if executed else "completed", (
@@ -1270,7 +1283,7 @@ def execution_section(exhibit: Any, *, compact: bool = False) -> str:
     status = exhibit.get("status")
     observed = [entry for entry in exhibit.get("observed") or [] if isinstance(entry, dict)]
     request = _request_lines(exhibit.get("author_request"), compact)
-    if status == "passed":
+    if status in ACCEPTED:
         tested = exhibit.get("tested") or {}
         how = {"executed": "executed by the hermetic runner in this process",
                "process_proof": "this process reused a proof of the identical tested checkout and workload, without re-executing tests",
@@ -1282,7 +1295,8 @@ def execution_section(exhibit: Any, *, compact: bool = False) -> str:
                            + "): historical, not re-executed now"),
                }.get(str(exhibit.get("evidence")), "not disclosed")
         lanes, empty = exhibit.get("lanes") or [], exhibit.get("empty_lanes") or []
-        observed_lanes = (f": lanes {', '.join(lanes)}, green with proven process containment" if lanes
+        green = "green" if status == "passed" else "ended"
+        observed_lanes = (f": lanes {', '.join(lanes)}, {green} with proven process containment" if lanes
                           else "; which of its lanes ran tests is not disclosed")
         if empty:
             observed_lanes += f"; lanes {', '.join(empty)} collected no tests, so no test ran there"
@@ -1298,11 +1312,12 @@ def execution_section(exhibit: Any, *, compact: bool = False) -> str:
                 "every": f"Its Node lane covered every web test file the candidate holds ({count}).",
                 "none": "It had no Node lane: the candidate holds no web test files."}.get(
             node.get("scope") if count is not None else None, "Which web test files its Node lane covered is not recorded.")
-        tier = exhibit.get("tier")
-        gate = (f"The {tier} hermetic test gate passed" if tier
-                else "The hermetic test gate passed (tier not recorded)")
+        tier, verdict = exhibit.get("tier"), "passed" if status == "passed" else "found no red test of this change"
+        gate = (f"The {tier} hermetic test gate {verdict}" if tier
+                else f"The hermetic test gate {verdict} (tier not recorded)")
+        reds = "".join(line + "\n" for line in _reds_lines(exhibit.get("not_this_change")))
         text = ("## Preflight test execution (host fact)\n"
-                f"{gate}{scope}{observed_lanes}.\n{node}\n"
+                f"{gate}{scope}{observed_lanes}.\n{reds}{node}\n"
                 f"{_tested_checkout_line(tested)} Evidence: {how}.\n"
                 "Unsigned host fact, not a verdict: decide yourself which further checks this change needs.")
     elif status == "not_run" and not observed:
@@ -1332,24 +1347,24 @@ def execution_section(exhibit: Any, *, compact: bool = False) -> str:
 
 def execution_material() -> list:
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): the seat-visible test
-    exhibit over fixed placeholder records in these branches (each evidence kind, lane, tier and Node scope wording, NOT_RUN with
-    and without observations, each observation kind and outcome, each reading coverage and failure source, masked
-    and unmasked diagnosis), in its full and its compact form. The recorded facts are data."""
+    exhibit over fixed placeholder records in these branches (each evidence kind, lane, tier and Node scope wording, red tests
+    that are not the change's, NOT_RUN with and without observations, each observation kind and outcome, each failure
+    source, masked and unmasked diagnosis), in its full and its compact form. The recorded facts are data."""
     tested = {"head": "⟨head⟩", "tree": "⟨tree⟩", "index_tree": "⟨index⟩"}
     failures = {key: value for keys in _FAILURES.values() for key, value in zip(keys, (["⟨test⟩"], 1))}
+    reds = {"starts": ["⟨start⟩"], "before": ["⟨test⟩"], "flaky": ["⟨test⟩"],
+            "reads_otherwise": [{"id": "⟨test⟩", "now": "⟨text⟩", "without": "⟨text⟩"}],
+            "counts": {"before": 1, "flaky": 1, "reads_otherwise": 1}}
     observed = [{"source": "review_preparation", "continued_under": "⟨enforcement⟩", "message": "⟨message⟩"},
                 *({"relation": relation, "differs": ["⟨field⟩"], "outcome": outcome, "tier": "⟨tier⟩", "selected_modules": 1,
                    "tested": tested, "failed_tests": ["⟨test⟩"], "failed_listed": 1, "lanes": {"⟨lane⟩": "⟨state⟩"},
                    "compared_with": "⟨checkout⟩", "terminal": "unavailable ⟨why⟩"}
-                  for relation in ("same_bytes", "unknown", "other_bytes") for outcome in ("passed", *_OUTCOMES)),
+                  for relation in ("same_bytes", "unknown", "other_bytes") for outcome in _OUTCOMES),
                 {"relation": "same_bytes", "outcome": "failed", "diagnosis": "⟨diagnosis⟩"},
                 *({"relation": "same_bytes", "outcome": "failed", "diagnosis": "⟨diagnosis⟩", "masked_locations": masked,
-                   "pass_reading": {"pass": "⟨pass⟩", "cause": "⟨cause⟩", "coverage": coverage, "gap": "⟨gap⟩",
-                                    "counts": {"failed": 1, "not_run": None}}, "failures_from": source,
-                   **{**failures, "failed_listed": None if coverage == "partial" else 1}}
-                  for coverage, source, masked in (("final", "pass_reading", list(_PRIVATE)), ("partial", "pass_reading", []),
-                                                   ("unavailable", "inventory", list(_PRIVATE)), ("not_recorded", "inventory", []),
-                                                   ("⟨coverage⟩", "⟨source⟩", []))),
+                   "failures_from": source, **failures}
+                  for source, masked in (("inventory", list(_PRIVATE)), ("⟨source⟩", []))),
+                {"relation": "same_bytes", "outcome": NO_NEW_RED, "not_this_change": reds},
                 *({"source": "host_test_run", "runner": "⟨runner⟩", "outcome": outcome, "exit": 1, "stopped_by": "⟨stop⟩",
                    "launch_error": "⟨error⟩", "containment": containment, "seconds": 1, "relation": relation,
                    "command": "⟨command⟩", "evidence": "⟨address⟩", "tested": tested, "masked_locations": list(_PRIVATE)}
@@ -1367,6 +1382,7 @@ def execution_material() -> list:
               for evidence in ("executed", "process_proof", "receipt", "⟨other⟩") for lanes in ([], ["⟨lane⟩"])]
     passed += [{"status": "passed", "evidence": "executed", "tested": tested, "lanes": ["⟨lane⟩"], "tier": "⟨tier⟩",
                 "node_lane": {"web_test_files": 1, "scope": scope}} for scope in ("floor", "every", "none")]
+    passed += [{**passed[0], "status": NO_NEW_RED, "not_this_change": reds}]
     scoped = [{**passed[0], "tested": {**tested, "file_surface": "worktree", "worktree_vs_index": index,
                                       "worktree_vs_subject": subject}}
               for index, subject in (("same_git_tree", "same_git_inputs"), ("different_git_tree", "different_git_inputs"),

@@ -72,7 +72,7 @@ class TestWebAttachmentBlocks:
         assert metadata["chat_attachment_uploads"][0]["sha256"] == reference["sha256"]
         assert metadata["chat_attachment_uploads"][1]["path"] == ""
 
-    def test_build_user_content_attaches_caption_metadata(self):
+    def test_build_user_content_labels_the_picture_and_keeps_the_words_in_the_text(self):
         from ouroboros.context import build_user_content
 
         from tests.test_live_image_delivery import pixels
@@ -80,11 +80,10 @@ class TestWebAttachmentBlocks:
             "text": "look",
             "image_base64": base64.b64encode(pixels()).decode(),
             "image_mime": "image/png",
-            "image_caption": "[user attachment: cat.png]",
+            "image_caption": "Whose cat is this?",
         })
-        assert isinstance(content, list)
-        image_blocks = [b for b in content if b.get("type") == "image_url"]
-        assert image_blocks and image_blocks[0]["_caption"] == "[user attachment: cat.png]"
+        [image] = [b for b in content if b.get("type") == "image_url"]
+        assert content[0]["text"] == "Whose cat is this?\nlook" and image["_caption"] == "[image: sent with this message]"
 
 
 class TestImageEviction:

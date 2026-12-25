@@ -142,6 +142,11 @@ test('wake outcomes and coverage translate templates and keep inert values out o
         assert.equal(headlineView(normalizeConsciousness({ status, detail })).text, detail);
     }
     assert.ok(pendingMisses().every((key) => !/E_DEMO|14:27|<literal>|Read 37 wakes/.test(key)));
+    // The owner's words for one very sentence, saved while a sentence was its own code, still answer it.
+    const detail = 'Sleeping until 07:00.', detail_notice = { code: 'sleeping', template: 'Sleeping until {time}.', values: { time: '07:00' } };
+    applyPayload({ language: 'ru', english: false, entries: { [`code:${detail}`]: { text: 'Подъём в семь.', provenance: 'owner' }, 'Sleeping until {time}.': { text: 'Спит до {time}.' } } });
+    assert.equal(headlineView(normalizeConsciousness({ status: 'sleeping', detail, detail_notice })).text, 'Подъём в семь.');
+    assert.equal(headlineView(normalizeConsciousness({ status: 'sleeping', detail: 'Sleeping until 08:00.', detail_notice: { ...detail_notice, values: { time: '08:00' } } })).text, 'Спит до 08:00.');
 });
 
 test('the headline card says the money of the last 24 hours alone; where it went is the card\'s Details', () => {

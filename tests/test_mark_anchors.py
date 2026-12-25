@@ -435,6 +435,26 @@ def test_a_mark_another_work_makes_or_releases_while_i_run_acts_from_my_next_cal
     assert not append_mark_changes(me, messages)  # nothing new: no second row
 
 
+def test_a_work_that_started_over_an_unread_dialogue_still_hears_the_marks_made_later(tmp_path, monkeypatch):
+    from ouroboros import dialogue_store
+    from ouroboros.mark_anchors import append_mark_changes
+    from ouroboros.store import StoreBusy
+
+    def busy(*_a, **_k):
+        raise StoreBusy("another writer holds it")
+
+    other = ctx_for(tmp_path, task_id="other001")
+    assert mark(other, "EARLY_LESSON: read the diff before editing.", {"tool": "edit_text"}, scope="global")["ok"]
+    with monkeypatch.context() as patch:
+        patch.setattr(dialogue_store, "transaction", busy)
+        me = _running(tmp_path, "root0001")
+    assert me.context_fit_plan.core.memory_view.store_status["state"] == "dialogue_unreadable"
+    late = mark(other, "LATE_LESSON: run the tests after a write.", {"tool": "write_file"}, scope="global")
+    messages = []
+    assert append_mark_changes(me, messages) and f"mark {late['mark_id']}: marked by root" in messages[-1]["content"]
+    assert "EARLY_LESSON" not in messages[-1]["content"]  # it stands in the view this work started with
+
+
 @pytest.mark.parametrize("moved", ["the task", "its parent"])
 def test_a_moved_work_hears_the_room_it_is_in_now_and_no_longer_the_old_one(tmp_path, moved):
     """A running work moved to another Project (itself or an ancestor, real binding owner) meets that room's changes

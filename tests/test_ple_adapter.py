@@ -20,7 +20,7 @@ from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
 from devtools.benchmarks.common import server_runner
-from devtools.benchmarks.common.model_slots import runtime_actor_snapshot
+from devtools.benchmarks.common.model_slots import CLEANROOM_REVIEW_DELIVERY, runtime_actor_snapshot
 from devtools.benchmarks.ple import make_entry, policy, runtime
 from devtools.benchmarks.ple import serve as adapter
 from devtools.benchmarks.ple.runtime import GRACE_KEY, TrialServer, settings_for, task_budget
@@ -83,7 +83,9 @@ def test_model_uses_only_the_organizer_inputs(changes):
 def test_fixed_actor_roster_and_exact_compatible_base():
     selected = model()
     settings = settings_for(selected, [])
-    assert runtime_actor_snapshot(settings, expected_model=selected.route)["mismatches"] == []
+    # The work's tools cannot read the trial's serving settings; the reviewer must not be able to either.
+    assert runtime_actor_snapshot(
+        settings, expected_model=selected.route, review_delivery=CLEANROOM_REVIEW_DELIVERY)["mismatches"] == []
     assert {key for key in settings if key.endswith("_API_KEY")} == {"OPENAI_COMPATIBLE_API_KEY"}
     assert settings["OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED"] == selected.base_url
     assert settings["OPENAI_COMPATIBLE_BASE_URL"] == "http://host.docker.internal:4567/v1"
@@ -129,7 +131,6 @@ def test_trial_environment_keeps_proxy_and_uses_disposable_roots(tmp_path, monke
     assert env["OUROBOROS_SUBAGENT_PROJECTS_ROOT"] == str(root / "projects")
     assert env["OUROBOROS_SUBAGENT_WORKTREE_ROOT"] == str(root / "worktrees")
     assert env["OUROBOROS_DEPLOYMENT_POLICY"] == str(tmp_path / "deployment.json")
-    assert env["OUROBOROS_MODEL_PROXY_REQUIRED"] == "1"
     assert "ANTHROPIC_API_KEY" not in env
     assert "MODEL_API_KEY" not in env
     assert "OUROBOROS_WORKER_START_METHOD" not in env

@@ -21,7 +21,7 @@ import time
 from collections import deque  # noqa: F401
 from typing import Any, Dict, Optional
 
-from ouroboros.utils import append_jsonl, atomic_write_json, truncate_for_log, utc_now_iso  # noqa: F401
+from ouroboros.utils import append_jsonl, atomic_write_json, error_fields, truncate_for_log, utc_now_iso  # noqa: F401
 from ouroboros.config import get_max_subagent_depth  # noqa: F401 -- facade name tests monkeypatch
 from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE, LOCAL_READONLY_SUBAGENT_MODE  # noqa: F401
 from ouroboros.contracts.task_constraint import VALID_WRITE_SURFACES  # noqa: F401
@@ -114,6 +114,7 @@ def _parent_delegation_budget(ctx: Any, parent_task_id: Any, drive_root: Any, *,
 # lives in supervisor/steering.py (module-size boundary for this pinned
 # surface); imported back so the dispatch table and callers keep one name.
 from supervisor.steering import (  # noqa: E402 -- intentional re-import
+    _handle_message_undelivered,
     _handle_steer_task,
     _refuse_steering_while_cancelling,  # noqa: F401 -- re-exported for callers/tests
 )
@@ -356,6 +357,7 @@ from supervisor.events_runtime_controls import (  # noqa: E402, F401 -- intentio
     _handle_owner_message_injected,
     _handle_promote_to_stable,
     _handle_rollback_request,
+    _handle_consciousness_wake_sooner,
     _handle_toggle_consciousness,
     _handle_toggle_evolution,
 )
@@ -499,9 +501,11 @@ EVENT_HANDLERS = {
     "promote_chat_to_task": _handle_promote_chat_to_task,
     "ensure_project_scope": _dispatch_ensure_project_scope,
     "steer_task": _handle_steer_task,
+    "message_undelivered": _handle_message_undelivered,
     "project_digest": _handle_project_digest,
     "cancel_task": _handle_cancel_task,
     "toggle_evolution": _handle_toggle_evolution,
+    "consciousness_wake_sooner": _handle_consciousness_wake_sooner,
     "toggle_consciousness": _handle_toggle_consciousness,
     "owner_message_injected": _handle_owner_message_injected,
     "log_event": _handle_log_event,
@@ -591,7 +595,7 @@ def dispatch_event(evt: Dict[str, Any], ctx: Any, *, progress_writer=None, first
                 "ts": utc_now_iso(),
                 "type": "worker_event_handler_error",
                 "event_type": event_type,
-                "error": repr(e),
+                **error_fields(e),
                 **_event_shape(evt),  # the event's own task ids (content-free): the row stays attributable
             },
         )

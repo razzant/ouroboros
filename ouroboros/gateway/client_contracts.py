@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from ouroboros.delegate_custody_usage import CostCustody
 from ouroboros.cost_projection import CostPresentation
+from ouroboros.gateway.model_route_contracts import WebSearchSource
 from ouroboros.gateway.peer_contracts import PeerLinkView
 from ouroboros.gateway.reference_contracts import HostNotice
 from ouroboros.gateway.work_contracts import (  # the owner's model and tier choices live with the routes they name
@@ -223,6 +224,7 @@ class SetupInitialState(TypedDict):
     modelProcessingPreferences: Dict[str, Any]  # Role tiers; only `.main` may also be `ultrafast`.
     retainedTier: NotRequired[RetainedTier]  # the old tier the map above holds as filled on the saved routes
     role_tiers_if_unchanged: NotRequired[str]  # the web bootstrap's token of that map: sent back with the draft
+    connections_if_unchanged: NotRequired[str]  # the Settings read token of the named connection list
     automaticModels: List[str]  # model-slot stateKeys neither the document nor an operator's variable sets
     localFallbackOnly: bool  # fallbackModel is the local-only choice's label: name it in propose_models while unedited
     launchBackedConnections: List[str]  # ids of shown named keys the launch OUROBOROS_CONNECTIONS supplies: Turn off only
@@ -259,7 +261,8 @@ class SetupBootstrap(TypedDict):
 class OnboardingBootstrapResponse(TypedDict):
     """``GET /api/onboarding/bootstrap``: a read that writes nothing. ``ready`` is the readiness
     ``GET /api/onboarding`` answers with 204; setup completes through ``POST /api/onboarding/complete``.
-    A boot held for an interrupted Reset instead answers 409 ``reset_interrupted`` and serves no setup."""
+    A boot held for an interrupted Reset instead answers 409 ``reset_interrupted`` and serves no setup; so do settings
+    that are there and cannot be read (409 ``settings_unreadable``)."""
 
     ready: bool
     bootstrap: SetupBootstrap
@@ -273,6 +276,7 @@ class SettingsSaveRequest(TypedDict, total=False):
     recipient_confirmation: RecipientConfirmation
     undo: Dict[str, str]
     role_options: Literal["fallback"]  # positional map entries only, with the chain's read tokens
+    websearch_confirmation_token: str  # the preview's token: the owner confirms who a skill's web search sends to
 
 
 class SettingsChange(TypedDict, total=False):
@@ -314,6 +318,7 @@ class SettingsReadResponse(TypedDict, total=False):
     ``...``) and ``_meta``. Sending a masked value back means "unchanged"; ``""`` clears."""
 
     _meta: _contracts.SettingsMeta
+    websearch_sources: List[WebSearchSource]  # skills Settings can offer as the web search Source, the saved one always
 
 
 class _MainMemoryBudgetCounts(TypedDict, total=False):
@@ -332,7 +337,7 @@ class _MainMemoryBudgetCounts(TypedDict, total=False):
 
 
 class MainMemoryBudgetResponse(_MainMemoryBudgetCounts, total=False):
-    """``GET /api/settings?main_memory_budget=1`` (§6.6): the read-only compact Main Nano budget.
+    """``GET /api/settings?main_memory_budget=1`` (§6.12): the read-only compact Main Nano budget.
 
     ``reference`` names the verified template/vocabulary family on success. The internal measurement of a
     pending edit adds ``pending`` only on exact in-process measurement; the Settings GET accepts no edits.
@@ -564,6 +569,7 @@ class OwnerSafetyModelRequest(TypedDict):
 
 class OwnerSafetyModelResponse(SettingsReceipt):
     ok: bool
+    warnings: NotRequired[List[str]]  # the review pool's, as in ``SettingsSaveResponse``
 
 
 class OwnerEnabledRequest(TypedDict):
@@ -605,6 +611,7 @@ class RecentWake(_RecentWakeIdentity):
     rounds: NotRequired[Optional[int]]
     checks: List[RecentWakeCheck]
     said_owner: NotRequired[bool]
+    spoke_elsewhere: NotRequired[bool]  # a quiet wake that answered someone in another place: never labelled "no message"
     accounted_upper_bound_usd: NotRequired[Optional[float]]
     accounted_upper_bound_usd_with_children: NotRequired[Optional[float]]
     cost_presentation: NotRequired[Optional[CostPresentation]]
@@ -815,6 +822,13 @@ class PlaceOwnerAccountRequest(TypedDict):
     account_id: NotRequired[str]
 
 
+class PlaceOwnerAccountRemoval(TypedDict):
+    """One listed confirmation: send the account_id the place lists it with; omitted, the place's account."""
+
+    platform_actor_id: str
+    account_id: NotRequired[str]
+
+
 class PlaceUpdateRequest(TypedDict, total=False):
     """Atomic owner choices. Send a nonempty body; expected_revision compares before writing."""
 
@@ -825,7 +839,7 @@ class PlaceUpdateRequest(TypedDict, total=False):
     working_folder: str
     model: str
     confirm_owner_account: PlaceOwnerAccountRequest
-    revoke_owner_account: str
+    revoke_owner_account: Union[str, PlaceOwnerAccountRemoval]  # a bare id: its confirmation for the place's account
     peer: Dict[str, bool]  # a linked Ouroboros's {mine, may_start}: my human's door only
     circle_id: str  # "" takes it out of its circle
     description: str  # "" clears it
@@ -981,8 +995,9 @@ class FileBrowserListResponse(TypedDict):
 
 
 class FileBrowserReadResponse(TypedDict):
-    """``GET /api/files/read``: text is capped (256 KiB or 120,000 characters, ``truncated``);
-    an image or PDF carries ``media_type`` and a ``content_url`` instead of text."""
+    """``GET /api/files/read``. ``truncated``: ``content`` is for viewing and never to be written back: it is not the whole
+    file or not surely its text; ``read_only`` names why (absent on older cores). An image or PDF carries
+    ``media_type`` and a ``content_url`` instead of text."""
 
     root_path: str
     path: str
@@ -994,6 +1009,9 @@ class FileBrowserReadResponse(TypedDict):
     is_pdf: bool
     content: str
     truncated: bool
+    # Text only. size: more than 256 KiB or 120,000 characters, the rest left out; encoding: it holds a NUL, or bytes
+    # that are not UTF-8 and stand in ``content`` as U+FFFD. Empty: ``content`` is the file, byte for byte.
+    read_only: NotRequired[List[Literal["size", "encoding"]]]
     media_type: NotRequired[str]
     content_url: NotRequired[str]  # /api/files/content?path=...
 
@@ -1004,17 +1022,22 @@ class FileMkdirRequest(TypedDict):
 
 
 class FileWriteRequest(TypedDict):
-    """Writes unconditionally, so repeating it is safe. ``create: true`` allows a new file."""
+    """Writes ``content`` as sent, in UTF-8 with its own line breaks, over whatever is there: repeating it is safe, and
+    the file keeps its mode. ``create: true`` allows a new file but claims no free name; ``upload`` does. ``expected``
+    is the text the edit began from: a file that holds neither it nor ``content`` by now stays as it is (409)."""
 
     path: str
     content: str
     create: NotRequired[bool]
+    expected: NotRequired[str]
 
 
 class FilePathRequest(TypedDict):
-    """``POST /api/files/delete``: a directory is deleted recursively; a repeat answers 404."""
+    """``POST /api/files/delete``: a directory is deleted recursively, of a link only the link; a repeat answers 404.
+    ``type`` is what the list showed (``symlink`` for a link): an entry that is another kind by now is not deleted (409)."""
 
     path: str
+    type: NotRequired[Literal["dir", "file", "symlink"]]
 
 
 class FileTransferRequest(TypedDict):
@@ -1042,10 +1065,11 @@ class FileChangeResponse(TypedDict, total=False):
 
 
 class FilePathExistsResponse(TypedDict):
-    """A 409 from mkdir, transfer or upload; the original error stays available to legacy readers."""
+    """A 409 from mkdir, transfer or upload, or of a write whose ``expected`` text is no longer there (``file_changed``);
+    the original error stays available to legacy readers."""
 
     error: str
-    code: Literal["path_already_exists"]
+    code: Literal["path_already_exists", "file_changed"]
     name: str  # literal destination leaf
 
 
@@ -1089,6 +1113,7 @@ class ScheduleUpsertRequest(TypedDict, total=False):
     description: str
     enabled: bool  # default true
     timezone: str  # an IANA name
+    until: str  # cron: the exclusive end, an ISO 8601 instant with its UTC offset; omitted keeps it, "" is no end
     trigger: Required[ScheduleTriggerRequest]
     task: ScheduleTaskTemplate
     reason: str
@@ -1103,6 +1128,7 @@ class ScheduleActionRequest(TypedDict):
     expected_hold_id: NotRequired[str]
     relation: NotRequired[str]
     expected_assignment_revision: NotRequired[str]  # required for make_owner; echo the listed definition's revision
+    history_only: NotRequired[bool]  # Restore to Finished or release the exact hold on ended history
 
 
 # `accept_unknown` returns the opaque IDs of the refusal's `acceptable_unknown`, never reconstructed ones;

@@ -5,11 +5,11 @@
 import { escapeHtmlAttr as escape, formatMsgTime } from './utils.js';
 import { taskReviewSourceUrl, taskSkillReviewSourceUrl } from './api_client.js';
 import {
-    actorAnswered, landingWords, panelPoolHeader, panelPoolRecorded, planCountUnknown, reviewProgressWords, reviewStateWords, seatAdviser, seatCauseText, seatCostText, seatLimitText,
+    actorAnswered, actorUnread, landingWords, panelPoolHeader, panelPoolRecorded, planCountUnknown, reviewProgressWords, reviewStateWords, seatAdviser, seatCauseText, seatCostText, seatLimitText,
     seatOwed, seatStateView,
 } from './review_record_card.js';
 import { statusMarkHtml } from './status_mark.js';
-import { planParticipantModels } from './plan_record_presentation.js';
+import { planListUnread, planParticipantModels } from './plan_record_presentation.js';
 import { fluentIcon } from './page_icons.js';
 import { fmt, tx } from './i18n.js';
 import { hostWords, noticeLine } from './host_notice_text.js';
@@ -96,10 +96,12 @@ const ledgerTally = (panel) => {
     const seats = counted.length || text(panel.surface) === 'preflight' ? counted : actors;
     const answered = seats.filter(actorAnswered).length;
     const owed = seats.filter(actor => seatOwed(actor, panel)).length;
-    const unavailable = seats.length - answered - owed;
+    const unread = seats.filter(actorUnread).length;
+    const unavailable = seats.length - answered - owed - unread;
     const key = seats !== counted && seats.length ? '{answered} of {total} advisers answered'
         : text(panel.surface) === 'preflight' || !counted.length ? '{answered} of {total} answered' : '{answered} of {total} counted answered';
-    return [fmt(key, { answered, total: seats.length }), unavailable > 0 && fmt('{n} unavailable', { n: unavailable }),
+    return [fmt(key, { answered, total: seats.length }), unread > 0 && fmt('{n} without a readable verdict', { n: unread }),
+        unavailable > 0 && fmt('{n} unavailable', { n: unavailable }),
         owed && fmt('{n} awaiting', { n: owed })].filter(Boolean).join(' · ');
 };
 
@@ -220,12 +222,17 @@ function ledgerRows(view, attempt, format) {
         const ran = list(actor.executions);
         const ranModel = observed ? '' : text(ran.find(execution => text(execution.model))?.model);
         const name = observed || ranModel || requested || text(actor.slot_id) || tx('Reviewer');
-        const note = observed ? '' : tx(ranModel ? (state.owed ? 'ran' : 'ran · no readable answer')
+        const note = observed ? '' : tx(ranModel ? (state.owed || actorUnread(actor) ? 'ran' : 'ran · no readable answer')
             : ran.length ? (requested ? 'requested · ran, model not reported' : 'ran, model not reported')
                 : (requested ? 'requested · not reported' : 'model not reported'));
         const sources = list(actor.sources);
         const answerSaved = sources.some(source => source.role === 'response' && source.status === 'retained' && text(source.sha256));
-        const meta = [state.tone === 'error' && state.findings > 1 && findingCount(state.findings), seatLimitText(actor),
+        // Rows a reviewer stated beside its verdict that the gate could not read: Read shows them.
+        const uncounted = actorAnswered(actor) && Object.values(actor.answers || {}).reduce((n, answer) => n + (Number(answer?.uncounted) || 0), 0);
+        const meta = [state.tone === 'error' && state.findings > 1 && findingCount(state.findings),
+            actor.read_by_light === true && tx('verdict read by the Light model'),
+            actor.author_wrote_to_it === true && tx('Ouroboros wrote to it during the review'),
+            uncounted > 0 && fmt('{n} not counted', { n: uncounted }), seatLimitText(actor),
             actorAnswered(actor) && !answerSaved && tx('full text not saved')].filter(Boolean).join(' · ');
         return seatRow({
             key: `${attempt.id}:${text(actor.slot_id)}`, identity: format.executions?.(actor, { showModel: false }) || '',
@@ -243,7 +250,7 @@ function participantState(participant, objections, live) {
     if (status === 'pending') return { word: tx('awaiting'), tone: live ? 'working' : 'neutral' };
     if (status === 'not_dispatched') return { word: tx('not sent'), tone: 'warn' };
     if (status !== 'answered') return { word: tx('unavailable'), tone: 'warn' };
-    if (objections === null) return { word: tx('answered · objections not projected'), tone: 'neutral' };
+    if (objections === null || planListUnread(participant.reply)) return { word: tx('answered · objections not projected'), tone: 'neutral' };
     const mine = objections.filter(objection => objection.seat === text(participant.seat_id));
     const holding = mine.filter(objection => objection.holds).length;
     const withdrawn = Array.isArray(participant.reply?.withdrawn) ? participant.reply.withdrawn.length : 0;
@@ -282,6 +289,7 @@ function planRows(view, attempt, format, live) {
         return seatRow({
             key: `${attempt.id}:${seatId}`, identity: format.executions?.(participant, { showModel: false }) || '', name, note,
             role: tx(participant.owner_marked ? 'counts' : 'added — never holds'), state, said,
+            meta: list(participant.capability_delta).some(delta => delta?.author_wrote_to_it) ? tx('Ouroboros wrote to it during the review') : '',
             read: readButtons(text(ref?.sha256) ? [{ role: 'response', part: '', status: 'retained', sha256: text(ref.sha256) }] : [],
                 { owner: view.presentationOwnerTaskId, recordId: text(attempt.id).replace(/^ask:/, ''), seatId,
                     name: note ? `${name} (${note})` : name, domain: 'plan' }),

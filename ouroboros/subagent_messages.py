@@ -290,6 +290,30 @@ def terminal_subagent_execution_evidence(result: Mapping[str, Any]) -> Dict[str,
     return receipt
 
 
+def copied_final_delivery_id(task_id: str, attempt: int | None, result: Dict[str, Any], answer_id: str = "") -> str:
+    """The ``delivery_id`` of the child's own final of ``attempt`` that its ended ``result`` repeats, else "": the one
+    rule of its terminal notice and of the task detail that recovers a missed one.
+
+    The stored result proves it, by its task, origin, attempt and whole text (the notice cuts that text later), so an end
+    that comes before the send, naming no ``answer_id``, has it too. Host words, an unrecorded origin, an attempt it
+    does not record, an ``execution_owner`` that does not itself name this task and attempt (another's, or one that
+    cannot be read; an absent or empty one records nothing), and an end that names another send have none: equal words
+    alone never do. It does not say that the final reached the chat."""
+    from ouroboros.project_completion_facts import recorded_attempt
+    from ouroboros.task_finalization import TERMINAL_ORIGIN_MODEL_FINAL
+    from ouroboros.task_results import task_result_ended
+    from ouroboros.terminal_outbox import delivery_id_for
+    from ouroboros.terminal_time import execution_owner_attempt
+
+    words, owner = str(result.get("result") or ""), result.get("execution_owner")
+    if (attempt is None or not words or not task_result_ended(result) or result.get("task_id", task_id) != task_id
+            or result.get("terminal_origin") != TERMINAL_ORIGIN_MODEL_FINAL or recorded_attempt(result) != attempt
+            or (owner and execution_owner_attempt(task_id, owner) != attempt)):
+        return ""
+    copied = delivery_id_for(task_id, words)
+    return copied if answer_id in ("", copied) else ""
+
+
 def subagent_message_meta(
     record: Mapping[str, Any] | None,
     *,

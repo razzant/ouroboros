@@ -10,12 +10,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { CHAT_NOT_READ, ROOM_SERVER_NOTE, ROOM_SERVER_OWN_NOTE, SERVER_OLDER, sameChoice } from '../modules/composer_model.js';
+import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { createModelCatalogStore } from '../modules/model_catalog_store.js';
 import { routingOf, takeAsked } from '../modules/model_routing.js';
 import { closeModelSheet, openModelSheet } from '../modules/model_sheet.js';
 import { CHAT_ULTRAFAST_FOLLOWS, CHAT_ULTRAFAST_PROFILE_SCOPE, CHAT_ULTRAFAST_SCOPE, confirmChatUltrafast } from '../modules/processing_choice.js';
 import { ElementStub } from './chat_dom_fixture.js';
 import { modelSheetOutline, modelSheetRows, mountPair, sleep, stubDocument } from './composer_controls_fixture.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 const ASTRA = 'claudexor::codex=gpt-6-astra';
 const SOL = 'claudexor::codex=gpt-6.1-sol';
@@ -443,13 +445,15 @@ test('one Model sheet in the window: another one opening closes this one, and cl
     second.controls.destroy();
 });
 
-test('in the stack layout the sheet rises from the bottom over a scrim, modal; the scrim\'s own click closes it', async () => {
+test('in the stack layout the sheet rises from the bottom over a scrim, modal; the scrim\'s own click closes it, and so does Back', async (t) => {
+    const layers = shellStack(t);
     const r = room({ model: { isStack: () => true } });
     await r.open();
     const sheet = r.sheet();
     const scrim = r.doc.body.children.find((node) => node.classList.contains('model-sheet-scrim'));
     assert.equal(sheet.dataset.sheet, 'bottom');
-    assert.equal(sheet.getAttribute('aria-modal'), 'true', 'what is on top: Back gives it its Escape first (layers.js back())');
+    assert.equal(sheet.getAttribute('aria-modal'), 'true');
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === sheet], [1, true], 'one layer over the page (layers.js bindDialogLayer)');
     assert.ok(scrim && r.doc.body.children.indexOf(scrim) < r.doc.body.children.indexOf(sheet), 'under the sheet');
     assert.equal(scrim.getAttribute('aria-hidden'), 'true');
     assert.ok(sheet.children[0].classList.contains('model-sheet-grab'));
@@ -460,10 +464,14 @@ test('in the stack layout the sheet rises from the bottom over a scrim, modal; t
     await r.fire(scrim, 'click', { preventDefault() { prevented = true; } });
     assert.deepEqual([r.sheet(), r.doc.body.children.includes(scrim), prevented], [null, false, true],
         'the dismissing click closes it and goes no further');
+    await r.open();
+    assert.equal(layers.size(), 1, 'opened again: one layer again, the first one gone with its sheet');
+    layers.back('host-back');
+    assert.deepEqual([r.sheet(), layers.size()], [null, 0], 'Back closes the sheet and only it');
     r.controls.destroy();
     const desk = room();
     await desk.open();
-    assert.equal(desk.sheet().getAttribute('aria-modal'), '', 'the desk\'s popover is no modal');
+    assert.deepEqual([desk.sheet().getAttribute('aria-modal'), layers.size()], ['', 0], 'the desk\'s popover is no modal and no layer');
     desk.controls.destroy();
 });
 
@@ -2101,6 +2109,13 @@ test('rules that wait for the owner\'s answer say so on the closed capsule, in a
     r.controls.syncState(r.state({ model_routing: RULES('r5', { policy_needs_confirmation: true, needs_confirmation: true }) }));
     assert.deepEqual([r.value(), r.el.dataset.attention], ['By my rules', 'true']);
     assert.equal(r.modelHead.getAttribute('aria-label'), 'Model for new work here: by your rules. Needs your confirmation.');
+    // On another interface language its two sentences are asked for, never the line they make.
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: { 'code:model.head.rules': { text: 'Модель новой работы здесь: по вашим правилам.' } } });
+    r.controls.syncState(r.state({ model_routing: RULES('r5', { policy_needs_confirmation: true, needs_confirmation: true }) }));
+    assert.equal(tx(r.modelHead.getAttribute('aria-label')), 'Модель новой работы здесь: по вашим правилам. Needs your confirmation.');
+    assert.deepEqual(pendingMisses().filter((key) => /правилам|confirmation/.test(key)), []);
+    applyPayload({ language: '', english: true, entries: {} });
     await r.open();
     assert.match(leadOf(r), /wait for your confirmation of what they send\. Until then, new tasks here do not start\. Select “By my rules” to review\./);
     assert.doesNotMatch(leadOf(r), /choose which model leads/, 'no task is promised to start meanwhile');

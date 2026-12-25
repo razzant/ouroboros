@@ -322,13 +322,13 @@ def _ask(ctx: Any, rejected: list[dict], claim, author: Optional[dict] = None) -
     # configured account or the wait card's, and its tier; never the observed Auto account of ``meta``.
     waiter = current_model_wait()
     overrides = waiter.overrides if waiter else None
-    role, account = task_model_binding({"model_role": acting_model_role(ctx), "task_metadata": metadata},
-                                       context_fit_plan=getattr(ctx, "context_fit_plan", None), overrides=overrides)
     session = mermaid_check.current()  # the emission's one deadline, shared with its checks
     deadline = session.deadline if session is not None else time.time() + _window(ctx)
     diagrams = json.dumps([{"index": row["index"], "error": row.get("message", ""), "source": row["source"]}
                            for row in rejected], ensure_ascii=False, indent=1)
     try:
+        role, account = task_model_binding({"model_role": acting_model_role(ctx), "task_metadata": metadata},
+            context_fit_plan=getattr(ctx, "context_fit_plan", None), overrides=overrides, send_route=(model, use_local))
         processing = send_processing_options(metadata, model, use_local, role, overrides=overrides)
         expected = None if use_local else target_connection_identity(resolve_target(model))
         prior, own = current_physical_attempt_predicate(), _sent_as(author) if author is not None else None

@@ -6,17 +6,17 @@ import { apiClient } from './api_client.js';
 import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, engineUnanswered, familyLabel } from './claudexor_status_store.js';
 import { LOGIN_CARD_FULL, SIGN_IN_SCOPE_NOTE, createLoginCardController } from './harness_login_cards.js';
 import { BOOTSTRAP_HARNESSES, familyStatus } from './harness_accounts.js';
-import { harnessIdentityMarkup } from './harness_presentation.js';
-import { fmt } from './i18n.js';
+import { harnessIdentityMarkup, saidMetaParts } from './harness_presentation.js';
+import { fmt, tx } from './i18n.js';
 import { bindFamilyPrograms } from './model_program.js';
 import {
     ALLOW_EMPTY_REVIEW_POOL,
-    availableSubagentsEditorHost,
     createAvailableSubagentsEditor,
 } from './subagents_settings.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
-import { MODEL_PROCESSING_PREFERENCES_KEY } from './route_editor_primitives.js';
+import { MODEL_PROCESSING_PREFERENCES_KEY, kindServesModels } from './route_editor_primitives.js';
 import { tierMapKey } from './model_role_values.js';
+import { PROVIDER_CARDS } from './settings_provider_cards.js';
 
 // Every supported task harness in the linear Available-subagents compiler; reviewer policy stays a separate core-only projection (Agy is task-only, never omitted here).
 export const AGENT_FAMILIES = BOOTSTRAP_HARNESSES.map((harness) => ({ harness }));
@@ -31,47 +31,19 @@ const LOGIN_RELEASE_RETRY_MS = 600;
 // A preview the engine did not answer (the store's `engineUnanswered`) judged no model draft:
 // it stands for a draft edited while it was out, and only a status change or Retry asks again.
 
-// The three rungs, in the owner's own logic. `tone` is the one-word verdict the
-// eye lands on first; `title` is the action; `body` is the honest consequence.
-export const VALUE_LADDER = [
-    {
-        tone: 'Runs',
-        title: 'One Codex subscription',
-        body: 'Run models and agents without an API key. Codex is the recommended starting point.',
-    },
-    {
-        tone: 'Better',
-        title: 'Add API keys or other agents',
-        body: 'API keys and local models work on their own or alongside subscriptions. '
-            + 'Claude Code, Cursor, and Antigravity remain agent connections.',
-    },
-    {
-        tone: 'Best',
-        title: 'Add several accounts',
-        body: 'They rotate on their own. When one account’s window is spent, the '
-            + 'next compatible account can pick the work up. A pinned role waits for its account.',
-    },
-];
-
-export const LADDER_FOOTNOTE =
-    'Riding a plan is not free — it moves that work onto a subscription you already '
-    + 'pay for instead of adding per-call API charges. What moves is exactly what you '
-    + 'route: commit, plan, skill and result reviews all take their reviewers from the review pool '
-    + '(the rows marked Reviewer), so an all-subscription pool puts each review on the subscription; '
-    + 'Settings → Agents shows what one review by each API row actually cost (a wave costs the reviewers '
-    + 'it asks), and a session spends minutes of your window per review instead.';
-
 // ---------------------------------------------------------------------------
 // Pure helpers.
 // ---------------------------------------------------------------------------
 
-export function connectedHarnesses(snapshot) {
+export function connectedHarnesses(snapshot, { models = false } = {}) {
     // Which preset families the engine vouches a signed-in account for, in family order, from `accountRows` — the SSOT
     // projection — so this step and the accounts panel never disagree about "connected"; an OFF account is skipped, absent fail-open.
+    // `models`: of them, the families with an account of a kind a model source admits (a token or an API key runs agents only).
     const passed = new Set(
         accountRows(snapshot)
             .filter((row) => row?.enabled !== false
-                && String(row?.status?.verification || '') === 'passed')
+                && String(row?.status?.verification || '') === 'passed'
+                && (!models || kindServesModels(row.credential_kind)))
             .map((row) => String(row.harness || '')),
     );
     return AGENT_FAMILIES.map((f) => f.harness).filter((harness) => passed.has(harness));
@@ -107,12 +79,13 @@ export function subscriptionDeclaration({ connected = [], skipPresets = false } 
 
 /**
  * True when the engine's declared model sources (the catalog's `model_sources`) are known and none of
- * the connected accounts is one: these accounts run agents, and no model discovery can change that.
+ * the connected accounts can serve one: these accounts run agents, and no model discovery can change that.
+ * `models`: the connected families whose account a model can use (`connectedHarnesses`), all of them unless told.
  * An empty list is unknown, never "none".
  */
-export function agentsOnlyAccess(connected = [], sources = []) {
+export function agentsOnlyAccess(connected = [], sources = [], models = connected) {
     const serving = new Set((sources || []).map((source) => String(source?.credentialHarness || '')));
-    return connected.length > 0 && serving.size > 0 && !connected.some((harness) => serving.has(harness));
+    return connected.length > 0 && serving.size > 0 && !models.some((harness) => serving.has(harness));
 }
 
 const READ_WORDS = { not_read: 'is not available yet', partial: 'is incomplete', stale: 'is out of date' };
@@ -121,16 +94,16 @@ const READ_WORDS = { not_read: 'is not available yet', partial: 'is incomplete',
  * What the Accounts step's access row and its API section badge say for the current reads: facts in, words out.
  * `continueBlocked` is the Continue button's own state, so the note never offers a step the button refuses.
  */
-export function accessRowState({ connected = [], sources = [], read = 'ok', checking = false, readErrors = '',
+export function accessRowState({ connected = [], models = connected, sources = [], read = 'ok', checking = false, readErrors = '',
     previewError = '', configured = false, continueBlocked = false } = {}) {
-    const agentsOnly = !configured && agentsOnlyAccess(connected, sources);
+    const agentsOnly = !configured && agentsOnlyAccess(connected, sources, models);
+    const list = `The model list ${READ_WORDS[read] || 'could not be read'}. ${readErrors && '{errors}'} Your choices are kept.`;
     const note = [checking ? 'Checking model sources…' : '',
-        !checking && read !== 'ok' && connected.length
-            ? `The model list ${READ_WORDS[read] || 'could not be read'}. ${readErrors} Your choices are kept.` : '',
-        previewError ? `Automatic assignments could not be prepared: ${previewError} `
-            + (continueBlocked ? 'Retry.' : 'Retry, or Continue to choose models yourself.') : ''];
+        !checking && read !== 'ok' && connected.length ? (readErrors ? fmt(list, { errors: readErrors }) : list) : '',
+        previewError ? fmt(`Automatic assignments could not be prepared: {error} ${continueBlocked ? 'Retry.'
+            : 'Retry, or Continue to choose models yourself.'}`, { error: previewError }) : ''];
     return {
-        note: note.filter(Boolean).join(' '),
+        note: saidMetaParts(note, ' '),
         // A healthy read that names the connected accounts agents only leaves discovery nothing to retry.
         retryHidden: (!connected.length || (agentsOnly && read === 'ok')) && !previewError,
         // Accounts the engine names agents only leave this section the way forward, not "Optional"; while the list is
@@ -140,15 +113,19 @@ export function accessRowState({ connected = [], sources = [], read = 'ok', chec
 }
 
 /** Why Accounts cannot continue while nothing connected can serve a model role, with the way forward. */
-export function mainSourceReason(connected = [], sources = [], { snapshot, catalogKnown = false } = {}) {
+export function mainSourceReason(connected = [], sources = [], { models = connected, snapshot, catalogKnown = false } = {}) {
     if (!connected.length) return 'Connect Codex, enter an API key, or choose a local model before continuing.';
-    if (!agentsOnlyAccess(connected, sources)) {
+    if (!agentsOnlyAccess(connected, sources, models)) {
         return 'Could not confirm that a connected account can run Ouroboros’s own model. '
             + 'Retry model discovery, add an API key, or choose a local model.';
     }
     const serving = sources.map((source) => String(source.label || source.id)).join(' or ');
+    // A connected family the engine does serve models for has no account of the kind a model needs.
+    const barred = familyLabels(connected.filter((harness) => sources.some((source) => source?.credentialHarness === harness)),
+        snapshot, { catalogKnown }).join(' or ');
     return `${joinLabels(familyLabels(connected, snapshot, { catalogKnown }))} can run agents; `
-        + `Ouroboros itself still needs a model. Connect ${serving}, add an API key, or choose a local model.`;
+        + `Ouroboros itself still needs a model. ${barred ? `No ${barred} account here is signed in through Claudexor, which a model needs. ` : ''}`
+        + `Connect ${serving}, add an API key, or choose a local model.`;
 }
 
 /** Open provider/local/model draft shared by preview and final completion. */
@@ -159,14 +136,15 @@ export function onboardingSettingsDraft({
     const clean = (value) => trim(value);
     return {
         OUROBOROS_CONNECTIONS: state.connections || [],
+        ...(state.connections_if_unchanged !== undefined ? { connections_if_unchanged: state.connections_if_unchanged } : {}),
         ...Object.fromEntries(providerFields.map(
             (field) => [field.settingKey, clean(state[field.stateKey])],
         )),
         // The saved legacy address, so readiness and discovery read the pair the runtime reads;
         // no wizard field edits it, and completion keeps the saved value.
         ...(clean(state.legacyCompatibleBaseUrl) ? { OPENAI_BASE_URL: clean(state.legacyCompatibleBaseUrl) } : {}),
-        ...Object.fromEntries(budgetFields.filter((field) => state[field.stateKey] !== '').map(
-            (field) => [field.settingKey, Number(state[field.stateKey] || 0)],
+        ...Object.fromEntries(budgetFields.map(  // a limit blanked here asks for the default; one left out keeps the saved
+            (field) => [field.settingKey, state[field.stateKey] === '' ? '' : Number(state[field.stateKey] || 0)],
         )),
         OUROBOROS_SKILLS_REPO_PATH: clean(state.skillsRepoPath),
         LOCAL_MODEL_SOURCE: clean(state.localSource),
@@ -184,6 +162,20 @@ export function onboardingSettingsDraft({
         ...(state.modelProcessingPreferences !== undefined ? { [MODEL_PROCESSING_PREFERENCES_KEY]: state.modelProcessingPreferences } : {}),
         OUROBOROS_RUNTIME_MODE: clean(state.runtimeMode) || 'advanced',
     };
+}
+
+const RIGHTS_AND_LIMITS = ['OUROBOROS_RUNTIME_MODE', 'TOTAL_BUDGET', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_SKILLS_REPO_PATH'];
+
+/** The draft as setup sends it, without what neither it nor an earlier Start of this page changed from the form as it
+ *  `opened`: that says nothing of a choice saved meanwhile in another window, and the server keeps what is saved for a
+ *  field the body does not name. So go the access level, the limits, the skills folder and a provider's blank fields. */
+export function ownChanges(draft, opened, starts) {
+    const text = (form, key) => String(form[key] ?? '').trim();
+    const untouched = (keys) => keys.every((key) => [draft, ...starts].every((form) => !(key in form) || text(form, key) === text(opened, key)));
+    const left = [...RIGHTS_AND_LIMITS.filter((key) => untouched([key])),
+        ...PROVIDER_CARDS.map((card) => [...card.fields, card.consent].flatMap((field) => field?.settingKey ?? []))
+            .filter(untouched).flat().filter((key) => !text(draft, key))];
+    return Object.fromEntries(Object.entries(draft).filter(([key]) => !left.includes(key)));
 }
 
 /** Settings' local-only Fallback (`initialState.localFallbackOnly`) reads as Main's local label, which is no saved chain:
@@ -288,7 +280,7 @@ export function readCompletionAnswer({ status = 0, ok = false, parsed = false, d
         || typeof body.restart_required !== 'boolean') {
         return {
             failure: {
-                message: UNCONFIRMED_COMPLETION_TEXT,
+                message: tx(UNCONFIRMED_COMPLETION_TEXT),
                 status,
                 code: MALFORMED_RECEIPT_CODE,
                 detail: '',
@@ -315,7 +307,7 @@ export async function postCompletion(endpoint, payload, fetchImpl = fetch) {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
         });
     } catch (error) {
-        return { failure: { message: `The answer to this save did not arrive (${String(error?.message || error)}).`,
+        return { failure: { message: fmt('The answer to this save did not arrive ({error}).', { error: String(error?.message || error) }),
             status: 0, code: COMPLETION_REPLY_LOST_CODE, detail: '', canSkip: false, saved: null, stage: '' } };
     }
     let data = null;
@@ -335,7 +327,7 @@ export function completionAttemptOutcome(data) {
         ? readCompletionAnswer({ status: 200, ok: true, parsed: true, data: body.receipt }).receipt : null;
     if (receipt) return { state: 'completed', receipt };
     if (body.saved === false || (body.saved === true && body.post_commit_failed)) {
-        return { state: 'failed', failure: { message: String(body.error || 'The save did not complete.'), status: 200,
+        return { state: 'failed', failure: { message: String(body.error || tx('The save did not complete.')), status: 200,
             code: String(body.code || ''), detail: '', canSkip: false, saved: body.saved, stage: String(body.post_commit_failed || '') } };
     }
     return body.saved === true ? { state: 'stored', text: SAVE_STORED_TEXT } : { state: 'unconfirmed', text: SAVE_NOT_CONFIRMED_TEXT };
@@ -343,17 +335,17 @@ export function completionAttemptOutcome(data) {
 
 /** Read back one attempt by its id; an unreadable answer stays unknown and claims nothing. */
 export async function readCompletionAttempt(attemptId, fetchImpl = fetch) {
-    let response;
-    let data = null;
+    const unread = (error) => ({ state: 'unreadable', text: fmt('Could not check the save status: {error}. Try again in a moment.', { error: String(error) }) });
+    let response, data = null;
     try {
         response = await fetchImpl(`/api/onboarding/complete?attempt=${encodeURIComponent(attemptId)}`,
             { cache: 'no-store', headers: { Accept: 'application/json' } });
         data = await response.json();
     } catch (error) {
-        if (!response) return { state: 'unreadable', text: `Could not check the save status: ${String(error?.message || error)}. Try again in a moment.` };
+        if (!response) return unread(error?.message || error);
     }
     if (!response.ok || !data || typeof data !== 'object') {
-        return { state: 'unreadable', text: `Could not check the save status: ${String(data?.error || `HTTP ${response.status}`)}. Try again in a moment.` };
+        return unread(data?.error || `HTTP ${response.status}`);
     }
     return completionAttemptOutcome(data);
 }
@@ -367,15 +359,13 @@ export function completionFailureNotice(error) {
     // `saved` is read HONESTLY: a refusal persisted nothing and a post-commit failure did persist, so the escape hatch
     // is offered only when nothing is on disk. `saved === null` is the third state (503 `settings_save_timeout`, or an
     // answer that never arrived or was not the endpoint's): the wizard offers "Check status" there rather than a retry — a second write over an unknown first is what it forbids.
-    const message = String(error?.message || error || 'Failed to save onboarding settings.');
+    const message = String(error?.message || error || tx('Failed to save onboarding settings.'));
     const detail = String(error?.detail || '').trim();
     const saved = error?.saved === null ? null : Boolean(error?.saved);
-    const parts = [message];
-    if (detail) parts.push(detail);
+    const parts = [{ raw: message }, { raw: detail }];  // the server's words, beside the page's own below
     if (saved) {
-        parts.push('Your settings WERE written'
-            + `${error?.stage ? ` — the step that failed afterwards was ${String(error.stage)}` : ''}`
-            + '. Restart Ouroboros to pick them up rather than filling this in again.');
+        parts.push(fmt(`Your settings WERE written${error?.stage ? ' — the step that failed afterwards was {stage}' : ''}`
+            + '. Restart Ouroboros to pick them up rather than filling this in again.', { stage: error?.stage }));
     } else if (saved === null) {
         parts.push('The save result is unknown. Your draft has not been discarded. '
             + 'Use "Check status" to read the result of this save.');
@@ -385,7 +375,8 @@ export function completionFailureNotice(error) {
         saved,
         saveUnknown: saved === null,
         canSkip: Boolean(error?.canSkip) && saved === false,
-        text: parts.join(' — '),
+        text: saidMetaParts(parts, ' — '),
+        authored: parts.filter((part) => typeof part === 'string' || part.raw).length < 2,  // the server's sentence alone
     };
 }
 
@@ -395,6 +386,7 @@ export function agentsOutcomeText(connected = [], {
     catalogKnown = false,
     skipPresets = false,
     snapshot,
+    models = connected,
 } = {}) {
     // What the owner is told BEFORE finishing: the preview proposes the rows before Start, and Start saves the
     // list as shown, an emptied one included (`keeps_posted`), so no addition is promised for later.
@@ -435,7 +427,7 @@ export function agentsOutcomeText(connected = [], {
             + 'not change reviewer routes.');
     }
     // What Main still needs is said once, beside Continue, and only while it is true (`mainSourceReason`).
-    if (connected.includes('codex')) clauses.push('Codex can also supply your model roles without an API key.');
+    if (models.includes('codex')) clauses.push('Codex can also supply your model roles without an API key.');
     clauses.push(SIGN_IN_SCOPE_NOTE);
     return clauses.join(' ');
 }
@@ -466,80 +458,10 @@ export function subagentPreviewStatusSignature(view, snapshot) {
 }
 
 // ---------------------------------------------------------------------------
-// The rotation diagram: ONE static SVG, no script, no animation.
-// ---------------------------------------------------------------------------
-
-// Ids are page-unique by prefix: a duplicate marker id silently repaints someone else's arrows.
-const ARROW_ID = 'ouro-agents-rotation-arrow';
-
-export function rotationDiagramSvg() {
-    // Top to bottom in one glance: the API/local source runs the main agent, the stack of agent accounts runs subagents (and
-    // eligible plans run reviews), and both feed the one Ouroboros in the middle. The cycle glyph beside the stack plus its
-    // caption say what rotation MEANS — "one window spent, the next takes over". Stacked rather than side-by-side because the
-    // figure lives in a ~360px column (a wide composition scaled its labels past reading); the space is authored at roughly the
-    // rendered width, so 12px CSS text lands at 12px on screen, and strokes are `currentColor`, the accent spent once on the point.
-    return `
-<svg class="agents-rotation-svg" viewBox="0 0 360 200" role="presentation" aria-hidden="true" focusable="false">
-  <defs>
-    <marker id="${ARROW_ID}" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-      <path class="agents-rotation-fill" d="M0 1 L7 4 L0 7 Z"></path>
-    </marker>
-  </defs>
-  <g class="agents-rotation-ink">
-    <rect x="2" y="0" width="356" height="38" rx="9"></rect>
-    <text x="16" y="17">API key or local model</text>
-    <text x="16" y="32" class="agents-rotation-sub">runs the main agent</text>
-
-    <path d="M180 40 V58" marker-end="url(#${ARROW_ID})"></path>
-
-    <rect x="2" y="62" width="356" height="40" rx="11" class="agents-rotation-core"></rect>
-    <text x="180" y="80" text-anchor="middle" class="agents-rotation-core-label">Ouroboros</text>
-    <text x="180" y="95" text-anchor="middle" class="agents-rotation-sub">one agent, one budget</text>
-
-    <path d="M180 122 V104" marker-end="url(#${ARROW_ID})"></path>
-
-    <rect x="2" y="124" width="356" height="76" rx="9" class="agents-rotation-group"></rect>
-    <text x="16" y="142">Agent plans</text>
-    <text x="16" y="157" class="agents-rotation-sub">run subagents · eligible plans run reviews</text>
-    <rect x="16" y="163" width="102" height="15" rx="5"></rect>
-    <text x="24" y="175" class="agents-rotation-sub">Account 1</text>
-    <rect x="16" y="181" width="102" height="15" rx="5"></rect>
-    <text x="24" y="193" class="agents-rotation-sub">Account 2</text>
-
-    <path d="M146 167 a13 13 0 1 1 -10 21" marker-end="url(#${ARROW_ID})"></path>
-
-    <text x="182" y="175" class="agents-rotation-sub">one window spent —</text>
-    <text x="182" y="191" class="agents-rotation-sub">the next takes over</text>
-  </g>
-</svg>`;
-}
-
-// ---------------------------------------------------------------------------
 // View.
 // ---------------------------------------------------------------------------
 
-// A short viewport drops the ARTWORK (web/onboarding.css), whose every fact is
-// in this text anyway; the ladder's own words stay at every size.
-export function ladderHtml() {
-    const rungs = VALUE_LADDER.map((rung) => `
-        <li class="agent-rung">
-            <span class="agent-rung-tone">${escapeHtml(rung.tone)}</span>
-            <span class="agent-rung-text">
-                <span class="agent-rung-title">${escapeHtml(rung.title)}</span>
-                <span class="agent-rung-body">${escapeHtml(rung.body)}</span>
-            </span>
-        </li>
-    `).join('');
-    return `
-        <div class="agent-ladder-layout">
-            <ol class="agent-ladder">${rungs}</ol>
-            <figure class="agents-rotation-figure">${rotationDiagramSvg()}</figure>
-        </div>
-        <div class="agent-ladder-note">${escapeHtml(LADDER_FOOTNOTE)}</div>
-    `;
-}
-
-export function familyRowHtml(family, { status, connected = false, connectable = true, program = '', missing = null, profile = '', choices = null, picked = '', newAccount = false }) {
+export function familyRowHtml(family, { status, connected = false, connectable = true, program = '', missing = null, profile = '', choices = null, picked = '', newAccount = false, models = false }) {
     // Equivalent rows (docs/DESIGN.md §6): only status text and action differ; a missing program is said and its press installs it first.
     // `choices` is the explicit pick of an existing saved account (§7): no profile is guessed onto the one press, a switched-off account,
     // or one Google refuses where it runs (`away`, said beside its name, #793), is listed as a disabled option — never used or
@@ -551,13 +473,13 @@ export function familyRowHtml(family, { status, connected = false, connectable =
     const pick = choices?.some((choice) => choice.id === picked && !choice.disabled) ? picked : '';
     const accountSelect = choices?.length ? `<select class="ui-control agent-account-choice" data-agent-account aria-label="Account">`
         + `${pick ? '' : '<option value="" disabled selected>Account…</option>'}`
-        + `${choices.map((choice) => `<option value="${escapeHtml(choice.id)}"${choice.disabled ? ' disabled' : ''}${choice.id === pick ? ' selected' : ''}>${escapeHtml(choice.away ? `${choice.id} · unavailable in this location` : choice.id)}</option>`).join('')}</select>` : '';
+        + `${choices.map((choice) => `<option value="${escapeHtml(choice.id)}"${choice.disabled ? ' disabled' : ''}${choice.id === pick ? ' selected' : ''}${choice.away ? '' : ' data-i18n-authored'}>${escapeHtml(choice.away ? fmt('{account} · unavailable in this location', { account: choice.id }) : choice.id)}</option>`).join('')}</select>` : '';
     return `
         <div class="agent-family-row" data-agent-family="${escapeHtml(family.harness)}">
             <span class="agent-family-identity">
                 <span class="agent-family-heading">
                 ${harnessIdentityMarkup(family.harness, { label: family.label, className: 'agent-family-name' })}
-                <span class="agent-family-purpose">${family.harness === 'codex' ? 'Models + agents · Recommended' : 'Agents'}</span>
+                <span class="agent-family-purpose">${family.harness === 'codex' ? 'Models + agents · Recommended' : models ? 'Models + agents' : 'Agents'}</span>
                 </span>
                 <span class="agent-family-status" data-tone="${escapeHtml(said.tone)}">${escapeHtml(said.text)}</span>
                 ${program}
@@ -577,6 +499,7 @@ export function familyListHtml(snapshot, {
     programMissing = () => null,
     others = '',  // the engine's other programs it lacks, each installed by its own press (model_program.js `others`)
     chosen = {},  // the account each family's row is standing on (§7), so a rebuild re-renders the same pick
+    modelFamilies = [],  // families whose accounts the engine declares a model source for (the catalog's sources)
 } = {}) {
     const connected = new Set(accountsKnown ? connectedHarnesses(snapshot) : []);
     return AGENT_FAMILIES.map((family) => {
@@ -613,19 +536,15 @@ export function familyListHtml(snapshot, {
         return familyRowHtml({ ...family, label: familyLabel(family.harness, snapshot, { catalogKnown }) }, { connectable: pressable,
             status: familyStatusText(snapshot, family.harness, { accountsKnown, accountsUnsupported }), connected: connectedFamily,
             program: programLine(family.harness, { install: Boolean(missing) && !row }),
-            missing: row ? missing : null, profile, choices, picked, newAccount,
+            missing: row ? missing : null, profile, choices, picked, newAccount, models: modelFamilies.includes(family.harness),
         });
     }).join('') + others;
 }
 
-export function agentsStepHtml({ compact = false, showRoster = true } = {}) {
+export function agentsStepHtml() {
     // The static skeleton. Everything that moves (family rows, the service note, the outcome
     // sentence) is patched in place afterwards, so a status tick never rebuilds the login card.
     return `
-        ${compact ? '' : `<div class="panel-card agent-ladder-card">
-            <h3>What an agent plan changes</h3>
-            ${ladderHtml()}
-        </div>`}
         <div class="panel-card" id="agents-accounts">
             <h3>Subscriptions</h3>
             <div id="agents-status-note" class="agent-service-note" hidden></div>
@@ -634,14 +553,6 @@ export function agentsStepHtml({ compact = false, showRoster = true } = {}) {
             <div id="agents-login-host"></div>
             <div id="agents-outcome" class="agent-outcome"></div>
         </div>
-        ${showRoster ? `<div class="panel-card" id="agents-available-subagents-card">
-            <h3>Available subagents</h3>
-            <div class="agent-ladder-note">
-                This generated draft is what Ouroboros will see. Describe when each numbered
-                subagent is useful, then adjust its route, model, effort, or account pin if needed.
-            </div>
-            ${availableSubagentsEditorHost('onboarding-available-subagents')}
-        </div>` : ''}
     `;
 }
 
@@ -655,7 +566,7 @@ export function agentsStepHtml({ compact = false, showRoster = true } = {}) {
  * @param {object}   [options.store]      the shared Claudexor status store
  * @param {Function} [options.fetchImpl]  transport for the login card
  * @param {Function} [options.isVisible]  is the Agents step on screen right now
- * @param {Function} [options.onChange]   called with the connected harness list
+ * @param {Function} [options.onChange]   called with the connected harness list and, of it, the families a model can use
  * @param {Function} [options.previewPayload] current open provider/local draft
  * @param {Function} [options.previewTransport] injectable preview request
  * @param {Function} [options.heldPreview] (request, answer) → the request to ask instead for roster and limits, or null
@@ -682,6 +593,7 @@ export function createAgentsStep({
     const getDoc = typeof doc === 'function' ? doc : () => doc;
     const state = {
         connected: [],
+        models: [],
         skipPresets: false,
         disposed: false,
         unsubscribe: null,
@@ -695,6 +607,7 @@ export function createAgentsStep({
         previewRetryAfter: null,
         previewFailure: null,
         previewStatusSignature: '',
+        modelFamilies: [],
     };
 
     function el(id) {
@@ -800,14 +713,14 @@ export function createAgentsStep({
                 const final = await previewTransport(held);
                 if (state.disposed || generation !== state.previewGeneration) return false;
                 if (Object.entries(final.model_settings || {}).some(([key, value]) => key in held && held[key] !== value)) {
-                    throw new Error('Setup suggestions no longer match the models shown. Try again.');
+                    throw new Error(tx('Setup suggestions no longer match the models shown. Try again.'));
                 }
                 response = { ...final, model_settings: response.model_settings };
             }
             const result = replaceReviewers ? subagents.applyOwnerPreview(response)
                 : subagents.dirty ? { applied: true } : subagents.applyGeneratedPreview(response);
             if (!result.applied) {
-                state.previewFailure = { detail: result.error || 'Available subagents preview was not applied.' };
+                state.previewFailure = { detail: result.error || tx('Available subagents preview was not applied.') };
                 return false;
             }
             state.previewAppliedSignature = signature;
@@ -877,6 +790,7 @@ export function createAgentsStep({
                 programMissing: programs.missing,
                 others: programs.others(),
                 chosen: state.accountChoice,
+                modelFamilies: state.modelFamilies,
             });
             if (html !== state.listHtml) {
                 state.listHtml = html;
@@ -898,6 +812,7 @@ export function createAgentsStep({
                 catalogKnown: Boolean(store.catalogKnown),
                 skipPresets: state.skipPresets,
                 snapshot,
+                models: state.models,
             });
         }
         login?.render();
@@ -936,17 +851,17 @@ export function createAgentsStep({
     }
 
     function adopt(view) {
-        const next = view && view.reads && view.reads.accounts === 'ok'
-            ? connectedHarnesses(store.snapshot)
-            : [];
-        const changed = next.join(',') !== state.connected.join(',');
+        const read = view && view.reads && view.reads.accounts === 'ok';
+        const next = read ? connectedHarnesses(store.snapshot) : [];
+        const models = read ? connectedHarnesses(store.snapshot, { models: true }) : [];
+        const changed = [next, models].join('|') !== [state.connected, state.models].join('|');
         const statusSignature = subagentPreviewStatusSignature(view, store.snapshot);
         const statusChanged = statusSignature !== state.previewStatusSignature;
         state.previewStatusSignature = statusSignature;
-        state.connected = next;
+        Object.assign(state, { connected: next, models });
         programs.observe();
         paint();
-        if (changed) onChange([...state.connected]);
+        if (changed) onChange([...next], [...models]);
         onStatus({ catalogChanged: changed || statusChanged });
         if (changed || statusChanged) refreshSubagentsPreview({ force: statusChanged });
     }
@@ -1054,7 +969,13 @@ export function createAgentsStep({
         get accountsKnown() { return accountsKnown(); },
         get reads() { return store.reads; },
         refreshStatus() { return store.refresh(); },
-        adoptCatalog: subagents.adoptCatalog, adoptSources: subagents.adoptSources, refreshCatalogs: subagents.refreshCatalogs,
+        adoptCatalog: subagents.adoptCatalog, refreshCatalogs: subagents.refreshCatalogs,
+        // The declared sources also name which families serve model roles, for their rows.
+        adoptSources(data) {
+            state.modelFamilies = (data?.sourceDescriptors || data?.model_sources || []).map((source) => source.credentialHarness);
+            subagents.adoptSources(data);
+            paint();
+        },
         resetCatalogs() { subagents.resetCatalogs(); },
         get availableSubagents() { return subagents.setting; },
         get subagentsLoaded() { return subagents.loaded; },  // before the first read the list above is a placeholder, no zero
@@ -1079,6 +1000,7 @@ export function createAgentsStep({
         },
         get previewPending() { return state.previewPending; },
         get previewError() { return state.previewFailure?.detail || ''; },
+        get previewSaid() { return this.previewError && { raw: this.previewError }; },  // for a line that shows it as it came
         get previewFailure() { return state.previewFailure; },
         validateSubagents() { return subagents.validate(); },
         // Finish is the wizard's commit: the roster then shows its own errors

@@ -46,22 +46,15 @@ def _clock_of(iso_value: Any) -> str:
     parsed = parse_deadline_ts(str(iso_value or ""))
     if parsed is None:
         return "?"
-    at = parsed.astimezone(_DISPLAY_ZONE)
-    today = datetime.fromtimestamp(time.time()).astimezone(_DISPLAY_ZONE).date()
-    date = f"{at:%b} {at.day} " if at.date() != today else ""
-    return date + at.strftime("%H:%M") + _zone_suffix(at)
+    return clock_at(parsed.timestamp())
 
 
 def clock_at(epoch: float) -> str:
-    """The server's local clock for an epoch instant, with the zone it is printed in."""
-    moment = datetime.fromtimestamp(float(epoch), timezone.utc).astimezone(_DISPLAY_ZONE)
-    return moment.strftime("%H:%M") + _zone_suffix(moment)
-
-
-def _when(iso_value: Any) -> str:
-    """«at HH:MM» for a coming instant, «due since HH:MM» for a passed one: no line names a past time as next."""
-    parsed = parse_deadline_ts(str(iso_value or ""))
-    return ("due since " if parsed is not None and parsed.timestamp() <= time.time() else "at ") + _clock_of(iso_value)
+    """``_clock_of`` for an epoch instant."""
+    at = datetime.fromtimestamp(float(epoch), timezone.utc).astimezone(_DISPLAY_ZONE)
+    today = datetime.fromtimestamp(time.time()).astimezone(_DISPLAY_ZONE).date()
+    date = f"{at:%b} {at.day} " if at.date() != today else ""
+    return date + at.strftime("%H:%M") + _zone_suffix(at)
 
 
 def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None, *, supervisor_failed: bool = False) -> dict:
@@ -79,7 +72,6 @@ def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None,
     due = deadline is not None and deadline.timestamp() <= time.time()
     when = "due since" if due else "at"
     clock = _clock_of(wake_at)
-    next_at = f"{when} {clock}"
     wake = snapshot.get("live_wake_task_id")
     if requested_enabled is not False and snapshot.get("stop_held_here"):
         detail = STOPPED_HERE if requested_enabled is True else STOPPED_HERE_UNKNOWN
@@ -95,7 +87,8 @@ def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None,
     elif wake and snapshot.get("live_wake_held"):
         status, (detail, note) = "wake_paused", held_sentence(snapshot.get("live_wake_hold"))
     elif wake:
-        status, detail = "thinking", f"Wake-up {wake} is running."
+        status = "thinking"
+        detail, detail_copy = phrase(status, "Wake-up {task} is running.", task=wake)
     elif outcome in {"skipped:owner_chat_unknown", "skipped:allowance_unknown", "failed"}:
         # An unread owner slot is unknown, never empty: a known empty slot wakes in Main.
         status = "wake_failed" if outcome == "failed" else outcome.removeprefix("skipped:")
@@ -113,37 +106,36 @@ def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None,
         status = "allowance_exhausted"
         at_least = "at least " if int(snapshot.get("unknown_unmetered") or 0) > 0 else ""
         degraded = "; ledger integrity degraded" if snapshot.get("integrity_degraded") else ""
-        # Checked at the reset, or sooner once a changed daily limit moved the next attempt (``consciousness._due_at``).
-        reset = parse_deadline_ts(str(snapshot.get("allowance_resets_at") or ""))
-        sooner = deadline is not None and reset is not None and time.time() < deadline.timestamp() < reset.timestamp()
-        check = _when(snapshot.get("allowance_resets_at")) if snapshot.get("allowance_resets_at") and not sooner else next_at
         # A later window read that failed leaves the amount unknown now, never $0; the skip stays what happened.
-        counted = (f"({at_least}${float(spent):.2f} of ${float(daily or 0):.2f} in the last 24 h{degraded})"
-                   if type(spent) in (int, float) else "at its last check; what it spent in the last 24 h is unknown now")
-        detail = f"Daily allowance spent {counted}; next check {check}."
+        known = type(spent) in (int, float)
+        counted = (f"({at_least}{{spent}} of {{daily}} in the last 24 h{degraded})" if known
+                   else "at its last check; what it spent in the last 24 h is unknown now")
+        detail, detail_copy = phrase(status, f"Daily allowance spent {counted}; next check {when} {{time}}.", time=clock, **(
+            {"spent": f"${float(spent):.2f}", "daily": f"${float(daily or 0):.2f}"} if known else {}))
     elif outcome.startswith("rejected:"):
         status = "wake_rejected"
         detail, detail_copy = phrase(status, f"The last wake-up was refused ({{reason}}); next attempt {when} {{time}}.",
                                      reason=outcome.split(":", 1)[1], time=clock)
     elif outcome in {"paused", "pausing"}:
         status = "wake_paused"
-        detail = (f"The last wake-up returned while {outcome}; its task card shows the current state. "
-                  f"Next wake check {next_at}.")
+        detail, detail_copy = phrase(status, f"The last wake-up returned while {outcome}; its task card shows the current "
+                                     f"state. Next wake check {when} {{time}}.", time=clock)
     elif outcome == "unknown":
-        status, detail = "wake_outcome_unknown", f"The last wake-up's outcome is unconfirmed; next check {next_at}."
+        status = "wake_outcome_unknown"
+        detail, detail_copy = phrase(status, f"The last wake-up's outcome is unconfirmed; next check {when} {{time}}.", time=clock)
     elif outcome == "stopped:budget":
-        if snapshot.get("allowance_status") == "exhausted":
-            status, detail = "allowance_exhausted", f"Last wake-up stopped at its spending limit; next check {next_at}."
-        elif due:
-            status, detail = "due", f"Last wake-up stopped at a spending limit; due {next_at}."
-        else:
-            status, detail = "sleeping", f"Last wake-up stopped at a spending limit; next check {next_at}."
-    elif due:
-        # Only the scheduled time says since when; a legacy state's retry time cannot.
-        since = f" since {_clock_of(snapshot['appointment_at'])}" if snapshot.get("appointment_at") else ""
-        status, detail = "due", f"Due{since}; the wake-up has not started yet."
+        spent_now = snapshot.get("allowance_status") == "exhausted"
+        status = "allowance_exhausted" if spent_now else "due" if due else "sleeping"
+        limit, then = "its" if spent_now else "a", "due" if status == "due" else "next check"
+        detail, detail_copy = phrase(status, f"Last wake-up stopped at {limit} spending limit; {then} {when} {{time}}.", time=clock)
+    elif due and snapshot.get("appointment_at"):
+        status = "due"
+        detail, detail_copy = phrase(status, "Due since {time}; the wake-up has not started yet.", time=_clock_of(snapshot["appointment_at"]))
+    elif due:  # only the scheduled time says since when; a legacy state's retry time cannot
+        status, detail = "due", "Due; the wake-up has not started yet."
     else:
-        status, detail = "sleeping", f"Sleeping until {clock}."
+        status = "sleeping"
+        detail, detail_copy = phrase(status, "Sleeping until {time}.", time=clock)
     unconfirmed_on = saved_on_only and requested_enabled is True
     effective = None if unconfirmed_on else requested_enabled
     drop = ("detail_note", "detail_notice") if effective is True else ("detail_note", "detail_notice", "panic_choice_available")
@@ -1026,5 +1018,6 @@ def recent_wakes(drive_root, places, *, live_wake_task_id: str = "", now: float 
                      "checks": row.get("safety_checks", []), "note": notes.get(task_id),
                      **({"summary": first_sentence(row["wake_summary"])} if isinstance(row.get("wake_summary"), str) and row["wake_summary"] else {}),
                      **({"said_owner": bool(row["owner_message_sent"])} if "owner_message_sent" in row else {}),
+                     **({"spoke_elsewhere": True} if row.get("spoke_elsewhere") is True else {}),
                      **{k: row[k] for k in TASK_COST_META_FIELDS if k in row}})
     return rows

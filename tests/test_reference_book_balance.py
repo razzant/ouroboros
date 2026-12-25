@@ -4,9 +4,9 @@ The opt-in lane (tests/test_reference_book_budgets.py) compares a supplied contr
 here the same measurement reaches Ouroboros when it writes book text,
 runs the commit gate's free checks before a paid reviewer and asks for codebase health.
 
-The size rule follows what a mind carries (owner decision 2A, 25.11.2026): BIBLE.md, the prompts and the rendered
-Body Map ride every request and owe their growth; a book and a standalone document are read on demand, so their
-size delta is a stated fact under no rule (``ruled=False``), and a book chapter past one default read is named.
+Each line says where its text goes. BIBLE.md, SYSTEM.md and the rendered Body Map are parts of the first request, the
+other prompts travel outside it: when one of them grew, the note states the size rule, which only the lane measures. A
+book and a standalone document are read on demand (``ruled=False``), and a chapter past one default read is named.
 """
 from __future__ import annotations
 
@@ -19,11 +19,12 @@ import pytest
 from ouroboros.reference_books import (
     BODY_MAP_TEXT,
     BOOK_ENTRYPOINTS,
-    BOOK_GROWTH_RULE,
     CHAPTER_BAND_RULE,
     CHAPTER_READ_LINES,
+    SIZE_RULE,
     STANDALONE_DOCS,
     UnmeasuredText,
+    body_map_sizes,
     book_balance_note,
     book_balances,
     book_source_sizes,
@@ -41,7 +42,7 @@ from tests._reference_book_fixtures import BODY, CHAPTER, ENTRY, _book_repo, _gi
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 ATLAS = "\n## Reference Atlas\n\n- [DESIGN.md](DESIGN.md) — how the screens look.\n"
-FACT = "[a fact: read on demand, under no size rule]"
+ON_DEMAND, IN_REQUEST = "[read on demand]", "[part of the first request]"
 OPENING = ("The first chapter.", "The first chapter, grown.")  # the chapter opening the Map carries; +7 bytes
 
 
@@ -91,8 +92,8 @@ def test_published_feature_keeps_contribution_growth(tmp_path, remote, url):
     _git(clone, "branch", f"--set-upstream-to={fork}/feature")
     assert _git(clone, "rev-parse", "@{upstream}") == _git(clone, "rev-parse", "HEAD")
     published, rendered = (_by_id(book_balances(clone, [CHAPTER]))[key] for key in ("architecture", BODY_MAP_TEXT))
-    # The book's committed growth is measured against the contribution base and stated as a fact: it owes nothing.
-    assert published.vs_head == 0 and published.vs_upstream == len("Committed growth.\n") and published.owed == 0
+    # The book's committed growth is measured against the contribution base and stated as a fact under no rule.
+    assert published.vs_head == 0 and published.vs_upstream == len("Committed growth.\n") and published.grown == 0
     assert not published.ruled and rendered.ruled and rendered.vs_upstream == 0  # below the opening: the Map is +0
     # Advance the official target independently: the measured base must be the
     # common ancestor, not this tip and not the feature-tracking upstream.
@@ -102,7 +103,7 @@ def test_published_feature_keeps_contribution_growth(tmp_path, remote, url):
     (clone / CHAPTER).write_text(BODY + "Committed growth.\nMore.\n", encoding="utf-8", newline="\n")
     balance = _by_id(book_balances(clone, [CHAPTER]))["architecture"]
     assert balance.vs_head == len("More.\n")
-    assert balance.vs_upstream == len("Committed growth.\nMore.\n") and balance.owed == 0
+    assert balance.vs_upstream == len("Committed growth.\nMore.\n") and balance.grown == 0
     assert balance.upstream == target and balance.merge_base == base
     assert target in render_book_balance(balance) and base in render_book_balance(balance)
     assert balance.changed == ((CHAPTER, len("More.\n")),)
@@ -147,7 +148,7 @@ def test_unknown_contribution_never_means_paid_even_with_measured_head(tmp_path,
         assert balance.vs_head == len(text.encode()) - len(BODY.encode())
         assert balance.vs_upstream is None
         note = book_balance_note(repo, [CHAPTER])
-        assert "contribution unknown" in note and "nothing owed" not in note
+        assert "contribution unknown" in note
 
 
 @pytest.mark.parametrize("suffix", ["", "Short.\n"])
@@ -158,8 +159,8 @@ def test_committed_growth_can_be_paid_in_the_worktree(tmp_path, suffix):
     text = BODY if not suffix else "# One\n\nThe first chapter.\n\n" + suffix
     (repo / CHAPTER).write_text(text, encoding="utf-8", newline="\n")
     balance = _by_id(book_balances(repo, [CHAPTER]))["architecture"]
-    assert balance.vs_head < 0 and balance.vs_upstream <= 0 and balance.owed == 0
-    assert "nothing owed" in book_balance_note(repo, [CHAPTER])
+    assert balance.vs_head < 0 and balance.vs_upstream <= 0 and balance.grown == 0
+    assert SIZE_RULE not in book_balance_note(repo, [CHAPTER])
 
 
 def test_the_first_official_remote_by_name_is_the_base_whatever_git_shows_beside_its_url(tmp_path, monkeypatch):
@@ -337,23 +338,22 @@ def test_balance_helper_does_not_import_runtime_state(tmp_path):
 
 
 def test_a_book_growth_is_a_stated_fact_and_the_maps_growth_states_the_rule(tmp_path):
-    """A book chapter's growth below its opening is a fact owing nothing (the Map stays +0); the same growth in the
-    chapter's opening, which every request carries in the Map, is owed and the note states the rule."""
+    """A book chapter's growth below its opening is a fact under no rule (the Map stays +0); the same growth in the
+    chapter's opening, which the first request carries in the Map, makes the note state the rule."""
     repo = _mapped_repo(tmp_path)
     (repo / CHAPTER).write_text(BODY + "Added.\n", encoding="utf-8", newline="\n")
     fact = book_balance_note(repo, [CHAPTER])
-    assert "Architecture book" in fact and "+7 B vs HEAD" in fact and FACT in fact
-    assert "Body Map" in fact and BOOK_GROWTH_RULE not in fact and "nothing owed" in fact and "\n" not in fact
+    assert "Architecture book" in fact and "+7 B vs HEAD" in fact and ON_DEMAND in fact
+    assert "Body Map" in fact and IN_REQUEST in fact and SIZE_RULE not in fact and "\n" not in fact
     (repo / CHAPTER).write_text(BODY.replace(*OPENING), encoding="utf-8", newline="\n")
     grown = book_balance_note(repo, [CHAPTER])
     rendered = _by_id(book_balances(repo, [CHAPTER]))[BODY_MAP_TEXT]
-    assert rendered.vs_head == rendered.vs_upstream == rendered.owed == len(" grown,") > 0
-    assert grown.startswith("ℹ️ Text growth:\n") and grown.endswith(BOOK_GROWTH_RULE)
-    assert render_book_balance(rendered) in grown and "nothing owed" not in grown
+    assert rendered.vs_head == rendered.vs_upstream == rendered.grown == len(" grown,") > 0
+    assert grown.startswith("ℹ️ Text growth:\n") and grown.endswith(SIZE_RULE)
+    assert render_book_balance(rendered) in grown and render_book_balance(rendered).endswith(IN_REQUEST)
     (repo / CHAPTER).write_text(BODY.replace(" and long enough to shorten", ""), encoding="utf-8", newline="\n")
     paid = book_balance_note(repo, [CHAPTER])
-    assert paid.startswith("ℹ️ Text growth:") and "nothing owed" in paid
-    assert BOOK_GROWTH_RULE not in paid and "\n" not in paid
+    assert paid.startswith("ℹ️ Text growth: ") and SIZE_RULE not in paid and "\n" not in paid
     assert book_balance_note(repo, ["notes.md"]) == ""
 
 
@@ -371,7 +371,7 @@ def test_the_body_map_balance_moves_only_with_what_the_map_carries(tmp_path):
     assert BODY_MAP_TEXT not in _by_id(book_balances(repo, ["notes.md", "BIBLE.md"]))  # no book source touched
 
 
-def test_a_standalone_documents_growth_is_a_stated_fact_never_owed(tmp_path):
+def test_a_standalone_documents_growth_is_a_stated_fact_that_says_where_it_goes(tmp_path):
     repo = _mapped_repo(tmp_path)
     design = "docs/DESIGN.md"
     assert design in STANDALONE_DOCS
@@ -381,11 +381,13 @@ def test_a_standalone_documents_growth_is_a_stated_fact_never_owed(tmp_path):
     _git(repo, "update-ref", "refs/remotes/canonical/ouroboros", "HEAD")
     (repo / design).write_text("# Design\n\nRules. More rules.\n", encoding="utf-8", newline="\n")
     (balance,) = book_balances(repo, [design])
-    assert (balance.book_id, balance.vs_head, balance.vs_upstream, balance.ruled, balance.owed) == (
+    assert (balance.book_id, balance.vs_head, balance.vs_upstream, balance.ruled, balance.grown) == (
         design, len(" More rules."), len(" More rules."), False, 0)
     note = book_balance_note(repo, [design])
-    assert note == f"ℹ️ Text growth: {render_book_balance(balance)}; nothing owed."
-    assert f"{design} " in note and FACT in note and BOOK_GROWTH_RULE not in note
+    assert note == f"ℹ️ Text growth: {render_book_balance(balance)}."
+    assert f"{design} " in note and SIZE_RULE not in note
+    # DESIGN's bible and headings stand in the first request, so it is not called a text read on demand.
+    assert "[its design bible and headings are part of the first request]" in note and ON_DEMAND not in note
 
 
 def test_a_chapter_past_one_default_read_is_named_with_the_band_rule(tmp_path):
@@ -394,16 +396,16 @@ def test_a_chapter_past_one_default_read_is_named_with_the_band_rule(tmp_path):
     long_chapter = BODY + "".join(f"Line {i}.\n" for i in range(lines - BODY.count("\n")))
     (repo / CHAPTER).write_text(long_chapter, encoding="utf-8", newline="\n")
     balance = _by_id(book_balances(repo, [CHAPTER]))["architecture"]
-    assert balance.over_read == ((CHAPTER, lines, len(long_chapter)),) and balance.owed == 0
+    assert balance.over_read == ((CHAPTER, lines, len(long_chapter)),) and balance.grown == 0
     note = book_balance_note(repo, [CHAPTER])
     assert f"[past one read: 01-one.md {lines:,} lines/{len(long_chapter):,} characters]" in note
-    assert note.startswith("ℹ️ Text growth:\n") and note.endswith(CHAPTER_BAND_RULE) and BOOK_GROWTH_RULE not in note
+    assert note.startswith("ℹ️ Text growth:\n") and note.endswith(CHAPTER_BAND_RULE) and SIZE_RULE not in note
     (repo / CHAPTER).write_text(BODY, encoding="utf-8", newline="\n")
     assert _by_id(book_balances(repo, [CHAPTER]))["architecture"].over_read == ()
     assert CHAPTER_BAND_RULE not in book_balance_note(repo, [CHAPTER])
 
 
-def test_note_never_calls_an_unmeasured_book_paid(tmp_path):
+def test_note_never_gives_an_unmeasured_book_a_number(tmp_path):
     repo = tmp_path / "fresh"
     repo.mkdir()
     (repo / "notes.md").write_text("notes\n", encoding="utf-8")
@@ -414,32 +416,32 @@ def test_note_never_calls_an_unmeasured_book_paid(tmp_path):
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
         (repo / path).write_text(text, encoding="utf-8", newline="\n")
     unmeasured = book_balance_note(repo, [CHAPTER])
-    assert "n/a vs HEAD" in unmeasured and "nothing owed" not in unmeasured
+    assert "n/a vs HEAD" in unmeasured and "contribution unknown" in unmeasured
     assert _by_id(book_balances(repo, [CHAPTER]))[BODY_MAP_TEXT].vs_head is None  # the Map's own n/a, not +0
     missing = ENTRY + "- [Two](architecture/02-missing.md)\n" + ATLAS  # a chapter list naming an absent file
     (repo / BOOK_ENTRYPOINTS["architecture"]).write_text(missing, encoding="utf-8", newline="\n")
     unavailable = book_balance_note(repo, [CHAPTER])
     assert "Architecture book balance unavailable" in unavailable and "Body Map balance unavailable" in unavailable
     measured = _mapped_repo(tmp_path / "measured")
-    assert "nothing owed" in book_balance_note(measured, [CHAPTER])
+    assert "unavailable" not in book_balance_note(measured, [CHAPTER])
     # A tree without the Reference Atlas still renders the Map every request carries: it is measured, not absent.
     pre_atlas = _book_repo(tmp_path / "pre-atlas")
-    assert "Body Map " in (note := book_balance_note(pre_atlas, [CHAPTER])) and "nothing owed" in note
+    assert "Body Map " in (note := book_balance_note(pre_atlas, [CHAPTER]))
     assert "unavailable" not in note and "absent" not in note
 
 
 def test_a_text_absent_here_is_named_and_one_there_but_unreadable_is_never_paid(tmp_path, monkeypatch):
     """Absent, unreadable and measured are three states. A touched document that is not there is named as absent (a
-    fact; nothing owed). A book that is there but denied is named with why, beside the Map rendered from it, on the
-    edit's note and in codebase health, and is never called paid."""
+    fact). A book that is there but denied is named with why, beside the Map rendered from it, on the edit's note and
+    in codebase health, and is given no number."""
     from types import SimpleNamespace
 
     from ouroboros.tools import health
 
     repo = _mapped_repo(tmp_path)
-    assert book_balance_note(repo, ["docs/DESIGN.md"]) == "ℹ️ Text growth: docs/DESIGN.md is absent here; nothing owed."
+    assert book_balance_note(repo, ["docs/DESIGN.md"]) == "ℹ️ Text growth: docs/DESIGN.md is absent here."
     readable = book_balance_note(repo, [CHAPTER])
-    assert "unavailable" not in readable and "nothing owed" in readable
+    assert "unavailable" not in readable
     assert "balance unavailable" not in health._codebase_health(SimpleNamespace(repo_dir=repo))
     chapter, real_read = repo / CHAPTER, pathlib.Path.read_bytes
 
@@ -451,7 +453,7 @@ def test_a_text_absent_here_is_named_and_one_there_but_unreadable_is_never_paid(
     monkeypatch.setattr(pathlib.Path, "read_bytes", denied)
     unreadable = book_balance_note(repo, [CHAPTER])
     assert "Architecture book balance unavailable: " in unreadable and "Body Map balance unavailable: " in unreadable
-    assert "Permission denied" in unreadable and "nothing owed" not in unreadable
+    assert "Permission denied" in unreadable
     assert "Architecture book balance unavailable: " in health._codebase_health(SimpleNamespace(repo_dir=repo))
 
 
@@ -474,9 +476,9 @@ def test_note_discloses_an_unavailable_book_beside_a_measured_book(tmp_path, mis
     complete = book_balance_note(repo, paths)
     readable_only = book_balance_note(repo, [readable])
     assert "unavailable" not in complete
-    # A book's growth (below a chapter's opening) is a fact: nothing is owed with or without it.
-    assert "nothing owed" in complete and BOOK_GROWTH_RULE not in complete
-    assert (FACT in complete) and (f"{'+7' if growth else '+0'} B vs HEAD" in complete)
+    # A book's growth (below a chapter's opening) is a fact: the rule is stated neither with it nor without it.
+    assert SIZE_RULE not in complete and ON_DEMAND in complete
+    assert f"{'+7' if growth else '+0'} B vs HEAD" in complete
 
     (repo / missing).unlink()
     partial = book_balance_note(repo, paths)
@@ -484,15 +486,12 @@ def test_note_discloses_an_unavailable_book_beside_a_measured_book(tmp_path, mis
     readable_id = "development" if missing_book == "architecture" else "architecture"
     assert render_book_balance(_by_id(book_balances(repo, [readable]))[readable_id]) in partial
     assert "Body Map balance unavailable" in partial  # rendered from both books: unmeasured without either
-    assert "nothing owed" not in partial
-    assert BOOK_GROWTH_RULE not in partial
+    assert SIZE_RULE not in partial
     # The readable book's own line is unchanged by the other book's absence; the Map, rendered from both books, is
-    # not: with either book there but unreadable it is unmeasured, never called paid and never a Map that shrank by
-    # the handbook's chapter list.
+    # not: with either book there but unreadable it is unmeasured, never a Map that shrank by the handbook's list.
     alone = book_balance_note(repo, [readable])
     assert render_book_balance(_by_id(book_balances(repo, [readable]))[readable_id]) in alone
     assert render_book_balance(_by_id(book_balances(repo, [readable]))[readable_id]) in readable_only
-    assert "nothing owed" not in alone, alone
     if missing_book == "architecture":
         assert "Body Map balance unavailable" in alone
     assert book_balance_note(repo, ["notes.md"]) == ""
@@ -525,9 +524,9 @@ def test_a_body_book_edit_carries_the_balance(subtests, tmp_path, monkeypatch):
             _git(system, "update-ref", "refs/remotes/canonical/ouroboros", "HEAD")
             result = str(registry.execute(tool, GROW[tool]))
             assert result.startswith("✅"), result[:300]
-            # The chapter grew below its opening: a stated fact beside the Map at +0, nothing owed, no rule.
-            assert "ℹ️ Text growth: " in result and "Architecture book" in result and FACT in result
-            assert "Body Map" in result and "nothing owed" in result and BOOK_GROWTH_RULE not in result
+            # The chapter grew below its opening: a stated fact beside the Map at +0, no rule.
+            assert "ℹ️ Text growth: " in result and "Architecture book" in result and ON_DEMAND in result
+            assert "Body Map" in result and IN_REQUEST in result and SIZE_RULE not in result
 
 
 def test_a_foreign_project_or_a_non_book_path_gets_no_balance(subtests, tmp_path, monkeypatch):
@@ -550,15 +549,15 @@ def test_a_foreign_project_or_a_non_book_path_gets_no_balance(subtests, tmp_path
 
 def test_the_commit_gate_states_the_staged_books_balance_in_its_diff_pulse(tmp_path):
     """The gate's free checks carry the touched books' balance once, inside the diff
-    pulse they show before the panel: the rule when the Map grew, "nothing owed" when
-    only the book grew or it was paid; the readiness warnings no longer repeat it in a second rendering."""
+    pulse they show before the panel, with the rule only when the Map grew; the readiness warnings no longer repeat it
+    in a second rendering."""
     from ouroboros.tools import commit_gate
     from ouroboros.tools.registry import ToolContext
     from ouroboros.tools.review_helpers import check_worktree_readiness
 
     repo = _mapped_repo(tmp_path / "body")
-    # The chapter's opening grows the Map (owed, the rule); its body grows the book alone (a fact); a shorter body pays.
-    for text, owed in ((BODY.replace(*OPENING), True), (BODY + "Added.\n", False),
+    # The chapter's opening grows the Map (the rule); its body grows the book alone (a fact); a shorter body neither.
+    for text, ruled in ((BODY.replace(*OPENING), True), (BODY + "Added.\n", False),
                        (BODY.replace(" and long enough to shorten", ""), False)):
         (repo / CHAPTER).write_text(text, encoding="utf-8", newline="\n")
         _git(repo, "add", CHAPTER)
@@ -567,14 +566,14 @@ def test_the_commit_gate_states_the_staged_books_balance_in_its_diff_pulse(tmp_p
         commit_gate.deterministic_preflight(ctx, "docs: one chapter", [CHAPTER])
         [size] = [line for line in progress if line.startswith("Size (information):")]
         assert "Diff pulse since canonical/ouroboros merge-base" in size and "Architecture book" in size
-        assert "Body Map" in size and FACT in size
-        assert (BOOK_GROWTH_RULE in size) is owed and ("nothing owed" in size) is not owed
+        assert "Body Map" in size and ON_DEMAND in size and IN_REQUEST in size
+        assert (SIZE_RULE in size) is ruled
         assert not [w for w in check_worktree_readiness(repo, paths=[CHAPTER]) if "book" in w]
 
 
-def test_bible_and_the_prompts_are_ruled_texts(tmp_path):
-    """BIBLE.md and the prompt files (one text) ride every request: their growth is owed and the note states the rule
-    (the books were ruled texts too before 25.11.2026; their growth is now a fact)."""
+def test_bible_system_and_the_other_prompts_each_have_their_line(tmp_path):
+    """BIBLE.md and SYSTEM.md are parts of the first request, the other prompt files together travel outside it: each
+    has its own line that says so, and the growth of any of them makes the note state the rule."""
     for path, text in {"BIBLE.md": "# BIBLE\n\nP0.\n", "prompts/SYSTEM.md": "system words\n",
                        "prompts/SAFETY.md": "safety\n", "prompts/notes/extra.md": "not a prompt\n",
                        "notes.md": "notes\n"}.items():
@@ -587,22 +586,25 @@ def test_bible_and_the_prompts_are_ruled_texts(tmp_path):
     _git(tmp_path, "update-ref", "refs/remotes/canonical/ouroboros", "HEAD")
     assert [ruled_text_of(path) for path in ("BIBLE.md", "prompts/SYSTEM.md", "prompts\\SAFETY.md",
                                              "prompts/notes/extra.md", "docs/BIBLE.md")] == [
-        "constitution", "prompts", "prompts", "", ""]
-    assert ruled_text_sizes(tmp_path, "prompts", "HEAD") == {"prompts/SAFETY.md": 7, "prompts/SYSTEM.md": 13}
-    # Words moved between prompt files cost nothing.
+        "constitution", "system", "prompts", "", ""]
+    assert ruled_text_sizes(tmp_path, "system", "HEAD") == {"prompts/SYSTEM.md": 13}
+    assert ruled_text_sizes(tmp_path, "prompts", "HEAD") == ruled_text_sizes(tmp_path, "prompts") == {"prompts/SAFETY.md": 7}
+    # Words that left SYSTEM.md for another prompt: one line shrank, the other grew by as much.
     (tmp_path / "prompts/SYSTEM.md").write_text("system\n", encoding="utf-8", newline="\n")
     (tmp_path / "prompts/SAFETY.md").write_text("safety words\n", encoding="utf-8", newline="\n")
-    (prompts,) = book_balances(tmp_path, ["prompts/SYSTEM.md"])
-    assert (prompts.book_id, prompts.size, prompts.vs_head, prompts.vs_upstream, prompts.owed) == ("prompts", 20, 0, 0, 0)
-    quiet = book_balance_note(tmp_path, ["prompts/SYSTEM.md"])
-    assert quiet.startswith("ℹ️ Text growth: Prompts 20 B") and "nothing owed" in quiet
+    moved = _by_id(book_balances(tmp_path, ["prompts/SYSTEM.md", "prompts/SAFETY.md"]))
+    assert [(moved[key].size, moved[key].vs_head, moved[key].vs_upstream, moved[key].grown) for key in ("system", "prompts")] == [
+        (7, -6, -6, 0), (13, 6, 6, 6)]
+    for edited in ("prompts/SYSTEM.md", "prompts/SAFETY.md"):  # an edit names one file, and the note shows both sides
+        note = book_balance_note(tmp_path, [edited])
+        assert "SYSTEM.md 7 B: -6 B vs HEAD" in note and "Other prompts 13 B: +6 B vs HEAD" in note and note.endswith(SIZE_RULE)
     # A new prompt file and a longer BIBLE are growth, and the note states the rule.
     (tmp_path / "prompts/NEW.md").write_text("new\n", encoding="utf-8", newline="\n")
     (tmp_path / "BIBLE.md").write_text("# BIBLE\n\nP0. P1.\n", encoding="utf-8", newline="\n")
     grown = book_balance_note(tmp_path, ["prompts/NEW.md", "BIBLE.md"])
-    assert grown.startswith("ℹ️ Text growth:\n") and grown.endswith(BOOK_GROWTH_RULE)
-    assert "BIBLE.md 17 B: +4 B vs HEAD" in grown and "Prompts 24 B: +4 B vs HEAD" in grown
-    assert "(NEW +4, SAFETY +6, SYSTEM -6)" in grown
+    assert grown.startswith("ℹ️ Text growth:\n") and grown.endswith(SIZE_RULE)
+    assert "BIBLE.md 17 B: +4 B vs HEAD" in grown and "Other prompts 17 B: +10 B vs HEAD" in grown
+    assert "(NEW +4, SAFETY +6) [sent outside the first request]" in grown
     # Other Markdown is not a ruled text.
     assert book_balance_note(tmp_path, ["prompts/notes/extra.md", "notes.md"]) == ""
     # A Windows checkout's CRLF copy of an unchanged file is not growth.
@@ -743,13 +745,13 @@ def test_an_earlier_side_is_a_delta_absent_or_unknown_and_an_unknown_side_prices
         (repo / path).write_text(text, encoding="utf-8", newline="\n")
     # Absent at HEAD, a fact: n/a, and the file is a whole addition.
     new = book_balance_note(repo, [prompt, design])
-    assert "Prompts 21 B: n/a vs HEAD" in new and "(SYSTEM +21)" in new and "(DESIGN +28)" in new
+    assert "SYSTEM.md 21 B: n/a vs HEAD" in new and "(SYSTEM +21)" in new and "(DESIGN +28)" in new
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "a prompt and a standalone document")
     _git(repo, "update-ref", "refs/remotes/canonical/ouroboros", "HEAD")
     measured = book_balance_note(repo, [prompt, design])
-    assert "Prompts 21 B: +0 B vs HEAD, +0 B vs " in measured and "docs/DESIGN.md 28 B: +0 B vs HEAD" in measured
-    assert "nothing owed" in measured and "unavailable" not in measured
+    assert "SYSTEM.md 21 B: +0 B vs HEAD, +0 B vs " in measured and "docs/DESIGN.md 28 B: +0 B vs HEAD" in measured
+    assert "unavailable" not in measured
     # There but unreadable: the unchanged HEAD blob of each is moved aside, the working files stay readable.
     held = []
     for path in (prompt, design):
@@ -763,46 +765,49 @@ def test_an_earlier_side_is_a_delta_absent_or_unknown_and_an_unknown_side_prices
     finally:
         for aside, blob in held:
             aside.rename(blob)
-    for text_id, name, size in (("prompts", "Prompts", 21), (design, design, 28)):
+    for text_id, name, size in (("system", "SYSTEM.md", 21), (design, design, 28)):
         balance = by_id[text_id]
         assert (balance.size, balance.vs_head, balance.vs_upstream, balance.changed) == (size, None, None, ())
         assert "cannot be read here" in balance.head_unknown and balance.base_unknown
         assert f"{name} {size:,} B: unavailable at HEAD (" in unknown
     assert "+0 B" not in unknown and "SYSTEM +" not in unknown and "DESIGN +" not in unknown and "n/a" not in unknown
-    assert "nothing owed" not in unknown and "contribution unknown" in unknown
+    assert "contribution unknown" in unknown
     assert book_balance_note(repo, [prompt, design]) == measured  # restored
 
 
-def test_a_base_that_rendered_no_map_is_said_so_never_priced_with_todays_renderer(tmp_path):
-    """The Map's balance against a revision renders that revision's books with the running code, a comparison of
-    sources. A revision whose own code had no Map renderer sent no Map: the balance says so there, with no delta,
-    as the size lane measures it (``map_renderer_at``: one answer for both); once the base renders one, the same
-    edit is a measured delta again."""
+def test_the_map_is_measured_as_rendered_and_never_smaller_for_being_unread(tmp_path, monkeypatch):
+    """Absent (no Architecture book): no Map, a fact. Measured: what the renderer makes of the sources, without a
+    handbook the tree does not hold too. There but unreadable (a denied handbook, a listed chapter that is gone, a
+    revision whose objects cannot be read): ``UnmeasuredText``, never a smaller Map."""
     from ouroboros import reference_books as books
 
-    repo = _mapped_repo(tmp_path)
-    renderer = repo / "ouroboros" / "reference_books.py"
-    renderer.write_text("# the book contract, before the Map\n", encoding="utf-8", newline="\n")
-    _git(repo, "commit", "-qam", "a base whose code renders no Map")
-    base = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "update-ref", "refs/remotes/canonical/ouroboros", base)
-    renderer.write_text("# the book contract\ndef body_map(): ...\n", encoding="utf-8", newline="\n")
-    _git(repo, "commit", "-qam", "the contribution that renders the Map")
-    assert (books.map_renderer_at(repo, base), books.map_renderer_at(repo, "HEAD")) == (False, True)
-    assert books.revision_body_map_sizes(repo, base) is None  # the lane: no earlier Map, nothing compared
-    (repo / CHAPTER).write_text(BODY.replace(*OPENING), encoding="utf-8", newline="\n")
-    grown = len(OPENING[1]) - len(OPENING[0])
-    rendered = _by_id(book_balances(repo, [CHAPTER]))[BODY_MAP_TEXT]
-    assert (rendered.vs_head, rendered.vs_upstream, rendered.base_unknown) == (grown, None, books.NO_MAP_RENDERED)
-    line = render_book_balance(rendered)
-    assert line == (f"Body Map {rendered.size:,} B: +{grown} B vs HEAD, no Map rendered at "
-                    f"refs/remotes/canonical/ouroboros (merge-base {base})")
-    assert rendered.owed == grown  # what is known to have grown: this edit against HEAD
-    # The book itself has both sides at that base: its delta is measured there as before.
-    assert _by_id(book_balances(repo, [CHAPTER]))["architecture"].vs_upstream == grown
-    # The same edit against a base that renders a Map: a measured delta.
-    _git(repo, "update-ref", "refs/remotes/canonical/ouroboros", "HEAD")
-    again = _by_id(book_balances(repo, [CHAPTER]))[BODY_MAP_TEXT]
-    assert (again.vs_head, again.vs_upstream, again.base_unknown) == (grown, grown, "")
-    with pytest.raises(UnmeasuredText, match="cannot be listed"):
-        books.map_renderer_at(repo, "0" * 40)
+    (tmp_path / "empty").mkdir()
+    assert body_map_sizes(tmp_path / "empty") is None
+    repo = _mapped_repo(tmp_path / "repo")
+    handbook, rules = repo / BOOK_ENTRYPOINTS["development"], repo / "docs/development/01-one.md"
+    alone = body_map_sizes(repo)[BODY_MAP_TEXT]
+    assert body_map_sizes(repo, ref="HEAD") == {BODY_MAP_TEXT: alone}
+    rules.parent.mkdir(parents=True)
+    rules.write_text(BODY, encoding="utf-8", newline="\n")
+    handbook.write_text(ENTRY.replace("Architecture", "Development").replace("architecture/", "development/"),
+                        encoding="utf-8", newline="\n")
+    assert body_map_sizes(repo)[BODY_MAP_TEXT] > alone
+    real_read, native = pathlib.Path.read_bytes, books._git_bytes
+    with monkeypatch.context() as patched:
+        patched.setattr(pathlib.Path, "read_bytes", lambda self: (_ for _ in ()).throw(PermissionError(str(self)))
+                        if self == handbook else real_read(self))
+        with pytest.raises(UnmeasuredText, match="DEVELOPMENT.md"):
+            body_map_sizes(repo)
+    rules.unlink()
+    with pytest.raises(UnmeasuredText):
+        body_map_sizes(repo)
+    for failing in ("cat-file", "ls-tree"):
+        with monkeypatch.context() as patched:
+            patched.setattr(books, "_git_bytes",
+                            lambda root, *args, failing=failing, **kw: None if args[0] == failing else native(root, *args, **kw))
+            with pytest.raises(UnmeasuredText):
+                body_map_sizes(repo, ref="HEAD")
+            if failing == "ls-tree":  # a revision that cannot even be listed does not lack BIBLE.md
+                with pytest.raises(UnmeasuredText):
+                    ruled_text_sizes(repo, "constitution", "HEAD")
+    assert ruled_text_sizes(repo, "constitution", "HEAD") is None

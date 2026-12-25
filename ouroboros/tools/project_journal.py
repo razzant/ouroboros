@@ -14,13 +14,12 @@ project (e.g. when curating from the штаб).
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import pathlib
 from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple
 
-from ouroboros.dialogue_provenance import PRESENCE_BINDING_AUTHORITY_KEY, is_presence_task, presence_caller_binding
+from ouroboros.dialogue_provenance import is_presence_task, presence_caller_binding
 from ouroboros.focus import normalize_focus
 from ouroboros.project_facts import (
     explicit_project_id_ok,
@@ -94,20 +93,20 @@ def _focus_root(ctx: ToolContext) -> pathlib.Path:
     return pathlib.Path(str(metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", "") or getattr(ctx, "drive_root", "")))
 
 
-def _bound_continue_root(ctx: ToolContext) -> bool:
-    """A Continue of a place-bound work, admitted into a Project: it inherits the binding but speaks nowhere and is
-    that Project's own root. Focus-only: its other journal scopes stay those of work acting for a binding."""
-    metadata, task, child, _role, _root = _actor_facts(ctx)
-    return bool(not child and not is_presence_task(task) and isinstance(metadata.get(PRESENCE_BINDING_AUTHORITY_KEY), dict)
-                and _admitted_continuation(metadata) and _bound_project(_focus_root(ctx), str(getattr(ctx, "task_id", "") or "")))
+def _place_work(ctx: ToolContext) -> bool:
+    """An independent work a confirmed place started, never the turn that answers there (it carries its event's identity).
+    Focus-only: its other journal scopes stay those of work acting for a binding."""
+    from ouroboros.tool_access_roots import scoped_read_actor
+
+    return scoped_read_actor(ctx) == "place" and not _actor_facts(ctx)[0].get("presence_event_identity")
 
 
 def may_publish_focus(ctx: ToolContext) -> bool:
-    """Whether this actor's focus line is its own to publish: an independent root or a bound Continue
-    (``_bound_continue_root``), never a child or a speaker (``_update_focus``'s rule; its one exception, a
+    """Whether this actor's focus line is its own to publish: an independent root, a place's work included
+    (``_place_work``), never a child or a place's answering turn (``_update_focus``'s rule; its one exception, a
     Project-bound inline speaker, is Presence).
     The round's facts name an absent line only for such an actor in the pool (a live direct turn answers in chat)."""
-    return _scope_authority(ctx)[0] == "root" or _bound_continue_root(ctx)
+    return _scope_authority(ctx)[0] == "root" or _place_work(ctx)
 
 
 def _project_scope(ctx: ToolContext, explicit: Any, *, write: bool = False, journal: bool = True) -> tuple[str, str, str]:
@@ -485,7 +484,7 @@ def _journal_read(
     page = journal_page(_READ_SOURCES[source](pid), pid, source, take=take, skip=skip,
                         snapshot=str(snapshot or "").strip().lower())
     return page if not page.startswith("JOURNAL_READ_SNAPSHOT_CHANGED") else _publish_tool_result(ctx, ToolResult(
-        status="error", code="TOOL_REPORTED_FAILURE", text=page))  # a refused cursor, its text as focus reads it
+        status="error", code="TOOL_REPORTED_FAILURE", text=page))  # a refused cursor
 
 
 def _workpad_page(ctx: ToolContext, project_id: Any = "") -> Tuple[str, Optional[bytes], str]:
@@ -543,117 +542,6 @@ def _workpad_write(ctx: ToolContext, content: Optional[str] = None, project_id: 
                       source_type=str((metadata if isinstance(metadata, dict) else {}).get("delegation_role") or "task"))
 
 
-_FOCUS_SOURCE_REFUSAL_PREFIXES = (
-    "⚠️", "JOURNAL_READ_SNAPSHOT_CHANGED", "CHAT_HISTORY_SNAPSHOT_CHANGED",
-)
-# A focus points at ONE bounded page of an existing reader; a retained answer is
-# a cognitive artifact, not a mirror of the store. Larger answers are refused
-# with the repair the reader has (a narrower page; the workpad has none), never clipped.
-_FOCUS_SOURCE_MAX_BYTES = 256 * 1024
-
-
-def _read_focus_source(ctx: ToolContext, source: Dict[str, Any]) -> Tuple[Optional[str], str]:
-    """Answer the focus source_ref through the very reader it names, as the caller.
-
-    Returns ``(text, "")`` when the reader answered, else ``("", reason)``.  The
-    call runs under the caller's own authority (the same scope checks the
-    reader applies to the model), so a focus cannot retain what its author
-    could not read.  A typed refusal, a snapshot mismatch or a failed history
-    read is NOT evidence: the focus is refused instead of pointing at nothing.
-    """
-    reader = str(source.get("reader") or "")
-    args = {key: item for key, item in source.items() if key != "reader"}
-    # The same admission the registry applies to a direct call of that reader:
-    # a task whose contract withholds `journal_read` cannot read it through
-    # update_focus either (and a consciousness Observe level keeps its argument
-    # refusals).  Retention never widens what the caller could dispatch.
-    try:
-        from ouroboros.tools.registry_guards import _capability_resource_guard_result
-
-        guard = _capability_resource_guard_result(ctx, reader, dict(args))
-    except Exception as exc:  # a guard that cannot be consulted is not permission
-        log.debug("focus source guard failed", exc_info=True)
-        return "", f"{reader} admission could not be established ({type(exc).__name__})"
-    if guard is not None:
-        return "", f"{reader} withheld for this task: {str(getattr(guard, 'text', '') or '').splitlines()[0][:160]}"
-    try:
-        if reader == "journal_read":
-            text = _journal_read(ctx, project_id=str(args.get("project_id") or ""),
-                                 offset=int(args.get("offset") or 0), snapshot=str(args.get("snapshot") or ""))
-        elif reader == "workpad_read":  # the page's own bytes, as captured: not the read's revision line
-            pid, raw, refusal = _workpad_page(ctx, str(args.get("project_id") or ""))
-            text = refusal or (_empty_workpad(pid) if raw is None else raw.decode("utf-8"))
-        elif reader == "recent_tasks":
-            from ouroboros.tools.recent_tasks import _handle_recent_tasks
-            text = _handle_recent_tasks(ctx, offset=int(args.get("offset") or 0), snapshot=str(args.get("snapshot") or ""))
-        elif reader == "live_roots":
-            from ouroboros.tools.recent_tasks import _handle_live_roots
-            text = _handle_live_roots(ctx, offset=int(args.get("offset") or 0), snapshot=str(args.get("snapshot") or ""))
-        elif reader == "get_task_result":
-            from ouroboros.task_status import load_effective_task_result
-            from ouroboros.task_status import SETTLED_STATUSES
-            from ouroboros.routing_wait import is_emitted_admission_stub
-            from ouroboros.tool_access import canonical_data_root
-            from ouroboros.tools.control_task_results import _get_task_result
-            row = load_effective_task_result(canonical_data_root(ctx), str(args.get("task_id") or ""))
-            if not row or is_emitted_admission_stub(row) or str(row.get("status") or "") not in SETTLED_STATUSES:
-                # The reader's unavailable/pending/running answers are prose
-                # without a typed marker; a task with no settled result is not a
-                # source (its live text is "Task is running.").
-                return "", f"{reader} refused: task {args.get('task_id')} unknown, admission pending or not yet settled"
-            text = _get_task_result(ctx, task_id=str(args.get("task_id") or ""))
-        elif reader == "chat_history":
-            from ouroboros.tools.control_runtime import _chat_history
-            text = _chat_history(ctx, offset=int(args.get("offset") or 0), snapshot=str(args.get("snapshot") or ""))
-        else:
-            return "", f"reader {reader!r} has no resolver"
-    except Exception as exc:  # a reader that raised answered nothing
-        log.debug("focus source read failed", exc_info=True)
-        return "", f"{reader} raised {type(exc).__name__}"
-    body = str(text or "")
-    stripped = body.lstrip()
-    if not stripped:
-        return "", f"{reader} answered nothing"
-    if stripped.startswith(_FOCUS_SOURCE_REFUSAL_PREFIXES):
-        return "", f"{reader} refused: {stripped.splitlines()[0][:160]}"
-    if stripped.startswith("{"):
-        try:
-            payload = json.loads(stripped)
-        except ValueError:
-            payload = None
-        if isinstance(payload, dict) and (payload.get("ok") is False or payload.get("error")):
-            error = payload.get("error")
-            code = error.get("code") if isinstance(error, dict) else payload.get("host_code")
-            return "", f"{reader} refused: {code or 'typed error'}"
-    if len(body.encode("utf-8")) > _FOCUS_SOURCE_MAX_BYTES:
-        return "", (f"{reader} answered {len(body.encode('utf-8'))} bytes, above the {_FOCUS_SOURCE_MAX_BYTES}-byte "
-                    "focus source bound; " + ("the workpad has no narrower page: name another reader, or fold the page "
-                                              "with workpad_write first" if reader == "workpad_read" else
-                                              "point the focus at a narrower page (offset/snapshot) or a smaller reader"))
-    return body, ""
-
-
-def _retain_focus_source(canonical: pathlib.Path, task_id: str, source: Dict[str, Any], body: str) -> Dict[str, Any]:
-    """Store the reader's exact answer write-once on the canonical root; return the handle.
-
-    The handle is the native ``task_source`` ref minus its ``read`` block: peers
-    resolve it through ``get_task_result(include_focus_source=True)`` against the
-    same canonical root the durable task result lives on, not through the
-    author's own (possibly forked) ``artifact_store``. The catalogue directory and
-    the name prefix are the reader's own canonical definitions
-    (``task_finalization``), so this writer and the cross-focus reader admit the
-    same placement and cannot drift apart.
-    """
-    from ouroboros.artifacts import store_actor_source_bytes
-    from ouroboros.task_finalization import FOCUS_SOURCE_CATEGORY_DIR, FOCUS_SOURCE_NAME_PREFIX
-
-    ref = store_actor_source_bytes(canonical, task_id,
-                                   category=pathlib.PurePosixPath(FOCUS_SOURCE_CATEGORY_DIR).name,
-                                   source_id=f"{FOCUS_SOURCE_NAME_PREFIX}{source.get('reader')}",
-                                   data=body.encode("utf-8"), extension="md")
-    return {key: ref[key] for key in ("kind", "root", "path", "size", "sha256")}
-
-
 def _offered_work_name(metadata: Dict[str, Any], work_name: Any, turn: bool) -> Tuple[str, str, str]:
     """``(work id, cleaned name, "")``, ``("", "", why it is ignored)``, or all empty when none was offered. The work
     is the one this root's own admission recorded, so no caller can name another."""
@@ -679,8 +567,9 @@ def _bound_project(root: Any, task_id: str) -> str:
         return ""
 
 
-def _update_focus(ctx: ToolContext, text: str, source_ref: Any, work_name: Any = "") -> str:
-    """Publish one short authored focus onto this live root's existing records."""
+def _update_focus(ctx: ToolContext, text: str, work_name: Any = "", source_ref: Any = None) -> str:
+    """Publish one short authored focus onto this live root's existing records. ``source_ref`` is an older call's
+    argument (``_hidden_legacy_params``): accepted, never read."""
     metadata = getattr(ctx, "task_metadata", {})
     metadata = metadata if isinstance(metadata, dict) else {}
     task_contract = getattr(ctx, "task_contract", {})
@@ -696,18 +585,10 @@ def _update_focus(ctx: ToolContext, text: str, source_ref: Any, work_name: Any =
     inline = bool(authority == "presence" and is_presence_task(task) and task_id
                   and metadata.get("presence_event_identity") and not metadata.get("parent_task_id")
                   and _bound_project(canonical, task_id))
-    if not inline and (authority != "root" or is_presence_task(task)) and not _bound_continue_root(ctx):
+    if not inline and (authority != "root" or is_presence_task(task)) and not _place_work(ctx):
         return "⚠️ TOOL_FORBIDDEN (update_focus): only an independent project/root task may publish focus"
     if not task_id:
         return "⚠️ TOOL_ARG_ERROR (update_focus): task_id is required"
-    # The schema requires only ``reader``; a project reader without an explicit
-    # project_id means the caller's own current project (the handler canonicalizes
-    # what the provider was allowed to omit).
-    if isinstance(source_ref, dict) and str(source_ref.get("reader") or "") in ("journal_read", "workpad_read") \
-            and not str(source_ref.get("project_id") or "").strip():
-        own_project = str(placed_project_id(ctx) or "").strip()
-        if own_project:
-            source_ref = {**source_ref, "project_id": own_project}
     from ouroboros.presence_runner import presence_turn_is_live
     from ouroboros.task_results import STATUS_RUNNING, load_task_result, write_task_result
 
@@ -738,24 +619,9 @@ def _update_focus(ctx: ToolContext, text: str, source_ref: Any, work_name: Any =
         if isinstance(current, dict) and not _live(current):
             return "⚠️ FOCUS_TASK_NOT_LIVE (update_focus): the current task is no longer live"
     try:
-        focus = normalize_focus(text, source_ref, task_id=task_id)
+        focus = normalize_focus(text, task_id=task_id)
     except ValueError as exc:
-        return f"⚠️ TOOL_ARG_ERROR (update_focus): {exc}"
-    # A source_ref is a pointer; the pointer must identify evidence after this
-    # task goes dormant (a workpad or live-root page is rewritten by then).  Read
-    # it now through the named reader and retain the exact answer beside the
-    # focus, so peers read what the author saw rather than what the page says
-    # later.  A source that cannot be read is not a source.
-    body, refusal = _read_focus_source(ctx, focus["source_ref"])
-    if refusal:
-        return f"⚠️ FOCUS_SOURCE_UNRESOLVED (update_focus): {refusal}"
-    try:
-        handle = _retain_focus_source(canonical, task_id, focus["source_ref"], body)
-        focus = normalize_focus(text, source_ref, task_id=task_id,
-                                authored_at=focus["authored_at"], source_handle=handle)
-    except (OSError, ValueError) as exc:
-        log.debug("focus source retention failed", exc_info=True)
-        return f"⚠️ FOCUS_SOURCE_UNRETAINED (update_focus): the source answer could not be retained ({type(exc).__name__})"
+        return f"⚠️ TOOL_ARG_ERROR (update_focus): {exc}. Nothing was published; an earlier line stays as it was."
 
     def _project(current: Dict[str, Any], fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not _live(current):
@@ -832,6 +698,9 @@ def _update_focus(ctx: ToolContext, text: str, source_ref: Any, work_name: Any =
     return f"{receipt} work_name ignored: {naming_refused}." if naming_refused else receipt
 
 
+setattr(_update_focus, "_hidden_legacy_params", ("source_ref",))
+
+
 def get_tools() -> List[ToolEntry]:
     common = {
         "project_id": {
@@ -852,8 +721,7 @@ def get_tools() -> List[ToolEntry]:
                     "OTHER live roots see it, and the owner reads it under the work's name, while this task is "
                     "unsettled (waits included), until replaced; "
                     "after settlement it is history. It is task-scoped, not a project-level record; "
-                    "journal/workpad writes do not publish it and nothing refreshes it. source_ref names a "
-                    "reader whose current answer is retained as evidence."
+                    "journal/workpad writes do not publish it and nothing refreshes it."
                 ),
                 "parameters": {
                     "type": "object",
@@ -862,27 +730,11 @@ def get_tools() -> List[ToolEntry]:
                         "work_name": {"type": "string", "description": (
                             "Only when your Continue work order says the work has no name yet: a short name of its "
                             "subject that stays across Continues, never its status. The answer says if it was taken.")},
-                        "source_ref": {
-                            "type": "object",
-                            "description": "Reference to an existing bounded reader; this carries no content or path.",
-                            "properties": {
-                                "reader": {"type": "string", "enum": [
-                                    "journal_read", "workpad_read", "recent_tasks",
-                                    "get_task_result", "chat_history", "live_roots",
-                                ]},
-                                "project_id": {"type": "string"},
-                                "task_id": {"type": "string"},
-                                "offset": {"type": "integer", "minimum": 0},
-                                "snapshot": {"type": "string"},
-                            },
-                            "required": ["reader"],
-                            "additionalProperties": False,
-                        },
                     },
-                    "required": ["text", "source_ref"],
+                    "required": ["text"],
                 },
             },
-            lambda ctx, text, source_ref, work_name="": _update_focus(ctx, text, source_ref, work_name),
+            _update_focus,
             timeout_sec=15,
         ),
         ToolEntry(
@@ -890,10 +742,9 @@ def get_tools() -> List[ToolEntry]:
             {
                 "name": "journal_write",
                 "description": (
-                    "Append a milestone entry to the current project's durable journal. "
-                    "kind: start | checkpoint | blocked | done | note. The journal is the "
-                    "project's long-term progress memory (survives task restarts; feeds "
-                    "the owner-visible project digest)."
+                    "Append a milestone entry to the current project's durable journal, the "
+                    "project's long-term memory of its progress: it survives restarts, and later work here starts "
+                    "with its latest entries in view. Writing it sends nobody a message."
                 ),
                 "parameters": {
                     "type": "object",

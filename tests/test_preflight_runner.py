@@ -165,10 +165,12 @@ def test_two_pass_specs_mirror_ci(monkeypatch):
     # pytest-timeout picks its own method: SIGALRM fails one test; the thread method (Windows) stops a worker.
     assert not any(arg.startswith("--timeout-method") for arg in parallel.args)
 
-    # The serial pass carries the same per-test hang bound like CI, and no xdist flag. It forces the timeout
+    # The serial pass carries the same per-test hang bound like CI, and no xdist flag; one process would stop at a
+    # module that does not import, where xdist runs the rest. It forces the timeout
     # plugin against a candidate `-p no:timeout`, as the parallel pass does, and loads the gate's own plugin
     # for its reading of `serial("exclusive")`.
     assert serial.args == ["tests/", "-m", f"exclusive and {pr.LANE_EXCLUSION_EXPR}", "--timeout=300",
+                           "--continue-on-collection-errors",
                            "-p", "timeout", "-p", pr.WORKER_PROBE_MODULE, "-q", "--tb=line", "--no-header"]
 
     # `parallel` is read off the argv, not the label: it gates the xdist-only
@@ -361,7 +363,11 @@ def test_serial_escape_hatch_forces_single_pass(monkeypatch):
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_SERIAL", "1")
     specs = pr._preflight_pass_specs()
     assert len(specs) == 1
-    assert specs[0].args == pr.DEFAULT_PYTEST_ARGS
+    assert specs[0].args == [*pr.DEFAULT_PYTEST_ARGS, "--continue-on-collection-errors"]  # as the two passes run on
+    from types import SimpleNamespace
+
+    from ouroboros.commit_admission import PreflightTestProof
+    assert PreflightTestProof.tier.fget(SimpleNamespace(selection=None, workload=((("single", tuple(specs[0].args)),),))) == "full"
     assert "-n" not in specs[0].args
     assert "-m" not in specs[0].args
     assert specs[0].parallel is False
@@ -812,7 +818,7 @@ def test_a_pass_without_its_own_readable_results_has_no_record(tmp_path):
 def test_unrecorded_crash_asks_for_a_diagnosis_before_any_serial_mark():
     """A worker that dies with no record of why may be a native crash, an OS kill,
     an os._exit or a timeout nothing recorded. Serial fixes only the shared-resource
-    class, so the gate asks for the cause first and never for a retry."""
+    class, so the gate asks for the cause first."""
     from ouroboros.preflight_runner import _classify_pass_result
 
     output = "worker gw0 crashed and worker restarting disabled\n"
@@ -820,7 +826,6 @@ def test_unrecorded_crash_asks_for_a_diagnosis_before_any_serial_mark():
 
     assert "PARALLEL_WORKER_CRASH" in result
     assert "nothing recorded why" in result and "Rerun the test" in result
-    assert "never a flake/retry" in result
     assert "faster or split" not in result
 
 
@@ -946,7 +951,6 @@ def test_a_genuine_crash_is_not_reclassified_by_timeout_text_elsewhere_in_the_ou
 
     assert "PARALLEL_WORKER_CRASH" in result
     assert "nothing recorded why" in result, "a real crash lost its request for a diagnosis"
-    assert "never a flake/retry" in result
     assert "faster or split" not in result
 
 
@@ -1561,7 +1565,7 @@ def test_the_full_suite_has_no_total_budget_and_a_warm_takes_none_of_a_callers(t
     The proof's identity names the same budget the run had, tier by tier."""
     from types import SimpleNamespace
 
-    from ouroboros import commit_admission, preflight_runner as pr
+    from ouroboros import commit_admission, preflight_lanes, preflight_runner as pr
 
     skew, warm_budgets = [0.0], []
 
@@ -1582,7 +1586,8 @@ def test_the_full_suite_has_no_total_budget_and_a_warm_takes_none_of_a_callers(t
                      if line.startswith("PREFLIGHT_EVIDENCE "))
         return json.loads((pathlib.Path(named) / "result.json").read_text(encoding="utf-8"))
 
-    monkeypatch.setattr(pr, "time", Clock())
+    for module in (pr, preflight_lanes):
+        monkeypatch.setattr(module, "time", Clock())
     monkeypatch.setattr(pr, "_warm_bytecode", warm)
     repo = _make_repo(tmp_path, {"tests/test_plain.py": "def test_ok():\n    assert True\n"})
 
@@ -1609,8 +1614,9 @@ def test_the_full_suite_has_no_total_budget_and_a_warm_takes_none_of_a_callers(t
 
     workload = commit_admission.preflight_test_workload
     assert workload(repo)[1] is None and workload(repo, timeout=60)[1] == 60
-    assert workload(repo, pytest_args=["tests/test_plain.py"])[1] == pr._DEFAULT_PREFLIGHT_TIMEOUT_SEC == 1800
-    assert workload(repo, selection=SimpleNamespace(tier="selected", files=("tests/test_plain.py",)))[1] == 1800
+    monkeypatch.setenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", "45")
+    assert workload(repo, pytest_args=["tests/test_plain.py"])[1] == 45
+    assert workload(repo, selection=SimpleNamespace(tier="selected", files=("tests/test_plain.py",)))[1] == 45
     assert workload(repo, selection=SimpleNamespace(tier="full", files=()))[1] is None
 
 
@@ -2837,7 +2843,7 @@ def test_timeout_keeps_flushed_file_output_without_waiting_for_stdio_eof(tmp_pat
             raise subprocess.TimeoutExpired("pytest", timeout)
 
     class _FakeContainer:
-        token = "OURO_PROC_CONTAINER_fixture"
+        token, peak_rss_bytes = "OURO_PROC_CONTAINER_fixture", 0
 
         def spawn(self, argv, **kwargs):
             order.append("spawn behind" if kwargs.get("background") else "spawn")  # the gate's tree runs behind the owner
@@ -3238,8 +3244,8 @@ def test_hermetic_pytest_reaps_owned_children_and_preserves_unrelated_process(
 
 @requires_preflight_plugins
 def test_worker_crash_is_hard_block(tmp_path, two_pass_env):
-    """A dead xdist worker is a HARD BLOCK whose unrecorded cause is to be diagnosed,
-    never an ordinary failure and never a retryable flake. Fail-fast: no pass 2."""
+    """A dead xdist worker whose test kills it again on its own is a HARD BLOCK whose unrecorded cause is to be
+    diagnosed, never an ordinary failure. The other lane still runs: its reds belong to the same answer."""
     from ouroboros.preflight_runner import run_hermetic_pytest
 
     marker_serial = tmp_path / "ran_serial.txt"
@@ -3258,7 +3264,7 @@ def test_worker_crash_is_hard_block(tmp_path, two_pass_env):
 
 
                 @pytest.mark.serial("exclusive")
-                def test_should_never_run():
+                def test_runs_too():
                     open(r'{marker_serial}', "w").write("serial")
             """,
         },
@@ -3267,10 +3273,10 @@ def test_worker_crash_is_hard_block(tmp_path, two_pass_env):
     result = run_hermetic_pytest(repo, timeout=120)
 
     assert result is not None, "a crashed worker must block the commit"
+    assert "tests/test_crash_probe.py::test_kills_its_worker (crash, worker lost)" in result, result
     assert "PARALLEL_WORKER_CRASH" in result, result
     assert "nothing recorded why" in result, result
-    assert "never a flake/retry" in result, result
-    assert not marker_serial.exists(), "fail-fast broken: the serial pass ran after a red pass 1"
+    assert marker_serial.exists(), "a red pass must not hide the other one"
 
 
 def _gate_pass(tmp_path, monkeypatch, source):
@@ -3572,12 +3578,13 @@ def test_pass_returns_observed_reap_and_export_status(tmp_path, monkeypatch, exp
     """Even a green child must return its first reap failure; export status is separate."""
     from types import SimpleNamespace
     from ouroboros import preflight_runner, process_containment
+    from ouroboros.preflight_lanes import record_lane
     from ouroboros.test_environment import RETENTION_MARKER
 
     calls = []
 
     class Container:
-        token = "OURO_PROC_CONTAINER_fixture"
+        token, peak_rss_bytes = "OURO_PROC_CONTAINER_fixture", 3 * 2**30
 
         def spawn(self, *_args, **kwargs):
             calls.append("spawn")
@@ -3602,6 +3609,10 @@ def test_pass_returns_observed_reap_and_export_status(tmp_path, monkeypatch, exp
         assert code == 0 and output == "observed output\n"
         assert containment == "child could not be proven gone"
         assert bool(result.evidence_errors) is export_error
+        evidence = {}
+        record_lane(evidence, "pytest", result, returncode=code)
+        record_lane(evidence, "pytest", result.__class__(0, "", ""), returncode=0)  # a computer that gives no sample
+        assert evidence["lanes"] == [{"lane": "pytest", "returncode": 0, "peak_rss_bytes": 3 * 2**30}, {"lane": "pytest", "returncode": 0}]
         if export_error:
             assert "diagnostic probe unavailable" in result.evidence_errors[0]
         assert calls == ["spawn", "reap", "reap", "close"]
@@ -4093,20 +4104,21 @@ def test_a_windows_job_teardown_that_does_not_confirm_itself_is_a_containment_fa
 
 def test_resolve_preflight_timeout_env_override(monkeypatch):
     """`OUROBOROS_PREFLIGHT_TIMEOUT_SEC` overrides the TOTAL budget of a bounded run; without it a caller's own
-    budget stands, and without that 1,800 s. The whole suite has no total budget unless its caller names one: the
-    override (the Android entry sets one by default) never puts a deadline on it."""
+    budget stands, and without that there is none: how long a selection honestly takes is each computer's. The whole
+    suite has no total budget unless its caller names one: the override never puts a deadline on it."""
     from types import SimpleNamespace
 
-    from ouroboros.preflight_runner import _full_tier, _resolve_preflight_timeout
+    from ouroboros.preflight_runner import _resolve_preflight_timeout, _unbounded
 
     monkeypatch.delenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", raising=False)
-    assert _resolve_preflight_timeout(300) == 300 == _resolve_preflight_timeout(300, full=True)
-    assert _resolve_preflight_timeout() == 1800 and _resolve_preflight_timeout(full=True) is None
-    assert [_full_tier(None, None), _full_tier(None, ["tests/test_a.py"]), _full_tier(SimpleNamespace(tier="full"), None),
-            _full_tier(SimpleNamespace(tier="selected"), None)] == [True, False, True, False]
+    assert _resolve_preflight_timeout(300) == 300 == _resolve_preflight_timeout(300, unbounded=True)
+    assert _resolve_preflight_timeout() is None is _resolve_preflight_timeout(unbounded=True)
+    assert [_unbounded(None, None), _unbounded(None, ["tests/test_a.py"]), _unbounded(SimpleNamespace(tier="full"), None),
+            _unbounded(SimpleNamespace(tier="selected"), None), _unbounded(SimpleNamespace(tier="selected", official=True), None)
+            ] == [True, False, True, False, True]  # a limit an update's resolution outgrows would refuse it on every try
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", "450")
     assert _resolve_preflight_timeout(300) == 450 == _resolve_preflight_timeout()
-    assert _resolve_preflight_timeout(full=True) is None and _resolve_preflight_timeout(300, full=True) == 300
+    assert _resolve_preflight_timeout(unbounded=True) is None and _resolve_preflight_timeout(300, unbounded=True) == 300
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", "not-an-int")
     assert _resolve_preflight_timeout(300) == 300
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", "0")

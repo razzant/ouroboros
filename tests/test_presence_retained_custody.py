@@ -290,7 +290,7 @@ def test_a_worker_reads_no_live_queue_so_a_moved_turn_stays_unknown_and_the_next
     assert "nothing restarts it" not in _previous_turn_line(previous)
 
 
-def test_a_stop_is_retried_while_custody_is_unreadable_and_an_unmoved_turn_keeps_its_own_rules(root, monkeypatch):
+def test_a_stop_is_retried_while_custody_is_unreadable_and_a_live_call_keeps_its_own_rules(root, monkeypatch):
     from ouroboros import presence_recovery
     from ouroboros.gateway.tasks import _record_stop
     from ouroboros.presence_continuation import continuation_status
@@ -298,19 +298,20 @@ def test_a_stop_is_retried_while_custody_is_unreadable_and_an_unmoved_turn_keeps
     from ouroboros.task_results import load_task_result
 
     tid, _stored = _returned_turn(root, monkeypatch)
-    unmoved = tid + "-unmoved"
+    called = tid + "-call"
     _seed, built = _seed_and_built(root)
-    _boot_window_row(root, unmoved, {**built, "id": unmoved}, move=False)
+    _boot_window_row(root, called, {**built, "id": called, "metadata": {
+        **built["metadata"], "execution_transport": {"kind": "live_conversation", "call_id": "call-1"}}}, move=False)
     monkeypatch.setattr(presence_recovery, "_queue_row", lambda *_a: None)
     with pytest.raises(OSError):  # the door's 503: retry, never "not found"
         _record_stop(tid, cascade=True, stop_action_id="stop-unreadable")
-    # A turn never moved can never be queue-held: an unreadable queue changes nothing for it, whatever the record reads.
-    row = load_task_result(root, unmoved)
-    assert queue_custody(root, unmoved, row) == "" and attempt_ended(row, root) is True
-    status, body = retained_work_view(row, unmoved, root)
+    # A live call can never be queue-held: an unreadable queue changes nothing for it, whatever the record reads.
+    row = load_task_result(root, called)
+    assert queue_custody(root, called, row) == "" and attempt_ended(row, root) is True
+    status, body = retained_work_view(row, called, root)
     assert (status, body["status"]) == (200, "failed")
     assert continuation_status({**row, "presence_continuation": {"initial": {}}}, root) == "interrupted"
-    assert _record_stop(unmoved, cascade=True, stop_action_id="stop-unmoved") is None
+    assert _record_stop(called, cascade=True, stop_action_id="stop-call") is None
 
 
 def test_an_unreadable_saved_queue_or_binding_confirms_no_absence(root, monkeypatch):

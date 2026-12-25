@@ -346,7 +346,7 @@ def test_due_checker_leaves_the_loop_free_during_a_blocking_read(clock, monkeypa
 def test_background_admission_uses_a_strict_read_not_the_cached_display(clock, monkeypatch, status, expected_launches):
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "20")
     due = clock.clock.next_wake_at
-    clock.clock._allowance = (due - 1, dict(AVAILABLE), True)
+    assert clock.clock._read_allowance(due - 1) == AVAILABLE  # the display's, fresh when the check comes
     calls = []
 
     def allowance(root, *, now, allow_stale, **kwargs):

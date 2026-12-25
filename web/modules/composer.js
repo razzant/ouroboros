@@ -11,6 +11,7 @@ import { bindComposerFileTargets, cleanupUploadedAttachments } from './chat_medi
 import { composerText, createComposerAttachments } from './chat_attachments.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { loadChatInputHistory, saveChatInputHistory, sendPanic } from './chat_activity.js';
+import { ownerCommand } from './owner_commands.js';
 import { isPanicFrame } from './panic.js';
 import { clientSurfaceField } from './client_surface.js';
 import { apiClient, apiFetch } from './api_client.js';
@@ -102,6 +103,8 @@ export function createPlusMenu({ button, hostItems = [] }) {
         node.setAttribute('role', 'menuitem');
         node.dataset.plusItem = String(spec.key || '');
         if (spec.title) node.title = String(spec.title);
+        // A chip listed here (composer_chips.js) is described by its skill's answer, or in words it said itself.
+        if (node.dataset.plusItem.startsWith('chip:')) node.setAttribute('data-i18n-skip-attrs', '');
         node.disabled = Boolean(spec.disabled);
         if (spec.icon) {
             const icon = doc.createElement('span');
@@ -133,6 +136,10 @@ export function createPlusMenu({ button, hostItems = [] }) {
             heading.className = 'chat-plus-label';
             heading.setAttribute('aria-hidden', 'true');
             heading.textContent = String(section.label);
+            if (node.dataset.plusSection.startsWith('skill:')) {  // under a skill's name (composer_plus.js), never a word of the page
+                node.setAttribute('data-i18n-skip-attrs', '');
+                heading.setAttribute('data-i18n-authored', '');
+            }
             node.append(heading);
         }
         node.append(...section.items.filter(Boolean).map(item));
@@ -448,12 +455,13 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
                 uploadedAttachments = await attachments.upload(() => !stopped() && ws.ws?.readyState === WebSocket.OPEN, files);
             } catch (e) {
                 await cleanupUploadedAttachments(e.uploaded || []);
-                if (!stopped()) sendFailed('Upload error: ' + e.message, { felt: true });
+                // What a server answered stays as it said it; the page's own sentence translates.
+                if (!stopped()) sendFailed(fmt('Upload error: {reason}', { reason: e.status === undefined ? { own: e.message } : e.message }), { felt: true });
                 return;  // staged files and their previews remain so the user can retry
             } finally {
                 setSendBusy(false);
             }
-            // Model sees file names; /restart stays exact, bubbles use server views.
+            // Model sees file names; a host command stays exact, bubbles use server views.
             text = composerText(text, uploadedAttachments.map((item) => item.view?.name || item.display_name));
         }
         if (!text) return;
@@ -522,15 +530,17 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     }
 
     // What these words with this staged Reply are sent as, read one way for the Send word and for the send itself:
-    // null for an ordinary message, else the pick of another model made in this window. A slash command is never new
+    // null for an ordinary message, else the pick of another model made in this window. A host command is never new
     // work, and a Reply to a work's card or to a row inside it is that work's: it names no choice. Any other Reply is
     // `quoted`: only the host knows whether its row belongs to a work (`message_ingress.new_work_choice`), so it
     // names the choice and the host gives it to that work, or starts the new work when the row is a plain quote.
+    // A letter's part is quoted too: its `task_id` is the work that wrote it, where a jump goes, maybe ended since.
     function newWorkFor(text, ref) {
         const picked = ownerControls?.model?.newWork.armed() || null;
-        if (!picked || text.trimStart().startsWith('/')) return null;
+        if (!picked || ownerCommand(text)) return null;
         if (!ref) return { ...picked, quoted: false };
-        return ref.task_id || String(ref.address || '').startsWith('task:') ? null : { ...picked, quoted: true };
+        const ofWork = !ref.letter_part && (ref.task_id || String(ref.address || '').startsWith('task:'));
+        return ofWork ? null : { ...picked, quoted: true };
     }
     // Send says `New task` only where that is certain; a Reply the host still has to place keeps `Send` and says both
     // outcomes in the empty field and the button's name. A pick another window overtook promises nothing: the press
@@ -631,15 +641,16 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         focus: () => input.focus({ preventScroll: true }),
         getDraft: () => input.value,
         invalidateDraft: changeComposition,
-        /** Whether the composer took the words. `quiet`: nobody pressed for it (a refused message's words coming
-         *  back), so only an empty composer takes them and one that cannot says nothing. */
+        /** Whether the composer took the words, with the quote (`ref`) that comes back beside them. `quiet`: nobody
+         *  pressed for it (a refused message's words coming back), so only an empty composer takes them and one that
+         *  cannot says nothing. */
         prepareNewMessage(words, ref, { quiet = false } = {}) {
             // A delivery doubt never borrows a draft's quote or files, or appends typed words under its own quote.
-            if (sendBtn.disabled || attachments.count || replies.echoRow() || ((ref?.excerpt || quiet) && input.value)) {
+            if (sendBtn.disabled || attachments.count || replies.echoRow() || ((ref || quiet) && input.value)) {
                 if (!quiet) showToast(tr('chat.send_as_new_draft', 'Finish or clear the current draft before using Send as new.'), 'info');
                 return false;
             }
-            if (ref?.excerpt) replies.start(ref);
+            if (ref) replies.start(ref);
             const draft = input.value.trimEnd();
             composer.setDraft(draft ? `${draft}\n\n${words}` : words);
             composer.focus();

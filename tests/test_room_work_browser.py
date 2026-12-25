@@ -14,7 +14,7 @@ facts read in the page go to ``OUROBOROS_UI_EVIDENCE_DIR`` when it is set.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import os
 import time
 from pathlib import Path
@@ -24,8 +24,9 @@ import pytest
 
 from ouroboros.consciousness_view import describe_consciousness_state
 from tests import test_subscription_setup_browser as setup_browser
+from tests._phone_room_shared import telegram_sdk
 from tests._queue_state import gateway, make_queue_ready, read_state  # noqa: F401
-from tests._shared import answer_projects
+from tests._room_work_browser import HELD_READ, _SETTLE_FRAMES, Transport, open_app, open_project, settle_frames
 from tests._task_map_shared import pick_on_map
 from tests._work_projection_shared import work_fields
 
@@ -78,8 +79,6 @@ ROOM_FACTS = """(scope) => {
             row: active.closest?.('.rw-row')?.dataset.id || '' } : null,
     };
 }"""
-
-_SETTLE_FRAMES = "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
 
 # A row's ⋯: its rectangle at the next click, and a reader of its rectangle now.
 _ANCHOR_AT_CLICK = """(id) => {
@@ -152,9 +151,6 @@ _FRAME_RECORDER = """([selector, rest, untilStop, quizId]) => {
 # watched, at 60 Hz. A menu that goes a frame late or comes back within them fails; a slower engine only watches longer.
 _FRAMES_AFTER = 72
 
-# The header of the one held read `Transport.release(task_id, tagged=route)` answers marked, its value the task id.
-HELD_READ = "x-test-held-read"
-
 # Observe the product's own Response.json() call on that exact reply, without changing its returned promise. Its
 # successfully decoded fixture starts the tail of the recording before the caller's next paint. A failed or wrong
 # reply cannot make an absent menu/card count as protection against a valid late reply.
@@ -186,12 +182,6 @@ _HELD_READ = """([header, taskId, quizId]) => {
     };
 }"""
 
-_CLIPBOARD = """(() => {
-    window.__copied = [];
-    const clipboard = { writeText: async (text) => { window.__copied.push(String(text)); } };
-    try { Object.defineProperty(navigator, 'clipboard', { configurable: true, get: () => clipboard }); } catch {}
-})();"""
-
 # Long names in the languages the product is used in; a row shows two lines, focus shows all.
 LONG_NAME = ("Сверить итоговые ссылки отчёта с первоисточниками и собрать таблицу расхождений для приложения Б "
              "— einschließlich der Übersetzungsvarianten aller Zitate, Quellenangaben und Anmerkungen")
@@ -200,10 +190,6 @@ ASK_TEXT = "Please check which evidence the weekly summary should cite, and ask 
 PROJECT = {"id": "rw-proj", "name": "Archive evidence review", "chat_id": 42, "lifecycle": "active", "visible_revision": 0}
 OTHER_PROJECT = {"id": "rw-proj-two", "name": "Release notes", "chat_id": 43, "lifecycle": "active",
                  "visible_revision": 0}
-
-
-def settle_frames(page):
-    page.evaluate(_SETTLE_FRAMES)
 
 
 def wait_for_reading(page, at, *, tolerance=2, back_hidden=False):
@@ -309,181 +295,6 @@ def quiz_detail(task_id, quiz_id, question, **stamp):
             "owner_wait": {"quiz_id": quiz_id, "state": "waiting"}}
 
 
-class Transport:
-    """Census, history, task detail and the WebSocket of one page, answered from these fields."""
-
-    def __init__(self, page, *, activities=(), history=None, details=None, projects=()):
-        self.page = page
-        self.activities = list(activities)
-        self.complete = True
-        # The server always says whether it read every current question (gateway/state.py); a page carries an
-        # unanswered question across a read that says it could not (question_presentation.carryOpenQuestions).
-        self.questions_complete = True
-        self.history = history or {1: []}
-        self.details = dict(details or {})
-        self.projects = list(projects)
-        # What the projection reads besides the census rows: queue facts, stored results and owner fences.
-        self.raw: dict = {}
-        self.results: dict = {}
-        self.fences: dict = {}
-        self.hold = set()
-        self.held: list = []
-        # Consciousness's next wake (an ISO instant); None projects one an hour ahead of each read. Its switch and an
-        # Evolution campaign change the chip's word to Off or Evolving.
-        self.next_wake: str | None = None
-        self.consciousness_on = True
-        self.evolving = False
-        self.sockets: list = []
-        self.state_reads = 0
-        self.requests: list = []
-        self.posts: list = []
-        self.around_reads: list = []  # presses on rows whose card is not loaded (``around=task:<id>``)
-        self.console: list = []
-        page.on("request", lambda request: self.requests.append((request.method, urlparse(request.url).path))
-                if "/api/" in request.url else None)
-        page.on("console", lambda msg: self.console.append(f"{msg.type}: {msg.text}")
-                if msg.type in {"error", "warning"} else None)
-        page.route_web_socket("**/ws", self._connect)
-        page.route("**/api/state*", self._state)
-        page.route("**/api/projects*", lambda route: answer_projects(route, self.projects))
-        page.route("**/api/chat/history*", self._history)
-        page.route("**/api/tasks/**", self._tasks)
-        page.route("**/api/decisions*", self._decision)
-
-    # -- transport
-    def _connect(self, ws):
-        self.sockets.append(ws)
-        ws.send(json.dumps({"type": "connection_profile", "profile_scope": setup_browser.PREVIEW_SCOPE}))
-        ws.send(json.dumps({"type": "heartbeat"}))
-
-    def body(self, *, ready=True):
-        """The ``/api/state`` body for the current census, with the server's own work projection of the same rows."""
-        rows = json.loads(json.dumps(self.activities))
-        raw, fences = dict(self.raw), dict(self.fences)
-        # A phase alone grants no Resume and proves no execution. Supply the
-        # queue observation and current fence that the real census reads.
-        for item in rows:
-            if item.get("pause_cause") == "owner" and item["phase"] in {"budget_pausing", "budget_paused"}:
-                task_id = item["activity_id"]
-                pausing = item["phase"] == "budget_pausing"
-                raw[task_id] = {"running": pausing, **raw.get(task_id, {})}
-                fences.setdefault(item.get("root_task_id") or task_id, {
-                    "state": "requested" if pausing else "paused", "parked_members": [] if pausing else [task_id]})
-        # Consciousness facts show each bar's chip: one more neighbour no word may move (DESIGN bible 6).
-        next_wake = self.next_wake or (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
-        return {"sha": "room-work-fixture", "supervisor_ready": ready, "active_chat_activities": rows,
-                "bg_consciousness_enabled": self.consciousness_on, **({"evolution_enabled": True} if self.evolving else {}),
-                "bg_consciousness_state": describe_consciousness_state({"next_wake_at": next_wake}, self.consciousness_on),
-                "active_chat_activities_complete": self.complete, "projects": self.projects,
-                "current_questions_complete": self.questions_complete,
-                "project_chat_ids": [p["chat_id"] for p in self.projects],
-                **work_fields(rows, raw, results=self.results, fences=fences, complete=self.complete)}
-
-    def _state(self, route):
-        self.state_reads += 1
-        route.fulfill(json=self.body())
-
-    def _history(self, route):
-        query = parse_qs(urlparse(route.request.url).query)
-        chat_id, around = int(query.get("chat_id", ["1"])[0]), query.get("around", [""])[0]
-        if around:  # these rooms' saved history holds no message of the census-only work (gateway: ``absent``)
-            self.around_reads.append(around)
-            route.fulfill(json={"profile_scope": setup_browser.PREVIEW_SCOPE, "messages": [], "has_more": False,
-                                "next_cursor": None, "page_cursor": None,
-                                "window": {"complete": False, "truncated_by": ["page"]},
-                                "anchor": {"state": "absent", "task_id": around.partition(":")[2]}})
-            return
-        messages = self.history.get(chat_id, [])
-        source = f"chat:room-{chat_id}"
-        route.fulfill(json={"profile_scope": setup_browser.PREVIEW_SCOPE, "messages": messages, "progress": [],
-                            "has_more": False, "next_cursor": None, "page_cursor": f"page:{chat_id}",
-                            "window": {"complete": True, "truncated_by": []},
-                            "coverage": {"v": 1, "view": source, "upper": {"chat": len(messages), "progress": 0},
-                                         "spans": {"chat": {"from": 0, "to": len(messages), "chain": source, "gaps": []},
-                                                   "progress": None}}})
-
-    def _tasks(self, route):
-        request = route.request
-        path = urlparse(request.url).path
-        parts = path.split("/")
-        task_id, action = parts[3], (parts[4] if len(parts) > 4 else "")
-        if request.method == "POST":
-            self.posts.append((path, request.post_data_json or {}))
-            states = {"pause": "pausing", "resume": "resumed", "hurry": "requested"}
-            route.fulfill(json={"ok": True, "task_id": task_id, "state": states.get(action, "pending"),
-                                "cancel_state": "pending", "request_id": (request.post_data_json or {}).get("request_id", "")})
-            return
-        if task_id in self.hold:
-            self.held.append((task_id, route))
-            return
-        self._detail(route, task_id)
-
-    def _detail(self, route, task_id, headers=None):
-        detail = self.details.get(task_id)
-        if detail is None:
-            route.fulfill(status=404, json={"error": "task not found"}, headers=headers)
-        else:
-            route.fulfill(json=detail, headers=headers)
-
-    def _decision(self, route):
-        self.posts.append((urlparse(route.request.url).path, route.request.post_data_json or {}))
-        route.fulfill(json={"ok": True, "state": "answered"})
-
-    # -- driving
-    def release(self, task_id, tagged=None):
-        """Answer the held reads of `task_id`; the one held by the route `tagged` answers marked HELD_READ."""
-        for held_id, route in [item for item in self.held if item[0] == task_id]:
-            self.held.remove((held_id, route))
-            if route is tagged:
-                self._detail(route, held_id, headers={HELD_READ: held_id})
-            else:
-                self._detail(route, held_id)
-
-    def send(self, frame):
-        self.sockets[-1].send(json.dumps(frame))
-
-    def refresh(self):
-        """Force one page-wide census read (the app's own `projects_changed` path) and let it paint."""
-        before = self.state_reads
-        self.send({"type": "projects_changed"})
-        deadline = time.monotonic() + 15
-        while self.state_reads <= before and time.monotonic() < deadline:
-            self.page.wait_for_timeout(40)
-        assert self.state_reads > before, "the census read never happened"
-        self.page.wait_for_timeout(150)
-        settle_frames(self.page)
-
-    def disconnect(self, *, hold_reconnect=False):
-        count = len(self.sockets)
-        if hold_reconnect:
-            # Let the real close handler run, but don't let a retry open before the test has seen the outage.
-            self.page.evaluate("() => { window.__ouroWs.connect = () => {}; }")
-        self.sockets[-1].close()
-        return count
-
-    def await_reconnect(self, count, timeout=20, *, release_held=False):
-        if release_held:
-            self.page.evaluate("() => { const ws = window.__ouroWs; delete ws.connect; ws.connect(); }")
-        deadline = time.monotonic() + timeout
-        while len(self.sockets) <= count and time.monotonic() < deadline:
-            self.page.wait_for_timeout(100)
-        assert len(self.sockets) > count, "the page never reconnected"
-        self.page.wait_for_function("scope => window.__ouroWs.isConnected() && window.__ouroWs.servingProfileScope() === scope",
-                                    arg=setup_browser.PREVIEW_SCOPE, timeout=max(1, (deadline - time.monotonic()) * 1000))
-
-    def set(self, task_id, **fields):
-        row = next(row for row in self.activities if row["activity_id"] == task_id)
-        row.update(fields)
-        for key in [key for key, value in fields.items() if value is None]:
-            row.pop(key)
-
-    def drop(self, task_id):
-        self.activities = [row for row in self.activities if row["activity_id"] != task_id]
-
-    def decision_posts(self):
-        return [post for post in self.posts if "/api/decisions" in post[0]]
-
-
 @pytest.fixture(params=["chromium", "webkit"])
 def room_ui(request, monkeypatch):
     """``subscription_ui`` in each engine; evidence per engine under ``room-work``."""
@@ -520,35 +331,6 @@ def wait_facts(page, scope, predicate, what, timeout=20):
 
 def row(current, task_id):
     return next((item for item in current["rows"] if item["id"] == task_id), None)
-
-
-def open_app(ui, transport, *, theme="dark", viewport=None):
-    page = ui["page"]
-    if viewport:
-        page.set_viewport_size(viewport)
-    origin = urlparse(ui["url"]).netloc
-    page.route("**/*", lambda route: route.fallback() if urlparse(route.request.url).netloc == origin else route.abort())
-    page.add_init_script(f"localStorage.setItem('ouroboros.theme', {json.dumps(theme)})")
-    page.add_init_script(_CLIPBOARD)
-    page.goto(ui["url"] + "/")
-    page.wait_for_selector("#page-chat .rw-trigger", state="attached")
-    deadline = time.monotonic() + 15
-    while not transport.sockets and time.monotonic() < deadline:
-        page.wait_for_timeout(50)
-    assert transport.sockets, "the page never opened its socket"
-    transport.refresh()
-    return page
-
-
-def open_project(page, project):
-    page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", project)
-    page.wait_for_selector(f"#panel-pchat-{project['id']}", state="attached")
-    page.wait_for_function("() => !document.getElementById('project-panel').hidden")
-    page.wait_for_selector("#project-panel .project-panel-bar .rw-trigger", state="attached")
-    # Docked the panel comes in from the window's edge once its room has painted: geometry is read where it rests.
-    page.wait_for_function("() => { const panel = document.getElementById('project-panel'); return panel.classList.contains('open')"
-                           " && !panel.getAnimations().some((a) => a.playState === 'running'); }")
-    settle_frames(page)
 
 
 def trigger(page, scope="main"):
@@ -1066,7 +848,7 @@ def test_main_rows_say_each_census_state_with_its_own_tone_and_controls(room_ui)
         # A Pause still settling: neutral ink. Its press declared nobody (this transport records no author), so its
         # line names nobody either; the word never carries a who.
         "rw-pausing": ("Pausing…", "", "held"),
-        "rw-failfin": ("Failed", "Finalizing…", "failed"),
+        "rw-failfin": ("Stopped", "Finalizing…", "stopped"),
         "rw-unknown": ("Activity unconfirmed", "", "unknown"),
         "rw-queued": ("Queued", "", "queued"),
         "rw-ask": ("Waiting for your answer", "", "wait"),
@@ -1092,7 +874,7 @@ def test_main_rows_say_each_census_state_with_its_own_tone_and_controls(room_ui)
     assert by["rw-queued"]["name"].startswith("Task"), by["rw-queued"]
     # One mark per row, its work's shape; an outcome's dot beside its word; the owner's amber dot where a question waits.
     assert [by[key]["mark"] for key in ("rw-live", "rw-pausing", "rw-queued", "rw-access", "rw-unknown", "rw-failfin",
-            "rw-ask")] == ["moving ink", "moving ink", "still ink", "still ink", "ring ink", "dot failed", "dot owner"], by
+            "rw-ask")] == ["moving ink", "moving ink", "still ink", "still ink", "ring ink", "dot neutral", "dot owner"], by
     for task_id in ("rw-live", "rw-unknown", "rw-queued", "rw-ask"):
         assert by[task_id]["more"] and by[task_id]["moreId"] == task_id, by[task_id]
 
@@ -2149,12 +1931,12 @@ def test_keyboard_focus_escape_and_independent_controls(room_ui):
     assert transport.posts == []
 
 
-# The room's status as drawn: the question glyph and the mark beside its word, and whether its caret is the shell's ⋯;
+# The room's status as drawn: the question glyph and the mark beside its word, and anything else it draws (nothing does);
 # the commands its list shows; colours compared with the token they resolve to.
 _BAR_SIGNS = """(root) => {
     const trigger = document.querySelector(`${root} .rw-trigger:not([hidden])`);
     const shown = (el) => Boolean(el) && el.getClientRects().length > 0 && getComputedStyle(el).display !== 'none';
-    const [glyph, mark, caret] = ['.rw-question', '.status-mark', '.rw-caret'].map((s) => trigger.querySelector(s));
+    const [glyph, mark] = ['.rw-question', '.status-mark'].map((s) => trigger.querySelector(s));
     const probe = document.body.appendChild(document.createElement('i'));
     probe.style.color = 'var(--mark-owner)';
     const owner = getComputedStyle(probe).color;
@@ -2165,11 +1947,8 @@ _BAR_SIGNS = """(root) => {
         glyphWidth: shown(glyph) ? glyph.getBoundingClientRect().width : 0,
         markWidth: shown(mark) ? mark.getBoundingClientRect().width : 0,
         mark: shown(mark) ? `${mark.dataset.shape} ${mark.dataset.hue}` : '',
-        more: shown(caret) && caret.dataset.more === '1' && Boolean(caret.querySelector('svg[data-glyph="fluent"]')),
-        caret: shown(caret),
-        // The room the caret, or the ⋯ in its place, takes in the control's row: its margin box.
-        slot: shown(caret) ? ((style) => caret.getBoundingClientRect().width + parseFloat(style.marginLeft)
-            + parseFloat(style.marginRight))(getComputedStyle(caret)) : 0,
+        extra: [...trigger.children].filter((el) => shown(el) && !el.matches('.status-badge, .status-mark, .rw-question, .rw-sr'))
+            .map((el) => el.className),
         // The list's commands whether or not it is open: each one its own display says is there.
         commands: [...(shade?.querySelectorAll('.rw-extras > *') || [])].filter((el) => getComputedStyle(el).display !== 'none')
             .map((el) => el.dataset.roomCommand || el.dataset.chatCommand || el.textContent.trim().split(/\\s/)[0]) };
@@ -2241,17 +2020,17 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     """One status button (DESIGN "Room work status", owner 27.11.2026): a room at rest opens its list for Room
     commands, whose first is Search this chat in Main and in a Project, at every width. It closes the list and opens
     that room's own search; the search's Escape gives the keyboard back to the room's status, and the next Escape is
-    the room's own again (it closes a Project). A narrow Main, its Restart and budget folded into the list, ends its
-    status in ⋯, while a Project's bar, folding nothing, keeps its caret; a narrow bar draws a question waiting for the
-    owner as the question glyph in the owner's hue, the dot's width kept; moving work keeps its amber dots, and a wide
-    bar keeps its caret and the owner's dot."""
+    the room's own again (it closes a Project). The status draws its word and one mark, no caret and no ⋯ (owner
+    25.12.2026), also where a narrow Main folded its Restart and budget into the list; a narrow bar draws a question
+    waiting for the owner as the question glyph in the owner's hue, the dot's width kept; moving work keeps its amber
+    dots, and a wide bar the owner's dot."""
     transport = Transport(room_ui["page"], history={1: reading(6), 42: reading(4, 0, "Project")}, projects=[PROJECT])
     page = open_app(room_ui, transport, viewport={"width": 1240, "height": 800})
     control = trigger(page)
     idle = wait_facts(page, "main", lambda f: f["tone"] == "online", "an idle Main")
     assert not idle["disabled"] and idle["rows"] == [], idle
     wide = bar_signs(page)
-    assert (wide["caret"], wide["more"], wide["glyph"], wide["commands"]) == (True, False, False, ["search"]), wide
+    assert (wide["extra"], wide["glyph"], wide["commands"]) == ([], False, ["search"]), wide
     # A keyboard reader opens the idle list onto its first command, takes it, and lands in Main's search.
     control.focus()
     page.keyboard.press("Enter")
@@ -2285,17 +2064,15 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     wait_facts(page, "main", lambda f: not f["surfaceHidden"] and f["note"] == "Nothing running or queued.", "idle again")
     assert bar_signs(page)["commands"] == ["search"]
     page.keyboard.press("Escape")
-    # A Project's list has its own Search, for that room's search only; its next Escape closes the Project. Its bar in a
-    # desk window is narrower than a full row but folds nothing into the list, so its status keeps its caret, idle and
-    # working (review P6, the chair's decision).
+    # A Project's list has its own Search, for that room's search only; its next Escape closes the Project. Its status
+    # draws its word and mark alone too, idle and working.
     open_project(page, PROJECT)
     for when, works in (("idle", []), ("working", [activity("p-live", chat_id=PROJECT["chat_id"], project_id=PROJECT["id"])])):
         transport.activities = works
         transport.refresh()
         wait_facts(page, "project", lambda f: f["tone"] == ("online" if when == "idle" else "live"), f"a {when} Project")
         signs = bar_signs(page, "#project-panel")
-        width = page.evaluate("() => document.querySelector('#project-panel .project-panel-bar').clientWidth")
-        assert width < 640 and (signs["caret"], signs["more"]) == (True, False), (when, width, signs)
+        assert signs["mark"] and signs["extra"] == [], (when, signs)
     transport.activities = []
     transport.refresh()
     trigger(page, "project").click()
@@ -2309,7 +2086,7 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     wait_facts(page, "project", lambda f: f["active"]["isTrigger"], "Escape back to the Project's status")
     page.keyboard.press("Escape")
     page.wait_for_function("() => document.getElementById('project-panel').hidden")
-    # A narrow Main: its Restart and budget folded after Search, so ⋯, and the question glyph for a question waiting.
+    # A narrow Main: its Restart and budget folded after Search, and the question glyph for a question waiting.
     page.set_viewport_size({"width": 390, "height": 844})
     page.wait_for_function("() => document.documentElement.dataset.layout === 'stack'")
     states = dict(header_states("main"))
@@ -2318,11 +2095,8 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
     settle_frames(page)
     asks = bar_signs(page)
-    assert (asks["layout"], asks["more"], asks["glyph"], asks["mark"]) == ("stack", True, True, ""), asks
+    assert (asks["layout"], asks["extra"], asks["glyph"], asks["mark"]) == ("stack", [], True, ""), asks
     assert asks["glyphColor"] == asks["owner"] and asks["glyphWidth"] > 0, asks
-    # The ⋯ takes its caret's slot (room_work.css): the switch moves nothing, so the word keeps the room the caret left
-    # it (on a 390 px phone ten more pixels cost "Main" its "Thinking": tests/test_floating_shell_browser.py fitting).
-    assert wide["slot"] > 0 and abs(asks["slot"] - wide["slot"]) < 0.5, (wide, asks)
     assert asks["commands"] == ["search", "restart", "Budget"], asks
     capture(page, "room-question-glyph-narrow")
     control.click()
@@ -2352,14 +2126,13 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     transport.activities = states["answer"]
     transport.refresh()
     page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
-    # In Telegram's fullscreen row the status draws neither its caret nor its ⋯ (Telegram's own ⌄ ··· stand beside it,
-    # style.css); out of fullscreen its ⋯ is drawn again (review P10: what is drawn, not the rule's text).
-    for mode, drawn in (("active", False), ("expanded", True)):
+    # In Telegram's fullscreen row and out of it the status draws its glyph and nothing more.
+    for mode in ("active", "expanded"):
         page.evaluate("""(mode) => { document.documentElement.dataset.telegramFullscreen = mode;
             window.dispatchEvent(new Event('ouro:host-chrome')); }""", mode)
         settle_frames(page)
         row = bar_signs(page)
-        assert (row["caret"], row["more"], row["glyph"]) == (drawn, drawn, True), (mode, row)
+        assert (row["extra"], row["glyph"]) == ([], True), (mode, row)
     page.evaluate("""() => { delete document.documentElement.dataset.telegramFullscreen;
         window.dispatchEvent(new Event('ouro:host-chrome')); }""")
     settle_frames(page)
@@ -2394,13 +2167,13 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     page.set_viewport_size({"width": 390, "height": 844})
     page.wait_for_function("() => document.documentElement.dataset.layout === 'stack'")
     page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
-    # Wide again: the caret and the owner's dot.
+    # Wide again: the owner's dot.
     page.set_viewport_size({"width": 1240, "height": 800})
     page.wait_for_function("() => document.documentElement.dataset.layout === 'docked'")
     page.wait_for_function("() => document.querySelector('#page-chat .rw-question').hidden")
     settle_frames(page)
     dotted = bar_signs(page)
-    assert (dotted["more"], dotted["glyph"], dotted["mark"], dotted["commands"]) == (False, False, "dot owner", ["search"]), dotted
+    assert (dotted["extra"], dotted["glyph"], dotted["mark"], dotted["commands"]) == ([], False, "dot owner", ["search"]), dotted
     assert transport.posts == [] and transport.decision_posts() == []
 
 
@@ -2651,7 +2424,8 @@ _BAR_GEOMETRY = """(scope) => {
         return Boolean(hit) && (hit === el || el.contains(hit)); });
     return { bar: box(bar), capsule: box(bar.querySelector('.app-page-title-row')), title: box(title), trigger: box(trigger),
              neighbours, word: badge.textContent.trim(),
-             clipped: badge.scrollWidth > badge.clientWidth + 0.5, note: !trigger.querySelector('.rw-sr').hidden,
+             clipped: badge.scrollWidth > badge.clientWidth + 0.5, wordShown: visible(badge), markShown: Boolean([...trigger
+                 .querySelectorAll('.status-mark, .rw-question')].find(visible)), label: trigger.getAttribute('aria-label'), note: !trigger.querySelector('.rw-sr').hidden,
              shade: shade && !shade.hidden ? box(shade) : null, shadeAlpha: shade ? alpha(getComputedStyle(shade).backgroundColor) : null,
              reachable, vw: innerWidth, vh: innerHeight, overflow: document.documentElement.scrollWidth - innerWidth };
 }"""
@@ -2721,14 +2495,19 @@ def settled_bar(page, room, expected, previous, timeout=15):
     raise AssertionError(("the header never settled", room, expected, last))
 
 
-def assert_word_never_moves_the_bar(page, transport, room, tag):
+def assert_word_never_moves_the_bar(page, transport, room, tag, *, phone=False):
     """Every word the header can say leaves the bar's height and every other control's box where they were,
-    keeps the word whole (the title yields first) and overflows nothing."""
+    keeps the word whole (the title yields first) and overflows nothing; on a phone (a finger) the capsule shows the name
+    and the mark in every state, so it keeps its width, while a mouse keeps the word wherever it fits. The control's computed name says the status and what waits either way."""
+    from playwright.sync_api import expect
+
     samples, previous = {}, None
     for name, activities in header_states(room):
         transport.activities = activities
         transport.refresh()
         samples[name] = previous = settled_bar(page, room, HEADER_WORDS.get(name), previous)
+        said = {"live+answer": "Working · A question waits for your answer"}.get(name, previous["word"])
+        expect(trigger(page, room)).to_have_accessible_name(said)
     evidence(f"bar-words-{room}-{tag}", samples)
     words = [sample["word"] for sample in samples.values()]
     assert len(set(words)) >= 7, ("the census states reached the header as different words", words)
@@ -2743,6 +2522,11 @@ def assert_word_never_moves_the_bar(page, transport, room, tag):
         assert not moved, ("a word never moves a neighbouring control", name, sample["word"], moved)
         assert not sample["clipped"], ("the status word stays whole; the title ellipsizes first", name, sample)
         assert sample["overflow"] <= 0, (name, sample)
+        assert sample["markShown"], (name, sample)
+        if room == "main" and not phone:
+            assert sample["wordShown"], ("a mouse keeps the word that fits, in a narrow window too", name, sample)
+        if phone:
+            assert not sample["wordShown"] and abs(sample["capsule"]["w"] - first["capsule"]["w"]) <= 0.5, (name, sample, first)
     # What waits for the owner is said in words beside another word only, never beside its own (the marks of every
     # state: tests/test_status_marks_room_browser.py).
     assert [name for name, sample in samples.items() if sample["note"]] == ["live+answer"], samples
@@ -2751,21 +2535,219 @@ def assert_word_never_moves_the_bar(page, transport, room, tag):
         assert samples["hold"]["word"] == "Waiting", samples["hold"]
 
 
-@pytest.mark.parametrize("width,height", [(390, 844), (1040, 720), (1440, 860)])
+@pytest.mark.parametrize("width,height", [(390, 844), (700, 800), (1040, 720), (1440, 860)])
 def test_header_words_never_move_a_neighbour_or_resize_the_bar(room_ui, width, height):
     long_project = {**PROJECT, "name": "Archive evidence review — cross-checking every cited page against its source"}
-    transport = Transport(room_ui["page"], history={1: reading(8), 42: reading(6, 0, "Project")},
-                          projects=[long_project])
-    page = open_app(room_ui, transport, theme="light", viewport={"width": width, "height": height})
+    page = room_ui["new_page"](viewport={"width": width, "height": height}, has_touch=width == 390)
+    transport = Transport(page, history={1: reading(8), 42: reading(6, 0, "Project")}, projects=[long_project])
+    open_app({**room_ui, "page": page}, transport, theme="light")
+    facts = page.evaluate("() => [document.documentElement.dataset.layout, document.documentElement.dataset.pointer]")
+    assert facts == ["stack" if width < 720 else "docked", "coarse" if width == 390 else "fine"], facts
     tag = f"{width}x{height}"
-    assert_word_never_moves_the_bar(page, transport, "main", tag)
+    assert_word_never_moves_the_bar(page, transport, "main", tag, phone=width == 390)
     capture(page, f"bar-words-main-{tag}")
     transport.activities = []
     transport.refresh()
     open_project(page, long_project)
-    assert_word_never_moves_the_bar(page, transport, "project", tag)
+    assert_word_never_moves_the_bar(page, transport, "project", tag, phone=width == 390)
     capture(page, f"bar-words-project-{tag}")
     evidence(f"bar-words-console-{tag}", transport.console)
+
+
+def test_a_phone_capsule_is_never_empty_and_keeps_a_fingers_reach(room_ui):
+    """A state that draws no mark (`Starting…`) keeps its word on a phone, in Main, in a Project whose long name leaves
+    it little room, and in Telegram's shared row; its start still reads. Once a mark is drawn the small control reaches
+    a finger's 44 px all the same, over none of its neighbours."""
+    long_project = {**PROJECT, "name": "Archive evidence review — cross-checking every cited page against its source"}
+    page = room_ui["new_page"](viewport={"width": 390, "height": 844}, has_touch=True)
+    transport = Transport(page, history={1: reading(4), 42: reading(3, 0, "Project")}, projects=[long_project])
+    ready = transport.body
+    transport.body = lambda **_: ready(ready=False)
+    open_app({**room_ui, "page": page}, transport)
+    drawn = """(root) => { const t = document.querySelector(`${root} .rw-trigger:not([hidden])`), b = t.querySelector('.status-badge');
+        return { word: b.textContent, width: b.getBoundingClientRect().width, start: (() => { const r = document.createRange();
+            r.setStart(b.firstChild, 0); r.setEnd(b.firstChild, 3); return r.getBoundingClientRect().width; })(),
+            mark: Boolean([...t.querySelectorAll('.status-mark, .rw-question')].find((el) => el.getClientRects().length)),
+            label: t.getAttribute('aria-label') }; }"""
+    seen = {}
+    for place, root in (("main", "#page-chat"), ("telegram", "#page-chat"), ("project", "#project-panel")):
+        if place == "project":
+            open_project(page, long_project)
+        page.evaluate("""(mode) => { document.documentElement.dataset.telegramFullscreen = mode;
+            window.dispatchEvent(new Event('ouro:host-chrome')); }""", "active" if place == "telegram" else "expanded")
+        settle_frames(page)
+        page.wait_for_timeout(100)
+        seen[place] = page.evaluate(drawn, root)
+        capture(page, f"phone-markless-{place}")
+    evidence(f"phone-markless-{room_ui['engine']}", seen)
+    for place, one in seen.items():
+        assert one["word"] == "Starting…" and not one["mark"], ("the case: a state with no mark", place, one)
+        assert one["width"] > one["start"] > 0 and one["label"].startswith("Starting…"), (place, one)
+    transport.body = ready
+    transport.refresh()
+    page.wait_for_function("() => document.querySelector('#project-panel .rw-trigger:not([hidden])').dataset.word === 'off'")
+    settle_frames(page)
+    reach = page.evaluate("""() => { const t = document.querySelector('#project-panel .rw-trigger:not([hidden])');
+        const r = t.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2, bar = t.closest('.project-panel-bar');
+        const own = ([px, py]) => t.contains(document.elementFromPoint(px, py));
+        return { width: r.width, min: getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min').trim(),
+            hit: [[x - 21, y], [x + 21, y], [x, y - 21], [x, y + 21]].map(own),
+            covered: [...bar.querySelectorAll('button')].filter((b) => b !== t && b.getClientRects().length && !b.closest('.rw-shade-anchor'))
+                .filter((b) => { const n = b.getBoundingClientRect();
+                    return [[n.left + 1, n.y + n.height / 2], [n.right - 1, n.y + n.height / 2]].some(own); }).length }; }""")
+    assert reach["min"] == "44px" and reach["width"] < 44, ("the case: a small control under a finger", reach)
+    assert all(reach["hit"]) and reach["covered"] == 0, reach
+
+
+# A markless status in a tight bar: whether the word's box holds its first three letters and an ellipsis in its own font,
+# the same for the name where it is drawn, and Panic whole, inside the bar's own content box and the one a press reaches.
+# `reach`: the status and Panic answer a finger's 44 px across. `rows`: the start inset of Main's folded Restart and of the
+# list's own command beside it.
+_TIGHT_START = """(root) => {
+    const bar = document.querySelector(`${root} :is(.chat-page-header, .project-panel-bar)`);
+    const pen = document.createElement('canvas').getContext('2d');
+    const start = (el) => { const s = getComputedStyle(el), r = el.getBoundingClientRect();
+        pen.font = `${s.fontWeight} ${s.fontSize} ${s.fontFamily}`;
+        return { text: el.textContent, x: r.x, w: r.width, shown: el.getClientRects().length > 0,
+            whole: el.scrollWidth <= el.clientWidth, start: pen.measureText(`${Array.from(el.textContent.trim()).slice(0, 3).join('')}\u2026`).width }; };
+    const box = (el) => { const r = el.getBoundingClientRect(); return { x: r.x, right: r.right, w: r.width, h: r.height }; };
+    const trigger = bar.querySelector('.rw-trigger:not([hidden])'), panic = bar.querySelector('[data-chat-command="panic"]');
+    const p = panic.getBoundingClientRect(), hit = document.elementFromPoint(p.x + p.width / 2, p.y + p.height / 2);
+    const edge = bar.getBoundingClientRect(), style = getComputedStyle(bar);
+    const reach = (el) => { const r = el.getBoundingClientRect(), y = r.y + r.height / 2;
+        return [-21, 21].map((dx) => el.contains(document.elementFromPoint(r.x + r.width / 2 + dx, y))); };
+    const inset = (el) => el && getComputedStyle(el).paddingInlineStart;
+    return { reach: { trigger: reach(trigger), panic: reach(panic) }, gaveName: bar.querySelector('.app-page-title-row').dataset.title === 'off',
+        rows: [inset(bar.querySelector('.rw-extras > [data-chat-command="restart"]')), inset(bar.querySelector('.rw-extras > .rw-command'))],
+        fit: bar.dataset.fit || '', chip: bar.querySelector('.cx-chip')?.dataset.fit || '', triggers: bar.querySelectorAll('.rw-trigger:not([hidden])').length,
+        word: trigger.dataset.word || '', badge: start(trigger.querySelector('.status-badge')),
+        title: start(bar.querySelector('.app-page-title')), capsule: box(bar.querySelector('.app-page-title-row')), trigger: box(trigger),
+        mark: [...trigger.querySelectorAll('.status-mark, .rw-question')].some((el) => el.getClientRects().length > 0),
+        label: trigger.getAttribute('aria-label'), panic: { ...box(panic), whole: panic.scrollWidth <= panic.clientWidth, hit: panic.contains(hit) },
+        content: [edge.left + parseFloat(style.paddingLeft), edge.right - parseFloat(style.paddingRight)] }; }"""
+
+
+@pytest.mark.parametrize("place", ["telegram-main", "telegram-project", "docked-project"])
+def test_a_start_with_no_mark_still_reads_in_the_tightest_bars(room_ui, place):
+    """`Starting…` draws no mark, so its word is all the status shows: the tightest bars keep its start, the Project
+    name's start (Telegram's row may give a whole name up for the word) and Panic whole; in Telegram Panic stays put
+    once ready. Telegram's shared row at 360 px (its Close or Back, side insets 20 and 12), and a desk's Project at the
+    panel's own minimum, 320 px, beside Main with a feed that scrolls (#5001)."""
+    telegram = place.startswith("telegram")
+    root = "#page-chat" if place == "telegram-main" else "#project-panel"
+    wide = {**PROJECT, "name": "WWW dashboard"}
+    page = room_ui["new_page"](viewport={"width": 360, "height": 780} if telegram else {"width": 1100, "height": 722}, has_touch=telegram)
+    if telegram:
+        page.add_init_script(telegram_sdk(insets={"top": 47, "bottom": 34, "left": 20, "right": 12}, content={"top": 46}))
+    transport = Transport(page, history={1: reading(30), 42: reading(30, 0, "Project")}, projects=[wide])
+    ready = transport.body
+    transport.body = lambda **_: ready(ready=False)
+    open_app({**room_ui, "page": page}, transport)
+    if telegram:
+        page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
+    if place != "telegram-main":
+        open_project(page, wide)
+    if not telegram:
+        drag_project_panel(page, 200)
+    page.wait_for_function("root => document.querySelector(`${root} .rw-trigger:not([hidden]) .status-badge`).textContent === 'Starting…'", arg=root)
+    page.wait_for_timeout(300)
+    settle_frames(page)
+    seen = page.evaluate(_TIGHT_START, root)
+    evidence(f"tight-start-{place}", seen)
+    capture(page, f"tight-start-{place}")
+    assert not seen["mark"] and seen["label"].startswith("Starting…"), ("the case: a state with no mark", seen)
+    def reads(box):
+        return box["shown"] and box["w"] > 0 and (box["whole"] or box["w"] >= box["start"])
+    assert reads(seen["badge"]), ("the word shows its start", seen)
+    if telegram and seen["gaveName"]:
+        assert not seen["title"]["shown"], ("a name given up is not drawn at all", seen)
+    else:
+        assert reads(seen["title"]), ("the name shows its start", seen)
+    assert seen["panic"]["whole"] and seen["panic"]["hit"] and seen["panic"]["right"] <= seen["content"][1] + 0.5, seen
+    assert seen["capsule"]["x"] >= seen["content"][0] - 0.5 and seen["capsule"]["right"] < seen["panic"]["x"], seen
+    transport.body = ready
+    transport.refresh()
+    page.wait_for_function("""root => { const t = document.querySelector(`${root} .rw-trigger:not([hidden])`);
+        return t.querySelector('.status-badge').textContent !== 'Starting…' && t.querySelector('.status-mark').getClientRects().length > 0; }""", arg=root)
+    page.wait_for_timeout(300)
+    settle_frames(page)
+    then = page.evaluate(_TIGHT_START, root)
+    evidence(f"tight-ready-{place}", then)
+    capture(page, f"tight-ready-{place}")
+    assert then["mark"] and then["panic"]["whole"] and then["panic"]["hit"], then
+    if telegram:
+        assert all(abs(then["panic"][k] - seen["panic"][k]) <= 0.01 for k in ("x", "right", "w", "h")), ("Panic never moves", seen, then)
+        assert all(all(one["reach"][k]) for one in (seen, then) for k in ("trigger", "panic")), ("a finger's reach", seen, then)
+    if place == "telegram-main":
+        assert seen["rows"] == then["rows"] and seen["rows"][0] == seen["rows"][1] == "12px", ("Restart keeps its row's inset", seen, then)
+
+
+@pytest.mark.parametrize("place", ["docked", "telegram"])
+def test_a_projects_bar_fits_alike_in_every_state_and_on_every_return(room_ui, place):
+    """Every Project shares one bar, and only the room shown fits it: A, then B, then A again (and the phone's insets
+    said anew) reads as the first visit did. On a desk the bar's fit holds from `Starting…` through every status, so
+    neither the chip nor Panic moves, at 339 px (gaps tightened) and at 370 (the chip yielded, the gaps whole). In
+    Telegram's row Panic keeps its 8 px gap and both controls a finger's reach."""
+    docked = place == "docked"
+    room = {**PROJECT, "name": "Телефония — звонки агента" if docked else "WWW dashboard"}
+    other = {**OTHER_PROJECT, "name": "WWW dashboard" if docked else "Телефония — звонки агента"}
+    page = room_ui["new_page"](viewport={"width": 915, "height": 643} if docked else {"width": 360, "height": 780}, has_touch=not docked)
+    if not docked:
+        page.add_init_script(telegram_sdk(insets={"top": 47, "bottom": 34, "left": 20, "right": 12}, content={"top": 46}))
+    page.route("**/api/ui/preferences*", lambda route: route.fulfill(json={"sidebar_width": 280}))
+    transport = Transport(page, history={1: reading(30), 42: reading(30, 0, "Project"), 43: reading(30, 0, "Release")}, projects=[room, other])
+    ready = transport.body
+    transport.body = lambda **_: ready(ready=False)
+    open_app({**room_ui, "page": page}, transport)
+    if not docked:
+        page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
+
+    def read(width=None):
+        if width:
+            page.evaluate("w => document.documentElement.style.setProperty('--project-panel-width', `${w}px`)", width)
+        page.wait_for_timeout(300)
+        settle_frames(page)
+        return page.evaluate(_TIGHT_START, "#project-panel")
+
+    def fits(seen, *more):
+        return {k: seen[k] for k in ("fit", "chip", "triggers", "panic", *more)}
+    drawn = ("word", "gaveName", "badge", "title", "capsule")
+    width = 370 if docked else None
+    open_project(page, room)
+    first = read(width)
+    open_project(page, other)
+    read()
+    open_project(page, room)
+    seen = {"first": first, "return": read()}
+    if not docked:
+        page.evaluate("() => window.__tg.insets({ left: 20 }, {})")
+        seen["insets"] = read()
+        for one in seen.values():
+            assert abs(one["panic"]["x"] - one["capsule"]["right"] - 8) <= 0.5, ("the row's own gap", one)
+            assert all(one["reach"]["trigger"] + one["reach"]["panic"]), ("a finger's reach", one)
+    evidence(f"project-return-{place}", seen)
+    capture(page, f"project-return-{place}")
+    for when, one in seen.items():
+        assert fits(one, *drawn) == fits(first, *drawn), (when, one, first)
+    if not docked:
+        return
+    states = {w: {"starting": read(w)} for w in (339, 370)}
+    transport.body = ready
+    for name, rows in (("online", []), ("queued", [activity("fit-queued", "queued", chat_id=42, project_id=room["id"])]),
+                       ("working", [activity("fit-working", "thinking", chat_id=42, project_id=room["id"])])):
+        transport.activities = rows
+        transport.refresh()
+        page.wait_for_function("t => document.querySelector('#project-panel .rw-trigger:not([hidden]) .status-badge').textContent.startsWith(t)",
+                               arg={"online": "Online", "queued": "Queued", "working": "Thinking"}[name])
+        for w, got in states.items():
+            got[name] = read(w)
+            capture(page, f"project-fit-{w}-{name}")
+    evidence("project-fit-states", states)
+    assert states[339]["starting"]["fit"] == "tight" and states[370]["starting"]["fit"] == "", states
+    for w, got in states.items():
+        for name, one in got.items():
+            assert fits(one) == fits(got["starting"]), (w, name, one, got["starting"])
+            assert one["title"]["w"] >= one["title"]["start"], ("the name's start", w, name, one)
 
 
 def assert_hangs_under_capsule(shade, capsule, what):

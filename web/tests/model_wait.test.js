@@ -712,6 +712,25 @@ test('a collapsed key refusal names the payment plan only from the wait row', (t
     }
 });
 
+test('a wait on a refused key says the provider\'s own sentence whole, its link live, and a wait without one says nothing', (t) => {
+    const { document } = setupSettingsDom(t);
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    document.body.append(root);
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }) });
+    t.after(() => controller.destroy());
+    const said = 'This request requires more credits <b>now</b>. To increase, visit https://openrouter.ai/settings/credits and upgrade.';
+    const show = (patch) => controller.observe('task', { model_waits: { 'wait-1': row({ wait_id: 'wait-1', reason: 'unavailable',
+        refusal_code: 'api_key_billing', availability_observation: 'unavailable', ...patch }) } });
+    show({ refusal_words: said });
+    const words = root.querySelector('[data-wait-words]');
+    assert.equal(words.hidden, false);
+    assert.deepEqual([...words.querySelectorAll('a')].map((a) => a.getAttribute('href')), ['https://openrouter.ai/settings/credits']);
+    assert.equal(words.querySelector('b'), null, 'the sentence is text, whatever marks it carries');
+    show({ revision: 2 });
+    assert.deepEqual([words.hidden, words.textContent], [true, '']);
+});
+
 test('live wait -> terminal refusal -> retry live wait transitions cleanly and deep-links key path', (t) => {
     const env = installDom();
     t.after(() => restoreDom(env.prior));

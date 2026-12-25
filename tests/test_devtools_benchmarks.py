@@ -162,12 +162,14 @@ def test_benchmark_common_helpers_keep_compact_api_surface():
 
 
 def test_benchmark_manifest_model_slots_cover_runtime_model_settings():
-    from devtools.benchmarks.common.manifests import MODEL_SLOT_KEYS
-    from ouroboros.config import SETTINGS_DEFAULTS
+    from devtools.benchmarks.common.manifests import ACTIVE_MODEL_SLOT_KEYS, MODEL_SLOT_KEYS
+    from ouroboros.config import ENDPOINT_AUTHORED_SETTINGS, SETTINGS_DEFAULTS
 
-    # This matches the OUROBOROS_MODEL* prefix but is a concurrency CAP, not a model-id
-    # slot, so it is not part of the model-slot manifest.
-    _non_model_slot = {"OUROBOROS_MODEL_MAX_CONCURRENCY"}
+    # These match the OUROBOROS_MODEL* prefix but are not model-id slots, so they are not part of the
+    # model-slot manifest: a concurrency CAP, and the model-routing profile, a structured approval record
+    # that only its own endpoint writes.
+    assert "OUROBOROS_MODEL_ROUTING" in ENDPOINT_AUTHORED_SETTINGS
+    _non_model_slot = {"OUROBOROS_MODEL_MAX_CONCURRENCY", "OUROBOROS_MODEL_ROUTING"}
     relevant = {
         key
         for key in SETTINGS_DEFAULTS
@@ -180,6 +182,8 @@ def test_benchmark_manifest_model_slots_cover_runtime_model_settings():
     }
 
     assert relevant.issubset(set(MODEL_SLOT_KEYS))
+    # And the other direction for the private record: no run manifest captures it, newly written or read as history.
+    assert "OUROBOROS_MODEL_ROUTING" not in {*ACTIVE_MODEL_SLOT_KEYS, *MODEL_SLOT_KEYS}
 
 
 def test_benchmark_default_paths_derive_from_workspace_root(monkeypatch):
@@ -285,7 +289,6 @@ def test_harness_bench_fast_wrapper_builds_ouroboros_run_command():
     ).read_text(encoding="utf-8")
     for token in ('"run",', '"--memory-mode",', '"--quiet",', '"--result-json-out",', '"--actor-id",'):
         assert token in src, token
-    assert "fixed_model_actor_snapshot(args.model, target=env, target_is_env=True)\n" in src
     assert '"OUROBOROS_MODEL_HEAVY": args.model' not in src
     assert "OUROBOROS_MODEL_CODE" not in src
 
@@ -1644,7 +1647,7 @@ def test_programbench_model_preflight_keeps_openrouter_ids_and_checks_solve_mode
             {
                 "OPENROUTER_API_KEY": "test-key",
                 "OUROBOROS_MODEL": "openai/gpt-5.5-mini",
-                "OUROBOROS_SUBAGENTS": single_model_subagents_setting("openai/gpt-5.5-mini", review_slots=2),
+                "OUROBOROS_SUBAGENTS": single_model_subagents_setting("openai/gpt-5.5-mini", review_slots=2, review_delivery="packet"),
             }
         ),
         encoding="utf-8",
@@ -5128,7 +5131,7 @@ def _write_programbench_actor_settings(_e2e, path):
 
     model = "openai/gpt-5.5"
     payload = {}
-    pin_single_model(model, target=payload)
+    pin_single_model(model, review_delivery="packet", target=payload)
     path.write_text(json.dumps(payload), encoding="utf-8")
     return payload
 
@@ -6674,6 +6677,59 @@ def _refusal_case_run_clb(tmp_path, monkeypatch):
         ["run_clb.py", "--ouroboros-clone", str(clone), "--out-dir", str(out), "--dry-run"],
     )
     return run_clb.main, out / "run_manifest.json"
+
+
+@pytest.mark.parametrize("launcher", ["gaia", "clb", "pro", "pro-no-pin"])
+@pytest.mark.parametrize("roster", ["{bad json", {"enabled": "yes", "items": []}],
+                         ids=["invalid-nested-json", "invalid-roster-shape"])
+def test_benchmark_launchers_refuse_invalid_template_roster(tmp_path, monkeypatch, capsys, launcher, roster):
+    from devtools.benchmarks.common import manifests
+
+    template = tmp_path / "template.json"
+    template.write_text(json.dumps({"OUROBOROS_SUBAGENTS": roster}), encoding="utf-8")
+    out = tmp_path / "run"
+    args = ["--settings", str(template), "--out-dir", str(out)]
+    monkeypatch.setattr(manifests, "repo_provenance", lambda _repo: {"git_available": True})
+    monkeypatch.setattr(manifests, "provider_credential_disclosure", lambda *_a, **_kw: {})
+
+    def unexpected(*_a, **_kw):
+        pytest.fail("invalid roster must refuse before runtime preparation or dispatch")
+
+    monkeypatch.setattr(subprocess, "run", unexpected)
+    if launcher == "gaia":
+        from devtools.benchmarks.gaia import run_gaia
+
+        monkeypatch.setattr(run_gaia, "_resolve_provider_keys", unexpected)
+        monkeypatch.setattr(run_gaia, "_free_port", unexpected)
+        code = run_gaia.main([*args, "--solve-model", "test/model", "--sample-id", "task-a",
+                              "--main-web-search", "openrouter", "--dry-run"])
+    elif launcher == "clb":
+        from devtools.benchmarks.continual_learning import run_clb
+
+        monkeypatch.setattr(run_clb, "repo_provenance", unexpected)
+        monkeypatch.setattr(run_clb, "check_runner", unexpected)
+        code = run_clb.main([*args, "--model", "test/model", "--dry-run"])
+    else:
+        from devtools.benchmarks.swe_bench_pro.e1v2 import run_pro
+
+        monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-test-only")
+        monkeypatch.setattr(run_pro, "read_full_order", unexpected)
+        monkeypatch.setattr(run_pro, "load_pro_rows", unexpected)
+        monkeypatch.setattr(run_pro, "ensure_util_image", unexpected)
+        model = "" if launcher == "pro-no-pin" else "test/model"
+        monkeypatch.setattr(sys, "argv", ["run_pro.py", *args, "--full-set", "--solve-model", model])
+        code = run_pro.main()
+
+    assert code == (78 if launcher.startswith("pro") else 1)
+    assert {path.name for path in out.iterdir()} == {"run_manifest.json"}
+    extra = json.loads((out / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
+    assert extra["outcome"] == "refused"
+    assert extra["exit_code"] == code
+    assert extra["refusal"] == {"stage": "settings_template", "reason": "invalid_subagents", "exit_code": code}
+    assert "error" not in extra
+    captured = capsys.readouterr()
+    assert "OUROBOROS_SUBAGENTS" in captured.err
+    assert "Traceback" not in captured.err
 
 
 def _refusal_case_run_step_agent(tmp_path, monkeypatch):

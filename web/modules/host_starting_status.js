@@ -1,6 +1,6 @@
 // The host's start as the Main and Project headers read it from /api/state: Starting… until the
 // body states readiness, and the boot phases that say which part of the start runs or failed.
-import { catalogChrome, chromeAttributeSource, fmt, tr } from './i18n.js';
+import { catalogChrome, chromeAttributeSource, fmt, sentence, tr } from './i18n.js';
 
 // В9: one /api/state body's `supervisor_ready`, null when it states nothing. Only
 // true ends Starting…; a `supervisor_error` is not readiness and is not read here.
@@ -28,6 +28,7 @@ export function bootPhase(data) {
 // the list says why and the owner's step, and that a message sent then needs sending again if Ouroboros restarts first.
 export const START_FAILED_LEAD = 'Ouroboros could not finish starting.';
 const QUEUE_WAITS = {
+    saved_work: 'Work saved before the restart cannot be read yet; Ouroboros tries again.',
     unreadable: 'The saved task queue cannot be read yet; it stays unchanged, tasks wait and Ouroboros retries.',
     unpreserved: 'The saved task queue is damaged and a copy could not be kept yet; it stays unchanged, tasks wait and Ouroboros retries.',
     damaged: 'The saved task queue is damaged and Emergency Stop could not be confirmed. Work waits. With Ouroboros stopped, restore the queue from a working backup and keep the current file. Some work may not return.',
@@ -103,10 +104,25 @@ export function startFailureCause({ badge, ready, latest }) {
     return view?.kind === 'failed' ? view.title : null;
 }
 
+/** Whether the start is held for its owner (an interrupted Reset, settings nobody could read; server_liveness.HELD_STEPS):
+ * its reason is a sentence that tells what to do before a Restart can help. Any other failed start is one it may help. */
+export function startHeld(boot) {
+    return boot?.phase === 'failed' && (Array.isArray(boot.steps) ? boot.steps : [])
+        .some((step) => ['reset', 'settings'].includes(step?.name) && step.state === 'failed');
+}
+
+/** A held start's cause: the words for its owner, in their language, and the technical line below them
+ *  (server_liveness.HELD_WORDS). */
+export function heldWords(cause) {
+    const [plain, ...why] = String(cause || '').split('\n');
+    return { words: sentence(plain) ?? plain, why: why.join('\n') };
+}
+
 /**
  * The first line of a room's Shade while its start failed (U001/U003): the capsule and the Shade read the same state
  * (the badge setStatus writes from startingStatus), so the Shade says the failure, never "starting", with Restart
- * beside it and the cause behind Details. `restart` runs the shared confirmation. `paint(cause)`: null hides it.
+ * beside it and the cause behind Details. `restart` runs the shared confirmation. `paint(cause, held)`: null hides it;
+ * a held start's cause is the line itself.
  */
 export function createStartFailure(doc, { restart }) {
     const make = (tag, className, text = '') => Object.assign(doc.createElement(tag), { className, textContent: text });
@@ -126,16 +142,18 @@ export function createStartFailure(doc, { restart }) {
     el.hidden = true;
     return {
         el,
-        paint(text) {
+        paint(text, held = false) {
             el.hidden = text === null;
+            const { words: first, why: behind } = held ? heldWords(text)
+                : { words: tr('room_work.failed.lead', START_FAILED_LEAD), why: text || '' };
             if (text !== null) {
-                for (const [node, words] of [[lead, tr('room_work.failed.lead', START_FAILED_LEAD)],
+                for (const [node, words] of [[lead, first],
                     [button, tr('room_work.failed.restart', 'Restart')], [summary, tr('room_work.failed.details', 'Details')]]) {
                     if (node.textContent !== words) node.textContent = words;
                 }
             }
-            if (cause.textContent !== (text || '')) cause.textContent = text || '';
-            details.hidden = !text;
+            if (cause.textContent !== behind) cause.textContent = behind;
+            details.hidden = !behind;
         },
     };
 }

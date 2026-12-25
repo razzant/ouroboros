@@ -357,6 +357,23 @@ def parse_claudexor_model(model: str) -> tuple[str, str]:
     return source.strip(), native_model.strip()
 
 
+def subscription_binding_mismatch(actual: RouteParts, owner: RouteParts) -> str:
+    """Which subscription boundary separates two parsed routes; the native model may differ."""
+    source, _, native = actual.model.partition("=")
+    if not actual.valid or actual.kind != "claudexor" or not source.strip() or not native.strip():
+        return "account_pin_binding_unconfirmed"
+    if owner.kind != "claudexor":
+        if actual.connection:
+            return "account_pinned_on_another_engine"
+        return "account_pinned_on_another_source" if source.strip() == "claude" else ""
+    owner_source, _, owner_native = owner.model.partition("=")
+    if not owner.valid or not owner_source.strip() or not owner_native.strip():
+        return "account_pin_binding_unconfirmed"
+    if actual.connection != owner.connection:
+        return "account_pinned_on_another_engine"
+    return "account_pinned_on_another_source" if source.strip() != owner_source.strip() else ""
+
+
 def claudexor_engine(model: str, *, use_local: bool | None = None) -> str:
     """The named remote engine a Claudexor route runs on ("" for the owned engine or another kind)."""
     route = parse_model_route(model, use_local=use_local)
@@ -468,7 +485,7 @@ def provider_has_credentials(provider: str) -> bool:
 
 
 def provider_has_credentials_in_settings(provider: str, settings: dict) -> bool:
-    """Mapping-based twin used by pure config/default compilers (no ambient env)."""
+    """Mapping-based twin used by pure config/default compilers (no ambient env but GigaChat's launch token)."""
     kind = provider if provider in ROUTE_KINDS or provider == "local" else "openrouter"
     return _route_has_credentials(RouteParts(kind, "", ""), settings or {})
 
@@ -599,13 +616,14 @@ def _search_route_models(settings: dict) -> list[str]:
     sends its choice on, whatever their local readiness: every leg of the saved model (its named
     connection kept); where the Source's recommendations are the choice instead (blank or unapplied
     Model, or a saved one no transport serves, which a call naming its own model meets), every
-    recommended leg. Auto's other-model fallback behind a saved model is no part of that choice."""
+    recommended leg. Auto's other-model fallback behind a saved model is no part of that choice, and a
+    skill Source sends on none of these routes."""
     from ouroboros.search_routes import resolve_web_search_route
 
     route = resolve_web_search_route(settings=settings)
     if route.get("error"):
         route = resolve_web_search_route(settings=settings, model="")
-    legs = [leg for leg in route["legs"] + route["unavailable"] if leg["source"] != "ddgs"]
+    legs = [leg for leg in route["legs"] + route["unavailable"] if leg["source"] != "ddgs" and "extension_source" not in route]
     chosen = [leg for leg in legs if leg["model_source"] == "selection"] or legs
     return [f"{connection_id(leg['source'], leg.get('connection', ''))}::{leg['model']}" for leg in chosen]
 
@@ -789,21 +807,10 @@ DIRECT_PROVIDER_REVIEW_ROLES = {
     "aimlapi": ("main",),
 }
 
-# Direct-provider id spellings (with ``migrate_model_value``), shipped: a catalog confirms a current id, never a
-# saved spelling's intent. Retire an alias only through a documented window: removing one breaks upgrades,
-# guessing one silently reroutes.
-_ANTHROPIC_MODEL_ALIASES = {
-    "claude-opus-4.6": "claude-opus-4-6",
-    "claude-opus-4.7": "claude-opus-4-7",
-    "claude-opus-4.8": "claude-opus-4-8",
-    "claude-sonnet-4.6": "claude-sonnet-4-6",
-    "claude-opus-5.5": "claude-opus-5-5",
-}
-
-
 def normalize_anthropic_model_id(model_id: str) -> str:
-    text = str(model_id or "").strip()
-    return _ANTHROPIC_MODEL_ALIASES.get(text, text)
+    """Anthropic's own spelling of a model: routers write a generation with a dot (``claude-opus-5.5``), its API with a
+    dash. The older order (``claude-3.7-sonnet``) and dated or suffixed ids are not respelled: those differ in more."""
+    return re.sub(r"\A(claude-[a-z]+-\d+)\.(\d+)\Z", r"\1-\2", str(model_id or "").strip())
 
 
 def migrate_model_value(provider: str, value: str) -> str:
@@ -837,8 +844,9 @@ def migrate_model_value(provider: str, value: str) -> str:
             return f"deepseek::{text[len('deepseek/'):]}"
         return text
     if provider == "zai":
-        if text.startswith("zai/"):
-            return f"zai::{text[len('zai/'):]}"
+        for vendor in ("zai/", "z-ai/"):  # OpenRouter lists this vendor as ``z-ai``
+            if text.startswith(vendor):
+                return f"zai::{text[len(vendor):]}"
         return text
     return text
 
@@ -872,17 +880,18 @@ def direct_only_kinds(settings: Mapping[str, Any] | None = None, *, kinds: set[s
 
 
 def exclusive_direct_kind(settings: Mapping[str, Any] | None = None) -> str:
-    """The one direct-only kind, else ''; any legacy base URL keeps the router-style defaults it always kept.
+    """The one direct-only kind, else ''. The legacy pair (``OPENAI_BASE_URL`` with ``OPENAI_API_KEY``) leaves none even
+    with the compatible connection switched off: its key belongs to that address. The address alone decides nothing.
 
     A profiled compatible key (``compatible_profiles``) never counts here:
     adding one beside a direct provider, and choosing it for a role, leaves that provider's proposals for the other
     roles as they were. Every other compatible key counts as it always did."""
-    if legacy_openai_base(settings):
-        return ""
     from ouroboros.provider_connections import configured_connections, find_row, settings_view
     from ouroboros.compatible_profiles import profile_of
 
-    _read, rows = settings_view(settings)
+    read, rows = settings_view(settings)
+    if all(str(read(key, "") or "").strip() for key in _LEGACY_COMPATIBLE_KEYS):
+        return ""
     kinds = {kind for kind, name in configured_connections(settings)
              if not (name and profile_of(find_row(rows, kind, name)))}
     direct = direct_only_kinds(settings, kinds=kinds)
@@ -1008,21 +1017,12 @@ def normalize_builtin_choices(settings: dict, keys=None) -> str:
     return ""
 
 
-def compute_direct_review_models_fallback(
-    provider: str,
-    main_model: str,
-    light_model: str = "",
-) -> list[str]:
-    """Compile a direct-provider review panel from declarative role names."""
-    return [model for _role, model in compute_direct_review_seats(provider, main_model, light_model)]
-
-
 def compute_direct_review_seats(
     provider: str,
     main_model: str,
     light_model: str = "",
 ) -> list[tuple[str, str]]:
-    """The same panel as ``(role, model)`` seats, one per declared role: ``role`` is the owner slot a
+    """A direct provider's review panel as ``(role, model)`` seats, one per declared role: ``role`` is the owner slot a
     seat runs (``main``, or ``light`` for a Light of this provider), '' where the provider's shipped
     Light stands in, on Main's connection (a named Main's key pays for its whole panel)."""
     if provider not in DIRECT_PROVIDER_DEFAULTS:

@@ -274,6 +274,8 @@ def _merge_child_row(old: Mapping[str, Any], new: Mapping[str, Any]) -> dict:
                 merged[key] = old[key]
         if merged.get("status") in (None, "", "unknown") and old.get("status"):
             merged["status"] = old["status"]
+        if "outcome" not in merged and merged.get("status") == old.get("status"):  # the word that very status had
+            merged.update({key: old[key] for key in ("outcome", "outcome_cause") if old.get(key)})
     old_custody = _custody(old)
     new_custody = _custody(new)
     if old_custody or new_custody:
@@ -338,6 +340,8 @@ def capture_receipt(root: Any, task_id: str, descendants: Mapping[str, str], *, 
         record_terminal_reconciliation,
         terminal_custody_disclosure,
     )
+    from ouroboros.outcome_ending import outcome_ending
+    from ouroboros.project_dialogue import TASK_CAUSE_PHRASES, _completion_verdict, outcome_phase
     from ouroboros.task_results import load_task_result
 
     physical_id, predecessors, root_attempts = resolve_receipt_target(root, task_id, stop)
@@ -383,6 +387,14 @@ def capture_receipt(root: Any, task_id: str, descendants: Mapping[str, str], *, 
         try:
             stored = load_task_result(root, tid) or {}
             child["status"] = str(stored.get("status") or status or "unknown")
+            ended = outcome_phase({**stored, "root_phase_checkpoint": {}}, {}) if stored else "working"
+            if ended != "working":
+                child["outcome"] = ended  # the word its own card says
+            if stored and outcome_ending(stored, {}) == "cut":  # and why, or it would read as stopped by this Stop
+                cause = _completion_verdict(stored, {}, include_review_details=False)
+                noted = stored.get("terminal_host_notice") or stored.get("terminal_provider_notice")
+                if not noted or cause != TASK_CAUSE_PHRASES["cause_unrecorded"]:  # its host note is then the cause
+                    child["outcome_cause"] = cause
             text = str(stored.get("result") or "")
             # Authorship is the recorded terminal origin, never inferred: a stopped task's
             # result is often host text that may quote its last unreviewed message.
@@ -847,6 +859,7 @@ def _owner_rows(receipt: Mapping[str, Any], *, flat: bool = False) -> list:
     """Every (indent, clauses) row of the owner's list: the card row shows flat bullets, the file nested. Only closed
     words are templates and terms; an id, an amount, a path or a host note stays its clause's literal value."""
     from ouroboros.host_notice import clause
+    from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE
 
     rows: list[tuple[str, list]] = []
     if receipt.get("gap"):
@@ -858,13 +871,15 @@ def _owner_rows(receipt: Mapping[str, Any], *, flat: bool = False) -> list:
     rows.extend(("", _owner_run(run, "This task's run", details=not flat)) for run in _rows(receipt.get("runs")))
     for child in _rows(receipt.get("children")):
         tid, status = child.get("task_id"), child.get("status")
+        ended = child.get("outcome")  # absent in an older receipt
         custody = _custody(child)
-        state = _TASK_WORDS.get(status, "status unknown")
-        saved = [(_CHILD_WORDS.get(child.get("result_state"), "its result is unknown"), {})]
+        state = OUTCOME_PHASE_HEADLINE.get(ended) or _TASK_WORDS.get(status, "status unknown")
+        saved = [("{cause}", {"cause": str(child["outcome_cause"]).rstrip(".")})] if child.get("outcome_cause") else []
+        saved.append((_CHILD_WORDS.get(child.get("result_state"), "its result is unknown"), {}))
         if child.get("gap"):
             saved.append(("its saved facts could not all be read", {}))
         rows.append(("", [clause("Subtask {task} ({state}):", task=tid, state=state, terms={
-            "state": {"text": state, "code": _TASK_CODES.get(status, "")}}), *_facts(saved)]))
+            "state": {"text": state, "code": f"task.headline.{ended}" if ended else _TASK_CODES.get(status, "")}}), *_facts(saved)]))
         indent, lead = ("", [clause("Subtask {task}:", task=tid)]) if flat else ("  ", [])
         for field in ("terminal_host_notice", "terminal_provider_notice"):
             if child.get(field):

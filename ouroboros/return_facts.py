@@ -46,7 +46,8 @@ from ouroboros.chat_chain import format_address, row_address
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.deadline_utils import ago_text
 from ouroboros.dialogue_provenance import RoomLabelResolver, owner_speech, recorded_person, row_author, row_provenance
-from ouroboros.knowledge_versions import JOURNAL_NAME, is_claim_commit
+from ouroboros.knowledge_versions import JOURNAL_NAME, is_commit
+from ouroboros.outcome_ending import told_outcome
 from ouroboros.text_sentences import first_sentence
 
 SECTION_ID = "return_facts"  # = ``context_budget.RETURN_FACTS_KIND``, the running row's kind
@@ -369,7 +370,7 @@ def _page_writes(root: pathlib.Path, begin: str, end: str, own: Own, labels: Roo
     except OSError as exc:
         gaps.append(f"project knowledge journals unreadable: {type(exc).__name__}")
     written = [(scope, row) for scope, journal in journals for row in journal_rows_between(journal, begin, end, gaps)
-               if isinstance(row, dict) and row.get("topic") and not is_claim_commit(row)
+               if isinstance(row, dict) and row.get("topic") and not is_commit(row)
                and not own.write(row.get("focus") if isinstance(row.get("focus"), Mapping) else {})]
     labels.warm({_chat(row["focus"]) for _scope, row in written if isinstance(row.get("focus"), Mapping)} - {None})
     pages: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -454,6 +455,13 @@ def _persons(found: Mapping[str, Any], *, speaking: bool = False) -> set:
             if not speaking or str(held["newest"].row.get("text") or "").strip()}
 
 
+def _said_beside(row: Mapping[str, Any]) -> str:
+    """Why a work ended so, in the host's sentence: a clean Done leaves its technical remarks to the reader named beside
+    it, as Main leaves them to the work's card (``terminal_projection.completion_notice``)."""
+    notice = row.get("completion_notice") if isinstance(row.get("completion_notice"), dict) else {}
+    return "" if notice.get("neutral") and notice.get("phase") == "done" else str(row.get("reason_detail") or "")
+
+
 def _structure(found: Mapping[str, Any]) -> str:
     labels = found["labels"]
     lines = _head(found)
@@ -474,7 +482,8 @@ def _structure(found: Mapping[str, Any]) -> str:
         places.append(f"- {key[0]} · {place.label}{named}, {_when(place.first)}–{_when(place.last)}: " + "; ".join(parts))
     lines += ["Places since then:", *places] if places else []
     works = [f"- ended: {labels.label(e.row)} · {e.row.get('target_label') or e.row.get('suggested_name') or e.row.get('task_id')}: "
-             f"{e.row.get('outcome') or e.row.get('status')} {_when(e.row.get('ts'))}"
+             f"{told_outcome(e.row)} {_when(e.row.get('ts'))}"
+             + (f" ({why})" if (why := _said_beside(e.row)) else "")
              + (f" «{first_sentence(_words(e.row['wake_summary']))}»" if e.row.get("wake_summary") else "")
              + f"; get_task_result(task_id='{e.row.get('task_id')}')" for e in found["ended"]]
     works += [f"- started: {_title(e.row.get('text'))} {_when(e.row.get('ts'))}; {_reader(e, e)}" for e in found["started"]]

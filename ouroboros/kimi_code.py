@@ -18,7 +18,6 @@ from ouroboros.kimi_payg import K27_MODELS, is_kimi_payg_target, payg_k3
 
 PROFILE = "kimi-code"
 BASE_URL = "https://api.kimi.ai/coding/v1"
-ECHO_OWNER_KEY = "_kimi_echo_owner"
 # https://www.kimi.com/code/docs/en/kimi-code/models.html (2026-12-20, docs only); recheck when IDs retire. Its
 # Highspeed alias is K2.7 Code, not adjustable K2.8. An unlisted ID keeps its profile's default: adjustable on the
 # membership, generic compatible Chat on the Open Platform. The setup contract publishes this table (``effort_contract``).
@@ -105,64 +104,6 @@ def metadata_cache_key(route_fp: str, target: dict | None, model: str) -> str:
     from ouroboros.context_window import bound_target_scope
 
     return f"{target['profile']}:{bound_target_scope(target, model)}:{route_fp}"
-
-
-_ECHO_KEY_ONLY = "key-only"  # a host witness of the resolved key without a recorded connection revision
-
-
-def _echo_owner(target: dict) -> list[str] | None:
-    from ouroboros.context_window import bound_target_scope
-    from ouroboros.llm_routing import target_connection_identity
-
-    # A document generation moves on every save, but does not name the key. Legacy document or empty markers stay
-    # private on replay. A new key-only stamp needs the digest of the resolved credential and a coherent route read.
-    if not target.get("api_key") or str(target.get("connection_document") or "").startswith("unproven:"):
-        return None
-    provider, connection, endpoint, _ = target_connection_identity(target)
-    model = str(target.get("resolved_model") or "")
-    if connection and endpoint and model and (scope := bound_target_scope(target, model)):
-        # A request-local mapping can prove its own exact binding but never inherits a saved account's revision.
-        account = "request-local" if target.get("_explicit_settings") else target.get("dispatch_account") or _ECHO_KEY_ONLY
-        return [provider, connection, endpoint, str(account), model, scope]
-    return None
-
-
-def _same_echo_owner(source: object, owner: list[str]) -> bool:
-    if not isinstance(source, list) or len(source) != len(owner) or source[:3] != owner[:3] or source[4:] != owner[4:]:
-        return False
-    # An unchanged exact key can gain its first revision. Never bridge two established revisions, or replay a
-    # revision-bound reply to a target that no longer proves that revision. Do not rewrite the retained message.
-    return source[3] == owner[3] or (source[3] == _ECHO_KEY_ONLY and owner[3].startswith("api:"))
-
-
-def stamp_reasoning_echo(message: dict, target: dict) -> dict:
-    """Stamp only the physical reply, never a replayed or provider-supplied identity."""
-    message.pop(ECHO_OWNER_KEY, None)
-    if is_kimi_profile(target) and isinstance(message.get("reasoning_content"), str):
-        # Even an unproven reply needs a private marker so another provider cannot treat its reasoning as ordinary.
-        message[ECHO_OWNER_KEY] = _echo_owner(target) or []
-    return message
-
-
-def project_reasoning_echo(messages: list[dict], target: dict) -> list[dict]:
-    """One send-copy check, independent of which path rebuilt the history."""
-    profiled = is_kimi_profile(target)
-    needs_echo = uses_kimi_reasoning_echo(target)
-    owner = _echo_owner(target) if profiled else None
-    result = []
-    for row in messages:
-        assistant = row.get("role") == "assistant"
-        if ECHO_OWNER_KEY in row or (profiled and ("reasoning_content" in row or (needs_echo and assistant))):
-            row = dict(row)
-            source = row.pop(ECHO_OWNER_KEY, None)
-            if not (assistant and owner and _same_echo_owner(source, owner)
-                    and isinstance(row.get("reasoning_content"), str)):
-                if needs_echo and assistant:
-                    row["reasoning_content"] = ""
-                else:
-                    row.pop("reasoning_content", None)
-        result.append(row)
-    return result
 
 
 def auth_hint(status: int, target: dict | None = None) -> str:

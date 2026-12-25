@@ -79,7 +79,6 @@ def test_the_boot_reconciles_no_delegated_run_and_the_periodic_step_reads_the_em
     monkeypatch.setattr(pc, "reap_orphaned_processes", lambda root, **kw: [])
     monkeypatch.setattr(dc, "reconcile_orphaned_runs",  # no outcomes: a list, as the real one answers
                         lambda root, **kw: seen.update(kw, live=kw.get("running_task_ids")) or [])
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     sm._startup_custody_sweep()
     assert not seen, "a boot never waits on an engine or on SSH: the periodic sweep reconciles, off the loop"
     sm._reconcile_delegated_runs(sm._live_task_ids)  # the periodic pass's step
@@ -114,7 +113,6 @@ def test_startup_revival_keeps_actual_current_owners(tmp_path, monkeypatch, star
     monkeypatch.setattr(dc, "reconcile_orphaned_runs", reconcile)
     monkeypatch.setattr(pc, "reap_orphaned_processes",
                         lambda root, **kw: seen.__setitem__("processes", kw["running_task_ids"]) or [])
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     sm._startup_custody_sweep()
     assert "delegated" not in seen  # the boot reaps; the delegated reconcile is the periodic pass's step
     sm._reconcile_delegated_runs(sm._live_task_ids)
@@ -245,7 +243,6 @@ def test_both_custody_surfaces_see_the_same_live_task_set(tmp_path, monkeypatch,
                         lambda root, **kw: seen.__setitem__("processes", kw.get("running_task_ids")) or [])
     monkeypatch.setattr(dc, "reconcile_orphaned_runs",
                         lambda root, **kw: seen.__setitem__("delegated", kw.get("running_task_ids")) or [])
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     # Replace RUNNING wholesale, never append: queue globals are rebound by
     # init_queue_refs across the suite without restore (the upstream test
     # convention), so assuming the dict is empty here is cross-test fragile.
@@ -256,7 +253,8 @@ def test_both_custody_surfaces_see_the_same_live_task_set(tmp_path, monkeypatch,
     try:
         sm._periodic_supervisor_maintenance([0.0], [time.time()])
         assert entered.wait(2)
-        assert [thread.name for thread in threads if thread.name not in {"cold-custody", "schedule-admission", "subscription-census"}] == ["cancel_intent_sweep", "terminal_delivery_replay", "question_delivery_replay", "pause_notice_replay", "abandoned_usage_reconciliation", "post_task_synthesis_recovery", "wal_checkpoint_look", "custody-maintenance"]
+        assert [thread.name for thread in threads if thread.name not in {"cold-custody", "schedule-admission", "subscription-census"}] == [
+            *(duty.name for duty in sm.TWENTY_SECOND_DUTIES), "custody-maintenance"]
         assert threads[0].is_alive(), "the 20 s sweep is still inside its delayed work"
         next(thread for thread in threads if thread.name == "custody-maintenance").join(5)
         assert seen["processes"] is seen["delegated"] is sm._live_task_ids

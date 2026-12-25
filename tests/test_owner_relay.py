@@ -24,14 +24,14 @@ def source(tmp_path):
     return row, format_address(row_address(row))
 
 
-def test_only_held_rows_can_be_quoted_and_note_is_never_substituted(tmp_path, monkeypatch):
+def test_an_unknown_address_is_refused_and_note_is_never_substituted(tmp_path, monkeypatch):
     from ouroboros.tools.control_relay import _tell_task
     row, handle = source(tmp_path)
     ctx = context(tmp_path, row)
     events = []
-    monkeypatch.setattr("ouroboros.tools.control_routing._emit_and_wait_for_routing",
-                        lambda ctx, evt: (events.append(evt) or "live", {"status": "delivered"}))
-    assert "QUOTE_NOT_HELD" in _tell_task(ctx, "receiver", "note", [handle + "0"])
+    monkeypatch.setattr("ouroboros.tools.control_routing.send_act",
+                        lambda ctx, evt, **_kw: events.append(evt) or {"status": "queued"})
+    assert "no stored row" in _tell_task(ctx, "receiver", "note", [handle[:-1] + ("0" if handle[-1] != "0" else "1")])
     assert not events
     _tell_task(ctx, "receiver", "my own note", [handle])
     assert events[0]["message"] == "my own note"
@@ -46,10 +46,10 @@ def test_a_note_quoting_several_messages_keys_its_receipt_on_one_quote_s_own_roo
     from ouroboros.tools.control_relay import _tell_task
     quotes = [{"text": "Words without an id", "source": {"chat_id": 1, "client_message_id": "", "address": "first"}},
               {"text": "Words in the room", "source": {"chat_id": 42, "client_message_id": "owner-2", "address": "second"}}]
-    monkeypatch.setattr("ouroboros.owner_relay.quote_rows", lambda ctx, handles: (quotes, ""))
+    monkeypatch.setattr("ouroboros.owner_relay.quote_rows", lambda ctx, handles, **_kw: (quotes, ""))
     events = []
-    monkeypatch.setattr("ouroboros.tools.control_routing._emit_and_wait_for_routing",
-                        lambda ctx, evt: (events.append(evt) or "live", {"status": "delivered"}))
+    monkeypatch.setattr("ouroboros.tools.control_routing.send_act",
+                        lambda ctx, evt, **_kw: events.append(evt) or {"status": "queued"})
     _tell_task(context(tmp_path), "receiver", "context", ["first", "second"])
     assert (events[0]["chat_id"], events[0]["client_message_id"]) == (42, "owner-2")
 
@@ -296,12 +296,13 @@ def test_quoted_file_is_staged_on_the_recipient_drive_with_its_original_hash(tmp
 def test_note_carries_the_tellers_summary_and_the_card_names_its_rooms(tmp_path, monkeypatch):
     """The teller writes one line for the owner; the saved row names the room the note came from and the work it was
     written for, by the title it had then (Main's note card reads the receiver from it)."""
-    from ouroboros.owner_relay import publish_relay, relay_sender_facts
+    from ouroboros.note_signature import card_sender
+    from ouroboros.owner_relay import publish_relay
     from ouroboros.task_results import write_task_result
     from ouroboros.tools.control_relay import _tell_task
     events = []
-    monkeypatch.setattr("ouroboros.tools.control_routing._emit_and_wait_for_routing",
-                        lambda ctx, evt: (events.append(evt) or "live", {"status": "delivered"}))
+    monkeypatch.setattr("ouroboros.tools.control_routing.send_act",
+                        lambda ctx, evt, **_kw: events.append(evt) or {"status": "queued"})
     _tell_task(context(tmp_path), "receiver", "a0e1:research-done,no-safe-restore", summary="  Research is done; no safe fix yet  ")
     assert events[0]["summary"] == "Research is done; no safe fix yet"
     entry, _ = write_relay(tmp_path, "receiver", relay_id="s1", note=events[0]["message"], quotes=[], chat_id=1,
@@ -321,7 +322,7 @@ def test_note_carries_the_tellers_summary_and_the_card_names_its_rooms(tmp_path,
     saved = next(found.row for found in dialogue_store.rows_by_client_id(tmp_path, entry["msg_id"]))
     assert saved["relay"]["sender"]["name"] == "Main", "history draws the same card as the live frame"
     assert saved["relay"]["target"] == relay["target"]
-    assert relay_sender_facts(tmp_path, "ghost") == {} and relay_sender_facts(tmp_path, "") == {}
+    assert card_sender(tmp_path, "ghost") == {} and card_sender(tmp_path, "") == {}
     # A row saved before the stamp (or by an older install) publishes as it is: no backfill, no invented receiver.
     older, _ = write_relay(tmp_path, "receiver", relay_id="s3", note="older", quotes=[], chat_id=1, teller_task_id="teller")
     log_chat = __import__("supervisor.message_bus", fromlist=["log_chat"]).log_chat
@@ -350,8 +351,8 @@ def test_a_note_from_a_task_turned_into_a_project_returns_to_that_project(tmp_pa
     write_task_result(tmp_path, "teller", "running", chat_id=1, title="teller")
     bind_task_to_project(tmp_path, "teller", alpha["id"], alpha["chat_id"], origin={"absent": "system"})
     events = []
-    monkeypatch.setattr("ouroboros.tools.control_routing._emit_and_wait_for_routing",
-                        lambda ctx, evt: (events.append(evt) or "live", {"status": "delivered"}))
+    monkeypatch.setattr("ouroboros.tools.control_routing.send_act",
+                        lambda ctx, evt, **_kw: events.append(evt) or {"status": "queued"})
     moved = context(tmp_path)  # current_chat_id stays 1: the admitted chat
     _tell_task(moved, "receiver", "Please give me your result.")
     assert events[0]["chat_id"] == alpha["chat_id"]
@@ -1140,29 +1141,34 @@ def test_a_hard_rail_met_at_the_stops_drain_keeps_its_forced_end_over_files_deci
 
 
 @pytest.mark.parametrize("slot, chosen, controls, pending, expect", [
-    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, False, ("selection", "awaiting_control")),
-    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, True, ("resume", "awaiting_control")),
+    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, False, ("selection", "agent_note")),
+    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, True, ("resume", "agent_note")),
     ("_completion_selected", {"action": "stop"}, {"agent_note": True}, False, None),
     ("_completion_selected", {"action": "stop"}, {"agent_note": True, "files_decided": True}, False,
-     ("selection", "awaiting_control")),
-    ("_completion_request", {"action": "finish"}, {"agent_note": True, "owner_carried_addressed": ["row"]}, False,
-     ("selection", "owner_revision_required")),
+     ("selection", "agent_note")),
+    ("_completion_selected", {"action": "finish"}, {"owner_carried_addressed": ["row"]}, False,
+     ("selection", "owner_followup", "owner_carried")),
+    ("_completion_selected", {"action": "stop"}, {"owner_carried_addressed": ["row"]}, False,
+     ("selection", "owner_followup", "owner_carried")),
+    ("_completion_selected", {"action": "finish"}, {"agent_note": True, "owner_carried_addressed": ["row"]}, False,
+     ("selection", "owner_followup", "owner_carried")),
     ("_completion_request", {"action": "finish", "reply_later": True}, {"agent_note": True}, False, None),
+    ("_completion_request", {"action": "finish", "reply_later": True}, {"owner_carried_addressed": ["row"]}, False, None),
     ("_completion_selected", {"action": "finish"}, {}, False, None),
-], ids=["finish-note", "resumed-finish-note", "stop-note", "stop-files", "staged-finish-note-and-row", "reply-later",
-        "nothing-shown"])
-def test_round_top_mail_holds_a_ready_selection_only_for_context_it_showed(tmp_path, monkeypatch, slot, chosen,
-                                                                          controls, pending, expect):
-    """The round-top drain's hold alone: context it showed (an agent's note, my human's files decided now) holds a
-    ready selection, selected or staged, once: both are cleared, a notice and a fresh selection control follow, one
-    ``agent_note`` hold is observed. A stop stands for an agent's note and waits for my human's files; my human's
-    carried row beside them asks the owner revision's control; a reply_later staging is not ready; nothing shown
-    holds nothing."""
+], ids=["finish-note", "resumed-finish-note", "stop-note", "stop-files", "finish-row", "stop-row",
+        "finish-note-and-row", "reply-later", "reply-later-row", "nothing-shown"])
+def test_round_top_mail_holds_a_ready_selection_only_for_what_it_showed(tmp_path, monkeypatch, slot, chosen,
+                                                                       controls, pending, expect):
+    """The round-top drain's hold alone: what it showed (my human's words carried to this work, their files decided now,
+    an agent's note) holds a ready selection once: it is cleared, a notice and a fresh selection control follow, one hold
+    names whose words it waits for. A stop stands for an agent's note and waits for my human's words and files; a
+    reply_later staging is not ready; nothing shown holds nothing. (A finish a restart left staged is taken before the
+    drain: ``test_completion_selection.test_a_saved_finish_is_taken_first_and_held_for_words_the_restart_brought``.)"""
     from ouroboros.loop_completion_schema import drain_before_completion
 
     held, armed = [], []
     monkeypatch.setattr("ouroboros.loop_delivery.observe_completion_hold",
-                        lambda _tools, _ctx, origin, reason, *_: held.append((origin, reason)))
+                        lambda _tools, _ctx, origin, *reason: held.append((origin, *reason)))
     monkeypatch.setattr("ouroboros.loop_delivery._arm_delivery_control",
                         lambda *_a, control="awaiting_control", **_k: armed.append(control))
     live = _helper(tmp_path)
@@ -1175,8 +1181,10 @@ def test_round_top_mail_holds_a_ready_selection_only_for_context_it_showed(tmp_p
         assert getattr(live, slot) is chosen and held == armed == [] and limit.messages == []
         return
     assert getattr(live, "_completion_selected", None) is None and getattr(live, "_completion_request", None) is None
-    assert held == [(expect[0], "agent_note")] and armed == [expect[1]]
-    assert limit.messages[-1]["content"].startswith("[SYSTEM NOTICE] Completion held: context arrived")
+    words = "owner_carried" in expect
+    assert held == [expect] and armed == ["owner_revision_required" if words else "awaiting_control"]
+    assert limit.messages[-1]["content"].startswith("[SYSTEM NOTICE] Completion held: " + (
+        "new words for this work arrived" if words else "context arrived"))
 
 
 @pytest.mark.parametrize("selection", ["none", "exact", "changed", "different-upload"])
@@ -1661,13 +1669,11 @@ def test_forwarded_rows_keep_each_source_through_pending_read_delivery_and_conti
     events = queue.Queue()
     _drain_incoming_messages([], queue.Queue(), final_root, "final", events, set(), owner_ctx=final)
     assert [r["content"] for r in getattr(final, "_owner_directives", [])] == [r[0]["text"] for r in expected]
+    assert not select_return(final, "forwarded")[0], "nobody in a place reads an answer left in its room"
     if expected:
-        kept_return, error = select_return(final, "forwarded")
-        assert not error
-        assert [q["source"]["address"] for q in kept_return["quotes"]] == handles[1 if revoked else 0:]
-        assert kept_return["source"]["address"] == handles[1 if revoked else 0]
-    else:
-        assert not select_return(final, "forwarded")[0]
+        saved_ack = events.get_nowait()["relay_ack"]
+        assert [q["source"]["address"] for q in saved_ack["quotes"]] == handles[1 if revoked else 0:]
+        assert saved_ack["source"]["address"] == handles[1 if revoked else 0]
     for index in range(1 if revoked else 0, source_count):
         delivered = final_root / "task_results/artifacts/final/attachments" / uploads[index]["upload"]
         assert delivered.read_bytes() == f"attachment {index}".encode()
@@ -1682,7 +1688,6 @@ def test_forwarded_rows_keep_each_source_through_pending_read_delivery_and_conti
         from ouroboros.owner_relay import publish_relay_ack
         for index, (root, _place) in enumerate(roots):
             assert chat_annotation_receipt(root, f"owner-{index}", "forwarded")["status"] == "read"
-        saved_ack = events.get_nowait()["relay_ack"]
         sent = []
         publish_relay_ack(final_root, "final", saved_ack, SimpleNamespace(send_routing_ack=lambda *a, **kw: sent.append(kw)))
         assert {row["client_message_id"] for row in sent} == {f"owner-{i}" for i in range(source_count)}
@@ -1745,7 +1750,7 @@ def test_relay_ack_and_return_name_only_owner_rows_that_entered_the_transcript(t
             assert "Peer note" in str(messages)
     else:
         assert [r["content"] for r in receiver._owner_directives] == [stored["text"]]
-        assert "revoke" in receiver._open_relays
+        assert ("revoke" in receiver._open_relays) is addressed, "a place's room is no way back but for a direct Reply"
         if addressed:  # a direct Reply owes a response, not a peer's routing annotation
             assert not annotation and receiver._open_relays["revoke"]["work_reply"] is True
         else:
@@ -2047,7 +2052,7 @@ def test_history_of_a_relay_preserves_the_act_or_exact_words(tmp_path, comment):
     from ouroboros.dialogue_provenance import relation_text
     from ouroboros.owner_relay import owner_quote, relay_envelope
 
-    card = {"quiz_id": "tide-card", "state": "answered", "question": "Which chart?",
+    card = {"quiz_id": "tide-card", "state": "answered", "question": "Which chart?", "assumption": "Last year's chart",
             "options": ["Use the tide chart"], "answered_index": 0, "comment": comment}
     row = {"type": "quiz_answer", "task_id": "chart-maker", "quiz": card, "chat_id": 1, "ts": "2040-02-11T12:00:00Z"}
     quote = owner_quote(tmp_path, row)
@@ -2060,6 +2065,67 @@ def test_history_of_a_relay_preserves_the_act_or_exact_words(tmp_path, comment):
     else:
         assert "pressed" in frame and "Use the tide chart" in frame and "chart-maker" in frame
         assert "Owner words quoted" not in frame
+    # The kept frame says "you" to the task that asked: every reader is told whose "you" that is beside its address, by
+    # the asker's name where the answer's own id holds it. My human's words and a living card's frame carry no such note.
+    whose, [kept] = "; the host's \"you\" is ", relay["quotes"]
+    assert relation_text({"relay": relay}, model=True) == frame
+    assert ("You continued under the assumption" in frame) is (whose in frame) is not bool(comment)
+    assert comment or frame.endswith("]\n" + kept["question_frame"])  # the stored bytes, whole
+    named = {**kept, "source": {**kept["source"], "client_message_id": "quiz_answer:chart-maker:tide-card"}}
+    assert (whose + "task chart-maker" in relation_text({"relay": {"quotes": [named]}})) is not bool(comment)
+    untyped = {key: value for key, value in kept.items() if key != "input_source"}  # as kept before acts were typed
+    assert whose in relation_text({"relay": {"quotes": [untyped]}})
+    button = {**kept, "input_source": "owner_press", "card_id": "tide-buttons", "form": False}
+    assert whose not in relation_text({"relay": {"quotes": [button]}})
+    assert relation_text({"relay": {"quotes": [{**button, "text": ""}]}}) == ""
+
+
+@pytest.mark.parametrize("answer", [{"attachments": [{"name": "chart.pdf", "upload": "stored-id", "mime": "application/pdf", "size": 12}]},
+                                    {"answered_index": 0}], ids=["files-alone", "press"])
+def test_room_readers_show_a_relayed_answer_without_words_whole_and_say_whom_its_frame_calls_you(tmp_path, answer):
+    """A note that passes on an answer in which my human wrote nothing. Whoever opens that row (``memory_read``) or
+    searches the conversation (``chat_history``) reads the question and the act or the files, as the host's record and
+    not as my human's words, and learns that its "you" is the task that asked. Every stored byte stays."""
+    from supervisor.message_bus import log_chat
+
+    from ouroboros.dialogue_provenance import quote_words
+    from ouroboros.memory import Memory
+    from ouroboros.owner_quiz import recorded_answer_frame
+    from ouroboros.owner_relay import owner_quote
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+
+    card = {"quiz_id": "tide-card", "state": "answered", "question": "Which chart?", "assumption": "Last year's chart",
+            "options": ["Use the tide chart"], "asked_at": "2040-02-11T09:00:00Z", "answered_at": "2040-02-11T12:00:00Z",
+            **answer}
+    frame = recorded_answer_frame(card, asker="chart-maker")
+    assert "\nYou continued under the assumption: Last year's chart" in frame
+    answered = {"type": "quiz_answer", "source": "owner_quiz_answer", "direction": "system", "task_id": "chart-maker",
+                "quiz": card, "chat_id": 1, "ts": card["answered_at"], "text": frame,
+                "client_message_id": "quiz_answer:chart-maker:tide-card"}
+    dialogue_store.append(tmp_path, "chat", answered)
+    entry, _ = write_relay(tmp_path, "receiver", relay_id="tide", note="Please redraw it", chat_id=1,
+                           quotes=[owner_quote(tmp_path, answered)], teller_task_id="teller")
+    log_chat("out", 1, 0, entry["text"], ts=entry["ts"], task_id="receiver", record_type="relay_entry",
+             client_message_id=entry["msg_id"], message_meta={"relay": entry["relay"]}, drive_root=tmp_path,
+             require_write=True)
+    [stored] = [found.row for found in dialogue_store.rows_by_client_id(tmp_path, entry["msg_id"])]
+    address, told = format_address(row_address(stored)), "the host's \"you\" is task chart-maker, which asked"
+    whole = (f"Please redraw it\n[Owner card answer from Main {format_address(row_address(answered))}; {told}]\n{frame}")
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    opened = _memory_read(ctx, room_id="1", rows=True, **{"from": address, "to": address})
+    found = Memory(tmp_path).chat_history(count=10, search="Please redraw it")
+    # chat_history indents the row under its heading. memory_read prints its text as kept.
+    for read, text in ((opened, whole), (found, "\n  " + whole.replace("\n", "\n  "))):
+        assert text in read and read.count("Which chart?") == 1, read
+        assert "Owner words quoted" not in read and ("chart.pdf" in read) is ("attachments" in answer)
+    # The answer's own row in that conversation carries the same frame, and under it whom the frame addresses.
+    own = f" · Owner [source=owner_quiz_answer]\n{frame}\n[{told}]".replace("\n", "\n  ")
+    assert own in Memory(tmp_path).chat_history(count=10, search="Which chart?")
+    # The label is the reader's: the row, its quote and what may be cited from the note are what they were.
+    assert stored["relay"]["quotes"][0]["question_frame"] == frame and stored["text"] == "Please redraw it"
+    assert quote_words(stored, tmp_path) == "Please redraw it"
 
 
 @pytest.mark.parametrize("shape", ["captured", "reconstructed", "unnamed"])
@@ -2663,8 +2729,8 @@ def test_file_only_quiz_answer_opens_start_task_by_owner_source_with_empty_owner
         ctx, "Audit the seed counts", title="Seed counts audit",
         project_id=project["id"], workspace="none", owner_source=handle,
     )
-    assert out.startswith("OK: task"), out
-    assert "(no words of theirs)" in out and "counts.csv (staged at start)" in out
+    assert out.startswith("Queued to start: separate task"), out
+    assert "(no words of theirs)" in out and "counts.csv (pending with its admission)" in out
     assert "(file attached)" not in out and "Host frame" not in out and "unavailable" not in out
 
     [evt] = emitted
@@ -2712,8 +2778,9 @@ def test_file_only_quiz_answer_opens_start_task_by_owner_source_with_empty_owner
     assert resolve_owner_message_source(tmp_path, owner_row_source(empty_row)[0]) is None
     empty_handle = owner_row_address(empty_row)
     held_owner_messages(ctx)[empty_handle] = {**empty_row, "_owner_source_root": str(tmp_path)}
-    refused = _start_task(ctx, "Should refuse", title="Refuse", owner_source=empty_handle)
-    assert not refused.startswith("OK: task") and len(task_queue.PENDING) == 1, refused
+    _start_task(ctx, "Should refuse", title="Refuse", owner_source=empty_handle)
+    assert load_task_result(tmp_path, emitted[-1]["task_id"])["promotion_admission"]["status"] == "rejected"
+    assert len(task_queue.PENDING) == 1
 
     option_row = {**quiz_row, "quiz": {**quiz_block, "answered_index": 0, "attachments": []}}
     pressed_oob_row = {**quiz_row, "quiz": {**quiz_block, "answered_index": 5}}
@@ -2832,7 +2899,7 @@ def test_retained_card_input_projects_verified_attachments_for_captioned_and_fil
 
     out = _start_task(ctx, "Audit east counts", title="East counts audit",
                       project_id=project["id"], workspace="none", owner_source=handle)
-    assert out.startswith("OK: task") and "east-counts.csv (staged at start)" in out, out
+    assert out.startswith("Queued to start: separate task") and "east-counts.csv (pending with its admission)" in out, out
     assert "Check east counts" in out and "(no words of theirs)" not in out
 
     [task] = task_queue.PENDING
@@ -3734,3 +3801,66 @@ def test_forced_work_reply_safety_stop_disabled_single_encoding_and_audience_gat
     for bad_source_chat in (None, 0):
         reg6._ctx._open_relays = {rid: {"relay_id": rid, "work_reply": True, "source": {"chat_id": bad_source_chat, "address": addr}}}
         assert open_work_reply_ids(reg6) == ()
+
+
+@pytest.mark.parametrize("came", ["room", "relay"])
+@pytest.mark.parametrize("spoken", [False, True], ids=["typed", "spoken-in-a-call"])
+def test_a_room_row_in_the_starting_words_addressed_later_is_told_once_whoever_wrote_it_down(tmp_path, spoken, came):
+    """A room's row stands in a work's starting words as context, typed or as speech a program recognized. When it is
+    addressed to the work later, the host says so; its words are not printed a second time. A row that reached the work
+    as addressed is not told again."""
+    from ouroboros import owner_words
+    from ouroboros.owner_relay import owner_quote, owner_row_address
+
+    row = {"chat_id": 1, "direction": "in", "ts": "2026-10-04T06:00:00+00:00", "text": "Leave the prices out.",
+           "client_message_id": "call:c1:i1" if spoken else "typed-1", "source": "live_call" if spoken else "web"}
+    dialogue_store.append(tmp_path, "chat", row)
+    address = owner_row_address(row)
+    said = owner_words._chat_words(row, key=address, carrier=came, root=tmp_path,
+                                   source="room_message" if came == "room" else "owner_mailbox")
+    work = _helper(tmp_path)
+    work.task_metadata = {}  # a root or a peer work: its starting words are told by their stamps
+    messages = [{"role": "user", "content": owner_words.render_owner_words(said, audience="child")}]
+    assert _carried_entry(tmp_path, tmp_path, "helper", owner_quote(tmp_path, row, address=address))[1]
+    controls = _drain_incoming_messages(messages, queue.Queue(), tmp_path, "helper", None, set(), owner_ctx=work)
+    told = f"[Host fact: the row {address} in your starting words was addressed to this work]"
+    assert (controls.get("owner_carried_addressed") or []) == ([address] if came == "room" else [])
+    assert (told in str(messages[1:])) is (came == "room"), messages[1:]
+    assert str(messages).count(row["text"]) == 1
+
+
+def test_a_relayed_utterance_keeps_its_authority_and_says_everywhere_that_a_program_recognized_it(tmp_path):
+    """My human's spoken instruction is relayed to a running work. The work may stand on it as on any words of theirs,
+    and each reader of its words, the work itself, its helper and a reader of its record, sees under one stamp that a
+    program recognized them, never a verbatim message."""
+    from ouroboros import owner_words as ow
+    from ouroboros.owner_relay import inject_relay, owner_quote, owner_row_address, owner_row_source
+    from ouroboros.task_results import write_task_result
+
+    row = {"chat_id": 1, "direction": "in", "ts": "2026-10-04T06:00:00+00:00", "text": "Leave the prices out.",
+           "client_message_id": "call:c1:i1", "source": "live_call"}
+    dialogue_store.append(tmp_path, "chat", row)
+    write_task_result(tmp_path, "receiver", "running", origin_message_text="Write the page")
+    entry, created = write_relay(tmp_path, "receiver", relay_id="r", note="From the call.", chat_id=1, teller_task_id="teller",
+                                 quotes=[owner_quote(tmp_path, row, address=owner_row_address(row))], canonical_root=tmp_path)
+    assert created
+    ctx = context(tmp_path)
+    ctx.task_id = "receiver"
+    messages = []
+    inject_relay(ctx, entry, messages)
+    said = "owner's speech in a live call as a program recognized it, not verbatim"
+    frame = f"[Owner words quoted verbatim; {row['ts']}; Main; as a program recognized their speech in a live call; "
+    assert frame + f"handle {owner_row_address(row)}]" in str(messages)
+    basis, error = ow.cited_owner_basis(ctx, "Leave the prices out.")
+    assert not error and (basis["source"], basis["content"]) == ("owner_mailbox", row["text"])
+    own = [one for one in ow.work_words(ctx)[0] if one["text"] == row["text"]]
+    helper = ow.task_governing_words({ow.FIELD: json.loads(json.dumps(own))})[0]
+    record = [one for one in ow.task_owner_words(tmp_path, "receiver")[0] if one["text"] == row["text"]]
+    stamp = f"[{row['ts']} · {said} · owner_mailbox of task receiver · chat 1 / call:c1:i1]"
+    assert [[ow.words_stamp(one) for one in rows] for rows in (own, helper, record)] == [[stamp]] * 3
+    # Carried on by value into a follow-up, or opening a work itself, it says the same.
+    for corpus in (ow.carried_owner_corpus(ctx), ow.carried_owner_corpus(ctx, source=row)):
+        carried = ow._corpus_carrier(tmp_path, "next", {"metadata": {"owner_corpus": json.loads(json.dumps(corpus))}}, None)
+        assert [said in ow.words_stamp(one) for one in carried if one["text"] == row["text"]] == [True], carried
+    opened = ow._message_rows(tmp_path, "next", row["text"], owner_row_source(row)[0], "origin_message", None)
+    assert [said in ow.words_stamp(one) for one in opened] == [True]

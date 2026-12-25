@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import socket
 import time
@@ -16,7 +15,7 @@ from ouroboros import (budget_pause, cancel_intents, loop, loop_llm_call, loop_t
 from ouroboros import usage_accounting as ua
 from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
-from ouroboros.llm_attempt import _execute_candidate
+from ouroboros.llm_attempt import PhysicalDispatchInterrupted, _execute_candidate
 from ouroboros.llm_claudexor import ClaudexorModelError
 from ouroboros.loop import run_llm_loop
 from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
@@ -156,6 +155,287 @@ def _recovered_kwargs(root, llm):
     ctx.task_id, ctx.task_attempt, ctx.budget_drive_root = WORK, 2, root
     ctx.working_recovery = task["_working_recovery"]
     return kwargs
+
+
+def _run_parkable_wire(root, llm, clock, task):
+    from ouroboros.model_wait import task_model_wait_scope
+
+    kwargs = _loop_kwargs(root, llm, [])
+    ctx = kwargs["tools"]._ctx  # a fresh loop, registry and mailbox on every entry
+    ctx.task_id, ctx.task_attempt, ctx.task_started_at = WORK, 1, clock.time()
+    ctx.task_metadata, ctx.budget_drive_root, ctx.task_lifecycle_bound = task["metadata"], root, True
+    ctx.owner_wait_callback = lambda *_a, **_kw: "owner_input"
+    ctx.budget_pause_resume = task.get("_budget_pause_resume")
+    with (_wire_scope(root), task_model_wait_scope(
+        task=task, drive_root=root, event_queue=None, worker_slot_held=False, owner_control=lambda: "",
+    ) as waiter):
+        waiter.tool_context = ctx
+        ctx.model_wait_context = waiter
+        return run_llm_loop(**kwargs, task_type="task")
+
+
+@pytest.mark.parametrize("window, vendor, spare_lost, arrival", [
+    pytest.param(150, True, False, "", id="resumes-after-provider-delay"),
+    pytest.param(45, True, False, "", id="deadline-ends-without-recap"),
+    pytest.param(45, True, True, "", id="deadline-after-spare-loss-still-fails"),
+    pytest.param(150, False, False, "", id="quick-pause-is-not-a-new-owner-message"),
+    pytest.param(150, False, False, "owner", id="owner-words-during-cold-pause-advance-redial"),
+    pytest.param(150, True, False, "owner", id="owner-words-during-cold-pause-keep-server-minimum"),
+    pytest.param(150, True, False, "short", id="pause-before-spare-keeps-next-primary-lap"),
+    pytest.param(150, True, True, "inline", id="loss-in-walk-after-inline-wait-still-needs-probe-on-resume"),
+    pytest.param(20, True, False, "final-redial", id="pause-after-final-redial-cannot-send-again"),
+])
+def test_cold_owner_pause_keeps_the_unfinished_round_wait(tmp_path, monkeypatch, window, vendor, spare_lost, arrival):
+    """A fresh loop keeps the old timer even if Pause looked like mail or the spare failed more recently."""
+    from supervisor.events_budget import install_exact_budget_pause
+    from supervisor.owner_pause_control import request_owner_pause
+    from tests.test_budget_pause_lineage import _sup
+    from tests.test_unknown_fallback_first import REACHED, _dispatch_deadline, _http_refusal, _redial_clock
+
+    spare = "vendor/spare"
+    short, inline = arrival == "short", arrival == "inline"
+    final_redial = arrival == "final-redial"
+    tail = "vendor/last" if inline else spare
+    fallback = f"{spare},{tail}" if inline else spare
+    queue, workers = _isolated_queue(tmp_path, monkeypatch, fallback=fallback if vendor else "")
+    monkeypatch.setenv("OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL", "1")
+    probes = []
+
+    def observe(_llm, model, **_kw):
+        probes.append((clock.monotonic(), model, len(llm.sent)))
+        return REACHED
+
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", observe)
+    monkeypatch.setattr(budget_pause, "_publish_hold", lambda _ctx, row: pytest.fail(f"exact park/Resume held: {row}"))
+
+    def lost_wire():
+        return Wire(chunk({"content": "uncommitted"}))
+
+    if final_redial:
+        steps = [lost_wire(), lost_wire(), _http_refusal(503), lost_wire(), _http_refusal(503), lost_wire()]
+    elif short:
+        steps = [lost_wire(), _http_refusal(503, retry_after=1)]
+    elif inline:
+        steps = [_http_refusal(503, retry_after=1), _http_refusal(400), lost_wire()]
+    else:
+        steps = [lost_wire()] + ([_http_refusal(503, retry_after=120), lost_wire() if spare_lost else _http_refusal(400)]
+                                 if vendor else [])
+    llm = _wire(tmp_path, monkeypatch, *steps, ok_wire("Recovered same round."))
+    primary, pause_at = llm.default_model(), []
+    prefix_models = [primary, primary, spare] if vendor else [primary]
+    prefix_times = [0, 4, 4] if vendor else [0]
+    if short:
+        prefix_models, prefix_times = [primary, primary], [0, 4]
+    if inline:
+        prefix_times = [0, 1, 1]
+    if final_redial:
+        prefix_models = [primary, primary, spare, primary, spare, primary]
+        prefix_times = [0, 4, 4, 12, 12, 17]
+    earliest = 124 if vendor else (3 if arrival == "owner" else 4)
+
+    def pause_now(at):
+        assert request_owner_pause(WORK, request_id="during-model-wait")["ok"]
+        pause_at.append(at)
+
+    def during_sleep(now, seconds):
+        when = now if vendor else 2
+        if short or inline or final_redial or len(llm.sent) != len(prefix_times) or pause_at or not now <= when <= now + seconds:
+            return None
+        pause_now(when)
+        return when - now
+
+    _redial_clock(monkeypatch, llm, during_sleep=during_sleep)
+    clock = loop_transport.time
+    sent_at, create = [], llm._endpoint.chat.completions.create
+    if short or inline or final_redial:
+        def rebind(plan, *_a, model, start_mode, publish=True, **_kw):
+            if not publish and model == tail and not pause_at and len(llm.sent) == len(prefix_times):
+                pause_now(clock.monotonic())  # no HTTP call has been made to this fallback
+            return plan, start_mode
+
+        monkeypatch.setattr(loop, "_rebind_context_fit_plan", rebind)
+
+    def physical_send(**kw):
+        sent_at.append(clock.monotonic())
+        if short and kw["model"] == spare:
+            llm.sent.append(kw)
+            raise _http_refusal(400)
+        return create(**kw)
+
+    monkeypatch.setattr(llm._endpoint.chat.completions, "create", physical_send)
+    deadline = _dispatch_deadline(monkeypatch, window)
+    task = {"id": WORK, "type": "task", "chat_id": 0, "root_task_id": WORK, "_attempt": 1,
+            "metadata": {"root_task_id": WORK, "deadline_at": deadline}}
+    _running_row(tmp_path, WORK)
+    workers.RUNNING[WORK] = {"task": task, "worker_id": 0, "attempt": 1}
+
+    with pytest.raises(budget_pause.BudgetPauseRequested) as caught:
+        _run_parkable_wire(tmp_path, llm, clock, task)
+    budget_pause.end_dispatch_fence(WORK)  # the departing worker no longer owns the in-process guard
+    paused = caught.value.pause
+    assert paused["rail"] == budget_pause.RAIL_OWNER_PAUSE
+    assert pause_at == [17 if final_redial else 1 if inline else 4 if vendor else 2]
+    assert [post["model"] for post in llm.sent] == prefix_models and sent_at == prefix_times
+    saved = json.loads(read_actor_source_bytes(tmp_path, WORK, paused["source_ref"]))
+    assert saved["resume_point"]["budget_tail"] == "no_tool" and saved["resume_point"]["phase"] == "boundary"
+    assert saved["resume_point"]["round_idx"] == saved["round_idx"] == 1
+    lost = next(row for row in saved["usage"]["llm_call_refs"] if row["failure_code"] == "provider_outcome_unknown")
+    other = saved["usage"]["llm_call_refs"][1:]
+    assert lost["failure_code"] == "provider_outcome_unknown"
+    if final_redial:
+        assert sum(row.get("status_code") == 503 for row in other) == 2
+    elif vendor and not (short or inline):
+        busy, spare_failure = other
+        assert busy["status_code"] == 503 and busy["retry_after_until_ts"] == clock.time() + 120
+        assert spare_failure["failure_code"] == ("provider_outcome_unknown" if spare_lost else "bad_request")
+    elif not vendor:
+        assert not other and not lost.get("retry_after_until_ts")
+    before = _ledger(tmp_path)
+    loss = next(row for row in before if row["attempt_id"] == lost["physical_attempt_id"])
+    assert len(before) == len(prefix_times) and loss["state"] == "unresolved" and loss.get("cost_usd") is None
+    assert not loss.get("cost_final")
+    if final_redial:
+        lost_ids = {row["physical_attempt_id"] for row in saved["usage"]["llm_call_refs"]
+                    if row["failure_code"] == "provider_outcome_unknown"}
+        # A 503 can also leave its charge unresolved. Only the primary lost answers.
+        assert lost_ids == {before[i]["attempt_id"] for i in (0, 1, 3, 5)}
+        assert len(lost_ids) == 4 and all(row["state"] == "unresolved" for row in before if row["attempt_id"] in lost_ids)
+
+    install_exact_budget_pause(_sup(tmp_path, queue, workers), WORK, budget_pause.exact_pause_marker(paused)["checkpoint"])
+    clock.sleep(1 if final_redial else 2 if short or inline else 10 if vendor else 1)
+    letter = "Use these new owner words on the next attempt."
+    if arrival == "owner":
+        assert owner_mailbox.write_owner_message(tmp_path, letter, WORK, msg_id="words-while-cold")
+    assert queue.resume_budget_paused_task(WORK)["ok"]
+    task, = workers.PENDING
+    text, usage, trace = _run_parkable_wire(tmp_path, llm, clock, task)
+
+    assert budget_pause.budget_pause_row(tmp_path, WORK)["state"] == budget_pause.STATE_RESUMED
+    assert usage["budget_pause_resume"]["grant_id"] == task["_budget_pause_resume"]["grant_id"]
+    after = _ledger(tmp_path)
+    assert after[:len(before)] == before
+    if short or inline:
+        if short:
+            assert sent_at[:2] == [0, 4] and llm.sent[-1]["model"] == primary and sent_at[-1] >= 12
+        else:
+            assert sent_at[:3] == [0, 1, 1] and len(sent_at) == 4 and sent_at[-1] > 3
+            assert any(3 < at <= sent_at[-1] and already_sent == 3 for at, _model, already_sent in probes)
+        assert text == "Recovered same round." and after[-1]["state"] == "settled" and "forced_finalization" not in trace
+    elif window > earliest:
+        assert sent_at == prefix_times + [earliest] and llm.sent[-1]["model"] == primary and text == "Recovered same round."
+        if arrival == "owner":
+            assert letter in json.dumps(llm.sent[-1]["messages"])
+        accepted, = _events(tmp_path, "llm_round")
+        assert accepted["round_id"] == lost["round_id"] and "forced_finalization" not in trace
+        assert len(after) == len(before) + 1 and after[-1]["state"] == "settled"
+    else:
+        assert sent_at == prefix_times and after == before  # neither a redial nor a paid deadline recap
+        assert text != "Recovered same round." and trace["forced_finalization"]
+        assert usage.get("execution_status") == "infra_failed"
+        notice = (text + "\n" + usage.get("terminal_provider_notice", "")).lower()
+        if final_redial:
+            assert _events(tmp_path, "network_wait")[-1]["detail"] == "deadline_after_final_redial"
+            assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
+        losses = "4 lost answers" if final_redial else "2 lost answers" if spare_lost else "1 lost answer"
+        assert losses in notice and "cost" in notice and "unknown" in notice
+
+
+@pytest.mark.parametrize("fault, rail, exit_detail, losses", [
+    pytest.param(lambda: ua.BudgetExceeded("fixture", root_task_id=WORK), budget_pause.RAIL_DISPATCH_REFUSED,
+                 "budget_exhausted", 1, id="budget"),
+    pytest.param(lambda: ua.BudgetExceeded("fixture", root_task_id=WORK), budget_pause.RAIL_DISPATCH_REFUSED,
+                 "budget_exhausted", 2, id="budget-after-second-loss"),
+    pytest.param(lambda: ua.BillingAuthorityUnavailable("fixture", cause="tree_accounting_unavailable"),
+                 budget_pause.RAIL_BILLING_AUTHORITY, "billing_authority_unreadable", 1, id="billing-read"),
+    pytest.param(lambda: ua.ControlAuthorityUnavailable("fixture", cause="dispatch_fence_unreadable"),
+                 budget_pause.RAIL_CONTROL_AUTHORITY, "control_authority_unreadable", 1, id="control-read"),
+    pytest.param(lambda: PhysicalDispatchInterrupted("owner_pause_authority_unreadable"),
+                 budget_pause.RAIL_CONTROL_AUTHORITY, "owner_pause_authority_unreadable", 1, id="pause-fence-read"),
+])
+def test_refusal_before_spare_dispatch_parks_a_fresh_probe_on_resume(tmp_path, monkeypatch, fault, rail, exit_detail, losses):
+    """An admission fault on the spare, which reaches no wire, follows a lost primary answer and a missed probe, or the
+    second answer lost to a repeat. The lap that repeat still owes starts before the park, so the paused time counts."""
+    from supervisor.events_budget import install_exact_budget_pause
+    from tests.test_budget_pause_lineage import _sup
+    from tests.test_unknown_fallback_first import REACHED, _dispatch_deadline, _redial_clock
+
+    spare = "vendor/spare"
+    queue, workers = _isolated_queue(tmp_path, monkeypatch, fallback=spare)
+    llm = _wire(tmp_path, monkeypatch, *(Wire(chunk({"content": "uncommitted"})) for _ in range(losses)),
+                ok_wire("Recovered after a fresh probe."))
+    _redial_clock(monkeypatch, llm)
+    clock, primary = loop_transport.time, llm.default_model()
+    deadline = _dispatch_deadline(monkeypatch, 150)
+    task = {"id": WORK, "type": "task", "chat_id": 0, "root_task_id": WORK, "_attempt": 1,
+            "metadata": {"root_task_id": WORK, "deadline_at": deadline}}
+    _running_row(tmp_path, WORK)
+    workers.RUNNING[WORK] = {"task": task, "worker_id": 0, "attempt": 1}
+    probes, refused, before_wire = [], [], []
+
+    def probe(_llm, model, **_kw):
+        probes.append((clock.monotonic(), model, len(llm.sent)))
+        return REACHED if len(probes) + losses > 2 else {}  # the first probe succeeds only where a second loss follows
+
+    reserve = ua.reserve_attempt
+
+    def reserve_spare(request):
+        if request.model == spare and not refused:
+            refused.append(request.model)
+            raise fault()
+        return reserve(request)
+
+    create = llm._endpoint.chat.completions.create
+
+    def physical_send(**kwargs):
+        before_wire.append((clock.monotonic(), kwargs["model"], len(probes)))
+        return create(**kwargs)
+
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", probe)
+    monkeypatch.setattr(llm._endpoint.chat.completions, "create", physical_send)
+    monkeypatch.setattr(budget_pause, "_publish_hold", lambda _ctx, row: pytest.fail(f"exact park/Resume held: {row}"))
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(ua, "reserve_attempt", reserve_spare)
+        with pytest.raises(budget_pause.BudgetPauseRequested) as caught:
+            _run_parkable_wire(tmp_path, llm, clock, task)
+    budget_pause.end_dispatch_fence(WORK)
+    paused = caught.value.pause
+    assert paused["rail"] == rail and refused == [spare] and probes == [(4, primary, 1)]
+    assert before_wire == [(0, primary, 0), (4, primary, 1)][:losses]
+    saved = json.loads(read_actor_source_bytes(tmp_path, WORK, paused["source_ref"]))
+    carried = saved["usage"]["_round_wait"]
+    assert carried["wait_cause"] == "provider_outcome_unknown" and carried["route"] == [primary, False]
+    assert carried["noted_losses"] == losses
+    assert carried["redial_at"] == (clock.time() + 8 if losses == 2 else None)  # no call since the missed probe: none owed
+    before = _ledger(tmp_path)
+    assert len(before) == losses and all(row["state"] == "unresolved" and row.get("cost_usd") is None for row in before)
+    assert carried["outcome_custody"]["physical_attempt_id"] == before[-1]["attempt_id"]
+    assert [(event["phase"], event["detail"]) for event in _events(tmp_path, "network_wait")
+            if event["phase"] == "ended"] == [("ended", exit_detail)]
+
+    install_exact_budget_pause(_sup(tmp_path, queue, workers), WORK, budget_pause.exact_pause_marker(paused)["checkpoint"])
+    clock.sleep(2 if losses == 1 else 20)  # the second loss's 8-second lap ends while the work is parked
+    at = clock.monotonic()
+    # The admission fault is gone when the supervisor parks. The technical
+    # rails therefore wake at confirmation; only the money rail needs Resume.
+    money = rail == budget_pause.RAIL_DISPATCH_REFUSED
+    if money:
+        grant = queue.resume_budget_paused_task(WORK)
+        assert grant["ok"], grant
+    resumed, = workers.PENDING
+    handoff = resumed["_budget_pause_resume"]
+    assert handoff["authority"] == ("explicit_resume" if money else "authority_readable")
+    assert handoff["pause_id"] == paused["pause_id"] and handoff["source_ref"] == paused["source_ref"]
+    assert resumed["metadata"]["deadline_at"] == deadline
+    text, usage, trace = _run_parkable_wire(tmp_path, llm, clock, resumed)
+    assert probes == [(4, primary, 1), (at, primary, losses)]  # fresh primary probe before any new paid call
+    assert before_wire[losses:] == [(at, primary, 2)]
+    assert text == "Recovered after a fresh probe." and "forced_finalization" not in trace
+    assert budget_pause.budget_pause_row(tmp_path, WORK)["state"] == budget_pause.STATE_RESUMED
+    assert usage["budget_pause_resume"]["grant_id"] == resumed["_budget_pause_resume"]["grant_id"]
+    assert _events(tmp_path, "llm_round")[-1]["round_id"] == carried["round_id"]
+    *old, accepted = _ledger(tmp_path)
+    assert old == before and accepted["state"] == "settled"
+    assert accepted["attempt_id"] not in {row["attempt_id"] for row in before}
 
 
 def _wrap_up(root):
@@ -460,8 +740,7 @@ def test_old_unresolved_record_does_not_fence_a_different_logical_round(tmp_path
     assert msg == OK_RESPONSE[0] and llm.calls == 2 and "_transport_deaths" not in usage
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_claudexor_claim_is_durable_before_create_and_blocks_replay(native_setup, monkeypatch, asynchronous):
+def test_claudexor_claim_is_durable_before_create_and_blocks_replay(native_setup, monkeypatch):
     root, gateway, client = native_setup
     root.mkdir(exist_ok=True)
     _fast_hold(monkeypatch, budget_pause)
@@ -488,8 +767,6 @@ def test_claudexor_claim_is_durable_before_create_and_blocks_replay(native_setup
         with working_checkpoint.model_call_scope(limit), single_physical_send(
             lambda reservation: claim_legacy_resume_send(record, ctx.task_id, ROUND, reservation)
         ):
-            if asynchronous:
-                return asyncio.run(client.chat_async(limit.messages[:1], _native_model_testing.MODEL))
             return client.chat(limit.messages[:1], _native_model_testing.MODEL)
 
     gateway.pending = True

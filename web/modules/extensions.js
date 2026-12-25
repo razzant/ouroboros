@@ -7,7 +7,7 @@
  *
  * Its pages draw themselves. Skills, Browse and Sources are the three views of skills.js, one block kept mounted
  * (`viewsHtml`; `views.show(view)` and `views.hide()` say when one is the page on screen). MCP servers (`tools`), a
- * server's page (`tools/<id>`, `tools/new`), a skill's own form (`skill/<name>`), the list of skill forms (`skill`) and
+ * server's page (`tools/<id>`, Add's `tools/+new`), a skill's own form (`skill/<name>`), the list of skill forms (`skill`) and
  * the skill sources (`skill-sources`) are pages of the page registry (mcp_settings.js, settings_extension_forms.js),
  * opened by the levels Settings opens its pages with (section_levels.js): a server's page over MCP servers, a skill's
  * form over Skills, the skill sources over Sources. Those old addresses asked of Settings arrive here (settings.js).
@@ -27,7 +27,8 @@ import { extensionsPageOf, isDoorId, settingsPageFor } from './settings_pages.js
 import { markView, paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 // The registry pages this section opens: each registers its family when it is imported (settings_pages.js).
-import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, refreshStatus, retireMcpStatusRead } from './mcp_settings.js';
+import { refreshStatus, retireMcpStatusRead } from './mcp_settings.js';
+import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, troubleFacts } from './mcp_recovery.js';
 import './settings_extension_forms.js';
 
 const PLACE = 'skills';   // the registry id (pages.js), the address every other module already uses
@@ -46,18 +47,20 @@ const VIEWS = new Set(['installed', 'browse', 'sources']);
 export { extensionsPageOf };
 
 /** The MCP servers row's answer from the passive status read (`GET /api/mcp/status`): a server whose configuration
- *  could not be loaded has no runtime facts and is not on; a server that waits for a sign-in is the owner's move. */
+ *  could not be loaded has no runtime facts and is not on; a server that waits for a sign-in is the owner's move; one
+ *  failing or not answering is said as a fact, its page says what to do. */
 export function mcpServersAnswer(tools) {
     if (tools === null) return { text: fmt('Not checked'), owner: false };
     if (!tools || typeof tools !== 'object') return null;
     if (tools.enabled === false) return { text: fmt('Off'), owner: false };
+    if (tools.sdk_available === false) return { text: fmt('MCP client unavailable'), owner: false };
     const servers = Array.isArray(tools.servers) ? tools.servers : [];
     if (!servers.length) return { text: fmt('None yet'), owner: false };
     const on = servers.filter(mcpServerOn).length;
     const waiting = servers.filter(mcpNeedsSignIn).length;
     const words = fmt('{on} of {n} on', { on, n: configuredServerCount(servers) });
-    return { text: waiting ? `${words} · ${fmt(waiting === 1 ? '{n} needs sign-in' : '{n} need sign-in', { n: waiting })}` : words,
-        owner: waiting > 0 };
+    const signIn = waiting ? fmt(waiting === 1 ? '{n} needs sign-in' : '{n} need sign-in', { n: waiting }) : '';
+    return { text: [words, signIn, ...troubleFacts(servers)].filter(Boolean).join(' · '), owner: waiting > 0 };
 }
 
 /** The Skills row's answer: how many are installed and how many wait for the owner (the Needs you filter's count). */
@@ -143,7 +146,13 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
     const panes = () => sectionHoldsTwoPanes(page);
 
     const pageCtx = { openSettings: (path, options) => fromPage(path, options), openDashboardTab, showPage, layers, ws, state,
-        readSettings, onScreen: (path) => sectionLevels.onScreen(path) };
+        readSettings, onScreen: (path) => sectionLevels.onScreen(path), ownsRoute: (path) => sectionLevels.ownsRoute(path),
+        // A later read (including Retry) may name a page after its initial mount has already settled.
+        refreshTitle(path) {
+            if (!sectionLevels.onScreen(path)) return;
+            top().el.setAttribute('aria-label', extensionsTitle(path));
+            paintLead();
+        } };
     const sectionLevels = createSectionLevels({ place: PLACE, pane, layers, shown, ctx: pageCtx, title: extensionsTitle,
         own: (path) => (VIEWS.has(path) ? { el: viewsEl } : null), onTitled: () => paintLead() });
     const { levels, top } = sectionLevels;
@@ -214,7 +223,11 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
     /* ---- Painting ------------------------------------------------------------------------------------------------ */
     function paintLead() {
         const level = top();
-        if (leadName) leadName.textContent = level ? extensionsTitle(level.path) : label;
+        if (leadName) {  // a page named after a server is named literally, as in settings.js
+            const literal = level?.literalTitle;
+            leadName.toggleAttribute('data-i18n-authored', literal !== undefined);
+            leadName.textContent = literal ?? (level ? extensionsTitle(level.path) : label);
+        }
         page.dataset.extensionsDepth = String(levels.length);
         // The band's end holds the open skill view's own actions; MCP servers and an entry's page keep theirs inside.
         if (toolbar) toolbar.hidden = !level?.own;
@@ -363,6 +376,8 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
             return await showPage(PLACE, { ...options, row, resume: resuming, key: `${PLACE}:${target}`, enter: () => {
                 const jump = layers?.returnPage?.();
                 landedBy = jump?.destination === `${PLACE}:${target}` ? jump.id : null;
+                // An old chat button needs a read that began after the press. Mount and shown join it.
+                if (target.startsWith('tools/')) void refreshStatus();
                 if (resuming && levels.length > 0) {
                     // Retained levels stay above the Settings jump so Back steps editor -> first level ->
                     // Extensions list -> Settings on one column (keeping Browse/Sources reachable) and
@@ -442,7 +457,7 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
     const onVisible = () => {
         if (!document.hidden && shown()) {
             void readTools();
-            sectionLevels.announce();
+            sectionLevels.announce(true);
         }
     };
     window.addEventListener('ouro:page-shown', onPageShown);

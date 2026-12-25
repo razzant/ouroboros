@@ -18,7 +18,7 @@ remembered like the event stream's catalog answer. Without the contract, or when
 is missing (a 404 on the route is the engine's answer about the ROUTE, never about a run),
 ``wait_attention`` reads each run's detail once, as the old pollers did, and hands those
 details back so a consumer keeps today's behaviour without a second code path. No probe reads
-a timeout as "unsupported": a hole leaves support unknown and this beat reads as before.
+a timeout as "unsupported": it leaves support unknown and is raised, typed, to the consumer.
 
 Tokens are the engine's; a consumer echoes a row's token as ``seen`` only after it fetched
 what the attention was about (pending rows, terminal detail), so an unfetched question can
@@ -151,6 +151,8 @@ PRE_ADMISSION_CONTINUATION_PRODUCERS: frozenset[Tuple[str, str]] = frozenset({
     ("6.6.4", "ebd7b77fe14946363a13786070c5209d7274d7a5"),
     ("6.6.5", "a30d70ac4fa66f610988179533877a8495ec6d46"),
     ("6.7.0", "2d782c92c866ea97c81f02e1620c2c214a7a689b"),
+    ("6.9.0", "25552bd9212ca863bd74a9c7314c8e724665c3f1"),
+    ("6.10.0", "df63fb4ed0cc400bb1b82af2881e2d21830d7cce"),
 })
 
 
@@ -349,6 +351,21 @@ def tag_pre_admission_continuation_rejection(
     )
 
 
+def tag_unsent_create(gateway: Any, error: Any, invocation_id: str) -> None:
+    """Mark ``error`` as ``unsent``, with its typed proof, when the connection for this invocation's own create (a
+    run's, or a turn's in the thread made before it) was never made, so no byte of the request left this computer.
+
+    A status, a Problem, a failure after the connection or one that is not this request's direct cause leaves the
+    outcome unknown. A gateway that stages a workspace proves its own phases (``remote_deadline.note_unsent``)."""
+    from ouroboros.transport_custody import connect_phase_failure
+
+    if (not invocation_id or getattr(gateway, "stages_workspace", False)
+            or error.status_code or getattr(error, "problem", None) is not None
+            or not (failure := connect_phase_failure(error))):
+        return
+    error.unsent, error.unsent_proof = True, {"transport": failure}
+
+
 class ClaudexorObservationGateway:
     """The compact attention wait and the noncreating start lookup, as the owned HTTP client speaks them
     (mixed into the gateway)."""
@@ -493,12 +510,12 @@ def wait_many_supported(gateway: Any, *, timeout_sec: Optional[float]) -> bool:
     zero wait) is asked once per exact engine identity. Only a RECEIVED answer is
     remembered: 200 with the ``not_found`` row (supported), a 400 or a 200 of another shape
     (the route rejects or predates the acknowledgement), a 404 (the route is gone). Anything
-    else the probe meets — a hole (our bound expiring, a transport failure, the engine's busy,
-    stopping or retryable 503) or any other refusal of it — leaves support unknown: nothing is
-    remembered, this beat reads details as before (the old read says what the refusal is) and
-    the next beat asks again. An unhandshaken transport, or a double without the seam, is ``False``
-    without a request; the catalog read is the one shared with the event stream's question
-    (``claudexor_run_events.route_listed``), and a hole on it propagates typed.
+    else the probe meets leaves support unknown, nothing is remembered and the next beat asks
+    again: a hole (``is_observation_hole``: silence, or the engine's busy, stopping or retryable
+    503) propagates typed, like one on the catalog read, which is the one shared with the event
+    stream's question (``claudexor_run_events.route_listed``); any other refusal reads details as
+    before this beat (the old read says what the refusal is). An unhandshaken transport, or a
+    double without the seam, is ``False`` without a request.
     """
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.gateways.claudexor_run_events import engine_identity, route_listed
@@ -520,14 +537,14 @@ def wait_many_supported(gateway: Any, *, timeout_sec: Optional[float]) -> bool:
         except ClaudexorUnavailable as exc:
             status = int(getattr(exc, "status_code", 0) or 0)
             if status not in (400, 404):
-                return False  # unknown: nothing remembered, today's reads this beat, asked again next beat
+                return _unlearned(exc)  # nothing remembered, asked again next beat
             body = None
             if status == 400:
                 try:
                     body = gateway.wait_run_attention(probe, wait_ms=0, timeout_sec=timeout_sec)
                 except ClaudexorUnavailable as again:
                     if int(getattr(again, "status_code", 0) or 0) not in (400, 404):
-                        return False  # unknown, as above
+                        return _unlearned(again)
             # received: the route rejects the acknowledgement, or is gone, unless the old ask passed
             supported = body is not None and _accepts_acknowledgement(body)
         else:
@@ -537,6 +554,14 @@ def wait_many_supported(gateway: Any, *, timeout_sec: Optional[float]) -> bool:
         if supported:
             _SUPPORT[key + ("blocking",)] = blocking
     return supported
+
+
+def _unlearned(exc: BaseException) -> bool:
+    """A probe that told nothing about the route: a hole propagates as the catalog's does, so that an engine that is
+    silent or busy is not taken for one without the wait; any other refusal is "not supported this beat"."""
+    if is_observation_hole(exc):
+        raise exc
+    return False
 
 
 def reports_blocking(gateway: Any) -> bool:
@@ -577,6 +602,20 @@ def is_observation_hole(exc: BaseException) -> bool:
     code = str(getattr(exc, "code", "") or "")
     return (bool(getattr(exc, "observation_timeout", False)) or code in DAEMON_BUSY_CODES
             or code == "daemon_stopping" or _retryable_refusal(exc))
+
+
+def unanswered_code(exc: BaseException) -> str:
+    """The typed code of a read the owned engine gave no answer at all: its transport failed before
+    any HTTP status arrived, or no descriptor names a running engine. ``""`` once an engine said
+    anything (a refusal, even one whose body broke; a busy 503; a success cut short) and for every
+    other failure, so this is narrower than ``is_observation_hole``."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    if not isinstance(exc, ClaudexorUnavailable) or exc.status_code:
+        return ""
+    if exc.observation_timeout:
+        return exc.observation_reason or exc.code
+    return exc.code if exc.code == "daemon_not_discovered" else ""
 
 
 def _retryable_refusal(exc: BaseException) -> bool:
@@ -645,10 +684,11 @@ def wait_attention(gateway: Any, targets: Sequence[Tuple[str, Optional[str]]], *
     More targets than the engine takes in one call go in chunks; the hold is shared by the
     chunks and nothing holds past a chunk's notice. Elsewhere every target's detail is read
     once under ``timeout_sec`` and the rows are derived from those details (``waited`` is
-    False: the consumer keeps its own beat). A typed hole (transport, busy, stopping) is
-    returned as an ``unobserved`` wake, never raised, so a consumer treats it as the quiet
-    hole it already knows; a received refusal about the READ itself (a schema or auth
-    refusal) or an answer outside the contract propagates typed.
+    False: the consumer keeps its own beat). A typed hole (transport, busy, stopping) of the
+    observation is returned as an ``unobserved`` wake, so a consumer treats it as the quiet
+    hole it already knows; one met while support is asked (``wait_many_supported``), a received
+    refusal about the READ itself (a schema or auth refusal) or an answer outside the contract
+    propagates typed.
     """
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 

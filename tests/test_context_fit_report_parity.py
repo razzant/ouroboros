@@ -101,7 +101,7 @@ def test_retained_scale_candidate_matches_live_admission(tmp_path, monkeypatch, 
         assert arithmetic['room_after_reserve_tokens'] == diagnostic['window'] - diagnostic['input_tokens'] - diagnostic['reserve']
         assert arithmetic['room_above_start_tokens'] == diagnostic['margin_tokens'] - diagnostic['start_work_room_tokens']
         story = next(b for b in diagnostic['blocks'] if b['block'] == 'story')
-        assert story['forms']['accounts whole'] == 1
+        assert story['forms'].get('first sentence') == 1, story['forms']  # my selected account on this tight window: it goes no lower
     assert result['work_room_levels'] == core.memory_view.spec.work_room_levels
     if fits:
         from ouroboros.context_window import resolve_window

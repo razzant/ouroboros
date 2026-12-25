@@ -176,6 +176,8 @@ def _validated(answer: Any, record: Dict[str, Any], thread_id: str, engine: Any)
         return Lookup("store_mismatch", store_id=store,
                       detail=f"store {store} answered, but this start belongs to store {admitted or proven}")
     if answer["status"] == "not_found":
+        if any(answer.get(key) for key in ("handle", "runId", "jobId", "turnId")):
+            return malformed("not_found beside the work it names")
         return Lookup("not_found", store_id=store)
     if answer["status"] == "turn_only":
         turn, thread, run = _field(answer, "turnId"), _field(answer, "threadId"), _field(answer, "runId", nullable=True)
@@ -390,7 +392,7 @@ def accepted_after_refusal(drive_root: Any, gateway: Any, invocation_id: str,
 
     An HTTP answer to an entered POST generally proves no non-admission (the gateway types a non-JSON body
     ``http_<status>``; an accepted command can end before execution and answer its start 400). ``START_UNSENT``
-    belongs strictly to a fresh start that never entered its POST. Here the still-pending invocation is read
+    belongs strictly to a fresh start whose request never left. Here the still-pending invocation is read
     first (``recover``): a found command is bound for its existing observation, capture and settlement. Every
     other answer (not found, unsupported, refused, another store, a record no longer pending) binds nothing,
     sends nothing and removes nothing; only a verified allowlisted producer's direct ``POST /v2/runs`` 409

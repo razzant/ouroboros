@@ -100,8 +100,8 @@ resolve_budget_profile = observe_budget_profile
 def acceptance_timing_events_path(ctx: Any) -> pathlib.Path:
     """Return the canonical event stream shared across split task drives.
 
-    The root admission seal and the owner-source acknowledgement write their durable
-    rows here; the name is the one the stream had when task acceptance owned it."""
+    The root admission seal writes its durable rows here; the name is the one the
+    stream had when task acceptance owned it."""
     metadata = getattr(ctx, "task_metadata", {})
     metadata = metadata if isinstance(metadata, dict) else {}
     root = pathlib.Path(str(
@@ -129,6 +129,36 @@ def effective_finalization_reserve_sec(ctx: Any) -> float:
     reserve (``BudgetSnapshot.reserve_sec``): applying it here force-finalized a 6h task
     ~54 min early on the 15% profile (adversarial review r1)."""
     return float(get_finalization_grace_sec())
+
+
+def _format_reserve_span(seconds: float) -> str:
+    sec = max(0.0, float(seconds))
+    if sec >= 60.0 and abs(sec - round(sec / 60.0, 1) * 60.0) < 0.05:
+        return f"{sec / 60.0:.1f} min"
+    return f"{round(sec)} s"
+
+
+def finalization_reserve_fact(
+    remaining_sec: float, reserve_sec: float, *, at_iso: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Single-source conditional finalization-reserve fact and one-time gloss."""
+    reserve = max(0.0, float(reserve_sec))
+    if reserve <= 0.0:
+        head = ("at or past nearer task bound (no finalization reserve)"
+                if remaining_sec <= 0.0 else "no finalization reserve (0 s)")
+        return head, ""
+    span = _format_reserve_span(reserve)
+    if remaining_sec <= 0.0:
+        head = f"at or past nearer task bound ({span} finalization reserve elapsed)"
+    elif remaining_sec <= reserve:
+        head = f"in finalization reserve (last {span} before the nearer task bound)"
+    elif at_iso:
+        head = f"finalization reserve starts ~{at_iso} ({span} before the nearer task bound)"
+    else:
+        head = f"finalization reserve is the last {span} before the nearer task bound"
+    gloss = (" (at a round boundary in the reserve the host may ask for a final answer without running "
+             "ordinary host tools, and if a bound interrupts a model call this loop skips its host tools with no further answer)")
+    return head, gloss
 
 
 def build_budget_snapshot(ctx: Any, *, profile: Optional[Dict[str, Any]] = None) -> BudgetSnapshot:
@@ -949,14 +979,15 @@ def wrapup_model_options(ctx: Any) -> Dict[str, Any]:
             "task_metadata": getattr(owner, "task_metadata", {})}
     waiter = current_model_wait()
     overrides = waiter.overrides if waiter else None
-    role, account = task_model_binding(task, context_fit_plan=getattr(owner, "context_fit_plan", None), overrides=overrides)
+    route = (getattr(ctx, "active_model", ""), getattr(ctx, "active_use_local", False))
+    role, account = task_model_binding(task, context_fit_plan=getattr(owner, "context_fit_plan", None),
+                                       overrides=overrides, send_route=route)
     # The forced call goes without the catalogue only where no other configured route could take the round
     # (``loop_routes.catalogue_optional``): its send, each retry and its priced copy read it at that moment.
     from ouroboros.loop_routes import catalogue_optional as leave
     return {"model_role": role, "model_account_override": account, "tools_optional": lambda: leave(ctx, role),
             "model_turn_state": getattr(owner, "model_turn_state", None),
-            **send_processing_options(task["task_metadata"], getattr(ctx, "active_model", ""),
-                                      getattr(ctx, "active_use_local", False), role, overrides=overrides)}
+            **send_processing_options(task["task_metadata"], *route, role, overrides=overrides)}
 
 
 def prepared_wrapup_candidate(
@@ -1411,12 +1442,11 @@ def build_time_budget_note(ctx: Any) -> Optional[PacingNote]:
     from ouroboros.config import explicit_execution_timeout_sec
     time_axis = "; ".join(part for part in (f"Deadline: {deadline_text}" if deadline_text else "", (
         "Execution budget: queue and confirmed pauses excluded" if explicit_execution_timeout_sec(meta) else "")) if part)
-    grace = effective_finalization_reserve_sec(ctx)
+    reserve_head, _ = finalization_reserve_fact(remaining, effective_finalization_reserve_sec(ctx))
     text = (
         f"[TIME BUDGET — {selected_label} remaining crossed]\n"
         f"Elapsed: ~{elapsed/60:.1f} min | Remaining: ~{remaining_clamped/60:.1f} min | {time_axis}\n"
-        f"Host finalization: one tool-less final answer is requested when ~{grace/60:.1f} min remain "
-        "on the nearer explicit bound."
+        f"Host: {reserve_head}."
         + (_WORKSPACE_DELIVERY_FACT if selected_label == "10%" and _workspace_delivery(ctx) else "")
     )
     return PacingNote(text=text, checkpoint={

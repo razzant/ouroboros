@@ -1,0 +1,160 @@
+{
+  "id": "work",
+  "name": ["Задачи: от запроса до результата", "Tasks: from request to result"],
+  "sub": [
+    "Карточка задачи в чате: шаги, уточнения на ходу, пауза, итог и проверки.",
+    "Task cards in chat: live steps, mid-run replies, pause controls, results and reviews."
+  ],
+  "min": 4,
+  "what": [
+    "Задача — это работа, которую Ouroboros выполняет по вашему сообщению. На карточке задачи видны статус, шаги, проверки и готовые файлы, а саму работу можно дополнить, поставить на паузу или остановить в любой момент.",
+    "A task is a piece of work Ouroboros runs from your message. Its card in chat shows live status, steps, reviews and finished files, and you can steer, pause or stop it at any time."
+  ],
+  "need": [],
+  "when": [
+    [
+      "Вы отправили запрос и хотите следить за ходом работы.",
+      "You sent a request and want to follow each step."
+    ],
+    [
+      "Нужно дополнить идущую задачу, ускорить её или поставить на паузу.",
+      "You need to add details to a running task, hurry it up or pause it."
+    ],
+    [
+      "Задача остановилась раньше срока, и вы хотите продолжить её с того же места.",
+      "A task stopped early and you want to continue from where it left off."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Отправьте задачу обычным текстом", "Describe the task in plain words"],
+      "p": [
+        "Напишите в Main (главном чате) или в проекте, что нужно сделать, и нажмите `Send`. На короткий вопрос Ouroboros ответит сразу, а для сложного поручения откроет карточку задачи.",
+        "Write what you need in Main or a project chat and click `Send`. For quick questions Ouroboros replies inline, and for larger requests it opens a task card."
+      ]
+    },
+    {
+      "t": ["Изучите карточку задачи", "Read the task card"],
+      "p": [
+        "Пока задача выполняется, на её карточке видны состояние и кнопки управления.",
+        "While a task runs, its card shows live state and controls in this order."
+      ],
+      "list": [
+        [
+          ["`Working`", "`Working`"],
+          [
+            "статус задачи: работает, думает, в очереди, ждёт ответа или на паузе",
+            "task status: working, thinking, queued, waiting or paused"
+          ]
+        ],
+        [
+          ["Название задачи", "Task name"],
+          ["коротко, что поручено", "a short summary of what you asked"]
+        ],
+        [
+          ["Текущий шаг", "Current step"],
+          ["что Ouroboros делает прямо сейчас", "what Ouroboros is doing right now"]
+        ],
+        [
+          ["`Details`", "`Details`"],
+          ["подробный список шагов и расходы по моделям", "full step list and cost breakdown by model"]
+        ],
+        [
+          ["`Turn into project`", "`Turn into project`"],
+          [
+            "переносит задачу из Main в отдельный [[project|проект]]",
+            "moves a task from Main into its own [[project|project]]"
+          ]
+        ],
+        [
+          ["`Stop…`", "`Stop…`"],
+          [
+            "меню команд: `Wrap up`, `Hurry up`, `Pause` и `Stop now`",
+            "command menu: `Wrap up`, `Hurry up`, `Pause` and `Stop now`"
+          ]
+        ]
+      ]
+    },
+    {
+      "t": ["Добавьте уточнения во время работы", "Add details while it works"],
+      "p": [
+        "Чтобы дополнить идущую задачу, нажмите правой кнопкой мыши на её карточку (на телефоне удерживайте палец) и выберите `Reply`. Если написать без `Reply`, Ouroboros сам решит, относится сообщение к этой задаче или к новой.",
+        "To add something to a running task, right-click its card (touch and hold on a phone) and choose `Reply`. If you write without `Reply`, Ouroboros decides itself whether the message belongs to this task or starts a new one."
+      ]
+    },
+    {
+      "t": ["Прочитайте итог и выберите следующий шаг", "Read the result and decide next steps"],
+      "p": [
+        "После завершения ответ появится под карточкой, а готовые файлы соберутся в блоке `Files`. Если задача остановилась раньше срока, нажмите `Continue`, чтобы продолжить с того же места.",
+        "When finished, the answer appears below the card with result files under `Files`. If the task stopped early, click `Continue` to pick up from where it left off."
+      ]
+    },
+    {
+      "t": ["Откройте `Details` и `Reviews`", "Open `Details` and `Reviews`"],
+      "p": [
+        "Нажмите `Details`, чтобы увидеть все шаги задачи и расход по моделям. Кнопка `Reviews` в шапке карточки отдельно открывает замечания и итоги проверяющих моделей.",
+        "Click `Details` to inspect the full step list and cost breakdown by model. The `Reviews` button in the card header opens reports from reviewing models."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "`Wrap up` даёт команду закончить задачу и сохранить результат, `Pause` внутри меню `Stop…` ставит её на паузу до нажатия `Resume`, а `Stop now` останавливает сразу.",
+      "`Wrap up` tells Ouroboros to save the result and finish cleanly, `Pause` inside `Stop…` holds it until `Resume`, and `Stop now` stops it right away."
+    ],
+    [
+      "Поставить на паузу или продолжить можно только главную задачу, но не карточку отдельного субагента.",
+      "You can only pause or continue a main task, not an individual subagent card."
+    ],
+    [
+      "Если вместо основной модели сама сработала запасная, нажмите на выделенное имя модели на карточке: там есть `Return`, `Wait` и `Keep`.",
+      "If a fallback model took over automatically, click the highlighted model name on the card to find `Return`, `Wait` and `Keep`."
+    ],
+    [
+      "Все способы остановить или приостановить работу описаны в уроке [[stop|«Остановить или приостановить работу»]].",
+      "All stop and pause options are covered in [[stop|Stop or pause work]]."
+    ],
+    [
+      "Если задача оставила работать сервер или другую службу, найдите её в `Dashboard` → `Activity` → `Background` и нажмите `Stop`.",
+      "If a task left a server or another service running, find it in `Dashboard` → `Activity` → `Background` and click `Stop`."
+    ],
+    [
+      "Сколько задач идёт одновременно, задаёт `Tasks at once` в `Settings` → `Host computer` → `Advanced`.",
+      "The `Tasks at once` setting in `Settings` → `Host computer` → `Advanced` sets how many tasks run at once."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "На карточке задачи нет кнопок остановки или паузы",
+        "Stop or pause buttons are missing on the task card"
+      ],
+      "a": [
+        "Задача ещё запускается, уже завершилась или это карточка субагента. Подождите пару секунд или откройте карточку главной задачи.",
+        "The task is still starting, already finished or belongs to a subagent. Wait a moment or open the main task card menu."
+      ]
+    },
+    {
+      "q": ["После нажатия `Continue` задача не запускается", "Clicking `Continue` does not start the task"],
+      "a": [
+        "От прошлой попытки ещё работают субагенты или команды. Дождитесь их завершения или выберите `Stop earlier attempt` в меню `Stop…`.",
+        "Subagents or calls from the earlier attempt are still running. Wait for them to finish or choose `Stop earlier attempt` from `Stop…`."
+      ]
+    },
+    {
+      "q": [
+        "При снятии с паузы появляется список незавершённых вызовов",
+        "Resuming shows a window with unfinished calls"
+      ],
+      "a": [
+        "До паузы остались внешние запросы без подтверждённого ответа. Проверьте список и нажмите `Resume anyway`, чтобы продолжить.",
+        "Some external calls from before the pause have no confirmed answer. Review the list and click `Resume anyway` to go on."
+      ]
+    }
+  ],
+  "rel": ["main", "project", "swarm", "stop"],
+  "keys": [
+    "процесс, прогресс, очередь, прерывание, отмена, ускорение, ветка, лог, аудит",
+    "job, backlog, abort, halt, guide, branch, audit, log, workflow"
+  ]
+}

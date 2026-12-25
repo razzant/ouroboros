@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.config import get_context_mode
 from ouroboros.desktop_autostart import runtime_facts as desktop_runtime_facts
+from ouroboros.stay_awake import unattended_fact
 from ouroboros.context_budget import (
     LARGE_CONTEXT_SECTION_CHARS,
     SCRATCHPAD_SECTION_BUDGET_CHARS,
@@ -161,7 +162,8 @@ def build_user_content(task: Dict[str, Any], *, attachment_facts=None) -> Any:
                     content.append({"type": "text", "text": (prepared.note + original).strip()})
                 content.append({"type": "image_url", "image_url": {
                     "url": f"data:{prepared.mime};base64,{base64.b64encode(prepared.data).decode('ascii')}"},
-                    "_caption": str(image_caption or ""),
+                    # a label, never my human's words: those stand in the text above, and are no description of it
+                    "_caption": "[image: sent with this message" + (f"; original: {source_path}]" if source_path else "]"),
                     "_source_path": source_path})
     else:
         content = [{"type": "text", "text": text or "(empty message)"}]
@@ -205,7 +207,7 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
     ({root, relpath, mime, is_image, label}); resolve its relpath under the task
     artifact store, base64-encode it, and emit a text+image_url pair in the SAME
     shape ``_view_image`` uses. At most MAX_LIVE_IMAGE_BLOCKS images are injected
-    live; the rest stay manifest-readable via read_file(root='artifact_store', ...).
+    live; each further one is named in its place with the path that opens it.
     Never raises — a per-file error skips just that image."""
     entries = task.get("attachment_manifest") or task.get("attachment_images")
     drive_root, task_id = task.get("drive_root"), task.get("id")
@@ -231,6 +233,7 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.context_assembly_trace import AttachmentSelection
     from ouroboros.context_budget import MAX_LIVE_IMAGE_BLOCKS
+    from ouroboros.context_images import PAST_LIMIT, image_placeholder
 
     selection = AttachmentSelection(facts)
     try:
@@ -247,9 +250,6 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
                              "not_selected_as_image" if isinstance(entry, dict) else "unreadable_entry")
             blocks.extend([media] if media else [])
             continue
-        if injected >= MAX_LIVE_IMAGE_BLOCKS:
-            selection.record(index, "image_count_limit")
-            continue
         relpath = str(entry.get("relpath") or "").strip()
         if not relpath:
             selection.record(index, "missing_source")
@@ -261,9 +261,14 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
             if not img_path.is_relative_to(artifact_dir.resolve()) or (artifact_dir / relpath).is_symlink():
                 failure = "invalid_source"
                 raise ValueError("image path escapes its staged artifact owner")
+            size = img_path.stat().st_size  # a file that is gone is told below, never promised
+            if injected >= MAX_LIVE_IMAGE_BLOCKS:
+                selection.record(index, "image_count_limit")
+                blocks.append(image_placeholder({"_caption": label, "_source_path": str(img_path), "_evicted_image": PAST_LIMIT}))
+                continue
             # Keep the existing admission budget; exceeding it is visible while
             # the complete original remains accessible through the manifest.
-            if img_path.stat().st_size > 8 * 1024 * 1024:
+            if size > 8 * 1024 * 1024:
                 failure = "image_byte_limit"
                 raise ValueError("image exceeds the 8 MiB automatic attachment read budget")
             raw = img_path.read_bytes()
@@ -463,14 +468,14 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         runtime_mode = get_runtime_mode()
     except Exception:
         runtime_mode = os.environ.get("OUROBOROS_RUNTIME_MODE", "advanced")
-    if not bool(task.get("_is_direct_chat")):
-        # A root consciousness started carries a per-task mode cap (Act/Observe = light) that
-        # the dispatcher enforces: its Runtime block names the mode it actually runs in. The
-        # wake itself is a direct turn and keeps Main's block byte-identical (В31=B).
-        from ouroboros.consciousness_authority import effective_runtime_mode, is_consciousness_origin
+    # A wake and a root consciousness started carry a per-task mode cap (Act/Observe = light) that the dispatcher
+    # enforces: this uncached block names the mode the turn runs in; the prefix shared with Main never does (В31=B).
+    from ouroboros.consciousness_authority import (
+        effective_runtime_mode, is_consciousness_origin, is_observe_origin, task_mode_capped_light)
 
-        if is_consciousness_origin(task.get("metadata")):
-            runtime_mode = effective_runtime_mode(str(runtime_mode or ""), task.get("metadata"))
+    observes = is_observe_origin(task.get("metadata"))  # narrower still: ``consciousness_authority`` refuses the rest by name
+    if is_consciousness_origin(task.get("metadata")):
+        runtime_mode = effective_runtime_mode(str(runtime_mode or ""), task.get("metadata"))
     runtime_data = {
         "context_captured_at": captured_at or utc_now_iso(),
         "clock_note": _context_clock_note(task),
@@ -482,20 +487,13 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         "task": {
             "id": task.get("id"),
             "type": task.get("type"),
-            "parent_task_id": task.get("parent_task_id"),
             "root_task_id": task.get("root_task_id"),
-            "session_id": task.get("session_id"),
-            "actor_id": task.get("actor_id"),
-            "delegation_role": task.get("delegation_role"),
-            "memory_mode": task.get("memory_mode"),
-            "drive_root": task.get("drive_root"),
-            "child_drive_root": task.get("child_drive_root"),
-            "budget_drive_root": task.get("budget_drive_root"),
             "deadline_at": task.get("deadline_at"),
+            **{key: task[key] for key in (  # what a task has not (a root's parent, a child's drive) is not named
+                "parent_task_id", "session_id", "actor_id", "delegation_role", "memory_mode", "drive_root", "child_drive_root",
+                "budget_drive_root", "allowed_resources", "context") if task.get(key) is not None},
             **task_execution_clock_fact(task, ctx),
             **task_schedule_fact(task),
-            "allowed_resources": task.get("allowed_resources"),
-            "context": task.get("context"),
         },
         # Host shell/lifecycle, not the sender's per-message `owner_client`.
         # Launcher-exported presentation is absent on web/headless processes.
@@ -503,6 +501,7 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
             "presentation": os.environ.get("OUROBOROS_PRESENTATION", "").strip() or "web",
             "platform": sys.platform,
             **desktop_runtime_facts(),
+            "unattended": unattended_fact(),
         },
         # The interface language my human chose for this install (OUROBOROS_UI_LANGUAGE):
         # the chrome, the task rows and Telegram render in it; "chosen": false means the
@@ -568,6 +567,8 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         }
     if str(runtime_mode).lower() == "light":
         runtime_data["runtime_mode_rule"] = (
+            "light forbids Ouroboros repo mutation and control-plane edits; with file tools Observe writes its own task_drive "
+            "and artifact_store only, and memory and project notes keep their own tools." if observes else
             "light forbids Ouroboros repo mutation and control-plane edits, not user files: "
             "use user_files, artifact_store, task_drive, process outputs=[...], and "
             "skill_payload only for explicit scoped skill-payload work/repair (never runtime_data/uploads)."
@@ -576,16 +577,23 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         from ouroboros.search_routes import resolve_web_search_route
         from ouroboros.config import get_allow_mutative_subagents
         from ouroboros.contracts.task_constraint import VALID_WRITE_SURFACES
+        from ouroboros.tool_access_roots import task_tool_profile
+        from ouroboros.tools.control_delegation import check_delegation_admission
         from ouroboros.workspace_copies import workspace_copy_source_is_system
 
         copy_source_is_system = workspace_copy_source_is_system(ctx or env, str(task.get("workspace_root") or ""))
+        # No writer is offered where this work's own frozen rights refuse every call for one: an Observe wake (whatever the
+        # toggle says), a read-only helper, no delegation right or depth left. The room's switch is live and said elsewhere.
+        starts_no_writer = (observes or task_tool_profile(task) == "local_readonly_subagent" or not check_delegation_admission(
+            dict(task.get("task_contract") or {}).get("delegation_budget")).ok)
+        refused = (VALID_WRITE_SURFACES if starts_no_writer else
+                   {"self_worktree"} if copy_source_is_system and task_mode_capped_light(task.get("metadata")) else ())
         runtime_data["capabilities"] = {
             "allow_mutative_subagents": bool(get_allow_mutative_subagents()),
             "mutative_subagent_surfaces": sorted(
                 s for s in VALID_WRITE_SURFACES
-                if get_allow_mutative_subagents(s, source_is_system_repo=copy_source_is_system)
+                if s not in refused and get_allow_mutative_subagents(s, source_is_system_repo=copy_source_is_system)
             ),
-            "write_surfaces": sorted(VALID_WRITE_SURFACES),
             "web_search_backend": runtime_setting("OUROBOROS_WEBSEARCH_BACKEND", "auto"),
             "web_search_route": resolve_web_search_route(),
             "main_web_search": {
@@ -593,9 +601,9 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
                 "engine": runtime_setting("OUROBOROS_MAIN_WEB_SEARCH_ENGINE", "auto"),
             },
             "note": (
-                "mutative_subagent_surfaces lists acting write_surface values schedulable now "
-                "(resolved from allow_mutative_subagents and runtime_mode); check it before "
-                "declining acting subagents."
+                "mutative_subagent_surfaces: what this work may schedule of self_worktree (another folder can differ), "
+                "external_workspace, genesis; a start still checks target, limits and room. "
+                "Check it before declining acting subagents."
             ),
         }
         # B4-lite: honestly-labeled HISTORY, never live health. Own nested
@@ -639,8 +647,9 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
             scheduled_tasks_digest_out.update(schedule_digest)
     # Surface running tasks so a busy-chat turn can steer instead of duplicating it.
     if ctx is not None and _meta.get("delegation_role") != "subagent":  # a helper has no verb that takes a handle
+        from ouroboros.owner_citation import opening_address
         from ouroboros.owner_relay import held_owner_messages
-        runtime_data["owner_quote_handles"] = list(held_owner_messages(ctx))
+        runtime_data["owner_quote_handles"] = list(dict.fromkeys([*held_owner_messages(ctx), *opening_address(ctx)]))
     runtime_data.update(_owner_message_facts(_meta, program_source=target.get("program_source", "")))
     _current_chat = _meta.get("current_chat") if isinstance(_meta.get("current_chat"), dict) else None
     if not declared:
@@ -766,17 +775,24 @@ def _scratchpad_for_context(memory: "Memory", ctx: Any = None, *, read_only: boo
     block for age or size (#918); a window too small for the core is ``memory_floor``'s
     measured fact. Blocks render through the writer's own ``render_scratchpad_markdown``, so a
     projection a failed regeneration left stale never hides an active block. With no blocks
-    (none yet, or a flat pre-block scratchpad) the file itself is the section. The fold
-    journal's reader is qualified for ``ctx``, the focus reading this section.
+    (none yet, or a flat pre-block scratchpad) the file itself is the section; blocks that could
+    not be read leave their last rendering, named as that. The fold journal's reader is
+    qualified for ``ctx``, the focus reading this section.
     """
-    # A plain read of the atomically replaced canonical file does not create the writer's lock sidecar.
-    if read_only:
-        blocks = memory._read_scratchpad_blocks_unlocked(memory.scratchpad_blocks_path(), strict=True)
-    else:
-        blocks = memory.load_scratchpad_blocks()
+    gap = ""
+    try:  # a plain read of the atomically replaced canonical file does not create the writer's lock sidecar
+        blocks = (memory._read_scratchpad_blocks_unlocked(memory.scratchpad_blocks_path(), strict=True) if read_only
+                  else memory.load_scratchpad_blocks(strict=True))
+    except (OSError, ValueError) as exc:
+        if read_only:
+            raise
+        log.warning("The scratchpad's blocks could not be read; its last rendering stands in", exc_info=True)
+        blocks, gap = [], (f"⚠️ memory/scratchpad_blocks.json could not be read at this start ({type(exc).__name__}): below stands "
+                           "its rendered copy, which may be behind it or empty. The journal holds each note as it was written: "
+                           f"{memory.scratchpad_journal_reader(ctx)}.\n\n")
     if not blocks:
         flat = read_text(memory.scratchpad_path()) if read_only else memory.load_scratchpad()
-        return "memory/scratchpad.md", flat
+        return "memory/scratchpad.md", gap + flat
     return "memory/scratchpad_blocks.json", render_scratchpad_markdown(
         blocks, journal_pointer=memory.journal_path().exists(), journal_reader=memory.scratchpad_journal_reader(ctx))
 
@@ -933,25 +949,29 @@ def _connections(tool_registry: Any, task: Dict[str, Any], voice: bool = False) 
 
 
 _BASE_PROMPT_PATH = "prompts/SYSTEM.md"
-_BASE_PROMPT_FALLBACK = "You are Ouroboros. Your base prompt could not be loaded."
+_NOT_LOADED = {  # what stands in the place of a governing text that is missing, blank or not read
+    _BASE_PROMPT_PATH: "You are Ouroboros. Your base prompt could not be loaded. "
+                       "read_file(root='system_repo', path='prompts/SYSTEM.md') reads it where you have that tool.",
+    "BIBLE.md": "I could not load BIBLE.md, my constitution, at this start: its rules hold, they are only not before me here. "
+                "read_file(root='system_repo', path='BIBLE.md') reads it where I have that tool."}
 
 
-def _read_governance_source(env: Any, path: str, fallback: str = "") -> Tuple[str, Optional[Tuple[str, str, int, str]]]:
+def _read_governance_source(env: Any, path: str) -> Tuple[str, Optional[Tuple[str, str, int, str]]]:
     """Read a governance file once, keeping the witness of that exact capture for the send seal.
 
     The witness is ``(path, file SHA-256, normalized length, normalized SHA-256)``
-    (``model_send_seal._file_trace``). An empty prompt has none; one that cannot be
-    read or decoded has none and the capture uses the fallback text.
+    (``model_send_seal._file_trace``). One that is missing, blank or cannot be read or
+    decoded has none, and the capture says so in its place (``_NOT_LOADED``).
     """
     try:
         raw = env.repo_path(path).read_bytes()
         text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except (OSError, UnicodeError) as exc:
-        if not isinstance(exc, FileNotFoundError):  # a missing prompt stays quiet, as ``safe_read`` left it
-            log.warning("Governance source %s could not be read (%s); using fallback", path, type(exc).__name__)
-        return fallback, None
-    if not text:
-        return text, None
+        log.warning("Governance source %s could not be read (%s)", path, type(exc).__name__)
+        return _NOT_LOADED[path], None
+    if not text.strip():
+        log.warning("Governance source %s is blank", path)
+        return _NOT_LOADED[path], None
     return text, (path, hashlib.sha256(raw).hexdigest(), len(text),
                   hashlib.sha256(text.encode("utf-8")).hexdigest())
 
@@ -993,7 +1013,7 @@ def _capture_context_core(
         _validate_declared_input_task(task)
     captured_at = utc_now_iso()  # one capture instant for the runtime fact and every snapshot label
     supplementary_messages: List[Dict[str, Any]] = []
-    base_prompt, base_prompt_source = _read_governance_source(env, _BASE_PROMPT_PATH, _BASE_PROMPT_FALLBACK)
+    base_prompt, base_prompt_source = _read_governance_source(env, _BASE_PROMPT_PATH)
     bible_md, bible_source = _read_governance_source(env, "BIBLE.md")
     from ouroboros import reference_books
 
@@ -1102,6 +1122,7 @@ def _capture_context_core(
     # only where the view holds it; a child or nanny starts with its outline (every note by address
     # and title) and meets the whole index with its first accepted delegation (delegation_knowledge_index).
     # A helper holds the heads its carried situation names claim (none without them); a declared one holds none.
+    from ouroboros import held_notes
     from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
     from ouroboros.memory_view_events import carried_names, situation_names
 
@@ -1109,7 +1130,8 @@ def _capture_context_core(
     held_resume = getattr(ctx, "_held_note_capture", None)
     helper = view_spec.role in DELEGATED_FOCUS_ROLES
     names = (carried_names(task) or ()) if helper else situation_names(task, view_spec.room_id)
-    global_knowledge = {"bodies": {}, "names": names} if held_resume is None and not declared else {}
+    global_knowledge = ({"bodies": {}, "names": names, "gaps": [], "opens": held_notes.room_opening(env, view, task)}
+                        if held_resume is None and not declared else {})
     if budget_capture is not None:
         global_knowledge.update(publication=budget_capture["knowledge_stamp"], read_only=True)
     head_parts = (build_knowledge_sections(context_env, project_id=project_id, global_capture=global_knowledge,
@@ -1140,12 +1162,11 @@ def _capture_context_core(
     attempt_key = _attempt_key(ctx if ctx is not None else SimpleNamespace(task_attempt=task.get("_attempt")))
     health_section = "" if declared else build_health_invariants(
         context_env, task_id=str(task.get("id") or ""), active_root=active_root, attempt_key=attempt_key)
-    from ouroboros import held_notes
-
     # A shelf that could not be listed names no omission (its outline names the gap); it is never listed twice.
     omitted = held_notes.claimed_topics(canonical_root, names, global_knowledge.get("inventory", ())) if declared else ()
     dynamic_parts = [*world]  # WORLD rides the changing block after its declared head, never the local system message
-    dynamic_parts += ([declared_receipt_section(task, omitted)] if declared else
+    governed = bool(base_prompt_source and bible_source)
+    dynamic_parts += ([declared_receipt_section(task, omitted, governed=governed)] if declared else
                       [report_text(health_section, "health")] if health_section else [])
     if budget_capture is None:
         dynamic_parts.extend(report_text(text, "review_activity") for text in review_activity)
@@ -1225,7 +1246,7 @@ def _capture_context_core(
         if not declared:  # the role line lists what this child's view loaded; a declared request has its receipt
             from ouroboros.memory_view import working_sources_line
 
-            dynamic_parts.append(working_sources_line(view_spec, view))
+            dynamic_parts.append(working_sources_line(view_spec, view, governed=governed))
         # A child keeps its own process memory too (owner decision 2026-09-22):
         # its execution drive holds exactly its worker rows, progress is canonical.
         own_drive = memory if context_memory is not memory else None
@@ -1386,7 +1407,7 @@ def _start_frame_texts(env: Any, memory: Memory, ctx: Any, spec: Any, connection
     from ouroboros.knowledge import OVERVIEW_TOPIC, resolve_knowledge_address
 
     root = memory.drive_root
-    texts = [("system prompt", _read_governance_source(env, _BASE_PROMPT_PATH, _BASE_PROMPT_FALLBACK)[0]),
+    texts = [("system prompt", _read_governance_source(env, _BASE_PROMPT_PATH)[0]),
              ("constitution", "## BIBLE.md\n\n" + _read_governance_source(env, "BIBLE.md")[0])]
     sections = [*build_memory_sections(memory, partition="stable", ctx=ctx, runtime_reader=True),  # as sent
                 *build_memory_sections(memory, partition="volatile", ctx=ctx)]
@@ -1553,6 +1574,9 @@ def build_llm_messages(
         from ouroboros.loop_messages import _emit_checkpoint_event
         _emit_checkpoint_event(getattr(ctx, "event_queue", None), str(task.get("id") or ""),
                                pathlib.Path(env.drive_root) / "logs", checkpoint)
-    if refusal := required_book_unavailable(plan.core):  # the task's own requirement, not its view, decides
+    from ouroboros.held_notes import chosen_note_unheld
+
+    # The task's own requirement, not its view, decides; so does the note its opener chose for this room.
+    if refusal := required_book_unavailable(plan.core) or chosen_note_unheld(task, plan.core):
         cap_info["authority_source_unavailable"] = refusal
     return messages, cap_info

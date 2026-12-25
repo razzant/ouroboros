@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 from ouroboros.artifact_storage import (
     ArtifactIdentityError, copy_artifact_file, is_atomic_temp, sparse_file_sink, stream_artifact_file, temporary_sibling,
 )
-from ouroboros.utils import atomic_write_json, read_json_dict, update_json_locked, write_bytes_atomic
+from ouroboros.utils import atomic_write_json, json_update_lock, read_json_strict, update_json_locked, write_bytes_atomic
 from ouroboros.headless import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_READY, SCRATCH_MANIFEST_NAME, task_artifacts_dir
 from ouroboros.outcome_receipt_store import is_verification_receipts_path
 from ouroboros.task_custody import PublicationClosed, fence_publication
@@ -697,8 +697,10 @@ def artifact_store_path_block_reason(
     path: pathlib.Path,
     *,
     base_path: pathlib.Path | None = None,
+    runtime_mode: str = "",
 ) -> str:
-    """Return a block reason for task-artifact control/provenance paths; a returned file keeps its bytes in any mode."""
+    """Return a block reason for task-artifact control/provenance paths; a returned file keeps its bytes in any mode.
+    ``runtime_mode`` is the mode the writing work acts under, else the install's."""
 
     from ouroboros.config import get_runtime_mode
     from ouroboros.delegate_folder_results import returned_file_block
@@ -718,7 +720,7 @@ def artifact_store_path_block_reason(
         parts = (str(path),)
     if base_path is not None and len(parts) == 1 and (held := returned_file_block(pathlib.Path(base_path), parts[0])):
         return held
-    if mode_has_unrestricted_agency(get_runtime_mode()):
+    if mode_has_unrestricted_agency(runtime_mode or get_runtime_mode()):
         return ""
 
     if any(part in {_ARTIFACT_MANIFEST, _ARTIFACT_MANIFEST + ".lock", SCRATCH_MANIFEST_NAME}
@@ -1178,7 +1180,7 @@ def record_task_scratch(ctx: Any, fingerprints: Dict[str, str]) -> None:
         try:
             artifact_dir = task_artifact_dir_path(pathlib.Path(root), task_id, create=True)
             manifest = artifact_dir / SCRATCH_MANIFEST_NAME
-            data = read_json_dict(manifest) or {}
+            data = read_json_strict(manifest, anew=True) or {}
             existing = data.get("scratch") if isinstance(data.get("scratch"), dict) else {}
             merged = {**{str(k): str(v) for k, v in existing.items()}, **fps}
             if len(merged) > _MAX_SCRATCH_PATHS:  # keep the most recent entries
@@ -1209,7 +1211,7 @@ def store_task_artifact_bytes(
     path = artifact_dir / safe_name
     temporary = temporary_sibling(path)
 
-    def publish(_current):
+    def publish():
         from ouroboros.payload_release_state import require_file_available
         require_file_available(path, anchor=drive_root)
         try:
@@ -1224,7 +1226,8 @@ def store_task_artifact_bytes(
                 raise ValueError(f"task artifact collision: {safe_name}")
     try:
         write_bytes_atomic(temporary, data)
-        update_json_locked(artifact_dir / _ARTIFACT_MANIFEST, publish)
+        with json_update_lock(artifact_dir / _ARTIFACT_MANIFEST):  # no read: bytes that were paid for wait for no list
+            publish()
     finally:
         temporary.unlink(missing_ok=True)
     record = {**artifact_record(path, kind=kind), "immutable": True}
@@ -1237,7 +1240,8 @@ def _register_task_artifact_records(artifact_dir: pathlib.Path, records: Iterabl
 
     File copying/hashing finishes before this short metadata transaction. No
     task-result lock is acquired here, so a caller already holding one cannot
-    invert the publication path's artifact-then-result ordering.
+    invert the publication path's artifact-then-result ordering. A damaged list
+    starts anew: it names nothing any more, and the work must still deliver.
     """
     additions = {pathlib.Path(str(row.get("path") or row.get("name") or "")).name: dict(row)
                  for row in records}
@@ -1250,7 +1254,7 @@ def _register_task_artifact_records(artifact_dir: pathlib.Path, records: Iterabl
         }}
         return None if document == current else document  # identical registration: no rewrite
 
-    update_json_locked(artifact_dir / _ARTIFACT_MANIFEST, merge)
+    update_json_locked(artifact_dir / _ARTIFACT_MANIFEST, merge, strict_existing_dict=False)
 
 
 def registered_task_artifact(drive_root: Any, task_id: str, name: str, *, strict: bool = False) -> Optional[Dict[str, Any]]:
@@ -1289,14 +1293,14 @@ def registered_task_artifact(drive_root: Any, task_id: str, name: str, *, strict
 
 def registered_source_capture(ctx: Any, source: Any, manifest: Any = None, *,
                               spelled: bool = False) -> Optional[Dict[str, Any]]:
-    """The row capturing ``source`` (path resolved in this task's store) from ``manifest`` or the manifest
-    file, else None. A registered store file is its own capture, mutable or immutable; another source has
-    only its mutable copy, never an immutable delivery of it (``send_file``, retained material). ``spelled``:
-    ``source`` is a work path, compared as spelled (the service never resolves it)."""
+    """The row capturing ``source`` (path resolved in this task's store) from ``manifest`` or the manifest file, else
+    None; a file that cannot be read raises, it never says "none". A registered store file is its own capture, mutable
+    or immutable; another source has only its mutable copy, never an immutable delivery of it (``send_file``, retained
+    material). ``spelled``: ``source`` is a work path, compared as spelled (the service never resolves it)."""
     drive_root, task_id = pathlib.Path(getattr(ctx, "drive_root")), task_id_for_artifacts(ctx)
     store = task_artifact_dir_path(drive_root, task_id).resolve(strict=False)
     wanted = pathlib.Path(source) if spelled else pathlib.Path(source).expanduser().resolve(strict=False)
-    rows = (read_json_dict(store / _ARTIFACT_MANIFEST) or {}).get("artifacts") if manifest is None else manifest
+    rows = (read_json_strict(store / _ARTIFACT_MANIFEST, anew=True) or {}).get("artifacts") if manifest is None else manifest
     for row in (rows.values() if isinstance(rows, dict) else ()):
         path = pathlib.Path(str(row["path"])).resolve(strict=False) if isinstance(row, dict) and row.get("path") else None
         if (path is not None and path.parent == store and not is_verification_receipts_path(drive_root, task_id, path)
@@ -1316,11 +1320,15 @@ def _archive_previous_artifact_version(drive_root: pathlib.Path, task_id: str, d
         safe_name = "artifact"
     version_dir = pathlib.Path(drive_root) / "task_results" / _ARTIFACT_VERSIONS_DIR / validate_task_id(task_id) / safe_name
     version_dir.mkdir(parents=True, exist_ok=True)
-    suffix = dest.suffix
-    stem = dest.name[: -len(suffix)] if suffix else dest.name
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    version_path = version_dir / f"{stamp}.{previous['sha256'][:12]}.{stem}{suffix}"
-    copy_artifact_file(dest, version_path, expected=previous)
+    kept = sorted((p for p in version_dir.iterdir() if p.is_file()), key=lambda p: p.name)
+    # A replacement that failed after its backup is tried again: these very bytes are the newest version already, and
+    # a second copy would push a different one out. An older equal version is history (A, B, A) and proves nothing.
+    if not (kept and kept[-1].name.split(".")[2:3] == [previous["sha256"][:12]] and stream_artifact_file(kept[-1]) == previous):
+        suffix = dest.suffix
+        stem = dest.name[: -len(suffix)] if suffix else dest.name
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        version_path = version_dir / f"{stamp}.{previous['sha256'][:12]}.{stem}{suffix}"
+        copy_artifact_file(dest, version_path, expected=previous)
     versions = sorted((p for p in version_dir.iterdir() if p.is_file()), key=lambda p: p.name)
     for stale in versions[:-_ARTIFACT_VERSION_RETENTION]:
         fence_publication()  # a closed generation deletes no retained version, even after its backup landed
@@ -1385,7 +1393,7 @@ def copy_file_to_task_artifacts(ctx: Any, source_path: Union[pathlib.Path, str],
     if is_verification_receipts_path(drive_root, task_id, source):
         return None
     artifact_dir = task_artifact_dir_path(drive_root, task_id, create=True)
-    data = read_json_dict(artifact_dir / _ARTIFACT_MANIFEST) or {}
+    data = read_json_strict(artifact_dir / _ARTIFACT_MANIFEST, anew=True) or {}
     manifest = data.get("artifacts") if isinstance(data.get("artifacts"), dict) else {}
     manifest = {str(key): dict(value) for key, value in manifest.items() if isinstance(value, dict)}
     captured = registered_source_capture(ctx, logical or source, manifest, spelled=logical is not None)  # own row, else mutable copy

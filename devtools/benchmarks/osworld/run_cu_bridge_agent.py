@@ -49,7 +49,7 @@ from devtools.benchmarks.common.manifests import (
     runtime_attestation,
     write_json,
 )
-from devtools.benchmarks.common.model_slots import runtime_actor_snapshot
+from devtools.benchmarks.common.model_slots import CLEANROOM_REVIEW_DELIVERY, runtime_actor_snapshot
 from devtools.benchmarks.common.result_index import (
     append_result_index,
     runtime_terminal_disclosure,
@@ -135,7 +135,8 @@ def _cu_actor_preflight(settings_path: Path, server: str) -> dict[str, Any]:
             raise ValueError("settings must declare measured OUROBOROS_MODEL")
         if loaded.get("OUROBOROS_TASK_REVIEW_MODE") != "required":
             failures.append("declared task review mode must be required")
-        declared = runtime_actor_snapshot(loaded, expected_model=measured_model)
+        declared = runtime_actor_snapshot(
+            loaded, expected_model=measured_model, review_delivery=CLEANROOM_REVIEW_DELIVERY)
         failures.extend(f"declared settings {item}" for item in declared["mismatches"])
     except Exception as exc:
         failures.append(f"declared actor unavailable: {type(exc).__name__}: {exc}")
@@ -145,7 +146,8 @@ def _cu_actor_preflight(settings_path: Path, server: str) -> dict[str, Any]:
         target_settings = _api(server, "GET", "/api/settings", timeout=10)
         if target_settings.get("OUROBOROS_TASK_REVIEW_MODE") != "required":
             failures.append("executing server task review mode must be required")
-        target = runtime_actor_snapshot(target_settings, expected_model=measured_model)
+        target = runtime_actor_snapshot(
+            target_settings, expected_model=measured_model, review_delivery=CLEANROOM_REVIEW_DELIVERY)
         failures.extend(f"target server {item}" for item in target["mismatches"])
     except Exception as exc:
         failures.append(f"target actor unavailable: {type(exc).__name__}: {exc}")

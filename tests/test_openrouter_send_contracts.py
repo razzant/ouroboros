@@ -808,7 +808,7 @@ def test_standard_repair_prices_its_submitted_tier_and_keeps_the_request(routed,
                                            drive_root=routed.root, is_main_focus=True, processing_mode="standard") is None
 
 
-@pytest.mark.parametrize("case", ["known", "missing", "ordinary", "async-known"])
+@pytest.mark.parametrize("case", ["known", "missing", "ordinary"])
 def test_cold_tier_tariff_sizes_and_prices_the_first_sealed_reply(routed, monkeypatch, case):
     from ouroboros import usage_accounting as ua
     from ouroboros.llm import LLMClient
@@ -828,7 +828,7 @@ def test_cold_tier_tariff_sizes_and_prices_the_first_sealed_reply(routed, monkey
         if allow_live_fetch:
             assert not live, "the reservation must consume even an unsuccessful lookup, not try it twice"
             live.append(_model)
-            return catalog if case in {"known", "async-known"} else {}
+            return catalog if case == "known" else {}
         return {}  # no usable cache; the lookup's result is the only evidence
 
     monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", read)
@@ -844,11 +844,11 @@ def test_cold_tier_tariff_sizes_and_prices_the_first_sealed_reply(routed, monkey
         with request_wire_call_scope():
             kwargs = LLMClient()._build_remote_kwargs(target, _tokens(300), "high", maximum, "auto", None, None,
                                                       skip_capability_fetch=True)
-            run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target, asynchronous=case == "async-known")
+            run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target)
     wire, = sent
     record, = rows(routed.root)
     assert live == ([] if case == "ordinary" else [_TARGET["usage_model"]])
-    if case in {"known", "async-known"}:
+    if case == "known":
         assert wire["max_tokens"] == 131_072
         assert record["reservation_upper_bound_usd"] == pytest.approx(131_072 * 2.0 / 1_000_000)
     else:

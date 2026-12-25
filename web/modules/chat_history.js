@@ -409,7 +409,7 @@ export function createChatHistoryPager({
     // moved on, and a newer navigation supersedes it while it loads. A navigation waits out a window read rather
     // than replacing it, and its failure is its own, never the window's Retry; ↓'s `latest` is the window's read.
     function request(direction, index, cursor, newChain = false, options = {}) {
-        const { query, stillWanted, prepared, tags, edgeRead, visited, keepReturn } = options;
+        const { query, stillWanted, prepared, ready, tags, edgeRead, visited, keepReturn } = options;
         if (!alive()) return Promise.resolve({ status: 'disposed' });
         const navigation = navigates(direction);
         const again = () => (stillWanted?.() !== false
@@ -432,9 +432,15 @@ export function createChatHistoryPager({
             tags: { reason: 'navigate', mode: MODES[direction], ...tags } };
         if (!navigation) failure = null;
         pending = operation;
+        const load = () => prepared || fetchPage(cursor, { signal: operation.abort.signal, ...query, tags: why(operation.tags) });
+        // What a landing needs beyond the page found is part of its read: the old view stands until both are here.
+        const complete = async () => {
+            const data = await load(), lands = data?.anchor?.state === 'found' && pending === operation && stillWanted?.() !== false;
+            if (lands) await ready(data, operation.abort.signal);
+            return data;
+        };
         operation.promise = Promise.resolve()
-            .then(() => alive() && pending === operation
-                ? prepared || fetchPage(cursor, { signal: operation.abort.signal, ...query, tags: why(operation.tags) }) : null)
+            .then(() => alive() && pending === operation ? (ready ? complete() : load()) : null)
             .then(data => {
                 if (!alive() || pending !== operation) return { status: 'disposed' };
                 const result = land(data, operation);
@@ -558,8 +564,8 @@ export function createChatHistoryPager({
             const gate = needsWhole ? decision || 'explicit_whole' : !canArrive() ? arrivalGate() : unarrivable().decision;
             return readNewest({ fromReconnect, ...why({ reason, decision: gate, detail }) });
         }
-        return arrivals(fromReconnect, { reason, decision: typeof whole === 'function' ? '' : decision }, current).then(result => started === visit && current() && (result.status === 'applied'
-            || (result.status !== 'disposed' && alive() && readNewest({ fromReconnect, ...why({ reason, detail, ...result.leg }) }))));
+        return arrivals(fromReconnect, { reason, decision: typeof whole === 'function' ? '' : decision }, current).then(result => result.status === 'applied'
+            || (started === visit && current() && result.status !== 'disposed' && alive() && readNewest({ fromReconnect, ...why({ reason, detail, ...result.leg }) })));
     }
 
     function step(direction, tags, options = {}) {
@@ -759,8 +765,9 @@ export function createChatHistoryPager({
         // (`task:<id>`, DESIGN "Room work status"), or a page the reader left read again by its
         // `page_cursor` (`revisit`). Dropped before it applies once `stillWanted()` says no.
         // app may have read the destination before switching rooms, so a failed read leaves the old view intact.
-        around: (address, stillWanted, prepared = null) => (supersedeWalk(), request('around', 0, null, true,
-            { query: { around: address }, stillWanted, prepared })),
+        // `ready(page, signal)` reads what the landing needs beyond the page found; its failure is the navigation's too.
+        around: (address, stillWanted, prepared = null, ready = null) => (supersedeWalk(), request('around', 0, null, true,
+            { query: { around: address }, stillWanted, prepared, ready })),
         revisit(cursor, stillWanted) {
             supersedeWalk();
             return typeof cursor === 'string' ? request('revisit', 0, cursor, true, { stillWanted })
@@ -797,8 +804,9 @@ export function createChatHistoryPager({
             arrival = null;
             queued = null;
         },
-        // A retained room stops reads without releasing its pages or the reader's chain.
+        // A retained room stops reads without releasing its pages or the reader's chain. Says whether that cut arrivals.
         suspend() {
+            const cut = Boolean(arrival || queued);
             visit += 1;
             supersedeWalk();
             pending?.abort.abort();
@@ -806,6 +814,7 @@ export function createChatHistoryPager({
             pending = null;
             arrival = null;
             queued = null;
+            return cut;
         },
         destroy() {
             if (destroyed) return;

@@ -10,7 +10,7 @@ before any route reads a body.
 
 from __future__ import annotations
 
-from typing import Any, Callable, NamedTuple
+from typing import Callable, NamedTuple
 
 import pytest
 from starlette.applications import Starlette
@@ -87,25 +87,25 @@ def _resume(monkeypatch, seen):
     monkeypatch.setattr(queue, "resume_budget_paused_task", lambda task_id: seen.append(("resume", task_id)) or {"ok": True})
 
 
-def _mcp(monkeypatch, seen):
+def _mcp(monkeypatch, seen, tmp_path):
+    from ouroboros import config, mcp_client
     from ouroboros.gateway import mcp
 
-    class Manager:
-        def refresh_all(self):
-            seen.append(("refresh_all",))
-            return {"refreshed": {}}
+    manager = mcp_client.MCPManager()
+    settings = {"MCP_ENABLED": True, "MCP_SERVERS": [{
+        "id": "alpha", "enabled": True, "url": "https://saved.example/mcp",
+        "transport": "streamable_http", "auth_token": "synthetic-saved-token",
+    }]}
 
-        def refresh_server(self, server_id):
-            seen.append(("refresh", server_id))
-            return {"ok": True}
+    async def list_tools(cfg, _timeout):
+        seen.append(("list", cfg.id, cfg.url))
+        return []
 
-        def test_server(self, server, settings=None):
-            seen.append(("test", server.get("url")))
-            return {"ok": True}
-
-    monkeypatch.setattr(mcp, "_ensure_configured", lambda: None)
-    monkeypatch.setattr(mcp, "get_manager", Manager)
-    monkeypatch.setattr(mcp, "load_settings", lambda: {})
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(mcp, "get_manager", lambda: manager)
+    monkeypatch.setattr(mcp, "load_settings", lambda: settings)
+    monkeypatch.setattr(manager, "_async_list_tools", list_tools)
 
 
 def _regenerate(monkeypatch, seen):
@@ -147,7 +147,7 @@ def _source_change(monkeypatch, seen):
     async def settings_write(request, write):
         return write(request)
 
-    def write_sources(_request, _change, audit, *, folder_edits):
+    def write_sources(_request, audit, _change, *, folder_edits):
         assert folder_edits == ()  # src1 is not My folder
         seen.append(("edit", audit))
         return JSONResponse({"ok": True})
@@ -181,7 +181,7 @@ def _auto_grant(monkeypatch, seen):
 class Case(NamedTuple):
     token: str                         # the published route
     path: str
-    install: Callable[[Any, list], None]
+    install: Callable[..., None]
     body: bytes                        # an object the route acts on
     acted: tuple                       # what that object records
     absent: tuple | None               # what an empty body records; None: the route needs a body
@@ -200,10 +200,11 @@ CASES = {
                           _skill_action, b'{"expected_content_hash": "abc"}',
                           ("attest", "demo", {"expected_content_hash": "abc"}), ("attest", "demo", {})),
     "mcp_refresh": Case("POST /api/mcp/refresh", "/api/mcp/refresh", _mcp,
-                        b'{"server_id": "alpha"}', ("refresh", "alpha"), ("refresh_all",)),
+                        b'{"server_id": "alpha"}', ("list", "alpha", "https://saved.example/mcp"),
+                        ("list", "alpha", "https://saved.example/mcp")),
     "mcp_test": Case("POST /api/mcp/test", "/api/mcp/test", _mcp,
-                     b'{"server": {"id": "alpha", "transport": "http", "url": "http://127.0.0.1:9/mcp"}}',
-                     ("test", "http://127.0.0.1:9/mcp"), None),
+                     b'{"server": {"id": "alpha", "transport": "streamable_http", "url": "http://127.0.0.1:9/mcp"}}',
+                     ("list", "alpha", "http://127.0.0.1:9/mcp"), None),
     "i18n_regenerate": Case("POST /api/ui/i18n/regenerate", "/api/ui/i18n/regenerate", _regenerate,
                             b'{"language": "de"}', ("regenerate", "de"), ("regenerate", "ru")),
     "clawhub_update": Case("POST /api/marketplace/clawhub/update/{name}", "/api/marketplace/clawhub/update/demo",
@@ -230,10 +231,13 @@ def api(tmp_path, monkeypatch):
 
 
 @pytest.fixture(params=sorted(CASES))
-def case(request, monkeypatch):
+def case(request, monkeypatch, tmp_path):
     seen: list = []
     chosen = CASES[request.param]
-    chosen.install(monkeypatch, seen)
+    if chosen.install is _mcp:
+        _mcp(monkeypatch, seen, tmp_path)
+    else:
+        chosen.install(monkeypatch, seen)
     return chosen, seen
 
 
@@ -243,6 +247,8 @@ def test_an_object_reaches_the_effect_whatever_its_label(api, case, label):
     response = api.post(chosen.path, content=chosen.body, headers={"content-type": label} if label else {})
     assert response.status_code == 200, response.text
     assert seen == [chosen.acted]
+    if chosen.install is _mcp:
+        assert response.json()["server_id"] == "alpha" and response.json()["ok"] is True
 
 
 def test_an_empty_body_keeps_the_routes_absent_body(api, case):
@@ -253,6 +259,8 @@ def test_an_empty_body_keeps_the_routes_absent_body(api, case):
         assert_bound(chosen.token, response)
     else:
         assert response.status_code == 200 and seen == [chosen.absent]
+        if chosen.install is _mcp:
+            assert response.json()["refreshed"]["alpha"]["ok"] is True
 
 
 @pytest.mark.parametrize("body", UNREADABLE)

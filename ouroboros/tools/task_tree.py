@@ -149,10 +149,10 @@ def get_tools() -> List[ToolEntry]:
                         (
                             'review_requested takes exactly evidence_ref and evidence_sha256. It records a non-blocking evidence '
                             'request. Only a parent-launched check enters accounting/dedup with that hash. delegation_constraint '
-                            "requires payload. A direct child's result: type=child_result_disposition, child_task_id, "
-                            'disposition and its exact evidence SHA-256, tree_note text is the rationale. For many, use the same '
-                            'type and a children array of {child_task_id, disposition, child_result_sha256}, one rationale and '
-                            'the same validation per child.'
+                            "requires payload. A direct child's result (integrate_subagent_patch records its own decision): "
+                            'type=child_result_disposition, child_task_id, disposition and its exact evidence SHA-256, tree_note '
+                            'text is the rationale. For many, use the same type and a children array of {child_task_id, '
+                            'disposition, child_result_sha256}, one rationale and the same validation per child.'
                         )
                     ),
                     "properties": {

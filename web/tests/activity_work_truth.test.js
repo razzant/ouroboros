@@ -33,6 +33,10 @@ test('an ended work requires no census row and keeps only its exact projected co
     assert.match(row, /data-id="root-1" data-root="1" data-tail-work="series"/);
     assert.doesNotMatch(row, /data-resume|data-budget-paused/);
     assert.doesNotMatch(liveActivityRowHtml(null, 0, slot, false, { ...snapshot, controls: [] }), /data-act=/);
+    // Its word is the server's fold: `failed` is only a result that was not accepted, `cancelled` a stop or a cut-off.
+    for (const [outcome, word] of [['failed', 'Failed'], ['cancelled', 'Stopped']]) {
+        assert.match(liveActivityRowHtml(null, 0, slot, false, { ...snapshot, outcome }), new RegExp(`<chip>${word}\\|Activity unconfirmed</chip>`));
+    }
 });
 
 test('a parked census row says its confirmed work, the outcome leading, never the census guess', () => {

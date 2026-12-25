@@ -1214,9 +1214,9 @@ def per_task_cost_summary(max_tasks: int = 10, tail_bytes: int = 512_000) -> Lis
 
 def reconstruct_task_cost(
     task_id: str, *, fields: bool = False, drive_root: Optional[pathlib.Path] = None,
-    breakdown: Optional[Dict[str, Any]] = None, custody_root=None,
+    breakdown: Optional[Dict[str, Any]] = None, custody_root=None, strict: bool = False,
 ) -> Any:
-    """Reconstruct cost; an indexed breakdown belongs to this drive after legacy import."""
+    """Reconstruct cost; an indexed breakdown belongs to this drive after legacy import. ``strict`` raises a failed read."""
     want = str(task_id or "")
     if not want:
         projection = {
@@ -1269,6 +1269,8 @@ def reconstruct_task_cost(
                 **({"cost_custody": bucket["cost_custody"]} if "cost_custody" in bucket else {}),
             }
         except Exception:
+            if strict:
+                raise
             log.error("Failed to reconstruct ledger task cost for %s", task_id, exc_info=True)
             projection = {
                 "cost_accounting_status": "unavailable", "cost_final": False,

@@ -39,20 +39,6 @@ def call(name, arguments, identifier):
     return {"id": identifier, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
 
 
-def test_queue_inspection_failure_does_not_invent_owner_generation_change():
-    def inspect_unavailable(**_kwargs):
-        raise OSError("queue unavailable")
-
-    ctx = SimpleNamespace(
-        _task_acceptance_fence_generation=1,
-        _task_acceptance_fence_token="fence",
-        _execution_trace={},
-        inspect_acceptance_fence=inspect_unavailable,
-    )
-    assert loop._owner_generation_changed(ctx) is False
-    assert ctx._execution_trace["review_decision"]["admission_inspection"]["status"] == "unknown"
-
-
 @pytest.fixture
 def full_loop(tmp_path, monkeypatch, request):
     from ouroboros import review_custody
@@ -187,14 +173,10 @@ def full_loop(tmp_path, monkeypatch, request):
 
 
 def select_completion(f, answer=None, **options):
-    """Main explicitly selects complete bytes using the source it actually received."""
-    observation = f.ctx._acceptance_observation
-    assert observation["owner_source_sha256"] in str(f.model_inputs[-1])
+    """Main explicitly selects complete bytes; the host acknowledges the input its request carried."""
     selected = ({"answer": answer} if answer is not None else
                 {"answer_sha256": f.ctx._delivery_candidate.content_sha256})
-    arguments = {"action": "finish", **selected, "acceptance_subject": {
-        "owner_source_sha256": observation["owner_source_sha256"],
-    }, **options}
+    arguments = {"action": "finish", **selected, **options}
     return {"content": None, "tool_calls": [call("finish_task", arguments, f"finish-{f.model_step}")]}
 
 
@@ -237,7 +219,7 @@ def test_automatic_completion_is_reviewed_once_through_the_real_seam_before_deli
     # The one extra round is that outcome reaching its author, named by its record, exactly once.
     first, second = (json.dumps(messages, ensure_ascii=False) for messages in f.model_inputs)
     assert HANDED_BACK.format(run["record_id"]) in second and second.count("[Result review]") == 1
-    assert "[Result review]" not in first and f.progress.count(SHOWN) == 1
+    assert "[Result review]" not in first and SHOWN not in f.progress
     record = _terminal_record(trace)
     assert record["outcome_axes"]["review"]["source"] == "result_review"
     assert record["outcome_axes"]["objective"]["status"] == "pass"
@@ -293,6 +275,6 @@ def test_only_a_presence_turn_known_before_review_is_never_held(full_loop, monke
     assert result == ANSWER and len(f.review_sends) == 1 and not f.waits
     inputs = json.dumps(f.model_inputs, ensure_ascii=False)
     if origin == "promoted_root":
-        assert f.model_step == 2 and inputs.count("[Result review]") == 1 and SHOWN in f.progress
+        assert f.model_step == 2 and inputs.count("[Result review]") == 1 and SHOWN not in f.progress
     else:
         assert f.model_step == 1 and "[Result review]" not in inputs and SHOWN not in f.progress

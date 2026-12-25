@@ -1,7 +1,6 @@
 // The first-run Agents step (phase 3C). What is asserted here is what the
-// owner is PROMISED: the ladder's honesty, the rotation artwork's inertness,
-// what zero / one / several connected accounts declare to the completion
-// endpoint, and that the step holds nothing open after it is disposed.
+// owner is PROMISED: what zero / one / several connected accounts declare to
+// the completion endpoint, and that the step holds nothing open after it is disposed.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -12,12 +11,11 @@ import { compatibleEndpoint, configuredApiProviders, MODEL_PROCESSING_PREFERENCE
 import { setupTiers, tierMapKey } from '../modules/model_role_values.js';
 import { PROVIDER_CARDS } from '../modules/settings_provider_cards.js';
 import { ALLOW_EMPTY_REVIEW_POOL } from '../modules/subagents_settings.js';
+import { overlaid } from './helpers/overlay_page.js';
 import { accessEditorDom } from './helpers/subagents_editor.js';
 import {
     AGENT_FAMILIES,
-    LADDER_FOOTNOTE,
     MALFORMED_RECEIPT_CODE,
-    VALUE_LADDER,
     accessRowState,
     agentsOnlyAccess,
     agentsOutcomeText,
@@ -26,15 +24,15 @@ import {
     connectedHarnesses,
     createAgentsStep,
     familyListHtml,
+    readCompletionAttempt,
     familyStatusText,
     followKeptFallback,
     heldModelPreview,
     keptLocalFallback,
-    ladderHtml,
     mainSourceReason,
     onboardingSettingsDraft,
+    ownChanges,
     readCompletionAnswer,
-    rotationDiagramSvg,
     setupMainBinding,
     subscriptionDeclaration,
     subagentPreviewStatusSignature,
@@ -68,52 +66,31 @@ function snapshotWith(harnesses) {
     };
 }
 
-// ---------------------------------------------------------------------------
-// The ladder.
-// ---------------------------------------------------------------------------
-
-test('the ladder is three rungs and states the launch gate honestly', () => {
-    assert.equal(VALUE_LADDER.length, 3);
-
-    const [runs, better, best] = VALUE_LADDER;
-    assert.match(runs.title, /Codex subscription/i);
-    assert.match(runs.body, /models and agents without an API key/i);
-    assert.match(better.body, /API keys and local models work on their own/i);
-    assert.match(better.body, /Claude Code, Cursor, and Antigravity remain agent connections/i);
-    // Rung 3: rotation, in the owner's own terms.
-    assert.match(best.body, /rotate/i);
-    assert.match(best.body, /window is spent/i);
-
-    // Access is subscription-backed, not a promise of unlimited free service.
-    for (const rung of VALUE_LADDER) {
-        assert.doesNotMatch(rung.body, /guaranteed free|unlimited/i);
-    }
+test('Setup can use an enabled managed login for a model while other verified profiles still run agents', () => {
+    const roster = snapshotWith(['claude']);
+    roster.profiles.profiles[0].profile.credential_kind = 'oauth_token';
+    const sources = [{ id: 'claude', label: 'Claude Code', credentialHarness: 'claude' }];
+    const connected = connectedHarnesses(roster);
+    assert.deepEqual(connected, ['claude']);
+    const tokenOnly = connectedHarnesses(roster, { models: true });
+    assert.deepEqual(tokenOnly, []);
+    assert.equal(agentsOnlyAccess(connected, sources, tokenOnly), true);
+    assert.match(mainSourceReason(connected, sources, { models: tokenOnly }), /signed in through Claudexor/);
+    const login = snapshotWith(['claude']).profiles.profiles[0];
+    Object.assign(login.profile, { profile_id: 'personal', credential_kind: 'config_dir_login', enabled: false });
+    roster.profiles.profiles.push(login);
+    assert.deepEqual(connectedHarnesses(roster, { models: true }), []);
+    login.profile.enabled = true;
+    const both = connectedHarnesses(roster, { models: true });
+    assert.deepEqual(both, ['claude']);
+    assert.equal(agentsOnlyAccess(connected, sources, both), false);
 });
 
-test('the footnote refuses both easy lies: "free", and "every reviewer moves"', () => {
-    assert.match(LADDER_FOOTNOTE, /not free/i);
-    assert.match(LADDER_FOOTNOTE, /already\s+pay for/i);
-    // Owner R2 (2026-09-01): a task's result review runs on the review pool too — the
-    // footnote states the RULE (what is routed moves), never "everything moves".
-    assert.match(LADDER_FOOTNOTE, /result reviews all take their reviewers from the review pool\s+\(the rows marked Reviewer\)/i);
-    assert.doesNotMatch(LADDER_FOOTNOTE, /triad/i);
-    assert.match(LADDER_FOOTNOTE, /puts each review on the subscription/i);
-    // R12: the disclosure points at measured prices, never adjectives or a stale constant; the cost
-    // follows the reviewers asked, never every pool row.
-    assert.match(LADDER_FOOTNOTE, /Settings → Agents shows what one review by each API row actually cost/i);
-    assert.match(LADDER_FOOTNOTE, /a wave costs the reviewers it asks/i);
-    assert.doesNotMatch(LADDER_FOOTNOTE, /\$\d/);
-    assert.doesNotMatch(LADDER_FOOTNOTE, /per model row|all run on the review pool/i);
-    assert.match(LADDER_FOOTNOTE, /minutes of your window per review/i);
-    assert.doesNotMatch(LADDER_FOOTNOTE, /stays on the API|API-only/i);
-    assert.doesNotMatch(LADDER_FOOTNOTE, /all reviewers|every reviewer/i);
-});
-
-test('the step renders the ladder, one row per family, and the editable actor host', () => {
+test('the step renders one card with one row per family, its sign-in and its outcome', () => {
     const html = agentsStepHtml();
     const rows = familyListHtml(snapshotWith([]));
 
-    for (const rung of VALUE_LADDER) assert.ok(html.includes(rung.title), rung.title);
+    assert.equal(html.match(/class="panel-card"/g).length, 1);
     for (const family of AGENT_FAMILIES) {
         const label = familyLabel(family.harness, null, { catalogKnown: false });
         assert.ok(rows.includes(label), label);
@@ -122,7 +99,6 @@ test('the step renders the ladder, one row per family, and the editable actor ho
     }
     assert.ok(html.includes('id="agents-login-host"'));
     assert.ok(html.includes('id="agents-outcome"'));
-    assert.ok(html.includes('id="onboarding-available-subagents"'));
     // Continue stays non-blocking on this step; final completion validates the
     // canonical draft once it has been previewed.
     assert.doesNotMatch(html + rows, /\srequired(?:\s|>)/);
@@ -181,6 +157,16 @@ const savedRow = (harness, profileId, { enabled = true, verification = 'not_run'
 const roster = (rows) => ({ profiles: { profiles: rows, harnessAccounts: [], accountPools: [] } });
 const codexRow = (html) => html.slice(html.indexOf('data-agent-family="codex"')).split('data-agent-family=')[1];
 
+test('a family the engine declares a model source for says it serves models too', () => {
+    const row = (html, harness) => html.slice(html.indexOf(`data-agent-family="${harness}"`)).split('data-agent-family=')[1];
+    const plain = familyListHtml(snapshotWith([]));
+    assert.match(row(plain, 'claude'), /agent-family-purpose">Agents</);
+    const served = familyListHtml(snapshotWith([]), { modelFamilies: ['codex', 'claude'] });
+    assert.match(row(served, 'claude'), /agent-family-purpose">Models \+ agents</);
+    assert.match(row(served, 'codex'), /agent-family-purpose">Models \+ agents · Recommended</);
+    assert.match(row(served, 'cursor'), /agent-family-purpose">Agents</);
+});
+
 test('an unread roster never carries a remembered profile into the press (the stale account)', () => {
     const snapshot = roster([savedRow('codex', 'fixture-saved')]);
     // A remembered row of a roster this step has not read is no one's choice: the press would sign
@@ -196,8 +182,8 @@ test('several saved accounts become an explicit choice, and the press guesses no
     const html = familyListHtml(snapshot);
     assert.match(codexRow(html), /data-agent-connect="codex">\s*Connect\s*</, 'the press stays');
     assert.match(codexRow(html), /<select[^>]*data-agent-account/, 'an explicit choice names the account');
-    assert.match(codexRow(html), /<option value="work">/);
-    assert.match(codexRow(html), /<option value="personal">/);
+    assert.match(codexRow(html), /<option value="work" data-i18n-authored>/);
+    assert.match(codexRow(html), /<option value="personal" data-i18n-authored>/);
     assert.doesNotMatch(codexRow(html), /data-agent-profile=/, 'no account is guessed onto the press');
     // While the program is missing, the same family offers no press: the program line installs, and
     // Connect would start an unnamed login that creates a second account.
@@ -218,8 +204,8 @@ test('a switched-off account is listed disabled, never reused, and Add another s
     // the separate explicit step to a NEW account (§7); it is not gated on the disabled pick.
     const html = familyListHtml(snapshot);
     assert.doesNotMatch(codexRow(html), /data-agent-profile=/);
-    assert.match(codexRow(html), /<option value="old" disabled>/);
-    assert.doesNotMatch(codexRow(html), /<option value="old">/, 'the off account is not offered as usable');
+    assert.match(codexRow(html), /<option value="old" disabled data-i18n-authored>/);
+    assert.doesNotMatch(codexRow(html), /<option value="old" data-i18n-authored>/, 'the off account is not offered as usable');
     assert.match(codexRow(html), /data-agent-connect="codex" data-agent-new>\s*Add another\s*</);
     assert.doesNotMatch(codexRow(html), /disabled data-agent-connect/);
     // Program missing and installable: no Install & connect carries it, and the program line
@@ -237,10 +223,10 @@ test('a switched-off account is listed disabled, never reused, and Add another s
     const mixed = roster([savedRow('codex', 'live'), savedRow('codex', 'old', { enabled: false, verification: 'passed' })]);
     const dropped = codexRow(familyListHtml(mixed, { chosen: { codex: 'old' } }));
     assert.match(dropped, /<option value="" disabled selected>Account…<\/option>/);
-    assert.match(dropped, /<option value="old" disabled>/);
+    assert.match(dropped, /<option value="old" disabled data-i18n-authored>/);
     assert.match(dropped, /disabled data-agent-connect="codex">/, 'an off pick leaves the press waiting');
     const stands = codexRow(familyListHtml(mixed, { chosen: { codex: 'live' } }));
-    assert.match(stands, /<option value="live" selected>/);
+    assert.match(stands, /<option value="live" selected data-i18n-authored>/);
     assert.doesNotMatch(stands, /disabled data-agent-connect/);
     // W5: a sole survivor is never the silent substitute for a pick this roster dropped. The owner chose
     // `away`; only `home` remains — the press guesses no profile, and Add another stays the named way in.
@@ -269,48 +255,11 @@ test('an account Google refuses where it runs is listed unavailable, never the p
     const mixed = roster([refusedRow('abroad'), savedRow('agy', 'home')]);
     const dropped = agyFamilyRow(familyListHtml(mixed, { chosen: { agy: 'abroad' } }));
     assert.match(dropped, /<option value="" disabled selected>Account…<\/option>/);
-    assert.match(dropped, /<option value="home">home<\/option>/);
+    assert.match(dropped, /<option value="home" data-i18n-authored>home<\/option>/);
     assert.match(dropped, /disabled data-agent-connect="agy">/, 'a refused pick leaves the press waiting');
-    assert.match(agyFamilyRow(familyListHtml(mixed, { chosen: { agy: 'home' } })), /<option value="home" selected>/);
+    assert.match(agyFamilyRow(familyListHtml(mixed, { chosen: { agy: 'home' } })), /<option value="home" selected data-i18n-authored>/);
     // A refusal is no connected family: nothing is auto-connected from it.
     assert.deepEqual(connectedHarnesses(roster([refusedRow('abroad')])), []);
-});
-
-// ---------------------------------------------------------------------------
-// The rotation artwork.
-// ---------------------------------------------------------------------------
-
-test('the rotation diagram is inert artwork: no script, no animation, aria-hidden', () => {
-    const svg = rotationDiagramSvg();
-
-    assert.match(svg, /aria-hidden="true"/);
-    assert.match(svg, /focusable="false"/);
-    assert.match(svg, /role="presentation"/);
-    assert.doesNotMatch(svg, /<script|<foreignObject|<animate|<set\b/i);
-    // No event handlers and no external references of any kind.
-    assert.doesNotMatch(svg, /\son[a-z]+=/i);
-    assert.doesNotMatch(svg, /https?:\/\//);
-    // Colour and size come from CSS classes so the figure inherits the theme;
-    // the only url() is the local arrow marker.
-    assert.doesNotMatch(svg, /\sfill="(?!none)/);
-    assert.doesNotMatch(svg, /\sstroke="/);
-    assert.doesNotMatch(svg, /font-size=/);
-
-    // The three things it must draw for the loop to read at a glance.
-    assert.match(svg, /API key or local model/);
-    assert.match(svg, /runs the main agent/);
-    assert.match(svg, /Agent plans/);
-    assert.match(svg, /one window spent/);
-    assert.match(svg, /the next takes over/);
-});
-
-test('the ladder text survives on its own — the artwork carries no unique fact', () => {
-    const html = ladderHtml();
-    for (const rung of VALUE_LADDER) assert.ok(html.includes(rung.title), rung.title);
-    // Everything the figure says is also in the prose beside it, which is what
-    // the short-viewport rule keeps when it drops the figure.
-    assert.match(html, /rotate/i);
-    assert.match(html, /window is spent/i);
 });
 
 // ---------------------------------------------------------------------------
@@ -381,7 +330,7 @@ test('the access row never offers what Continue refuses, and calls the API secti
 });
 
 test('the limits warning stands under the rows in every state, before any connection', () => {
-    const html = agentsStepHtml({ compact: true, showRoster: false });
+    const html = agentsStepHtml();
     const [rows, warning, login] = ['id="agents-family-list"', 'Subscription limits still apply.', 'id="agents-login-host"'].map((part) => html.indexOf(part));
     assert.ok(rows >= 0 && rows < warning && warning < login, 'rows, then the warning, then any sign-in');
     assert.match(html, /does not enable paid credits or change your provider's spending limits\./);
@@ -662,6 +611,13 @@ test('an untyped failure is not dressed up as a skippable preset problem', () =>
     assert.equal(notice.canSkip, false);
     assert.equal(notice.saved, false);
     assert.equal(notice.text, 'HTTP 500');
+});
+
+test('setup sends the access level and a limit only when this page changed them, for an earlier Start too', () => {
+    const opened = { OUROBOROS_RUNTIME_MODE: 'advanced', TOTAL_BUDGET: 200, OUROBOROS_PER_TASK_COST_USD: 50, OUROBOROS_SKILLS_REPO_PATH: '' };
+    assert.deepEqual(ownChanges({ ...opened }, opened, []), {});
+    assert.deepEqual(ownChanges({ ...opened, TOTAL_BUDGET: '' }, opened, []), { TOTAL_BUDGET: '' }, 'a limit cleared here asks for the default');
+    assert.deepEqual(ownChanges({ ...opened }, opened, [{ OUROBOROS_RUNTIME_MODE: 'pro' }]), { OUROBOROS_RUNTIME_MODE: 'advanced' });
 });
 
 test('a 503 settings_save_timeout is read as UNKNOWN, never as "nothing was saved"', () => {
@@ -1450,8 +1406,8 @@ test('a missing program is a family row\'s own press only where no second accoun
     const two = row(present(named(['work', 'home'])), 'agy');
     assert.match(two, /data-agent-connect="agy">\s*Connect\s*/, 'the press stays for an explicit choice');
     assert.match(two, /<select[^>]*data-agent-account/);
-    assert.match(two, /<option value="work">/);
-    assert.match(two, /<option value="home">/);
+    assert.match(two, /<option value="work" data-i18n-authored>/);
+    assert.match(two, /<option value="home" data-i18n-authored>/);
     assert.doesNotMatch(two, /data-agent-profile=/);
     // Connected already: Add another, and the line installs the program alone.
     lines.length = 0;
@@ -2028,8 +1984,8 @@ test('a rebuilt multiple-account row keeps the pick and never falls back to the 
     assert.match(fresh, /disabled data-agent-connect="codex">\s*Connect\s*</);
     // The remembered answer is the row's own choice: it stands selected, and the press is open.
     const kept = codexRow(familyListHtml(two, { chosen: { codex: 'studio-b' } }));
-    assert.match(kept, /<option value="studio-b" selected>\s*studio-b<\/option>/);
-    assert.match(kept, /<option value="studio-a">/);
+    assert.match(kept, /<option value="studio-b" selected data-i18n-authored>\s*studio-b<\/option>/);
+    assert.match(kept, /<option value="studio-a" data-i18n-authored>/);
     assert.doesNotMatch(kept, /Choose an account…|disabled data-agent-connect/);
     // An account the roster no longer holds is never substituted by whichever one is now first.
     const swapped = codexRow(familyListHtml(roster([savedRow('codex', 'studio-a'), savedRow('codex', 'studio-c')]),
@@ -2064,7 +2020,7 @@ test('the repaint after an unrelated row keeps the pick the owner made in the st
         // The owner answers the row (studio-b); then an unrelated row repaints the same list.
         standing = [{ value: 'studio-b', closest: () => ({ getAttribute: () => 'codex' }), addEventListener: () => {} }];
         step.paint();
-        assert.match(codexRow(list.innerHTML), /<option value="studio-b" selected>/, 'the repaint keeps the pick');
+        assert.match(codexRow(list.innerHTML), /<option value="studio-b" selected data-i18n-authored>/, 'the repaint keeps the pick');
         assert.doesNotMatch(codexRow(list.innerHTML), /Account…|disabled data-agent-connect/);
     } finally {
         step.detach();
@@ -2112,7 +2068,7 @@ test('two consecutive picks survive a rebuild that cannot read the standing row,
         select.value = 'studio-b';
         change.at(-1)();
         step.paint();
-        assert.match(codexRow(list.innerHTML), /<option value="studio-b" selected>/);
+        assert.match(codexRow(list.innerHTML), /<option value="studio-b" selected data-i18n-authored>/);
         // Then the owner picks studio-a, and the wizard re-renders the step's DOM for an unrelated
         // change: the standing row is gone, so the rebuild cannot read it — only the remembered answer.
         select.value = 'studio-a';
@@ -2120,11 +2076,11 @@ test('two consecutive picks survive a rebuild that cannot read the standing row,
         standing = [];
         step.paint();
         const rebuilt = codexRow(list.innerHTML);
-        assert.match(rebuilt, /<option value="studio-a" selected>/, 'the rebuilt row names the exact latest answer');
-        assert.doesNotMatch(rebuilt, /<option value="studio-b" selected>/);
+        assert.match(rebuilt, /<option value="studio-a" selected data-i18n-authored>/, 'the rebuilt row names the exact latest answer');
+        assert.doesNotMatch(rebuilt, /<option value="studio-b" selected data-i18n-authored>/);
         // The fresh <select> the browser built from that markup selects that account; its press
         // signs exactly it in — not the name an earlier paint happened to save.
-        select.value = /<option value="([^"]+)" selected>/.exec(rebuilt)[1];
+        select.value = /<option value="([^"]+)" selected data-i18n-authored>/.exec(rebuilt)[1];
         clicks.at(-1)();
         await flush();
         assert.equal(posts.at(-1)?.profile_id, 'studio-a', 'the press dispatches the exact latest selection');
@@ -2132,4 +2088,19 @@ test('two consecutive picks survive a rebuild that cannot read the standing row,
         step.detach();
         store.dispose();
     }
+});
+
+test('an account and a server\'s refusal are never asked of the translator in setup; the page\'s sentences beside them are', async () => {
+    const snapshot = roster([savedRow('codex', 'quill@private.test'), savedRow('codex', 'Settings')]);
+    const failed = await readCompletionAttempt('a1', async () => ({ ok: false, status: 409, json: async () => ({ error: 'quill holds the lock' }) }));
+    assert.equal(failed.text, 'Could not check the save status: quill holds the lock. Try again in a moment.');
+    const lines = () => [accessRowState({ connected: ['codex'], read: 'partial', readErrors: 'quill: HTTP 503', previewError: 'quill is away' }).note,
+        accessRowState({ connected: ['codex'], read: 'partial' }).note,
+        completionFailureNotice({ message: 'quill refused', detail: 'at /Users/quill', saved: true, stage: 'agents' }).text];
+    const { page, asked } = overlaid(() => familyListHtml(snapshot) + lines().map((line) => `<p>${line}</p>`).join(''));
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    assert.deepEqual(page.querySelector('[data-agent-account]').children.map((option) => option.textContent), ['Account…', 'quill@private.test', 'Settings'], 'an account may be called Settings');
+    for (const key of ['Account…', 'The model list is incomplete. {errors} Your choices are kept.', 'The model list is incomplete. Your choices are kept.',
+        'Automatic assignments could not be prepared: {error} Retry, or Continue to choose models yourself.',
+        'Your settings WERE written — the step that failed afterwards was {stage}. Restart Ouroboros to pick them up rather than filling this in again.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });

@@ -35,7 +35,7 @@ def test_client_stream_posts_json_without_cursor_in_url(monkeypatch):
     def urlopen(request, timeout):
         calls.append((request, timeout))
         return io.BytesIO(("data: " + json.dumps(frame) + "\n\n").encode())
-    monkeypatch.setattr(cli.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(cli, "open_url", urlopen)
     body = {"v": 2, "wait": 30, "cursor": cursor(0)}
     assert list(cli.OuroborosHTTPClient("http://test").stream_sse("/events", body=body)) == [frame]
     request, timeout = calls[0]
@@ -147,7 +147,7 @@ def transport(monkeypatch, *responses):
         bodies.append(json.loads(request.data))
         return answers.pop(0)
 
-    monkeypatch.setattr(cli.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(cli, "open_url", urlopen)
     return bodies
 
 

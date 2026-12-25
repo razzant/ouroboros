@@ -388,6 +388,9 @@ class ReviewRequest:
     call_type: str = ""
     max_tokens: int | None = None
     temperature: float | None = None
+    # Each of its sends takes a client of its own, closed after it, with no live catalogue or tariff read beside it
+    # (``LLMClient.chat``); it chooses no way to the provider. Stored requests carry it, and it is part of a review's
+    # identity without a retry key (``review_custody._attempt_key``).
     no_proxy: bool = False
     # RETRIEVING deliveries own a compact task and repository root: the session
     # route AND native API-route rows (`session_root`, `slot_session_tasks`).
@@ -527,12 +530,21 @@ class ReviewActorRecord:
 
 
 
+def unvoted_words(usage: Any) -> str:
+    """What a reviewer whose two answers were read without one verdict said (``paired_output``): its final answer, then
+    its earlier report, each in its words or as the gap that kept it unread; "" for any other seat."""
+    paired = (usage if isinstance(usage, dict) else {}).get("paired_output") or {}
+    final, earlier = (str(row.get("text") or (f"(not read: {row['gap']})" if row.get("gap") else ""))
+                      for row in (paired.get(key) or {} for key in ("final", "earlier")))
+    return "\n\n".join(said for said in (final, f"Its earlier report:\n\n{earlier}" if earlier else "") if said)
+
+
 def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
     """A short reason a failed seat's durable row keeps before its raw evidence can be pruned.
 
-    Codes come from producers or structural status, never error-text matching; the cause is the
-    producer's own words (redacted and bounded), never an invented sentence. Existing typed facts
-    win; a seat that answered, or whose answer may still arrive, gains nothing.
+    Codes come from producers or structural status, never error-text matching; the cause is the producer's
+    own words (redacted and bounded), or the fact that its answer came back empty, never an invented
+    sentence. Existing typed facts win; a seat that answered, or whose answer may still arrive, gains nothing.
     """
     code, cause = str(row.get("failure_code") or ""), str(row.get("reported_cause") or "")
     status, state = str(row.get("status") or ""), str(row.get("operation_state") or "")
@@ -542,7 +554,7 @@ def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
         "error": ("review_error", "Reviewer execution failed without an error message."),
         "not_dispatched": ("review_not_dispatched", "Reviewer was not dispatched."),
         "empty": ("review_empty_response", "Reviewer returned no answer."),
-        "parse_failure": ("review_parse_failure", "Reviewer response did not satisfy the output contract."),
+        "parse_failure": ("review_parse_failure", ""),  # its own words, or what of them could not be counted
         "partial": ("review_partial_response", "Reviewer response did not cover the required items."),
     }
     if status in defaults:
@@ -550,9 +562,15 @@ def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
 
         fallback_code, explanation = defaults[status]
         code = code or fallback_code
-        words = str(row.get("error") or row.get("reason") or row.get("raw_text") or "").strip()
+        answers = row.get("answers") or (row.get("outcome") or {}).get("answers") or {}  # a late seat's stand in its outcome
+        uncounted = next((a for a in answers.values() if isinstance(a, dict) and a.get("error")), {})
+        said = row.get("raw_text") or unvoted_words(row.get("usage"))  # beside it ``reason`` only says no verdict was read
+        words = str(row.get("error") or uncounted.get("error") or (
+            said or "It returned an empty answer." if status == "parse_failure" else row.get("reason") or said)).strip()
+        if kept := uncounted.get("discarded"):
+            words = f"{words}: {kept[0].get('reason') or ''}"
         if not cause and words:
-            if status in {"parse_failure", "partial"}:
+            if status == "partial":
                 words = f"{explanation} {words}"
             cause = " ".join(run_failure_cause({"safeMessage": words}).split())
     return {"failure_code": code, "reported_cause": cause}
@@ -603,5 +621,6 @@ def review_failure_summary(row: Mapping[str, Any]) -> str:
     if isinstance(details, dict) and details:
         parts.append(json.dumps(details, ensure_ascii=False, sort_keys=True))
     elif not row.get("reported_cause"):
-        parts.append(str(row.get("error") or row.get("raw_text") or "No cause was recorded."))
+        parts.append(str(row.get("error") or row.get("raw_text") or unvoted_words(row.get("usage")) or (
+            "It returned an empty answer." if row.get("status") == "parse_failure" else "No cause was recorded.")))
     return str(redact_projection(" · ".join(parts)).value)

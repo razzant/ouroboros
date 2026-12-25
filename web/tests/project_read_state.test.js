@@ -362,7 +362,7 @@ function mainRoom(t) {
 }
 
 for (const how of ['a hidden window is shown and focused', 'Settings gives Main back']) {
-    test(`a shared notice Main kept while away is read from its return read, not its frame, when ${how}`, async (t) => {
+    test(`a shared notice Main kept while away is read from the read of its revision, not its frame, when ${how}`, async (t) => {
         const m = mainRoom(t);
         const posts = sharedReads(t, m);
         await m.instance.refreshHistory({ revision: 1 });
@@ -374,12 +374,13 @@ for (const how of ['a hidden window is shown and focused', 'Settings gives Main 
         nextFrame(); nextFrame(); nextFrame();
         const notice = m.messages.querySelector('[data-room-revisions]');
         assert.deepEqual([notice?.dataset.rowAddress, notice?.dataset.historyId], [SHARED, undefined], 'its kept frame is drawn');
-        assert.deepEqual([posts, m.reads.length], [[], reads + 1], 'painted and focused, a live frame alone earns nothing');
+        assert.deepEqual([posts, m.reads.length], [[], reads], 'painted and focused, a live frame alone earns nothing and the return asks nothing');
+        void m.instance.refreshHistory({ revision: 2 });  // app.js: the state names the revision the notice was saved with
         release();
         await until(() => posts.length > 0);
-        assert.equal(notice.dataset.historyId, 'chat:2', 'the return read adopted the row');
+        assert.equal(notice.dataset.historyId, 'chat:2', 'that read adopted the row');
         await quiet();
-        assert.deepEqual([posts, m.reads.length], [[SHARED], reads + 1], 'read once, from the return read');
+        assert.deepEqual([posts, m.reads.length], [[SHARED], reads + 1], 'read once, from it');
     });
 }
 
@@ -667,6 +668,13 @@ test('a named newest message is read where it is on screen, and only there', () 
     assert.equal(at(-40, true), false, 'above the fold at the bottom of the conversation');
     assert.equal(at(100, true), true);
     assert.equal(at(100, false), true, 'on screen with taller rows below it: nowhere else can it be read');
+});
+
+test('a message that stands as a line on screen is not read; a long answer folded to its first words is', () => {
+    const box = { isConnected: true, getClientRects: () => [{}], getBoundingClientRect: () => ({ top: 100, bottom: 130 }), closest: () => null };
+    const at = (folded) => isAtNewestMessage({ history_id: 'chat:9', out_of_order: true }, { delivered: () => true, atBottom: () => true,
+        viewport: { ...box, getBoundingClientRect: () => ({ top: 0, bottom: 300 }) }, nodes: () => [{ ...box, matches: (selector) => selector === folded }] });
+    assert.deepEqual([at('.chat-earlier.is-folded'), at('.project-answer.is-folded'), at('')], [false, true, true]);
 });
 
 // The landing moves the feed by the named message's distance in the feed's own pixels: a room scaled while it moves

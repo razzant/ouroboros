@@ -16,8 +16,9 @@ import pytest
 import ouroboros.loop_tool_execution as execution
 from ouroboros.late_tool_results import late_hint
 from ouroboros.observability import read_call_payload
-from ouroboros.tool_call_log import HOST_SETTLED_STATUSES, logical_calls, worker_phrase, worker_position
+from ouroboros.tool_call_log import HOST_SETTLED_STATUSES, dispatch_times, logical_calls, worker_phrase, worker_position
 from ouroboros.tools.tool_result import ToolResult
+from ouroboros.utils import utc_now_iso
 from tests._tool_call_log_shared import _Registry, _call, _rows
 
 
@@ -46,6 +47,63 @@ def test_start_is_durable_before_the_handler_and_the_settlement_shares_its_ident
     # The live start frame IS the durable payload (same ts), so a backfill dedupes it.
     live_start = next(frame for frame in registry.frames if frame.get("type") == "tool_call_started")
     assert (live_start["ts"], live_start["invocation_id"]) == (start["ts"], start["invocation_id"])
+
+
+def test_a_short_result_is_masked_in_its_row_like_a_long_one(tmp_path):
+    """The mind receives what the tool answered; the row people read carries no key, however short the answer."""
+    answered = "https://a:b@x.io"
+    registry = _Registry(tmp_path, lambda *_a: ToolResult(status="ok", code="OK", text=answered))
+    result, logs = _call(registry, tmp_path)
+    assert result["result"] == answered
+    assert _rows(logs / "tools.jsonl")[-1]["result_preview"] == "https://***REDACTED***:***REDACTED***@x.io"
+
+
+@pytest.mark.parametrize("ends", ["answers", "fails", "raises"])
+def test_a_failed_calls_rows_hide_a_key_saved_in_settings(tmp_path, monkeypatch, ends):
+    """A skill's error quotes the address it asked, key and all, and no rule knows this key by its form. An ordinary
+    answer keeps its words: one of them can be a setting too."""
+    from ouroboros import redaction
+
+    monkeypatch.setattr(redaction, "configured_secret_values", lambda: ("0a1b2c3d4e5f6071",))
+    said = "403 for https://weather.example/now?appid=0a1b2c3d4e5f6071"
+
+    def handler(_name, _args):
+        if ends == "raises":
+            raise ConnectionError(said)
+        status, code = ("ok", "OK") if ends == "answers" else ("error", "EXTENSION_ERROR")
+        return ToolResult(status=status, code=code, text=said)
+
+    registry = _Registry(tmp_path, handler)
+    result, logs = _call(registry, tmp_path)
+    assert said in result["result"]  # the mind receives what the tool said
+    rows = [_rows(logs / "tools.jsonl")[-1]["result_preview"]]
+    rows += [frame["result_preview"] for frame in registry.frames if frame.get("type") == "tool_call_finished"]
+    if ends == "raises":
+        rows += [row["error"] for row in _rows(logs / "events.jsonl") if row["type"] == "tool_error"]
+        assert len(rows) >= 2
+    shown = said if ends == "answers" else said.replace("0a1b2c3d4e5f6071", "***")
+    assert all(shown in row for row in rows), rows
+
+
+def test_a_works_calls_of_one_skill_are_known_by_their_dispatch_records(tmp_path):
+    """On the canonical drive, for a forked work too, whatever the logs hold. A broken record or a stray file is no call."""
+    from ouroboros.extension_surface_names import extension_name_prefix, extension_surface_name
+
+    registry = _Registry(tmp_path, lambda *_a: ToolResult(status="ok", code="OK", text="queued"))
+    registry._ctx.budget_drive_root = str(tmp_path / "canonical")
+    for name in (extension_surface_name("bridge", "send"), extension_surface_name("bridge-2", "send"), "read_file"):
+        _call(registry, tmp_path, name=name)
+
+    for name, body in (("tool_dispatch_1.json", b"{torn"), ("tool_dispatch_2.json", b"[]"), ("tool_dispatch_3.tmp", b"")):
+        (tmp_path / "canonical/observability/calls/task-1" / name).write_bytes(body)
+
+    def times(task_id, skill):
+        return list(dispatch_times(tmp_path / "canonical", task_id, extension_name_prefix(skill)))
+
+    [when] = times("task-1", "bridge")
+    assert when[:10] <= utc_now_iso()[:10] and "T" in when
+    assert times("task-1", "brid") == times("_task-1", "bridge") == times("never-ran", "bridge") == [], (
+        "another skill; another work that shares the folder's name; no folder")
 
 
 @pytest.mark.parametrize("lost_body", [False, True])
@@ -362,7 +420,6 @@ def test_a_control_that_ends_the_call_settles_as_interrupted_with_its_reason(tmp
 
 
 @pytest.mark.parametrize("raised, word", [
-    ("PhysicalDispatchInterrupted", "accounting_wait_expired"),          # _usage_wait: the turn's window passed
     ("_PhysicalSendNotStarted", "owner_pause_authority_unreadable"),      # usage_accounting: an unreadable Pause fence
     ("_PhysicalSendNotStarted", "model_sleep_authority_unreadable"),      # owner_pause._validate_launch, wrapped
     ("_PhysicalSendNotStarted", "owner_launch_authority_unavailable"),    # a launch lock lost for a physical reason
@@ -580,7 +637,7 @@ def test_the_recent_tools_header_counts_calls_not_rows(tmp_path):
     (tmp_path / "logs").mkdir()
     (tmp_path / "logs" / "tools.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     [tools] = [s for s in Memory(drive_root=tmp_path).recent_activity_sections("t") if s.startswith("## Recent tools")]
-    assert "newest 20 of 30 matching calls in the window (10 rendered, 20 scanned for review markers)" in tools.splitlines()[0]
+    assert "newest 20 of 30 matching calls in the window (10 rendered; of the 10 before them only: a commit call that did not end well, a refused review, a commit kept with failed tests)" in tools.splitlines()[0]
     assert tools.count("✓ read_file path=") == 10
 
 

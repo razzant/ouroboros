@@ -357,19 +357,19 @@ test('a letter of a work that ended no longer promises an answer; a settled one 
     const card = room.nodes[0];
     assert.equal(card.dataset.letterTask, 't-a');
     assert.match(strip(card.host.innerHTML), /^Tarel is working on it /);
-    const saved = { document: globalThis.document, CSS: globalThis.CSS };
-    globalThis.CSS = { escape: (value) => String(value) };
-    globalThis.document = { querySelector: (selector) => (selector.includes('"t-a"') ? { dataset: { finished: '1' } } : null) };
-    try {
-        room.feed.querySelectorAll = (selector) => (selector.startsWith('.peer-letter-card') ? room.nodes : []);
-        endLetters(room.feed, 't-b');
-        assert.match(strip(card.host.innerHTML), /^Tarel is working on it /, 'another work\'s end changes nothing');
-        endLetters(room.feed, 't-a');
-        assert.equal(strip(card.host.innerHTML), 'This work ended last read: Tarel is working on it No answer will come here.');
-        assert.match(card.attrs['aria-label'], /^Letter from Ouroboros to Tarel: This work ended, last read: Tarel is working on it$/);
-    } finally {
-        globalThis.document = saved.document;
-        globalThis.CSS = saved.CSS;
+    room.feed.querySelectorAll = (selector) => (selector.startsWith('.peer-letter-card') ? room.nodes : []);
+    endLetters(room.feed, 't-b');
+    assert.match(strip(card.host.innerHTML), /^Tarel is working on it /, 'another work\'s end changes nothing');
+    endLetters(room.feed, 't-a');
+    assert.equal(strip(card.host.innerHTML), 'This work ended last read: Tarel is working on it No answer will come here.');
+    assert.match(card.attrs['aria-label'], /^Letter from Ouroboros to Tarel: This work ended, last read: Tarel is working on it$/);
+    // A fact that comes after the end says so too: the room's own record tells it, also of a work whose card left Main.
+    const works = new Map([['t-a', { root: { dataset: { finished: '1' } } }], ['t-b', { root: { dataset: { finished: '0' } } }]]);
+    const fact = (task_id, minute, state) => letterRow({ task_id, ts: today(14, minute),
+        peer_letter_card: { ...base, letter_id: `L-${task_id}`, ...state } }, room.feed, room.add, works);
+    for (const [task, words] of [['t-a', /^This work ended last read: Queued at Tarel /], ['t-b', /^Queued at Tarel /]]) {
+        fact(task, 4, { state: 'accepted_running', phase: 'queued' });
+        assert.match(strip(room.nodes.at(-1).host.innerHTML), words);
     }
 });
 

@@ -51,7 +51,7 @@ import pathlib
 import re
 import stat
 import uuid
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 # The witness reader and its fixed evidence vocabulary live in the stdlib leaf, so a direct entry
 # can read them before its first path-freezing import (#1239); this module owns the writes.
@@ -100,7 +100,7 @@ _STATE_KEPT = (
     "panic_stop.flag", "panic_sweep_pending.json",
     "install.json", "installation_scope.json",
     "process_ledger.jsonl", "owned_processes.json", "owned_processes.pending", "task_scopes",
-    "workspace_executor_processes", "extension_companions.json", "server_process.json",
+    "workspace_executor_processes", "server_process.json",
     "cx", "python-userbase", "body_adoption",
 )
 # The open journals the logs clear retains: Windows keeps these regular files held open by the
@@ -1129,7 +1129,7 @@ def first_state(drive_root: Any, initialization_id: str) -> Dict[str, Any]:
     return {"initialization_id": initialization_id, **own_time_seed.born(on),
             **dict.fromkeys(BORN_SETTLED_NOTICE_KEYS, utc_now_iso()),
             **({"bg_consciousness_enabled": True} if on else {}),
-            **({FIRST_MEETING_KEY: owed(pressed_at)} if pressed_at else {})}
+            **({FIRST_MEETING_KEY: owed(pressed_at, setup_page(drive_root))} if pressed_at else {})}
 
 
 def _setup_document(drive_root: Any) -> Dict[str, Any]:
@@ -1170,6 +1170,19 @@ def setup_pressed_start_at(drive_root: Any) -> str:
     except Exception:
         log.warning("the setup's completion could not be read; the first state owes no first meeting", exc_info=True)
         return ""
+
+
+def setup_page(drive_root: Any) -> Optional[Dict[str, Any]]:
+    """What the page Start was pressed on said of itself (the completion fact ``ONBOARDING_SURFACE_KEY``); None for none
+    or one that cannot be read, which the meeting goes without."""
+    from ouroboros.client_surface import normalize_client_surface
+    from ouroboros.settings_setup_contract import ONBOARDING_SURFACE_KEY
+
+    try:
+        return normalize_client_surface(json.loads(str(_setup_document(drive_root).get(ONBOARDING_SURFACE_KEY) or "null")))
+    except Exception:
+        log.warning("the page of setup's Start could not be read; the first meeting goes without it", exc_info=True)
+        return None
 
 
 def authority_reason(drive_root: Any, initialization_id: str) -> str:

@@ -128,9 +128,9 @@ def test_architecture_subject_map_row_resolves_its_owner_section():
     from ouroboros.reference_books import load_reference_book, read_book_section
 
     arch = _read("docs/ARCHITECTURE.md")
-    rows = [line for line in arch.splitlines() if line.strip().startswith("review_subject.py ")]
+    rows = [line for line in arch.splitlines() if line.startswith("ouroboros/tools/review_subject.py — ")]
     assert len(rows) == 1, rows
-    assert "§6 Subject operation" in rows[0]
+    assert '§6.4 "Subject operation"' in rows[0]
     section = read_book_section(load_reference_book(REPO, "architecture"), "Subject operation")
     assert section.sources[0].path == "docs/architecture/06-4-self-change-and-review.md"  # chapter 6's split
 
@@ -450,9 +450,13 @@ SETTINGS_TABLE_ENV_ONLY_ROWS = frozenset({
     "OUROBOROS_CHROMIUM_SANDBOX",
     "OUROBOROS_OBSERVABILITY_RETENTION_DAYS", "OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC",
     "OUROBOROS_REVIEW_MAX_TOKENS", "OUROBOROS_PREFLIGHT_TIMEOUT_SEC", "OUROBOROS_PREFLIGHT_SERIAL",
-    "OUROBOROS_PREFLIGHT_TEST_WORKERS", "OUROBOROS_BUNDLE_DIR", "OUROBOROS_GIT",
+    "OUROBOROS_PREFLIGHT_TEST_WORKERS", "OUROBOROS_PREFLIGHT_KEEP", "OUROBOROS_PRE_PUSH_TESTS",
+    "OUROBOROS_BUNDLE_DIR", "OUROBOROS_GIT",
     "OUROBOROS_EXTERNAL_HOST_UPDATE", "OUROBOROS_EXTERNAL_HOST_RESULT", "OUROBOROS_HELPER_INPUT_RESERVE_BYTES",
     "OUROBOROS_MCP_PUBLIC_BASE",
+    "GIGACHAT_ACCESS_TOKEN", "OUROBOROS_CLI_START_TIMEOUT", "OUROBOROS_EVOLUTION_AUTO_RESTART",
+    "OUROBOROS_EVOLUTION_CYCLE_CLEANUP", "OUROBOROS_LOCAL_CACHE_MAX_MIB", "OUROBOROS_SKILL_LIFECYCLE_STALE_SEC",
+    "OUROBOROS_SKILL_REVIEW_JOB_STALE_SEC", "OUROBOROS_SKILL_REVIEW_TOOL_TIMEOUT_SEC",
 })
 SETTINGS_TABLE_RETIRED_ROWS = frozenset({
     "OUROBOROS_ACCEPTANCE_MAX_IMPROVEMENT_PASSES",
@@ -516,7 +520,7 @@ def test_every_architecture_chapter_opens_in_the_first_person_without_volatile_n
 
 
 def test_the_reference_atlas_lists_every_standalone_spec_and_resolves():
-    from ouroboros.reference_books import load_reference_book
+    from ouroboros.reference_books import _atlas_rows, load_reference_book
 
     entry = load_reference_book(REPO, "architecture").entrypoint
     assert [h.title for h in entry.headings][1:] == ["Chapters", "Reference Atlas"]
@@ -529,6 +533,9 @@ def test_the_reference_atlas_lists_every_standalone_spec_and_resolves():
     assert specs <= linked, specs - linked
     for path in re.findall(r"`([\w./-]+\.(?:toml|md))`", atlas):
         assert (REPO / path).is_file(), path
+    # The Body Map puts the path in place of a whole link: what a manual holds is lost if it stands inside the link.
+    bare = [text for text, _paths in _atlas_rows(entry) for part in text.split("; ") if "`docs/" in part and " — " not in part]
+    assert not bare, bare
 
 
 def test_closed_roads_state_the_road_and_its_reason_without_ciphers():

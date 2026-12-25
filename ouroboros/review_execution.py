@@ -20,12 +20,12 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from ouroboros.delegate_engine_claims import ordinary_sender, start_claim_policy
 from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+from ouroboros.delegate_resume import unsent_proof
 from ouroboros.owner_pause import OwnerPauseRefused, run_operation
 
 from ouroboros.config import runtime_setting
 from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait, monotonic_now, operation_wait_scope
 
-import asyncio
 import json
 import logging
 import time
@@ -68,7 +68,7 @@ from ouroboros.review_session_custody import (
     retire_orphaned_review_registration as _retire_orphaned_review_registration,
 )
 from ouroboros.review_session_preparation import (
-    effective_route_carries_schema, first_start_slot, prepare_review_session_request, prepare_review_transfer,
+    effective_route_carries_schema, first_start_slot, outwait_peers, prepare_review_session_request, prepare_review_transfer,
     render_review_session_prompt, review_poll_window, review_rejoin_prompt, review_route_capabilities,
     require_review_start_current, sent_review_output_schema, staged_start_options,
 )
@@ -156,86 +156,15 @@ class ReviewSessionWaitingOnUser(RuntimeError):
     deliberate non-goal (owner: no host-wait for a review lane; see docs/ARCHITECTURE.md).
     """
 
-def slot_delivery(slot: Any) -> str:
-    """The delivery a slot runs on — `api_chat` (packet), `native_tool_rounds`
-    (an api row bound to a configured subagent) or `agent_session` — the same
-    names the executors stamp on actor usage."""
-    if getattr(slot, "route", None) is ReviewRouteKind.AGENT_SESSION:
-        return "agent_session"
-    return "native_tool_rounds" if getattr(slot, "retrieves", False) else "api_chat"
-
-
-# Policy keys a retrieving executor consumes itself (`review_native_episode`,
-# `AgentSessionReviewExecutor`); the rendered Policy JSON omits them so the api
-# pack states the review contract once, in its governance segment.
-ROUTE_OWNED_POLICY_KEYS = frozenset({"output_contract", "native_data_root"})
-
-
 def review_output_contract(request: ReviewRequest) -> str:
-    """The surface's output contract — the required keys and the DEGRADED
-    escape hatch — as ONE text every delivery honours: the api pack renders it
-    into its byte-stable governance segment, and a surface hands the same text
-    to its retrieving rows as ``policy["output_contract"]``. The output SHAPE is
-    the separate form fact ``review_output_shape`` the canonicalizer consumes."""
+    """One fixed text of the review identity: ``review_dispatch.review_reconciliation_identity`` digests it into the
+    ``review_contract`` of every wave whose caller names none, so a changed byte would make the saved bindings of paid
+    seats unreadable. No reviewer is sent it: a surface hands its own contract in the packet or its policy."""
     return (
         "Return JSON with keys: verdict (PASS|FAIL|DEGRADED), findings "
         "([{severity, item, evidence, recommendation}]), and summary. "
         "If you cannot judge because evidence is missing, return DEGRADED and explain."
     )
-
-
-def _render_prompt_parts(request: ReviewRequest, slot: ReviewSlot) -> tuple[str, str, str]:
-    """Return (stable_governance, task_stable, dynamic_evidence) for one slot.
-
-    Cache segmentation (v6.74.0, B1): the byte-stable governance instruction and
-    the task-stable contract (goal/scope/checklist/policy — stable across the
-    review rounds of ONE task) are the two cache-marked segments; the
-    mutable tail (subject, evidence, refs) is never marked, and the slot label
-    lives at its TAIL so concurrent same-model slots share a warm prefix."""
-    evidence = json.dumps(request.evidence, ensure_ascii=False, indent=2, default=str)
-    refs = json.dumps(request.evidence_refs, ensure_ascii=False, indent=2, default=str)
-    policy = json.dumps(
-        {k: v for k, v in request.policy.items() if k not in ROUTE_OWNED_POLICY_KEYS},
-        ensure_ascii=False, indent=2, default=str,
-    )
-    stable = (
-        "You are an independent Ouroboros reviewer slot.\n"
-        f"Surface: {request.surface}\n"
-        f"Role hint: {slot.role_hint or 'general reviewer'}\n\n"
-        "The review subject and evidence packet arrive in the user message.\n\n"
-        + review_output_contract(request)
-        + "\n\n"  # trailing separator: block-flattening providers glue segments
-    )
-    task_stable = (
-        "Review goal:\n"
-        f"{request.goal}\n\n"
-        "Declared scope:\n"
-        f"{request.scope or '(not specified)'}\n\n"
-        "Checklist / acceptance criteria:\n"
-        f"{request.checklist or '(none supplied)'}\n\n"
-        "Policy:\n"
-        f"{policy}"
-        "\n\n"  # trailing separator inside the cache-marked segment (r1 #3)
-    )
-    dynamic = (
-        "Subject:\n"
-        f"{request.subject}\n\n"
-        "Evidence refs:\n"
-        f"{refs}\n\n"
-        "Evidence packet:\n"
-        f"{evidence}\n\n"
-        # Slot identity stays at the TAIL of the mutable part so duplicate
-        # same-model reviewer slots share one warm prefix for the whole prompt.
-        f"Slot: {slot.slot_id}"
-    )
-    return stable, task_stable, dynamic
-
-
-def _render_prompt(request: ReviewRequest, slot: ReviewSlot) -> str:
-    """Flat compatibility view; segments carry their own trailing separators,
-    so this equals what a block-flattening provider actually receives."""
-    stable, task_stable, dynamic = _render_prompt_parts(request, slot)
-    return stable + task_stable + dynamic
 
 
 # Provider hard limit on declared cache breakpoints; asserted on every final payload (B1).
@@ -259,31 +188,15 @@ def assert_cache_breakpoint_cap(messages: List[Dict[str, Any]]) -> None:
 
 
 def _request_messages(request: ReviewRequest, slot: ReviewSlot) -> List[Dict[str, Any]]:
+    """The packet its surface prepared: this slot's own messages, else the wave's. Every surface prepares one; a request
+    built without it carries its goal alone."""
     slot_messages = (request.slot_messages or {}).get(str(slot.slot_id or ""))
-    source_messages = slot_messages if slot_messages is not None else request.messages
-    if source_messages:
-        messages = [
-            dict(message) if isinstance(message, dict) else {"role": "user", "content": str(message)}
-            for message in source_messages
-        ]
-        assert_cache_breakpoint_cap(messages)  # the cap covers EVERY final payload
-        return messages
-    # Default shape is cache-friendly (v6.74.0, B1): two cache-marked system
-    # segments — the byte-stable governance instruction and the task-stable
-    # contract (goal/scope/checklist/policy, unchanged across a task's
-    # review rounds) — followed by the unmarked mutable evidence tail as
-    # the user message. The large evidence body changes every round by design
-    # and is honestly not cached.
-    from ouroboros.tools.review_helpers import cached_prompt_blocks
-
-    stable, task_stable, dynamic = _render_prompt_parts(request, slot)
-    system_blocks = cached_prompt_blocks(stable)
-    system_blocks.extend(cached_prompt_blocks(task_stable))
+    prepared = slot_messages if slot_messages is not None else request.messages
     messages = [
-        {"role": "system", "content": system_blocks},
-        {"role": "user", "content": dynamic},
+        dict(message) if isinstance(message, dict) else {"role": "user", "content": str(message)}
+        for message in prepared or [request.goal]
     ]
-    assert_cache_breakpoint_cap(messages)
+    assert_cache_breakpoint_cap(messages)  # the cap covers EVERY final payload
     return messages
 
 
@@ -437,11 +350,10 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
         return send_with_frames(self, self._send)
 
     def _send(self) -> ReviewAttemptResult:
-        chat_kwargs = self._kwargs()
         chat = getattr(self.llm, "chat", None)
-        async_chat = getattr(self.llm, "chat_async", None)
-        if not callable(chat) and not callable(async_chat):
+        if not callable(chat):  # refused before anything is prepared or stamped as paid
             raise ReviewRouteUnavailable("api_chat client exposes no callable transport", code="api_chat_unavailable")
+        chat_kwargs = self._kwargs()
         deadline_at = str(getattr(self.assignment.request, "deadline_at", "") or "")
         if owner_deadline_exhausted(deadline_at=deadline_at, reserve_sec=get_finalization_grace_sec()):
             raise _deadline_exhausted_error()
@@ -449,10 +361,7 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
 
         with bind_api_review_paid_stamp(self.assignment.dispatch_stamp), seated_review(self.assignment.slot):
             try:
-                if callable(chat):
-                    msg, usage = chat(**chat_kwargs)
-                else:
-                    msg, usage = asyncio.run(async_chat(**chat_kwargs))
+                msg, usage = chat(**chat_kwargs)
             except BaseException as exc:
                 # A provider-ambiguous exception is positive evidence that the
                 # physical boundary was crossed even when a test adapter or old
@@ -569,7 +478,6 @@ def review_session_output_schema(surface: str, shape: str = "") -> Optional[Dict
 from ouroboros.review_verdict_extraction import (  # noqa: F401 — re-exported seam surface
     _EXTRACT_MAX_CHARS,
     _extract_verdict_via_light_model,
-    _strictly_parseable,
     canonicalize_session_verdict, successful_ask_answer, verdict_disclosure,
 )
 
@@ -616,7 +524,7 @@ class SessionInvocation:
     retry_state: Optional[Dict[str, Any]] = None
     reconcile_only: bool = False
     use_thread: bool = False
-    thread_id: str = ""
+    thread_id: Optional[str] = None  # None: the checking copy's marker chooses; "" or an id: the caller's exact choice
     dispatch_stamp: Any = None
     operation_id: str = ""
     pending_invocation_checkpoint: Optional[Callable[[str], None]] = None
@@ -801,7 +709,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             if shape.investigation:  # a thread advances its own clone; a run gets a copy per operation
                 checking = session_checking(gateway, facts=checking, custody_drive=custody_drive, task_id=task_id, root=root,
                     operation_id=str(invocation.operation_id or ""), source=invocation.checking_source, shape=shape, route_id=route.route_id,
-                    thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=thread_id, delivery_facts=delivery_facts)
+                    thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=invocation.thread_id, delivery_facts=delivery_facts)
             invocation_id = custody.new_invocation_id()
             schema_asked = bool(output_schema) and effective_route_carries_schema(gateway, route.route_id)
             key = custody.idempotency_key(
@@ -965,7 +873,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             "conformance": str(summary.get("outputConformance") or "").strip().lower(), "schema_asked": schema_asked,
             "sent_output_schema": sent_review_output_schema(run_request),
             "custody_durable": custody_durable, "idempotent_recovery": recovering,
-            "late_success_accepted": late_success, "settlement": settlement,
+            "late_success_accepted": late_success, "settlement": settlement, "custody_drive": custody_drive,
             "review_source_delivery": delivery_facts, "review_continuations": continuations,
             "route_id": str(entry.route_id), "run_dir": str(summary.get("runDir") or ""),
             "effective_route_ids": [observed["harness_id"]] if observed.get("harness_id") else [],
@@ -984,15 +892,15 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
         if fate in {"refused", "unsent"} or (gateway is not None and not run_id and (project_id or invocation_id)):
             owned = project_id if not existing_project and getattr(exc, "code", "") != "registration_replaced" else ""
             staged_stop = isinstance(exc, ReviewRouteUnavailable) and getattr(exc, "unsent", False) is True
-            remote_unrun = remote_unrun or staged_stop
-            prove_unsent = staged_stop or (not start_attempted and (fresh_credit or _fresh_stop(exc, recovering)))
+            proof, remote_unrun = unsent_proof(exc) if remote_unrun else {}, remote_unrun or staged_stop
+            prove_unsent = bool(proof or staged_stop or not start_attempted and (fresh_credit or _fresh_stop(exc, recovering)))
             closed = settle_unbound_review_start(  # a sent refusal says so; its token and copy follow its own fate
                 custody, custody_drive, state, invocation_id, definite=remote_unrun or not (recovering or start_attempted),
                 remote_unrun=remote_unrun, verify_closure=prove_unsent, claim_fate=fate,
                 retire=lambda **k: _retire_orphaned_review_registration(custody, gateway, custody_drive, owned, **k),
                 reason=str(getattr(exc, "code", type(exc).__name__)), resolution=registration_resolution, surface=surface,
                 slot_id=slot_id, task_id=task_id, root_task_id=root_task_id, parent_task_id=parent_task_id,
-                **({"start_sent": True} if remote_unrun and getattr(exc, "unsent", None) is not True else {}))
+                **({"start_sent": True} if remote_unrun and getattr(exc, "unsent", None) is not True else proof))
             remote_unrun = closed and (remote_unrun or fate in {"refused", "unsent"})
             if prove_unsent and not fate:
                 exc = fresh_unsent_close_error(exc, closed=closed)
@@ -1165,8 +1073,10 @@ def _poll_session_terminal(gateway: Any, custody: Any, custody_drive: Any, entry
             seen = token  # acknowledged only once the rows it stands for were fetched
     return detail
 def session_identity_deltas(slot: Any, facts: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Disclose final-attempt identity versus the frozen request, also during pure collection."""
-    deltas = []
+    """Disclose final-attempt identity versus the frozen request, and words sent into the run, also during pure collection."""
+    from ouroboros.delegate_message_store import author_wrote_to
+
+    deltas = author_wrote_to(facts["custody_drive"], facts["run_id"]) if facts.get("custody_drive") else []
     effective_routes = facts.get("effective_route_ids") or []
     pinned = {"kind": "capability_delta", "requested": f"route {facts['route_id']} (pinned pool)"}
     if not effective_routes:
@@ -1282,7 +1192,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
             # collected transcript; it never launches a second session.
             return self._verdict_result(force_extraction=True)
         if self._settled_failure is not None:
-            # Pre-start transients retain a pending invocation and do not land here.
+            # A pre-start transient of unknown outcome retains its pending invocation and does not land here.
             raise self._settled_failure
         try:
             self._run_session()
@@ -1384,7 +1294,8 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
             if not self._retry_state and not request.reconcile_only:
                 exc.delegated_start_unrequested = True
             raise
-        facts = run_delegated_review_session(prompt=prompt, root=root, custody_drive=drive, invocation=invocation)
+        with outwait_peers(self._retry_state):
+            facts = run_delegated_review_session(prompt=prompt, root=root, custody_drive=drive, invocation=invocation)
         self._run_id = facts["run_id"]
         conformance = facts["conformance"]
         self._sent_output_schema = facts.get("sent_output_schema")

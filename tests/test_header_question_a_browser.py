@@ -61,7 +61,7 @@ def _seed(page):
         route.fulfill(json={'messages': rows, 'progress': [], 'has_more': False, 'page_cursor': 'recent',
                             'profile_scope': setup_browser.PREVIEW_SCOPE})
     page.route('**/api/chat/history*', history)
-    page.route('**/api/tasks/task-sound', lambda r: r.fulfill(json={
+    page.route('**/api/tasks/task-sound*', lambda r: r.fulfill(json={
         'task_id': 'task-sound', 'project_id': PROJECT['id'], 'owner_quiz': {BLOCK['quiz_id']: BLOCK},
         'question_rooms': {BLOCK['quiz_id']: {'state': 'known', 'chat_id': 42, 'project_id': PROJECT['id']}}}))
     page.route('**/api/files/list*', lambda r: r.fulfill(json={
@@ -863,7 +863,7 @@ def _seed_answered(page):
         'main_attention': [], 'main_attention_complete': True}))
     page.route('**/api/chat/history*', lambda r: r.fulfill(json={'messages': [row(ANSWERED), row(WORDS)], 'progress': [], 'has_more': False,
                                                                'page_cursor': 'recent', 'profile_scope': setup_browser.PREVIEW_SCOPE}))
-    page.route('**/api/tasks/task-sqlite', lambda r: r.fulfill(json={
+    page.route('**/api/tasks/task-sqlite*', lambda r: r.fulfill(json={
         'task_id': 'task-sqlite', 'owner_quiz': {ANSWERED['quiz_id']: ANSWERED, WORDS['quiz_id']: WORDS}}))
 
 

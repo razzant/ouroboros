@@ -29,6 +29,9 @@ _ADDED_OWNERS = {
     "retired_setting_keys_parts": settings_defaults,
     "VALID_SUBAGENTS_MODES": settings_scales,
     "normalize_subagents_mode": settings_scales,
+    "VALID_TASK_REVIEW_MODES": settings_scales,
+    "normalize_task_review_mode": settings_scales,
+    "mode_word": settings_scales,
     "OWNER_COVERAGE_KEY": safety_config,
     "OWN_LIFE_COVERAGE_KEY": safety_config,
     "SAFETY_RECHECK_MODEL_KEY": safety_config,
@@ -101,6 +104,9 @@ _ADDED_OWNERS = {
     "SUBAGENT_CAP_LEGACY": settings_scales,
     "SUBAGENT_CAP_FORMAT_KEY": settings_scales,
     "OWNER_NUMBERS": settings_scales,
+    "WAKE_MAX_KEY": settings_scales,
+    "WAKE_MAX_LEGACY": settings_scales,
+    "WAKE_MAX_FORMAT_KEY": settings_scales,
     # The owner's optional limit on requests per model, and the one read seam that takes a shipped value saved
     # before either number became optional as not chosen (owner cap 09.11, model limit 13.11).
     "MODEL_CAP_LOCAL": settings_scales,
@@ -201,9 +207,9 @@ _ADDED_OWNERS = {
     "normalize_model_role_options": model_slots,
     "model_role_option": model_slots,
     "model_role_option_with_owner": model_slots,
-    # A role's pin and window are its configured route's engine's own (the Remote switch places routes elsewhere).
+    # Subscription pins and windows belong to the role's configured source on its engine.
     "_authored_role_option": model_slots,
-    "_configured_engine": model_slots,
+    "_configured_option_route": model_slots,
     # The reviewer's own slot role, and the catalog id Main's reviewer carries.
     "reviewer_model_role": model_slots,
     "_CATALOG_MAIN_REVIEW_ROLE": model_slots,
@@ -239,6 +245,7 @@ _ADDED_OWNERS = {
     # Consciousness settings scaffolding: the alarm's SSOT default interval, the closed
     # autonomy enum and the readers for the three consciousness keys.
     "WAKE_DEFAULT_SEC": runtime_limits,
+    "WAKE_RETRY_MAX_SEC": runtime_limits,
     "CONSCIOUSNESS_AUTONOMY_LEVELS": runtime_limits,
     "get_consciousness_autonomy": runtime_limits,
     "get_consciousness_daily_usd": runtime_limits,

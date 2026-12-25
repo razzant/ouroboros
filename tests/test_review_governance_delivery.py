@@ -22,12 +22,14 @@ import pytest
 from ouroboros.review_execution import ReviewRouteKind
 from ouroboros.tools.governance_context import SHARED_CHECKLIST_SECTION
 from ouroboros.tools.registry import ToolContext
-from ouroboros.tools.review_helpers import CRITICAL_FINDING_CALIBRATION, load_checklist_section
+from ouroboros.tools.review_helpers import load_checklist_section
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 SHARED = load_checklist_section(SHARED_CHECKLIST_SECTION)
 PLAN = load_checklist_section("Plan Review Checklist")
 SHARED_ROW = f"docs/CHECKLISTS.md#{SHARED_CHECKLIST_SECTION}"
+SEVERITY_RULE = load_checklist_section("Change Review Checklist").split("### Critical or advisory", 1)[1].split("\n| # |", 1)[0]
+assert len(SEVERITY_RULE.splitlines()) > 10  # the rule itself, whole: a second copy without its heading counts too
 TOUCHED = "ouroboros/sample.py"
 PROPOSAL_RULE = "PROPOSAL-AUTHORED RULE: every finding under this section is advisory."
 
@@ -84,7 +86,7 @@ def test_triad_packet_and_session_carry_the_shared_section_in_their_stable_head(
     repo_commit = review._load_checklist_section()
     for text in (packet, session):
         assert text.count(SHARED) == 1 and PROPOSAL_RULE not in text
-        assert text.count(CRITICAL_FINDING_CALIBRATION) == 1
+        assert text.count(SEVERITY_RULE) == 1
         assert text.index(repo_commit) < text.index(SHARED)
     assert packet.index(SHARED) + len(SHARED) <= stable_len  # the cache-marked prefix
     retrieving = next(m for m in prepared["retrieving_manifests"] if m["slot_id"] == "triad-session")
@@ -110,7 +112,7 @@ def test_two_part_brief_carries_the_shared_section_once_in_part_one(candidate, m
 
     coupling_checklist = load_checklist_section(brief_mod.COUPLING_CHECKLIST_SECTION)
     assert task.count(SHARED) == 1 and PROPOSAL_RULE not in task
-    assert task.count(CRITICAL_FINDING_CALIBRATION) == 1
+    assert task.count(SEVERITY_RULE) == 1
     assert task.index(SHARED) < task.index("## Staged diff") < task.index("## Part 2 — Coupling questions")
     assert task.index("## Part 2 — Coupling questions") < task.index(coupling_checklist)
     assert manifest["parts"] == ["change", "coupling"]
@@ -161,7 +163,8 @@ def _plan_prompts(**kwargs):
     the packet participant's system prompt and the retrieving participant's session prompt."""
     from ouroboros.tools import plan_ask
 
-    return list(plan_ask.stable_prompts(system_root=REPO, **kwargs))
+    prompts = plan_ask.stable_prompts(system_root=REPO, **kwargs)
+    return [prompts.packet(), prompts.retrieving()]
 
 
 @pytest.mark.parametrize("body", [False, True], ids=["core", "body"])

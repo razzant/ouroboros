@@ -150,7 +150,7 @@ def test_worker_dirty_check_leaves_a_live_writers_old_lock(tmp_path):
         result, _issues = checks.check_uncommitted_changes(_worker_env(repo))
         assert writer.lock.stat().st_ino == inode
         assert writer.finish() == 0, writer.stderr
-    assert result["status"] != "error", result
+    assert result["status"] != checks.UNCHECKED, result
     assert {"seed.txt", "first.txt"} <= set(_git(repo, "ls-files").split())
 
 
@@ -734,8 +734,9 @@ def test_a_failed_bootstrap_is_told_once_in_the_owner_chat_and_a_deliberate_defe
 
     sent.clear()
     lock.unlink()
+    paused = []
     monkeypatch.setattr(evolution_lifecycle, "disable_evolution_projection", lambda: None)
-    monkeypatch.setattr(evolution_lifecycle, "pause_evolution_campaign", lambda *_a: None)
+    monkeypatch.setattr(evolution_lifecycle, "pause_evolution_campaign", lambda *a: paused.append(a))
     head = _git(managed_boot.repo, "rev-parse", "HEAD")
     update_merge.write_update_tx({"phase": "assisted_resolution", "task_id": "resolver",
                                   "pre_update_sha": head, "pre_update_branch": "ouroboros"})
@@ -750,6 +751,7 @@ def test_a_failed_bootstrap_is_told_once_in_the_owner_chat_and_a_deliberate_defe
     (managed_boot.repo / "owner-draft.txt").write_text("unsaved\n", encoding="utf-8")
     ok, message = managed_boot.server._bootstrap_supervisor_repo({}, git_ops)
     assert ok is False and message.startswith("Failed checkout ouroboros: Reset blocked (")
+    assert paused[-1] == ("startup_refused", message)
     assert [text for _chat, text, _kw in sent] == ["Startup kept the current files to protect local changes."]
     assert sent[0][2]["progress_meta"]["notice"]["details"] == message.splitlines()[0], "the blocked reset, in its details"
     assert (managed_boot.repo / "owner-draft.txt").exists()

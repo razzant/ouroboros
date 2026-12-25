@@ -62,18 +62,16 @@ def test_first_toolless_response_after_handover_gets_one_recovery_round(tmp_path
         "recovery_prompted": False,
     }
     messages = []
-    progress = []
 
     injected = _maybe_inject_finalization_nudges(
         registry, tmp_path, "handover-1", trace, "the worktree is clean", messages,
-        progress.append,
     )
 
     assert injected is True
     assert registry._ctx._authoring_handover["recovery_prompted"] is True
     assert registry._ctx._accumulated_usage == {}
     assert any("model handover" in str(row.get("content") or "") for row in messages)
-    assert any("handover recovery" in str(item).lower() for item in progress)
+    assert any("handover recovery" in str(item).lower() for item in trace["reasoning_notes"])
 
 
 def test_toolless_final_after_the_reminder_that_is_neither_work_nor_selection_is_degraded(tmp_path):
@@ -90,7 +88,6 @@ def test_toolless_final_after_the_reminder_that_is_neither_work_nor_selection_is
 
     injected = _maybe_inject_finalization_nudges(
         registry, tmp_path, "handover-2", trace, "the worktree is still clean", [],
-        lambda _text: None,
     )
 
     assert injected is False
@@ -156,7 +153,7 @@ def test_an_older_wait_source_credits_the_successors_recorded_work(tmp_path, bet
     assert (row["status"], row.get("work_observed"), row.get("reply_observed")) == ending
     assert trace["route_handovers"] == [row] and getattr(registry._ctx, "_authoring_handover", None) is None
     assert registry._ctx._completion_observation["model"] == "b"
-    assert not _maybe_inject_finalization_nudges(registry, tmp_path, "waited", trace, "Report", [], lambda _text: None)
+    assert not _maybe_inject_finalization_nudges(registry, tmp_path, "waited", trace, "Report", [])
     assert derive_loop_outcome("Report", usage, trace)["outcome_axes"]["execution"]["status"] == "ok"
 
 
@@ -179,13 +176,11 @@ def test_text_after_the_unbound_reminder_leaves_the_row_incomplete_and_names_no_
     [row] = usage["authoring_handovers"]
     assert trace["route_handovers"][-1] is row and getattr(ctx, "_authoring_handover", None) is None
     messages = []
-    assert _maybe_inject_finalization_nudges(registry, tmp_path, "legacy", trace, "Draft", messages,
-                                             lambda _text: None, restored=True)
+    assert _maybe_inject_finalization_nudges(registry, tmp_path, "legacy", trace, "Draft", messages, restored=True)
     assert "does not confirm its author" in messages[-1]["content"]
     assert (row["status"], row["recovery_prompted"]) == ("pending", True) and "execution_status" not in usage
 
-    assert not _maybe_inject_finalization_nudges(registry, tmp_path, "legacy", trace, "Still a draft", [],
-                                                 lambda _text: None)
+    assert not _maybe_inject_finalization_nudges(registry, tmp_path, "legacy", trace, "Still a draft", [])
     assert (row["status"], row.get("incomplete_observed")) == ("incomplete", True)
     assert trace["authoring_handover_incomplete"] is row and getattr(ctx, "_authoring_handover", None) is None
     assert not {"reply_observed", "work_observed", "selection"} & set(row)  # the mark claims no successor act
@@ -195,7 +190,7 @@ def test_text_after_the_unbound_reminder_leaves_the_row_incomplete_and_names_no_
     observe_authoring_response(ctx, "b")
     assert ctx._authoring_handover is row and (row["status"], row["reply_observed"]) == ("incomplete", True)
     ctx._completion_selected = {"action": "finish", "answer": "Report", "observation": {"model": "b"}}
-    assert not _maybe_inject_finalization_nudges(registry, tmp_path, "legacy", trace, "Report", [], lambda _text: None)
+    assert not _maybe_inject_finalization_nudges(registry, tmp_path, "legacy", trace, "Report", [])
     accept_handover_selection(ctx, trace)
     assert (row["status"], row["selection"], row["incomplete_observed"]) == ("selected", "answer", True)
     assert "authoring_handover_incomplete" not in trace and "execution_status" not in usage and "reason_code" not in usage
@@ -216,7 +211,7 @@ def test_handover_counts_successful_tool_work(tmp_path, status, needs_reminder):
 
     observe_handover_work(registry._ctx, trace, trace["tool_calls"][-1:])
     injected = _maybe_inject_finalization_nudges(
-        registry, tmp_path, "handover-3", trace, "done", [], lambda _text: None,
+        registry, tmp_path, "handover-3", trace, "done", [],
     )
 
     assert injected is needs_reminder
@@ -227,7 +222,7 @@ def test_handover_counts_successful_tool_work(tmp_path, status, needs_reminder):
 def test_ordinary_toolless_final_without_handover_is_unchanged(tmp_path):
     registry, trace = _ctx(tmp_path)
     injected = _maybe_inject_finalization_nudges(
-        registry, tmp_path, "handover-4", trace, "ordinary answer", [], lambda _text: None,
+        registry, tmp_path, "handover-4", trace, "ordinary answer", [],
     )
     assert injected is False
     assert registry._ctx._accumulated_usage == {}
@@ -504,7 +499,7 @@ def test_later_tools_heal_only_handover_warning_and_keep_history(tmp_path):
     row = registry._ctx._authoring_handover
     for _ in range(2):
         _maybe_inject_finalization_nudges(registry, tmp_path, "healing", trace,
-                                         "status", [], lambda _: None)
+                                         "status", [])
     usage = registry._ctx._accumulated_usage
     assert derive_loop_outcome("status", usage, trace)["reason_code"] == "authoring_handover_incomplete"
     assert row["incomplete_observed"] and row["recovery_prompted"]
@@ -529,7 +524,7 @@ def test_selection_withdraws_an_incomplete_mark_and_keeps_its_history(tmp_path, 
     _record_authoring_handover(registry._ctx, from_model="a", to_model="b",
                               reason="fallback", tool_calls_at_handover=1)
     for _ in range(2):  # the reminder, then a tool-less final that is neither work nor a selection
-        _maybe_inject_finalization_nudges(registry, tmp_path, "report", trace, "status", [], lambda _: None)
+        _maybe_inject_finalization_nudges(registry, tmp_path, "report", trace, "status", [])
     state = json.loads(json.dumps(continuation_state(registry._ctx, [], trace, usage, 2, [], set())))
     registry, trace = _ctx(tmp_path)
     registry._ctx.task_id = state["task_id"]
@@ -538,7 +533,7 @@ def test_selection_withdraws_an_incomplete_mark_and_keeps_its_history(tmp_path, 
     row = trace["route_handovers"][-1]
     assert row["status"] == "incomplete"
     registry._ctx._completion_selected = {"action": "finish", "answer": "Report", "observation": {"model": "b"}}
-    assert not _maybe_inject_finalization_nudges(registry, tmp_path, "report", trace, "Report", [], lambda _: None)
+    assert not _maybe_inject_finalization_nudges(registry, tmp_path, "report", trace, "Report", [])
     assert row["status"] == "incomplete"  # passing the reminder alone has settled nothing
     accept_handover_selection(registry._ctx, trace)
     assert "authoring_handover_incomplete" not in trace and usage["authoring_handovers"] == [row]
@@ -564,11 +559,11 @@ def test_a_later_handover_ends_only_its_own_row_beside_an_earlier_incomplete_one
                               reason="fallback", tool_calls_at_handover=1)
     earlier = registry._ctx._authoring_handover
     for _ in range(2):  # B's reminder, then a tool-less final that is neither work nor a selection
-        _maybe_inject_finalization_nudges(registry, tmp_path, "two-rows", trace, "status", [], lambda _: None)
+        _maybe_inject_finalization_nudges(registry, tmp_path, "two-rows", trace, "status", [])
     assert trace["authoring_handover_incomplete"] is earlier and registry._ctx._authoring_handover is earlier
     _record_authoring_handover(registry._ctx, from_model="b", to_model="c",
                               reason="fallback", tool_calls_at_handover=1)
-    assert _maybe_inject_finalization_nudges(registry, tmp_path, "two-rows", trace, "C status", [], lambda _: None)
+    assert _maybe_inject_finalization_nudges(registry, tmp_path, "two-rows", trace, "C status", [])
     usage = registry._ctx._accumulated_usage
     state = json.loads(json.dumps(continuation_state(registry._ctx, [], trace, usage, 3, [], set())))
     registry, trace = _ctx(tmp_path)
@@ -600,6 +595,6 @@ def test_repeated_status_does_not_skip_existing_skill_nudge(tmp_path, monkeypatc
     monkeypatch.setattr(loop, "_skill_finalization_message", lambda *_: "skill still needs work")
     messages = []
     assert _maybe_inject_finalization_nudges(registry, tmp_path, "skill", trace,
-                                           "status", messages, lambda _: None)
+                                           "status", messages)
     assert "skill still needs work" in messages[-1]["content"]
     assert trace["authoring_handover_incomplete"]["status"] == "incomplete"

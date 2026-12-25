@@ -1,12 +1,12 @@
 {
  "schema_version": 1,
  "release": {
-  "version": "6.7.0",
-  "build_sha": "2d782c92c866ea97c81f02e1620c2c214a7a689b",
+  "version": "6.10.0",
+  "build_sha": "df63fb4ed0cc400bb1b82af2881e2d21830d7cce",
   "protocol_major": 3,
-  "archive_url": "https://github.com/razzant/claudexor/releases/download/v6.7.0/claudexor-runtime-6.7.0.tar.gz",
-  "sha256": "7fff74cfa68567130789f789a8fbba9c0a800fb1a06de6df354609660ad30e30",
-  "size_bytes": 32161147,
+  "archive_url": "https://github.com/razzant/claudexor/releases/download/v6.10.0/claudexor-runtime-6.10.0.tar.gz",
+  "sha256": "c60094d55ab60b8afcc7d839e3b3ffc2a3be45679a7debc3ce529b1634a566d9",
+  "size_bytes": 32546379,
   "node_version": "24.24.0",
   "node_artifacts": {
    "darwin-arm64": {

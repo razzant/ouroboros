@@ -1,21 +1,29 @@
 /** Extensions › MCP servers (docs/DESIGN.md "Settings"; a page of the registry Extensions opens, extensions.js). The
  *  list (`tools`, its old Settings address kept): the tool client's switch, one head per tool
  *  server with its state, its Sign in when the status asks and its switch, Add, and the fold. A server's page
- *  (`tools/<id>`, `tools/new`): its form with Test, its own Save and Remove. A head's switch and a form's Save each
- *  write one entry of MCP_SERVERS from a fresh read (settings_controls.js writeEntry); a list that changed meanwhile
- *  is refused and shown again. A saved credential stays masked and kept until the owner edits it. The status is read
- *  when a page is shown; only Test, Refresh and Sign in start anything. */
+ *  (`tools/<id>`; Add's form is `tools/+new`, mcp_recovery.js): its form with Test, its own Save and Remove, and the
+ *  way back to working its status allows. A head's switch and a form's Save each write one entry of MCP_SERVERS from
+ *  a fresh read (settings_controls.js writeEntry); a list that changed meanwhile is refused and shown again. A saved
+ *  credential stays masked and kept until the owner edits it. The status is read when a page is shown; only Test,
+ *  Refresh and Sign in start anything. */
 import { fetchJson, jsonPost } from './api_client.js';
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { absoluteTime, escapeHtmlAttr as escapeHtml, safeExternalUrl } from './utils.js';
 import { formatRelativeAge, openExternalViaHostBridge, revealNewRow } from './ui_helpers.js';
 import { resetSecretReveals } from './settings_secrets.js';
 import {
-    renderHeaderFields, bindHeaderFields, credentialPayload, headerKeepsSavedValues, keptHeaderNames,
-    headerDraftRows, headerImportFacts, headerRevision, headerSubmission, resetHeaderRows, settleHeaderRows, serverIdentity,
-    validateHeaderFields, canonicalServerId, HEADER_PLACEHOLDER,
+    renderHeaderFields, bindHeaderFields, collectServer, credentialPayload, headerKeepsSavedValues, keepsHidden, keptHeaderNames,
+    looksMasked, headerDraftRows, headerImportFacts, headerRevision, headerSubmission, replacesMaskedValue, resetHeaderRows,
+    serverForTest, settleHeaderRows, serverIdentity, validateHeaderFields, canonicalServerId, HEADER_PLACEHOLDER, TRANSPORTS,
+    flagScalar, refusedFieldsMessage, settingFlagOn, unsupportedFields,
 } from './mcp_header_fields.js';
 import { endpointChange, openMcpImportDialog } from './mcp_import_dialog.js';
+import { clientIdDraft, followList, holdsLine, hushLine, paintCardReceipts, paintReceipt, pressFor, readLine, receiptOf, retainSignIns,
+    editDoubts, editObservation, observeTestList, receiptBasis, takeLine, testPress,
+    listShown, editorShown, routeOwns, editorOwns } from './mcp_receipts.js';
+import { MCP_ADD_ENTRY, MCP_ADD_PATH, VIA, configuredServerCount, fixHint, listChanged, LIST_CHANGED, LIST_CHANGED_FACT, listingSummary,
+    refreshOutcome, signInResultHtml, signInSaid, signInSlotHtml, signInView, signInWords, statusWords,
+    stepStale, STEP_STALE, STEP_STALE_FACT, testStale, toolCountLabel, twinsHtml, UNSAVED_SIGN_IN } from './mcp_recovery.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { EXTERNAL_LINK_MARK, controlIcon, doorNameHtml } from './page_icons.js';
 import { CODECS, CONFIRMS, bindSettingRows, commitSetting, outcomeLine, setButtonBusy, settingsRow, writeEntry } from './settings_controls.js';
@@ -24,37 +32,39 @@ import { rowsOf } from './settings_rows.js';
 import { setResult } from './ui_primitives.js';
 
 const KEY = 'MCP_SERVERS';
-const TRANSPORTS = [{ value: 'streamable_http', label: 'Streamable HTTP' }, { value: 'sse', label: 'SSE (Server-Sent Events)' },
-    { value: 'stdio', label: 'Local process (stdio)' }];
-// task_session is an owner-selected stdio call lifetime; browser_policy stays an Import-set policy; a skill-bound
-// row's skill sets both (shown read-only). Off stdio they are unsupported fields that Save refuses until removed.
-const LIFETIME_FLAGS = ['task_session', 'browser_policy'];
-// A remote server's sign-in (`status.sign_in`, ouroboros/mcp_oauth.py): why it is needed, in words.
-const SIGN_IN_REASONS = { not_signed_in: 'not signed in yet', expired: 'the sign-in expired', signed_out: 'signed out',
-    refresh_rejected: 'the provider no longer accepts the sign-in', token_rejected: 'the provider no longer accepts the sign-in' };
-// `skill`: written by a skill's Connect tools and kept as saved; such a stdio row runs that skill's declared server,
-// whose command, arguments and folder the host derives each time it starts (no fields of their own here), so its
-// transport is locked; on any other transport the loader refuses the row, and Save does too.
-const SERVER_FIELDS = new Set(['id', 'slug', 'name', 'label', 'enabled', 'transport', 'url', 'command', 'args', 'auth_header',
-    'auth_token', 'headers', 'allowed_tools', 'cwd', 'env', 'env_from_settings', 'schemas_at_start', 'skill', ...LIFETIME_FLAGS]);
 
 let mcpServers = [];        // the saved servers in the document's order; each object is also the draft of its form
-let draftServer = null;     // the server of tools/new, until its first Save
+let draftServer = null;     // the server of Add's form, until its first Save
 let loaded = false;
 let reloadSerial = 0;
 let savedGeneration = 0;
 let [mcpStatusByServer, mcpStatusEnvelope] = [{}, undefined];
+// The revision of the saved list this page shows (its last read), which a step on a saved server names: the host refuses the
+// step (409 MCP_SETTINGS_CHANGED) when that list changed since. A read without one names none.
+let listToken = '';
+const shownList = () => (listToken ? { if_unchanged: { [KEY]: listToken } } : {});
+// A status names the list it was read with (`server_list_token`; an older host names none), and a reused ID can name another
+// server: a status of another list than the page's pairs with no server here (after one more read, refreshStatus) until they agree.
+let statusList;
+const unpaired = () => typeof statusList === 'string' && Boolean(listToken) && statusList !== listToken;
 const STATUS_UNAVAILABLE = 'MCP status unavailable';
-let listView = null;        // the list on screen: { el, ctx, heads }
-let editorView = null;      // the form on screen: { host, path, entry, server, ctx }
+// A read that did not answer is read afresh on its Retry (a new request, never the one still waiting).
+const retryHtml = (hidden = false) => `<button type="button" class="btn btn-default btn-sm" data-mcp-status-retry${hidden ? ' hidden' : ''}>Retry</button>`;
+// A page reached from a room returns there on Back; this is its way to every server.
+const TO_LIST_HTML = '<div class="ui-action-row"><button type="button" class="btn btn-default" data-mcp-to-list>Show all MCP servers</button></div>';
+let settingsUnread = false; // even a warm read can fail; keep the form, retire its sign-in controls
+const UNREAD = 'The MCP server settings could not be read.';
+const readIssue = () => settingsUnread ? UNREAD : mcpStatusEnvelope === null || unpaired() ? STATUS_UNAVAILABLE : '';
+let listView = null;        // the list on screen: { el, ctx, heads, visit }
+let editorView = null;      // the form on screen: { host, path, entry, server, ctx, visit }
 // The stored identity used by writeEntry and kept secrets, the saved address and switch, and the entry as read.
 const savedMcpSecrets = new WeakMap();
-// A result follows the server object: a pending Refresh or Test lands on its own form or nowhere, and an edit retires
-// a Test result that no longer describes the draft.
+// The form's own words (Save, Discard, a refused field, a conflict) follow the form; a Test's belong to the visit (SAID).
 const cardMessages = new WeakMap();
 const [draftGenerations, pendingActions] = [new WeakMap(), new WeakMap()];
-const signInLinks = new WeakMap(); // the provider page of the sign-in this window began, per server
-const signInBusy = new WeakSet(); // a sign-in step in flight: a second press waits for it
+// The sign-in this window runs for a saved connection (targetOf): `busy`, a step on its way (a second press waits for it), and
+// `url`, the provider's page of the one it began. It outlives the visit; a newer Begin, its end or its connection's leaves none.
+const signIns = new Map();
 const dirty = new WeakSet();      // typed into and not saved: a read keeps such a form
 const saving = new WeakMap();     // one Save (writing/reading) or Discard (discarding) per form, across mounts
 // Saved canonical id → a typed draft the read did not confirm: one whose Save landed but whose entry was not read back as
@@ -66,25 +76,15 @@ const DISCARD_FAILED = 'The current settings could not be read. Press Discard ch
 const READBACK_CONFLICT = 'Earlier changes saved. The current server settings could not be confirmed. Your latest edits are unsaved. Discard changes to load the current settings.';
 const CHANGED_CONFLICT = 'Not saved: the server list changed elsewhere. Your edits are kept here, unsaved; discard them to start again from the current list.';
 const UNCONFIRMED_CONFLICT = 'Not confirmed: this Save may have been stored. Your edits are kept here; discard them to load what the server holds now.';
+const DRAFT_CHANGED = 'Not tested: the server list changed. If you used a switch, wait for it to finish and press Test again. If the conflict persists, re-enter the hidden values or discard your edits to load the saved settings.';
 const conflictWords = (server) => staleDrafts.get(server)
     || (savedMcpSecrets.get(server)?.submitted ? READBACK_CONFLICT : CHANGED_CONFLICT);
+const HELD_STATE = 'Unsaved changes · not on the saved list';  // a held form's state, on its head or its page
 const moreOpen = new WeakSet();   // the form's More fold, as the owner left it
 const wanted = new WeakMap();     // a switch in flight -> the value pressed, shown until the answer comes
 const GONE = new Error('changed elsewhere');
 const CANCELLED = new Error('save cancelled');
 const NAMES = new Map();          // page id -> name, for the page's title
-
-// The loader includes rejected configurations in its status, with tool_count: 0 just like an empty live catalog.
-const rejectedConfig = (server) => server?.code === 'MCP_CONFIG_ERROR' || server?.code === 'MCP_ID_AMBIGUOUS';
-export const mcpServerOn = (server) => server?.enabled === true && Object.hasOwn(server, 'tool_count') && !rejectedConfig(server);
-export const configuredServerCount = (servers) => servers.reduce((n, server) => n + (server?.configured_count ?? 1), 0);
-export const mcpNeedsSignIn = (server) => mcpServerOn(server) && Boolean(server.sign_in)
-    && (server.sign_in.state !== 'signed_in' || server.sign_in.reason === 'insufficient_scope');
-
-function looksMasked(value) {
-    const text = String(value ?? '').trim();
-    return text === '***' || (Boolean(text) && text.endsWith('...'));
-}
 
 const emptyServer = () => ({ id: '', name: '', enabled: false, transport: 'streamable_http', url: '', command: '', args: [],
     auth_header: 'Authorization', auth_token: '', allowed_tools: [] });
@@ -98,24 +98,56 @@ const asRead = ({ auth_configured: _meta, enabled: _enabled, ...entry }) => JSON
     isServer(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
 const savedEntry = (entry, token) => ({ identity: serverIdentity(entry), url: String(entry.url || ''), enabled: settingFlagOn(entry.enabled), read: asRead(entry), token });
 const heldEditor = server => staleDrafts.has(server) || heldDrafts.get(pageId(server)) === server;
+// The saved entries that claim one page's ID: more than one, and none runs (MCP_ID_AMBIGUOUS); its page then tells them apart.
+const twinsOf = (id) => mcpServers.filter((server) => isServer(server) && pageId(server) === id);
 
-const cardFor = (server) => (editorView?.server === server ? editorView.host.querySelector('[data-mcp-card]') : null);
+const cardFor = (server) => (editorView && editorView.server === server ? editorView.host.querySelector('[data-mcp-card]') : null);
+// A line painted in place: its words written only when they change (a selection in them stays), hidden while it has none.
+const paintLine = (node, text, hide = true) => { if (node && node.textContent !== text) node.textContent = text; if (node && hide) node.hidden = !text; };
 
-// The form's one result line, beside Save: a Save, a Test, a Refresh or a sign-in step says its outcome there. A host's
-// raw error (an address, a file's path, OpenSSL's words) rides `details`, behind Details and never translated.
-function setCardMessage(server, text, tone = 'muted', kind = '', details = '') {
-    if (text) cardMessages.set(server, { text, tone, kind, details });
-    else cardMessages.delete(server);
-    setResult(cardFor(server)?.querySelector('[data-mcp-message]'), text ? { text, tone, details } : {});
+/** The form's own words, on the line beside Save that a Test shares with them: they take it, whatever a Test said there. */
+function setCardMessage(server, text, tone = 'muted', kind = '') {
+    if (text) cardMessages.set(server, { text, tone, kind }); else cardMessages.delete(server);
+    if (editorView?.server !== server) return;
+    hushLine(editorView.visit, 'test');
+    paintSaid();
 }
+
+// SAID: what was pressed in a visit says its result on its own line for that visit (mcp_receipts.js), even if a read replaces
+// the entire form; Sign in, a switch and the words of a server added or removed share the list's one line. A press is made for
+// the entry as saved then: a read can bring that entry as a new object, and its own Save keeps the object but can move its address.
+const targetOf = (server) => JSON.stringify(['identity', 'url'].map((key) => savedMcpSecrets.get(server)?.[key]));
+const askedOf = (server) => ({ id: pageId(server), server, target: targetOf(server), read: savedMcpSecrets.get(server)?.read });
+const stillAsked = ({ server, target, read }, now) => Boolean(now) && (now === server ? !target || target === targetOf(now)
+    : Boolean(read) && read === savedMcpSecrets.get(now)?.read);
+// The server its page holds now, where that is still what was asked for and its form is not held.
+const liveOf = (asked) => { const now = serverOfPage(asked.id); return stillAsked(asked, now) && !heldEditor(now) ? now : null; };
+function receiptOn(view, kind) {
+    return readLine(view.visit, kind, ({ asked, basis }) => {
+        const server = view.host ? view.server : serverOfPage(asked.id);
+        const same = stillAsked(asked, server);
+        return { same, stands: same && (basis === null
+            || (!heldEditor(server) && (basis === undefined || (!readIssue() && basis === statusBasis(server))))) };
+    });
+}
+function setSaid(view, kind, said) { takeLine(view.visit, kind, said); paintSaid(view); }
+/** The lines of a view on screen, as they stand now; one covered or in a hidden tab is painted when it is shown again. */
+function paintSaid(view = editorView) {
+    if (view && view === listView && listShown(view.ctx, view.path)) {
+        paintReceipt(view.el.querySelector('[data-entry-result]'), view.checking && view.visit.list?.basis ? null : receiptOn(view, 'list'));
+    }
+    if (!view || view !== editorView || !editorShown(view)) return;
+    const card = cardFor(view.server) || view.host;
+    const checked = kind => view.checking && view.visit[kind]?.basis ? null : receiptOn(view, kind);
+    paintCardReceipts(card, { signIn: checked('sign-in'), refresh: checked('refresh'), toggle: receiptOn(view, 'switch'),
+        test: cardMessages.get(view.server) || receiptOn(view, 'test') });
+}
+const statusBasis = server => receiptBasis(statusOf(server), mcpStatusEnvelope, dirty.has(server));
 
 function holdDraft(server, reason) {
     dirty.add(server);
     staleDrafts.set(server, reason);
-    if (isLive(server)) {
-        heldDrafts.set(pageId(server), server);
-        cardFor(server)?.querySelector('[data-editor-discard]')?.removeAttribute('hidden');
-    }
+    if (isLive(server)) heldDrafts.set(pageId(server), server);
     setCardMessage(server, reason, 'warn', 'conflict');
     paintEditorActions(editorView);
 }
@@ -123,12 +155,15 @@ function holdDraft(server, reason) {
 /** One server's draft changed: a finished Test no longer describes it, and the form now holds unsaved text. */
 function serverEdited(server) {
     draftGenerations.set(server, (draftGenerations.get(server) || 0) + 1);
-    if (['test', 'save', 'discard'].includes(cardMessages.get(server)?.kind)) {
-        if (heldEditor(server)) setCardMessage(server, conflictWords(server), 'warn', 'conflict');
-        else setCardMessage(server, '');
-    }
+    const kind = cardMessages.get(server)?.kind;
+    if (heldEditor(server) && !['', 'conflict'].includes(kind)) setCardMessage(server, conflictWords(server), 'warn', 'conflict');
+    else if (['save', 'discard'].includes(kind)) setCardMessage(server, '');
+    else if (editorView?.server === server) hushLine(editorView.visit, 'test');
     paintEndpointNotice(server);
     dirty.add(server);
+    paintSaid();
+    const unsaved = cardFor(server)?.querySelector('[data-mcp-sign-in-unsaved]');
+    if (unsaved) unsaved.hidden = false;
     if (isLive(server)) cardFor(server)?.querySelector('[data-editor-discard]')?.removeAttribute('hidden');
 }
 
@@ -147,52 +182,14 @@ function endpointNotice(server) {
     const change = endpointChange(saved.url, server.url);
     const names = keptHeaderNames(server);
     if (!change || !names.length) return '';
-    const where = change.sameOrigin ? `changes on ${change.to}` : `changes from ${change.from} to ${change.to}`;
-    return `Address ${where}. Saved values of ${names.join(', ')} stay with this server and go to the new address when you Test or Save.`;
+    return fmt(change.sameOrigin ? 'Address changes on {to}. Saved values of {names} stay with this server and go to the new address when you Test or Save.'
+        : 'Address changes from {from} to {to}. Saved values of {names} stay with this server and go to the new address when you Test or Save.', { ...change, names: names.join(', ') });
 }
 
-function paintEndpointNotice(server) {
-    const el = cardFor(server)?.querySelector('[data-mcp-endpoint-notice]');
-    if (el) Object.assign(el, { textContent: endpointNotice(server), hidden: !endpointNotice(server) });
-}
+const paintEndpointNotice = (server) => paintLine(cardFor(server)?.querySelector('[data-mcp-endpoint-notice]'), endpointNotice(server));
 
-const toolCountLabel = (count) => `${count} tool${count === 1 ? '' : 's'}`;
 const tokensLabel = (count) => (Number(count || 0) < 1000 ? `≈${Number(count || 0)}` : `≈${(Number(count || 0) / 1000).toFixed(1)}k`);
 const isPinned = (server) => settingFlagOn(server.schemas_at_start);  // the loader's reading, as the status counts it
-
-/** A saved flag (a server's switch, its pin or a call-lifetime flag) as the loader applies it (``normalize_server_config``'s
- *  ``setting_flag``): false or absent is off, and so is any text but ``1``/``true``/``yes``/``on`` and any list or object,
- *  never JS truthiness or JS's text of a list (``String([true])``). */
-const flagScalar = (value) => value == null || ['boolean', 'string', 'number'].includes(typeof value);
-function settingFlagOn(value) {
-    return value === true || (typeof value !== 'boolean' && flagScalar(value)
-        && ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase()));
-}
-
-/** Flags that are on while the transport is not stdio: the loader refuses such a server, so Save does too. */
-function remoteLifetimeFlags(server) {
-    return server.transport === 'stdio' ? [] : LIFETIME_FLAGS.filter((key) => settingFlagOn(server[key]));
-}
-
-/**
- * Why Save refuses this card, or ''. The loader (``normalize_server_config``) refuses a server whose known
- * fields its transport does not use (a URL left from another transport included), not one with unknown fields,
- * which it keeps with a warning; ``unsupportedFields`` already lists both, so only its known names refuse.
- */
-function refusedFieldsMessage(server) {
-    const refused = unsupportedFields(server).filter((key) => SERVER_FIELDS.has(key));
-    if (!refused.length) return '';
-    const flags = refused.filter((key) => LIFETIME_FLAGS.includes(key));
-    const fields = refused.filter((key) => !LIFETIME_FLAGS.includes(key));
-    const label = (TRANSPORTS.find((item) => item.value === server.transport) || TRANSPORTS[0]).label;
-    return [
-        fields.length ? `${fields.join(', ')} ${fields.length > 1 ? 'are' : 'is'} not used by ${label} servers, `
-            + `so the server would not load with ${fields.length > 1 ? 'them' : 'it'}.` : '',
-        flags.length ? `${flags.join(' and ')} ${flags.length > 1 ? 'apply' : 'applies'} only to Local process `
-            + '(stdio) servers.' : '',
-        'Choose a transport that uses these fields, or use Remove unsupported fields.',
-    ].filter(Boolean).join(' ');
-}
 
 /** The call lifetime a row runs with. A skill-bound row's is its skill's: each bind reads the reviewed manifest (the
  *  server's status reports it), and the copy Connect tools saved stands in until that status is read. */
@@ -206,22 +203,21 @@ function lifetimeOf(server) {
 function lifetimeNote(server) {
     if (server.transport !== 'stdio') return '';
     const { taskSession, browserPolicy } = lifetimeOf(server);
-    return (taskSession
+    return fmt((taskSession
         ? 'One server process serves every call in a task. It ends with the task, a Settings change or a call timeout.'
         : 'Each tool call starts a new server process.')
         + ' Test and Refresh still start separate processes.'
         + (server.skill ? `${browserPolicy ? ' That process may ask Ouroboros’s browser rules about its requests.' : ''}`
-            + ` The skill ${server.skill} sets this lifetime; each start follows its reviewed files.`
+            + ' The skill {skill} sets this lifetime; each start follows its reviewed files.'
             : browserPolicy ? ' browser_policy: that process may ask Ouroboros’s browser rules about its requests. '
-                + 'It requires a task session; use Import to change that policy explicitly before switching this off.' : '');
+                + 'It requires a task session; use Import to change that policy explicitly before switching this off.' : ''), { skill: server.skill });
 }
 
 /** The lifetime switch and its note as the row now runs (a bound row's status can arrive after the card). */
 function paintLifetime(card, server) {
     const input = card.querySelector('[data-mcp-field="task_session"]');
     if (input) input.checked = lifetimeOf(server).taskSession;
-    const note = card.querySelector('[data-mcp-lifetime]');
-    if (note) note.textContent = lifetimeNote(server);
+    paintLine(card.querySelector('[data-mcp-lifetime]'), lifetimeNote(server), false);
 }
 
 /** The status endpoint estimates catalog size, not tokens sent or billed by a model call. */
@@ -233,175 +229,186 @@ function catalogWeightWords(mapTokens, schemaTokens, { atStart = false, othersOn
         : fmt('Main Low/Max estimate (tokens): map {map}; schemas {schemas} on demand.', values);
 }
 
-function weightLabel(server) {
-    const status = statusOf(server);
-    if (!status || status.schema_tokens == null) return '';
-    return catalogWeightWords(status.map_tokens, status.schema_tokens, { atStart: isPinned(server) });
-}
-
-function unsupportedFields(server) {
-    const unused = server.transport === 'stdio' ? ['url', 'auth_token', 'headers']
-        : ['command', 'args', 'cwd', 'env', 'env_from_settings', 'skill'];
-    // Edited header rows live in the draft even when server.headers is absent.
-    const draft = { ...server, ...credentialPayload(server) };
-    const fields = Object.keys(draft).filter((key) => !SERVER_FIELDS.has(key)
-        || (unused.includes(key) && !['', '[]', '{}', 'null'].includes(JSON.stringify(draft[key]))
-            && draft[key] !== ''));
-    if (server.transport === 'stdio' && draft.auth_header && draft.auth_header !== 'Authorization') {
-        fields.push('auth_header');
-    }
-    return [...fields, ...remoteLifetimeFlags(server)];
-}
+const weightLabel = (server, status = statusOf(server)) => (status?.schema_tokens == null ? ''
+    : catalogWeightWords(status.map_tokens, status.schema_tokens, { atStart: isPinned(server) }));
 
 const age = (iso) => formatRelativeAge(Date.parse(String(iso || '')), 'just now');
+const when = (iso) => absoluteTime(iso) || String(iso || '');
 
-/** A saved server's status in parts: its state (one typed state with its tone, relative time), its facts (the exact
- *  stamps and the engine's text), and its discovered tools' list items. */
+/** A saved server's status in parts: its state with its tone and its facts (mcp_recovery.js statusWords, with this page's
+ *  times), and its discovered tools' list items. A held form has none of its own (statusOf). */
 function statusParts(server) {
+    if (heldEditor(server)) return { badgeText: HELD_STATE, tone: 'warn', factItems: '', toolItems: '' };
     const status = statusOf(server);
-    const toolCount = status ? Number(status.tool_count || 0) : 0;
-    const lastError = status ? String(status.skill_error || status.last_error || '') : '';
-    const listedAt = status ? String(status.listed_at || '') : '';
-    const attempt = status?.latest_attempt;
+    const { label, tone, facts } = statusWords(status, { age, when });
     const tools = status && Array.isArray(status.tools) ? status.tools : [];
-    const parts = [listedAt ? `${toolCountLabel(toolCount)} · listed ${age(listedAt)}` : ''];
-    if (status?.skill_error) parts.push('its skill can’t run it now');  // why in the Error fact; nothing starts
-    else if (attempt?.ok === false) parts.push(`listing failed ${age(attempt.at)}`);
-    else if (attempt?.partial) parts.push(`listing partial ${age(attempt.at)}`);
-    else if (!listedAt) parts.push(attempt ? 'never listed' : 'not listed yet');
-    else if (lastError) parts.push('failing');
-    if (status?.publication_error) parts.push('catalog not published');
-    const label = parts.filter(Boolean).join(' · ');
-    const tone = lastError || status?.publication_error || attempt?.ok === false ? 'danger'
-        : toolCount > 0 && !attempt?.partial ? 'ok' : listedAt ? 'warn' : 'muted';
-    const facts = [
-        ['Listed', listedAt ? absoluteTime(listedAt) || listedAt : ''],
-        ['Last attempt', attempt?.at ? `${absoluteTime(attempt.at) || attempt.at}${attempt.ok === false ? ' · failed' : attempt.partial ? ' · partial' : ''}` : ''],
-        ['Error', attempt?.ok === false ? String(attempt.error || '') : lastError, true],
-        ['Catalog publication', status?.publication_error ? String(status.publication_error) : '', true],
-    ].filter(([, value]) => value);
     // Keep the engine's raw diagnostic behind Details and out of translation, as in the action result.
     const factItems = facts.map(([name, value, raw]) =>
         `<div><dt>${escapeHtml(name)}</dt><dd>${raw
             ? `<details class="ui-disclosure"><summary>Details</summary><pre class="ui-result-details" data-i18n-skip>${escapeHtml(value)}</pre></details>`
             : escapeHtml(value)}</dd></div>`).join('');
-    const toolItems = tools.map((t) => `<li><strong>${escapeHtml(t.name || t.prefixed_name || '')}</strong>
+    const toolItems = tools.map((t) => `<li data-i18n-authored><strong>${escapeHtml(t.name || t.prefixed_name || '')}</strong>
                 ${t.description ? `<span class="mcp-tool-desc">${escapeHtml(String(t.description).slice(0, 220))}</span>` : ''}</li>`).join('');
-    return { badgeText: label.charAt(0).toUpperCase() + label.slice(1), tone, factItems, toolItems };
+    return { badgeText: label, tone, factItems, toolItems };
 }
 
-/** The status row of a saved server: the backend keys it by the canonical identity (id, slug or name). */
+/** The status row of a saved server, by its saved identity (the backend keys a row by the canonical id, slug or name): a form's
+ *  typed ID, a new server, a status of another list or a held form (its ID may name another now) never takes another's row. */
 function statusOf(server) {
-    return mcpStatusByServer[canonicalServerId(serverIdentity(server))] || mcpStatusByServer[String(server.id ?? '')] || null;
+    const saved = savedMcpSecrets.get(server);
+    return saved && !unpaired() && !heldEditor(server) ? mcpStatusByServer[canonicalServerId(saved.identity)] || null : null;
 }
 
-function signInKey(server) {
-    const signIn = statusOf(server)?.sign_in;
-    return signIn ? `${signIn.state}:${signIn.reason || ''}:${signIn.required_scope || ''}:${signInLinks.get(server) || ''}` : '';
+/** What the sign-in slot holds, and its key: the slot is drawn again only when the key changes, and a drawing keeps
+ *  what the owner typed into it and open Sign-in options. A server that signs in elsewhere is told where to mend it instead. */
+function signInParts(server) {
+    const status = statusOf(server);
+    const view = signInView(status, { envelope: mcpStatusEnvelope, enabled: savedMcpSecrets.get(server)?.enabled === true });
+    const hint = view ? '' : fixHint(status, { envelope: mcpStatusEnvelope });
+    const target = targetOf(server);
+    const step = signIns.get(target);
+    const link = view && step?.url && status.sign_in.pending && step.id === status.sign_in.pending_id
+        && step.read === savedMcpSecrets.get(server)?.read ? step.url : '';
+    return { view, hint, link, key: view || hint ? JSON.stringify([view, hint, link, target]) : '' };
 }
+const signInKey = (server) => signInParts(server).key;
 
-/** A sign-in the status asks for: the word of its button, or '' when none is needed. */
+/** The word of a head's Sign in: a sign-in the status asks for and nothing blocks, else ''. */
 function signInNeed(server) {
-    const signIn = statusOf(server)?.sign_in;
-    if (!signIn) return '';
-    return signIn.state !== 'signed_in' ? 'Sign in' : signIn.reason === 'insufficient_scope' ? 'Sign in again' : '';
+    const { view } = signInParts(server);
+    return ['needed', 'more_access'].includes(view?.state) ? signInWords(view) : '';
 }
 
-/** One fact and one button in view; the paste and the owner's own app registration under Details. */
-function signInRow(server) {
-    const signIn = statusOf(server)?.sign_in;
-    if (!signIn) return '';
-    if (signIn.state === 'signed_in' && signIn.reason !== 'insufficient_scope') {
-        return `<span class="mcp-server-status mcp-server-status-ok">Signed in</span>
-            <button type="button" class="btn btn-default" data-mcp-sign-in-action="sign_out">Sign out</button>`;
-    }
-    const link = signInLinks.get(server);
-    const opener = link ? `<a href="${escapeHtml(safeExternalUrl(link))}" target="_blank" rel="noopener noreferrer" data-mcp-sign-in-link>Open the sign-in page ${EXTERNAL_LINK_MARK}</a>` : '';
-    const details = `<details class="mcp-sign-in-details"><summary>Details</summary>
-            <label class="ui-field-help">If your browser did not come back here after signing in, paste the address it stopped on:
-                <input type="text" class="ui-control" data-mcp-sign-in-returned autocomplete="off" spellcheck="false"></label>
-            <button type="button" class="btn btn-default" data-mcp-sign-in-action="complete">Finish sign-in</button>
-            <label class="ui-field-help">For a provider that registers no apps itself: your app's client ID and secret, used by Sign in
-                <input type="text" class="ui-control" data-mcp-sign-in-client-id placeholder="Client ID" autocomplete="off" spellcheck="false">
-                <input type="password" class="ui-control" data-mcp-sign-in-client-secret placeholder="Client secret (optional)" autocomplete="off"></label>
-        </details>`;
-    if (signIn.state === 'signed_in') { // still allowed what it was granted; a call needs more
-        return `<span class="mcp-server-status mcp-server-status-warn">Signed in; a call needs more access: ${escapeHtml(signIn.required_scope || '')}</span>
-            <button type="button" class="btn btn-default" data-mcp-sign-in-action="begin">Sign in again</button>
-            <button type="button" class="btn btn-default" data-mcp-sign-in-action="sign_out">Sign out</button>
-            ${opener}
-            ${details}`;
-    }
-    const reason = SIGN_IN_REASONS[signIn.reason] || String(signIn.reason || 'not signed in yet').replaceAll('_', ' ');
-    return `<span class="mcp-server-status mcp-server-status-warn">Sign-in needed: ${escapeHtml(reason)}</span>
-        <button type="button" class="btn btn-default" data-mcp-sign-in-action="begin">Sign in</button>
-        ${opener}
-        ${details}`;
+function signInRow(server, issue = '') {
+    const { view, hint, link } = issue ? {} : signInParts(server);  // the line of a step's result is in every form of the slot
+    if (!view) return `${hint ? `<p class="ui-field-help" data-mcp-fix>${escapeHtml(hint)}</p>` : ''}${signInResultHtml('begin', true)}`;
+    const opener = link && !view.blocked ? `<a class="btn btn-default" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer" data-mcp-sign-in-link>Open the sign-in page ${EXTERNAL_LINK_MARK}</a>` : '';
+    return signInSlotHtml(view, { opener, unsaved: dirty.has(server) });
 }
 
+// What the status draws in the slot; while it cannot be read these hide, so no stale Sign in or fact is offered.
+const STATUS_MADE = '[data-mcp-sign-in-fact], [data-mcp-sign-in-action], [data-mcp-sign-in-link], [data-mcp-sign-in-blocked], [data-mcp-fix]';
+const TYPED = ['returned', 'client-id', 'client-secret'];
 function paintSignIn(card, server) {
     const el = card.querySelector('[data-mcp-sign-in]');
-    const key = signInKey(server);
-    if (!el || el.dataset.signInKey === key) return; // unchanged: a typed paste or an open Details stays
-    el.innerHTML = signInRow(server);
-    el.dataset.signInKey = key;
-    el.hidden = !key;
+    if (!el) return;
+    const unavailable = Boolean(readIssue() || editorView?.checking);
+    const key = unavailable ? el.dataset.signInKey || '' : signInKey(server);
+    if (el.dataset.signInKey !== key) { // drawn again: what was typed for the same saved server and address, and open Sign-in options, stay
+        const same = el.dataset.signInTarget === targetOf(server);
+        const typed = TYPED.map((name) => (same && el.querySelector(`[data-mcp-sign-in-${name}]`)?.value) || '');
+        const was = el.querySelector('.mcp-sign-in-details');
+        const open = Boolean(was?.open || was?.hasAttribute('open'));
+        el.innerHTML = signInRow(server);
+        Object.assign(el.dataset, { signInKey: key, signInTarget: targetOf(server) });
+        TYPED.forEach((name, at) => { const input = typed[at] && el.querySelector(`[data-mcp-sign-in-${name}]`); if (input) input.value = typed[at]; });
+        if (open) el.querySelector('.mcp-sign-in-details')?.setAttribute('open', '');
+    }
+    el.querySelectorAll(STATUS_MADE).forEach((part) => { part.hidden = unavailable; });
+    const unsaved = el.querySelector('[data-mcp-sign-in-unsaved]');
+    if (unsaved) unsaved.hidden = !dirty.has(server);
+    // Unavailable, the slot stays only for what the owner holds in it: the caret, a typed value or open Sign-in options.
+    const holds = () => el.contains(el.ownerDocument?.activeElement) || Boolean(el.querySelector('details[open]'))
+        || [...el.querySelectorAll('input')].some((input) => input.value);
+    el.hidden = !key || (unavailable && !holds());
+    paintSaid();
 }
 
-/** One step of a server's sign-in. `card` is its form (the paste and the app registration live there); a head's
- *  Sign in begins without one. `say` writes the step's words where the press was made. */
-async function signInAction(card, server, action,
-    say = (text, tone, details = '') => setCardMessage(server, text, tone, 'sign-in', details)) {
+// The provider's page, through the host while the press is live (desktop shell, Telegram); the way back reads the status.
+const backFromProvider = () => { void refreshStatus(); };
+function openProvider(url) {
+    window.addEventListener('focus', backFromProvider, { once: true });
+    void openExternalViaHostBridge(url).catch(() => {});
+}
+// The provider's page of a sign-in this window began: the one web address it is kept, drawn and opened by, '' for anything else.
+const providerPage = (url) => { const link = safeExternalUrl(url); return /^https?:/.test(link) ? link : ''; };
+
+/** One step of a server's sign-in. `card` is its form (the paste and the app registration live there); a head's Sign in
+ *  begins without one and says its words on the list's line. What the host answered stays for this visit, beside the control
+ *  pressed (SAID). The provider's page is the sign-in's own (signIns): it opens only while the visit it was pressed in is on
+ *  screen, and waits as a link on the server's page whoever is there when the answer comes. Nothing is sent again. */
+async function signInAction(card, server, action) {
+    const asked = askedOf(server), { target } = asked;
+    if (signIns.get(target)?.busy) return;
+    const [viewOfPress, line, at] = [card ? editorView : listView, card ? 'sign-in' : 'list', action === 'complete' ? 'complete' : 'begin'];
+    const current = ownsVisit(viewOfPress), press = pressFor(asked);
+    const say = (words, extra) => { if (current()) setSaid(viewOfPress, line, receiptOf(press, words, { at, ...extra })); };
     const sid = savedMcpSecrets.get(server)?.identity || '';
-    if (!sid) { say('Save the server before signing in.', 'warn'); return; }
+    const refuse = (text) => say([text, 'warn'], { basis: statusBasis(server) });
+    if (!sid) { refuse('Save the server before signing in.'); return; }
+    const issue = readIssue();
+    const { view } = signInParts(server);
+    if (issue || !view || heldEditor(server) || (card && editorView?.checking)) { refuse(issue || 'Check the current server settings first.'); return; }
+    // Only the saved form owns a sign-in. While off, it can still finish a pending sign-in or sign out.
+    const blocked = dirty.has(server) ? UNSAVED_SIGN_IN : action === 'sign_out' || (action === 'complete' && view.begun) ? '' : view.blocked;
+    if (blocked) { refuse(blocked); return; }
     const field = (name) => String(card?.querySelector(`[data-mcp-sign-in-${name}]`)?.value || '').trim();
-    const body = action === 'complete' ? { action, returned_url: field('returned') } : { action, server_id: sid };
+    // The returned address carries the sign-in; its server rides beside it, so the backend can refuse a mismatch.
+    const body = { action, server_id: sid, ...shownList(), ...(action === 'complete' ? { returned_url: field('returned') } : {}) };
     if (action === 'begin' && field('client-id')) Object.assign(body, { client_id: field('client-id'), client_secret: field('client-secret') });
-    if (action === 'complete' && !body.returned_url) { say('Paste the address your browser stopped on first.', 'warn'); return; }
-    if (signInBusy.has(server)) return;
-    signInBusy.add(server);
-    const buttons = [...(card?.querySelectorAll('[data-mcp-sign-in-action]') || [])];
+    if (action === 'complete' && !body.returned_url) { refuse('Paste the address your browser stopped on first.'); return; }
+    // A new Begin leaves the page of the one before at once: which of the two the provider's return would finish is not known.
+    const step = { ...(action === 'begin' ? {} : signIns.get(target)), read: asked.read, busy: true };
+    signIns.set(target, step);
+    if (!step.url) card?.querySelector('[data-mcp-sign-in-link]')?.setAttribute('hidden', '');
+    const buttons = [...(card?.querySelectorAll('[data-mcp-sign-in-action]') || [])].filter((button) => !button.disabled);  // a waiting step stays off
     buttons.forEach((button) => { button.disabled = true; });
-    say(action === 'sign_out' ? 'Signing out...' : 'Contacting the provider...', 'muted');
+    say([action === 'sign_out' ? 'Signing out...' : 'Contacting the provider...', 'muted']);
+    // A field sent and not typed anew leaves the card of this connection as it is now (a redraw may have replaced it).
+    const spend = (name, sent) => {
+        const input = card && cardFor(liveOf(asked))?.querySelector(`[data-mcp-sign-in-${name}]`);
+        if (input && input.value.trim() === sent) input.value = '';
+    };
+    let result, failure, changed = '';
     try {
-        const data = await jsonPost('/api/mcp/sign-in', body);
-        // A no-send's fixed words carry its next step; what only this computer should see stays under Details.
-        if (data.ok === false && data.reason === 'not_sent') say(data.error, 'warn', data.detail || '');
-        else if (data.ok === false && data.reason === 'no_self_registration') {
-            say('Register an app with this provider, then add its client ID under Details.', 'danger', data.error || '');
+        result = await jsonPost('/api/mcp/sign-in', body);
+        if (result?.ok === true && action === 'begin') {
+            // The host keeps the pair it was given for this sign-in and its renewals: each part sent leaves, one typed anew stays.
+            if (body.client_id) { spend('client-id', body.client_id); spend('client-secret', body.client_secret); }
+            Object.assign(step, { url: providerPage(result.url), id: result.pending_id });
+            if (!step.url) result = null;  // no web address to open: this answer confirms no sign-in
+        } else if (result?.ok === true) {
+            step.url = '';
+            if (action === 'complete') spend('returned', body.returned_url);  // only the spent address
+            if (result.listing?.code === 'MCP_REFRESH_STALE') changed = 'listing';
         }
-        else if (data.ok === false) say('Sign-in refused.', 'danger', data.error || data.reason || 'unknown reason');
-        else if (action === 'begin') {
-            signInLinks.set(server, data.url);
-            say('Finish signing in with the provider. This page updates when you come back here.', 'muted');
-            window.addEventListener('focus', () => { void refreshStatus(); }, { once: true });
-            // Best effort while the press is recent; the link on the server's page works on every surface.
-            void openExternalViaHostBridge(data.url).catch(() => {});
-        } else if (action === 'complete') {
-            signInLinks.delete(server);
-            say(`Signed in. ${toolCountLabel(Number(data.listing?.tool_count || 0))} listed.`, 'ok');
-        } else {
-            say(data.revoked === true ? 'Signed out; the provider confirmed the revocation.'
-                : data.revoked === false ? 'Signed out here; the provider did not confirm the revocation.'
-                    : 'Signed out here; the provider offers no revocation.', 'ok');
-        }
-    } catch (err) { say('Sign-in failed.', 'danger', String(err && err.message ? err.message : err)); }
-    signInBusy.delete(server);
-    buttons.forEach((button) => { button.disabled = heldEditor(server); });
-    await refreshStatus();
+    } catch (err) {
+        // The step itself refused: the list changed (nothing was done), or the connection or its access did (an exchange or
+        // a registration may already have happened, so neither the address sent nor a begun sign-in's page is offered again).
+        if (listChanged(err)) changed = 'list';
+        else if (stepStale(err)) { changed = 'step'; step.url = ''; }
+        else failure = err;
+        if (changed === 'step' && action === 'complete') spend('returned', body.returned_url);
+    }
+    try {
+        if (changed && current()) await reload(viewOfPress);
+        await statusNow();
+    } finally {
+        step.busy = false;
+        buttons.forEach((button) => { button.disabled = heldEditor(server); });
+    }
+    if (!current()) return;
+    // The step's advice comes from a status read for this very connection; without one only its fact is said (receiptOn).
+    const live = liveOf(asked), { view: now, link } = live && !readIssue() ? signInParts(live) : {};
+    const offered = now && dirty.has(live) ? { ...now, blocked: UNSAVED_SIGN_IN } : now;
+    const opened = Boolean(action === 'begin' && link && !offered?.blocked && signIns.get(target) === step
+        && viewOfPress.visit[line]?.press === press.press && listShown(viewOfPress.ctx, viewOfPress.path));
+    if (opened) openProvider(link);
+    const { words, ...said } = signInSaid({ action, result, failure, changed }, { view: offered, opened, link, away: !card });
+    say(words, { ...said, at: changed ? 'begin' : at, basis: statusBasis(live || server) });
 }
 
 // A server's state in the status's own words; a warning or a failure takes its tone and dot.
 const LOUD = ['danger', 'warn'];
-function paintState(el, server) {
+function paintState(el, server, issue = '') {
     if (!el) return;
-    const { badgeText, tone } = statusParts(server);
-    if (el.textContent !== badgeText) el.textContent = badgeText;
+    const { badgeText, tone } = issue ? { badgeText: issue, tone: 'warn' } : statusParts(server);
+    paintLine(el, badgeText, false);
     el.classList.toggle('ui-status', LOUD.includes(tone));
     if (LOUD.includes(tone)) el.dataset.tone = tone; else delete el.dataset.tone;
 }
-function stateHtml(server, unavailable = false) {
-    const { badgeText, tone } = unavailable ? { badgeText: STATUS_UNAVAILABLE, tone: 'warn' } : statusParts(server);
+function stateHtml(server, issue = '') {
+    const { badgeText, tone } = issue ? { badgeText: issue, tone: 'warn' } : statusParts(server);
     return `<span${LOUD.includes(tone) ? ` class="ui-status" data-tone="${tone}"` : ''} data-mcp-state>${escapeHtml(badgeText)}</span>`;
 }
 
@@ -421,13 +428,15 @@ function paintStatus() {
 function paintEditorStatus() {
     const server = editorView?.server;
     const card = server && editorShown(editorView) && cardFor(server);
-    if (!card) return;
+    if (!card) { paintSaid(); return; }
     const { factItems, toolItems } = statusParts(server);
-    paintEditorWeight(card, server);
+    const issue = readIssue();
+    paintPhrases(card, server);
     const facts = card.querySelector('[data-mcp-facts]');
     if (facts && facts.innerHTML !== factItems) facts.innerHTML = factItems;
-    paintState(card.querySelector('[data-mcp-state]'), server);
-    if (server.skill) paintLifetime(card, server);
+    paintState(card.querySelector('[data-mcp-state]'), server, issue);
+    const retry = card.querySelector('[data-mcp-status-retry]');
+    if (retry) retry.hidden = !issue;
     paintUse();
     paintSignIn(card, server);
     paintEditorActions(editorView);
@@ -443,13 +452,8 @@ function paintEditorStatus() {
     }
 }
 
-function paintEditorWeight(card, server) {
-    const weight = card?.querySelector('[data-mcp-weight]');
-    if (!weight) return;
-    const text = weightLabel(server);
-    if (weight.textContent !== text) weight.textContent = text;
-    weight.hidden = !text;
-}
+// A form's phrases with a value or a skill's name in them: said again when a status arrives or the interface's language changes.
+const paintPhrases = (card, server) => { paintLine(card.querySelector('[data-mcp-weight]'), weightLabel(server)); paintLifetime(card, server); paintEndpointNotice(server); };
 
 const switchHtml = (attrs, on) => `<label class="ui-switch"><input type="checkbox" role="switch" aria-checked="${on}" ${attrs} ${on ? 'checked' : ''}>`
     + '<span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>';
@@ -467,10 +471,11 @@ function editorHtml(server) {
     const enabled = settingFlagOn(server.enabled);  // the switch the loader applies, as the list and Save read it
     const weight = weightLabel(server);
     const { factItems, toolItems } = statusParts(server);
-    const message = cardMessages.get(server);
     const pending = pendingActions.get(server) || new Set();
     const notice = endpointNotice(server);
     const flags = lifetimeOf(server);
+    const issue = readIssue(); // no step drawn from an old read
+    const signIn = issue ? '' : signInKey(server);
     // A skill-bound row is stdio by the loader's rule: its transport is shown, never offered as a choice.
     const transportOptions = TRANSPORTS.filter((opt) => !skill || opt.value === 'stdio').map((opt) =>
         `<option value="${escapeHtml(opt.value)}"${opt.value === transport ? ' selected' : ''}>${escapeHtml(opt.label)}</option>`).join('');
@@ -492,14 +497,14 @@ function editorHtml(server) {
             'Ordinary values passed directly to the process. A saved key overrides the same name.')}`;
     return `
         <article class="settings-stack tools-editor" data-mcp-card data-mcp-index="${index}"${live ? ` data-entry-id="${escapeHtml(pageId(server))}"` : ''}>
-            ${live ? `<p class="settings-page-lead">${stateHtml(server)}</p>` : ''}
+            ${live ? `<p class="settings-page-lead">${stateHtml(server, issue)} ${retryHtml(!issue)}</p>` : ''}
             <section class="ui-card settings-card">
                 <div class="settings-rows"><div class="ui-row settings-row" data-kind="switch">
                     <p class="ui-row-title">Use this server</p>
                     <p class="ui-row-meta"><span>${live ? 'Off keeps it here; its tools leave new requests.' : 'A new server starts off. Test it, then switch it on.'}</span></p>
                     <div class="ui-row-actions">${use}</div><span class="ui-result settings-row-result" data-entry-result role="status" aria-live="polite"></span>
                 </div></div>
-                <div class="mcp-sign-in" data-mcp-sign-in data-sign-in-key="${escapeHtml(signInKey(server))}" ${signInKey(server) ? '' : 'hidden'}>${signInRow(server)}</div>
+                <div class="mcp-sign-in" data-mcp-sign-in data-sign-in-key="${escapeHtml(signIn)}" data-sign-in-target="${escapeHtml(targetOf(server))}" ${signIn ? '' : 'hidden'}>${signInRow(server, issue)}</div>
             </section>
             <section class="ui-card settings-card">
                 <h3 class="settings-card-title">Connection</h3>
@@ -510,19 +515,19 @@ function editorHtml(server) {
                     </div>
                     <div class="form-grid two">
                         ${field('transport', 'Transport', `<select class="ui-control" id="mcp-${index}-transport" data-mcp-field="transport"${skill ? ` disabled aria-describedby="mcp-${index}-endpoint"` : ''}>${transportOptions}</select>`)}
-                        ${skill ? `<div class="form-field ui-field"><span>Runs</span><span class="ui-field-help" id="mcp-${index}-endpoint">The server the skill ${escapeHtml(skill)} declares. Its command, arguments and folder come from the installed skill each time it starts; while the skill can’t run, this server stays unavailable.</span></div>`
+                        ${skill ? `<div class="form-field ui-field"><span>Runs</span><span class="ui-field-help" id="mcp-${index}-endpoint">${escapeHtml(fmt('The server the skill {skill} declares. Its command, arguments and folder come from the installed skill each time it starts; while the skill can’t run, this server stays unavailable.', { skill }))}</span></div>`
                             : isStdio ? field('endpoint', 'Command', input('command', String(server.command ?? ''), 'npx', 'endpoint'))
                             : `<div class="form-field ui-field"><label for="mcp-${index}-endpoint">Address</label>${input('url', String(server.url ?? ''), 'https://example.com/mcp', 'endpoint')}
                                 <span class="ui-field-help" data-mcp-endpoint-notice ${notice ? '' : 'hidden'}>${escapeHtml(notice)}</span></div>`}
                     </div>
                 </div>
-                ${unsupported.length ? `<div class="ui-action-row"><span class="ui-field-help" data-mcp-unsupported>Fields kept but not used: ${escapeHtml(unsupported.join(', '))}</span>
+                ${unsupported.length ? `<div class="ui-action-row"><span class="ui-field-help" data-mcp-unsupported>${escapeHtml(fmt('Fields kept but not used: {fields}', { fields: unsupported.join(', ') }))}</span>
                     <button type="button" class="btn btn-default btn-sm" data-mcp-clear-unsupported>Remove unsupported fields</button></div>` : ''}
                 <div class="ui-action-row">
                     <button type="button" class="btn btn-save" data-editor-save ${saving.has(server) ? 'disabled' : ''}>Save</button>
                     <button type="button" class="btn btn-default" data-mcp-test ${pending.has('test') ? 'disabled' : ''}>Test</button>
                     <button type="button" class="btn btn-default" data-editor-discard${live && dirty.has(server) ? '' : ' hidden'}>Discard changes</button>
-                    <span class="ui-result" data-editor-result data-mcp-message role="status" aria-live="polite"${message ? ` data-tone="${escapeHtml(message.tone)}"` : ''}>${escapeHtml(message?.text || '')}</span>
+                    <span class="ui-result" data-editor-result data-mcp-message role="status" aria-live="polite"></span>
                 </div>
                 <details class="ui-disclosure" data-mcp-more${moreOpen.has(server) ? ' open' : ''}>
                     <summary>${skill ? 'More: tools, schemas' : isStdio ? 'More: arguments, folder, environment, tools' : 'More: headers, tools, schemas'}</summary>
@@ -537,7 +542,7 @@ function editorHtml(server) {
                 </details>
             </section>
             ${live ? `<section class="ui-card settings-card" data-mcp-tools>
-                <div class="settings-card-head"><h3 class="settings-card-title">Tools it offers</h3>
+                <div class="settings-card-head"><h3 class="settings-card-title">Tools it offers</h3><span class="ui-result" data-mcp-refresh-result role="status" aria-live="polite"></span>
                     <div class="ui-section-actions"><button type="button" class="btn btn-default btn-sm" data-mcp-refresh ${pending.has('refresh') ? 'disabled' : ''}>Refresh</button></div></div>
                 <p class="settings-card-lead" data-mcp-weight data-i18n-fmt="mcp.catalog.estimate" ${weight ? '' : 'hidden'}>${escapeHtml(weight)}</p>
                 <dl class="mcp-server-facts" data-mcp-facts>${factItems}</dl>
@@ -580,12 +585,17 @@ function refuse(card, server, error) {
 /** One write of one entry: the fresh entry must still be the server this form or head was drawn from. */
 async function entryWrite(server, change, fromEditor = false) {
     const saved = savedMcpSecrets.get(server);
+    let basis;
     try {
-        return await writeEntry(KEY, saved.identity, (before, token) => {
+        const outcome = await writeEntry(KEY, saved.identity, (before, token) => {
+            if (editObservation(editorView?.visit.test?.asked, token)) paintSaid();
             if (!before || typeof before !== 'object' || canonicalServerId(serverIdentity(before)) !== canonicalServerId(saved.identity)) throw GONE;
             if (fromEditor && (heldEditor(server) || asRead(before) !== saved.read)) throw GONE;
+            basis = token;
             return change(before, token);
         }, { name: serverName(server) });
+        if (outcome.state === 'changed_elsewhere' && editObservation(editorView?.visit.test?.asked, basis, { conflict: true })) paintSaid();
+        return outcome;
     } catch (error) {
         if (error !== GONE) throw error;
         return { state: 'changed_elsewhere', effect: 'now', withheld: '', message: '', code: '' };
@@ -596,35 +606,45 @@ async function entryWrite(server, change, fromEditor = false) {
 const SWITCH = { id: KEY, keys: [KEY], control: { kind: 'switch' } };
 function outcomeWords(outcome, saved = '') {
     const line = outcomeLine(SWITCH, outcome);
-    if (line) return { text: line.note ? `${line.text}. ${line.note}` : line.text, tone: line.tone, details: line.details };
+    if (line) return { text: line.note ? fmt('{line}. {message}', { line: { own: line.text }, message: line.note }) : line.text, tone: line.tone, details: line.details };
     return outcome.state === 'saved' && saved ? { text: saved, tone: 'ok' } : {};
 }
 const landed = (outcome) => outcome.state === 'saved' || outcome.state === 'saved_then_failed';
 const sayOutcome = (server, outcome, saved = '') => { const words = outcomeWords(outcome, saved); setCardMessage(server, words.text, words.tone, 'save'); };
+// A stopped edit skips the usual readback. Recheck only if its late snapshot put another page's Test in doubt.
+const settleDoubt = () => { if (editDoubts(editorView?.visit.test)) void refreshStatus(); };
 
 /** The switch of a saved server, on its head (`origin` 'list') or its page: one entry written at once, then what
  *  the server holds. While the write is in flight the switch shows the value pressed and takes no other press. */
 async function setEnabled(server, on, origin) {
     if (origin === 'editor' && heldEditor(server)) return;
-    const id = pageId(server);
-    const view = origin === 'list' ? listView : editorView;
+    const id = pageId(server), press = pressFor();
+    const [view, line] = origin === 'list' ? [listView, 'list'] : [editorView, 'switch'];
     const root = origin === 'list' ? view.el : view.host;
-    const current = () => origin === 'list' ? listView === view && listShown(view.ctx, 'tools')
-        : editorView === view && editorShown(view);
+    const current = () => origin === 'list' ? listView === view && routeOwns(view.ctx, view.path) : editorView === view && editorOwns(view);
     const input = () => root.querySelector(origin === 'list' ? `[data-entry-id="${id}"] [data-entry-switch]` : '[data-entry-switch]');
-    const line = () => root.querySelector('[data-entry-result]');
     const doc = input()?.ownerDocument;
     const focused = Boolean(doc) && doc.activeElement === input();
-    setResult(line(), {});
+    setSaid(view, line, press);
     wanted.set(server, on);
     paintList(); paintUse();
-    const outcome = await entryWrite(server, (before) => ({ ...before, enabled: on }), origin === 'editor');
+    let from, tested;
+    const outcome = await entryWrite(server, (before, token) => {
+        from = token;
+        tested = editorView?.visit.test?.asked;
+        return { ...before, enabled: on };
+    }, origin === 'editor');
+    if (landed(outcome)) {
+        ++savedGeneration;
+        followList(editorView?.visit.test, from, outcome.token, mcpServers.filter(s => dirty.has(s) && !heldEditor(s)).map(s => savedMcpSecrets.get(s)), tested);
+        paintSaid();
+    }
     wanted.delete(server);
     await reload(view);
     paintList(); paintUse();
     if (current()) {
         if (focused && doc.activeElement === doc.body) input()?.focus?.({ preventScroll: true });
-        setResult(line(), outcomeWords(outcome));
+        setSaid(view, line, { ...press, ...outcomeWords(outcome) });
     }
     void refreshStatus();
 }
@@ -649,6 +669,7 @@ function paintEditorActions(view) {
     const busy = saving.has(server);
     setButtonBusy(card.querySelector('[data-editor-save]'), busy);
     setButtonBusy(card.querySelector('[data-editor-discard]'), busy);
+    card.querySelector('[data-mcp-test]').disabled = busy || Boolean(pendingActions.get(server)?.has('test'));
     const remove = card.querySelector('[data-editor-remove]');
     if (!remove.hasAttribute('aria-busy')) remove.disabled = busy || (isLive(server) && heldEditor(server));
     if (!heldEditor(server)) return;
@@ -659,23 +680,15 @@ function paintEditorActions(view) {
     card.querySelector('[data-mcp-sign-in-link]')?.setAttribute('hidden', '');
 }
 
-// The list token is the only revision for these values. A public mask can stay identical across many writes.
-function replacesMaskedValue(before, after) {
-    if ((String(before.url).includes('//***@') || before.url === HEADER_PLACEHOLDER) && after.url !== before.url) return true;
-    if (before.auth_token && after.auth_token !== before.auth_token) return true;
-    if (before.headers === HEADER_PLACEHOLDER) return after.headers !== HEADER_PLACEHOLDER;
-    const kept = new Set(Object.entries(after.headers || {}).filter(([, value]) => value === HEADER_PLACEHOLDER)
-        .map(([name]) => name.toLowerCase()));
-    return Object.entries(before.headers || {}).some(([name, value]) => value === HEADER_PLACEHOLDER && !kept.has(name.toLowerCase()));
-}
-
 async function saveServer(card, server) {
     if (saving.has(server)) return;
+    const view = editorView;
+    // Save and Discard own the line beside them from the press: a Test pressed before keeps off it, however late it answers.
+    setSaid(view, 'test', pressFor());
     if (heldEditor(server)) {
         setCardMessage(server, conflictWords(server), 'warn', 'conflict');
         return;
     }
-    const view = editorView;
     const errors = cardErrors(card, server);
     if (errors.length) { refuse(card, server, errors[0]); return; }
     saving.set(server, 'writing');
@@ -696,16 +709,10 @@ async function writeServer(card, server, view) {
     if (!live && !collected.id) collected.id = canonicalServerId(serverIdentity(collected));
     const identity = canonicalServerId(serverIdentity(collected));
     if (!identity) { refuse(card, server, { input: card.querySelector('[data-mcp-field="name"]'), message: 'Give the server a name or an ID.' }); return; }
-    if (mcpServers.some((other) => other !== server && isServer(other) && pageId(other) === identity)) {
-        refuse(card, server, { input: card.querySelector('[data-mcp-field="id"]'), message: `Another server already uses the ID ${identity}.` });
-        return;
-    }
+    const refuseId = (message) => refuse(card, server, { input: card.querySelector('[data-mcp-field="id"]'), message: fmt(message, { id: identity }) });
+    if (mcpServers.some((other) => other !== server && isServer(other) && pageId(other) === identity)) return refuseId('Another server already uses the ID {id}.');
     // A form held under this ID (its entry may be gone) is never replaced by another form's Save.
-    if (heldDrafts.has(identity) && heldDrafts.get(identity) !== server) {
-        refuse(card, server, { input: card.querySelector('[data-mcp-field="id"]'),
-            message: `Unsaved changes are kept for the ID ${identity}. Open them from the list and discard them first.` });
-        return;
-    }
+    if (heldDrafts.has(identity) && heldDrafts.get(identity) !== server) return refuseId('Unsaved changes are kept for the ID {id}. Open them from the list and discard them first.');
     const generation = draftGenerations.get(server);
     const saved = savedMcpSecrets.get(server);
     const oldId = saved && canonicalServerId(saved.identity);
@@ -731,9 +738,9 @@ async function writeServer(card, server, view) {
             return { ...collected, enabled: editedSwitch ? collected.enabled : kept };
         }, true) : await writeEntry(KEY, collected.id, (before) => { if (before) throw GONE; return collected; }, { name: serverName(collected) });
     } catch (error) {
-        if (error === CANCELLED) { setCardMessage(server, 'Save cancelled. Your edits are kept here.', 'muted', 'save'); return; }
+        if (error === CANCELLED) { setCardMessage(server, 'Save cancelled. Your edits are kept here.', 'muted', 'save'); return settleDoubt(); }
         if (error !== GONE) throw error;
-        outcome = { state: 'refused', effect: 'now', withheld: '', message: `Another server already uses the ID ${collected.id}.`, code: 'taken' };
+        outcome = { state: 'refused', effect: 'now', withheld: '', message: fmt('Another server already uses the ID {id}.', { id: collected.id }), code: 'taken' };
     }
     // The same form can have a new mount by the time its write answers.
     if (editorView?.server === server && editorShown(editorView)) view = editorView;
@@ -741,7 +748,7 @@ async function writeServer(card, server, view) {
     const unchanged = outcome.state === 'unchanged' && outcome.code === 'no_changes';
     const confirmed = landed(outcome) || unchanged;
     const inDoubt = outcome.state === 'unknown';
-    if (!confirmed && outcome.state !== 'changed_elsewhere' && !inDoubt) { sayOutcome(server, outcome); return; }
+    if (!confirmed && outcome.state !== 'changed_elsewhere' && !inDoubt) { sayOutcome(server, outcome); return settleDoubt(); }
     if (confirmed && !newer()) dirty.delete(server);
     if (confirmed) {
         // A fresh GET can canonicalize the id and mask fields. Its receipt token identifies the
@@ -767,7 +774,7 @@ async function writeServer(card, server, view) {
     } else if (dirty.has(server) || inDoubt) {
         holdDraft(server, inDoubt ? UNCONFIRMED_CONFLICT : CHANGED_CONFLICT);
     }
-    if (inDoubt) return;
+    if (inDoubt) return settleDoubt();
     const read = await reload(view);
     void refreshStatus();
     if (confirmed && read === false && !newer()) {
@@ -784,7 +791,7 @@ async function writeServer(card, server, view) {
         if (live || newer()) openSavedEditor(view);
         else {
             view.savedAs = '';
-            showList(view, outcomeWords(outcome, `Added ${serverName(collected)}.${collected.enabled ? '' : ' It is off until you switch it on.'}`), identity);
+            showList(view, outcomeWords(outcome, fmt(collected.enabled ? 'Added {server}.' : 'Added {server}. It is off until you switch it on.', { server: serverName(collected) })), identity);
         }
     } else if (view.server && !dirty.has(view.server) && !newer()) {
         if (unchanged) setCardMessage(view.server, 'Already saved.', 'ok', 'save');
@@ -795,7 +802,7 @@ async function writeServer(card, server, view) {
 function sayNewerEdits(server, outcome) {
     const note = outcome.code === 'no_changes' ? 'The submitted settings were already saved. Your latest edits are unsaved.'
         : 'Earlier changes saved. Your latest edits are unsaved.';
-    setCardMessage(server, outcome.message ? `${note} ${outcome.message}` : note, 'warn', 'save');
+    setCardMessage(server, outcome.message ? fmt('{note} {message}', { note: { own: note }, message: outcome.message }) : note, 'warn', 'save');
 }
 
 function openSavedEditor(view) {
@@ -803,7 +810,7 @@ function openSavedEditor(view) {
     const server = view.server;
     const focus = editorFocus(view.host);
     view.savedAs = '';
-    view.server = null;  // the saved page now owns its draft; a retained tools/new can start again
+    view.server = null;  // the saved page now owns its draft; a retained Add form can start again
     view.ctx.openSettings?.(`tools/${id}`);
     if (editorView?.server === server && editorView.entry === id) focus?.(editorView.host);
 }
@@ -813,7 +820,7 @@ function openSavedEditor(view) {
 function showList(view, result, added = '', removedAt = -1) {
     view.ctx.openSettings?.('tools');
     if (!listView || !listShown(listView.ctx, 'tools')) return;
-    setResult(listView.el.querySelector('[data-entry-result]'), result);
+    setSaid(listView, 'list', { ...pressFor(), ...result });
     if (added) {
         const head = listView.el.querySelector(`[data-entry-id="${added}"]`);
         if (head) revealNewRow(head, head.querySelector('[data-entry-open]'));
@@ -832,7 +839,8 @@ function bindCardEvents(card, rowServer) {
         const link = event.target.closest('a[data-mcp-sign-in-link]');
         if (link) {
             event.preventDefault(); // through the host while the press is live (desktop shell, Telegram)
-            void openExternalViaHostBridge(link.getAttribute('href')).catch(() => {});
+            const current = signInParts(rowServer).link;
+            if (current && current === link.getAttribute('href') && !readIssue() && !dirty.has(rowServer) && !link.hidden) openProvider(current);
             return;
         }
         const button = event.target.closest('[data-mcp-sign-in-action]');
@@ -899,6 +907,7 @@ function bindCardEvents(card, rowServer) {
     card.querySelector('[data-editor-save]')?.addEventListener('click', () => void saveServer(card, rowServer));
     card.querySelector('[data-editor-discard]')?.addEventListener('click', async () => {
         if (saving.has(rowServer)) return;
+        setSaid(boundView, 'test', pressFor());
         const generation = draftGenerations.get(rowServer);
         saving.set(rowServer, 'discarding');
         paintEditorActions(boundView);
@@ -939,65 +948,84 @@ function bindCardEvents(card, rowServer) {
         setButtonBusy(event.target, true);
         const outcome = await entryWrite(rowServer, () => null, true);
         setButtonBusy(event.target, false);
-        if (outcome.state === 'changed_elsewhere' && dirty.has(rowServer)) {
-            holdDraft(rowServer, CHANGED_CONFLICT);
-            await reload(view);
-            return;
-        }
-        if (!landed(outcome) && outcome.state !== 'changed_elsewhere') { sayOutcome(rowServer, outcome); return; }
-        dirty.delete(rowServer);
+        const conflict = outcome.state === 'changed_elsewhere';
+        if (!landed(outcome) && !conflict) { sayOutcome(rowServer, outcome); return settleDoubt(); }
+        const held = conflict && dirty.has(rowServer);
+        if (held) holdDraft(rowServer, CHANGED_CONFLICT); else dirty.delete(rowServer);
         await reload(view);
         void refreshStatus();
-        if (editorView === view && editorShown(view)) showList(view, outcomeWords(outcome, `Removed ${name}.`), '', index);
+        if (!held && editorView === view && editorShown(view)) showList(view, outcomeWords(outcome, fmt('Removed {server}.', { server: name })), '', index);
     });
     card.querySelector('[data-mcp-test]')?.addEventListener('click', async () => {
-        const server = rowServer;
-        if (heldEditor(server)) return;
+        const server = rowServer, here = ownsVisit(boundView);
+        if (heldEditor(server) || saving.has(server)) return;
         const errors = validateHeaderFields(card, server, saved?.identity);
         if (errors.length) { refuse(card, server, errors[0]); return; }
         const generation = draftGenerations.get(server) || 0;
-        const stale = () => (draftGenerations.get(server) || 0) !== generation;
+        // Judged on the form the page shows now: a read can have drawn it anew, and that one counts its own edits.
+        const stale = () => (draftGenerations.get(boundView.server) || 0) !== (boundView.server === server ? generation : 0);
+        // A saved entry as shown is tested as that entry of the list its form came from (`server_id` alone); a draft holding its
+        // hidden values as its candidate, filled from that entry (its identity decides whose they are); others as typed.
+        const [candidate, shown] = [collectServer(server), savedMcpSecrets.get(server)];
+        const hidden = looksMasked(candidate.auth_token) || String(server.url || '').includes('://***@') || headerKeepsSavedValues(server);
+        const asSaved = Boolean(shown?.identity) && (hidden || !dirty.has(server));
+        const body = !asSaved ? { server: serverForTest(candidate) } : { server_id: shown.identity, ...(dirty.has(server) ? { server: candidate } : {}),
+            ...(shown.token ? { if_unchanged: { [KEY]: shown.token } } : {}) };
+        const press = testPress(askedOf(server), dirty.has(server), hidden && shown?.token);
+        const current = () => here() && holdsLine(boundView.visit, 'test', press);
+        const say = (words, fact, tested = false) => {
+            if (!current()) return;
+            // The form's refusal, warning or conflict stays before a Test's answer; a plain acknowledgement gives way to it.
+            if (!LOUD.includes(cardMessages.get(boundView.server)?.tone)) cardMessages.delete(boundView.server);
+            setSaid(boundView, 'test', receiptOf(press, words, { fact, basis: fact && null, attests: tested && asSaved && hidden }));
+        };
         setPending(server, 'test', true);
-        setCardMessage(server, 'Testing the connection...', 'muted', 'test');
-        let said;
+        setCardMessage(server, '');
+        say(['Testing the connection...', 'muted']);
+        let words, fact, tested = true;
         try {
-            // The saved identity lets the backend restore kept values; the
-            // candidate's own identity still decides which saved server they are.
-            const candidate = collectServer(server);
-            const urlMasked = String(server.url || '').includes('://***@');
-            const keep = saved?.identity && (looksMasked(candidate.auth_token) || urlMasked || headerKeepsSavedValues(server));
-            const body = keep ? { server_id: saved.identity, server: candidate } : { server: serverForTest(candidate) };
             const data = await jsonPost('/api/mcp/test', body, { rejectOkFalse: true });
             const warnings = (data.configuration_warnings || []).join(' ');
-            said = stale() ? ['This server changed while it was tested. Test again to check what the form holds now.', 'warn']
-                : [`The connection works. ${toolCountLabel(Number(data.tool_count || 0))} discovered. No tool was called.${warnings ? ' ' + warnings : ''}`, warnings ? 'warn' : 'ok'];
+            fact = stale() ? ['This server changed while it was tested.', 'warn']
+                : [`The connection works. ${toolCountLabel(Number(data.tool_count || 0))} discovered. No tool was called.`, 'ok'];
+            const more = stale() ? { own: 'Test again to check what the form holds now.' } : warnings;
+            words = more ? [fmt('{fact} {more}', { fact: { own: fact[0] }, more }), 'warn'] : fact;
         } catch (err) {
-            said = [`Test failed${stale() ? ' for an earlier draft' : ''}.`, 'danger', String(err && err.message ? err.message : err)];
+            words = fact = [`Test failed${stale() ? ' for an earlier draft' : ''}.`, 'danger', String(err && err.message ? err.message : err)];
+            if (current() && (listChanged(err) || testStale(err))) {
+                tested = false; // A refusal to test describes the conflict itself. Keep its advice, without retrying.
+                await reload(boundView);
+                fact = [listChanged(err) ? LIST_CHANGED_FACT : STEP_STALE_FACT, 'warn'];
+                words = [!listChanged(err) ? STEP_STALE : asSaved && dirty.has(server) ? DRAFT_CHANGED : LIST_CHANGED, 'warn'];
+            }
         }
-        if (editorView?.server === server) setCardMessage(server, said[0], said[1], 'test', said[2]);
+        say(words, fact, tested);
         setPending(server, 'test', false);
         await refreshStatus(); // a draft that asked for sign-in shows its Sign in
     });
     card.querySelector('[data-mcp-refresh]')?.addEventListener('click', async () => {
-        const server = rowServer;
-        if (heldEditor(server)) return;
-        setPending(server, 'refresh', true);
-        setCardMessage(server, 'Listing its tools again...', 'muted', 'refresh');
-        let said;
-        try {
-            // The saved catalog belongs to the saved identity (id, slug or name).
-            const data = await jsonPost('/api/mcp/refresh', { server_id: saved.identity }, { rejectOkFalse: true });
-            if (data.published === false) throw new Error(data.publication_error || 'Catalog was not published');
-            said = [`Listed again. ${toolCountLabel(Number(data.tool_count || 0))} discovered. No tool was called.`, 'ok'];
-        } catch (err) { said = ['Refresh failed.', 'danger', String(err && err.message ? err.message : err)]; }
-        await refreshStatus();
-        if (editorView?.server === server) setCardMessage(server, said[0], said[1], 'refresh', said[2]);
-        setPending(server, 'refresh', false);
+        if (heldEditor(rowServer)) return;
+        const current = ownsVisit(boundView), press = pressFor(askedOf(rowServer));
+        setPending(rowServer, 'refresh', true);
+        setSaid(boundView, 'refresh', receiptOf(press, ['Listing its tools again...', 'muted']));
+        let answer, failure = null;
+        // The saved catalog belongs to the saved identity (id, slug or name); its answer is read as a listing.
+        try { answer = await jsonPost('/api/mcp/refresh', { server_id: saved.identity, ...shownList() }); }
+        catch (err) { failure = err; }
+        if (current() && (listChanged(failure) || answer?.code === 'MCP_REFRESH_STALE')) await reload(boundView);
+        await statusNow();
+        setPending(rowServer, 'refresh', false);
+        if (!current()) return;
+        const live = liveOf(press.asked) || rowServer;
+        const button = dirty.has(live) ? '' : signInWords(signInParts(live).view);
+        const outcome = listChanged(failure) ? { text: LIST_CHANGED_FACT, tone: 'warn', next: 'Check the current settings, then try again.' }
+            : failure ? { text: 'Refresh failed.', tone: 'danger', details: String(failure.message || failure), next: '' }
+                : refreshOutcome(answer, { button });
+        const { text, tone, details, next, kind } = outcome;
+        setSaid(boundView, 'refresh', receiptOf(press, [[text, kind === 'auth' && !button ? '' : next].filter(Boolean).join(' '), tone, details],
+            { fact: [text, tone, details], basis: statusBasis(live) }));
     });
 }
-
-// Drop a literal mask, so a test without a saved identity never sends "***" as Bearer auth.
-const serverForTest = (server) => (looksMasked(server.auth_token) ? { ...server, auth_token: '' } : { ...server });
 
 // Remember only the control's location and selection. Header names identify their rows even when a read
 // reorders the map. A revealed value belongs to its old node and is put away before the next form is bound.
@@ -1027,51 +1055,64 @@ function editorFocus(host) {
     };
 }
 
-function drawEditor({ keepFocus = true } = {}) {
+function drawEditor({ keepFocus = true, restoreClientId } = {}) {
     const view = editorView;
     if (!view) return;
     const more = view.host.querySelector('[data-mcp-more]');
     const focus = keepFocus && editorFocus(view.host);
     resetSecretReveals(view.host);
-    if (!view.server) {
-        view.host.innerHTML = loaded ? '<p class="settings-page-lead">This server is no longer on the list.</p>' : '';
+    if (!view.server) {  // a page without one server of its own: the settings unread, its ID shared, or no saved server with it
+        const twins = twinsOf(view.entry);
+        const fallback = settingsUnread ? `<p class="settings-page-lead"><span class="ui-status" data-tone="warn">${UNREAD}</span> ${retryHtml()}</p>`
+            : twins.length > 1 ? twinsHtml(view.entry, twins.map((entry) => ({ entry, index: mcpServers.indexOf(entry),
+                on: settingFlagOn(entry.enabled), hidden: keepsHidden(entry) }))) + TO_LIST_HTML
+                : loaded ? `<p class="settings-page-lead">This server is no longer on the list.</p>${TO_LIST_HTML}` : '';
+        const quiet = (line) => `<span class="ui-result" ${line} role="status" data-mcp-quiet hidden></span>`;  // what was pressed before is still answered
+        if (view.fallback !== fallback) view.host.innerHTML = (view.fallback = fallback)
+            + signInResultHtml('begin', true) + quiet('data-mcp-refresh-result') + quiet('data-mcp-message') + quiet('data-entry-result');
+        paintSaid(view);
         return;
     }
+    view.fallback = undefined;
     if (more) moreOpen[more.open ? 'add' : 'delete'](view.server);
     view.host.innerHTML = editorHtml(view.server);
-    const message = cardMessages.get(view.server);  // a redraw keeps the result's Details as setResult wrote them
-    if (message?.details) setResult(view.host.querySelector('[data-mcp-message]'), message);
+    paintSaid(view);
     view.boundEntry = savedMcpSecrets.get(view.server);
-    view.host.querySelectorAll('[data-mcp-card]').forEach((card) => bindCardEvents(card, view.server));
+    const card = cardFor(view.server);
+    bindCardEvents(card, view.server);
+    restoreClientId?.();  // hide stale steps after restoring the public field, without hiding its open Sign-in options
+    if (view.checking) paintSignIn(card, view.server);
     paintEditorActions(view);
     if (focus) focus(view.host);
 }
 
-const VIA = { streamable_http: 'HTTP', sse: 'SSE', stdio: 'Local program' };
-
-/** A server's head on the list: its name and the sign of where its press leads, its state in the status's own words and
- *  how it is reached; Sign in when the status asks for it; its switch alone ends it. Pressing the head opens its page. */
-function headHtml(server) {
-    const unavailable = mcpStatusEnvelope === null;
-    const need = unavailable ? '' : signInNeed(server);
+/** A server's head on the list: its name and the sign of where its press leads, its state in the status's own words, how
+ *  it is reached and its ID (the name a message elsewhere, such as Telegram's, gives its page); Sign in when the status asks
+ *  for it; its switch alone ends it. Pressing the head opens its page. Entries that share an ID have no switch or Sign in:
+ *  none of them runs, and their page says how to tell them apart. */
+function headHtml(server, twin) {
+    const id = pageId(server);
+    const issue = readIssue() || (twin ? 'Duplicate server ID · not used' : '');
+    const need = issue ? '' : signInNeed(server);
     const busy = wanted.has(server);
-    return `<div class="ui-row settings-head" data-entry-id="${escapeHtml(pageId(server))}"${need ? ' data-actions' : ''}>
+    return `<div class="ui-row settings-head" data-entry-id="${escapeHtml(id)}"${need ? ' data-actions' : ''}>
         <span class="settings-head-glyph" aria-hidden="true">${controlIcon('plug', 16)}</span>
         <button type="button" class="settings-head-open ui-hit-area" data-entry-open>
             <span class="ui-row-title"><span>${doorNameHtml(serverName(server))}</span></span>
-            <span class="ui-row-meta">${stateHtml(server, unavailable)}<span> · ${VIA[server.transport] || escapeHtml(String(server.transport))}</span></span>
+            <span class="ui-row-meta">${stateHtml(server, issue)}<span> · ${VIA[server.transport] || escapeHtml(String(server.transport))} · ID </span><span data-i18n-skip data-entry-server-id>${escapeHtml(id)}</span></span>
         </button>
         <div class="ui-row-actions">${need ? `<button type="button" class="btn btn-default btn-sm" data-entry-sign-in>${need}</button>` : ''}
-            ${switchHtml(`data-entry-switch aria-label="Use ${escapeHtml(serverName(server))}"${busy ? ' disabled aria-busy="true"' : ''}`, busy ? wanted.get(server) : Boolean(server.enabled))}</div>
+            ${twin ? '' : switchHtml(`data-entry-switch aria-label="${escapeHtml(fmt('Use {server}', { server: serverName(server) }))}"${busy ? ' disabled aria-busy="true"' : ''}`, busy ? wanted.get(server) : Boolean(server.enabled))}</div>
     </div>`;
 }
 
 // The card's lead: what is listed and the catalog estimate from the same status read.
 function envelopeWords() {
     const envelope = mcpStatusEnvelope;
-    if (envelope === null) return { text: STATUS_UNAVAILABLE, tone: 'warn' };
+    const issue = readIssue();
+    if (issue) return { text: issue, tone: 'warn' };
     if (!envelope) return { text: '', tone: '' };
-    if (!envelope.sdk_available) return { text: `MCP servers cannot run: ${envelope.sdk_error || 'install `mcp>=1.10` to use them.'}`, tone: 'warn' };
+    if (!envelope.sdk_available) return { text: fmt('MCP servers cannot run: {error}', { error: envelope.sdk_error || { own: 'install `mcp>=1.10` to use them.' } }), tone: 'warn' };
     if (!envelope.enabled) return { text: 'All MCP servers are off. Their settings are kept.', tone: '' };
     const servers = Array.isArray(envelope.servers) ? envelope.servers : [];
     const tools = servers.reduce((sum, s) => sum + Number(s.tool_count || 0), 0);
@@ -1084,11 +1125,6 @@ function envelopeWords() {
     return { text: `${configured} server${configured === 1 ? '' : 's'} configured, ${toolCountLabel(tools)} discovered.`, estimate, tone: '' };
 }
 
-function paintListEstimate(lead, estimate) {
-    const line = lead?.querySelector('[data-mcp-global-estimate]');
-    const text = estimate ? ` ${estimate}` : '';
-    if (line && line.textContent !== text) line.textContent = text;
-}
 
 function paintList() {
     const view = listView;
@@ -1096,26 +1132,31 @@ function paintList() {
     const lead = view.el.querySelector('[data-mcp-global]');
     const words = envelopeWords();
     if (lead) {
-        const status = lead.querySelector('[data-mcp-global-status]');
-        if (status.textContent !== words.text) status.textContent = words.text;
-        paintListEstimate(lead, words.estimate);
+        paintLine(lead.querySelector('[data-mcp-global-status]'), words.text, false);
+        paintLine(lead.querySelector('[data-mcp-global-estimate]'), words.estimate ? ` ${words.estimate}` : '', false);
         lead.classList.toggle('ui-status', Boolean(words.tone));
         if (words.tone) lead.dataset.tone = words.tone; else delete lead.dataset.tone;
         lead.hidden = !words.text;
     }
+    const retry = view.el.querySelector('[data-mcp-status-retry]');
+    if (retry) retry.hidden = !readIssue();
+    const claims = new Map();  // page id -> how many saved entries claim it, counted once for every head
+    for (const server of mcpServers) if (isServer(server)) claims.set(pageId(server), (claims.get(pageId(server)) || 0) + 1);
     // A held form whose entry is gone has no head of its own: one opener leads to it, so its Discard stays reachable.
-    const absent = [...heldDrafts].filter(([id]) => !mcpServers.some((server) => isServer(server) && pageId(server) === id));
+    const absent = [...heldDrafts].filter(([id]) => !claims.has(id));
     const keptHeads = absent.map(([id, server]) => `<div class="ui-row settings-head" data-entry-id="${escapeHtml(id)}">
         <span class="settings-head-glyph" aria-hidden="true">${controlIcon('plug', 16)}</span>
         <button type="button" class="settings-head-open ui-hit-area" data-entry-open>
-            <span class="ui-row-title">${escapeHtml(serverName(server))}</span>
-            <span class="ui-row-meta"><span class="ui-status" data-tone="warn">Unsaved changes · not on the saved list</span></span>
+            <span class="ui-row-title" data-i18n-authored>${escapeHtml(serverName(server))}</span>
+            <span class="ui-row-meta"><span class="ui-status" data-tone="warn">${HELD_STATE}</span></span>
         </button></div>`).join('');
-    const heads = !loaded ? '' : !mcpServers.length ? (keptHeads || '<p class="settings-card-lead">No MCP server yet. Add one, or import an mcp.json from Claude Code, Cursor or Codex.</p>')
-        : keptHeads + mcpServers.map((server, index) => (isServer(server) && pageId(server) ? headHtml(server)
+    const heads = !loaded ? ''
+        : !mcpServers.length ? (keptHeads || '<p class="settings-card-lead">No MCP server yet. Add one, or import an mcp.json from Claude Code, Cursor or Codex.</p>')
+        : keptHeads + mcpServers.map((server, index) => (isServer(server) && pageId(server) ? headHtml(server, claims.get(pageId(server)) > 1)
             : `<div class="ui-row settings-row" data-mcp-invalid="${index}"><p class="ui-row-title">Entry ${index + 1} cannot be read</p>
                 <p class="ui-row-meta"><span>It is kept as it is until you remove it.</span></p>
                 <div class="ui-row-actions"><button type="button" class="btn btn-danger btn-sm" data-mcp-invalid-remove>Remove</button></div></div>`)).join('');
+    paintSaid(view);
     if (view.heads === heads) return;
     const list = view.el.querySelector('[data-tools-list]');
     const doc = list.ownerDocument;
@@ -1126,7 +1167,7 @@ function paintList() {
     if (held?.[0] && held[1]) list.querySelector(`[data-entry-id="${held[0]}"] [${held[1]}]`)?.focus?.({ preventScroll: true });
 }
 
-let statusRead = null;
+let [statusRead, settingsLanding] = [null, null];  // the status read on its way; the settings read on its way (reload)
 let lastReconnect;
 /** Both sections hear the same socket event. Retire the pre-reconnect GET once, before either section reads. */
 export function retireMcpStatusRead(event) {
@@ -1140,22 +1181,41 @@ export function retireMcpStatusRead(event) {
 /** The last completed read, including failure, for a summary returning to the screen. */
 export const mcpStatusSeen = () => mcpStatusEnvelope;
 
+/** Read the status. `join` shares the read on its way; 'now' only one begun in this same turn, so none older than the call. */
 export function refreshStatus({ join = false } = {}) {
-    if (join && statusRead) return statusRead.done;
+    if (statusRead && (join === 'now' ? statusRead.now : join)) return statusRead.done;
     const controller = new AbortController();
-    const read = { controller };
-    read.done = fetchJson('/api/mcp/status', { cache: 'no-store', signal: controller.signal }).catch(() => null).then((result) => {
+    const read = { controller, now: true };
+    queueMicrotask(() => { read.now = false; });
+    const fetchStatus = (asked = editorView?.visit.test?.asked, edit = asked?.edit) => fetchJson('/api/mcp/status', { cache: 'no-store', signal: controller.signal })
+        .then(result => {
+            if (statusRead !== read || !Array.isArray(result?.servers)) return null;
+            observeTestList(asked, result.server_list_token, edit);
+            return result;
+        }, () => null);
+    // Wait for pending Settings, then retry the pair once if the revisions still differ (statusOf ignores mismatches).
+    const named = (status) => typeof status?.server_list_token === 'string' && status.server_list_token !== listToken
+        && statusRead === read && Boolean(listView || editorView);
+    read.done = fetchStatus().then(async (status) => {
+        while (named(status) && settingsLanding) await settingsLanding;
+        if (named(status) && listToken) { await reload(editorOwns(editorView) ? editorView : listView); if (named(status)) status = await fetchStatus(); }
         if (statusRead !== read) return;
-        const status = Array.isArray(result?.servers) ? result : null;
         mcpStatusEnvelope = status;
-        if (status) mcpStatusByServer = Object.fromEntries(status.servers.filter((entry) => entry?.id).map((entry) => [entry.id, entry]));
-        // The list and summaries say failure; the mounted editor keeps its last read and sign-in fields.
+        if (status) [statusList, mcpStatusByServer] = [status.server_list_token, Object.fromEntries(status.servers.filter((entry) => entry?.id).map((entry) => [entry.id, entry]))];
+        if (status && !unpaired()) retainSignIns(signIns, mcpServers, targetOf, savedMcpSecrets, statusOf);
+        // A failed read is said with its Retry on the list, the open page and the summaries; the page keeps its last
+        // facts and tools and what the owner typed, but offers no step the status made (a stale Sign in).
         globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:mcp-status-updated', { detail: status }));
-        if (status) paintStatus();
-        else paintList();
+        paintStatus();
     }).finally(() => { if (statusRead === read) statusRead = null; });
     statusRead = read;
     return read.done;
+}
+
+/** The same for what goes on from the answer: a newer read can replace this one on its way, and then only that one's stands. */
+async function statusNow(options) {
+    await refreshStatus(options);
+    while (statusRead) await statusRead.done;
 }
 
 /** Connect tools settled. Read the list when mounted and publish its passive status to both sections. */
@@ -1169,15 +1229,25 @@ async function reload(origin, releaseDraft) {
     const otherPage = () => origin && editorView && editorView !== origin && editorShown(editorView)
         && (!origin.server || editorView.server !== origin.server);
     if (!releaseDraft && (otherPage() || saving.get(origin?.server) === 'discarding')) return;
-    const read = ++reloadSerial;
-    const before = savedGeneration;
-    let settings;
-    try { settings = await (editorView?.ctx || listView?.ctx).readSettings(); } catch { return false; }  // the views keep what they show
+    const read = ++reloadSerial, before = savedGeneration, edit = editorView?.visit.test?.asked?.edit;
+    // A failed read keeps the last actual document; a status naming another list waits for this one (refreshStatus).
+    const landing = settingsLanding = (async () => (editorView?.ctx || listView?.ctx).readSettings())().catch(() => undefined);
+    const settings = await landing;
+    if (settingsLanding === landing) settingsLanding = null;
     // Another form has its own read. Rebuilding it for a previous page's operation would drop its caret.
     if (read !== reloadSerial || (!releaseDraft && otherPage())) return;
     if (before !== savedGeneration) return reload(origin, releaseDraft);  // another editor saved while this read was on its way
-    if (!Array.isArray(settings?.[KEY]) || (releaseDraft && !releaseDraft())) return false;
-    applyMcpSettings(settings);
+    const wasUnread = settingsUnread;
+    settingsUnread = !Array.isArray(settings?.[KEY]);
+    if (settingsUnread && !wasUnread) {
+        if (editorView && !editorView.server && editorShown(editorView)) drawEditor();
+        paintStatus();
+    }
+    if (settingsUnread) return false;
+    if (releaseDraft && !releaseDraft()) { if (wasUnread) paintStatus(); return false; }
+    const apart = unpaired();
+    applyMcpSettings(settings, edit);
+    if (wasUnread || apart !== unpaired()) paintEditorStatus();  // its status pairs, or no longer pairs, with the list shown
     return true;
 }
 
@@ -1197,7 +1267,7 @@ async function importServers(ctx, result) {
         draftUrl: (index) => isServer(mcpServers[index]) ? String(mcpServers[index].url || '') : '',
         onApply: async (entries) => {
             let fresh;
-            try { fresh = await ctx.readSettings(); } catch { return { state: 'refused', message: 'The servers could not be read.' }; }
+            try { fresh = await ctx.readSettings(); } catch { return { state: 'refused', message: tx('The servers could not be read.') }; }
             const list = Array.isArray(fresh[KEY]) ? [...fresh[KEY]] : [];
             for (const entry of entries) {
                 if (entry.action === 'add') { list.push({ ...entry.patch }); continue; }
@@ -1224,7 +1294,7 @@ function mountList(container, { path, ctx }) {
         <section class="ui-card settings-card" data-setting-row="${KEY}">
             <div class="settings-card-head"><h3 class="settings-card-title">Servers</h3>
                 <span class="ui-result" data-entry-result role="status" aria-live="polite"></span>
-                <div class="ui-section-actions"><button type="button" class="btn btn-default btn-sm" data-tools-add>Add server</button></div></div>
+                <div class="ui-section-actions">${retryHtml(true)}<button type="button" class="btn btn-default btn-sm" data-tools-add>Add server</button></div></div>
             <p class="settings-card-lead" data-mcp-global hidden><span data-mcp-global-status></span><span data-mcp-global-estimate data-i18n-fmt="mcp.catalog.estimate"></span></p>
             <div class="settings-rows" data-tools-list></div>
         </section>
@@ -1233,24 +1303,24 @@ function mountList(container, { path, ctx }) {
         <section class="ui-card settings-card"><details class="ui-disclosure" data-settings-fold>
             <summary>More: timeout, import, refresh</summary>
             <div class="settings-rows">${rows(true)}</div></details></section>`;
-    const view = { el: container, ctx, heads: null };
+    const view = { el: container, path, ctx, heads: null, visit: {} };
     listView = view;
     const bound = bindSettingRows(container, { ask: ctx.ask, custom, openDoor: (row, opener) => ctx.openSettings?.(row.control.to, { opener }) });
-    const entryResult = () => container.querySelector('[data-entry-result]');
     const serverOf = (node) => { const id = node?.closest('[data-entry-id]')?.dataset.entryId;
         return mcpServers.find((server) => isServer(server) && pageId(server) === id) || heldDrafts.get(id); };
     const actionResult = (button) => button.closest('[data-setting-row]')?.querySelector('[data-setting-result]');
     const onClick = async (event) => {
         const hit = (selector) => event.target.closest?.(selector);
         const add = hit('[data-tools-add]');
-        if (add) { ctx.openSettings('tools/new', { opener: add }); return; }
+        if (add) { ctx.openSettings(MCP_ADD_PATH, { opener: add }); return; }
+        if (hit('[data-mcp-status-retry]')) { void refreshStatus(); void read(); return; }
         const action = hit('[data-tools-action]');
         if (action?.dataset.toolsAction === 'tools:import') { void importServers(ctx, actionResult(action)); return; }
         if (action) {  // every saved server lists its tools again
             const say = (text, tone, details = '') => setResult(actionResult(action), { text, tone, details });
             setButtonBusy(action, true);
             say('Listing every server again...', 'muted');
-            await jsonPost('/api/mcp/refresh', {}, { rejectOkFalse: true }).then(() => say('Listed again. No tool was called.', 'ok'),
+            await jsonPost('/api/mcp/refresh', {}, { rejectOkFalse: true }).then((data) => say(...listingSummary(data)),
                 (err) => say('Refresh failed.', 'danger', String(err?.message || err)));
             setButtonBusy(action, false);
             await refreshStatus();
@@ -1258,17 +1328,15 @@ function mountList(container, { path, ctx }) {
         }
         if (hit('[data-mcp-invalid-remove]')) {
             // An entry with no identity: the list's own write finds the first such entry.
+            const press = pressFor();
             const outcome = await writeEntry(KEY, '', null, { name: 'this entry', ask: ctx.ask });
             await reload(view);
-            if (listView === view && listShown(ctx, path)) setResult(entryResult(), outcomeWords(outcome, 'Removed.'));
+            if (listView === view && routeOwns(ctx, path)) setSaid(view, 'list', { ...press, ...outcomeWords(outcome, 'Removed.') });
             return;
         }
         const server = serverOf(event.target);
         if (!server) return;
-        if (hit('[data-entry-sign-in]')) {
-            void signInAction(null, server, 'begin', (text, tone, details = '') => setResult(entryResult(), { text, tone, details }));
-            return;
-        }
+        if (hit('[data-entry-sign-in]')) { void signInAction(null, server, 'begin'); return; }
         if (!hit('.ui-switch')) ctx.openSettings(`tools/${pageId(server)}`, { opener: hit('[data-entry-open]') });
     };
     const onChange = (event) => {
@@ -1279,11 +1347,23 @@ function mountList(container, { path, ctx }) {
     container.addEventListener('change', onChange);
     // Its rows are painted by a read only while the list is the page on screen (a server's page over it, or another
     // place, waits for the shell's "shown" signal); its heads are drawn either way, so a Save or Remove lands on them.
-    const read = () => { void refreshStatus({ join: true }); return reload(view).then(() => { if (listShown(ctx, path)) bound.paint(); }); };
-    const onShown = (event) => { if (event.detail?.path === path) void read(); };
+    const read = () => {
+        const check = view.checking = Promise.all([statusNow({ join: true }), reload(view)]);
+        paintSaid(view);
+        return check.then(() => {
+            if (view.checking !== check) return;
+            view.checking = null;
+            if (listView === view && listShown(ctx, path)) { bound.paint(); paintSaid(view); }
+        });
+    };
+    const onShown = (event) => {
+        if (event.detail?.path !== path || !routeOwns(ctx, path)) return;
+        if (!event.detail.passive) view.visit = {};
+        void read();
+    };
     // The client's own switch changes what the status says about every server.
     const onSaved = (event) => { if (event.detail?.source === 'settings-row' && event.detail.page === 'tools') void refreshStatus(); };
-    const onLanguage = () => paintListEstimate(container.querySelector('[data-mcp-global]'), envelopeWords().estimate);
+    const onLanguage = () => paintList();  // its heads and its lead name servers and errors in phrases of the interface's language
     globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
     globalThis.window?.addEventListener('ouro:settings-updated', onSaved);
     globalThis.window?.addEventListener('ouro:language-changed', onLanguage);
@@ -1302,52 +1382,79 @@ function mountList(container, { path, ctx }) {
 
 /** A server's page: drawn at once from what the last read holds, then read again (a typed form keeps its text). */
 function mountEditor(container, { path, ctx }, entry) {
-    if (entry === 'new') draftServer ||= emptyServer();
-    const view = { host: container, path, entry, ctx, server: entry === 'new' ? draftServer : serverOfPage(entry) };
+    const adding = entry === MCP_ADD_ENTRY;  // Add's form; a server whose ID is `new` has its own page
+    if (adding) draftServer ||= emptyServer();
+    const view = { host: container, path, entry, ctx, server: adding ? draftServer : serverOfPage(entry), visit: {} };
     editorView = view;
     drawEditor();
-    const read = () => { void refreshStatus({ join: true }); return reload(view); };
-    // A retained origin can come back after another server occupied this section. It becomes the one editor
-    // receiving reads and write outcomes again; the same form still owns its bindings and its draft.
+    nameEditor(view.server);
+    // Keep a warm form, but wait for both new reads before sign-in. While this window holds a provider's page for the connection,
+    // a status asked for before this entry may still name a sign-in another window has replaced since, so it is not shared.
+    const read = () => {
+        const settings = reload(view), card = cardFor(view.server);
+        const join = signIns.get(targetOf(view.server))?.url ? 'now' : true;
+        const check = view.checking = Promise.all([statusNow({ join }), settings]);
+        if (card && editorShown(view)) paintSignIn(card, view.server);
+        void check.then(() => {
+            if (view.checking !== check) return;
+            view.checking = null;
+            if (editorView === view) paintEditorStatus();
+        });
+        return settings;
+    };
+    const onClick = (event) => {
+        if (event.target?.closest?.('[data-mcp-status-retry]')) { void refreshStatus(); void read(); }
+        const toList = event.target?.closest?.('[data-mcp-to-list]');
+        if (toList) ctx.openSettings('tools', { opener: toList });
+    };
+    container.addEventListener('click', onClick);
     const onShown = (event) => {
-        if (event.detail?.path !== path || !editorShown(view)) return;
+        if (event.detail?.path !== path || !editorOwns(view)) return;
         editorView = view;
-        if (view.savedAs && (entry !== 'new' || dirty.has(view.server))) { openSavedEditor(view); return; }
+        if (!event.detail.passive) view.visit = {};  // the shell can reuse this mounted page after Back
+        if (!editorShown(view)) { void read(); return; }
+        if (view.savedAs && (!adding || dirty.has(view.server))) { openSavedEditor(view); return; }
         view.savedAs = '';
-        // A jump may retain tools/new even after its draft was discarded or saved.
-        if (entry === 'new' && (!draftServer || view.server !== draftServer)) {
+        if (adding && (!draftServer || view.server !== draftServer)) {
             view.server = draftServer ||= emptyServer();
             drawEditor({ keepFocus: false });
-        } else if (entry !== 'new' && (view.server !== serverOfPage(entry) || view.boundEntry !== savedMcpSecrets.get(view.server))) {
+        } else if (!adding && (view.server !== serverOfPage(entry) || view.boundEntry !== savedMcpSecrets.get(view.server))) {
             view.server = serverOfPage(entry);
             drawEditor();
-        } else {
-            paintEditorStatus();
-        }
+        } else paintEditorStatus();
         void read();
     };
-    const onLanguage = () => {
-        if (editorView === view && view.server) paintEditorWeight(cardFor(view.server), view.server);
-    };
+    const onLanguage = () => { const card = editorView === view && view.server && cardFor(view.server); if (card) paintPhrases(card, view.server); };
     globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
     globalThis.window?.addEventListener('ouro:language-changed', onLanguage);
     const handle = { unsaved: () => Boolean(view.server && dirty.has(view.server)), unmount() {
         if (editorView === view) editorView = null;
         resetSecretReveals(container);
+        container.removeEventListener('click', onClick);
         globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown);
         globalThis.window?.removeEventListener('ouro:language-changed', onLanguage);
     } };
     return read().then(() => handle);  // the shell titles the page once the read names the server
 }
 
-const serverOfPage = (id) => heldDrafts.get(id) || mcpServers.find((server) => isServer(server) && pageId(server) === id) || null;
-// A page mounted by a section knows whether it is the page on screen; one mounted outside a section is taken as shown.
-const listShown = (ctx, path) => typeof ctx?.onScreen !== 'function' || ctx.onScreen(path);
-const editorShown = (view) => Boolean(view?.host.isConnected && listShown(view.ctx, view.path));
+// A server's page is titled by its name as written, a held draft's too, and one ID several entries share by that ID; Add's by its own words (`title` below).
+function nameEditor(server) {
+    const { ctx, entry, path } = editorView, name = server ? (isLive(server) || heldDrafts.get(entry) === server) && serverName(server) : twinsOf(entry).length > 1 && entry;
+    if (name) ctx.setLiteralTitle?.(name); else ctx.refreshTitle?.(path);
+}
+function serverOfPage(id) {
+    const own = twinsOf(id);
+    return own.length > 1 ? null : heldDrafts.get(id) || own[0] || null;
+}
+function ownsVisit(view) {
+    const visit = view.visit;
+    return () => view.visit === visit && (view.host ? view === editorView && editorOwns(view) : view === listView && routeOwns(view.ctx, view.path));
+}
 const entryOf = (path) => { try { return decodeURIComponent(String(path).split('/')[1] || ''); } catch { return ''; } };
 
 registerSettingsPage('tools', {
-    title: (path) => { const id = entryOf(path); return !id ? 'MCP servers' : id === 'new' ? 'New server' : NAMES.get(id) || 'MCP server'; },
+    title: (path) => { const id = entryOf(path), draft = heldDrafts.get(id);
+        return !id ? 'MCP servers' : id === MCP_ADD_ENTRY ? 'New server' : draft && serverOfPage(id) === draft ? serverName(draft) : NAMES.get(id) || 'MCP server'; },
     mount: (container, page) => (entryOf(page.path) ? mountEditor(container, page, entryOf(page.path)) : mountList(container, page)),
 });
 
@@ -1357,7 +1464,7 @@ function sameClientEntry(view, next) {
     const after = savedMcpSecrets.get(next);
     if (!server?.id || server.id !== next?.id || !before?.token || !after?.token || before !== savedMcpSecrets.get(server)
         || before.submitted || after.submitted || before.read !== after.read || before.enabled !== after.enabled
-        || dirty.has(server) || heldEditor(server) || heldEditor(next) || saving.has(server) || signInBusy.has(server)
+        || dirty.has(server) || heldEditor(server) || heldEditor(next) || saving.has(server) || signIns.get(targetOf(server))?.busy
         || !['streamable_http', 'sse'].includes(server.transport) || server.auth_token || headerKeepsSavedValues(server)) return false;
     try {
         const url = new URL(before.url);
@@ -1365,33 +1472,14 @@ function sameClientEntry(view, next) {
     } catch { return false; } // no readable address
 }
 
-// A redraw binds all actions to the current entry and slot. Only the public client ID crosses that redraw.
-function clientIdDraft(host) {
-    const signIn = host.querySelector('[data-mcp-sign-in]');
-    const input = signIn?.querySelector('[data-mcp-sign-in-client-id]');
-    if (!input || signIn.querySelector('[data-mcp-sign-in-link]')) return null;
-    const key = signIn.dataset.signInKey;
-    const { value, selectionStart, selectionEnd, selectionDirection } = input;
-    const open = input.closest('details').open;
-    const focused = host.ownerDocument?.activeElement === input;
-    return () => {
-        const current = host.querySelector('[data-mcp-sign-in]');
-        const field = current?.querySelector('[data-mcp-sign-in-client-id]');
-        if (!field || current.dataset.signInKey !== key) return;
-        field.value = value || '';
-        field.closest('details').open = open;
-        if (!focused || !open) return;
-        field.focus({ preventScroll: true });
-        if (typeof selectionStart === 'number') field.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
-    };
-}
-
 /** Take a read of the settings: the servers become the drafts of their forms. A form that holds unsaved text keeps
  *  it while its saved entry is the one it was read from; when that entry changed or went elsewhere, the form is held
  *  by its saved identity until the owner discards it. The views on screen are drawn from the result. */
-export function applyMcpSettings(settings) {
+export function applyMcpSettings(settings, afterEdit) {
     const incoming = Array.isArray(settings?.MCP_SERVERS) ? settings.MCP_SERVERS : [];
     const token = settings?._meta?.tokens?.[KEY];
+    observeTestList(editorView?.visit.test?.asked, token, afterEdit); // this read becomes the form, even if it began before Test
+    listToken = typeof token === 'string' ? token : '';
     const previousServers = mcpServers;
     const uniqueIncoming = id => incoming.filter(row => isServer(row) && canonicalServerId(serverIdentity(row)) === id).length === 1;
     const uniquePrevious = id => previousServers.filter(row => isServer(row) && pageId(row) === id).length === 1;
@@ -1416,10 +1504,10 @@ export function applyMcpSettings(settings) {
         const unchanged = savedPrevious && savedPrevious.read === read
             && savedPrevious.enabled === settingFlagOn(s.enabled) && !savedPrevious.submitted
             && !dirty.has(previous) && !held.has(previous) && !saving.has(previous);
-        let kept = typed.get(read);
+        let kept = typed.has(read) && uniqueIncoming(id) ? typed.get(read) : null;
         if (!kept && unchanged) {
             if (savedPrevious.token === token) kept = previous;
-            else if (editorView?.server === previous && editorShown(editorView) && id && savedPrevious.url !== HEADER_PLACEHOLDER
+            else if (editorView?.server === previous && editorOwns(editorView) && id && savedPrevious.url !== HEADER_PLACEHOLDER
                 && uniqueIncoming(id) && uniquePrevious(id)) {
                 // Same mounted form and slot, not necessarily the same list revision. Refresh the clean write
                 // baseline and put any revealed values away as a redraw would, without replacing form fields.
@@ -1463,10 +1551,11 @@ export function applyMcpSettings(settings) {
         };
         if (!kept || submitted) savedMcpSecrets.set(server, savedEntry(s, submitted ? baseline.token : token));
         else baseline.enabled = settingFlagOn(s.enabled);
-        if (pageId(server)) NAMES.set(pageId(server), serverName(server));
+        if (id) NAMES.set(id, NAMES.has(id) ? id : serverName(s));
         return server;
     });
     loaded = true;
+    retainSignIns(signIns, mcpServers, targetOf, savedMcpSecrets);
     for (const draft of drafts) if (!mcpServers.includes(draft)) heldDrafts.set(pageId(draft), draft);
     for (const draft of heldDrafts.values()) {
         setCardMessage(draft, conflictWords(draft), 'warn', 'conflict');
@@ -1475,34 +1564,23 @@ export function applyMcpSettings(settings) {
     // A server's form is drawn again only while its page is the one on screen (section_levels.js onScreen): a read that
     // lands after the owner left or covered it leaves the form as it stands, and the shell's "shown" signal reads and
     // draws it when it comes back. The list is drawn either way: a Save or Remove lands on the list it returns to.
-    if (editorView && editorView.entry !== 'new' && !editorView.savedAs && saving.get(editorView.server) !== 'writing' && editorShown(editorView)) {
+    if (editorView && editorView.entry !== MCP_ADD_ENTRY && !editorView.savedAs && saving.get(editorView.server) !== 'writing' && editorShown(editorView)) {
         const [was, next] = [editorView.server, serverOfPage(editorView.entry)];
+        nameEditor(next);
         if (next !== was || !next || editorView.boundEntry !== savedMcpSecrets.get(next)) {
             const before = previousServers.indexOf(was), after = mcpServers.indexOf(next);
             const id = editorView.entry;
             const restoreClientId = before >= 0 && after >= 0 && before !== after && uniquePrevious(id) && uniqueIncoming(id)
                 && sameClientEntry(editorView, next) ? clientIdDraft(editorView.host) : null;
             editorView.server = next;
-            drawEditor();
-            restoreClientId?.();
-        } else paintUse();
+            drawEditor({ restoreClientId });
+        } else { paintUse(); paintSaid(); }
     }
     paintList();
 }
 
 function isServer(server) {
     return Boolean(server) && typeof server === 'object' && !Array.isArray(server);
-}
-
-/** One server as Save and Test send it; header rows decide headers and the legacy pair. */
-function collectServer(s) {
-    return {
-        ...s, id: String(s.id || '').trim(), name: String(s.name || '').trim(), enabled: settingFlagOn(s.enabled),
-        transport: String(s.transport || 'streamable_http'), url: String(s.url || '').trim(), command: String(s.command || '').trim(),
-        args: s.args ?? [], auth_header: String(s.auth_header || 'Authorization').trim() || 'Authorization',
-        auth_token: String(s.auth_token || ''), allowed_tools: Array.isArray(s.allowed_tools) ? s.allowed_tools.map(String) : [],
-        schemas_at_start: isPinned(s), ...credentialPayload(s),
-    };
 }
 
 /** Every field an import Apply could overwrite or match on, raw header rows and order included. */

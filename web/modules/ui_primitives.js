@@ -157,7 +157,7 @@ export function setResult(node, { text = '', tone = 'muted', details = '', ends 
     node.textContent = authored ? '' : words;
     if (authored && words) {
         const message = node.ownerDocument.createElement('span');
-        message.dataset.i18nAuthored = '';
+        message.dataset[authored === 'server' ? 'i18nServer' : 'i18nAuthored'] = '';
         message.textContent = words;
         node.append(message);
     }
@@ -237,7 +237,8 @@ function serverSentence(body) {
 /** Owner words for a failed action: when Ouroboros answered with a reason for a person (its body's sentence), that
  * reason; generic words, keyed on typed fields only (a TypeError without a response, `err.status`,
  * `err.body.reason_code`), when it could not be reached or answered without one; never words read out of an error's
- * own message. The raw text comes back as `details`. */
+ * own message. The raw text comes back as `details`. `authored` marks the answer's words: `'server'` for this server's,
+ * true for anyone else's (a skill's). */
 export function errorWords(err, { authored = false } = {}) {
     const status = Number(err?.status);
     const code = err?.body?.reason_code;
@@ -251,5 +252,5 @@ export function errorWords(err, { authored = false } = {}) {
     else if (status === 404) text = "Ouroboros couldn't find this.";
     else if (status >= 400) text = "Ouroboros didn't accept this.";
     else text = "Didn't work.";
-    return { text, tone: 'danger', details: rawErrorText(err), ...(authored && said && text === said && { authored: true }) };
+    return { text, tone: 'danger', details: rawErrorText(err), ...(authored && said && text === said && { authored }) };
 }

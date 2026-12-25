@@ -89,10 +89,8 @@ def full_loop(tmp_path, monkeypatch):
 
 
 def select_completion(f, **selected):
-    """Main selects a completion, acknowledging the owner-source facts the host observed."""
-    subject = {"owner_source_sha256": f.ctx._acceptance_observation["owner_source_sha256"]}
-    arguments = {"action": "finish", **selected, "acceptance_subject": subject}
-    return {"content": None, "tool_calls": [call("finish_task", arguments, f"finish-{f.model_step}")]}
+    """Main selects a completion; the host acknowledges the input its request carried."""
+    return {"content": None, "tool_calls": [call("finish_task", {"action": "finish", **selected}, f"finish-{f.model_step}")]}
 
 
 # ---------------------------------------------------------------------------
@@ -319,9 +317,8 @@ def test_every_send_of_one_execution_extends_the_previous_send(full_loop, monkey
 
     assert result == ANSWER, (result, f.progress)
     assert len(f.model_inputs) >= 5, f.model_inputs
-    # The held completion left its control and the owner-source observation in the next send.
-    held = json.dumps(f.model_inputs[1], ensure_ascii=False)
-    assert "[DELIVERY_FINALIZATION_CONTROL]" in held and "[ACCEPTANCE_SUBJECT_OBSERVATION]" in held
+    held = json.dumps(f.model_inputs[1], ensure_ascii=False)  # the held completion left its control in the next send
+    assert "[DELIVERY_FINALIZATION_CONTROL]" in held and "owner_source_sha256" not in held
     _assert_prefix_chain(f.model_inputs)
     assert _prefix_breaks(f.events) == []
     assert "prompt_prefix_breaks" not in usage
@@ -434,7 +431,7 @@ def test_predicted_pressure_keeps_the_append_only_prefix_without_automatic_recla
         if ctx.round_idx != 3 or fired or automatic_pass_used:
             return None
         fired.append(True)
-        from ouroboros.context_fit import MainFitMeasurement
+        from ouroboros.context_measurement import MainFitMeasurement
 
         # A real measurement: only a positive deficit decides "reclaim_once", and the
         # reclaim's low-water telemetry reads the deficit and boundary fields.
@@ -612,8 +609,7 @@ def test_an_ordinary_cycle_appends_whatever_a_seam_calls_its_rewrite(installed_p
     assert _prefix_breaks(f.events) == []
     assert "prompt_prefix_breaks" not in usage
     final = json.dumps(f.model_inputs[-1])
-    for marker in ("[CONTEXT_FACTS]", "[ACCEPTANCE_SUBJECT_OBSERVATION]",
-                   "[DELIVERY_FINALIZATION_CONTROL]", "[INDEPENDENT_ROOTS]", "Owner follow-up"):
+    for marker in ("[CONTEXT_FACTS]", "[DELIVERY_FINALIZATION_CONTROL]", "[INDEPENDENT_ROOTS]", "Owner follow-up"):
         assert marker in final, marker
     snapshots = [m for m in f.model_inputs[-1] if m.get(HOST_CONTEXT_KIND_KEY) == skill_context_snapshot.SNAPSHOT_KIND]
     # A text that changes every round cannot multiply in the conversation: its full text once, then one
@@ -621,3 +617,17 @@ def test_an_ordinary_cycle_appends_whatever_a_seam_calls_its_rewrite(installed_p
     assert len(snapshots) == (2 if variant == "changing_snapshot" else 1)
     if variant == "changing_snapshot":
         assert '"state": "outdated"' in snapshots[-1]["content"] and '"text":' not in snapshots[-1]["content"]
+
+
+def test_new_words_merge_into_an_unsent_user_row_only():
+    from ouroboros.loop_messages import _append_or_merge_user_content
+    from ouroboros.transcript_prefix import observe_send
+
+    slot = SimpleNamespace()
+    messages = [{"role": "system", "content": "system"}]
+    observe_send(slot, messages, round_idx=1)
+    messages.append({"role": "user", "content": "first"})
+    _append_or_merge_user_content(messages, "second", slot=slot)
+
+    assert len(messages) == 2
+    assert messages[1]["content"] == "first\n\n---\n\nsecond"

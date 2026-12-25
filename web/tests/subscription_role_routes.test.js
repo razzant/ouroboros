@@ -61,8 +61,15 @@ test('the setup catalog projects the local choice without changing the same-sour
     assert.deepEqual(decodeRouteChoice('subscription:opaque-source'), { kind: 'api_model', source: 'opaque-source' });
     const groups = routeChoiceGroups({ modelSources: sources, harnesses: [{ id: 'cursor' }] });
     assert.deepEqual(groups.map((group) => group.label), ['Subscriptions · models', 'API keys', 'Agents · sessions']);
-    const missing = routeChoiceGroups({ currentChoice: 'subscription:removed', catalogKnown: true });
-    assert.match(missing[0].options[0].label, /not checked/);
+    // A complete engine list with another source proves absence. An empty projection can precede engine setup.
+    const missing = routeChoiceGroups({ currentChoice: 'subscription:removed', modelSources: sources, sourcesKnown: true });
+    const retained = missing[0].options.find((option) => option.value === 'subscription:removed');
+    assert.match(retained.label, /not offered by this engine/);
+    for (const sourcesKnown of [true, false]) {
+        const unread = routeChoiceGroups({ currentChoice: 'subscription:removed', sourcesKnown });
+        assert.match(unread[0].options[0].label, /not checked/);
+        assert.equal(unread[0].options[0].value, 'subscription:removed');
+    }
 });
 
 test('model and account edits retain native versus packed delivery', () => {

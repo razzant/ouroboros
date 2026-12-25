@@ -422,7 +422,8 @@ def test_state_publication_refreshes_the_local_stop_without_a_saved_write(tmp_pa
 
     monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
     held = False
-    monkeypatch.setattr(panic_choice, "bound_clock", lambda: SimpleNamespace(stopped_here=lambda _root: held))
+    monkeypatch.setattr(panic_choice, "bound_clock", lambda: SimpleNamespace(stopped_here=lambda _root: held,
+                                                                             polled_allowance=lambda _root: {}))
     # Isolate source observations: the only varying input is the bound clock, not the disk or a queue.
     for name in ("_queue_revision", "_dialogue_revision", "_bindings_revision",
                  "_file_stamps", "_post_task_owners", "_presence_authors"):
@@ -547,3 +548,21 @@ def test_off_ends_declared_own_work_and_keeps_only_my_humans(monkeypatch):
     monkeypatch.setattr(queue, "PENDING", [declared, theirs])
     monkeypatch.setattr(queue, "RUNNING", {})
     assert carriers.autonomous_tasks() == ["mine-1"] and carriers.cited_owner_roots() == []
+
+
+def test_off_names_the_work_that_declared_own_work_began_on_a_word_of_theirs(monkeypatch):
+    """My own work, declared in their turn, has no wake behind it; what it starts on their press is theirs, so Off names
+    it like a wake's. A start from their own turn needs no naming, cited or not."""
+    from ouroboros.consciousness_authority import consciousness_origin_metadata, declared_own_origin
+    from supervisor import consciousness_carriers as carriers
+    from supervisor import queue
+
+    turn, press = {"work_kind": "owner", "task_id": "turn-1"}, {"source": "owner_press", "cited": "Roll it out", "basis": "cited"}
+    own = {**declared_own_origin(turn), "task_id": "mine-1"}
+    begun = {name: {"id": name, "metadata": {**consciousness_origin_metadata(source, started_root=True, owner_basis=basis),
+                                             "owner_corpus": [press]}}
+             for name, source, basis in (("from-own", own, press), ("from-turn", turn, press), ("uncited", own, None))}
+    assert begun["from-own"]["metadata"]["origin_wake_task_id"] == "mine-1" and "initiator" not in begun["from-own"]["metadata"]
+    monkeypatch.setattr(queue, "PENDING", list(begun.values()))
+    monkeypatch.setattr(queue, "RUNNING", {})
+    assert carriers.cited_owner_roots() == [("from-own", "Roll it out")] and carriers.autonomous_tasks() == ["uncited"]

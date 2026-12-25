@@ -93,6 +93,7 @@ INVENTORY: Dict[Site, Row] = {
         ADMISSION, "from the intake's own stack; a late connector reply's local consideration turn runs in a carrier"),
     ("server.py", "_run_supervisor", "handle_chat_direct"): Row(ADMISSION, "the routing context's door"),
     ("supervisor/worker_chat_lane.py", "auto_resume_after_restart", "handle_chat_direct"): Row(ADMISSION, "the turn after a planned restart"),
+    ("supervisor/steering.py", "_hand_over", "handle_chat_direct"): Row(ADMISSION, "the turn a refused act's letter opens"),
     ("ouroboros/consciousness.py", "BackgroundConsciousness._launch", "handle_wake_direct"): Row(
         ADMISSION, "the tick decides when and admits; the wake's preparation is its carrier's first step"),
     # A task's body and what only it reaches: their executor is the row that started the task.

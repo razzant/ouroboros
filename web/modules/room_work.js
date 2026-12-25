@@ -18,9 +18,9 @@
  *               bar keeps here (page_header.js: Main's Restart and budget; Telegram's row: the consciousness chip)
  */
 import { fetchTaskDetail, fetchTaskDetailStrict } from './api_client.js';
-import { bindContentButton, confirmAndSendRestart } from './chat_activity.js';
+import { bindContentButton, confirmAndSendRestart, observedCauseOf } from './chat_activity.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { createStartFailure, startFailureCause, startingStatus } from './host_starting_status.js';
+import { createStartFailure, startFailureCause, startHeld, startingStatus } from './host_starting_status.js';
 import { compareTimelineOrder } from './chat_timeline_order.js';
 import { anchorTaskId } from './chat_history_reveal.js';
 import { readBand } from './project_read_state.js';
@@ -36,9 +36,9 @@ import {
     workMenuActions, workMenuTargetGuard, workMenuTargets, workQuestion, workRowView,
 } from './work_status.js';
 import { noticesBelow, showToast } from './toast.js';
-import { errorWords } from './ui_primitives.js';
+import { failureValue } from './harness_presentation.js';
 import { motionMs, reducedMotion } from './motion.js';
-import { roomCoversMain } from './layout.js';
+import { isCoarsePointer, isStackLayout, roomCoversMain } from './layout.js';
 import { closingLine } from './settled_card.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { closeModelSheet } from './model_sheet.js';
@@ -81,7 +81,7 @@ export function cardRowView(view = {}, { settled = false, closing = '' } = {}) {
     const outcome = OUTCOME_TONES[view.phase] ? String(view.phase) : '';
     return { word: String(view.text || ''), secondary: String(view.secondary || ''),
         tone: OUTCOME_TONES[outcome] || (settled ? 'ended' : 'unknown'), mark: outcome ? 'none' : 'ring', owner: false,
-        outcome, focus: settled ? String(closing || '') : '' };
+        outcome, focus: String(closing || '') };
 }
 
 /** The card a work's row goes to: its current episode's, else another of its episodes' root cards that is shown
@@ -201,7 +201,7 @@ export function createRoomWork({
     const decorative = (node) => { node.setAttribute('aria-hidden', 'true'); return node; };
 
     // ---- the status control: the room's real status badge inside one disclosure button
-    const trigger = element('button', 'rw-trigger ui-chrome-control');
+    const trigger = element('button', 'rw-trigger ui-chrome-control ui-hit-area');
     trigger.type = 'button';
     trigger.dataset.scope = scope;
     trigger.setAttribute('aria-haspopup', 'dialog');
@@ -213,9 +213,8 @@ export function createRoomWork({
     const question = decorative(element('span', 'rw-question'));
     question.innerHTML = QUESTION_ICON;
     question.hidden = true;
-    // Said as well as drawn: what waits for the owner is named in the control's name where the word does not say it.
+    // Said as well as drawn: what waits for the owner, where the word does not say it (paintTriggerTitle names it).
     const waitNote = element('span', 'rw-sr');
-    const caret = decorative(element('span', 'rw-caret'));
     const badgeParent = statusBadge.parentNode;
     const badgeNext = statusBadge.nextSibling || null;
     const panel = asPanel ? page.closest?.('.project-panel') || null : null;
@@ -225,7 +224,7 @@ export function createRoomWork({
     // A room mounted without a bar (a bare instance in a panel of its own) has no frosted edge, so its first row's reserve
     // is the measured one alone (style.css --chat-top-reserve).
     if (!bar) page.style?.setProperty?.('--edge-reach', '0px');
-    trigger.append(statusBadge, mark, question, waitNote, caret);
+    trigger.append(statusBadge, mark, question, waitNote);
     const titleRow = bar?.querySelector('.app-page-title-row');
     if (titleRow) titleRow.appendChild(trigger);
     else badgeParent?.insertBefore(trigger, badgeNext);
@@ -449,7 +448,8 @@ export function createRoomWork({
         if (asPanel && !items.some((item) => item.kind !== 'question')) {
             const latest = latestRepresentedRoot([...records.values()]);
             if (latest) items.push({ id: latest.groupId, kind: 'task', work: null, record: latest, latest: true,
-                view: cardRowView(desiredLiveCardPhase(latest, replayTerminalPhase(latest)), { settled: latest.finished, closing: closingLine(latest) }),
+                view: cardRowView(desiredLiveCardPhase(latest, replayTerminalPhase(latest)), { settled: latest.finished,
+                    closing: latest.finished ? closingLine(latest) : observedCauseOf(latest) }),
                 confirmed: false, cmid: '', startedAt: 0, episode: latest.groupId, attempt: null, activity: '' });
         }
         return items.map(decorate);
@@ -808,10 +808,10 @@ export function createRoomWork({
         if (!loaded(row.episode)) {
             let stored = null;
             try { stored = await fetchTaskDetailStrict(row.episode); } catch (exc) {
-                // The shared failure words (U131); the raw text is the log's.
                 if (exc?.status !== 404) {
                     console.warn('task state read failed', exc);
-                    return void showToast(`Task state did not refresh. ${errorWords(exc).text}`, 'error');
+                    // The shared failure words (U131); the raw text is the log's.
+                    return void showToast(fmt('Task state did not refresh. {reason}', { reason: failureValue(exc) }), 'error');
                 }
             }
             if (intent !== menuIntent || !anchor.isConnected || !currentControls(row)) return;
@@ -884,11 +884,15 @@ export function createRoomWork({
         });
     }
 
-    // DESIGN "Shell": drop a cut step, then the whole word, in one task before paint. The mark stays and the
-    // control's name keeps the full status. Observe the capsule's width AFTER fitting to avoid a hide/show loop.
+    // DESIGN "Page header": a phone's capsule (the stack layout under a finger) is the room's name and its mark in
+    // every state, so it keeps one width and measures no word. Elsewhere (a desk's narrow window too), and in Telegram's
+    // row, drop a cut step, then the whole word, in one task before paint. With no mark drawn (Starting…) the word is all
+    // the capsule says: it stays, cut if it must be. The control's name keeps the full status. Observe the capsule's width
+    // AFTER fitting to avoid a hide/show loop.
     // A cut Project name takes the chip's word (not its accessible state) where the room covers Main; on a desk only a
     // name showing no start does (showsStart), then the bar tightens if still needed (#5001). Panic never yields.
-    // In Telegram, if Main's title won't fit beside the mark, give the capsule to the status and retry its whole word.
+    // In Telegram, if Main's title won't fit beside the mark, or a Project's name shows no start beside a word with no
+    // mark, give the capsule to the status and retry its whole word.
     let fittedInputs = [], fittedWidth = null, fitNeeded = false, narrow = false, prefixInk;
     // Whether a box that ellipsizes its line cuts it, to the fraction of a pixel: an ellipsis shows for any overflow,
     // while scrollWidth rounds a word a fraction too wide down to its box (a "Sendi…" measured as fitting on a 393 pt
@@ -918,7 +922,7 @@ export function createRoomWork({
     // A Project's consciousness chip in its bar (not the row it becomes in Telegram's shared row).
     const barChip = () => name && [...bar.querySelectorAll('.cx-chip')].find((node) => !extras.contains(node));
     function fitWord() {
-        if (destroyed) return;
+        if (destroyed || page.hidden) return;  // Every Project shares one bar: a room away writes none of its fits.
         fitNeeded = false;
         delete trigger.dataset.word;
         delete trigger.dataset.step;
@@ -926,29 +930,33 @@ export function createRoomWork({
         const chip = barChip();
         if (chip) delete chip.dataset.fit;
         if (name) delete bar.dataset.fit;
-        const cut = () => {
-            // Measure the rendered word, not the English waiting for the overlay's next frame.
-            if (statusBadge.statusTitle?.code) refreshScopedChrome(statusBadge);
-            else translateNow(statusBadge.firstChild);
-            return cuts(statusBadge);
-        };
-        let clipped = cut();
-        if (clipped && statusBadge.dataset.step) {
-            trigger.dataset.step = 'off';
-            clipped = cut();
+        const cut = () => { renderWord(); return cuts(statusBadge); };
+        const marked = !mark.hidden || !question.hidden;
+        const fold = () => { trigger.dataset.word = marked ? 'off' : 'cut'; };
+        const shell = { root: doc.documentElement };
+        if (marked && titleRow && isStackLayout(shell) && isCoarsePointer(shell) && !inSharedRow()) fold();
+        else {
+            let clipped = cut();
+            if (clipped && statusBadge.dataset.step) {
+                trigger.dataset.step = 'off';
+                clipped = cut();
+            }
+            if (clipped) fold();
+            const title = inSharedRow() && titleRow?.querySelector('.app-page-title');
+            if (title && (name ? trigger.dataset.word === 'cut' && !showsStart(title) : cuts(title))) {
+                titleRow.dataset.title = 'off';
+                delete trigger.dataset.word;
+                if (cut()) fold();
+            }
         }
-        if (clipped) trigger.dataset.word = 'off';
-        const mainTitle = !name && inSharedRow() && titleRow?.querySelector('.app-page-title');
-        if (mainTitle && cuts(mainTitle)) {
-            titleRow.dataset.title = 'off';
-            delete trigger.dataset.word;
-            if (cut()) trigger.dataset.word = 'off';
-        }
-        // The chip yields first; the bar's smaller gaps and insets (room_work.css) only for a start the mark did not bring.
-        const covers = roomCoversMain({ root: doc.documentElement });
+        // The chip yields first, then the bar's gaps and insets (room_work.css). On a desk both are judged beside a cut word's
+        // least width in every state, so a status change moves neither the chip nor Panic.
+        const covers = roomCoversMain(shell), word = trigger.dataset.word;
+        if (name && !covers) trigger.dataset.word = 'cut';
         const yields = cuts(name) && (covers || !showsStart(name));
         if (chip && yields) chip.dataset.fit = 'mark';
         if (yields && !covers && !showsStart(name)) bar.dataset.fit = 'tight';
+        if (word) trigger.dataset.word = word; else delete trigger.dataset.word;
         fittedWidth = titleRow?.clientWidth;
         refreshTriggerWords();  // Keep the rendered word in its resulting scope as well as its source.
         fittedInputs = fitInputs();
@@ -1002,14 +1010,6 @@ export function createRoomWork({
         if (trigger.dataset.tone !== tone) trigger.dataset.tone = tone;
         if (trigger.dataset.open !== (open ? '1' : '0')) trigger.dataset.open = open ? '1' : '0';
         if (trigger.getAttribute('aria-expanded') !== String(open)) trigger.setAttribute('aria-expanded', String(open));
-        if (caret.hidden !== !listed) caret.hidden = !listed;
-        // Folded controls (narrow Main's Restart and budget or Telegram's chip) switch the caret to ⋯ in its own
-        // slot (room_work.css), without moving or remeasuring the word. A Project with nothing folded keeps the caret.
-        const folded = listed && [...extras.children].some((node) => node !== searchRow);
-        if ((caret.dataset.more === '1') !== folded) {
-            if (folded) caret.dataset.more = '1'; else delete caret.dataset.more;
-            caret.innerHTML = folded ? SHELL_ICONS.more : '';
-        }
         // The question glyph's own measure (below). A bar out of sight has no width and decides nothing: it keeps its last
         // answer until it has one, as its placement keeps its controls (page_header.js).
         if (bar?.clientWidth !== 0) narrow = compactBar(bar);
@@ -1041,28 +1041,42 @@ export function createRoomWork({
     // chip word, hidden for the name: its change (tomorrow's date dropped at midnight) moves no box a resize would report.
     const fitInputs = () => [chromeTextSource(statusBadge), statusBadge.statusTitle?.code, statusBadge.statusTitle?.source,
         statusBadge.textContent, statusBadge.className, statusBadge.dataset.step, statusBadge.dataset.tone,
-        statusBadge.dataset.mark, statusBadge.dataset.owner, statusBadge.dataset.amber, open, caret.hidden,
+        statusBadge.dataset.mark, statusBadge.dataset.owner, statusBadge.dataset.amber, open,
         !page.hidden && barChip()?.querySelector('.cx-chip-word')?.textContent];
     // The overlay doesn't watch the facts, disclosure or fit attributes; only a scoped source needs a recheck.
     function refreshTriggerWords() {
         for (const leaf of [statusBadge, waitNote]) { refreshScopedChrome(leaf); refreshScopedChrome(leaf, 'title'); }
     }
 
+    // The rendered word, not the English waiting for the overlay's next frame.
+    function renderWord() {
+        if (statusBadge.statusTitle?.code) refreshScopedChrome(statusBadge);
+        else translateNow(statusBadge.firstChild);
+    }
+
     function paintTriggerTitle(step = clean(statusBadge.dataset.step)) {
         const badgeWord = clean(chromeTextSource(statusBadge));
         const { source = null, code } = statusBadge.statusTitle || {};
         // A title has its own scope. Resolve it now, even when the previous dictionary owned the badge word.
-        if (!step) return patchChromeAttribute(trigger, 'title', source ?? badgeWord, badgeWord, code);
-        // A known whole phrase wins. Otherwise give each part as its producer said it.
-        const label = code ? statusBadge.textContent : isEnglish() ? badgeWord : translateString(badgeWord, statusBadge);
-        patchChromeAttribute(trigger, 'title', source, [clean(label), step].filter(Boolean).join(' · '));
+        let words = [source ?? badgeWord, badgeWord, code];
+        if (step) {  // A known whole phrase wins. Otherwise give each part as its producer said it.
+            const label = code ? statusBadge.textContent : isEnglish() ? badgeWord : translateString(badgeWord, statusBadge);
+            words = [source, [clean(label), step].filter(Boolean).join(' · ')];
+        }
+        patchChromeAttribute(trigger, 'title', ...words);
+        // The control's name says the badge's own rendered word (the title's scope can translate it otherwise), its step and
+        // what waits for the owner, whatever the bar draws of them.
+        renderWord();
+        if (!waitNote.hidden) translateNow(waitNote);
+        const said = [statusBadge.textContent, step, waitNote.hidden ? '' : waitNote.textContent];
+        patchChromeAttribute(trigger, 'aria-label', null, said.map(clean).filter(Boolean).join(' · '));
     }
 
     function paintNote() {
         const latest = stateSnapshots?.latest?.();
         // The failed start the bar says, or the producer says under work words, so the list never says "starting" (U003).
         const cause = startFailureCause({ badge: statusBadge, ready: hostReady(), latest });
-        failure.paint(cause);
+        failure.paint(cause, startHeld(hostBoot()));
         // Only the current complete, supervisor-ready projection over an open socket proves the room has no work
         // (work_status.js reconcileWorkState); a read without the projection, an incomplete one or a failed one (none
         // held) leaves the list unconfirmed.
@@ -1242,10 +1256,10 @@ export function createRoomWork({
         close({ restoreFocus: false });
         // The task that asked (a Continue or a helper), never the work's first root.
         const shown = await revealQuestion?.(row.question.taskId || row.id, row.question.quizId, { focus: 'question' });
-        // Its Back returns to the passage, or to the present the reader followed; it never reads a let-go page
-        // again (DESIGN "Room work status"): only a work's own Back revisits one.
+        // Its Back returns to the passage (a card that left the feed stands again), or to the present the reader followed;
+        // it never reads a let-go page again (DESIGN "Room work status"): only a work's own Back has a page to revisit.
         if (shown && !destroyed && intent === navigationIntent && !page.hidden && page.isConnected) {
-            showBack(place.anchor, place.present ? { present: true } : null);
+            showBack(place.anchor, place.present ? { present: true } : { anchor: place.anchor });
         }
     }
 
@@ -1446,7 +1460,8 @@ export function createRoomWork({
         if (away) { navigationIntent += 1; close({ restoreFocus: false }); showBack(null); }
         trigger.hidden = away;
         placeChip();
-        if (!away) { refreshTriggerWords(); fitWord(); paintTriggerTitle(); }
+        // Once the room it replaces has hidden its own status in the shared row (its observer may run after this one).
+        if (!away) queueMicrotask(() => { if (!destroyed) { refreshTriggerWords(); fitWord(); paintTriggerTitle(); } });
     }) : null;
     watcher?.observe(page, { attributes: true, attributeFilter: ['hidden'] });
     // A Project chip's word changes in place: the room shown fits again if it differs from the fitted one (fitInputs); a

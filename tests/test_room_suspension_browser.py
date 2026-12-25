@@ -73,9 +73,9 @@ def _away_traffic(page, data, tag):
                                                       "ts": f"2026-11-04T02:00:{i:02d}Z"}})
     _emit_ws_frame(page, {"type": "chat", "role": "user", "chat_id": 1, "content": f"Other client {tag}",
                           "sender_session_id": "other"})
+    # A reply whose frame never came: its revision, committed with the row, is what tells the page of it.
     dialogue_store.append(data, "chat", {"chat_id": 1, "direction": "out", "text": f"Main news {tag}",
-                                         "ts": "2026-11-04T02:01:00Z"})
-    advance_room_revision(data, chat_id=1)
+                                         "ts": "2026-11-04T02:01:00Z"}, feed=True)
     _emit_ws_frame(page, {"type": "projects_changed"})
     page.wait_for_timeout(700)
 

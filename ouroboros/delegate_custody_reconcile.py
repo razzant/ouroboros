@@ -292,9 +292,9 @@ def reconcile_orphaned_runs(
     it is re-asked immediately before each replay, so a stop that lands mid-pass defers
     the rest. ``None`` (the release and Restart surfaces) never replays: the rows stay
     durable and are reported ``invocation_retained`` unless recovered without replay.
-    ``observe_pending`` admits recovery before any replay, rechecked per row: an orphan's legacy
-    start is looked up, its claim-mode start may be decided, and a live, reserved, paused or protected
-    owner's start is only observed (``_observe_pending_invocation``). ``None`` admits neither lookup
+    ``observe_pending`` admits recovery before any replay, rechecked per row: an orphan's legacy start
+    is looked up or closed as never sent, its claim-mode start may be decided, and a live, reserved, paused
+    or protected owner's start is only observed (``_observe_pending_invocation``). ``None`` admits neither lookup
     nor claim settlement; attach-only recovery can admit them without replay. The periodic sweep derives
     both predicates from one not-stopping check.
     """
@@ -340,8 +340,8 @@ def reconcile_orphaned_runs(
         # pace; an owed one is paced where it is resolved (``_reconcile_engine``).
         return not is_remote_ref(recorded_ref(record)) or owed(record) or lookup_due(record)
 
-    # A review surface's pending invocation belongs to its panel, which rejoins it by
-    # its exact key (#1006): this sweep would only re-report "retained" every pass.
+    # A review surface's pending invocation belongs to its panel, which rejoins it by its exact key (#1006): this
+    # sweep would only re-report "retained" every pass. Once its task is over: ``look_up_ended_review_starts``.
     held = [record for record in unbound
             if record["task_id"] and not _custody().review_owned_source(record.get("source"))]
     # A remote start Emergency Stop owes a stop is resolved whoever owns it (a review panel's too), and never
@@ -405,6 +405,74 @@ def observe_review_pending_starts(drive_root: Any) -> List[Dict[str, Any]]:
             drive_root, [], engine_factory(ref, attach_only_gateway, attach=False), None, [],
             deliberate_terminal="", live_task_ids=None, recoverable_handles=(),
             replay_pending=None, watched=bound, observe_pending=lambda: True, settle_claims=True))
+    return outcomes
+
+
+# The answers that leave a start unknown for as long as the same store and engine release serve.
+_LEAVES_UNKNOWN = frozenset({"accepted_start_not_found", "accepted_start_refused", "accepted_start_unsupported",
+                             "accepted_start_store_mismatch", "accepted_turn_without_run", "engine_claim_store_mismatch"})
+
+
+def _engine_cannot_say(read: Dict[str, Any], store_id: str) -> bool:
+    """Whether READ is the serving engine's own answer that leaves a start unknown: one of the above, or an accepted claim
+    whose command it no longer keeps. A transport fault (beside whatever an earlier read had kept), a body unreadable now,
+    a binding that did not land or another store answering than the one greeted is no answer: the next pass asks again."""
+    unreachable = read["reason"] == "accepted_start_unbound" and bool(read.get("claim_resolution"))
+    return (read["reason"] in _LEAVES_UNKNOWN or unreachable) and read.get("store_id", store_id) == store_id
+
+
+def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], admitted: Callable[[], bool]) -> List[Dict[str, Any]]:
+    """Ask the engine what became of the REVIEW-owned starts whose answer was lost and whose task is over (#5843).
+
+    The sweep leaves a review's start to its panel, which rejoins it by its key (#1006). A task that ended leaves no panel
+    (``review_state_custody.review_over``; ``live``: the supervisor's probe), and its start would stay open for good,
+    holding every copy a run could still be bound into (``review_checking_prune``, whose pass asks here first). Each start
+    is read as Reset reads it (``_observe_pending_invocation``): at the engine it was recorded for, attached to and never
+    started, under its own key, never sent again. An accepted run is bound and settled by the sweep like any other; a
+    start is closed only by its own claim, which the engine refused or which its dead sender never saved
+    (``settle_saved``). An answer that leaves it unknown (``_engine_cannot_say``) is kept on its row
+    (``START_LOOKED_UP``) with the store and engine release that gave it, and that start is asked for again only once
+    another store or release serves: a request body can be tens of megabytes; an engine's heaviest go last. ``admitted()``
+    is asked before each start. Returns the starts that no longer wait: bound (here or by another reader) or closed."""
+    from ouroboros.delegate_invocation import snapshot
+    from ouroboros.execution_domain import engine_factory, engine_groups
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.remote_stops import owed
+    from ouroboros.review_state_custody import review_over
+
+    lost = sorted((record for record in _custody().pending_invocations(drive_root)
+                   if _custody().review_owned_source(record.get("source")) and not owed(record)),
+                  key=lambda record: int((record.get("request_ref") or {}).get("size") or 0))
+    over: Dict[str, bool] = {}
+    outcomes: List[Dict[str, Any]] = []
+    for ref, (starts,) in engine_groups(lost):
+        if not starts or not admitted():
+            continue
+        try:
+            with engine_factory(ref, attach_only_gateway, attach=False)() as gateway:
+                gateway.handshake()
+                serving = {"store_id": gateway.store_identity, "engine_version": gateway.engine_version}
+                for record in starts:
+                    if not admitted():
+                        break
+                    if serving.items() <= (record.get("start_lookup") or {}).items():
+                        continue
+                    task_id = record["task_id"]
+                    if task_id not in over:
+                        over[task_id] = review_over(drive_root, task_id, live)
+                    if not over[task_id]:
+                        continue
+                    read = _observe_pending_invocation(drive_root, gateway, record, settle=True)
+                    if read["action"] != "invocation_retained":
+                        outcomes.append(read)
+                    elif gateway.store_identity == serving["store_id"] and _engine_cannot_say(read, serving["store_id"]):
+                        held, _runs = snapshot(drive_root, [record["invocation_id"]])[record["invocation_id"]]  # no body
+                        _custody().emit(drive_root, _custody().START_LOOKED_UP, {
+                            "run_id": "", "invocation_id": record["invocation_id"], "task_id": task_id, **serving,
+                            "reason": read["reason"], "requested_at": str(((held or {}).get("request") or {}).get("ts") or ""),
+                            **({"detail": read["lookup_detail"]} if read.get("lookup_detail") else {})})
+        except ClaudexorUnavailable:
+            log.debug("Review starts of ended tasks wait: their engine does not answer now", exc_info=True)
     return outcomes
 
 
@@ -657,15 +725,18 @@ def _retain_panel_invocation(drive_root: Any, record: Dict[str, Any]) -> Dict[st
 
 def _observe_pending_invocation(drive_root: Any, gateway: Any, record: Dict[str, Any], *, settle: bool = False) -> Dict[str, Any]:
     """Read what the engine accepted for a pending start its owner still holds (live, reserved or
-    protected, a paused owner's included), and bind it once (``delegate_accepted.recover``).
+    protected, a paused owner's included), and bind it once (``delegate_accepted.recover``). A review's
+    start is read as its panel reads it: one that carries a credit approval, at its own store alone.
 
-    A watcher only reads; it can record an engine decision already made, never seal a new one. Only Reset's
-    post-stop lane passes ``settle`` to permit a decision for a saved claim. A miss keeps the owner, retry token
-    and Pause intact. Neither lane re-sends or cancels; the existing owners of an open run still own its fate.
+    A watcher only reads; it can record an engine decision already made, never seal a new one. Only the lanes that
+    know its owner gone, Reset's after the stop and ``look_up_ended_review_starts``, pass ``settle`` to permit a
+    decision for a saved claim. A miss keeps the owner, retry token and Pause intact. No lane re-sends or cancels;
+    the existing owners of an open run still own its fate.
     """
     from ouroboros.delegate_accepted import recover
     from ouroboros.delegate_engine_claims import opted_in, settle_saved
     from ouroboros.delegate_pending import request_body
+    from ouroboros.review_session_custody import _recover_recorded_review_start
 
     if opted_in(record):
         held, receipt = settle_saved(drive_root, gateway, record, decide=settle)
@@ -674,7 +745,9 @@ def _observe_pending_invocation(drive_root: Any, gateway: Any, record: Dict[str,
         if not isinstance(body, dict) or not body:
             return {"invocation_id": str(record["invocation_id"]), "task_id": str(record["task_id"]),
                     "action": "invocation_retained", "reason": "invocation_request_unrecorded"}
-        held, receipt = recover(drive_root, gateway, {**record, "request": body})
+        asked = {**record, "request": body}
+        held, receipt = (_recover_recorded_review_start(drive_root, gateway, asked, str(record["invocation_id"]))
+                         if _custody().review_owned_source(record.get("source")) else recover(drive_root, gateway, asked))
     if held is not None and receipt["action"] == "accepted_start_bound":
         _custody().emit(drive_root, _custody().RECONCILED, receipt)
     return receipt
@@ -692,7 +765,8 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     a found command, or a retained turn's run, is bound once and reconciled like any open run,
     with nothing re-sent; accepted work custody cannot bind now, an answer from a store this start
     is not for, or a typed refusal to read it keeps it pending with no replay (``NO_REPLAY``).
-    Otherwise, only with ``may_replay``, the stored canonical body is
+    Nothing found, a start its ended sender was told never connected is closed by that answer
+    (``delegate_unsent_start``). Otherwise, only with ``may_replay``, the stored canonical body is
     re-POSTed under the invocation's own wire key: the engine returns the ORIGINAL handle when
     the first POST was accepted, and starts fresh only when the daemon truly never saw it. Keys
     live per engine store, so the re-POST goes only to the store the start was submitted to
@@ -753,6 +827,10 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
         return _custody()._reconcile_one(drive_root, gateway, held, deliberate_terminal=deliberate_terminal)
     if looked["reason"] in NO_REPLAY:
         return looked
+    from ouroboros.delegate_unsent_start import settle_answered_start
+
+    if (closed := settle_answered_start(drive_root, gateway, record, looked)) is not None:
+        return closed
     if record.get("resume_decisions") or "creditApproval" in body:
         return {**looked, "task_id": task_id, "invocation_id": invocation_id,
                 "action": "invocation_retained", "reason": LOOKUP_ONLY}

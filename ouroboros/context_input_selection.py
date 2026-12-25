@@ -87,8 +87,8 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
     row's blocks, the one string a string-system lane folded them into, a native
     request's top-level ``system`` blocks (either list put back together where the send's own record
     ``parts`` says it cut one, ``llm_messages.whole_system_blocks``), the OpenAI-family split of that row, or a
-    local server's one system row with its notice, where the send's insertion fact
-    ``notice`` (``llm_messages.project_local_system_prefix``, kept on its manifest) put it.
+    local server's one system row with its notice (Gemini on OpenRouter: behind the host's closing turn), where the
+    send's insertion fact ``notice`` (``llm_messages.project_local_system_prefix``, kept on its manifest) put it.
     Only the composed text at that layout's own position attests the placement; a
     printout of a stamp does not, and any other layout attests nothing.
     """
@@ -151,14 +151,19 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
         fact ``notice`` names (``llm_messages.project_local_system_prefix``): its one system row, as blocks
         or one lane's fold of them, then the user row the fact names, opened by the same notice under the
         same end line, whose first end line closes the body the composed message restores, before the
-        task's own words or alone as the fact says. Without the fact, ordinary delivery stays."""
-        from ouroboros.llm_messages import local_notice_body, project_local_system_prefix
+        task's own words or alone as the fact says. The rows between them, if any, are exactly the host's closing
+        turn (``llm_messages.close_declared_system_prefix``). Without the fact, ordinary delivery stays."""
+        from ouroboros.llm_messages import PREFIX_CLOSING_TURN, local_notice_body, project_local_system_prefix
 
         if "pieces" in (notice or {}):
             return paged_matches(composed, rows)
-        if (notice or {}).get("message") != 1 or len(rows) < 2 or not all(isinstance(row, dict) for row in rows[:2]):
+        at = (notice or {}).get("message")
+        if (at not in (1, 1 + len(PREFIX_CLOSING_TURN)) or len(rows) <= at
+                or not all(isinstance(row, dict) for row in rows[:at + 1])
+                or [(row.get("role"), block_texts(row.get("content"))) for row in rows[1:at]]
+                != [(turn["role"], [turn["content"]]) for turn in PREFIX_CLOSING_TURN[:at - 1]]):
             return False
-        system, opened = rows[:2]
+        system, opened = rows[0], rows[at]
         texts = block_texts(opened.get("content"))
         bounds = local_notice_body(texts[0], notice) if texts else None
         sent, moved, placed = project_local_system_prefix([composed], end=notice["end"]) if bounds else ([], 0, None)
@@ -704,7 +709,7 @@ def wake_interruption_notes(task: Dict[str, Any]) -> List[str]:
                               for _kind, head, start, count in named)]
 
 
-def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:
+def opening_owner_turn(env: Any, view: Any, task: Dict[str, Any]) -> bool:
     """Require a first physical row and no earlier history in its captured logical room, not the Main fallback."""
     from ouroboros import dialogue_store
     from ouroboros.owner_relay import owner_row_source
@@ -713,7 +718,6 @@ def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:
     origin = task.get("origin_message_ref") or (task.get("metadata") or {}).get("origin_message_ref")
     if not owner_message_ref_is_valid(origin) or origin["chat_id"] != task.get("chat_id") or origin["chat_id"] <= 0:
         return False
-    view = core.memory_view
     room = view.room or {}
     facts = room.get("facts", {})
     if not view.active or view.frontier.get("status") != "exact" or (room.get("room_id") == str(origin["chat_id"]) and (
@@ -805,6 +809,9 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     its projection, then, after that too proves physically unfit, its bare pointer (``wake_projection_inputs``);
     owner-Nano's exact input pointer stays the last rescue (``task_input_pointer``), with a wake's interruption lines,
     else their count (``wake_interruption_notes``), where the window holds them, alone where it holds nothing more.
+    All of it stands beside my human's messages by address; refused whole, it is tried once more beside their count
+    (``memory_forms.last_forms``), the whole input first, each only where its refusal says that the count lets it
+    through (``countable``); the refusal raised is the first round's.
     Each rescue walks the start again by design, a pass of its own (``context_timing.another_pass``).
     """
     from ouroboros.consciousness_authority import is_own_clock_wake
@@ -844,31 +851,33 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
             (contents, mode), counted = walked[-1], forms.exact_view[1]
             system, facts, data = contents[mode]
             return {**contents, mode: (system, {**facts, EXACT_VIEW_KEY: counted}, data)}, mode, {}
-    refused = None
-    for wake in wake_projection_inputs(task):
-        try:
-            contents, mode = again(wake)
-        except MinimumViewUnfit as exc:
-            refused = exc
-            continue
-        return contents, mode, dict.fromkeys(contents, wake)
-    if refused is not None:
+    refused, savable = unfit, [(user_content_json, ())] if unfit.countable else []  # what the count would let through
+
+    def shorter():  # each shorter input and the modes it is delivered to (None: every one), in rescue order
+        nonlocal refused
+        yield from ((wake, None) for wake in wake_projection_inputs(task))
         if preferred != "nano":
-            raise refused
-        log.info("Wake %s projections cannot fit the owner-Nano start either; the exact input pointer is the last "
-                 "rescue", task.get("id"))
-    pointer = task_input_pointer(env, task, user_content_json) if preferred == "nano" else None
-    if pointer is None:
-        raise unfit
-    for note in wake_interruption_notes(task):
-        noted = json.dumps(json.loads(pointer) + "\n\n" + note, ensure_ascii=False)
-        try:
-            contents, mode = again(noted)
-        except MinimumViewUnfit:
-            continue
-        return contents, mode, {"nano": noted}
-    contents, mode = again(pointer)
-    return contents, mode, {"nano": pointer}
+            return
+        if refused is not unfit:
+            log.info("Wake %s projections cannot fit the owner-Nano start either; the exact input pointer is the last "
+                     "rescue", task.get("id"))
+        refused = unfit  # it stands where no pointer can be retained
+        if (pointer := task_input_pointer(env, task, user_content_json)) is not None:
+            for note in wake_interruption_notes(task):
+                yield json.dumps(json.loads(pointer) + "\n\n" + note, ensure_ascii=False), ("nano",)
+            yield pointer, ("nano",)
+
+    for by_count in (False, True):
+        for text, modes in savable if by_count else shorter():
+            try:
+                contents, mode = again(text, **({"last_forms": True} if by_count else {}))
+            except MinimumViewUnfit as exc:
+                if not by_count:
+                    refused = exc
+                    savable += [(text, modes)] if exc.countable else []
+                continue
+            return contents, mode, dict.fromkeys(contents if modes is None else modes, text)
+    raise refused
 
 
 def nano_wake_start_pointer(message: Dict[str, Any], plan: Any, wake: Dict[str, Any]) -> Optional[str]:
@@ -944,10 +953,10 @@ def _declared_omissions(task: Dict[str, Any], spec: Any) -> Any:
                                other_conversations=False, owner_words=declared_inputs_carry_owner_words(task))
 
 
-def declared_receipt_section(task: Dict[str, Any], held_omitted: Any = ()) -> str:
+def declared_receipt_section(task: Dict[str, Any], held_omitted: Any = (), *, governed: bool = True) -> str:
     """``## Input source selection``: the native request's receipt, the one builder's view named in it, and the notes
     whose heads, with the heads theirs link, a shared child of this situation would hold (``held_omitted``, the
-    claiming topics; none named when none claim it)."""
+    claiming topics; none named when none claim it). ``governed`` False: a governing text could not be loaded."""
     from ouroboros.subagent_work_order import input_source_selection_receipt  # D03->D07 is lazy-only
 
     receipt = input_source_selection_receipt(task, native=True)
@@ -955,4 +964,6 @@ def declared_receipt_section(task: Dict[str, Any], held_omitted: Any = ()) -> st
         receipt["omitted_automatic"].append("the heads of the knowledge notes that claim this work's room, and of the "
                                             "notes their heads link, which a shared child holds: "
                                             + ", ".join(held_omitted))
+    if not governed:
+        receipt["omitted_automatic"].append("SYSTEM.md or BIBLE.md: it could not be loaded, as its place above says")
     return "## Input source selection\n\n" + json.dumps(receipt, ensure_ascii=False, sort_keys=True)

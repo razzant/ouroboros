@@ -138,7 +138,7 @@ def test_teller_note_is_context_in_every_lane(tmp_path, target_lane, drained_own
     if drained_owner is not None:
         _drain_owner_followup(tmp_path, ctx, client_message_id=drained_owner)
     out = _tell_task(ctx, "t-target", "My review is ready")
-    assert out.startswith("Message written to t-target")
+    assert out.startswith("Queued for delivery to t-target")
     assert emitted[0]["message"] == "My review is ready" and emitted[0]["quotes"] == []
     assert emitted[0]["issuer"]["task_id"] == "swarm-root"
     [row] = drain_owner_entries(tmp_path, "t-target")
@@ -167,7 +167,7 @@ def test_owner_turn_note_never_borrows_owner_authority(tmp_path, stamp):
         ctx.task_metadata["origin_suppressed"] = True
     emitted = []
     _wire(ctx, supervisor, emitted)
-    assert "Message written" in _tell_task(ctx, "t-target", "my note")
+    assert "Queued for" in _tell_task(ctx, "t-target", "my note")
     [row] = drain_owner_entries(tmp_path, "t-target")
     assert row["text"] == "my note" and row["owner_rows"] == []
     assert q.ACCEPTANCE_FENCES["t-target"]["owner_message_generation"] == 3
@@ -182,8 +182,9 @@ def test_tell_cancellation_refuses_in_every_sender_room(tmp_path, monkeypatch, c
     supervisor = _supervisor(tmp_path, running={"t-target": {"task": {"id": "t-target", "chat_id": 42}}},
                              acks=acks, notices=notices)
     ctx = _wire(_pooled_root_ctx(tmp_path, chat_id=chat), supervisor, emitted)
-    result = _tell_task(ctx, "t-target", "context")
-    assert "TELL_REJECTED" in result and "cancel_pending" in result
+    assert _tell_task(ctx, "t-target", "context").startswith("Queued for delivery to t-target")
+    [letter] = drain_owner_entries(tmp_path, "swarm-root")  # its sender has no live row here: the refusal stays its mail
+    assert letter["provenance"] == "system" and "was not delivered: that task is being stopped." in letter["text"]
     assert not drain_owner_entries(tmp_path, "t-target") and acks == notices == []
 
 
@@ -196,8 +197,9 @@ def test_tell_rechecks_direct_admission_under_the_actor_lock(tmp_path, monkeypat
     monkeypatch.setattr("supervisor.workers.get_direct_chat_agent", lambda tid: actor)
     monkeypatch.setattr("supervisor.workers.direct_chat_turn", lambda tid: {"id": tid, "chat_id": 42})
     ctx = _wire(_pooled_root_ctx(tmp_path), _supervisor(tmp_path), [])
-    assert "target_closed" in _tell_task(ctx, "t-target", "context")
+    assert "Queued for" in _tell_task(ctx, "t-target", "context")
     assert not drain_owner_entries(tmp_path, "t-target")
+    assert "was not delivered: that task has already finished." in drain_owner_entries(tmp_path, "swarm-root")[0]["text"]
 
 
 def test_tell_can_address_a_hidden_root_and_retry_stays_one_entry(tmp_path):
@@ -207,7 +209,7 @@ def test_tell_can_address_a_hidden_root_and_retry_stays_one_entry(tmp_path):
     emitted = []
     supervisor = _supervisor(tmp_path, running={"t-target": {"task": {"id": "t-target", "chat_id": 0}}})
     ctx = _wire(_pooled_root_ctx(tmp_path), supervisor, emitted)
-    assert "Message written" in _tell_task(ctx, "t-target", "context")
+    assert "Queued for" in _tell_task(ctx, "t-target", "context")
     _handle_steer_task(emitted[0], supervisor)
     assert len(drain_owner_entries(tmp_path, "t-target")) == 1
 
@@ -303,8 +305,7 @@ def test_the_roster_note_includes_direct_roots_but_skips_subagents_and_discloses
     })
     assert "…and 5 more not shown." in rendered and "roster incomplete" in rendered
     assert 'your note' in rendered
-    assert 'selected held owner messages as exact owner words with attachments' in rendered
-    assert "Presence's existing binding and publication boundaries" in rendered
+    assert 'owner messages by address as exact owner words with attachments' in rendered
     assert 'never as owner text' not in rendered
 
 
@@ -415,16 +416,16 @@ def test_a_refused_bind_reaches_the_ensure_caller_as_a_typed_refusal(_projects_r
 def test_a_bind_that_lands_after_a_lost_ack_is_discoverable_from_the_durable_binding(
     _projects_root, monkeypatch,
 ):
-    """(f) The wait times out while the handler still binds: the tool reports
-    unconfirmed (never scoped), and the next call reads the durable truth."""
-    import ouroboros.tools.control_events as control_events
+    """(f) The look times out while the handler still binds: the tool reports the move as
+    queued (never scoped), and the next call reads the durable truth."""
+    from ouroboros import routing_wait
     from ouroboros.project_facts import project_id_from_display_name
     from ouroboros.projects_registry import project_id_for_task
     from ouroboros.tools.control import _move_to_project
 
     tmp_path = _projects_root
     monkeypatch.setattr(
-        control_events, "_wait_for_routing_annotation",
+        routing_wait, "wait_for_routing_annotation",
         lambda *_a, **_k: {"status": "unconfirmed", "reason": "confirmation_timeout"},
     )
     supervisor = _supervisor(tmp_path, running={"t-root": {"task": {"id": "t-root", "project_id": ""}}})
@@ -433,11 +434,11 @@ def test_a_bind_that_lands_after_a_lost_ack_is_discoverable_from_the_durable_bin
 
     out = _move_to_project(ctx, project_name="Cyber Racing")
 
-    assert out.startswith("SCOPE_UNCONFIRMED") and "durable binding remains the authority" in out
+    assert out.startswith("Move of this work to project ") and "until it lands this work stays in its present room" in out
     assert ctx.project_id == ""  # Execution scope stays unchanged; memory reads the binding.
     assert project_id_for_task(tmp_path, "t-root") == pid  # the bind did land
     again = _move_to_project(_ensure_live(tmp_path, supervisor), project_name="Cyber Racing")
-    assert "SCOPE_UNCONFIRMED" in again and project_id_for_task(tmp_path, "t-root") == pid
+    assert again.startswith("Move of this work") and project_id_for_task(tmp_path, "t-root") == pid
 
 
 def _promote_supervisor(tmp_path, running, enqueued):
@@ -475,7 +476,7 @@ def test_separate_work_keeps_the_callers_unmet_swarm_obligation(_projects_root, 
 
     out = _start_task(ctx, "Implement the plan in a new root", title="Plan implementation")
 
-    assert out.startswith("OK: task")
+    assert out.startswith("Queued to start: separate task")
     [new_root] = enqueued
     assert not new_root["metadata"].get("force_plan")
     assert running["swarm-root"]["task"]["metadata"]["force_plan"] is True
@@ -496,9 +497,8 @@ def test_move_to_project_ignores_legacy_planning_obligation(_projects_root, monk
     assert plan_gate_decision(ctx, {})["status"] == "not_required"
 
 
-def test_separate_work_reports_its_own_destination(_projects_root, monkeypatch):
+def test_separate_work_reports_its_own_destination(_projects_root):
     """A separate root reports its destination without origin-sibling framing."""
-    import ouroboros.tools.control_events as control_events
     from ouroboros.projects_registry import bind_task_to_project, create_project
     from ouroboros.tools.control import _start_task
 
@@ -506,16 +506,12 @@ def test_separate_work_reports_its_own_destination(_projects_root, monkeypatch):
     create_project(tmp_path, "first-room", name="First Room")
     create_project(tmp_path, "second-room", name="Second Room")
     bind_task_to_project(tmp_path, "swarm-root", "first-room", origin={"absent": "system"})
-    monkeypatch.setattr(
-        control_events, "_wait_for_promotion_admission",
-        lambda *_a, **_k: {"status": "scheduled", "effective_project_id": "second-room"},
-    )
     ctx = _pooled_root_ctx(tmp_path)
 
     out = _start_task(ctx, "Do it elsewhere", title="Work elsewhere",
                                 project_id="second-room")
 
-    assert "Second Room" in out and "second-room" in out
+    assert "for project 'second-room'; its whole assignment is saved" in out
     assert "first-room" not in out and "second project" not in out
 
 

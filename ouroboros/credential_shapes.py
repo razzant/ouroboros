@@ -12,6 +12,7 @@ boundary test pins that root read decisions do not import this module.
 from __future__ import annotations
 
 import pathlib
+import re
 
 SSH_CONTROL_HOME_NAME = ".ouroboros-ssh"
 
@@ -74,6 +75,25 @@ RUNTIME_SECRET_FILE_NAMES = frozenset({
     "token.json",
     "tokens.json",
 })
+
+
+# What an environment loader reads, and its copies: ``.env``, direnv's ``.envrc`` and ``NAME.env``, each also with a
+# separated tail (``.env.local``, ``.env-prod``, ``prod.env~``, ``prod.env.bak``), and ``.env`` with letters joined and
+# nothing after them (``.envprod``, ``.envbak``). A word that only begins so (envelope, envoy, environment) and a name
+# with an ending of its own (``.envoy.yaml``) are ordinary files, and so is source code named after its subject
+# (``app.env.ts``; a shell script is not in that list, it often is the values). Examples, templates and type
+# declarations of the format hold no values and are made to be shared: they end in one of ``ENV_EXAMPLE_SUFFIXES``.
+_ENV_FILE_NAME = re.compile(r"\.env(?!elop|i|oy|y)[a-z]*|\.env(?:rc)?[^a-z].*|.+\.env(?:[^a-z].*)?", re.DOTALL)
+_SOURCE_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".py", ".rb", ".php",
+                    ".go", ".rs", ".java", ".kt", ".swift", ".cs", ".md")
+ENV_EXAMPLE_SUFFIXES = (".dist", ".j2", ".erb", ".d.ts", *(mark + word for mark in ".-_" for word in (
+    "example", "sample", "template", "tpl", "tmpl")))
+
+
+def is_env_file_name(name: str) -> bool:
+    lower = str(name).lower()
+    return _ENV_FILE_NAME.fullmatch(lower) is not None and (
+        lower.startswith(".env") or not lower.endswith(_SOURCE_SUFFIXES))
 
 
 def owner_credential_locations(home: pathlib.Path) -> tuple[list[pathlib.Path], list[pathlib.Path]]:

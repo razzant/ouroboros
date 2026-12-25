@@ -37,6 +37,7 @@ from starlette.websockets import WebSocket
 AUTH_PATH = "/__telegram/auth"
 BOOTSTRAP_JS_PATH = "/__telegram/bootstrap.js"
 SESSION_PATH = "/__telegram/session"
+SIGN_IN_PATH = "/auth/login"  # where the interface goes once its session is refused (web/modules/api_client.js)
 RESERVED_PREFIX = "/__telegram/"
 SESSION_COOKIE = "__Host-ouroboros-telegram"
 GATEWAY_MARKER_HEADER = "X-Ouroboros-Telegram-Gateway"
@@ -145,7 +146,9 @@ _BOOTSTRAP_JS = r"""(() => {
     : scheme === 'light' || scheme === 'dark' ? scheme
     : window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
   const say = (text) => { const status = document.getElementById('status'); if (status) status.textContent = text; };
-  const fail = () => say('Open this app from its Telegram bot menu.');
+  // At any other address the interface was already open here, and its session has ended.
+  const fail = () => say(window.location.pathname === '/' ? 'Open this app from its Telegram bot menu.'
+    : 'This window is signed out. Close it and open Ouroboros again from its Telegram bot.');
   const start = async () => {
     try {
       if (!webApp || !webApp.initData) { fail(); return; }
@@ -191,7 +194,7 @@ class _Session:
 class SidecarLimits:
     """Bounded public-gateway limits kept together at the lifecycle seam."""
 
-    session_ttl_sec: int = 3600
+    session_ttl_sec: int = 24 * 60 * 60  # my human works in one window all day; a stolen session lives no longer
     init_data_max_age_sec: int = 300
     future_skew_sec: int = 30
     max_sessions: int = 8
@@ -952,7 +955,7 @@ class TelegramProxySidecar:
             if session is None:
                 return _plain_response(401, "Secure owner session unavailable.")
             return Response(status_code=204, headers={"Cache-Control": "no-store"})
-        if path == "/" and method == "GET" and session is None:
+        if path in ("/", SIGN_IN_PATH) and method == "GET" and session is None:
             return self._bootstrap_response()
         if session is None:
             return _plain_response(401, "Telegram owner session required.")

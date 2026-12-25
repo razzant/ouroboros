@@ -26,6 +26,7 @@ import { initSettings } from '../modules/settings.js';
 import { bindSettingRows, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
 import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows, searchEntries, searchSettings } from '../modules/settings_home.js';
 import { KIMI } from '../modules/kimi_code_preset.js';
+import { HOPSCOTCH } from '../modules/hopscotch_preset.js';
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
 import { rowById } from '../modules/settings_rows.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
@@ -82,16 +83,16 @@ test('an account Google refuses where it runs is no sign-in need on the home, an
 
 test('a tool server that needs sign-in is a row; unreadable MCP status is named apart from the skills count', () => {
     const servers = [
-        { id: 'slack', name: 'Slack', enabled: true, tool_count: 0, sign_in: { state: 'needed', reason: 'expired' } },
+        { id: 'journalbox', name: 'Journalbox', enabled: true, tool_count: 0, sign_in: { state: 'sign_in_required', reason: 'expired' } },
         { id: 'docs', name: 'Docs', enabled: true, tool_count: 0, sign_in: { state: 'signed_in', reason: 'insufficient_scope', required_scope: 'write' } },
         { id: 'git', name: 'GitHub', enabled: true, tool_count: 3, sign_in: { state: 'signed_in' } },
-        { id: 'off', name: 'Off', enabled: false, tool_count: 0, sign_in: { state: 'needed' } },
+        { id: 'off', name: 'Off', enabled: false, tool_count: 0, sign_in: { state: 'sign_in_required' } },
         { id: 'local', enabled: true, tool_count: 0, code: 'MCP_CONFIG_ERROR' },
     ];
     const rows = needRows({ tools: { enabled: true, servers } });
-    assert.deepEqual(kinds(rows), ['tool-sign-in:slack', 'tool-sign-in:docs']);
+    assert.deepEqual(kinds(rows), ['tool-sign-in:journalbox', 'tool-sign-in:docs']);
     // Its old address: Settings opens it in Extensions › MCP servers, with Back to Settings (settings.js).
-    assert.deepEqual([rows[0].text, rows[0].open, rows[0].owner], ['MCP server Slack needs sign-in', 'tools/slack', true]);
+    assert.deepEqual([rows[0].text, rows[0].open, rows[0].owner], ['MCP server Journalbox needs sign-in', 'tools/journalbox', true]);
     assert.deepEqual(needRows({ tools: { enabled: true, servers: servers.slice(2) } }), []);
     // A status that could not be read is no line of the card: the Extensions row says it was not checked.
     assert.deepEqual(needRows({ tools: null }), []);
@@ -101,8 +102,16 @@ test('a tool server that needs sign-in is a row; unreadable MCP status is named 
     assert.deepEqual(homeAnswers({ skills, tools: null })['page:skills'], { text: '2 skills · MCP status unavailable', owner: false });
     assert.equal(homeAnswers({ tools: null }).tools, undefined, 'Settings has no Tools row now');
     // A server waiting for its sign-in is the owner's move on Extensions' one door.
-    assert.deepEqual(homeAnswers({ tools: { enabled: true, servers } })['page:skills'], { text: '3 of 5 MCP servers on', owner: true });
+    assert.deepEqual(homeAnswers({ tools: { enabled: true, servers } })['page:skills'], { text: '3 of 5 MCP servers on · 1 failing', owner: true });
     assert.deepEqual(needRows({ tools: undefined }), []);
+    assert.deepEqual(needRows({ tools: { enabled: true, sdk_available: false, servers } }), []);
+    // A failing or silent server is a fact on Extensions' door, never a row of the card; signed out on purpose is neither.
+    const trouble = [{ id: 'notes', name: 'Notes', enabled: true, tool_count: 0, last_error: 'HTTP 502' },
+        { id: 'keyed_api', name: 'Keyed', enabled: true, tool_count: 2, latest_call: { ok: false, code: 'MCP_ERROR', at: '2026-12-20T10:00:00Z' } },
+        { id: 'docs', name: 'Docs', enabled: true, tool_count: 1, sign_in: { state: 'sign_in_required', reason: 'signed_out' } }];
+    assert.deepEqual(needRows({ tools: { enabled: true, servers: trouble } }), []);
+    assert.deepEqual(homeAnswers({ tools: { enabled: true, servers: trouble } })['page:skills'],
+        { text: '3 of 3 MCP servers on · 1 failing · 1 not answering', owner: false });
 });
 
 test('saved settings that wait for a restart are one row; a local model\'s pending change is its own, not a restart', () => {
@@ -177,7 +186,7 @@ test('a row answers its fact, says when it was not read, and marks the owner\'s 
     // A sign-in is the owner's move on the row too, only over what was read.
     const signIn = (read) => homeAnswers({ settings, accounts: accounts([account('codex', 'a', 'failed')], read) }).accounts.owner;
     assert.deepEqual([signIn('ok'), signIn('not_read'), answers.accounts.owner], [true, false, false]);
-    const needy = { enabled: true, servers: [{ enabled: true, tool_count: 1, sign_in: { state: 'needed' } }] };
+    const needy = { enabled: true, servers: [{ enabled: true, tool_count: 1, sign_in: { state: 'sign_in_required' } }] };
     assert.deepEqual([homeAnswers({ tools: needy })['page:skills'].owner, answers['page:skills'].owner], [true, false]);
     assert.equal(homeAnswers({ settings: { _meta: {} } }).permissions.text, 'Not reported');
 });
@@ -188,6 +197,13 @@ test('the Accounts summary counts membership keys separately', () => {
         OUROBOROS_CONNECTIONS: [{ kind: membership.kind, name: membership.name, profile: 'kimi-code' }] } }).accounts.text;
     assert.equal(connections([membership]), '1 membership key');
     assert.equal(connections([membership, { id: 'openai', configured: true }]), '1 API key, 1 membership key');
+});
+
+test('search finds the Hopscotch entry behind More providers and opens its page', () => {
+    for (const words of ['Hopscotch', 'Hopscotch key', 'More providers']) {
+        assert.deepEqual(searchSettings(words, searchEntries({ forms: [] })).filter((entry) => entry.id === 'door:hopscotch')
+            .map((hit) => [hit.to, hit.name, hit.where]), [[HOPSCOTCH.path, 'Hopscotch', 'Accounts and keys › More providers']], words);
+    }
 });
 
 test('search finds the one Kimi entry behind More providers by either plan’s words and opens its page', () => {
@@ -245,6 +261,8 @@ test('a failed start is the card\'s first line: its cause beside it and Restart,
     const failed = { supervisor_ready: false, boot: { phase: 'failed', error: 'Supervisor init failed: queue RPC failed', steps: [] } };
     assert.deepEqual(needRows({ state: failed }), [{ kind: 'start', id: 'start', owner: true, action: 'Restart', run: 'restart',
         text: 'Ouroboros could not finish starting.', note: 'Supervisor init failed: queue RPC failed' }]);
+    const held = { ...failed.boot, error: 'The file is empty.\nExpecting value', steps: [{ name: 'settings', state: 'failed' }] };
+    assert.equal(needRows({ state: { ...failed, boot: held } })[0].note, 'The file is empty.', 'its owner\'s words, without the parser\'s');
     for (const state of [{ supervisor_ready: true, boot: failed.boot }, { supervisor_ready: false, boot: { phase: 'serving', steps: [] } }, null]) {
         assert.deepEqual(needRows({ state }), [], 'readiness outranks the phase, and a start that goes on is no need');
     }
@@ -369,7 +387,7 @@ const moduleFacts = ({ held = [], faults = [], stopped = false } = {}) => ({ sto
     faults: faults.map((key) => ({ key, revision: 'r1', skill: 'voice', skill_label: 'Voice', label: key.split(':')[1], reason: 'boom', current: true })) });
 
 test('each page-module case is an entry with its action, and the Extensions row counts cases beside MCP sign-in', () => {
-    const signIn = { enabled: true, servers: [{ id: 'slack', name: 'Slack', enabled: true, tool_count: 0, sign_in: { state: 'needed' } }] };
+    const signIn = { enabled: true, servers: [{ id: 'journalbox', name: 'Journalbox', enabled: true, tool_count: 0, sign_in: { state: 'sign_in_required' } }] };
     const skills = { skills: [{ name: 'voice' }] };
     const door = (pageModules, tools = undefined) => homeAnswers({ skills, tools, pageModules })['page:skills'];
     assert.deepEqual(door(moduleFacts()), { text: '1 skill', owner: false }, 'no case: the answer as it was');
@@ -383,7 +401,7 @@ test('each page-module case is an entry with its action, and the Extensions row 
         'a case is known in this page before any read');
 
     const rows = needRows({ tools: signIn, pageModules: moduleFacts({ faults: ['voice:stt'], held: ['voice:tts'] }) });
-    assert.deepEqual(kinds(rows), ['tool-sign-in:slack', 'page-module:voice:stt@r1', 'page-module:voice:tts@r1'], 'sign-in keeps its entry');
+    assert.deepEqual(kinds(rows), ['tool-sign-in:journalbox', 'page-module:voice:stt@r1', 'page-module:voice:tts@r1'], 'sign-in keeps its entry');
     assert.deepEqual(rows.slice(1).map((row) => [row.owner, row.text, row.note, row.action, row.skill, row.start?.key, row.start?.revision]), [
         [true, 'stt (Voice) stopped working', 'boom', 'Open', 'voice', undefined, undefined],
         [true, 'tts (Voice) did not start', 'Held back: the page stopped while this was starting last time.', 'Start it', undefined, 'voice:tts', 'r1'],

@@ -34,7 +34,7 @@ THROUGH_KEY = "room_messages_through"  # chat coordinate below which this rule d
 DDL = "CREATE TABLE IF NOT EXISTS room_messages (chat_id INTEGER PRIMARY KEY, at TEXT NOT NULL)"
 _HOST_ROWS = frozenset({"relay_entry", "routing_options", "task_summary"})  # beside the conversation, not in it
 _SYSTEM_MESSAGES = frozenset({"terminal_incident", "reminder"})  # System rows written for the owner to read
-_FINAL = re.compile(r"final:[^:]+:[^:]+")  # a task's own final delivery (``terminal_delivery.delivery_id_for``)
+_FINAL = re.compile(r"final:[^:]+:[^:]+")  # a task's own final delivery (``terminal_outbox.delivery_id_for``)
 _PAGE = 32
 
 

@@ -540,7 +540,7 @@ def test_succeeded_run_with_a_big_metered_tail_buys_no_overrun_round(tmp_path):
     msgs: list = []
     assert _maybe_inject_finalization_nudges(
         tools, drive, "child-1",
-        {"reasoning_notes": [], "tool_calls": []}, "done", msgs, lambda *_: None,
+        {"reasoning_notes": [], "tool_calls": []}, "done", msgs,
     ) is False
     assert msgs == []
 

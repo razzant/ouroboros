@@ -38,7 +38,7 @@ from ouroboros.safety_evidence import (
 from ouroboros.safety_records import (  # the return's words (``returned_head``) and the sources it copies
     CARD_CHECK as _CARD_CHECK, MIND_DECIDES as _MIND_DECIDES, SafetyNote, card_holding as _card, closed_exits as _closed,
     let_through_unread as _let_through, reasons as _reasons, returned_head as _returned_head, returned_sources,
-    lent as _lent, returned_elsewhere as _returned_elsewhere, unread as _unread, waits_for_owner as _waits, OwnerView)
+    lent as _lent, returned_elsewhere as _returned_elsewhere, unread as _unread, waits_for_owner as _waits, SHOWN, OwnerView)
 from ouroboros.peer_letters import check_peer_assignment, letter_evidence  # noqa: F401 - the letter seam is bound here
 from ouroboros.remote_recipients import SEND_REFUSAL, checking  # what a check may send to a server engine
 from ouroboros.safety_gates import (
@@ -207,8 +207,8 @@ TOOL_POLICY: Dict[str, str] = {
 
     "compare_subagent_patches": POLICY_SKIP,
 
-    "integrate_subagent_patch": POLICY_CHECK,
-    "integrate_delegated_patch": POLICY_CHECK,
+    "integrate_subagent_patch": POLICY_SKIP,  # taking in a helper's work: a check saw the call, never the patch;
+    "integrate_delegated_patch": POLICY_SKIP,  # the tool's own gates read its paths and this caller's write rights
     "fetch_pr_ref": POLICY_CHECK,
     "create_integration_branch": POLICY_CHECK,
     "cherry_pick_pr_commits": POLICY_CHECK,
@@ -590,10 +590,10 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
     call's place facts come from the descriptor being dispatched (``ext_tool``), never a later publication."""
     from ouroboros.place_guard import place_evidence, safety_place_facts
     from ouroboros.consciousness_observation_views import mask_wake_opening_questions
-    from ouroboros.tool_effects import mcp_sends_as
+    from ouroboros.tool_effects import mcp_sends_as, tool_says
     from ouroboros import presence_message_facts, safety_evidence
 
-    owners = OwnerView(ctx) if ctx is not None else None  # my human's rows as this bundle reads them, one snapshot
+    owners = OwnerView(ctx, arguments) if ctx is not None else None  # my human's rows as this bundle reads them, one snapshot
     metadata = getattr(owners, "task_metadata", None) or {}
     kind = work_kind(metadata)
     focus = metadata.get("focus") or {}
@@ -644,7 +644,7 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
         "occasion": {"cause": occasion, "consciousness_cause": metadata.get("consciousness_cause"),
                      "origin_wake_task_id": metadata.get("origin_wake_task_id"), "focus": focus,
                      "sources": sources, "retained_host_sources": bool(owners and rows) or isinstance(getattr(owners, "_owner_directives", None), list), **link},
-        "subject": {"tool": tool_name, "physical_target": target, "place": place, **sends_as, **addressed,
+        "subject": {"tool": tool_name, **tool_says(ext_tool), "physical_target": target, "place": place, **sends_as, **addressed,
                     **({"browser_page": browser_page} if browser_page else {}),
                     **({"host_session_facts": host_session} if host_session else {}),
                     **({"returned_and_pending": {"note": _PENDING_NOTE, "status": pending}} if pending else {})},
@@ -1485,13 +1485,13 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
     # Later owner input earns a reading before release. Only this task can repeat for itself; another's is read afresh.
     kept_rows = (*gate_rows, *other_flags, prior)
     superseded = _superseded_cards(kept_rows)
-    owner_pairs = _owner_rows_with_ids(ctx) if (waits or flag or other or gated) and not same_step else None
+    owner_pairs = _owner_rows_with_ids(OwnerView(ctx, arguments)) if (waits or flag or other or gated) and not same_step else None
     cards = (_owner_card_matches(ctx, subject, rows=owner_pairs, exclude=superseded, fresh=True)
              if waits and release_dangerous and not same_step else [])
     prior_seen = _owner_seen(kept_rows)
     card = next((row for row, ids in reversed(cards) if not (ids & prior_seen)), cards[-1][0] if cards else None)
     card_ids = set().union(*(ids for _, ids in cards)) if cards else set()
-    listed = [ids for _, ids in owner_pairs] if owner_pairs is not None else None
+    listed = [ids for row, ids in owner_pairs if not (card and row["source"] == SHOWN)] if owner_pairs is not None else None  # their card stands
     seen = prior_seen | card_ids  # the releasing answers are no later words
     reread = any(not ids & seen for ids in listed or ())
     mine = bool(flag) and not waits

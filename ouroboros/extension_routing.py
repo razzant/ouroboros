@@ -127,7 +127,7 @@ def model_tools() -> List[Dict[str, Any]]:
     rows = []
     with _lock:
         for name, bundle in sorted(_extensions.items()):
-            if name in _unloading or not bundle.tools or not bundle.api_instances:
+            if name in _unloading or not (bundle.tools or bundle.search_adapters) or not bundle.api_instances:
                 continue
             if "ask_model" in bundle.api_instances[0]._permissions:
                 manifest = getattr(bundle.loaded_skill, "manifest", None)
@@ -146,16 +146,13 @@ def model_routing_catalog() -> tuple[list[dict], list[dict]]:
 
 # --- the binding of a host call ---
 
-def _tool_deadline(record: Dict[str, Any], name: str) -> float:
+def _tool_deadline(record: Dict[str, Any]) -> float:
     """A tool call's host calls end with the tool's own window, counted from its claim."""
-    from ouroboros.extension_registry_state import _lock, _tools
-
     with record["phase_lock"]:
         found = record.get("host_call_deadline")
     if found is not None:
         return found
-    with _lock:
-        timeout = float((_tools.get(name) or {}).get("timeout_sec") or 60)
+    timeout = record.get("extension_timeout_sec", 60)
     try:
         elapsed = max(0.0, time.time() - datetime.fromisoformat(str(record.get("claimed_at"))).timestamp())
     except (TypeError, ValueError):
@@ -179,7 +176,7 @@ def _bound(skill: str) -> Optional[Dict[str, Any]]:
     if not str(name or "").startswith(extension_name_prefix(skill)) or "phase_lock" not in record:
         return None
     return {"kind": "tool", "skill": skill, "subject": skill, "source": source, "record": record,
-            "generation": record.get("extension_generation", ""), "deadline": _tool_deadline(record, str(name))}
+            "generation": record.get("extension_generation", ""), "deadline": _tool_deadline(record)}
 
 
 def _require_continue(binding: Dict[str, Any], *, settling_router: bool = False) -> None:

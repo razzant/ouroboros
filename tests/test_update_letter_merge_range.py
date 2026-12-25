@@ -102,7 +102,8 @@ def test_real_merge_material_reaches_its_reader_beside_the_record(merged_range, 
     reg = _registry(tmp_path / "repo", drive, task_id="main-turn")
     reads = {size: reg.execute_result("query_data", {"op": "json", "kind": "update_material", "select": "text",
                                                      "max_bytes": size}) for size in (budget, budget - 1)}
-    assert json.loads(reads[budget].text)["data"] == text and reads[budget - 1].status == "error"
+    assert json.loads(reads[budget].text)["data"] == text
+    assert json.loads(reads[budget - 1].text)["cut"]["complete"] is False  # one byte less says that it is not the whole
 
 
 @pytest.mark.parametrize("failed_read", ["subjects", "bodies", "first_parent"])

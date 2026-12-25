@@ -697,6 +697,34 @@ def test_a_real_start_gets_its_skill_scripts_environment_and_nothing_undeclared(
     assert refused.value.mcp_unsent_joined is True
 
 
+@pytest.mark.parametrize("granted", [["MCP_SERVERS", "OUROBOROS_CONNECTIONS"], []], ids=["granted", "refused"])
+def test_the_keys_inside_a_list_a_skill_receives_are_masked_in_its_own_servers_errors(tmp_path, monkeypatch, granted):
+    """``MCP_SERVERS`` and ``OUROBOROS_CONNECTIONS`` are handed over whole: a server's error could tell the key of another
+    server or connection in them. A blank, a number, a local stub, or a word of the list that is somebody else's custom
+    setting is no key: masking it would blank the server's texts and withhold its tools."""
+    from ouroboros.mcp_schema import _redact_error_text
+
+    settings = {"MCP_SERVERS": [{"id": "notes", "url": "https://notes.example/mcp", "auth_token": " inner-token-0123 ",
+                                 "headers": {"X-Team": "blue-team"}, "enabled": True},
+                                {"id": "blank", "auth_token": " "}, {"id": "odd", "auth_token": 1}, {"id": "none"}],
+                "OUROBOROS_CONNECTIONS": [{"kind": "openrouter", "name": "byok", "api_key": "inner-key-4567"},
+                                          {"kind": "openai-compatible", "name": "box", "api_key": "default"}],
+                "TEAM_NAME": "blue-team", "A_SWITCH": "enabled", "A_KIND": "openrouter"}
+    for reader in ("ouroboros.tools.skill_exec.load_settings", "ouroboros.config.load_settings"):
+        monkeypatch.setattr(reader, lambda *_a, **_k: settings)
+    monkeypatch.setattr("ouroboros.skill_loader.grant_status_for_skill", lambda *_a, **_k: {"granted_keys": granted})
+    skill = types.SimpleNamespace(name="lister", skill_dir=str(tmp_path), manifest=types.SimpleNamespace(
+        env_from_settings=["MCP_SERVERS", "OUROBOROS_CONNECTIONS"]))
+    env, secrets, _digest = skill_mcp._skill_env(tmp_path, skill, start=False)
+    assert ("inner-token-0123" in env.get("MCP_SERVERS", "")) is bool(granted)
+    assert set(secrets) == ({"inner-token-0123", "inner-key-4567"} if granted else set())  # what was not sent is not masked
+    cfg = dataclasses.replace(mcp_client.parse_servers([{"id": "own", "transport": "stdio", "command": "/bin/echo"}])[0],
+                              secret_values=secrets)
+    said = "401 for {} and {} of blue-team, enabled by default on openrouter, None left"
+    assert _redact_error_text(said.format("inner-token-0123", "inner-key-4567"), cfg) == (
+        said.format("***", "***") if granted else said.format("inner-token-0123", "inner-key-4567"))
+
+
 @pytest.mark.parametrize("blocker", ["skill_disabled", "review_stale", "deps_missing", "skill_conflict:calendar"])
 @pytest.mark.parametrize("managed", [False, True])
 def test_a_start_rechecks_what_its_binding_checked(world, monkeypatch, blocker, managed):

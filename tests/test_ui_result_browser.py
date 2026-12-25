@@ -379,7 +379,7 @@ def test_ui_results_and_required_question_journey(wait_clone, tmp_path, monkeypa
                 try:
                     page.goto(server.base_url, wait_until="domcontentloaded")
                     early_card = page.locator('.chat-live-card[data-task-id="known-failure"]')
-                    early_card.locator('[data-live-phase]').filter(has_text="Failed").wait_for(timeout=30000)
+                    early_card.locator('[data-live-phase]').filter(has_text="Stopped").wait_for(timeout=30000)
                     early_card.get_by_text("Finalizing…", exact=True).wait_for()
                     # This seeded row has no live actor. The real census can
                     # correctly retire it; it is a replay metadata assertion,

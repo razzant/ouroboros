@@ -191,6 +191,23 @@ def _late_imports_keep_the_real_clock():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _this_process_knows_its_own_birth():
+    """A process keeps its own birth from the system's first answer, and on Windows its first lock asks. Each test starts
+    with the real answer known, so neither a guard that denies process calls nor a fake reader meets that question."""
+    from ouroboros.process_identity import own_kernel_birth
+
+    own_kernel_birth()
+
+
+@pytest.fixture(autouse=True)
+def _no_earlier_tests_keys_hide_words_here():
+    """A process keeps the keys it last read from Settings, to hide them in its logs: an earlier test's made-up key can be
+    an ordinary word in this one's."""
+    if (redaction := sys.modules.get("ouroboros.redaction")) is not None:
+        redaction._LOG_KEYS = (), frozenset()
+
+
 # Product modules that bind, at their first import, a name some tests replace at its source: ``remote_engines``
 # names ``gateways.claudexor.ClaudexorGateway`` as a base in a class statement, and four Host Service door modules
 # import ``host_service._authenticated``; ``park_confirmation`` imports ``task_results.write_task_result``. A first
@@ -704,8 +721,7 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "program_observations: explicitly exercise and join vendor-program observation work")
     evidence = os.environ.get("OUROBOROS_TEST_EVIDENCE_ROOT")
     if not getattr(config.option, "ci_evidence_dir", None) and evidence and _PYTEST_ROOT is not None:
-        config.option.ci_evidence_dir = os.environ.get("OUROBOROS_PRECOMMIT_SESSION_DIR") or str(
-            pathlib.Path(evidence) / ("pytest-" + _PYTEST_ROOT.name))
+        config.option.ci_evidence_dir = str(pathlib.Path(evidence) / ("pytest-" + _PYTEST_ROOT.name))
     _hold_selected_reports(config)
     if _PYTEST_ROOT is not None:
         config.inicfg["cache_dir"] = str(_PYTEST_ROOT / "pytest-cache")
@@ -970,6 +986,14 @@ def _rebind_runtime_roots_between_tests():
 
 
 @pytest.fixture(autouse=True)
+def _no_test_keeps_this_computer_awake(monkeypatch):
+    """A duty or a launcher loop driven for real asks nothing of the developer's computer, and leaves no timer behind."""
+    from ouroboros import stay_awake
+
+    monkeypatch.setattr(stay_awake, "supported", lambda: False)
+
+
+@pytest.fixture(autouse=True)
 def _launcher_no_real_network(request):
     from tests.launcher_network_guard import deny_real_network, launcher_unit_module
 
@@ -981,8 +1005,8 @@ def _launcher_no_real_network(request):
     assert not attempts, f"Launcher test tried real network I/O, even if caught: {attempts}"
 
 
-# The server generation a launcher start publishes (launcher.py's import-time values are all None).
-_LAUNCHER_GENERATION = ("_agent_proc", "_agent_job", "_agent_start", "_agent_stopping", "_start_output")
+# The process fields a launcher start publishes. The optional told address uses the same reset semantics.
+_LAUNCHER_GENERATION = ("_agent_proc", "_agent_job", "_agent_start", "_agent_stopping", "_start_output", "_generation_at", "_told_host")
 _LAUNCHER_FIRST_IMPORTED = pytest.StashKey()  # this test imported launcher first: no patch of ours restores it
 
 
@@ -1484,7 +1508,6 @@ def _reset_executing_source_baseline_between_tests(monkeypatch):
     from ouroboros import preflight_receipts
 
     monkeypatch.setattr(preflight_receipts, "_baseline", None)
-    monkeypatch.setattr(preflight_receipts, "_precommit_reader", None)
 
 
 @pytest.fixture(autouse=True)
@@ -1829,7 +1852,7 @@ def _fail_if_the_password_resolver_leaked(item):
         return
     server_auth.get_configured_network_password = _PRISTINE_PASSWORD_RESOLVER or (
         lambda: server_auth.resolve_network_password(
-            os.environ.get(server_auth.NETWORK_PASSWORD_KEY, ""), server_auth.load_settings))
+            os.environ.get(server_auth.NETWORK_PASSWORD_KEY, ""), server_auth._saved_password))
     pytest.fail(f"{item.nodeid} left ouroboros.server_auth.get_configured_network_password patched "
                 f"({type(current).__name__}); a started patch was never stopped", pytrace=False)
 

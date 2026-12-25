@@ -23,9 +23,10 @@ from ouroboros.outcomes import (
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.project_completion_facts import recorded_task_name
 from ouroboros.project_naming import summary_name_word
-from ouroboros.subagent_messages import requested_executor_route, subagent_message_meta
+from ouroboros.subagent_messages import copied_final_delivery_id, requested_executor_route, subagent_message_meta
 from ouroboros.task_carrier import admitted_opening
-from ouroboros.task_finalization import quiet_finish, schedule_report_fields, send_provider_death_notice, work_label
+from ouroboros.delivery_facts import silence_facts
+from ouroboros.task_finalization import schedule_report_fields, send_provider_death_notice, work_label
 from ouroboros.task_results import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -102,13 +103,14 @@ def _finished_with_warnings(
 def _completed_lifecycle_display(
     task_done_event: Dict[str, Any], result: Dict[str, Any] | None = None,
 ) -> str | None:
-    """The verb for a `completed` lifecycle whose OUTCOME is not clean.
+    """The verb for a `completed` or `failed` lifecycle whose OUTCOME says another word.
 
     #1087: the card and Telegram fold the axes into one phase; the chat line
     must speak the same word. A completed lifecycle can still end `error` (a
-    failed review, objective or artifacts), and `_finished_with_warnings`
-    deliberately answers False for that phase — so answering only "warnings"
-    let such a child read "✅ … completed". Returns None for a clean outcome.
+    failed review or objective), and a failed one mostly was cut off, which
+    reads Stopped, or had delivered its answer before the cut, which reads
+    Done; `_finished_with_warnings` deliberately answers False for all three.
+    Returns None where the lifecycle's own word stands.
     Lifecycle-keyed fields (`subagent_event`, progress_meta `status`) are never
     touched: only what the human line SAYS follows the phase.
     """
@@ -122,7 +124,7 @@ def _completed_lifecycle_display(
         return "stopped"
     if _finished_with_warnings(task_done_event, record):
         return "finished with warnings"
-    return None
+    return "completed" if (record.get("status") or task_done_event.get("status")) == STATUS_FAILED else None
 
 
 def _terminal_cost_lineage(task_id: str, task: dict, result: dict, evt: dict) -> dict:
@@ -387,17 +389,21 @@ def _maybe_notify_provider_death(
     _events()._PROVIDER_DEATH_NOTIFIED.add(str(task_id))
 
 
-def _terminal_notice_identity(task: dict, task_done_event: Dict[str, Any], task_id: str) -> Dict[str, Any]:
+def _terminal_notice_identity(task: dict, task_done_event: Dict[str, Any], task_id: str, result: Dict[str, Any],
+                              answer_id: str) -> Dict[str, Any]:
     """A child's terminal notice's identity beside its record's: the executor the delegation selected, so a card first
-    met at its end names it too (absent, never ``{}``), and the physical attempt this end closes (its
-    ``execution_owner``), so a card that missed a retry never keeps an earlier attempt's run report as its history."""
+    met at its end names it too (absent, never ``{}``), the physical attempt this end closes (its ``execution_owner``),
+    so a card that missed a retry never keeps an earlier attempt's run report as its history, and that attempt's own
+    final its ``result`` repeats (``copied_final_delivery_id``)."""
+    from ouroboros.terminal_time import execution_owner_attempt
+
     facts: Dict[str, Any] = {}
     if selected := requested_executor_route(task):
         facts["requested_executor_route"] = selected
-    owner = task_done_event.get("execution_owner")
-    attempt = owner.get("task_attempt") if isinstance(owner, dict) and owner.get("task_id") == task_id else None
-    if type(attempt) is int and attempt >= 0:
+    if (attempt := execution_owner_attempt(task_id, task_done_event.get("execution_owner"))) is not None:
         facts["task_attempt"] = attempt
+        if copied := copied_final_delivery_id(task_id, attempt, result, answer_id):
+            facts["copied_final_delivery_id"] = copied
     return facts
 
 
@@ -662,12 +668,13 @@ def _finish_task_done_dispatch(
                 STATUS_INTERRUPTED: (STATUS_INTERRUPTED, STATUS_INTERRUPTED),
             }.get(status)
             subagent_event, verb = status_display or (status or "done", status or "finished")
-            if status == STATUS_COMPLETED:
+            if status in {STATUS_COMPLETED, STATUS_FAILED}:
                 # The verb only: `subagent_event` and progress_meta `status` stay the
                 # lifecycle values every card and Telegram consumer keys on.
                 verb = _completed_lifecycle_display(task_done_event, effective_result) or verb
             result_text = str(effective_result.get("result") or "")
             trace_text = str(effective_result.get("trace_summary") or "")
+            error_text = str(effective_result.get("error") or "")
             constraint = effective_result.get("task_constraint")
             constraint = constraint if isinstance(constraint, dict) else {}
             # The seed keeps the frame's long-standing shape (the honest name
@@ -713,7 +720,8 @@ def _finish_task_done_dispatch(
                 "result_truncated": len(result_text) > 4000,
                 "trace_summary": truncate_for_log(trace_text, 4000),
                 "trace_summary_truncated": len(trace_text) > 4000,
-                "error": truncate_for_log(str(effective_result.get("error") or ""), 1000),
+                "error": truncate_for_log(error_text, 1000),
+                "error_truncated": len(error_text) > 1000,
                 "artifact_status": str(effective_result.get("artifact_status") or ""),
                 # The terminal frame carries the route so the finished card's chip can be
                 # rebuilt on replay, and the completion-seam EVIDENCE (below) so the chip
@@ -724,8 +732,9 @@ def _finish_task_done_dispatch(
                 "effort_requested": str(effective_result.get("effort_requested") or ""),
                 "effort_source": str(effective_result.get("effort_source") or ""),
             })
-            # The executor the delegation selected and the physical attempt this end closes (_terminal_notice_identity).
-            for key, value in _terminal_notice_identity(task, task_done_event, str(task_id or "")).items():
+            # The executor the delegation selected, the attempt this end closes and the final it repeats.
+            for key, value in _terminal_notice_identity(task, task_done_event, str(task_id or ""), effective_result,
+                                                        str(evt.get("_child_answer_id") or "")).items():
                 progress_meta.setdefault(key, value)
             if isinstance(_envelope.get("execution_evidence"), dict):
                 progress_meta["execution_evidence"] = _envelope["execution_evidence"]
@@ -768,7 +777,11 @@ def _finish_task_done_dispatch(
                 foreground_notice = notice
 
     from ouroboros.obligations import drive_finished
-    drive_finished(ctx.DRIVE_ROOT, {**task, "id": task_id}, final_task_result)
+
+    try:  # a receipt, not the ending: one the held store refuses stays owed to the next start, never the worker's slot
+        drive_finished(ctx.DRIVE_ROOT, {**task, "id": task_id}, final_task_result)
+    except Exception:
+        log.warning("The drive receipt of %s stays for the next start", task_id, exc_info=True)
     from ouroboros.model_wait import record_execution_close
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.terminal_time import terminal_time_fact
@@ -1063,7 +1076,7 @@ def _resolve_lifecycle_fault(
         **{key: stored[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
            if stored.get(key) and not (report and key.startswith("wake_summary"))},
         **({} if report else summary_name_word(stored)),
-        "quiet_effective": quiet_finish(stored),
+        **silence_facts(stored),
         "reason_code": str(stored.get("reason_code") or ""),
         "outcome_axes": normalize_outcome_axes(stored),
     }
@@ -1339,7 +1352,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any, *, progress_writer=None) ->
         **{key: known_result[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
            if known_result.get(key) and not (report and key.startswith("wake_summary"))},
         **({} if report else summary_name_word(known_result)),
-        "quiet_effective": quiet_finish(known_result),
+        **silence_facts(known_result),
         # The direct-turn fact rides the rebuilt terminal so the chat block keys
         # its chrome on host truth: the worker frame carries it, the durable
         # result carries it, and a reaper-delivered terminal reads the result.

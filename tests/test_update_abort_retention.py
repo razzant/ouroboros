@@ -46,7 +46,8 @@ class _InlineThread:
 
 def _system(tmp_path, monkeypatch):
     from ouroboros.gateway import control
-    from supervisor import git_ops, queue_publication, queue_snapshot, worker_pool_lifecycle, worker_process
+    from supervisor import (git_ops, queue_publication, queue_snapshot, restart_retention, worker_pool_lifecycle,
+                            worker_process)
     from ouroboros.utils import append_jsonl
     from tests._workspace_git import git_repository
 
@@ -55,6 +56,7 @@ def _system(tmp_path, monkeypatch):
     # These aborts run on a serving supervisor (the fixture drives its ticks).
     monkeypatch.setattr(queue_snapshot, "_RESTORED", {str(queue.QUEUE_SNAPSHOT_PATH.absolute())})
     monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda: True)
+    monkeypatch.setattr(restart_retention, "_update_returns", {})  # a held batch ends with its own test
     monkeypatch.setattr(workers, "BOOT_POOL_STARTED", True)  # its boot spawned the pool an aborted update stops (#5136)
     monkeypatch.setattr(worker_pool_lifecycle, "admissible_starts", admission)
     _pool_events(workers, monkeypatch)
@@ -231,6 +233,150 @@ def test_assisted_abort_doors_return_saved_work(tmp_path, monkeypatch, door):
     assert system.launches[0].empty()
 
 
+_ALIVE = "custody_service:4242 (service:web): did not end"
+
+
+def _a_service_survives(monkeypatch, meanwhile=lambda: None):
+    """The door's last step meets a service that did not end; ``meanwhile`` happens while that step runs."""
+    from ouroboros import process_custody
+    from ouroboros.tools import services
+
+    def quiesce(*_a, **_k):
+        meanwhile()
+        return False, [_ALIVE]
+
+    monkeypatch.setattr(services, "kill_all_services", lambda *_a, **_k: [])
+    monkeypatch.setattr(process_custody, "quiesce_custodied_services", quiesce)
+
+
+def _open_door(system, monkeypatch, door):
+    """One of the four doors up to its stop of the writers, that stop and all after it real; returns its press."""
+    from supervisor import git_ops_rescue, update_merge
+    from tests.test_update_apply_routing import BASE, TARGET, _plan, _Request
+    from ouroboros import store_switch
+    from ouroboros.gateway import update_progress
+
+    control = system.control
+    monkeypatch.setattr(update_progress, "_current", {})  # the attempt ends with its own test
+    monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
+    monkeypatch.setattr(control, "boot_checkout_refusal", lambda _repo: "")
+    monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **_k: _plan())
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", lambda *_a, **_k: "")
+    monkeypatch.setattr(store_switch, "reset_profile_refusal", lambda *_a: "")
+    monkeypatch.setattr(store_switch, "switch_or_reset", lambda *_a, **_k: pytest.fail("a refused stop moves no file"))
+
+    def press():
+        if door in ("ui_rollback", "vcs_rollback"):
+            return control.rollback_through_door("HEAD", door=door, request_restart=lambda: pytest.fail("no restart"))
+        apply = control._apply_smart_update_fenced if door == "smart" else control._apply_replace_recovery_fenced
+        answer = apply(_Request(), expected_base_sha=BASE, expected_target_sha=TARGET)
+        return answer.status_code, json.loads(answer.body)
+
+    return press
+
+
+@pytest.mark.parametrize("door", ["smart", "replace", "ui_rollback", "vcs_rollback"])
+def test_a_service_that_did_not_end_forbids_the_checkout_and_returns_the_work_once(tmp_path, monkeypatch, door):
+    """Every worker of the pool ended, a service did not: nothing is applied, and the same process gives the saved
+    work back (#5706). An Update or Replace returns it to run; a Restore names no returns, so it waits for Resume. The
+    next press meets a free door, not an unresolved handoff, and buys no second successor. A server that dies right
+    after the return sends nothing by itself: no exit was proven."""
+    from ouroboros import delegate_recovery
+    from ouroboros.context_runtime_facts import _last_update
+
+    system = _system(tmp_path, monkeypatch)
+    system.state.save_state({})  # before any history: the attempt is kept in it
+    system.saved()
+    _a_service_survives(monkeypatch)
+    press = _open_door(system, monkeypatch, door)
+    give_back, told = system.control._respawn_workers_after_failed_update, []
+    monkeypatch.setattr(system.control, "_respawn_workers_after_failed_update",
+                        lambda *a: (told.append(_last_update(tmp_path)), give_back(*a))[1])
+    status, body = press()
+
+    # What the returned work reads the moment it runs again (#5710); a Restore keeps no attempt.
+    why = f"not_applied {'b' * 12} (update_writer_fence_blocked; {_ALIVE})"
+    assert len(told) == 1 and (told[0].startswith(why) if door in ("smart", "replace") else not told[0]), told
+    assert (status, body["reason"], body["blockers"]) == (409, "update_writer_fence_blocked", [_ALIVE])
+    assert body["restart_required"] is False and "Work goes on" in body["error"], body
+    assert "may have been interrupted" in body["error"], "an idle pool stops no task: nothing here saw one"
+    assert not system.workers.repo_writer_gate_held() and system.workers.WORKERS
+    if door in ("smart", "replace"):
+        handoff = dict(_assert_returned(system, tmp_path)["_working_recovery"])
+    else:
+        [task] = system.workers.PENDING
+        handoff = dict(task["_working_recovery"])
+        assert (task["id"], task["_attempt"], budget_hold_fact(task)["reason"]) == ("saved", 2, "saved_work_hold")
+
+    status, body = press()
+    assert (status, body["blockers"], body["restart_required"]) == (409, [_ALIVE], False)
+    [task] = system.workers.PENDING
+    assert (task["id"], task["_attempt"], task["_working_recovery"]) == ("saved", 2, handoff)
+
+    system.workers.PENDING.clear()
+    monkeypatch.setattr(delegate_recovery, "_PROCESS_GENERATION", "next-server")
+    assert system.queue.restore_pending_from_snapshot() == 1
+    system.workers.assign_tasks()
+    assert not system.launches and budget_hold_fact(system.workers.PENDING[0])["reason"] == "saved_work_hold"
+
+
+@pytest.mark.parametrize("unproven", ["idle_worker", "unsaved_queue", "failed_capture", "earlier_batch"])
+def test_work_stays_held_while_this_attempts_pool_is_not_proven_ended(tmp_path, monkeypatch, unproven):
+    """The return asks for the end of every author this attempt stopped: a worker alive after its kill (an idle one
+    has no saved row whose process handle could tell), a queue that was not saved, a capture that failed, and the
+    batch of an earlier attempt prove none. The gate stays closed and the refusal asks for Restart."""
+    from supervisor import restart_retention, worker_pool_lifecycle
+
+    system = _system(tmp_path, monkeypatch)
+    system.saved()
+    [saved] = system.processes.values()
+    _a_service_survives(monkeypatch)
+    if unproven in ("idle_worker", "earlier_batch"):
+        stuck = saved if unproven == "earlier_batch" else _Process(799999)
+        if unproven == "idle_worker":
+            system.workers.WORKERS[99] = system.workers.Worker(99, stuck, stdqueue.Queue())
+        for module in (system.workers, worker_pool_lifecycle):
+            monkeypatch.setattr(module, "kill_worker_tree", lambda pid, **_kw: pid != stuck.pid and saved.terminate())
+    elif unproven == "unsaved_queue":
+        monkeypatch.setattr(system.queue, "publish_queue_snapshot", lambda **_k: False)
+    else:
+        def capture(*_a, **_k):
+            raise OSError("synthetic capture failure")
+
+        monkeypatch.setattr(restart_retention, "capture_update_returns", capture)
+    press = _open_door(system, monkeypatch, "smart")
+    assert press()[1]["restart_required"] is True
+    if unproven == "earlier_batch":  # its worker has ended by the second press, whose own capture is refused
+        saved.terminate()
+        restart_retention._update_returns["quiesced"] = True
+        body = press()[1]
+        assert "still unresolved" in body["blockers"][0] and body["restart_required"] is True
+    assert system.workers.repo_writer_gate_held()
+    assert "saved" in system.workers.RUNNING and not system.workers.PENDING and not system.launches
+
+
+def test_a_second_press_returns_no_work_beside_a_worker_the_first_could_not_end(tmp_path, monkeypatch):
+    """The first refused stop drops a worker that outlived its kill from the pool, with its task's next attempt already
+    queued. The empty pool the second press finds proves nothing about that worker, so nothing starts beside it."""
+    from supervisor import worker_pool_lifecycle
+
+    system = _system(tmp_path, monkeypatch)
+    stuck = _Process(799999)
+    system.workers.WORKERS[99] = system.workers.Worker(99, stuck, stdqueue.Queue())
+    for module in (system.workers, worker_pool_lifecycle):
+        monkeypatch.setattr(module, "kill_worker_tree", lambda pid, **_kw: None)
+    _a_service_survives(monkeypatch)
+    press = _open_door(system, monkeypatch, "smart")
+    assert press()[1]["blockers"] == ["worker:799999"]
+    assert not system.workers.WORKERS and system.queue.enqueue_task(_queued("next", root_task_id="next"))
+
+    body = press()[1]
+    assert (body["blockers"], body["restart_required"]) == ([_ALIVE], True)
+    system.workers.assign_tasks()
+    assert system.workers.repo_writer_gate_held() and stuck.is_alive()
+    assert not system.workers.WORKERS and not system.processes and not system.launches
+
+
 def test_unknown_old_process_is_not_recovered_by_the_retention_marker(tmp_path, monkeypatch):
     from supervisor import worker_pool_lifecycle
 
@@ -288,36 +434,50 @@ def test_failed_source_conversion_releases_lease_but_remains_explicitly_held(tmp
     assert json.dumps(system.workers.PENDING[0], sort_keys=True) == before
 
 
-@pytest.mark.parametrize("when", ["before_quiesce", "after_quiesce"])
+def _abort(system, monkeypatch, when, press):
+    """An aborted update with the owner's ``press`` before its stop, after it, or inside a stop a service refuses."""
+    if when == "before_quiesce":
+        press()
+    if when == "a_service_survives":
+        _a_service_survives(monkeypatch, meanwhile=press)
+        assert _open_door(system, monkeypatch, "smart")()[1]["restart_required"] is False  # it returned the work itself
+        return
+    assert system.control._quiesce_repo_writers("auto_merge") == []
+    if when == "after_quiesce":
+        press()
+    system.control._respawn_workers_after_failed_update()
+
+
+@pytest.mark.parametrize("when", ["before_quiesce", "after_quiesce", "a_service_survives"])
 def test_owner_stop_is_never_returned_by_abort(tmp_path, monkeypatch, when):
     from ouroboros.cancel_intents import request_cancel
 
     system = _system(tmp_path, monkeypatch)
     system.saved()
-    if when == "before_quiesce":
+
+    def stop():
         request_cancel(tmp_path, "saved", reason="owner stop", source="owner", requested_by="owner")
-    assert system.control._quiesce_repo_writers("auto_merge") == []
-    if when == "after_quiesce":
-        request_cancel(tmp_path, "saved", reason="owner stop", source="owner", requested_by="owner")
-    system.control._respawn_workers_after_failed_update()
+
+    _abort(system, monkeypatch, when, stop)
     system.workers.assign_tasks()
     assert all(commands.empty() for commands in system.launches)
     assert "saved" not in system.workers.RUNNING
+    system.queue.drive_cancel_intent_scope("saved")  # a row that ran is its Stop's to end: it saves the work first
     assert load_task_result(tmp_path, "saved")["status"] in {"cancelled", "interrupted"}
 
 
-@pytest.mark.parametrize("when", ["before_quiesce", "after_quiesce"])
+@pytest.mark.parametrize("when", ["before_quiesce", "after_quiesce", "a_service_survives"])
 def test_owner_pause_is_never_released_by_abort(tmp_path, monkeypatch, when):
     from supervisor.owner_pause_control import request_owner_pause
 
     system = _system(tmp_path, monkeypatch)
     system.saved()
-    if when == "before_quiesce":
-        assert request_owner_pause("saved", request_id="pause-press")["ok"]
-    assert system.control._quiesce_repo_writers("auto_merge") == []
-    if when == "after_quiesce":
-        assert request_owner_pause("saved", request_id="pause-press")["ok"]
-    system.control._respawn_workers_after_failed_update()
+
+    def pause():
+        answer = request_owner_pause("saved", request_id="pause-press")
+        assert answer["ok"] is True, answer
+
+    _abort(system, monkeypatch, when, pause)
     system.workers.assign_tasks()
     assert all(commands.empty() for commands in system.launches)
     assert "saved" not in system.workers.RUNNING
@@ -889,6 +1049,6 @@ def test_abort_handoff_reaches_the_real_loop_without_replaying_unknown_effects(t
     notice = next(str(row.get("content")) for row in seen
                   if "continued from its working checkpoint" in str(row.get("content")))
     assert "unknown-invocation: stop_unknown" in notice
-    assert "update was aborted before restart" in notice
+    assert "an update or a Restore was refused before its restart" in notice
     assert custody_at_model == before["runs"]
     assert not wc.checkpoint_path(tmp_path, "saved", 1).exists()

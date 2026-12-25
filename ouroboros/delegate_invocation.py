@@ -29,6 +29,9 @@ QUEUED_WITHOUT_RUN_ID = "queued_without_run_id"  # an entered start returned bef
 # A newly selected review Continue's START is recorded ``unsent``; START_HANDOFF, written right before its first
 # transport call, moves it to ``entered`` and never back. No ``handoff`` (any other start, an older row) is unknown.
 HANDOFF_UNSENT, HANDOFF_ENTERED = "unsent", "entered"
+# A later START_REQUESTED of the same start is a replay's, durable before that replay may be sent
+# (``delegate_unsent_start.unsent_admits``).
+REPLAYED = "replay_requested"
 # A START that creates only through its engine's start claim records ``MODE``; the claim it saved before that create
 # (ENGINE_CLAIM, first one only, while pending) is ``CLAIM`` (``delegate_engine_claims``).
 MODE, CLAIM = "settles_by_claim", "engine_claim"
@@ -74,7 +77,9 @@ def advance(record: dict, event: dict, ordinal: int) -> dict:
     record = dict(record or {"state": "pending", "run_id": ""})
     kind = event.get("type")
     record = _handoff(record, event)
-    if kind == START_REQUESTED and not record.get("request"):
+    if kind == START_REQUESTED and record.get("request"):
+        record[REPLAYED] = True
+    elif kind == START_REQUESTED:
         record.update(request=dict(event), request_ordinal=ordinal)
         if event.get(MODE) is True:
             record[CLAIM] = None  # explicit: a newly admitted claim-mode request has not saved a claim

@@ -7,7 +7,6 @@ no owner-source selector, and the review decision stays observable in the outcom
 from __future__ import annotations
 
 import pathlib
-from types import SimpleNamespace
 
 import pytest
 
@@ -43,13 +42,14 @@ def test_review_blocked_commit_end_to_end_not_an_effect():
     # End-to-end: the real REVIEW_BLOCKED / GIT_ERROR commit_reviewed text maps to a
     # non-OK status via _extract_result_metadata, so the effect gate excludes it and
     # a blocked/failed commit never triggers a false required review.
-    from ouroboros.loop_tool_execution import _extract_result_metadata, _is_tool_execution_failure
+    from ouroboros.loop_tool_execution import _extract_result_metadata, _typed_execution_failure
+    from ouroboros.tools.tool_result import LegacyTextResultAdapter
 
     for txt in (
         "⚠️ REVIEW_BLOCKED (attempt 1): Critical issues found by reviewers.\nCommit has NOT been created.",
         "⚠️ GIT_ERROR (commit): hook rejected the commit.",
     ):
-        is_err = _is_tool_execution_failure(True, txt)
+        is_err = _typed_execution_failure(True, LegacyTextResultAdapter.from_text("commit_reviewed", txt))
         meta = _extract_result_metadata("commit_reviewed", txt, is_err)
         assert meta.get("status") != "ok"
         call = {"tool": "commit_reviewed", "is_error": is_err, **meta}
@@ -80,33 +80,6 @@ def test_cognitive_updates_are_not_effects():
     assert not turn_has_reviewable_effects({"tool_calls": [
         _call("update_identity"), _call("update_scratchpad"), _call("knowledge_write"),
     ]})
-
-
-def test_direct_cognitive_turn_does_not_receive_acceptance_selector(monkeypatch, tmp_path):
-    """A direct identity update must continue as natural conversation.
-
-    Owner-source observations are internal protocol text. Injecting one after a
-    cognitive-only tool call makes Main answer the selector instead of the
-    owner's introduction; no delivery control asks for a selection on this turn.
-    """
-    import queue
-
-    from ouroboros import loop
-    from ouroboros.loop_messages import prepare_acceptance_observation
-
-    monkeypatch.setattr(loop, "get_task_review_mode", lambda: "required")
-    ctx = SimpleNamespace(
-        task_id="direct-cognitive", task_attempt=1, drive_root=tmp_path,
-        task_metadata={}, task_contract={}, is_direct_chat=True,
-        _loop_mailbox_seen_ids=set(), _owner_directives=[],
-    )
-    messages = [{"role": "user", "content": "Please remember my name."}]
-    trace = {"tool_calls": [_call("update_identity")], "reasoning_notes": []}
-
-    prepare_acceptance_observation(ctx, trace, queue.Queue(), messages)
-
-    assert not any(row.get("acceptance_observation") for row in messages)
-    assert "ACCEPTANCE_SUBJECT_OBSERVATION" not in str(messages)
 
 
 def test_errored_write_is_not_an_effect():

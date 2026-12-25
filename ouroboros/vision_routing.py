@@ -26,10 +26,11 @@ cannot recurse into another caption.
 
 A provider's refusal of a request that carried images is an observation about
 that request (size, count, format and content filters look the same), never a
-fact about the route. ``retry_refused_image_round`` gives a Main round one
-same-round retry with the refused images replaced, and the task remembers which
-route refused which image (``REFUSED_IMAGES_KEY``) so that image is not resent to
-that route; a VLM or caption refusal is remembered the same way, without a retry.
+fact about the route, nor about each of several images. ``retry_refused_image_round``
+gives a Main round one same-round retry without the images its route has not answered
+with yet (``ANSWERED_IMAGES_KEY``), and the task remembers what the answered retry left
+out (``REFUSED_IMAGES_KEY``) so that it is not resent to that route; a VLM or caption
+refusal is remembered the same way, without a retry.
 Forced finalization and the prospective wrap-up candidate read that memory
 through this projection but do not recover a first refusal themselves.
 """
@@ -550,6 +551,8 @@ def _image_digest(block: Dict[str, Any]) -> str:
 # Task memory of refused images in ``accumulated_usage`` ({route key: {digest: facts}}),
 # and the same shape alive only while the one same-round retry runs.
 REFUSED_IMAGES_KEY, _PENDING_REFUSALS_KEY = "_vision_refused_images", "_vision_refused_pending"
+# {route key: [digest]}: the images of a route's last answered Main request that carried any, so known to pass there.
+ANSWERED_IMAGES_KEY = "_vision_answered_images"
 # A completed structural refusal: the classifier's typed kind at these HTTP statuses.
 _REFUSAL_STATUSES = {"bad_request": frozenset({400, 422}), "provider_error": frozenset({404, 415})}
 _PHYSICAL_IMAGE_TYPES = _IMAGE_TYPES | {"input_image"}
@@ -647,7 +650,7 @@ def _route_refusals(accumulated_usage: Any, model: str, role: str = "vision",
 
 
 def refused_images(routing: VisionRoutingContext) -> Dict[str, Dict[str, Any]]:
-    """Images this route refused earlier in the task: digest -> the provider's answer.
+    """Images kept from this route since a request with them was refused there: digest -> what is known of that refusal.
 
     Such an image takes its mode's text instead of pixels (Auto and Caption: a caption
     from a route that did not refuse it, else a marker; Inline: a marker)."""
@@ -667,12 +670,30 @@ def _refusal_answer(facts: Mapping[str, Any]) -> str:
     return f"{head or 'no status'}{said}"
 
 
+def _images(facts: Mapping[str, Any]) -> str:
+    return "an image" if (count := facts.get("images") or 1) == 1 else f"{count} images"
+
+
+def _unattributed_failure(facts: Mapping[str, Any]) -> str:
+    """What the route did with a request, where that is not certainly about one image; "" for an image's own refusal."""
+    if (facts.get("status") or 0) >= 500:
+        return f"hit a server error on a request with {_images(facts)}, not known to be the cause"
+    several = (facts.get("images") or 1) > 1 and facts.get("status") != 404  # a 404 takes no image at all
+    return f"refused a request with {_images(facts)}" if several else ""
+
+
 def refusal_words(facts: Mapping[str, Any]) -> str:
-    return f"this route refused this image earlier in the task ({_refusal_answer(facts)})"
+    said = "this route refused this image earlier in the task"
+    if failure := _unattributed_failure(facts):
+        new = {True: "; this one was new", False: "; none of them was new"}.get(facts.get("new"))
+        said = f"earlier in the task this route {failure}{new + ' since its last answer' if new else ''}"
+    return f"{said} ({_refusal_answer(facts)})"
 
 
-def refusal_check(accumulated_usage: Any, digests: Iterable[str]) -> Optional[Callable[[str], str]]:
-    """Why a candidate model may not receive these images (its route refused one), or None."""
+def refusal_check(accumulated_usage: Any, digests: Iterable[str], *,
+                  alone: bool = False) -> Optional[Callable[[str], str]]:
+    """Why a candidate model may not receive these images (its route refused one), or None. A question about one
+    image ``alone`` is barred only by that image's own refusal."""
     found, usage = [digest for digest in digests if digest], accumulated_usage
     if not found or not isinstance(usage, dict) or not (usage.get(REFUSED_IMAGES_KEY) or usage.get(_PENDING_REFUSALS_KEY)):
         return None
@@ -680,20 +701,20 @@ def refusal_check(accumulated_usage: Any, digests: Iterable[str]) -> Optional[Ca
     def refused_by(model: str) -> str:
         refusals = _route_refusals(usage, model)
         facts = next((refusals[digest] for digest in found if digest in refusals), None)
-        return refusal_words(facts) if facts is not None else ""
+        return refusal_words(facts) if facts is not None and not (alone and _unattributed_failure(facts)) else ""
 
     return refused_by
 
 
 def record_image_refusal(accumulated_usage: Any, model: str, digests: Iterable[str],
                          facts: Mapping[str, Any]) -> None:
-    """Remember for the rest of the task that ``model``'s route refused these images.
+    """Remember for the rest of the task that ``model``'s route refused a request with these images.
 
     Task memory only, never ``capability_evidence.json``: a refusal observes one request."""
-    route, found = image_route_key(model), [digest for digest in digests if digest]
+    route, found = image_route_key(model), {digest for digest in digests if digest}
     if route and found and isinstance(accumulated_usage, dict):
         record = accumulated_usage.setdefault(REFUSED_IMAGES_KEY, {}).setdefault(route, {})
-        record.update({digest: dict(facts) for digest in found})
+        record.update({digest: {"images": len(found), **facts} for digest in found})
 
 
 def query_image_url(image: Mapping[str, Any]) -> str:
@@ -871,17 +892,6 @@ def _caption_for_block(
     return caption, ""
 
 
-def _usable_existing_caption(value: str) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    # Browser/view_image producers use bracketed labels for eviction/re-view hints
-    # (e.g. "[browser screenshot ...]" / "[image: file.png]"), not visual captions.
-    if text.startswith("[") and text.endswith("]"):
-        return ""
-    return text
-
-
 def _caption_or_marker(block: Dict[str, Any], routing: VisionRoutingContext, reason: str,
                        refusal: Optional[Dict[str, Any]] = None) -> tuple[str, str]:
     """A caption (or a truthful marker) in place of the image; ``refusal`` also names the route's refusal."""
@@ -889,8 +899,7 @@ def _caption_or_marker(block: Dict[str, Any], routing: VisionRoutingContext, rea
     key = (id(block), routing.model, routing.model_role, routing.cached_captions_only)
     if memo is not None and key in memo:
         return memo[key][1]
-    existing = _usable_existing_caption(str(block.get("_caption") or ""))
-    caption, failure = (existing, "") if existing else _caption_for_block(
+    caption, failure = _caption_for_block(  # ``_caption`` is the label its message gives a picture, no description
         block,
         ctx=routing,
         llm=routing.llm,
@@ -1065,6 +1074,22 @@ def _round_capture(ctx: Any, failed: Any) -> bool:
     return str(getattr(failed, "model", "") or "") == str(target.get("usage_model") or target.get("resolved_model") or "")
 
 
+def _round_image_binding(ctx: Any) -> Optional[Tuple[str, str, Optional[str]]]:
+    """This round's own send as ``image_route_key`` takes it, or None when its account is no longer the one it used."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.model_slots import task_model_binding
+    from ouroboros.model_wait import current_model_wait
+
+    slot, waiter = ctx.tools._ctx, current_model_wait()
+    try:
+        return (ctx.active_model, *task_model_binding({"model_role": getattr(ctx, "model_role", ""),
+            "task_metadata": getattr(slot, "task_metadata", {})},
+            context_fit_plan=getattr(ctx, "context_fit_plan", None) or getattr(slot, "context_fit_plan", None),
+            overrides=waiter.overrides if waiter else None, send_route=(ctx.active_model, ctx.active_use_local)))
+    except ConnectionUnavailable:
+        return None
+
+
 def _without_refused_images(failed: Any, refused: frozenset) -> Callable[[Any], bool]:
     """Admit only the retry this refusal earned: no refused image in the physical candidate, the same
     model, route and account, round, and at most its reply allowance (a wait onto another route is not it)."""
@@ -1081,7 +1106,7 @@ def _without_refused_images(failed: Any, refused: frozenset) -> Callable[[Any], 
     return predicate
 
 
-def _disclose_refusal_retry(ctx: Any, facts: Mapping[str, Any], count: int, mode: str, outcome: str,
+def _disclose_refusal_retry(ctx: Any, facts: Mapping[str, Any], mode: str, outcome: str,
                             pending: Mapping[str, Mapping[str, Any]], retry: Optional[Dict[str, Any]]) -> None:
     from ouroboros import loop
 
@@ -1090,14 +1115,29 @@ def _disclose_refusal_retry(ctx: Any, facts: Mapping[str, Any], count: int, mode
         "checkpoint_kind": "image_refusal_retry", "round": ctx.round_idx, "model": facts.get("model"),
         "image_mode": mode, "error_kind": facts.get("kind"), "status_code": facts.get("status"),
         "provider_code": facts.get("code"), "provider_message": str(facts.get("message") or "")[:_REFUSAL_WORDS_MAX],
-        "refused_images": count, "outcome": outcome, "replaced_by": replaced, **({"retry_error": retry} if retry else {}),
+        "request_images": facts["images"], "left_out_images": len(pending), "new_since_last_answer": facts["new"],
+        "outcome": outcome, "replaced_by": replaced, **({"retry_error": retry} if retry else {}),
     })
     emit = getattr(ctx, "emit_progress", None)
     if callable(emit) and outcome != "not_sent":
-        head = f"🖼 {facts.get('model')} refused a request with an image ({_refusal_answer(facts)})"
-        emit(f"{head}; this round was retried with {'a caption' if 'caption' in replaced else 'a note'} in its "
-             "place, and that image stays out of this route's requests for the rest of the task." if outcome == "answered"
-             else f"{head}; the retry without it failed too ({(retry or {}).get('error_kind') or 'an error'}).")
+        said = _unattributed_failure(facts) or f"refused a request with {_images(facts)}"
+        head = f"🖼 {facts.get('model')} {said} ({_refusal_answer(facts)})"
+        new = {True: " (new since its last answer)", False: " (none new since its last answer)"}.get(facts["new"], "")
+        some = "" if facts["images"] == 1 else f"{len(pending)} of them{new}"
+        place = f"place of {some}, left" if some else "its place, and that image stays"
+        emit(f"{head}; this round was retried with {'a caption' if 'caption' in replaced else 'a note'} in {place} "
+             "out of this route's requests for the rest of the task." if outcome == "answered" else
+             f"{head}; the retry without {some or 'it'} failed too ({(retry or {}).get('error_kind') or 'an error'}).")
+
+
+def settle_round_images(ctx: Any, msg: Any, capture: Any) -> Optional[Tuple[Any, Any]]:
+    """After a round's own send, with its capture: an answered request's images are noted as passing on its route; an
+    unanswered one may earn the one retry, whose result this returns (``retry_refused_image_round``)."""
+    if msg is None:
+        return retry_refused_image_round(ctx, capture)
+    if (seen := candidate_images(capture)) and _round_capture(ctx, capture) and (binding := _round_image_binding(ctx)):
+        ctx.accumulated_usage.setdefault(ANSWERED_IMAGES_KEY, {})[image_route_key(*binding)] = sorted(seen)
+    return None
 
 
 def retry_refused_image_round(ctx: Any, failed: Any) -> Optional[Tuple[Any, Any]]:
@@ -1107,9 +1147,14 @@ def retry_refused_image_round(ctx: Any, failed: Any) -> Optional[Tuple[Any, Any]
     dispatch. None when that is no such refusal (``image_refusal``) or the retry could
     not leave the host: the round then recovers exactly as before. Otherwise the retry's
     ``(message, cost)``. Auto and Inline only: Caption and Off never send pixels.
-    The refused images are task memory, ephemeral while the retry runs: the projection
-    replaces only them (Auto: a caption from a route that did not refuse them, else a
-    marker; Inline: a marker) and quotes the provider. The retry re-measures the fit and
+    Left out are the images not known to pass on this route, or all of them: when each is
+    known, when a 404 speaks for the route (no endpoint of it takes such a request any more),
+    after a server error, which speaks of no image, and when a number of images it never
+    answered since may be the reason, not the newest one, which the mind has just opened
+    to see. What is left out is task memory,
+    ephemeral while the retry runs: the projection replaces only it (Auto: a caption from
+    a route that did not refuse it, else a marker; Inline: a marker) and quotes the
+    provider. The retry re-measures the fit and
     dispatches one semantic attempt that ``_without_refused_images`` admits (request-wire
     recovery may still add physical attempts). Success keeps the memory under the route's
     key: the same model goes on, without a fallback route, a cooldown or any
@@ -1118,28 +1163,31 @@ def retry_refused_image_round(ctx: Any, failed: Any) -> Optional[Tuple[Any, Any]
     usage = ctx.accumulated_usage
     mode = get_image_input_mode()
     refusal = image_refusal(usage, failed) if mode in ("auto", "inline") else None
-    if refusal is None or not _round_capture(ctx, failed):
+    binding = _round_image_binding(ctx) if refusal is not None and _round_capture(ctx, failed) else None
+    if binding is None:
         return None
     from ouroboros import loop
     from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY
     from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
 
-    from ouroboros.model_slots import task_model_binding
-    from ouroboros.model_wait import current_model_wait
-
-    digests, waiter = refusal.pop("digests"), current_model_wait()  # the round's own role and account binding:
-    role, pin = task_model_binding({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(  # as sent
-        ctx.tools._ctx, "task_metadata", {})}, context_fit_plan=getattr(ctx, "context_fit_plan", None) or getattr(
-        ctx.tools._ctx, "context_fit_plan", None), overrides=waiter.overrides if waiter else None)
-    route, facts = image_route_key(ctx.active_model, role, pin), {**refusal, "via": "main", "model": str(ctx.active_model or "")}
+    route, images, answered = image_route_key(*binding), refusal.pop("digests"), usage.get(ANSWERED_IMAGES_KEY) or {}
+    known = () if refusal["status"] == 404 or refusal["status"] >= 500 else answered.get(route) or ()
+    if known and any(
+            item.get("new") and item["status"] < 500 and len(known) < item["images"]
+            for item in (usage.get(REFUSED_IMAGES_KEY) or {}).get(route, {}).values()):
+        known = ()  # an earlier refusal here had more images than this route has answered with since
+    new = images.difference(known)
+    left_out = new or images
+    facts = {**refusal, "via": "main", "model": str(ctx.active_model or ""), "images": len(images),
+             "new": bool(new) if known else None}
     keys = (*_ROUND_ERROR_KEYS, RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY)
     first = {key: usage[key] for key in keys if key in usage}  # the first error, before the retry overwrites it
-    usage[_PENDING_REFUSALS_KEY] = {route: {digest: dict(facts) for digest in digests}}
+    usage[_PENDING_REFUSALS_KEY] = {route: {digest: dict(facts) for digest in left_out}}
     sent, retry = True, None
     try:
         fit = loop._measure_round_main_fit(ctx, automatic_pass_used=False)
         msg, cost = loop._dispatch_round_model(
-            ctx, fit, attempt_cap=1, candidate_predicate=_without_refused_images(failed, digests),
+            ctx, fit, attempt_cap=1, candidate_predicate=_without_refused_images(failed, left_out),
             max_tokens=int(getattr(failed, "max_completion_tokens", 0) or 0) or None)
     except PhysicalAttemptPreconditionFailed:
         # A refused image was still there, or a wait moved the round to another route:
@@ -1160,9 +1208,11 @@ def retry_refused_image_round(ctx: Any, failed: Any) -> Optional[Tuple[Any, Any]
     elif sent:
         capture = loop.last_physical_attempt_capture()
         own = capture is not None and getattr(capture, "attempt_id", None) != getattr(failed, "attempt_id", None)
+        if own and image_refusal(usage, capture):
+            answered.pop(route, None)  # it refused images it had answered with: they are no longer known to pass
         retry = {"error_kind": str(usage.get("_last_llm_error_kind") or ""),
                  "status_code": getattr(capture, "provider_status_code", None) if own else None,
                  "provider_message": str(usage.get("_last_llm_provider_message") or "")[:_REFUSAL_WORDS_MAX]}
-    _disclose_refusal_retry(ctx, facts, len(digests), mode, "answered" if msg is not None else "failed" if sent
-                            else "not_sent", pending, retry)
+    _disclose_refusal_retry(ctx, facts, mode, "answered" if msg is not None else "failed" if sent else "not_sent",
+                            pending, retry)
     return (msg, cost) if sent else None

@@ -242,10 +242,7 @@ def test_history_page_stops_after_exact_task_rows_and_one_lookahead(tmp_path, mo
     ("group_id", "ledger"),
 ])
 def test_task_bound_saved_skill_export_matches_detail_and_bridge_prefix(tmp_path, storage, owner_field):
-    import ast
-    import pathlib
-    import urllib.parse
-
+    from ouroboros.desktop_files import local_file_url
     from ouroboros.gateway.extensions import _skill_review_history_detail_sync
     from ouroboros.skill_review_history import review_history_path
     from tests.test_review_ledger import _facts, _raw
@@ -265,15 +262,9 @@ def test_task_bound_saved_skill_export_matches_detail_and_bridge_prefix(tmp_path
             record.brief["skill"] = lifecycle
             rl.write_record(tmp_path, record)
     url = "/api/tasks/skill-owner/reviews/skill/exact-job?skill=weather&format=text"
-    # Execute the existing validator body, without starting or changing the app.
-    launcher = pathlib.Path(__file__).resolve().parents[1] / "launcher.py"
-    function = next(n for n in ast.walk(ast.parse(launcher.read_text()))
-                    if isinstance(n, ast.FunctionDef) and n.name == "_resolve_bridge_file_url")
-    namespace = {"actual_port": 8000, "urllib": urllib}
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(launcher), "exec"), namespace)
-    assert namespace["_resolve_bridge_file_url"](url) == "http://127.0.0.1:8000" + url
+    assert local_file_url(8000, url) == "http://127.0.0.1:8000" + url
     with pytest.raises(ValueError):
-        namespace["_resolve_bridge_file_url"]("/api/skills/weather/review-history/exact-job?format=text")
+        local_file_url(8000, "/api/skills/weather/review-history/exact-job?format=text")
     with client_for(tmp_path) as client:
         response = client.get(url)
         assert response.status_code == 200
@@ -308,7 +299,7 @@ def test_saved_skill_download_through_real_launcher_and_http(tmp_path, monkeypat
     import uvicorn
 
     from ouroboros.skill_review_history import review_history_detail, review_history_path
-    from tests.test_ui_smoke_large_artifacts import _native_file_api
+    from tests._desktop_bridge import native_file_api
 
     path = review_history_path(tmp_path, "weather")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -328,7 +319,7 @@ def test_saved_skill_download_through_real_launcher_and_http(tmp_path, monkeypat
         assert server.started
         monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: tmp_path / "download-home"))
         sizes = []
-        api, _ = _native_file_api(sock.getsockname()[1], sizes)
+        api, _ = native_file_api(sock.getsockname()[1], sizes)
         old = api.download_file_to_downloads("/api/skills/weather/review-history/job?format=text", "old.txt")
         assert old["ok"] is False and "/api/tasks/" in old["error"]
         result = api.download_file_to_downloads("/api/tasks/owner/reviews/skill/job?skill=weather&format=text", "review.txt")
@@ -338,7 +329,7 @@ def test_saved_skill_download_through_real_launcher_and_http(tmp_path, monkeypat
         assert pathlib.Path(result["path"]).read_bytes() == expected
         assert sizes and all(0 < size <= 1024 * 1024 for size in sizes)
         foreign = api.download_file_to_downloads("/api/tasks/foreign/reviews/skill/job?skill=weather&format=text", "foreign.txt")
-        assert foreign["ok"] is False and "404" in foreign["error"]
+        assert foreign["ok"] is False and "Review does not belong to this task." in foreign["error"], "in the server's own words"
     finally:
         server.should_exit = True
         thread.join(10)

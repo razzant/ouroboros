@@ -219,8 +219,10 @@ function finishPage({ page, theme }, content, { doc, win, material, paper, bubbl
     return `<!doctype html>\n${page.documentElement.outerHTML}\n`;
 }
 
-/** The colour the room paints under `node` (its bubble): the object's paper in the file. */
+/** The colour the room paints under `node` (its bubble): the object's paper in the file. A message that stands as a line
+ *  (earlier_words.js) has none there: its voice's. */
 function paperOf(node, win) {
+    if (node?.closest?.('.chat-earlier.is-folded')) return win.getComputedStyle(node).getPropertyValue('--voice-ouroboros').trim();
     for (let current = node; current && current.nodeType === 1; current = current.parentElement) {
         const colour = String(win?.getComputedStyle?.(current)?.backgroundColor || '');
         if (colour && colour !== 'transparent' && !/rgba\([^)]*,\s*0\)$/.test(colour)) return colour;

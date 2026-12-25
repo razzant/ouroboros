@@ -4,11 +4,8 @@ its caller reports, and a redirect never carries a private chat elsewhere.
 
 Synthetic transports and fake request dispatch only: no socket, endpoint, key or model is used.
 """
-import asyncio
 import json
-import sys
-import threading
-from contextlib import asynccontextmanager
+from contextlib import nullcontext
 from dataclasses import replace
 
 import httpx
@@ -29,9 +26,8 @@ def _answer(content):
     return ChatCompletion.model_validate(_chat_completion(content).json())
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("meanwhile", ["unchanged", "another program named", "consent withdrawn", "ollama seen there"])
-def test_a_repaired_resend_is_decided_by_its_own_read(install_http, world, tmp_path, asynchronous, meanwhile):
+def test_a_repaired_resend_is_decided_by_its_own_read(install_http, world, tmp_path, meanwhile):
     """The call's read admits its first send by consent; the server refuses an optional parameter and the ladder
     resends at once, with no slot wait. That resend reads again: the owner's consent as it stands then and what the
     address shows then decide it. An unchanged admitted server still receives the repaired request."""
@@ -64,9 +60,6 @@ def test_a_repaired_resend_is_decided_by_its_own_read(install_http, world, tmp_p
             raise openai.BadRequestError(refusal["error"]["message"], response=response, body=refusal)
         return _answer("repaired")
 
-    async def create_async(**candidate):
-        return create(**candidate)
-
     request = {"model": "mock-model", "messages": MESSAGES, "extra_body": {"cache": {"type": "ephemeral"}}}
     client = LLMClient()
 
@@ -74,8 +67,6 @@ def test_a_repaired_resend_is_decided_by_its_own_read(install_http, world, tmp_p
         from ouroboros import usage_accounting as ua
 
         with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="resend", root_task_id="resend")):
-            if asynchronous:
-                return asyncio.run(client._create_chat_completion_with_retries_async(create_async, request, target))
             return client._create_chat_completion_with_retries(create, request, target)
 
     if meanwhile in ("consent withdrawn", "ollama seen there"):
@@ -216,8 +207,7 @@ def test_the_first_use_is_shown_after_a_retried_empty_reply_and_told_only_when_s
     assert call(later)["content"] == "next task" and _shown(later) is None, "a told route is not told again"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_private_chat_is_never_carried_to_a_redirect_destination(install_http, world, asynchronous):
+def test_a_private_chat_is_never_carried_to_a_redirect_destination(install_http, world):
     asked = []
 
     def server(request):
@@ -231,7 +221,7 @@ def test_a_private_chat_is_never_carried_to_a_redirect_destination(install_http,
     install_http(server)
     world.settings["OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED"] = GATEWAY
     with pytest.raises(Exception):
-        world(asynchronous=asynchronous)
+        world()
     assert set(asked) == {"gateway.lan"}
 
 
@@ -262,7 +252,7 @@ def test_a_private_connection_without_its_key_is_asked_nothing(install_http):
 
     install_http(lambda request: pytest.fail(f"asked {request.url}"))
     target = {**TARGET, "base_url": GATEWAY, "api_key": "", "keyless": False}
-    assert llm_ollama.is_ollama(target, before_send=True) is False and "ollama_probe_no_proxy" not in target
+    assert llm_ollama.is_ollama(target, before_send=True) is False and "ollama_checked" not in target
 
 
 def test_a_connections_own_read_records_what_it_found_again(install_http, world):
@@ -295,12 +285,11 @@ def test_a_connections_own_read_records_what_it_found_again(install_http, world)
     assert checked() == ("ollama", "0.12.5") and native.posts == []
 
 
-@pytest.mark.parametrize("basis,asynchronous", [
-    ("native", False), ("native", True), ("already retired", False), ("independent", False),
-    ("manual plan", False), ("manual cap", False), ("smaller owner cap", False),
-    ("fresh compatible", False), ("different alias", False),
+@pytest.mark.parametrize("basis", [
+    "native", "already retired", "independent", "manual plan", "manual cap", "smaller owner cap", "fresh compatible",
+    "different alias"
 ])
-def test_replacing_ollama_retires_only_its_old_reply_room(install_http, world, monkeypatch, basis, asynchronous):
+def test_replacing_ollama_retires_only_its_old_reply_room(install_http, world, monkeypatch, basis):
     from ouroboros import context_fit, llm_attempt, response_limits, usage_accounting as ua
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
     from ouroboros.context_window import WindowLimit, WindowRecord
@@ -355,10 +344,7 @@ def test_replacing_ollama_retires_only_its_old_reply_room(install_http, world, m
     target = client._resolve_remote_target(MODEL)
     assert llm_attempt.recipient_scope(target) == scope
     with ua.bind_physical_attempt_context(context):
-        if asynchronous:
-            message, usage = asyncio.run(client.chat_async(MESSAGES, model=MODEL, max_tokens=asked))
-        else:
-            message, usage = client.chat(MESSAGES, model=MODEL, max_tokens=asked)
+        message, usage = client.chat(MESSAGES, model=MODEL, max_tokens=asked)
         assert ua.current_physical_attempt_context() is context and context.window_record is record
     assert message["content"] == "from llama.cpp" and "no longer answers as Ollama" in usage["route_notice"]
     assert len(native.posts) == len(posted) == 1 and posted[0]["max_tokens"] == expected
@@ -367,7 +353,6 @@ def test_replacing_ollama_retires_only_its_old_reply_room(install_http, world, m
     assert reads == (["/api/version", "/props"] if already_retired else ["/api/version", "/api/ps", "/props"])
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("boundary,initial,current,raised,withheld", [
     pytest.param("slot", 524_288, 196_608, True, True, id="slot-shrinks"),
     pytest.param("ledger", 524_288, 196_608, True, True, id="ledger-shrinks"),
@@ -378,7 +363,7 @@ def test_replacing_ollama_retires_only_its_old_reply_room(install_http, world, m
     pytest.param("slot", 524_288, 131_072, False, False, id="ordinary-cap"),
 ])
 def test_replacement_window_revalidates_the_sealed_chat(
-        install_http, world, root, monkeypatch, asynchronous, boundary, initial, current, raised, withheld):
+        install_http, world, root, monkeypatch, boundary, initial, current, raised, withheld):
     """The slot, accounting wait or wire retry re-reads an Ollama replacement after it sealed a candidate."""
     from pathlib import Path
 
@@ -446,9 +431,8 @@ def test_replacement_window_revalidates_the_sealed_chat(
         monkeypatch.setattr(ua, "mark_dispatched", mark_after_wait)
 
     def call():
-        kwargs = dict(messages=MESSAGES, model=MODEL, max_tokens=reply, stream=False,
-                      temperature=0.37 if boundary == "retry" else None)
-        return asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+        return client.chat(messages=MESSAGES, model=MODEL, max_tokens=reply, stream=False,
+                           temperature=0.37 if boundary == "retry" else None)
 
     with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="replacement", root_task_id="replacement")), \
             ua.bind_physical_attempt_context(context):
@@ -476,11 +460,8 @@ def test_replacement_window_revalidates_the_sealed_chat(
         assert row["state"] == "settled" and sent["max_tokens"] == reply and sent["messages"] == MESSAGES
 
 
-@pytest.mark.parametrize("basis,asynchronous", [
-    ("cold", False), ("cold", True), ("loaded", False), ("independent", False),
-])
-def test_replacing_compatible_with_ollama_retires_only_its_old_reply_room(
-        install_http, world, monkeypatch, basis, asynchronous):
+@pytest.mark.parametrize("basis", ["cold", "loaded", "independent"])
+def test_replacing_compatible_with_ollama_retires_only_its_old_reply_room(install_http, world, monkeypatch, basis):
     from ouroboros import context_fit, llm_attempt, response_limits, usage_accounting as ua
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
     from ouroboros.context_window import WindowLimit, WindowRecord
@@ -503,10 +484,7 @@ def test_replacing_compatible_with_ollama_retires_only_its_old_reply_room(
         asked, "asserted", "owner_ack"))
     native = install_http(OllamaHTTP(window=current, loaded=basis == "loaded"))
     with ua.bind_physical_attempt_context(context):
-        if asynchronous:
-            message, _usage = asyncio.run(client.chat_async(MESSAGES, model=MODEL, max_tokens=asked))
-        else:
-            message, _usage = client.chat(MESSAGES, model=MODEL, max_tokens=asked)
+        message, _usage = client.chat(MESSAGES, model=MODEL, max_tokens=asked)
         assert ua.current_physical_attempt_context() is context and context.window_record is record
     assert message["content"] == "391" and len(native.posts) == 1
     sent = native.posts[0]
@@ -605,10 +583,9 @@ def test_an_accounting_wait_outlives_the_prepared_verdict_and_the_send_reads_aga
     assert withheld.value.code == "ollama_guard_consent" and len(sent) == 1, "the expired verdict admits nothing"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("meanwhile", ["unchanged", "consent withdrawn"])
 def test_a_pinned_send_reads_its_consent_again_by_the_name_it_was_approved_for(
-        install_http, world, tmp_path, monkeypatch, asynchronous, meanwhile):
+        install_http, world, tmp_path, monkeypatch, meanwhile):
     """A routing pin admits one spelling of its model and one recipient. The read after a slot wait resolves that
     spelling, so ``@default`` keeps the owner's consent there; a consent withdrawn during the wait still withholds
     the send."""
@@ -631,22 +608,21 @@ def test_a_pinned_send_reads_its_consent_again_by_the_name_it_was_approved_for(
     queued = _queue_once(monkeypatch, tmp_path, change)
     with routing_policy._dispatch({"model": model, "use_local": False}, recipient, role="lead"):
         if meanwhile == "unchanged":
-            assert world(model, asynchronous=asynchronous)[0]["content"] == "from the gateway"
+            assert world(model)[0]["content"] == "from the gateway"
             assert server.chats == ["/v1/chat/completions"]
         else:
             with pytest.raises(UnidentifiedRouteWithheld) as withheld:
-                world(model, asynchronous=asynchronous)
+                world(model)
             assert withheld.value.code == "ollama_guard_consent" and server.chats == []
     assert queued, "the send waited for its slot, so its route was read again"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("wait,meanwhile,reason", [
     ("slot", "recipient replaced", "changed"), ("accounting", "recipient replaced", "changed"),
     ("slot", "disabled", "disabled"), ("accounting", "removed", "missing"),
 ])
 def test_a_connection_lost_while_its_send_waited_is_asked_nothing_more(
-        install_http, world, root, monkeypatch, asynchronous, wait, meanwhile, reason):
+        install_http, world, root, monkeypatch, wait, meanwhile, reason):
     """The read after a wait starts with the connection itself, by the name the send was made for. One that is no
     longer the recipient a routing pin admits, or that the owner disabled or removed, refuses the send as that: the
     address it was prepared for gets no metadata read and no chat, and the attempt the ledger held as dispatched is
@@ -685,14 +661,13 @@ def test_a_connection_lost_while_its_send_waited_is_asked_nothing_more(
 
     with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="lost", root_task_id="lost")), pin, \
             pytest.raises(ConnectionUnavailable) as refused:
-        world(model, asynchronous=asynchronous)
+        world(model)
     assert (refused.value.code, refused.value.reason) == ("connection_unavailable", reason)
     assert asked == [len(server.paths)] and server.chats == [], "nothing was asked after the wait"
     [row] = attempt_rows_in_start_order(root)
     assert row["state"] == "released" and row.get("cost_usd") is None
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("withdrawn", ["", "waiting", "first-read", "last-read"], ids=lambda when: when or "stands")
 @pytest.mark.parametrize("wait,before,after,last_read", [
     pytest.param("slot", OllamaHTTP, OllamaHTTP, "/api/ps", id="native"),
@@ -701,7 +676,7 @@ def test_a_connection_lost_while_its_send_waited_is_asked_nothing_more(
     pytest.param("slot", OllamaHTTP, LlamaCppHTTP, "/props", id="replaced"),
 ])
 def test_a_send_that_waited_asks_its_caller_before_its_server_and_again_before_the_chat(
-        install_http, world, root, monkeypatch, asynchronous, wait, before, after, last_read, withdrawn):
+        install_http, world, root, monkeypatch, wait, before, after, last_read, withdrawn):
     """A caller that withdrew while its send waited leaves the server unasked. One that withdraws during the first
     read after the wait gets no second one, and during the last no chat. When those reads find llama.cpp in Ollama's
     place, the request goes on over ``/v1`` with their verdict and a slot free at once; its call has waited all the
@@ -731,9 +706,9 @@ def test_a_send_that_waited_asks_its_caller_before_its_server_and_again_before_t
             with_queue_wait_admission(admission):
         if withdrawn:
             with pytest.raises(LinkedRowsWithheld):
-                world(asynchronous=asynchronous)
+                world()
         else:
-            assert world(asynchronous=asynchronous)[0]["content"] == {
+            assert world()[0]["content"] == {
                 OllamaHTTP: "391", GatewayHTTP: "from the gateway", LlamaCppHTTP: "from llama.cpp"}[after]
     chats = [index for index, path in enumerate(paths) if path in ("/api/chat", "/v1/chat/completions")]
     assert len(chats) == (0 if withdrawn else 1)
@@ -748,9 +723,8 @@ def test_a_send_that_waited_asks_its_caller_before_its_server_and_again_before_t
     assert last["state"] == ("released" if withdrawn else "settled")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("wait_entries", [0, 1, 2])
-def test_prepared_verdict_follows_accounting_wait_order_with_equal_clock_ticks(monkeypatch, asynchronous, wait_entries):
+def test_prepared_verdict_follows_accounting_wait_order_with_equal_clock_ticks(monkeypatch, wait_entries):
     from types import SimpleNamespace
 
     from ouroboros import _usage_wait, llm_attempt, llm_ollama, model_concurrency
@@ -767,38 +741,26 @@ def test_prepared_verdict_follows_accounting_wait_order_with_equal_clock_ticks(m
         calls.append("read")
         return "fresh", "test"
 
-    async def off_loop(callback):
-        calls.append("off-loop")
-        return callback()
-
     def send():
         calls.append("send")
         return "answer"
 
-    async def send_async():
-        return send()
-
     monkeypatch.setattr(llm_ollama, "_read_verdict", read_verdict)
-    monkeypatch.setattr(_usage_wait, "presend_off_loop", off_loop)
-    target = {"ollama_probe_no_proxy": True}
+    target = {"ollama_checked": True}
     _usage_wait._note_presend_wait()  # An earlier entry does not expire subsequently prepared work.
     llm_ollama._set_verdict(target, ("prepared", "test"))
-    dispatch = llm_ollama.limit_compatible_send(target, send_async if asynchronous else send)
+    dispatch = llm_ollama.limit_compatible_send(target, send)
     generation = _usage_wait.presend_wait_generation()
     for entry in range(1, wait_entries + 1):
         _usage_wait._note_presend_wait()
         assert _usage_wait.presend_wait_generation() == generation + entry
 
-    assert (asyncio.run(dispatch()) if asynchronous else dispatch()) == "answer"
-    expected = ["off-loop"] if asynchronous and wait_entries else []
-    if wait_entries:
-        expected.append("read")
-    assert calls == [*expected, "check", "send"]
+    assert dispatch() == "answer"
+    assert calls == [*(["read"] if wait_entries else []), "check", "send"]
     assert target["route_caution"] == ("fresh" if wait_entries else "prepared")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_stale_compatible_verdict_must_be_refreshed_inside_the_admission_deadline(monkeypatch, tmp_path, asynchronous):
+def test_a_stale_compatible_verdict_must_be_refreshed_inside_the_admission_deadline(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
     from ouroboros import _usage_wait, llm_attempt, llm_ollama
@@ -821,124 +783,87 @@ def test_a_stale_compatible_verdict_must_be_refreshed_inside_the_admission_deadl
     def send():
         pytest.fail("the stale verdict was refreshed too late, but the sender began")
 
-    async def send_async():
-        send()
-
     monkeypatch.setattr(llm_ollama, "_read_verdict", reread)
     target = {"provider": "openai-compatible", "base_url": "http://gateway.lan/v1", "resolved_model": "fixture",
-              "ollama_probe_no_proxy": True}
+              "ollama_checked": True}
     llm_ollama._set_verdict(target, ("original caution", "test"))
-    dispatch = llm_ollama.limit_compatible_send(target, send_async if asynchronous else send)
+    dispatch = llm_ollama.limit_compatible_send(target, send)
     _usage_wait._note_presend_wait()
     with slots.model_call_scope("test", deadline_ts=43.0), pytest.raises(slots.ModelSlotTimeout) as expired:
-        if asynchronous:
-            asyncio.run(dispatch())
-        else:
-            dispatch()
+        dispatch()
     assert expired.value.slot_acquired and "route_caution" not in target
     assert not list(queue_root.glob("*/*.slot")) and not list(queue_root.glob("*/*.ticket"))
 
 
-@pytest.mark.parametrize("phase, prior_state", [
-    ("stale-read", None), ("queued-read", None), ("sender", None),
-    ("stale-read", "unresolved"), ("stale-read", "settled"),
+@pytest.mark.parametrize("phase, closed", [
+    ("stale-read", ""), ("queued-read", ""), ("stale-read", "unresolved"), ("stale-read", "settled"),
+    ("release", "unresolved"), ("release", "settled"), ("release", "released"),
 ])
-def test_cancelled_compatible_presend_read_keeps_exact_attempt_custody(root, monkeypatch, phase, prior_state):
+def test_a_stop_during_the_presend_read_releases_exactly_the_unsent_attempt(root, monkeypatch, caplog, phase, closed):
+    """Stop meets a dispatched attempt whose own sender still reads its route, after an accounting wait or behind its
+    slot: nothing is sent, that attempt alone is released and its claim comes back, also where another writer has just
+    released it. A row that another writer closed meanwhile, during the read or just before the release, with a bill or
+    without one, stays as that writer left it, its claim spent, and so does another attempt's row."""
     from ouroboros import _usage_wait, llm_ollama, model_concurrency
     from ouroboros import usage_accounting as ua
-    from ouroboros.llm_attempt import physical_attempt_headroom
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted, physical_attempt_headroom
+    from ouroboros.model_wait import task_model_wait_scope
+    from ouroboros.task_results import write_task_result
 
+    write_task_result(root, "root", "running", root_task_id="root")
     monkeypatch.setattr(_usage_wait, "_PRESEND_WAIT_GENERATION", 0)
+    monkeypatch.setattr(model_concurrency, "model_call_slot",
+                        lambda *_a, **_k: nullcontext((phase == "queued-read", None)))
     request = ua.AttemptRequest(model="stub", provider="local", drive_root=root, reservation_usd=1.0)
-    other = ua.reserve_attempt(request)
-    ua.mark_dispatched(other)
+    ua.mark_dispatched(ua.reserve_attempt(request))
     other_row, = attempt_rows_in_start_order(root)
+    stop, held, left = [], [], []
+    release = ua.release_pre_dispatch_attempt
 
-    @asynccontextmanager
-    async def slot(*args, **kwargs):
-        yield phase == "queued-read", None
+    def close():  # the other writer
+        if closed == "settled":
+            ua.settle_attempt(held[0], {}, cost_usd=0.25, cost_final=True)
+        elif closed == "unresolved":
+            ua.mark_unresolved(held[0], "independent observation")
+        elif closed == "released":
+            ua.release_attempt(held[0], "before_dispatch_failed:their own proof", proven_unsent=True)
+        left.append(attempt_rows_in_start_order(root)[-1])
 
-    monkeypatch.setattr(model_concurrency, "model_call_slot_async", slot)
+    def read(*_):
+        if phase != "release":
+            close()
+        stop.append(True)
+        return "fresh", "test"
 
-    async def exercise():
-        blocked, unblock = asyncio.Event(), threading.Event()
-        loop, read_ended, sent, captures = asyncio.get_running_loop(), [], [], []
+    def releasing(*args, **options):
+        if phase == "release":
+            close()
+        return release(*args, **options)
 
-        def read(*_):
-            loop.call_soon_threadsafe(blocked.set)
-            assert unblock.wait(5), "test never released its preparatory reader"
-            read_ended.append(True)
-            return "fresh", "test"
-
-        async def sender():
-            sent.append(True)
-            blocked.set()
-            await asyncio.Future()
-
-        monkeypatch.setattr(llm_ollama, "_read_verdict", read)
-        target = {"ollama_probe_no_proxy": True}
-        llm_ollama._set_verdict(target, ("prepared", "test"))
-        dispatch = llm_ollama.limit_compatible_send(target, sender)
-        if phase == "stale-read":
-            _usage_wait._note_presend_wait()
-
-        def bind(reservation):
-            captures.append(reservation)
-
-        direct = []
-
-        async def consume():
-            # Observe the receipt before crossing the Task boundary: CPython 3.10
-            # can reconstruct CancelledError there without its message or fields.
-            try:
-                await ua.execute_physical_attempt_async(request, dispatch, before_dispatch=bind)
-            except asyncio.CancelledError as exc:
-                direct.append(exc)
-                raise
-
-        with ua.physical_attempt_limit(1):
-            task = asyncio.create_task(consume())
-            try:
-                await asyncio.wait_for(blocked.wait(), timeout=5)
-                before = attempt_rows_in_start_order(root)[-1]
-                assert before["state"] == "dispatched"
-                if prior_state == "unresolved":
-                    ua.mark_unresolved(captures[0], "independent observation")
-                elif prior_state == "settled":
-                    ua.settle_attempt(captures[0], {}, cost_usd=0.25, cost_final=True)
-                previous = attempt_rows_in_start_order(root)[-1]
-                assert task.cancel("stop waiting")
-                await asyncio.sleep(0)  # deliver cancellation while the read is still blocked
-            finally:
-                unblock.set()
-            with pytest.raises(asyncio.CancelledError) as cancelled:
-                await asyncio.wait_for(task, timeout=5)
-            assert task.cancelled()
-            inner, = direct
-            assert inner.args == ("stop waiting",)
-            capture = inner.physical_attempt_capture
-            expected = prior_state or ("unresolved" if phase == "sender" else "released")
-            assert capture.state == expected
-            outer = cancelled.value
-            if sys.version_info >= (3, 11) or outer.args:
-                assert outer.args == inner.args
-            if sys.version_info >= (3, 11) or hasattr(outer, "physical_attempt_capture"):
-                assert outer.physical_attempt_capture == capture
-            assert physical_attempt_headroom() == (1 if expected == "released" else 0)
-        untouched, row = attempt_rows_in_start_order(root)
-        assert untouched == other_row
-        assert row["attempt_id"] == capture.attempt_id == captures[0].attempt_id
-        assert row["state"] == capture.state == expected
-        assert row.get("cost_usd") == (0.25 if expected == "settled" else None)
-        assert bool(row.get("cost_final")) == (expected == "settled")
-        if prior_state:
-            assert row == previous
-        if expected == "released":
-            assert row["reason"] == "before_dispatch_failed:PresendReadCancelled"
-        assert sent == ([True] if phase == "sender" else [])
-        assert read_ended == ([] if phase == "sender" else [True])
-
-    asyncio.run(exercise())
+    monkeypatch.setattr(ua, "release_pre_dispatch_attempt", releasing)
+    monkeypatch.setattr(llm_ollama, "_read_verdict", read)
+    target = {"ollama_checked": True}
+    llm_ollama._set_verdict(target, ("prepared", "test"))
+    dispatch = llm_ollama.limit_compatible_send(target, lambda: pytest.fail("sent after Stop"))
+    if phase != "queued-read":
+        _usage_wait._note_presend_wait()
+    with ua.physical_attempt_limit(1), task_model_wait_scope(
+            task={"id": "root", "_attempt": 1}, drive_root=root, event_queue=None, worker_slot_held=False,
+            owner_control=lambda: "cancelled" if stop else None):
+        with pytest.raises(PhysicalDispatchInterrupted) as stopped:
+            ua.execute_physical_attempt(request, dispatch, before_dispatch=held.append)
+        assert stopped.value.control_reason == "cancelled"
+        assert physical_attempt_headroom() == (1 if closed in ("", "released") else 0)
+    untouched, row = attempt_rows_in_start_order(root)
+    assert untouched == other_row and row["attempt_id"] == held[0].attempt_id
+    assert stopped.value.physical_attempt_capture.state == row["state"] == (closed or "released")
+    assert row.get("cost_usd") == (0.25 if closed == "settled" else None)
+    if closed in ("unresolved", "settled"):
+        assert [row] == left
+    else:
+        assert row["reason"] == "before_dispatch_failed:" + ("their own proof" if closed else "_PhysicalSendNotStarted")
+        assert row["physical_failure"]["exception_type"] == "_PhysicalSendNotStarted"
+    assert not [record for record in caplog.records if record.levelname == "ERROR"]
 
 
 def test_a_caution_counts_as_told_only_once_a_line_carried_it(install_http, world):

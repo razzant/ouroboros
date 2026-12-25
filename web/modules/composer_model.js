@@ -35,7 +35,7 @@ import { kimiEffort } from './kimi_code_preset.js';
  * never the answer) gives it by choosing that model again.
  */
 import { apiClient } from './api_client.js';
-import { fmt, tr } from './i18n.js';
+import { fmt, tr, tx } from './i18n.js';
 import { haptic } from './haptics.js';
 import { isCoarsePointer, isStackLayout } from './layout.js';
 import { modelCatalog } from './model_catalog_store.js';
@@ -267,8 +267,8 @@ export function createModelControl({
         computerEl.hidden = !computer;
         const facts = said ? { model: `${said.short}${tierText ? `, ${tierText}` : ''}${where ? `, on ${where}` : ''}`,
             source: said.sourceLabel } : null;
-        head.setAttribute('aria-label', ruled() ? [tierText ? fmt('Model for new work here: by your rules, {tier}.', { tier: tierText })
-            : tr('model.head.rules', 'Model for new work here: by your rules.'), attention ? `${rulesFacts(state.routing)}.` : ''].filter(Boolean).join(' ')
+        const byRules = () => (tierText ? fmt('Model for new work here: by your rules, {tier}.', { tier: tierText }) : tr('model.head.rules', 'Model for new work here: by your rules.'));
+        head.setAttribute('aria-label', ruled() ? (attention ? fmt('{words} {state}.', { words: byRules(), state: rulesFacts(state.routing) }) : byRules())
             : !facts ? 'Model for new work: not read yet'
             : isMain ? fmt(follows() ? 'Model for new work here and in new rooms: {model}, {source}. Set in Settings › Models.'
                 : 'Model for new work here and in new rooms: {model}, {source}.', facts)
@@ -446,7 +446,7 @@ export function createModelControl({
                 if (state.destroyed) return false;
                 state.lastOk = false;
                 if (error?.declined) showToast('Nothing was changed.', 'info');
-                else showToast(error?.message || 'Could not change the model.', 'error');
+                else showToast(error?.message || 'Could not change the model.', 'error', { translate: error?.status === undefined || 'server' });
             } finally {
                 state.saving = null;
                 if (unanswered === pending) unanswered = null;
@@ -527,7 +527,7 @@ export function createModelControl({
                 haptic('tick');
                 ok = true;
             } catch (error) {
-                if (!state.destroyed) say(error?.message || 'Could not change the processing tier.', 'error');
+                if (!state.destroyed) say(error?.message || 'Could not change the processing tier.', 'error', { translate: error?.status === undefined || 'server' });
             } finally {
                 state.tierSaving = null;
                 if (!state.destroyed) { render(); refreshState(true); }
@@ -541,7 +541,7 @@ export function createModelControl({
         try {
             await store.setPinned(route, pinned);
         } catch (error) {
-            if (!state.destroyed) say(error?.message || 'Could not change the pinned models.', 'error');
+            if (!state.destroyed) say(error?.message || 'Could not change the pinned models.', 'error', { translate: error?.status === undefined || 'server' });
         }
     }
 
@@ -648,7 +648,7 @@ export function createModelControl({
             // What a Kimi key sends for this tier by the server's rules, the model as Main names it (never the local lane's).
             const effort = kimiEffort(index.connections.find((entry) => entry.id === source), describe(route)?.id);
             const level = effort?.level(tier);
-            return !effort ? '' : effort.fixed ? 'Kimi: fixed effort.' : level ? `Kimi: ${effortLabel(level)}.` : '';
+            return !effort ? '' : effort.fixed ? tx('Kimi: fixed effort.') : level ? fmt('Kimi: {level}.', { level: effortLabel(level) }) : '';
         },
         /** One `/api/state` body (or a room's own read): what Main is now, this room's own model and tier, and the
          *  server engines (`computers`). A save in flight answers for this room's own model and tier; a body without a

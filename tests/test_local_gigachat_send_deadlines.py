@@ -6,7 +6,6 @@ an in-memory fake (or, once, a loopback socket). The clock is controlled.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import threading
 import time
@@ -27,6 +26,7 @@ MESSAGES = [{"role": "user", "content": "hello"}]
 GIGA = "gigachat::GigaChat-2"
 CREDENTIALS = "Y3JlZGVudGlhbHM="  # base64, so the library logs no format warning
 PHASES = ("connect", "read", "write", "pool")
+DEFAULT = 2700.0  # OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC, as on every other route
 
 
 def phases(value):
@@ -105,9 +105,9 @@ def gigachat_client(monkeypatch, *, stale_token=False):
     return client
 
 
-def call(client, asynchronous, **kwargs):
+def call(client, **kwargs):
     kwargs = {"messages": MESSAGES, "model": GIGA, "max_tokens": 64, **kwargs}
-    return asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    return client.chat(**kwargs)
 
 
 def local_client(monkeypatch, create):
@@ -130,11 +130,10 @@ def local_answer(content="ok"):
                               "usage": {"prompt_tokens": 5, "completion_tokens": 1, "cost": 0}})
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_each_library_request_gets_the_window_left_when_it_starts(env, monkeypatch, asynchronous):
+def test_each_library_request_gets_the_window_left_when_it_starts(env, monkeypatch):
     """The rejected chat, the re-authentication and the re-sent bytes each start later."""
     seen = gigachat_network(monkeypatch, env, chat_statuses=[401, 200], latency={"chat": 1, "auth": 2})
-    message, _usage = call(gigachat_client(monkeypatch, stale_token=True), asynchronous, caller_deadline_ts=110)
+    message, _usage = call(gigachat_client(monkeypatch, stale_token=True), caller_deadline_ts=110)
 
     assert message["content"] == "ok"
     assert [(item.kind, item.timeout) for item in seen] == [
@@ -147,7 +146,7 @@ def test_each_library_request_gets_the_window_left_when_it_starts(env, monkeypat
 def test_a_window_spent_before_the_401_resend_refuses_it_before_its_bytes(env, monkeypatch, spent_during):
     seen = gigachat_network(monkeypatch, env, chat_statuses=[401, 200], latency={spent_during: 11})
     with pytest.raises(PhysicalDispatchInterrupted) as refused:
-        call(gigachat_client(monkeypatch, stale_token=True), False, caller_deadline_ts=110)
+        call(gigachat_client(monkeypatch, stale_token=True), caller_deadline_ts=110)
 
     assert refused.value.control_reason == "deadline"
     # The only chat bytes sent were answered 401: generation never started, nothing is resent.
@@ -155,20 +154,19 @@ def test_a_window_spent_before_the_401_resend_refuses_it_before_its_bytes(env, m
     assert [row["state"] for row in ledger_rows(env.root)] == ["released"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(("stale_token", "window_spent", "kinds"), [
     pytest.param(True, False, ["chat"], id="cached-token"),
     pytest.param(True, True, ["chat"], id="window-spent-after-post"),
     pytest.param(False, False, ["auth", "chat"], id="initial-oauth"),
 ])
-def test_gigachat_one_send_keeps_first_401(env, monkeypatch, asynchronous, stale_token, window_spent, kinds):
+def test_gigachat_one_send_keeps_first_401(env, monkeypatch, stale_token, window_spent, kinds):
     from ouroboros.transport_custody import attempt_end_known, single_physical_send
 
     seen = gigachat_network(monkeypatch, env, chat_statuses=[401, 200],
                             latency={"chat": 11} if window_spent else None)
     claims = []
     with single_physical_send(claims.append), pytest.raises(httpx.HTTPStatusError) as refusal:
-        call(gigachat_client(monkeypatch, stale_token=stale_token), asynchronous, caller_deadline_ts=110)
+        call(gigachat_client(monkeypatch, stale_token=stale_token), caller_deadline_ts=110)
 
     assert [item.kind for item in seen] == kinds
     assert refusal.value.response.status_code == 401
@@ -180,17 +178,16 @@ def test_gigachat_one_send_keeps_first_401(env, monkeypatch, asynchronous, stale
     assert row["state"] == "unresolved" and row.get("cost_usd") is None
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_without_a_bound_the_callers_timeout_and_the_library_default_are_unchanged(env, monkeypatch,
-                                                                                  asynchronous):
-    """The caller's timeout replaces the library's 30 s at construction, as before; async used to drop it."""
+def test_a_caller_without_its_own_time_waits_as_on_every_other_route_not_the_librarys_thirty_seconds(env, monkeypatch):
+    """The helper's draft of a memory page names no time of its own: after the library's own 30 s nobody read the answer,
+    which was paid for, and the page stayed unfolded. The caller's timeout replaces the default, as before."""
     seen = gigachat_network(monkeypatch, env)
     client = gigachat_client(monkeypatch)
     for timeout in (45.0, None):
-        call(client, asynchronous, timeout=timeout)
+        call(client, timeout=timeout)
 
     assert [(item.kind, item.timeout) for item in seen] == [
-        ("auth", phases(45.0)), ("chat", phases(45.0)), ("auth", phases(30.0)), ("chat", phases(30.0))]
+        ("auth", phases(45.0)), ("chat", phases(45.0)), ("auth", phases(DEFAULT)), ("chat", phases(DEFAULT))]
     assert [row["state"] for row in ledger_rows(env.root)] == ["settled"] * 2
 
 
@@ -200,7 +197,7 @@ def test_library_requests_outside_an_accounted_send_keep_their_timeout(env, monk
         {"api_key": CREDENTIALS, "base_url": "https://giga.test/api/v1"})
     with model_wait.calendar_scope(datetime.fromtimestamp(102, timezone.utc).isoformat()):
         library.get_token()
-    assert [(item.kind, item.timeout) for item in seen] == [("auth", phases(30.0))]
+    assert [(item.kind, item.timeout) for item in seen] == [("auth", phases(DEFAULT))]
 
 
 def test_concurrent_calls_through_one_cached_client_keep_their_own_bounds(env, monkeypatch):
@@ -245,8 +242,8 @@ def test_concurrent_calls_through_one_cached_client_keep_their_own_bounds(env, m
         thread.join(30)
 
     assert answers == {"bounded": "ok", "unbounded": "ok"}
-    assert seen[:2] == [("auth", phases(30.0)), ("warm-up", phases(30.0))]
-    assert sorted(seen[2:4], key=lambda item: item[0]) == [("bounded", phases(10)), ("unbounded", phases(30.0))]
+    assert seen[:2] == [("auth", phases(DEFAULT)), ("warm-up", phases(DEFAULT))]
+    assert sorted(seen[2:4], key=lambda item: item[0]) == [("bounded", phases(10)), ("unbounded", phases(DEFAULT))]
     assert seen[4:] == [("auth", phases(10)), ("bounded", phases(8))]  # re-auth and re-send see what is left
     assert len(client._gigachat_clients) == 1
     assert [row["state"] for row in ledger_rows(env.root)] == ["settled"] * 3
@@ -278,12 +275,8 @@ def test_a_library_client_without_its_http_clients_is_reported_and_a_stand_in_is
     assert "exposes 0 of 2 HTTP clients" in caplog.records[-1].getMessage()
 
 
-@pytest.mark.parametrize(("override", "asynchronous"), [
-    pytest.param(33.0, False, id='override-sync'),
-    pytest.param(None, True, id='client-default-async'),
-])
-def test_local_send_narrows_its_timeout_to_the_window_left_after_preparation(env, monkeypatch, asynchronous,
-                                                                            override):
+@pytest.mark.parametrize("override", [pytest.param(33.0, id='override'), pytest.param(None, id='client-default')])
+def test_local_send_narrows_its_timeout_to_the_window_left_after_preparation(env, monkeypatch, override):
     """The override, else the client's own phases, never a wider default (connect stays 5 s)."""
     from importlib import import_module
 
@@ -304,9 +297,8 @@ def test_local_send_narrows_its_timeout_to_the_window_left_after_preparation(env
     with OpenAI(base_url="http://127.0.0.1:8799/v1", api_key="local", max_retries=0,
                 http_client=httpx.Client(transport=httpx.MockTransport(respond))) as local:
         monkeypatch.setattr(client, "_get_local_client", lambda: local)
-        kwargs = dict(messages=MESSAGES, model="local", use_local=True, max_tokens=64, timeout=override,
-                      caller_deadline_ts=110)
-        message, _ = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+        message, _ = client.chat(messages=MESSAGES, model="local", use_local=True, max_tokens=64, timeout=override,
+                                 caller_deadline_ts=110)
 
     assert message["content"] == "local"
     assert timeouts == [phases(7.0) if override else {**phases(7.0), "connect": 5.0}]
@@ -360,7 +352,7 @@ def test_main_projection_subtracts_the_finalization_reserve_once(env, monkeypatc
                   timeout=main_transport_timeout_sec(model, deadline, reserve_sec=reserve))
     assert kwargs["timeout"] == 10.0  # projected before preparation
     if lane == "gigachat":
-        call(gigachat_client(monkeypatch), False, **kwargs)
+        call(gigachat_client(monkeypatch), **kwargs)
         timeouts = [item.timeout["read"] for item in seen if item.kind == "chat"]
     else:
         timeouts = []
@@ -410,7 +402,7 @@ class _SlowChat(BaseHTTPRequestHandler):
 
 
 def test_a_real_loopback_socket_wait_ends_at_the_callers_deadline(tmp_path, monkeypatch):
-    """The library's own 30 s socket would wait out the slow answer; the caller's bound does not."""
+    """The route's own long wait would sit out the slow answer; the caller's bound does not."""
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("TOTAL_BUDGET", "100")
     monkeypatch.setattr(ua, "estimate_cost_optional", lambda *a, **k: 0.0)

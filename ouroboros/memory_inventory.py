@@ -115,17 +115,12 @@ _TRANSPORT_NESTED = {
                      "chat_type", "channel_type", "is_im", "is_mpim", "is_private", "visibility",  # who reads it
                      "workspace_name"),
 }
-# Bumped when ``row_meta``'s facts change (5: a transport keeps only what its readers read; 6: and the author
-# fact's; 7: the sending work, the conversation's name and audience, a finish's sentence and its fold, a project
-# closure notice's delivery; 8: provider id; 9: forwarded authorship and connector-facts digest; 10: the row's
-# ``kind`` stamp; 11: whole-row identity for a bound opening, including an answered card; 12: actor origin): a prefix of another
-# version is another source, read live until the maintenance job ``memory_tail`` refills it.
-# 13: an agent's note keeps its size and comparison facts on its literal body (``agent_note_text``), never the
-# neutral receipt fact, and is no owner source (``declared_author``).
-# 14: standalone host System rows keep ``role`` and ``card_row`` for lane placement.
+# Bumped when ``row_meta``'s facts change: a prefix of another version is another source, read live until the
+# maintenance job ``memory_tail`` refills it. 13: an agent's note keeps its size and comparison facts on its literal
+# body (``agent_note_text``), never the neutral receipt fact, and is no owner source (``declared_author``).
 # 15: a gist row's ``finish_attempt`` and ``wake_summary_own`` (``memory_view_work.gists``); a reply's author never.
-# 16: keep Main reply and schedule-report placement, the actor of a quiz close, and the exact ordinal suffix.
-_META_VERSION = 16
+# 17: the API door a row came through and the first row a later version names, both said in its heading.
+_META_VERSION = 17
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
 
@@ -169,6 +164,11 @@ def row_meta(row: Mapping[str, Any]) -> Dict[str, Any]:
                         "secret_outcome": {key: outcome[key] for key in ("event", "pluginName", "fields") if key in outcome}}
     elif row.get("type") == "quiz_closed" and quiz.get("closed_actor") in ("owner", "model"):
         meta["quiz"] = {"closed_actor": quiz["closed_actor"]}
+    # ``dialogue_provenance`` and ``memory_row_header`` say these from the facts alone, as from the whole row.
+    if isinstance(surface := row.get("client_surface"), dict) and surface.get("channel") == "api_command":
+        meta["client_surface"] = {"channel": "api_command"}
+    if isinstance(first := row.get("version_of"), dict) and first.get("address"):
+        meta["version_of"] = {"address": first["address"]}
     if isinstance(ref := row.get("reply_to"), dict):  # ``room_membership.reply_target_room`` reads these, a
         meta["reply_to"] = {key: ref[key] for key in _REPLY_FIELDS if key in ref}  # saved target by its address
     if str(row.get("direction") or "") == "in" or row.get("type") == "quiz_answer":
@@ -263,7 +263,8 @@ def terminal_status(row: Mapping[str, Any]) -> Optional[str]:
     """A task's typed terminal row (a host summary or its final report): its status, ``""`` unrecorded; else None."""
     host = row.get("type") in ("task_summary", "project_completion_summary")
     final = row.get("direction") == "out" and not row.get("is_progress") and (
-        row.get("terminal_origin") or row.get("task_terminal_status") or row.get("task_phase") == "finalizing")
+        row.get("terminal_origin") and row.get("delegation_role") != "subagent"  # a helper's names only its words' author
+        or row.get("task_terminal_status") or row.get("task_phase") == "finalizing")
     return str(row.get("status") or row.get("task_terminal_status") or "") if host or final else None
 
 
@@ -735,9 +736,9 @@ def _room_entries(root: Any, store: ChronicleStore, room: str,
     return entries
 
 
-def open_candidate_rows(root: Any, room_id: Any, entries: List[Entry]) -> List[Entry]:
+def open_candidate_rows(root: Any, room_id: Any, entries: List[Entry], *, every: bool = False) -> List[Entry]:
     """The rows of ``entries`` (already read from the room: a task page's selection), in their order, whose identity
-    ``open_room_rows`` holds: outside the sealed set and with a copy at or past the frontier's position. A row read by
+    ``open_room_rows`` holds: outside the sealed set (``every``: or in it) and with a copy at or past the frontier. A row read by
     coordinate with an eligible position answers itself; other copies are checked by their keys (``held_from``)."""
     from ouroboros.dialogue_positions import position_window
 
@@ -745,7 +746,7 @@ def open_candidate_rows(root: Any, room_id: Any, entries: List[Entry]) -> List[E
     frontier = _active_frontier(store)
     if frontier is None or not entries or not room.lstrip("-").isdigit():
         return []
-    sealed, start = store.sealed_row_refs(room), int(frontier["pos"])
+    sealed, start = set() if every else store.sealed_row_refs(room), int(frontier["pos"])
     unsealed = [entry for entry in entries if entry[0]["row_sha256"] not in sealed]
     held = {entry[0]["row_sha256"] for entry in unsealed
             if type((entry[0].get("hint") or {}).get("seq")) is int and entry[2] >= start}
@@ -799,10 +800,10 @@ class LegacyUnit:
     folded: bool
     refusal: Optional[Dict[str, Any]]  # the fallback writer's refusal receipt for this unit, if any
     ts_span: Optional[Dict[str, Any]] = None  # ``source_time_span`` of the room's own rows; None without rows
-    first_pos: int = -1  # the stream position of the room's first row in the range; -1 without rows
+    stream_span: Tuple[int, ...] = ()  # the stream positions of the room's first and last row in the range; () without rows
 
 
-_RowSet = Tuple[FrozenSet[str], Optional[Dict[str, Any]], int]  # row_sha256 set, time span, first position
+_RowSet = Tuple[FrozenSet[str], Optional[Dict[str, Any]], Tuple[int, ...]]  # row_sha256 set, time span, first and last position
 _RETELLING_CHARS: Dict[str, Dict[str, int]] = {}
 _Triple = Tuple[str, str, str]  # a row's (task, parent, root) ids, as the room rule takes them
 _UNITS: Dict[str, Tuple[Tuple[Any, ...], Tuple[_Triple, ...], Optional[Tuple[int, ...]], List[LegacyUnit]]] = {}
@@ -860,14 +861,14 @@ def _legacy_row_sets(root: pathlib.Path, ranges: Dict[str, Tuple[str, Tuple[int,
     sets = {}
     for record_id, (room, bounds) in ranges.items():
         if not str(room).lstrip("-").isdigit():  # the room-less retelling names no chat (``_room_entries``)
-            sets[record_id] = (frozenset(), None, -1)
+            sets[record_id] = (frozenset(), None, ())
             continue
         if bounds not in rooms:
             rooms[bounds] = [rooms_of_row(entry[1], facts) for entry in spans[bounds]]
         entries = [entry for entry, held in zip(spans[bounds], rooms[bounds]) if room in held]
         stamps = [row.get("ts") for _addr, row, _pos in entries]
         sets[record_id] = (frozenset(address["row_sha256"] for address, _row, _pos in entries),
-                           source_time_span(stamps) if stamps else None, entries[0][2] if entries else -1)
+                           source_time_span(stamps) if stamps else None, (entries[0][2], entries[-1][2]) if entries else ())
     return sets
 
 
@@ -951,7 +952,7 @@ def legacy_units(store: ChronicleStore, root: Any) -> List[LegacyUnit]:
         units = []
         for pointer in pointers:
             record_id, room = pointer["node_id"], str(pointer["room_id"])
-            rows, span, first = row_sets.get(record_id, (frozenset(), None, -1))
+            rows, span, ends = row_sets.get(record_id, (frozenset(), None, ()))
             uncovered = len(rows - store.sealed_row_refs(room)) if rows else 0
             refusal = refusals.get(record_id)
             block = pointer.get("legacy_block")
@@ -960,7 +961,7 @@ def legacy_units(store: ChronicleStore, root: Any) -> List[LegacyUnit]:
                 raw="exact" if record_id in ranges else "unknown", rows=len(rows), uncovered=uncovered,
                 retelling_chars=chars.get(record_id, 0),
                 folded=bool(pointer.get("folded_into") or pointer.get("held_by")) or (bool(rows) and uncovered == 0),
-                refusal=dict(refusal) if isinstance(refusal, dict) else None, ts_span=span, first_pos=first))
+                refusal=dict(refusal) if isinstance(refusal, dict) else None, ts_span=span, stream_span=ends))
     _UNITS[str(root.resolve())] = (key, triples, answers, units)
     return list(units)
 
@@ -1100,6 +1101,7 @@ class Period(NamedTuple):
     first: int
     source: str
     bases: Tuple[str, ...] = ()
+    last: int = -1  # the stream position of its newest row; -1 unknown
 
     def note(self) -> str:
         """What a reader prints after the period: nothing for the room's own rows, else whose period it is."""
@@ -1181,17 +1183,17 @@ def _union_period(record: Mapping[str, Any], members: List[Period], *, missing: 
     members = list(members)
     if missing:
         members.append(_UNKNOWN)  # a source not in this chronicle: an incomplete period
-    if any(not str(ref).startswith("note:") for refs in (over.get("rooms") or {}).values() for ref in refs):
-        scope = over.get("scope") if isinstance(over.get("scope"), Mapping) else {}
-        members.append(_rows_period(scope.get("ts_span"), scope.get("stream_span")))  # a telling's own rows
+    scope = over.get("scope") if isinstance(over.get("scope"), Mapping) else {}  # a telling's own rows, or those it left open
+    if "stream_span" in scope or any(not str(ref).startswith("note:") for refs in (over.get("rooms") or {}).values() for ref in refs):
+        members.append(_rows_period(scope.get("ts_span"), scope.get("stream_span")))
     spans = [period.span for period in members if period.span]
     bases = {basis for period in members if period.span for basis in period.bases or (period.source,)}
     span = source_time_span([span[key] for span in spans for key in ("start", "end") if span.get(key)],
                             incomplete=any(not period.span or period.span.get("incomplete") for period in members)
                             ) if spans else None
-    firsts = [period.first for period in members if period.first >= 0]
-    return Period(span, min(firsts) if firsts else -1, "mixed" if len(bases) > 1 else next(iter(bases), "rows"),
-                  tuple(sorted(bases)) if len(bases) > 1 else ())
+    first = min((period.first for period in members if period.first >= 0), default=-1)
+    return Period(span, first, "mixed" if len(bases) > 1 else next(iter(bases), "rows"), tuple(sorted(bases))
+                  if len(bases) > 1 else (), max((period.last for period in members), default=-1))
 
 
 def _own_period(record: Mapping[str, Any], units: Mapping[str, LegacyUnit]) -> Period:
@@ -1200,22 +1202,23 @@ def _own_period(record: Mapping[str, Any], units: Mapping[str, LegacyUnit]) -> P
     if record.get("kind") in ("legacy", "gap"):
         unit = units.get(str(record.get("id")))
         if unit is not None and unit.ts_span:
-            return Period(dict(unit.ts_span), unit.first_pos, "rows")
+            return _rows_period(unit.ts_span, unit.stream_span)
         meta = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
         if meta.get("transfer"):  # never a block's: the period its source states, if it states one
             span = meta.get("stated_period") if isinstance(meta.get("stated_period"), Mapping) else {}
             return Period(dict(span) if span.get("start") or span.get("end") else None, -1, "stated")
         raw = covers.get("raw_range") if isinstance(covers.get("raw_range"), Mapping) else {}
-        span, pos = (raw.get("ts_span"), raw.get("pos")) if raw.get("status") == "exact" else (None, None)
-        return Period(dict(span) if isinstance(span, Mapping) and (span.get("start") or span.get("end")) else None,
-                      pos[0] if isinstance(pos, list) and pos and type(pos[0]) is int else -1, "block")
+        span, pos = raw.get("ts_span") if raw.get("status") == "exact" else None, _exact_range(record)
+        ends = [pos[0], pos[1] - 1 if pos[0] < pos[1] else -1] if pos else ()  # its end is not a row; a block without one has no last
+        return _rows_period(span, ends)._replace(source="block")
     return _rows_period(covers.get("ts_span"), covers.get("stream_span"))
 
 
 def _rows_period(span: Any, stream: Any) -> Period:
-    """The period of rows by the time and stream spans their record keeps."""
+    """The period of rows by the time and stream spans their record keeps (its first and its last row)."""
+    bounds = [at for at in stream if type(at) is int] if isinstance(stream, (list, tuple)) else []
     return Period(dict(span) if isinstance(span, Mapping) and (span.get("start") or span.get("end")) else None,
-                  stream[0] if isinstance(stream, list) and stream and type(stream[0]) is int else -1, "rows")
+                  bounds[0] if bounds else -1, "rows", last=bounds[-1] if bounds else -1)
 
 
 def _member(get: Callable[[str], Any], units: Mapping[str, LegacyUnit], member_id: str) -> Any:
@@ -1396,10 +1399,11 @@ def open_segments(root: Any, store: ChronicleStore, room_id: Any, *,
 @dataclass(frozen=True)
 class ShortageFact:
     """What a task's view showed only by address, when that asks a writer for a page or a part."""
-    kind: str  # "open_rows" | "narrative" | "other_room"
+    kind: str  # "open_rows" | "narrative" | "other_room": the first of the facts below, which a writer tries in this order
     room_id: str
-    newest_addressed_row: Optional[Dict[str, Any]] = None  # open_rows
-    pointer_records: Tuple[str, ...] = ()  # narrative
+    newest_addressed_row: Optional[Dict[str, Any]] = None
+    pointer_records: Tuple[str, ...] = ()
+    folded_rooms: Tuple[str, ...] = ()
     window_tokens: Optional[int] = None
     mode: str = ""
 
@@ -1416,7 +1420,7 @@ def shortage_from_trace(trace: Any) -> Optional[ShortageFact]:
     narrative by label or pointer (F4, F5l, F5), names those records, and the window alone took
     them (``by_budget == 0``; an owner-selected mode target is no shortage of the window).
     ``other_room``: neither, but the floor folded the words or the line of a room of my other
-    conversations where my human or I spoke, beyond unread host/window facts (``folded_rooms``).
+    conversations where my human or I spoke, beyond unread host/window facts (``folded_rooms``). Later facts stay beside the first.
     Fact lines (F1), retold pointers (F3) alone, a foreign shape or no fact: ``None``.
     """
     fact = trace.get(VIEW_TRACE_KEY) if isinstance(trace, Mapping) else None
@@ -1430,22 +1434,19 @@ def shortage_from_trace(trace: Any) -> Optional[ShortageFact]:
     window = floor.get("window_tokens")
     common = {"room_id": str(room), "window_tokens": window if type(window) is int else None,
               "mode": str(floor.get("mode") or "")}
-    newest = floor.get("newest_addressed_row")
-    if steps & _ROW_STEPS and newest is not None:
+    newest, records = None, ()
+    if steps & _ROW_STEPS and floor.get("newest_addressed_row") is not None:
         try:
-            return ShortageFact("open_rows", newest_addressed_row=chat_chain._normalized(newest), **common)
+            newest = chat_chain._normalized(floor["newest_addressed_row"])
         except ValueError:
             pass
-    pointers = floor.get("pointer_records")
-    by_budget = floor.get("by_budget")
+    pointers, by_budget, folded = floor.get("pointer_records"), floor.get("by_budget"), floor.get("folded_rooms")
+    folded = tuple(each for each in folded if isinstance(each, str) and each.strip()) if isinstance(folded, (list, tuple)) else ()
     if steps & _NARRATIVE_STEPS and type(by_budget) is int and by_budget == 0 and isinstance(pointers, (list, tuple)):
         records = tuple(dict.fromkeys(str(ident) for ident in pointers if isinstance(ident, str) and ident.strip()))
-        if records:
-            return ShortageFact("narrative", pointer_records=records, **common)
-    folded = floor.get("folded_rooms")
-    if isinstance(folded, (list, tuple)) and folded and isinstance(folded[0], str) and folded[0].strip():
-        return ShortageFact("other_room", **{**common, "room_id": folded[0]})
-    return None
+    kind = "open_rows" if newest else "narrative" if records else "other_room" if folded else ""
+    return ShortageFact(kind, newest_addressed_row=newest, pointer_records=records, folded_rooms=folded, **{
+        **common, "room_id": folded[0] if kind == "other_room" else str(room)}) if kind else None
 
 
 # --- journal changes since an accepted wake -----------------------------------------------------------

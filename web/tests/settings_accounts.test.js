@@ -18,8 +18,10 @@ import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from '../m
 import { HAND_WRITTEN, ROWS, rowById } from '../modules/settings_rows.js';
 import { secretRowHtml, storedKeyRow } from '../modules/settings_secrets.js';
 import { SAVE_ACK_MS } from '../modules/ui_primitives.js';
+import { pendingMisses } from '../modules/i18n.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { Stub } from './helpers/settings_dom.js';
+import { ENGLISH, RUSSIAN, markupOf, overlaid, speak } from './helpers/overlay_page.js';
 
 // A field's value starts as its `value` attribute, as a browser's does.
 Object.defineProperty(NodeStub.prototype, 'value', { configurable: true,
@@ -74,7 +76,8 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
     const secret = (key) => /KEY|TOKEN|HOOK|PASSWORD|CREDENTIALS/.test(key);
     state.document = () => {
         const now = state.values;
-        const rows = now.OUROBOROS_CONNECTIONS;
+        // The server reads a row's kind and name without the blanks around them (provider_connections.find_row).
+        const rows = now.OUROBOROS_CONNECTIONS.map((row) => ({ ...row, kind: row.kind.trim(), name: row.name.trim() }));
         const connections = Object.keys(LABELS).flatMap((kind) => {
             const off = rows.some((row) => row.kind === kind && row.name === 'default' && row.enabled === false);
             const configured = Boolean(now[{ openrouter: 'OPENROUTER_API_KEY', openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY' }[kind]]);
@@ -88,7 +91,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
                     ...(state.unidentified ? { unidentified: { ...state.unidentified, admission: row.continue_unconfirmed && row.continue_unconfirmed === row.base_url ? 'consent' : '' } } : {}) }))];
         });
         return { ...Object.fromEntries(Object.entries(now).map(([key, value]) => [key, secret(key) && value ? MASK : structuredClone(value)])),
-            OUROBOROS_CONNECTIONS: rows.map((row) => ({ ...row, ...(row.api_key ? { api_key: MASK } : {}) })),
+            OUROBOROS_CONNECTIONS: now.OUROBOROS_CONNECTIONS.map((row) => ({ ...row, ...(row.api_key ? { api_key: MASK } : {}) })),
             _meta: { connections, effects: { GITHUB_REPO: 'now', GITHUB_TOKEN: 'now', TEAM_HOOK: 'next_task', OUROBOROS_CONNECTIONS: 'next_call' },
                 tokens: { OUROBOROS_CONNECTIONS: `list-${state.revision}`, GITHUB_REPO: 'repo-1' },
                 custom_secret_keys: Object.keys(now).filter((key) => /^(TEAM|SLACK|MY)_/.test(key) && now[key]),
@@ -112,7 +115,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
                 if (key === 'OUROBOROS_CONNECTIONS') {
                     // A mask a row sends back keeps the stored secret of the row with that identity.
                     state.values[key] = value.map((row) => ({ ...row, ...(row.api_key === MASK
-                        ? { api_key: state.values[key].find((old) => old.kind === row.kind && old.name === row.name)?.api_key || '' } : {}) }));
+                        ? { api_key: state.values[key].find((old) => old.kind.trim() === row.kind && old.name.trim() === row.name)?.api_key || '' } : {}) }));
                     state.revision += 1;
                     changes[key] = { withheld: 'structure', token: `list-${state.revision}` };
                 } else {
@@ -163,7 +166,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
             if (body.connection_edit && !state.document()._meta.connections.some((row) => row.id === id && row.edit_revision === body.connection_edit)) {
                 return response({ error: 'Changed elsewhere', code: 'settings_changed_elsewhere' }, 409);
             }
-            return response(state.testAnswer?.(body) ?? { ok: false, error: 'No credits' });
+            return response(await state.testAnswer?.(body) ?? { ok: false, error: 'No credits' });
         }
         if (path === '/api/settings/secret') return response({ value: state.values[body.key] });
         throw new Error(`Unexpected request ${method} ${url}`);
@@ -283,6 +286,23 @@ test('an unanswered creation names the previewed repository and checks the local
     await form.fire('submit', { target: form, preventDefault() {}, submitter: form.querySelector('[value="create_private"]') });
     assert.match(world.find('[data-github-copy-result]').textContent, /studio\/personal on GitHub and the current code copy here/);
     assert.deepEqual(calls, ['GET', 'POST', 'POST', 'GET']);
+    page.unmount();
+});
+
+test('what GitHub or the browser said about a code copy stands as it came; the page\'s own refusal translates', async (t) => {
+    const world = server(t);
+    let answer = null;
+    world.state.githubOrigin = (method) => { if (method === 'GET') return { token_saved: true, saved_repo: '', current: '', local_only: false }; if (answer instanceof Error) throw answer; return answer; };
+    const page = await world.mount('accounts/github-code');
+    const form = world.find('[data-github-copy-form]'), result = world.find('[data-github-copy-result]');
+    const marked = [];
+    for (answer of [Object.assign(new Error('no'), { status: 409, body: { error: 'quill has no such repository' } }), Object.assign(new Error('HTTP 502 from quill'), { status: 502 }), {}]) {
+        form.querySelector('[name="target"]').value = 'personal';
+        await form.fire('submit', { target: form, preventDefault() {}, submitter: form.querySelector('[value="connect"]') });
+        await settle();
+        marked.push([result.textContent, result.children[0]?.dataset.i18nAuthored === '']);
+    }
+    assert.deepEqual(marked, [['quill has no such repository', true], ['HTTP 502 from quill', true], ['GitHub did not confirm the destination.', false]]);
     page.unmount();
 });
 
@@ -451,7 +471,7 @@ test('a provider\'s head says how many take turns and who needs the owner, from 
         { meta: 'Program 2.4.0', chip: null, action: null }, 'installed, a program alone stays found by its version');
     // Where the engine cannot install it, its own reason is said and nothing is pressed; a failed install keeps its press.
     assert.deepEqual(providerRowFacts(cursor, { program: absent({ available: false, reason: 'cursor has no installer for linux.', commands: [] }) }),
-        { meta: 'Not installed · cursor has no installer for linux.', chip: null, action: null });
+        { meta: 'Not installed · cursor has no installer for linux.', chip: null, action: null, quoted: 'cursor has no installer for linux.' });
     assert.deepEqual(providerRowFacts(cursor, { program: absent(undefined, { id: 'op-1', state: 'failed', termination: 'confirmed' }) }),
         { meta: 'Not installed where Claudexor runs · the last install failed', chip: null, action: connect });
 });
@@ -529,6 +549,9 @@ test('a provider page\'s lead promises turns only to accounts that take them, by
     assert.equal(providerLead([row('agy', 'home'), abroad, signedOut, off]), '4 accounts, 1 in rotation now.');
     assert.equal(providerLead([abroad, signedOut, off]), '3 accounts, none in rotation now.');
     assert.equal(providerLead([]), 'No account yet.');
+    const claudeLead = providerLead(['a', 'b', 'c', 'd'].map(id => row('claude', id)), true, true);
+    assert.match(claudeLead, /Agent accounts/i);
+    assert.match(claudeLead, /4 of 4 in rotation/i);
     assert.equal(providerLead([row('codex', 'work')], false), '', 'accounts not read say nothing');
 });
 
@@ -920,7 +943,7 @@ test('the list draws a head per key that exists and a row per provider that has 
     assert.match(heads()[0].textContent, /OpenRouter · Default\s*Main/);
     assert.match(heads()[1].textContent, /OpenRouter · Research credits\s*No role uses it/);
     const more = world.find('[data-more-rows]');
-    assert.equal(more.children.length, 9, 'More providers holds the eight unconfigured kinds and one Kimi door');
+    assert.equal(more.children.length, 10, 'More providers holds the eight unconfigured kinds, one Kimi door and one Hopscotch door');
     assert.match(more.querySelector('[data-open-path="accounts/key/new/kimi-code"]').textContent, /^\s*Kimi\s*Membership or pay as you go\s*$/,
         'its words name both plans; its page asks which');
     assert.equal(more.querySelector('[data-open-path="accounts/key/new/kimi-payg"]'), null);
@@ -2172,9 +2195,9 @@ test('a key\'s switch whose outcome is unknown is not called saved until a read 
 test('a new key needs its name; saved, it takes a stored name from it and the list says so', async (t) => {
     const world = server(t);
     const page = await world.mount('accounts/key/new');
-    // Every provider kind, and QwenCloud and Kimi right after OpenAI Compatible, the kind their keys are saved as.
+    // Every provider kind, and QwenCloud, Kimi and Hopscotch right after OpenAI Compatible, the kind their keys are saved as.
     assert.deepEqual(world.find('[data-key-kind]').children.map((option) => option.attrs.value),
-        PROVIDER_CARDS.flatMap((card) => [card.kind, ...(card.kind === 'openai-compatible' ? ['qwencloud', 'kimi'] : [])]), 'the provider is chosen first');
+        PROVIDER_CARDS.flatMap((card) => [card.kind, ...(card.kind === 'openai-compatible' ? ['qwencloud', 'kimi', 'hopscotch'] : [])]), 'the provider is chosen first');
     await world.container.fire('click', { target: world.find('[data-editor-save]') });
     await settle();
     assert.equal(world.posts().length, 0);
@@ -2185,11 +2208,18 @@ test('a new key needs its name; saved, it takes a stored name from it and the li
     await settle();
     assert.equal(world.posts().length, 0, 'a name another key of the provider has is refused here');
     assert.match(world.find('[data-editor-result]').textContent, /two keys are named Research credits/);
+    speak(RUSSIAN);
+    t.after(() => speak(ENGLISH));
+    await world.container.fire('click', { target: world.find('[data-editor-save]') });
+    await settle();
+    const twin = [...pendingMisses(), ...overlaid(() => `<p>${world.find('[data-editor-result]').textContent}</p>`).asked];
+    assert.ok(twin.includes('Not saved. OpenRouter: two keys are named {name}. Give each its own name.') && !twin.some((key) => /Research/.test(key)), 'a key\'s name is a value of the sentence');
     world.find('[data-connection-label]').value = 'Night batch';
     await world.container.fire('click', { target: world.find('[data-editor-save]') });
     await settle();
     assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS.at(-1), { kind: 'openrouter', name: 'night-batch', label: 'Night batch', api_key: 'sk-or-third' });
     assert.deepEqual(world.opened, ['accounts']);
+    assert.ok(pendingMisses().includes('Added {provider} · {name}.') && !pendingMisses().some((key) => /Night/.test(key)));
     page.unmount();
 });
 
@@ -2351,6 +2381,36 @@ test('a saved QwenCloud key moves to another address only with its key typed aga
     await press('[data-editor-save]');
     assert.deepEqual(world.state.values.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab'), { ...rows[1], base_url: 'http://127.0.0.1:9090/v1' });
     lab.unmount();
+});
+
+test('a key\'s label, a skill\'s name and the engine\'s reason are never asked of the translator; the words around them are', async (t) => {
+    const world = server(t, { skills: [{ name: 'quill-notes', grants: { requested_keys: ['SLACK_BOT_TOKEN'] } }], values: { OUROBOROS_CONNECTIONS: [
+        { kind: 'openrouter', name: 'quill', label: 'Quill', api_key: 'sk-or-second' }, { kind: 'openrouter', name: 'other', label: 'Settings', api_key: 'sk-or-third' }] } });
+    const program = (harness, reason) => ({ harness, selection: { path: null }, actions: { install: { available: !reason, reason, commands: [] } },
+        updateAvailable: 'cannot_tell', newest: {}, observedAt: '2026-11-26T12:00:00Z', operation: null });
+    world.state.inventory = [program('first', 'Settings'), program('second', 'Quill has none.'), program('third', null)];
+    speak(RUSSIAN);
+    t.after(() => speak(ENGLISH));
+    const titles = [];
+    const list = await world.mount('accounts');
+    await world.container.fire('click', { target: world.find('[data-accounts-check]') });  // a fresh read of the programs
+    await settle();
+    const templates = pendingMisses();
+    const { page, asked } = overlaid(() => markupOf(world.container));
+    list.unmount();
+    // A named key's page takes its title from its owner's label, as written; the built-in key's is the interface's own.
+    for (const path of [keyPath('openrouter', 'quill'), keyPath('openrouter')]) {
+        const mounted = await settingsPageFor(path).mount(world.container, { path, row: '', ctx: { ...world.ctx, setLiteralTitle: (title) => titles.push(title) } });
+        mounted.unmount();
+    }
+    assert.deepEqual([...new Set(titles)], ['OpenRouter · Quill']);
+    assert.deepEqual([...templates, ...asked].filter((key) => /quill/i.test(key)), []);
+    assert.deepEqual(page.querySelectorAll('[data-entry-switch]').map((node) => node.getAttribute('aria-label')),
+        ['Use OpenRouter · Default', 'Use OpenRouter · Quill', 'Use OpenRouter · Settings']);
+    const meta = (id) => page.querySelectorAll('[data-entry-id]').find((node) => node.dataset.entryId === id).querySelector('.ui-row-meta').textContent;
+    assert.deepEqual([meta('first'), meta('second')], ['Not installed · Settings', 'Not installed · Quill has none.']);
+    for (const key of ['Use {name}', 'Asked by {names}', 'Install {name}']) assert.ok(templates.includes(key), `${key} is asked for`);
+    for (const key of ['Not installed', 'Subscriptions', 'Tokens Ouroboros and its skills use to reach your services.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });
 
 test('a stored key\'s row says only whether a value is saved: no echo, no "was", no Undo; Remove asks first', async (t) => {
@@ -3440,6 +3500,301 @@ test('one Kimi page: each link preselects its plan, a new key switches plan in p
     assert.deepEqual(world.state.askedTests.at(-1).overrides, { profile: 'kimi-payg' });
     assert.match(world.find('[data-editor-result]').textContent, /^Works.*· model tested: kimi-k3$/);
     saved.unmount();
+});
+
+test('a Hopscotch key: its page holds the fixed address and no plan, an empty key stops Save, the saved row names its profile and so does its Test', async (t) => {
+    const { HOPSCOTCH } = await import('../modules/hopscotch_preset.js');
+    const world = server(t);
+    const field = (name) => world.find(`[data-connection-field="${name}"]`);
+    const press = async (target) => { await world.container.fire('click', { target }); await settle(); };
+    const draft = await world.mount('accounts/key/new');
+    const provider = world.find('[data-key-kind]');
+    provider.value = HOPSCOTCH.choice;
+    await world.container.fire('change', { target: provider });
+    assert.equal(world.find('[data-key-kind]').querySelector('[selected]')?.attrs.value, HOPSCOTCH.choice);
+    assert.equal(world.find('[data-kimi-plan-value]'), null);
+    assert.deepEqual([world.find('[data-connection-label]').value, field('base_url').value, field('base_url').readOnly], ['Hopscotch', HOPSCOTCH.baseUrl, true]);
+    const help = () => world.find('details[data-hopscotch-more]');
+    const link = world.container.querySelectorAll('a').find((node) => node.getAttribute('href') === 'https://platform.hopscotchlabs.ai/keys');
+    assert.ok(link && !help().contains(link), 'where the key comes from is visible');
+    assert.equal(help().hasAttribute('open'), false);
+    assert.match(help().querySelector('summary').textContent, /More: effort, cache and Test order/);
+    assert.match(help().textContent, /GLM-5\.3.*Flash.*Low.*None.*Minimal.*High.*Medium.*Max.*X-High.*Ultra/);
+    assert.equal(world.find('[data-connection-test]'), null);
+    const next = world.find('[data-key-next]');
+    assert.equal(help().contains(next), false);
+    assert.match(next.textContent, /Save.*Settings › Models.*Test.*first model.*charges/);
+    await press(world.find('[data-editor-save]'));
+    assert.equal(world.posts().length, 0, 'an empty key saves nothing');
+    assert.equal(field('api_key').getAttribute('aria-invalid'), 'true', 'the field that stopped it is marked');
+    assert.match(world.find('[data-editor-result]').textContent, /^Not saved\..*API key/);
+    field('api_key').value = 'synthetic-hopscotch-key';
+    await world.container.fire('input', { target: field('api_key') });
+    await press(world.find('[data-editor-save]'));
+    const { name, ...row } = world.state.values.OUROBOROS_CONNECTIONS.at(-1);
+    assert.match(name, /^hopscotch-[a-z0-9]{6}$/);
+    assert.deepEqual(row, { kind: 'openai-compatible', label: 'Hopscotch', base_url: HOPSCOTCH.baseUrl, profile: 'hopscotch', api_key: 'synthetic-hopscotch-key' });
+    draft.unmount();
+    const list = await world.mount('accounts');
+    assert.match(world.find('[data-key-rows]').children.find((head) => head.dataset.entryId === `openai-compatible@${name}`).textContent, /Hopscotch key/);
+    list.unmount();
+    const saved = await world.mount(`accounts/key/openai-compatible/${name}`);
+    assert.equal(field('base_url').readOnly, true);
+    assert.equal(world.find('[data-key-next]'), null);
+    const more = help();
+    assert.ok(more.classList.contains('ui-disclosure'));
+    assert.equal(more.hasAttribute('open'), false);
+    assert.match(more.textContent, /composer.*Fallback.*API agents.*Second check/, 'Test order lives in More');
+    const visibleNotes = world.container.querySelectorAll('.settings-card-note').filter((node) => !more.contains(node));
+    assert.ok(visibleNotes.some((node) => /first model.*charges/.test(node.textContent)));
+    assert.ok(visibleNotes.every((node) => !/Second check|five minutes/.test(node.textContent)));
+    const counts = [world.state.askedTests.length, world.posts().length];
+    more.setAttribute('open', '');  // native disclosure state, as after opening More in a browser
+    await readSettings();
+    assert.equal(help(), more, 'a passive read keeps the opened note mounted');
+    assert.equal(more.hasAttribute('open'), true);
+    assert.deepEqual([world.state.askedTests.length, world.posts().length], counts, 'the disclosure sends and saves nothing');
+    world.state.testAnswer = () => ({ ok: true, model: 'z-ai/glm-5.3' });
+    await press(world.find('[data-connection-test]'));
+    assert.deepEqual(world.state.askedTests.at(-1).overrides, { profile: 'hopscotch' });
+    assert.match(world.find('[data-editor-result]').textContent, /^Works.*· model tested: z-ai\/glm-5\.3$/);
+    saved.unmount();
+});
+
+// The row the shared table (fixtures/profiled_keys.json) holds with blanks around its kind and name, as an environment may give it.
+const PADDED = JSON.parse(readFileSync(new URL('./fixtures/profiled_keys.json', import.meta.url), 'utf8')).find((entry) => /blanks/.test(entry.case)).rows[0];
+
+test('a profiled key saved with blanks around its kind and name opens, is renamed, is turned off and is removed', async (t) => {
+    const world = server(t, { values: { OUROBOROS_CONNECTIONS: [PADDED, PLAIN_ROW] } });
+    const press = async (selector) => { await world.container.fire('click', { target: world.find(selector) }); await settle(); };
+    const saved = () => world.state.values.OUROBOROS_CONNECTIONS;
+    const page = await world.mount('accounts/key/openai-compatible/own');
+    const label = world.find('[data-connection-label]');
+    assert.ok(label, 'the page of a listed key is its form');
+    label.value = 'Team';
+    await world.container.fire('input', { target: label });
+    await press('[data-editor-save]');
+    assert.deepEqual(saved(), [{ ...PADDED, kind: 'openai-compatible', name: 'own', label: 'Team' }, PLAIN_ROW], 'the kept secret stays its own');
+    page.unmount();
+    world.state.values.OUROBOROS_CONNECTIONS = [PADDED, PLAIN_ROW];
+    const again = await world.mount('accounts/key/openai-compatible/own');
+    await press('[data-key-toggle]');
+    assert.deepEqual(saved().map((row) => [row.name, row.enabled, row.api_key]), [['own', false, PADDED.api_key], ['plain', undefined, PLAIN_ROW.api_key]]);
+    await press('[data-editor-remove]');
+    assert.deepEqual(saved(), [PLAIN_ROW]);
+    again.unmount();
+});
+
+test('setup keeps a saved Hopscotch key with its profile and fixed address, blanks around its name or not', async (t) => {
+    const { createConnectionsEditor } = await import('../modules/settings_connections.js');
+    const { HOPSCOTCH } = await import('../modules/hopscotch_preset.js');
+    server(t);
+    const element = globalThis.Element;
+    globalThis.Element = NodeStub;
+    t.after(() => { globalThis.Element = element; });
+    const root = new Stub('div');
+    const compatible = PROVIDER_CARDS.find((card) => card.kind === HOPSCOTCH.kind);
+    root.innerHTML = `<div data-settings-panel="providers">${providerSettingsCard(compatible)}</div>`;
+    const row = { kind: HOPSCOTCH.kind, name: 'hopscotch-abc123', label: 'Hopscotch', base_url: HOPSCOTCH.baseUrl, api_key: MASK, profile: HOPSCOTCH.profile };
+    const editor = createConnectionsEditor({ root, onChange: () => {}, test: async () => ({ ok: true }) });
+    t.after(() => editor.destroy());
+    const padded = { ...row, kind: ` ${row.kind} `, name: ` ${row.name} ` };
+    editor.load({ OUROBOROS_CONNECTIONS: [padded] }, { modelSlots: [], saved: [padded] });
+    const own = root.querySelector('[data-connection-row][data-profile="hopscotch"]');
+    assert.equal(own.querySelector('[data-connection-field="base_url"]').readOnly, true);
+    assert.equal(own.dataset.unsaved, undefined, 'a saved key is not a new one');
+    assert.deepEqual(editor.collect(), {}, 'an untouched key writes nothing');
+    own.querySelector('[data-connection-label]').value = 'Hopscotch work';
+    assert.deepEqual(editor.collect().OUROBOROS_CONNECTIONS, [{ ...row, label: 'Hopscotch work' }], 'a renamed key keeps its profile and address');
+});
+
+test('setup keeps an untouched disabled Hopscotch row without a key, saved normally or by the launch', async (t) => {
+    const { createConnectionsEditor } = await import('../modules/settings_connections.js');
+    const { HOPSCOTCH } = await import('../modules/hopscotch_preset.js');
+    server(t);
+    const element = globalThis.Element;
+    globalThis.Element = NodeStub;
+    t.after(() => { globalThis.Element = element; });
+    const root = new Stub('div');
+    const compatible = PROVIDER_CARDS.find((card) => card.kind === HOPSCOTCH.kind);
+    root.innerHTML = `<div data-settings-panel="providers">${providerSettingsCard(compatible)}</div>`;
+    const held = { kind: HOPSCOTCH.kind, name: 'hopscotch-held', label: 'Spare', base_url: HOPSCOTCH.baseUrl,
+        enabled: false, profile: HOPSCOTCH.profile };
+    let tests = 0;
+    const mount = () => createConnectionsEditor({ root, test: async () => { tests += 1; return { ok: true }; } });
+    let editor = mount();
+    t.after(() => editor.destroy());
+    const own = () => root.querySelector('[data-connection-row][data-profile="hopscotch"]');
+    const panel = root.querySelector('[data-settings-panel="providers"]');
+    const click = (selector) => panel.fire('click', { target: own().querySelector(selector) });
+    const settings = (row) => ({ OUROBOROS_CONNECTIONS: [row, PLAIN_ROW] });
+    const load = (row, saved = [row, PLAIN_ROW], launched = []) =>
+        editor.load(settings(row), { saved, launchBacked: launched });
+    const errors = () => editor.validate().map(({ input }) => input.dataset.connectionField);
+    const needsKey = ['api_key'];
+    load(held, [held, PLAIN_ROW], [`${held.kind}@${held.name}`]);
+    assert.equal(editor.connections().find(({ name }) => name === 'plain').configured, true, 'another key serves');
+    assert.equal(own().querySelector('[data-connection-remove]').hidden, true, 'launch provenance reaches this saved row');
+    assert.deepEqual(errors(), [], 'an unchanged disabled launch row does not stop Next');
+    load(held);
+    assert.equal(own().querySelector('[data-connection-remove]').hidden, false, 'the ordinary saved row can still be removed');
+    await click('[data-connection-test]');
+    assert.equal(tests, 0, 'explicit Test is still refused before sending');
+    assert.match(own().querySelector('[data-connection-test-status]').textContent, /Hopscotch/);
+    load({ ...held, base_url: 'https://wrong.example/v1' });
+    assert.deepEqual(errors(), ['base_url'], 'a wrong address still fails validation');
+    load(held);
+    assert.deepEqual(editor.collect(), {}, 'the unchanged rows would not be written');
+    assert.deepEqual(errors(), [], 'this row does not stop Next');
+    own().querySelector('[data-connection-label]').value = 'Renamed';
+    assert.deepEqual(errors(), needsKey, 'editing the disabled row still checks the key');
+    load({ ...held, label: 'Renamed' }, [held, PLAIN_ROW]);
+    assert.deepEqual(errors(), needsKey, 'an edit survives Back to Accounts and still needs a key');
+    load(held);
+    await click('[data-connection-toggle]');
+    assert.deepEqual(errors(), needsKey, 'enabling the row still checks the key');
+    load(held, [PLAIN_ROW]);
+    assert.deepEqual(errors(), needsKey, 'an unsaved row is still checked');
+    for (const launched of [[], [`${held.kind}@${held.name}`]]) {
+        const padded = { ...held, base_url: ` ${held.base_url} `, label: ' Spare ', ollama_keep_alive: '15M' };
+        const saved = [padded, PLAIN_ROW];
+        load(padded, saved, launched);
+        const neighbor = root.querySelector('[data-connection-row][data-name="plain"]').querySelector('[data-connection-label]');
+        neighbor.value = 'Renamed neighbor';
+        const draft = editor.collect();
+        const carried = draft.OUROBOROS_CONNECTIONS.find(({ name }) => name === held.name);
+        assert.deepEqual(carried, padded, 'editing another row preserves the disabled key as read');
+        editor.destroy();
+        editor = mount();
+        editor.load(draft, { saved, launchBacked: launched });
+        assert.deepEqual(errors(), [], `Next after a remount with ${launched.length ? 'a launch' : 'an ordinary'} key`);
+        assert.equal(own().querySelector('[data-connection-remove]').hidden, Boolean(launched.length));
+        await click('[data-connection-toggle]');
+        assert.deepEqual(errors(), needsKey, 'activation after normalization still needs a key');
+        load({ ...carried, label: 'Renamed Hopscotch' }, saved, launched);
+        assert.deepEqual(errors(), needsKey, 'the same URL does not excuse a real edit of this row');
+    }
+});
+
+test('Hopscotch Test keeps missing-model guidance in the editor and actual verdicts on the key', async (t) => {
+    const row = { kind: 'openai-compatible', name: 'hopscotch-test-key', label: 'Hopscotch',
+        base_url: '  https://api.hopscotchlabs.ai/v1  ', api_key: 'fixture-test-key', profile: 'hopscotch' };
+    const world = server(t, { values: { OUROBOROS_CONNECTIONS: [row, PLAIN_ROW] } });
+    const route = `openai-compatible@${row.name}`;
+    const model = 'z-ai/glm-5.3';
+    const missing = 'No model chosen';
+    const head = (id) => keyHeads(world.state.document()).keys.find((key) => key.id === id);
+    const show = (id) => head(id).chip;
+    const result = () => world.find('[data-editor-result]').textContent;
+    const testKey = async () => { await world.container.fire('click', { target: world.find('[data-connection-test]') }); await settle(); };
+    const page = await world.mount(keyPath(row.kind, row.name));
+    world.state.testAnswer = () => ({ ok: false, error: missing });
+    await testKey();
+    assert.match(result(), /No model chosen/, 'the editor tells the owner what to do');
+    const document = world.state.document;
+    let roster;
+    world.state.document = () => {
+        const read = document();
+        if (roster) read._meta.available_subagents = roster;
+        return read;
+    };
+    const candidate = { enabled: true, items: [{ enabled: true,
+        route: { kind: 'api_model', target_id: `${route}::${model}` } }] };
+    roster = { source: 'undecided', candidate };
+    await readSettings();
+    assert.match(result(), /No model chosen/, 'an unaccepted Agents draft does not invalidate Test guidance');
+    roster = { source: 'legacy_migrated', candidate };
+    await readSettings();
+    assert.equal(result(), '', 'effective legacy rows already count as saved model choices');
+    roster = undefined;
+    await readSettings();
+    await testKey();
+    const revision = world.state.document()._meta.connections.find(({ id }) => id === route).edit_revision;
+    world.state.values.OUROBOROS_MODEL = 'openai-compatible@plain::lab-model';
+    const calls = world.state.calls.length;
+    await readSettings();  // standard reconnect, the editor stayed mounted
+    assert.deepEqual([result(), show(route)], ['Not ready — No model chosen', null]);
+    assert.deepEqual(world.state.calls.slice(calls).map(({ path }) => path), ['/api/settings'], 'no extra read or probe');
+    world.state.values.OUROBOROS_MODEL = `${route}::${model}`;
+    await readSettings();
+    assert.equal(world.state.document()._meta.connections.find(({ id }) => id === route).edit_revision, revision);
+    assert.deepEqual([result(), show(route), world.state.askedTests.length], ['', null, 2], 'model-only save clears the guidance, does not retest');
+    world.state.testAnswer = () => ({ ok: false, error: 'Provider refused the key', model });
+    await testKey();
+    assert.match(result(), /Provider refused the key.*model tested/);
+    await readSettings();
+    assert.equal(show(route).text, 'Not ready — Provider refused the key');
+    world.state.testAnswer = () => ({ ok: true, model });
+    await testKey();
+    await readSettings();
+    assert.equal(show(route).text, 'Works');
+    assert.match(result(), /Works.*model tested/);
+    assert.equal(world.state.askedTests.length, 4);
+    world.state.values.OUROBOROS_MODEL = `${route}::${model}-flash`;
+    await readSettings();
+    assert.equal(world.state.document()._meta.connections.find(({ id }) => id === route).edit_revision, revision);
+    assert.equal(show(route).text, 'Works');
+    assert.match(head(route).meta, /^Last Test model: z-ai\/glm-5\.3 ·.*Main\b/, 'the old verdict identifies GLM next to the newly assigned roles');
+    assert.equal(world.state.askedTests.length, 4, 'reassigning a role did not retest the key');
+    world.state.testAnswer = () => ({ ok: false, error: 'Provider refused the request' });
+    await testKey();
+    assert.match(result(), /Provider refused the request/);
+    assert.equal(show(route), null, 'a fresh test without a shown model removes an older chip');
+    await readSettings();
+    assert.match(result(), /Provider refused the request/, 'preserve any model-less verdict while its scope is unchanged');
+    // An earlier model-less reply should not reappear after a model for this key is selected in Agents.
+    world.state.values.OUROBOROS_MODEL = 'openai-compatible@plain::lab-model';
+    const agent = { enabled: false, review_eligible: true, route: { kind: 'api_model', target_id: `${route}::${model}` } };
+    world.state.values.OUROBOROS_SUBAGENTS = { enabled: false, items: [agent] };
+    await readSettings();
+    let answer;
+    world.state.testAnswer = () => new Promise((resolve) => { answer = resolve; });
+    await testKey();
+    agent.enabled = true; // marked reviewers are model choices even when delegation is off
+    await readSettings();
+    answer({ ok: false, error: missing });
+    await settle();
+    assert.deepEqual([result(), show(route), world.state.askedTests.length], ['', null, 6]);
+    page.unmount();
+    const other = await world.mount(keyPath(PLAIN_ROW.kind, PLAIN_ROW.name));
+    world.state.testAnswer = () => ({ ok: false, error: 'No model chosen by the provider' });
+    await testKey();
+    await readSettings();
+    assert.equal(show('openai-compatible@plain').text, 'Not ready — No model chosen by the provider');
+    other.unmount();
+});
+
+test('a saved Hopscotch page shows cache refusal learned for the key as read, once', async (t) => {
+    const row = { ...PLAIN_ROW, name: 'hopscotch', profile: 'hopscotch', base_url: 'https://api.hopscotchlabs.ai/v1' };
+    const world = server(t, { values: { OUROBOROS_CONNECTIONS: [row] } });
+    const doc = world.state.document;
+    let cacheHints;
+    world.state.document = () => {
+        const read = doc();
+        if (cacheHints) read._meta.connections.find(({ name }) => name === row.name).cache_hints = cacheHints;
+        return read;
+    };
+    const page = await world.mount(keyPath(row.kind, row.name));
+    t.after(() => page.unmount());
+    const note = () => world.find('[data-connection-cache]');
+    assert.equal(note().hidden, true);
+    cacheHints = { refused: true, learned_at: '2026-10-20T10:00:00Z' };
+    await readSettings();
+    assert.equal(world.container.querySelectorAll('[data-connection-cache]').length, 1);
+    assert.equal(note().hidden, false);
+    const edit = async (input, value) => {
+        input.value = value;
+        await world.container.fire('input', { target: input });
+    };
+    const key = world.find('[data-connection-field="api_key"]');
+    await edit(key, 'replacement-fixture-key');
+    assert.deepEqual([note().hidden, note().textContent], [true, '']);
+    await edit(key, MASK);
+    assert.equal(note().hidden, false, 'restoring the binding restores its note');
+    world.state.bindingVersion += 1; // masked strings stay equal; the dirty form no longer has this read's key
+    await readSettings();
+    assert.deepEqual([note().hidden, note().textContent], [true, '']);
+    assert.equal(world.state.askedTests.length, 0);
 });
 
 // Two keys are never one: routes still name keys removed before (a role, Main's chat, an agent; a Project's or Safety's

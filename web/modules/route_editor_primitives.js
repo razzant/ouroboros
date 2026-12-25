@@ -1,7 +1,7 @@
-// Neutral route-editor primitives shared by Available subagents and Review
-// lanes. Semantic owners keep their own schemas: reviewer rows serialize
-// `api_chat` + `profile_id`; task actors serialize `api_model` +
-// `credential_profile_id`.
+// Neutral route-editor primitives shared by the agents catalog, Models, setup and
+// the composer's model list. An agent's row is saved as `api_model` or
+// `agent_session`, a pinned account as `credential_profile_id`; the older
+// `api_chat` and `profile_id` are only read.
 
 import { accountRows, accountName, accountModelUnsupported } from './claudexor_status_store.js';
 import { formatRelativeAge } from './ui_helpers.js';
@@ -10,6 +10,7 @@ import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { modelChooserHtml, updateModelChooserOptions } from './model_chooser.js';
 import { isQwenCloudRow, qwenCloudRefusal } from './qwencloud_preset.js';
+import { HOPSCOTCH, isHopscotchRow } from './hopscotch_preset.js';
 import { KIMI, isKimiCodeRow, kimiCodeSource, kimiEffortRules, kimiRowPlan } from './kimi_code_preset.js';
 
 export const ROUTE_KIND_API_MODEL = 'api_model';
@@ -41,6 +42,18 @@ export function processingIntentLabel(value, inherited = '', { helper = false } 
     return helper ? `The work's tier, else ${global}` : global;
 }
 
+// Claudexor's Claude Code source submits no processing preference, and its explicitly empty list says so (#859).
+const NO_TIER_SOURCES = new Set(['claude']);
+/** The tiers a model source's descriptor says its engine can send, for every picker: `[]` where it says none past
+ *  Standard, null where it says nothing (no list, or another source's empty one). */
+export function sourceCeiling(entry) {
+    const list = entry?.processingPreferences;
+    if (!Array.isArray(list)) return null;
+    if (!list.length) return NO_TIER_SOURCES.has(entry.id) ? [] : null;
+    const said = list.filter((tier) => typeof tier === 'string');
+    return said.length ? said : null;
+}
+
 /** `choices`: the tiers to offer as `{ value, label }` (a role's own route decides them, processing_choice.js `tierChoices`). */
 export function processingSelectHtml(attrs, selected, { global = false, helper = false, inheritedLabel = '',
     choices = PROCESSING_CHOICES.map((value) => ({ value, label: processingLabel(value) })) } = {}) {
@@ -51,10 +64,15 @@ export function processingSelectHtml(attrs, selected, { global = false, helper =
     ] }], selected || '');
 }
 
-/** Intent controls never change model/effort or claim the route served this mode. */
-export function processingDetailsHtml(attrs, selected, inherited = '', { helper = false } = {}) {
+/** Intent controls never change model/effort or claim the route served this mode. `source`: the descriptor of the
+ *  row's model source; one that says it sends no tier offers Standard alone, and a stored tier stays, said so. */
+export function processingDetailsHtml(attrs, selected, inherited = '', { helper = false, source = null } = {}) {
+    const choices = sourceCeiling(source)?.length !== 0 ? undefined
+        : PROCESSING_CHOICES.filter((tier) => tier === 'standard' || tier === selected).map((tier) => (tier === 'standard'
+            ? { value: tier, label: processingLabel(tier) }
+            : { value: tier, label: `${processingLabel(tier)} · ${tr('processing.option.unlisted', 'not listed')}`, disabled: true }));
     return `<details class="model-role-details ui-disclosure" data-processing-details><summary><span>Processing · <span data-processing-summary>${escapeHtml(processingIntentLabel(selected, inherited, { helper }))}</span></span></summary>
-        <label class="ui-field">Processing ${processingSelectHtml(attrs, selected, { helper })}</label>
+        <label class="ui-field">Processing ${processingSelectHtml(attrs, selected, { helper, choices })}</label>
         <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.${helper
             ? ' Without one of its own, a new subagent takes the tier of the work that starts it; a review seat takes the route default.' : ''}</div></details>`;
 }
@@ -95,6 +113,13 @@ export function parseModelSource(value) {
 
 /** A subscription's source, on this computer's engine or a named one (parseModelSource): no key pays for its calls. */
 export const isSubscriptionSource = (source) => /^(?:subscription|remote):/.test(source);
+
+/** A UI-only binding for a selected subscription source before its Model is entered. */
+export function subscriptionDraftBinding(source) {
+    if (!isSubscriptionSource(source)) return null;
+    const [lane, id, remoteSource] = source.split(':');
+    return { model: lane === 'remote' ? `claudexor@${id}::${remoteSource}=` : `claudexor::${id}=`, use_local: false };
+}
 
 /**
  * A catalog entry's exact identity: the `provider_id` and opaque `id` the catalog states (the wire shape of
@@ -202,10 +227,15 @@ export function apiBareLabel(id, providerProfiles = {}, connections = []) {
     return bare ? String(bare) : apiProviderLabel(id, providerProfiles, connections);
 }
 
+/** The preset of a key with one fixed address (a Kimi plan or Hopscotch), by its profile; null for any other key. */
+export const fixedKeyPreset = (row) => kimiRowPlan(row) || (isHopscotchRow(row) ? HOPSCOTCH : null);
+
+/** Whether a saved row can serve, as provider_connections.py judges it: a profile this build does not know never does. */
 export function namedConnectionConfigured(row) {
-    const plan = kimiRowPlan(row);
-    if (plan) return row.base_url?.trim() === plan.baseUrl && Boolean(row.api_key?.trim());
-    if (row.kind === 'openai-compatible') return isQwenCloudRow(row) ? !qwenCloudRefusal({ baseUrl: row.base_url, apiKey: row.api_key }) : Boolean(row.base_url?.trim());
+    const preset = fixedKeyPreset(row);
+    if (preset) return row.base_url?.trim() === preset.baseUrl && Boolean(row.api_key?.trim());
+    if (row.kind === 'openai-compatible') return isQwenCloudRow(row) ? !qwenCloudRefusal({ baseUrl: row.base_url, apiKey: row.api_key })
+        : !String(row.profile ?? '').trim() && Boolean(row.base_url?.trim());
     if (row.kind === 'gigachat') return Boolean(row.credentials?.trim() || (row.user?.trim() && row.password?.trim()));
     return Boolean(row.api_key?.trim());
 }
@@ -223,7 +253,7 @@ export function namedConnectionConfigured(row) {
  */
 export function apiConnections(settings = {}, providerProfiles = {}) {
     const listed = settings?._meta?.connections;
-    const rows = savedConnectionRows(settings);
+    const rows = connectionRows(settings?.OUROBOROS_CONNECTIONS);
     if (Array.isArray(listed)) {
         return listed.filter((entry) => entry && entry.id).map((entry) => {
             const id = String(entry.id);
@@ -236,7 +266,7 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
             return { id, kind, name, builtin: entry.builtin === true || !name, enabled,
                 configured: entry.configured === true, source: String(entry.source || ''),
                 ...(entry.refusal_episode && typeof entry.refusal_episode === 'object' ? { refusal_episode: entry.refusal_episode } : {}),
-                ...kimiKey(name ? stored : null, providerProfiles, String(entry.display || '') || apiProviderLabel(id, providerProfiles)) };
+                ...profiledKey(name ? stored : null, providerProfiles, String(entry.display || '') || apiProviderLabel(id, providerProfiles)) };
         });
     }
     const present = (key) => String(settings?.[key] ?? '').trim() !== '';
@@ -246,27 +276,32 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
         label: apiProviderLabel(id, providerProfiles) }, ...rows.filter((row) => row?.kind === id && row.name && row.name !== 'default')
         .map((row) => ({ id: `${id}@${row.name}`, kind: id, name: row.name, builtin: false,
             enabled: row.enabled !== false, configured: namedConnectionConfigured(row), source: '',
-            ...kimiKey(row, providerProfiles, `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}`) }))]);
+            ...profiledKey(row, providerProfiles, `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}`) }))]);
 }
 
 // A Kimi key carries its plan and the setup contract's effort rules. `label` ends with what pays; `bareLabel` leaves
 // that fact to the model list. `choiceLabel` leads with the plan so the compact Source control can clip the name last.
-function kimiKey(row, providerProfiles, label) {
+// Lead with Hopscotch in that control too, eliding the lead only for the exact default label.
+function profiledKey(row, providerProfiles, label) {
     const plan = kimiRowPlan(row), effort = plan && kimiEffortRules(providerProfiles, plan.profile);
-    return plan ? { profile: plan.profile, ...(effort ? { effort } : {}), label: `${label} · ${plan.pay}`, bareLabel: label,
-        choiceLabel: `${KIMI.title} ${plan.plan} · ${row.label || row.name}` } : { label };
+    if (plan) return { profile: plan.profile, ...(effort ? { effort } : {}), label: `${label} · ${plan.pay}`, bareLabel: label,
+        choiceLabel: `${KIMI.title} ${plan.plan} · ${row.label || row.name}` };
+    if (!isHopscotchRow(row)) return { label };
+    const own = String(row.label ?? '').trim() || row.name;
+    return { profile: HOPSCOTCH.profile, label, choiceLabel: own === HOPSCOTCH.title ? own : `${HOPSCOTCH.title} · ${own}` };
 }
 
-/** The document's own `OUROBOROS_CONNECTIONS` rows, saved as a list or its JSON text; [] for anything else. A QwenCloud
+/** The rows of `OUROBOROS_CONNECTIONS`: its list, or that list's JSON text; [] for anything else. A profiled
  *  key's kind and name are read without surrounding blanks, as provider_connections.find_row / connection_routes read
  *  them, so its id here is the server's (`_meta.connections`); every other row is as saved. */
-function savedConnectionRows(settings = {}) {
-    let rows = settings?.OUROBOROS_CONNECTIONS || [];
+export function connectionRows(value) {
+    let rows = value;
     if (typeof rows === 'string') {
-        try { rows = JSON.parse(rows); } catch { rows = []; }
+        try { rows = JSON.parse(rows.trim() || '[]'); } catch { rows = []; }
     }
-    return (Array.isArray(rows) ? rows : []).map((row) => (isQwenCloudRow(row) || kimiRowPlan(row)
-        ? { ...row, kind: String(row.kind).trim(), name: String(row.name ?? '').trim() } : row));
+    return (Array.isArray(rows) ? rows : []).filter((row) => row && typeof row === 'object' && !Array.isArray(row))
+        .map((row) => (isQwenCloudRow(row) || fixedKeyPreset(row)
+            ? { ...row, kind: String(row.kind).trim(), name: String(row.name ?? '').trim() } : row));
 }
 
 export function modelKeyCounts(settings) {
@@ -313,10 +348,10 @@ export function connectionDefaults(modelDefaults, profile, settings = {}, provid
 
 /** The setup contract's profile of a draft's access (settings_setup_contract.derive_provider_profile): OpenRouter, then
  *  a compatible endpoint, several direct kinds, the one direct kind, a local model alone, else OpenRouter's shipped
- *  defaults. Its defaults are what `connectionDefaults` places. A profiled key (QwenCloud, Kimi Code) counts only when
+ *  defaults. Its defaults are what `connectionDefaults` places. A profiled key counts only when
  *  no other key serves, as provider_models.exclusive_direct_kind counts it, so a direct provider keeps its defaults. */
 export function setupProviderProfile(settings = {}, providerProfiles = {}, hasLocalModel = false) {
-    const profiled = new Set(savedConnectionRows(settings).filter((row) => isQwenCloudRow(row) || kimiRowPlan(row))
+    const profiled = new Set(connectionRows(settings?.OUROBOROS_CONNECTIONS).filter((row) => isQwenCloudRow(row) || fixedKeyPreset(row))
         .map((row) => `openai-compatible@${row.name}`));
     const served = configuredApiProviders(settings, providerProfiles).map((entry) => entry.id);
     const counted = served.filter((id) => !profiled.has(id));
@@ -383,7 +418,7 @@ export function connectionReferencesText(references, connections = []) {
         if (typeof reference === 'string') return reference.trim();
         if (!reference || typeof reference !== 'object') return '';
         const setting = String(reference.setting || '').trim();
-        const role = String(reference.label || REFERENCE_ROLE_LABELS[setting] || setting).trim();
+        const role = tx(String(reference.label || REFERENCE_ROLE_LABELS[setting] || setting).trim());
         const entry = String(reference.entry || '').trim();
         const where = !entry ? role : setting === 'OUROBOROS_SUBAGENTS' ? `${role} · ${entry}` : `${role} ${entry}`;
         const route = String(reference.route || '').trim();
@@ -391,7 +426,7 @@ export function connectionReferencesText(references, connections = []) {
         const id = source && !source.startsWith('subscription:') ? source : String(reference.connection || '').trim();
         return [where, id ? `(${apiProviderLabel(id, {}, connections)})` : ''].filter(Boolean).join(' ');
     }).filter(Boolean);
-    return named.length ? `Still naming a key that was removed or turned off, so they cannot send: ${named.join(', ')}` : '';
+    return named.length ? fmt('Still naming a key that was removed or turned off, so they cannot send: {roles}', { roles: named.join(', ') }) : '';
 }
 
 /** An account belongs to a session or a managed API route, never to the exact local lane. */
@@ -403,36 +438,47 @@ export function routeSupportsAccount(route, fields = routeModelFields(route)) {
 /** The value of the unselectable line that says a remote roster is not known (never a pin). */
 export const REMOTE_ROSTER_UNKNOWN = '__remote_roster_unknown__';
 
+export const engineModelSources = (engine) => engine?.state === 'connected' && Array.isArray(engine.sources) ? engine.sources : null;
+const remoteAccountRows = (entry, harness) => entry?.state === 'connected' && entry.accounts_state === 'ok'
+    ? (entry.accounts || []).filter((account) => !harness || account.harness_id === harness) : null;
+
 /**
  * A remote engine's own accounts as pin options for one harness (``/api/engine-connections/<name>/catalog``):
  * automatic rotation first, then that engine's rows with their disabled / not-verified facts, the saved pin kept and
  * named when the roster lacks it, and, while the roster is unread or the engine not connected, one disabled line
- * that says so. This computer's accounts are never offered for another host's engine.
+ * that says so. This computer's accounts are never offered for another host's engine. `modelSource`: the pins of a
+ * model: only the named credential harness can offer them; an engine that names no credential kind rules none out.
  */
-export function remoteProfileOptions(remoteEngines, engine, harness, savedPin, { labelled = true } = {}) {
+export function remoteProfileOptions(remoteEngines, engine, harness, savedPin, { labelled = true, modelSource = false } = {}) {
     const entry = (remoteEngines || []).find((item) => item?.name === engine);
     const where = entry?.label || engine;
-    const prefix = labelled ? '' : 'Account: ';
-    const options = [{ value: '', label: `${prefix}automatic on ${where}` }];
-    const roster = entry?.accounts_state === 'ok' ? (entry.accounts || []) : null;
+    const say = (value, words, names = {}) => namedOption(value, `${labelled ? '' : 'Account: '}${words}`, { engine: where, ...names });
+    const options = [say('', 'automatic on {engine}')];
+    const unbound = modelSource && !harness;
+    const roster = unbound ? null : remoteAccountRows(entry, harness);
     for (const account of roster || []) {
-        if (harness && account.harness_id !== harness) continue;
+        const refused = modelSource && !kindServesModels(account.credential_kind);
+        if (refused && account.profile_id !== savedPin) continue;
         // Google's refusal of the account where that engine runs (#793) is its one fact; the pin choice stays the owner's.
-        const facts = [account.enabled === false ? 'disabled' : '', account.location_refused === true ? 'unavailable in that location'
+        const facts = refused ? [PIN_REFUSED] : [account.enabled === false ? 'disabled' : '', account.location_refused === true ? 'unavailable in that location'
             : account.verification && account.verification !== 'passed' ? 'not verified' : ''].filter(Boolean);
         const name = account.label && account.label !== account.profile_id ? `${account.label} · ${account.profile_id}` : account.profile_id;
-        options.push({ value: account.profile_id, label: `${prefix}${name}${facts.length ? ` (${facts.join(', ')})` : ''}` });
+        options.push(say(account.profile_id, `{account}${facts.length ? ` (${facts.join(', ')})` : ''}`, { account: name }));
     }
     if (savedPin && !options.some((option) => option.value === savedPin)) {
-        options.push({ value: savedPin, label: `${prefix}${savedPin} · ${roster ? `not on ${where}` : 'not checked'}` });
+        options.push(say(savedPin, `{account} · ${roster ? 'not on {engine}' : 'not checked'}`, { account: savedPin }));
     }
-    if (!roster) {
-        options.push({ value: REMOTE_ROSTER_UNKNOWN, disabled: true, label: entry?.accounts_state === 'unread'
-            ? `Accounts on ${where} could not be read (${entry.accounts_code || 'engine'})`
-            : `Accounts on ${where}: check it in Settings › Claudexor engines` });
+    if (!roster && !unbound) {
+        options.push({ ...namedOption(REMOTE_ROSTER_UNKNOWN, entry?.accounts_state === 'unread' ? 'Accounts on {engine} could not be read ({code})'
+            : 'Accounts on {engine}: check it in Settings › Claudexor engines', { engine: where, code: entry?.accounts_code || 'engine' }), disabled: true });
     }
     return options;
 }
+
+/** That engine's own accounts of one harness as the pin rules read them (`profileEntry`); none while they are unread. */
+export const remoteProfiles = (remoteEngines, engine, harness) => (!harness ? [] : remoteAccountRows((remoteEngines || [])
+    .find((item) => item?.name === engine), harness) || [])
+    .map((account) => ({ id: account.profile_id, enabled: account.enabled, name: account.label, credentialKind: account.credential_kind }));
 
 /**
  * Source ids are opaque; only the model-sources envelope names their credential owner.
@@ -901,8 +947,12 @@ export function sourceIdentityParts(route, {
     // The local lane names neither a provider nor a server, whatever the saved head.
     if (fields.local) return [{ kind: 'static', text: 'Local' }, { kind: 'static', text: 'model' }];
     // The computer's saved name is the owner's own, so `On <computer>` is one authored part.
-    if (fields.remote) return [{ kind: 'authored', text: `On ${where(fields.engine)}` }, { kind: 'authored', text: fields.source },
-        { kind: 'static', text: 'model' }];
+    if (fields.remote) {
+        const source = engineModelSources((remoteEngines || []).find((entry) => entry?.name === fields.engine))
+            ?.find((entry) => entry?.id === fields.source);
+        return [{ kind: 'authored', text: `On ${where(fields.engine)}` }, { kind: 'authored', text: source?.label || fields.source },
+            { kind: 'static', text: 'model' }];
+    }
     return fields.subscription
         // The source's name is the one visual answer (harness_presentation.sourcePresentation): the record's label
         // when one is held, else its own known name — the id's spelling alone never picks a brand.
@@ -953,8 +1003,13 @@ export function serializeRouteSpec(route, {
  *  is the engine, the Accounts page's own words for an older Claudexor (`ACCOUNTS_UNSUPPORTED_STATUS`). */
 export const FAMILY_NOT_OFFERED = 'model families need a newer Claudexor';
 
-function undiscoveredLabel(value, known) {
-    return `${value} (${known ? 'not in discovery' : 'not checked'})`;
+const undiscovered = (known) => (known ? 'not in discovery' : 'not checked');
+
+/** An option that names an account, a computer, a key or a model: the words around the name are said here, and a name
+ *  alone (`authored`) is shown as written, never asked for as a word of the page. */
+function namedOption(value, words, names) {
+    const label = fmt(words, names);
+    return { value, label, ...(Object.values(names).includes(label) ? { authored: true } : {}) };
 }
 
 /**
@@ -976,6 +1031,10 @@ function undiscoveredLabel(value, known) {
  * @param {boolean} [args.includeSubscriptions] false where a subscription model cannot be delivered
  * @param {object} [args.providerProfiles] setup-contract profiles, for a saved provider's label
  */
+/** A complete list proves omissions; older answers without a completeness fact must list something first. */
+export const leavesOut = (sources, id, complete) => Array.isArray(sources) && (complete ?? sources.length > 0)
+    && !sources.some((entry) => entry?.id === id);
+
 // A source list not read whole, as far as its read went; a read still out, or not started, is "not read yet".
 const SOURCES_UNREAD = { failed: 'Model sources could not be read', transport: 'Model sources could not be read',
     partial: 'Some model sources could not be read', stale: 'Model sources are last known' };
@@ -983,7 +1042,7 @@ const SOURCES_UNREAD = { failed: 'Model sources could not be read', transport: '
 export function routeChoiceGroups({
     harnesses = [], modelSources = [], sourceDescriptors = modelSources, providers = [], connections = [], currentChoice = '',
     catalogKnown = true, sourcesKnown = catalogKnown, accountsKnown = true, includeSessions = true,
-    includeSubscriptions = true, providerProfiles = {}, hasConfiguredAccounts = false, retryHere = false, sourcesState = '', remoteEngines = [],
+    includeSubscriptions = true, providerProfiles = {}, hasConfiguredAccounts = false, retryHere = false, sourcesState = '', sourcesComplete, remoteEngines = [],
 } = {}) {
     const sessionValues = (harnesses || [])
         .filter((harness) => harness && harness.id)
@@ -1010,7 +1069,13 @@ export function routeChoiceGroups({
     }));
     if (savedChoice.startsWith('subscription:')
         && !modelValues.some((option) => option.value === savedChoice)) {
-        modelValues.push({ value: savedChoice, label: `${sourceName(savedChoice.slice(13))} (model) · not checked` });
+        // Why the saved source is not offered, only as far as it was read: the engine's answered list leaves it out
+        // (Claude Code's switch off, an older engine), or the engine names it and no account here can serve it (setup
+        // offers what an account can). Else nobody has asked. The saved choice stays every way.
+        const id = savedChoice.slice(13);
+        const why = sourcesKnown && leavesOut(sourceDescriptors, id, sourcesComplete) ? 'not offered by this engine'
+            : sourcesKnown && accountsKnown && sourceDescriptors.some((entry) => entry?.id === id) ? 'no usable account' : 'not checked';
+        modelValues.push({ value: savedChoice, label: `${sourceName(id)} (model) · ${why}` });
     }
     // One entry per enabled connection that holds its key. A saved choice that
     // cannot send stays selectable and says why, so a save cannot silently
@@ -1018,10 +1083,11 @@ export function routeChoiceGroups({
     const apiLabel = (id, fallback) => (connections || []).find((entry) => entry?.id === id)?.choiceLabel
         || fallback || apiProviderLabel(id, providerProfiles, connections);
     const apiValues = (providers || []).filter((provider) => provider && provider.id)
-        .map((provider) => ({ value: `${API_CHOICE_PREFIX}${provider.id}`, label: apiLabel(provider.id, provider.label) }));
+        .map((provider) => ({ value: `${API_CHOICE_PREFIX}${provider.id}`, label: apiLabel(provider.id, provider.label),
+            ...(String(provider.id).includes('@') ? { authored: true } : {}) }));
     const savedApi = savedChoice.startsWith(API_CHOICE_PREFIX) ? savedChoice.slice(API_CHOICE_PREFIX.length) : '';
     if (savedApi && !apiValues.some((option) => option.value === savedChoice)) {
-        apiValues.push({ value: savedChoice, label: `${apiLabel(savedApi)} (${unavailableConnectionState(savedApi, connections)})` });
+        apiValues.push(namedOption(savedChoice, `{key} (${unavailableConnectionState(savedApi, connections)})`, { key: apiLabel(savedApi) }));
     }
     apiValues.push({ value: '', disabled: true, label: 'Add a key in Accounts for more' });
     const remoteGroup = includeSubscriptions ? remoteChoiceGroup(remoteEngines, savedChoice) : null;
@@ -1060,18 +1126,19 @@ function remoteChoiceGroup(remoteEngines, savedChoice) {
         if (!engine?.name) continue;
         const where = engine.label || engine.name;
         for (const source of engine.sources || []) {
-            options.push({ value: `remote:${engine.name}:${source.id}`, label: `On ${where} · ${source.label || source.id} (model)` });
+            options.push(namedOption(`remote:${engine.name}:${source.id}`, 'On {engine} · {source} (model)', { engine: where, source: source.label || source.id }));
         }
         if (engine.state && engine.state !== 'connected' && !options.some((option) => option.value.includes(`:${engine.name}:`))) {
-            options.push({ value: '', disabled: true, label: `On ${where} · not connected — check it in Settings › Claudexor engines` });
+            options.push({ ...namedOption('', 'On {engine} · not connected — check it in Settings › Claudexor engines', { engine: where }), disabled: true });
         }
     }
     if (savedChoice.startsWith('remote:') && !options.some((option) => option.value === savedChoice)) {
         // The computer's saved name and the source's own word, as a connected computer's choice reads (and the local
         // saved fallback above): one computer is never named two ways on one page.
         const [, engine, source] = savedChoice.split(':');
-        const where = (remoteEngines || []).find((entry) => entry?.name === engine)?.label || engine;
-        options.push({ value: savedChoice, label: `On ${where} · ${harnessPresentation(source).label} (model) · not checked` });
+        const entry = (remoteEngines || []).find((item) => item?.name === engine);
+        const why = entry?.state === 'connected' && leavesOut(entry.sources, source) ? 'not offered there' : 'not checked';
+        options.push(namedOption(savedChoice, `On {engine} · {source} (model) · ${why}`, { engine: entry?.label || engine, source: harnessPresentation(source).label }));
     }
     return options.length ? { label: 'Remote engines', options } : null;
 }
@@ -1092,16 +1159,28 @@ export function indexProfilesByHarness(payload) {
             id: row.profile_id,
             enabled: row.enabled,
             name: accountName(row),
+            credentialKind: row.credential_kind,  // a model source serves only a Claudexor sign-in (profileOptionsFor)
         });
     }
     return byHarness;
 }
 
 export function profileEntry(entry) {
-    if (typeof entry === 'string') return { id: entry, enabled: true, name: entry };
+    if (typeof entry === 'string') return { id: entry, enabled: true, name: entry, credentialKind: '' };
     const id = String(entry?.id || '');
-    return { id, enabled: entry?.enabled !== false, name: String(entry?.name || '') || id };
+    return { id, enabled: entry?.enabled !== false, name: String(entry?.name || '') || id, credentialKind: String(entry?.credentialKind || '') };
 }
+
+// The one credential kind Claudexor admits for any model source (its model-account admission): an account signed in
+// through Claudexor into its own folder. Another kind (an API key) stays a session's account, never a model's.
+export const MODEL_SOURCE_CREDENTIAL_KIND = 'config_dir_login';
+/** Whether an account of this kind can serve a model source; a kind the engine did not name rules nothing out. */
+export const kindServesModels = (kind) => !kind || kind === MODEL_SOURCE_CREDENTIAL_KIND;
+const servesModels = (profile) => kindServesModels(profile.credentialKind);
+const PIN_REFUSED = 'not signed in through Claudexor: a model cannot use it';
+/** The saved pin whose account no model source can serve, or null. */
+export const refusedModelPin = (profiles, savedPin) => (profiles || []).map(profileEntry)
+    .find((profile) => profile.id && profile.id === savedPin && !servesModels(profile)) || null;
 
 /** Native model discovery is per account; an unread account is not an empty catalog. */
 export function accountScopedModelCatalog(harness, pin = '') {
@@ -1291,44 +1370,38 @@ export function sessionModelOptions(harness, currentModel, { catalogKnown = true
     ];
     if (isModelFamilySelector(currentModel) && (offer.state !== 'offered' || !offer.complete)
         && !options.some((option) => option.value === currentModel)) {
-        options.push({ value: currentModel, custom: true, label: `${currentModel} (${offer.state === 'unsupported'
-            ? FAMILY_NOT_OFFERED : 'not checked'})` });
+        options.push({ ...namedOption(currentModel, `{model} (${offer.state === 'unsupported' ? FAMILY_NOT_OFFERED : 'not checked'})`,
+            { model: currentModel }), custom: true });
         return options;
     }
     if (currentModel) {
         const matches = sessionModelMatches(harness, currentModel, { snapshot, pin });
         const existing = options.find((option) => option.value === currentModel);
         const baseOnly = matches.length && matches.every((match) => match.basis === 'claude_1m_base');
-        if (existing && baseOnly && harnessModelsKnown(harness, catalogKnown)) existing.label = `${currentModel} (base model listed; variant checked at start)`;
-        if (!existing) options.push({
-            value: currentModel, custom: !matches.length,
-            label: harnessModelsKnown(harness, catalogKnown) && matches.length
-                ? `${currentModel}${matches.every((match) => match.basis === 'claude_1m_base') ? ' (base model listed; variant checked at start)' : ''}`
-                : undiscoveredLabel(currentModel, harnessModelsKnown(harness, catalogKnown)),
-        });
+        const known = harnessModelsKnown(harness, catalogKnown), state = !(known && matches.length) ? undiscovered(known)
+            : baseOnly ? 'base model listed; variant checked at start' : '';
+        const named = namedOption(currentModel, `{model}${state && ` (${state})`}`, { model: currentModel });
+        if (existing && baseOnly && known) existing.label = named.label;
+        if (!existing) options.push({ ...named, custom: !matches.length });
     }
     return options;
 }
 
 /** `labelled`: the select sits under a visible Account label, so options name the account alone. */
-export function profileOptionsFor(profiles, savedPin, { accountsKnown = true, labelled = false } = {}) {
-    const prefix = labelled ? '' : 'Account: ';
+export function profileOptionsFor(profiles, savedPin, { accountsKnown = true, labelled = false, modelSource = false } = {}) {
+    const say = (value, words, name) => namedOption(value, `${labelled ? '' : 'Account: '}${words}`, { account: name });
+    const entries = (profiles || []).map(profileEntry).filter((profile) => profile.id);
+    // A model source offers no new pin to an account it cannot serve; a saved one stays, saying why it cannot.
+    const refused = modelSource ? refusedModelPin(entries, savedPin) : null;
     const options = [
         { value: '', label: labelled ? 'Automatic rotation' : 'Account: automatic rotation' },
-        ...(profiles || []).map(profileEntry).filter((profile) => profile.id).map((profile) => ({
-            // The VALUE stays the id — it is what the setting stores and what
-            // pins the route. Only the label speaks the owner's name for the
-            // account, with the stored id appended when they differ.
-            value: profile.id,
-            label: `${prefix}${profile.name}${profile.name !== profile.id ? ` · ${profile.id}` : ''}`
-                + ` (pinned)${profile.enabled ? '' : ' (disabled)'}`,
-        })),
+        // The VALUE stays the id — it is what the setting stores and what pins the route. Only the label
+        // speaks the owner's name for the account, with the stored id appended when they differ.
+        ...entries.filter((profile) => !modelSource || servesModels(profile)).map((profile) => say(profile.id,
+            `{account} (pinned)${profile.enabled ? '' : ' (disabled)'}`, `${profile.name}${profile.name !== profile.id ? ` · ${profile.id}` : ''}`)),
     ];
     if (savedPin && !options.some((option) => option.value === savedPin)) {
-        options.push({
-            value: savedPin,
-            label: `${prefix}${undiscoveredLabel(savedPin, accountsKnown)}`,
-        });
+        options.push(say(savedPin, `{account} (${refused ? PIN_REFUSED : undiscovered(accountsKnown)})`, refused ? refused.name : savedPin));
     }
     return options;
 }
@@ -1338,7 +1411,7 @@ export function selectHtml(attrs, groups, selected) {
         const body = (group.options || []).map((option) => {
             const isSelected = option.value === selected ? ' selected' : '';
             const disabled = option.disabled ? ' disabled' : '';
-            return `<option value="${escapeHtml(option.value)}"${isSelected}${disabled}>${escapeHtml(option.label)}</option>`;
+            return `<option${option.authored ? ' data-i18n-authored' : ''} value="${escapeHtml(option.value)}"${isSelected}${disabled}>${escapeHtml(option.label)}</option>`;
         }).join('');
         return group.label
             ? `<optgroup label="${escapeHtml(group.label)}">${body}</optgroup>` : body;
@@ -1366,21 +1439,21 @@ export function describeExecutionEvidence(entry) {
     if ('requested_model' in entry || 'applied_model' in entry) {
         const parts = [];
         const route = String(entry.route || '');
-        if (route) parts.push(route === 'api_model' ? 'API model' : `${route} session`);
+        if (route) parts.push(route === 'api_model' ? tx('API model') : fmt('{program} session', { program: route }));
         // Last-actual evidence is APPLIED telemetry only. Older receipts may
         // retain the requested route while omitting what the harness actually
         // served; never dress that requested value up as execution truth.
         const model = String(entry.applied_model || '');
         if (model) parts.push(model);
-        else if (entry.requested_model) parts.push('model not disclosed');
+        else if (entry.requested_model) parts.push(tx('model not disclosed'));
         const account = String(entry.applied_profile || '');
-        if (account) parts.push(`account ${account}`);
+        if (account) parts.push(fmt('account {account}', { account }));
         const when = formatRelativeAge(Date.parse(entry.ts || ''), 'just now');
         const processing = processingExecutionText(entry.processing);
-        if (processing) parts.push(processing);
-        if (when) parts.push(when);
-        if (entry.outcome) parts.push(`${entry.outcome}${entry.failure_code ? ` (${entry.failure_code})` : ''}`);
-        if (entry.fallback?.model) parts.push(`fallback replied: ${entry.fallback.model}`);
+        if (processing) parts.push(tx(processing));
+        if (when) parts.push(tx(when));
+        if (entry.outcome) parts.push(`${tx(entry.outcome)}${entry.failure_code ? ` (${entry.failure_code})` : ''}`);
+        if (entry.fallback?.model) parts.push(fmt('fallback replied: {model}', { model: entry.fallback.model }));
         if ('occurred_at' in entry) parts.push(entry.occurred_at || `observed ${entry.observed_at || entry.ts}; occurrence time unknown`);
         return parts.join(' · ');
     }
@@ -1390,17 +1463,17 @@ export function describeExecutionEvidence(entry) {
     if (route.startsWith(ROUTE_KIND_AGENT_SESSION)) {
         const harness = route.slice(ROUTE_KIND_AGENT_SESSION.length).replace(/^:/, '')
             || splitSessionTarget(effective.target_id || '').harness;
-        parts.push(harness ? `${harness} session` : 'agent session');
+        parts.push(harness ? fmt('{program} session', { program: harness }) : tx('agent session'));
     } else if (route) {
-        parts.push('API model');
+        parts.push(tx('API model'));
     }
     if (effective.model) parts.push(String(effective.model));
     const account = effective.credential_profile_id || effective.profile_id;
-    if (account) parts.push(`account ${account}`);
-    if (effective.access) parts.push(`access ${effective.access}`);
+    if (account) parts.push(fmt('account {account}', { account }));
+    if (effective.access) parts.push(tx(`access ${effective.access}`));
     const when = formatRelativeAge(Date.parse(entry.ts || ''), 'just now');
     const processing = processingExecutionText(effective.processing || entry.processing);
-    if (processing) parts.push(processing);
-    if (when) parts.push(when);
+    if (processing) parts.push(tx(processing));
+    if (when) parts.push(tx(when));
     return parts.join(' · ');
 }

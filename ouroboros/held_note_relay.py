@@ -47,10 +47,11 @@ fits or refuses before its send). An unknown capacity keeps every row whole.
 
 **Cost.** A quiet round stats the knowledge journal and the claim records against the stamp its start's selection
 was read at (``held_notes.SEED_ATTR``) and, with a linked source, the place store and the chat stream's end; the shelf,
-the places and the rooms are read only when those moved, the shelf under its writers' lock. Only foci that run the
-round's tail producers hear this (roots, Main turns, wakes, Presence turns, helpers and nannies); an external session
-runs no tail, and its starts carry their linked rows as prompt data (``held_note_sources.session_rows``). What cannot
-be read now stays owed: the next tail reads again, and the work hears it once per kind of failure (``_once``).
+the places and the rooms are read only when those moved, the shelf under its writers' lock and again after a reading
+that left part of it unread. Only foci that run the round's tail producers hear this (roots, Main turns, wakes,
+Presence turns, helpers and nannies); an external session runs no tail, and its starts carry their linked rows as
+prompt data (``held_note_sources.session_rows``). What cannot be read now stays owed: the next tail reads again, and
+the work hears it once per kind of failure (``_once``).
 """
 
 from __future__ import annotations
@@ -225,7 +226,7 @@ def _names(ctx: Any, root: Any, read: Dict[str, Any]) -> Tuple[str, ...]:
 
 def _take_seed(ctx: Any, state: Dict[str, Any], read: Dict[str, Any]) -> None:
     """The start's own shelf reading (``held_notes.SEED_ATTR``), taken once: its stamp dates my capture, and its
-    selection stands for the shelf while the stamp does."""
+    selection stands for the shelf while the stamp does, unless it left something unread (its names are empty then)."""
     from ouroboros import knowledge
     from ouroboros.held_notes import SEED_ATTR
 
@@ -247,14 +248,16 @@ def _selection(ctx: Any, root: Any, names: Tuple[str, ...], read: Dict[str, Any]
     knowledge journal and the claim records) is unchanged after it stood for every row before it, so a row said after a
     link's removal is never read under that link. When the stamp moved or my names changed, the links and the end are
     read again under the shelf's writers' lock. What cannot be read then (a note, a claim record, a link) raises: what
-    my view shows stands, nothing is withdrawn or kept, and the next tail reads again."""
+    my view shows stands, nothing is withdrawn or kept, and the next tail reads again. A folder or a note the listing
+    itself had to pass over only hides heads: the others stand, ``read["gaps"]`` and ``read["listed"]`` (each topic's
+    read error) say which are unknown (``_head_statements``), and the next tail reads again though no stamp moved."""
     from ouroboros import held_notes, knowledge, knowledge_versions
     from ouroboros.held_note_sources import chat_upper
 
     def linked(recorded: Any) -> bool:
         return any(entries for _topic, entries in recorded or ())
 
-    shelf = knowledge.resolve_knowledge_address(root, knowledge.OVERVIEW_TOPIC, "global")
+    shelf, gaps = knowledge.resolve_knowledge_address(root, knowledge.OVERVIEW_TOPIC, "global"), []
     upper = chat_upper(root) if linked(read.get("recorded")) else 0
     try:
         stamp = knowledge_versions.publication_view_stamp(shelf)
@@ -268,15 +271,14 @@ def _selection(ctx: Any, root: Any, names: Tuple[str, ...], read: Dict[str, Any]
             stamp = knowledge_versions.publication_view_stamp(shelf)
         except OSError:
             stamp = None
-        inventory = knowledge.inventory_knowledge(shelf, navigation=True)
+        inventory = knowledge.inventory_knowledge(shelf, navigation=True, gaps=gaps)
         pairs = held_notes.held_selection(root, names, inventory, {}, ctx, strict=True)
         recorded = held_notes.recorded_links(pairs, strict=True)
         upper = chat_upper(root) if linked(recorded) else 0
-    held = {entry.topic for entry, _note in read.get("selection") or ()} - {entry.topic for entry, _note in pairs}
-    if unreadable := sorted(row["topic"] for row in inventory if row.get("topic") in held and row.get("read_error")):
-        raise OSError(f"held note(s) not readable now: {', '.join(unreadable)}")
     selection = [(entry, note) for entry, note in pairs if entry.topic != knowledge.OVERVIEW_TOPIC]
-    read.update(stamp=stamp, selected_for=names, selection=selection, recorded=recorded, upper=upper)
+    read.update(stamp=stamp, selected_for=() if held_notes.unread_shelf(inventory, gaps) else names,
+                selection=selection, recorded=recorded, upper=upper, gaps=gaps,
+                listed={row["topic"]: row.get("read_error") for row in inventory})
     return selection
 
 
@@ -524,10 +526,10 @@ def _head_statements(ctx: Any, root: Any, core: Any, selection: list, messages: 
                                         "that change was stated against"))
         elif chain["shown"] != entry.revision and (change := _changed(ctx, root, entry, note, chain, read, state)):
             stated.append(change)
-    for topic in sorted(set(chains) - set(current)):
-        if chains[topic]["shown"] not in (None, "none"):
-            stated.append(_gone(ctx, root, topic, chains[topic]["shown"]))
-    return stated
+    gone = [topic for topic in sorted(set(chains) - set(current)) if chains[topic]["shown"] not in (None, "none")]
+    if unseen := [topic for topic in gone if read.get("listed", {}).get(topic, read.get("gaps"))]:
+        raise OSError(f"held note(s) not readable now: {', '.join(unseen)}")  # unknown, never no longer held
+    return stated + [_gone(ctx, root, topic, chains[topic]["shown"]) for topic in gone]
 
 
 # --- sources ---------------------------------------------------------------------------------------------------------

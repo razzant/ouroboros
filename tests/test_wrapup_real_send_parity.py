@@ -20,7 +20,9 @@ from ouroboros import task_pacing, usage_accounting
 from ouroboros.contracts.task_contract import normalize_budget_profile
 from ouroboros.llm import LLMClient
 from ouroboros.llm_claudexor import cache_key_for_model
-from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK, STABLE_PREFIX_BLOCKS_KEY
+from ouroboros.llm_messages import (
+    HOST_CONTEXT_NOTICE_BEFORE_TASK, PREFIX_CLOSING_TURN, STABLE_PREFIX_BLOCKS_KEY, local_notice,
+)
 from ouroboros.loop import _check_budget_limits
 from ouroboros.loop_llm_call import call_llm_with_retry
 from ouroboros.task_pacing import main_loop_wire_options
@@ -180,14 +182,16 @@ def test_the_sealed_boundary_is_one_marker_in_the_priced_copy_and_the_send_alike
 def test_declared_system_prefix_split_is_projected_once_inside_the_candidate_builder(subtests, monkeypatch, tmp_path):
     """The prospective wrap-up candidate and the real send agree on the SPLIT copy, and
     the split happens INSIDE ``_build_remote_kwargs`` (llm_openai_compatible.py, the
-    ``openai_family_route`` block before the direct/OpenRouter branch split): the spy sees
+    ``openai_family_route`` block before the direct/OpenRouter branch split; Gemini's closed copy
+    through the same seam): the spy sees
     the canonical declared system ENTER the builder and the split copy LEAVE it,
     on the priced build and on the sent build alike. A split that ran earlier (in the
     canonical transcript or ``chat()``) would show an already-split system entering; one
     that ran later (``_finalized_physical_candidate``) would show a whole system leaving;
     removing the block keeps the identity parity but fails every wire-shape assertion."""
     case_paths = case_folders(tmp_path)
-    for model, env in _OPENAI_FAMILY_ROUTES:
+    gemini = ("google/gemini-4-hydrogen", {"OPENROUTER_API_KEY": "unused"})
+    for model, env in (*_OPENAI_FAMILY_ROUTES, gemini):
         tmp_path = next(case_paths)
         with subtests.test(model=model, env=env), monkeypatch.context() as monkeypatch:
             for key, value in env.items():
@@ -233,6 +237,13 @@ def test_declared_system_prefix_split_is_projected_once_inside_the_candidate_bui
                 assert entering == canonical, "the canonical declaration enters the builder unsplit"
                 stable = entering[0]["content"][:-1]
                 assert entering[0][STABLE_PREFIX_BLOCKS_KEY] == len(stable)
+                if model == gemini[0]:
+                    assert wire == [{"role": "system", "content": stable}, *PREFIX_CLOSING_TURN,
+                                    {"role": "user", "content": local_notice("evidence")}, {"role": "user", "content": "wrap up"}]
+                    assert layout["closed_stable_prefix"] and layout["notice"]["message"] == 3
+                    sealed = captured["request"].sealed_layout  # what the seal keeps for whoever reads this send
+                    assert (sealed["local_notice"], sealed["joined_turns"]) == (layout["notice"], [1, 2])
+                    continue
                 assert [message["role"] for message in wire] == ["system"] * len(stable) + ["user", "user"]
                 assert [message["content"][0]["text"] for message in wire[:len(stable)]] == [block["text"] for block in stable]
                 assert all(("cache_control" in message["content"][0]) == model.startswith("openai/") for message in wire[:len(stable)])
@@ -808,10 +819,9 @@ def test_pricing_view_does_not_survive_exact_budget_resume(tmp_path, monkeypatch
     assert len(sends) == 1
     assert sends[0]['plan'] == (small if decision == 'legacy' else wide)
     [sent] = sends
-    # The smaller restored window governs; here it holds neither Low nor Nano, and the restore prices each mode's own
-    # permitted tool declarations, so Nano's smaller selected catalog is the last physical rescue (continuation_tools).
-    assert sent['mode'] == ('nano' if decision == 'smaller_resume' else
-                            'low' if decision in {'legacy', 'held_low', 'owner_low'} else 'max')
+    # The smaller restored window governs: it takes the work out of Max. It holds a Low start of this work, only not the
+    # 84,000-token tool result beside it, so the view is Low, never Nano, and that row is what the round's passes make yield.
+    assert sent['mode'] == ('low' if decision in {'legacy', 'held_low', 'owner_low', 'smaller_resume'} else 'max')
     assert (sent['effort'], sent['role'], sent['local'], sent['core']) == (
         'none' if decision == 'legacy' else 'high', 'main', False, old.core_sha256)
     assert sent['tool_evidence_preserved']

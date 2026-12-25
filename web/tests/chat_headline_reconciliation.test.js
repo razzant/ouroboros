@@ -80,7 +80,7 @@ for (const order of ['tool-first', 'history-first', 'finished-first', 'failed-fi
     for (const reverse of [false, true]) test(`${order}: newest authored headline survives ${reverse ? 'reverse' : 'forward'} history`, async t => {
         const f = fixture(t);
         const rows = reverse ? [newer, older] : [older, newer];
-        const terminal = { 'finished-first': ['completed', 'done'], 'failed-first': ['failed', 'error'],
+        const terminal = { 'finished-first': ['completed', 'done'], 'failed-first': ['failed', 'cancelled'],
             'stopped-first': ['cancelled', 'cancelled'] }[order];
         if (order !== 'history-first') f.tool();
         if (terminal) f.terminal(terminal[0]);
@@ -225,14 +225,14 @@ test('a server incident on a collapsed Project card needs no task title or narra
     const f = fixture(t);
     const incident = "The model provider reported a server timeout. The request's outcome and cost are unconfirmed.";
     const summary = { ...warned, status: 'failed', task_terminal_status: 'failed', task_attempt: 1,
-        outcome_phase: 'error', reason_code: 'provider_unavailable',
+        outcome_phase: 'cancelled', reason_code: 'provider_unavailable',
         outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'provider_unavailable' } },
-        completion_notice: { phase: 'error', provider_incident: incident },
+        completion_notice: { phase: 'cancelled', provider_incident: incident },
         history_id: 'chat:40', history_position: { source: 'chat', offset: 40 } };
     await f.read([summary]);
     const card = f.card();
     assert.equal(card.dataset.expanded, '0');
-    assert.equal(card.querySelector('[data-live-phase]').textContent, 'Failed');
+    assert.equal(card.querySelector('[data-live-phase]').textContent, 'Stopped');
     assert.equal(f.title(), '');
     assert.equal(f.activity(), incident);
     const notes = card.querySelector('[data-live-count]').textContent;

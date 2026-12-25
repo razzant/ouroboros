@@ -412,7 +412,7 @@ def test_startup_history_download_survives_real_chat_reload(subscription_ui, tmp
         expect(page.locator("html")).to_have_attribute("data-theme", theme)
         assert page.viewport_size == {"width": 1000, "height": 681}
         assert float(page.locator("html").evaluate("el => getComputedStyle(el).zoom")) == pytest.approx(1.1)
-        expect(card.locator(":scope > [data-live-summary-button] [data-live-phase]")).to_have_text("Failed")
+        expect(card.locator(":scope > [data-live-summary-button] [data-live-phase]")).to_have_text("Done with warnings")
         files = _open_files(page, task_id)
         expect(card.get_by_text("Some result files are missing or could not be preserved.", exact=False).first).to_be_visible()
         prefix = f"earlier-files-{engine}-{theme}-{case}-{phase}"

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from ouroboros.nano_budget_reference import MIXED, prompt_sha
-from ouroboros.transport_custody import is_loopback_base_url
+from ouroboros.loopback_http import is_loopback_base_url
 
 
 class CounterUnavailable(ValueError):

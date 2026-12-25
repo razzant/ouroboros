@@ -28,7 +28,7 @@ from ouroboros.finalization_timing import (  # noqa: F401 — compatibility expo
     emit_finalization_timing, mark_last_answer, stamp_finalization_enqueue,
     task_timing, task_timing_scope, timed_phase, without_finalization_timing,
 )
-from ouroboros.redaction import RedactionResult, redact_call_record, redact_projection
+from ouroboros.redaction import RedactionResult, mask_for_log, projected_text, redact_call_record, redact_projection
 from ouroboros.utils import (
     atomic_write_json,
     extract_trailing_json_object,
@@ -1015,15 +1015,9 @@ def promote_child_task_refs(
             from ouroboros.headless import _copy_child_artifacts_to_parent
             from ouroboros.workspace_capture_result import rebuild_artifact_bundle
 
-            def source(path: Any) -> str:  # a row's file as its copy-back names it pending: resolved in the child
-                path = pathlib.Path(str(path))  # (a configured data root's spelling may differ from the resolved one)
-                return str((path if path.is_absolute() else child_root / path).resolve(strict=False))
-
-            pending = {source(row["path"]) for row in
-                       (child_result.get("child_ref_promotion") or {}).get("pending_refs", [])
-                       if isinstance(row, dict) and row.get("kind") == "task_artifact" and row.get("path")}
+            # A retry takes the rows whose copy failed, a lost file's too: it may stand there again.
             selected = [row for row in artifacts if isinstance(row, dict) and (
-                not retry_only or initially_deferred or bool(row.get("path")) and source(row["path"]) in pending)]
+                not retry_only or initially_deferred or row.get("copy_status") == "failed")]
             if selected:
                 copied = _copy_child_artifacts_to_parent(parent_root, task_id, child_root, selected, promotion=state)
                 iterator = iter(copied)
@@ -1177,10 +1171,13 @@ def _publish_new_call_manifest(path, payload, *, trailing_newline):
     from ouroboros.platform_file_rename import UNAVAILABLE_ERRNOS, publish_exclusive, rename_exclusive
     from ouroboros.task_custody import fence_publication
     from ouroboros.temp_sweep import atomic_temp_path
+    from ouroboros.utils import assert_test_data_path, machine_json
 
+    assert_test_data_path(path)
     staged = atomic_temp_path(path)
     try:
-        atomic_write_json(staged, payload, trailing_newline=trailing_newline)
+        # Written once: a name nobody else has needs no replacement of its own, only the publication below.
+        staged.write_bytes((machine_json(payload) + ("\n" if trailing_newline else "")).encode("utf-8"))
         _chmod_private(staged)
         fence_publication()
         try:
@@ -1329,7 +1326,7 @@ def persist_physical_candidate(
 
 
 def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
-    """Best-effort salvage of the last persisted assistant text for a task.
+    """Best-effort salvage of the last persisted assistant text for a task, or the answer its ``finish_task`` call gave.
 
     Used by the supervisor kill path: when a worker is hard-killed at the
     deadline, every LLM round was already persisted as an ``llm_*_response``
@@ -1370,6 +1367,9 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
             except (OSError, ValueError):
                 continue
             message = payload.get("message") if isinstance(payload, dict) else None
+            from ouroboros.loop_completion_schema import answer_in_finish_call
+            if (answer := answer_in_finish_call(message)) != "":
+                return answer or ""  # it chose to say nothing, and no older text speaks for it
             content = message.get("content") if isinstance(message, dict) else None
             text = str(content or "").strip()
             if not text or _is_delivery_control_payload(text):
@@ -1575,19 +1575,18 @@ def salvaged_output_note(
 
 
 class SecretRedactingLogFilter(logging.Filter):
-    """Mask secret-shaped values in every line of a stdlib logging handler.
-    Root loggers propagate third-party INFO lines verbatim — httpx printed the
-    full Telegram bot token inside its request-URL line every poll cycle.
-    Reuses the projection redaction SSOT (``redaction``: token patterns incl. bot tokens, URL
-    credentials, provider keys); any redaction failure keeps the original
-    record rather than dropping the log line (v6.70.0)."""
+    """Mask the keys saved in Settings and secret-shaped values in all a log record says: message, exception and stack.
+    Logging itself would add the last two after this filter, so the exception is turned into its cached text here, where
+    every formatter finds it; ``exc_info`` stays live for an error tracker. A rule that fails costs no log line."""
     def filter(self, record: logging.LogRecord) -> bool:
         try:
-            message = record.getMessage()
-            redacted = str(redact_projection(message).value)
-            if redacted != message:
-                record.msg = redacted
-                record.args = ()
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            for name, text in (("msg", record.getMessage()), ("exc_text", record.exc_text), ("stack_info", record.stack_info)):
+                if text and (redacted := mask_for_log(text, projected_text)) != text:
+                    setattr(record, name, redacted)
+                    if name == "msg":
+                        record.args = ()
         except Exception:
             pass
         return True

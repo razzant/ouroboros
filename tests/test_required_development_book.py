@@ -131,7 +131,7 @@ def test_a_subject_marker_an_explicit_no_or_absence_keeps_the_body_map_alone(tmp
     plan = _capture_plan(env, core, task, mode)
     assert not core.development_required and core.development_md == "" and not _book_blocks(plan, mode)
     assert "Full engineering discipline." not in _text(plan, mode)
-    assert core.body_map in _text(plan, mode) and "- Change: `docs/development/change.md`" in _text(plan, mode)
+    assert core.body_map in _text(plan, mode) and "`docs/development/<name>.md`:\nchange" in _text(plan, mode)
 
 
 def test_an_explicit_no_survives_restore_on_its_contract_in_max(tmp_path):
@@ -281,7 +281,7 @@ def test_every_mode_adds_the_whole_composed_book_as_a_block_beside_the_shared_pr
     without = _blocks(_capture_plan(env2, ordinary, task2, mode), mode)
     with_book = _blocks(plan, mode)
     # One shared cache prefix: the first block is byte-identical and keeps the Map; the book is the next stable one.
-    assert with_book[0] == without[0] and "- Change: `docs/development/change.md`" in with_book[0]["text"]
+    assert with_book[0] == without[0] and "`docs/development/<name>.md`:\nchange" in with_book[0]["text"]
     assert with_book[1]["text"].startswith("## DEVELOPMENT.md\n") and "cache_control" in with_book[1]
     assert _text(plan, mode).count("Full engineering discipline.") == 1
     assert plan.core_sha256 != _capture_plan(env2, ordinary, task2, mode).core_sha256
@@ -1683,7 +1683,7 @@ def test_cold_return_without_held_heads_retains_the_updated_map_behind_a_fresh_r
     original = next(row for row in accepted.low_projection.memory_facts["host_sections_addressed"]
                     if row["section_id"] == "body_map")
     old_bytes = read_actor_source_bytes(core.section_root, core.section_task_id, original["source_ref"]).decode()
-    assert old_bytes == core.body_map and WHOLE in old_bytes and "- Change: `docs/development/change.md`" in old_bytes
+    assert old_bytes == core.body_map and WHOLE in old_bytes and "`docs/development/<name>.md`:\nchange" in old_bytes
 
     ctx = SimpleNamespace(
         task_id="t", task_attempt=1, drive_root=tmp_path, budget_drive_root=tmp_path, repo_dir=tmp_path,
@@ -1722,11 +1722,11 @@ def test_cold_return_without_held_heads_retains_the_updated_map_behind_a_fresh_r
     assert original["reader"] not in view and "Mechanism 164: its facts." not in view
     current_bytes = read_actor_source_bytes(core.section_root, core.section_task_id, current["source_ref"]).decode()
     assert current_bytes == updated_core.body_map
-    assert "- Rework: `docs/development/change.md`" in current_bytes and "Mechanism 164: its facts." in current_bytes
+    assert "`docs/development/<name>.md`:\nchange: Rework" in current_bytes and "Mechanism 164: its facts." in current_bytes
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     registry._ctx.task_id = "t"
     read_out = registry.execute("read_file", {"root": "artifact_store", "path": current["source_ref"]["path"]})
-    assert "- Rework: `docs/development/change.md`" in read_out and "Mechanism 164: its facts." in read_out
+    assert "\tchange: Rework" in read_out and "Mechanism 164: its facts." in read_out  # behind the reader's line number
     assert read_actor_source_bytes(core.section_root, core.section_task_id, original["source_ref"]).decode() == old_bytes
 
 
@@ -2095,7 +2095,7 @@ def test_the_overflow_terminal_names_the_book_and_what_fits_without_it():
     from ouroboros.loop_transport import provider_terminal_fallback_text
     from ouroboros.physical_attempt_context import PhysicalAttemptContext
 
-    flags = dict(round_idx=1, is_context_overflow=True, is_transport_wait=False, waited_sec=0, interactive=False,
+    flags = dict(round_idx=1, is_context_overflow=True, is_transport_wait=False, waited_sec=0,
                  is_deadline_exhausted=False)
     physical = PhysicalAttemptContext(profile="owner_low", rendered_mode="low", measurement_basis="fresh_route_usage",
                                       route_fp="r", round_id="e:round:1", target_total_tokens=None,
@@ -2267,6 +2267,8 @@ def test_a_nonfit_start_ends_its_task_named_and_the_same_worker_runs_the_next(tm
     # Details only what those two do not say; the result keeps the whole record (#3206).
     assert text == notice["template"].format(**notice["values"]) and notice["values"]["limit"] == "150,000"
     assert "with the development handbook it requires" in text and notice["step"] == "required_book"
+    least = int(notice["values"]["need"].replace(",", ""))
+    assert f"(about {notice['values']['book']} tokens), needs at least {least:,} tokens" in text
     assert "window=" not in text, "a person reads the limit in words, never the refusal's key=value record"
     details = notice["details"]
     assert "directly requires the whole development handbook" in details and "without it the start fits" in details
@@ -2278,11 +2280,47 @@ def test_a_nonfit_start_ends_its_task_named_and_the_same_worker_runs_the_next(tm
     total = int(re.match(r"input ([\d,]+)", measured).group(1).replace(",", ""))
     assert "handbook" in parts and sum(int(value.replace(",", "")) for value in parts.values()) == total, measured
     assert "larger window" in record and "Context mode" in record and "without this requirement" in record
+    assert "reads the chapters it needs at the addresses in its body map" in record
     assert "Error during processing" not in record and "task_exception" not in json.dumps(stored.get("outcome_axes"))
     # Nothing is invented for this attempt: its own loop evidence is absent, never a zero or a no-effect claim.
     loop_usage = stored["loop_outcome"]["usage"]
     assert loop_usage["prompt_tokens"] is None and loop_usage["total_rounds"] is None
     assert load_task_result(drive, "fits")["status"] == "completed"
+    # With hardly any memory here that least is enough: the same requirement on such a route runs.
+    monkeypatch.setattr(context, "_context_fit_route", _route(math.ceil(least * 1.01)))
+    _worker_run(tmp_path, monkeypatch, repo, [_queued("wider", task_contract={KEY: True}, context_requires_self_body_docs=False)])
+    assert least > 150_000 and ran == ["fits", "wider"]
+
+
+@pytest.mark.parametrize("owner", ["max", "low", "nano"])
+@pytest.mark.parametrize("much", [False, True])
+def test_a_refused_start_names_the_least_window_it_needs(tmp_path, fixed_density, monkeypatch, owner, much):
+    """The refusal says at once what the book takes and the least window this start needs with it: no window from this
+    one up to that number opens it. It is never called enough. A wider window shows more of my memory beside the same
+    book, so with much memory the named window refuses again and names more (#4352)."""
+    from ouroboros.agent_dispatch import _context_capacity_terminal
+
+    if much:
+        pages = syn.placed_pages(90, 16_000)
+        monkeypatch.setattr(syn, "pages", lambda *_a, **_kw: pages)
+    core = _core(tmp_path, required=True, book_tokens=120_000)
+
+    def least(window):
+        """The number a refusal names on this window; 0 when the start opens."""
+        try:
+            _plan(tmp_path, core, owner, window)
+            return 0
+        except fit.MinimumViewUnfit as unfit:
+            notice = _context_capacity_terminal(unfit)[1]["host_notice_row"]["notice"]
+            said = {key: int(value.replace(",", "")) for key, value in notice["values"].items()}
+            assert said["book"] == unfit.required_book_tokens and said["limit"] == window < said["need"]
+            assert "needs at least {need} tokens" in notice["template"] and "can need more" in notice["details"]
+            return said["need"]
+
+    named = least(200_000)
+    assert named and all(least(200_000 + part * (named - 200_000) // 4) for part in (1, 2, 3)), named
+    again = least(math.ceil(named * 1.02))
+    assert again > named if much and owner != "nano" else not again, (named, again)
 
 
 def _real_agent(repo, drive):

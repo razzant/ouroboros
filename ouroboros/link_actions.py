@@ -1,9 +1,10 @@
 """The actions of a links row (``send_links``): a button per HTTP(S) address, or per place inside Ouroboros.
 
 One validator serves the tool and the message bus: a batch is cleaned whole or refused whole. A place opens the
-owner's own interface where the owner acts; today one kind exists: ``skill-sign-in/<skill>/<service>``, a skill's
-card where its sign-in to that service is chosen and made (DESIGN "Sign-ins on a skill's card"). A place carries no
-address, account or secret, and pressing it changes nothing by itself.
+owner's own interface where the owner acts: ``skill-sign-in/<skill>/<service>``, a skill's card where its sign-in to
+that service is chosen and made (DESIGN "Sign-ins on a skill's card"), or ``mcp-server/<server id>``, an MCP server's
+card in Extensions → MCP servers, with its settings and, for a server that signs in there, its Sign in. A place
+carries no address, account or secret, and pressing it changes nothing by itself.
 """
 from __future__ import annotations
 
@@ -105,11 +106,21 @@ def sign_in_place(place: Any) -> Optional[Tuple[str, str]]:
     return (parts[1], parts[2]) if service_id.fullmatch(parts[2]) else None
 
 
+def mcp_server_place(place: Any) -> Optional[str]:
+    """The server id of an MCP server's place, else None: exactly the canonical id (a fixed point of
+    ``canonical_server_id``) its tools' ``mcp_<server>__<tool>`` names and the host's lines about it carry."""
+    from ouroboros.mcp_client import canonical_server_id
+
+    kind, _, server = str(place or "").partition("/")
+    return server if kind == "mcp-server" and server and canonical_server_id(server) == server else None
+
+
 def _place_action(item: Dict[str, Any]) -> Dict[str, str]:
     label = str(item.get("label") or "")
-    if item.get("url") or sign_in_place(item.get("place")) is None:
+    if item.get("url") or (sign_in_place(item.get("place")) is None and mcp_server_place(item.get("place")) is None):
         raise LinkActionsValidationError(
-            "SEND_LINKS_ARG_ERROR", "a place is skill-sign-in/<skill>/<service>, given instead of a url."
+            "SEND_LINKS_ARG_ERROR",
+            "a place is skill-sign-in/<skill>/<service> or mcp-server/<server id>, given instead of a url."
         )
     if not label.strip() or any(ord(char) < 0x20 or ord(char) == 0x7F or (char.isspace() and char != " ")
                                 for char in label):
