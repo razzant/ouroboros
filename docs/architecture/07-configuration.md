@@ -28,7 +28,7 @@ A Main of another provider does not stop the proposals: with only a DeepSeek key
 
 ### Review pool
 
-The catalog of helpers (`OUROBOROS_SUBAGENTS`) also names my reviewers: every row that is on and has the mark Reviewer in Settings → Agents (`review_eligible`). The switch that forbids helpers does not switch reviewers off. A task reviews with the rows of the catalog it took at its start (`reviewer_slot_config.review_pool_slots`). If that catalog can be read and has no such row, Main reviews alone. Main stands in only for an empty pool: reviewers whose key is gone or whose account is spent stay in it, so such a review may end without enough answers. §6.4 covers how a review runs.
+The catalog of helpers (`OUROBOROS_SUBAGENTS`) also names my reviewers: every row that is on and has the mark Reviewer in Settings → Agents (`review_eligible`). The switch that forbids helpers does not switch reviewers off. A task reviews with the rows of the catalog it took at its start (`reviewer_slot_config.review_pool_slots`). If that catalog can be read and has no such row, Main reviews alone. Main stands in only for an empty pool: reviewers whose key is gone or whose account is spent stay in it, so such a review may end without enough answers. §6.10 covers how a review runs.
 
 **Effort.** `reviewer_slot_config.row_effort` uses the level in the name of the model, else the level my human fixed on the row, else the level that I order for this review, else the top of the range of effort. Only the level that I order is held within that range. This range is the one my human has set for the room when the review starts, not the one the task began with. In Cyber Pro an ordered level comes before the fixed one and may fall outside the range (§6.7 "Reasoning effort, and what a room's choice reaches").
 
@@ -228,7 +228,7 @@ One row for each key, with the default that ships in `ouroboros/settings_default
 | OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT | "" | How many helpers of one root task may work at once. Blank sets no number. Others wait, but a running helper that has no running helper of its own may still start one, so that a wide first level does not starve a deep one. No root has more than 500 waiting and running (`ouroboros/runtime_limits.py`). |
 | OUROBOROS_MAX_SUBAGENT_DEPTH | 3 | How many levels of helpers may stand below a root task, from 0 to 10; 0 allows none |
 | OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS | "" | Whether helpers may change files. Blank or `auto` follows Access (§6.3). |
-| OUROBOROS_SUBAGENT_HARNESS | "" | The one agent program of older versions. It is converted into a row of the catalog, and a review without a target may still use it (§6.4). |
+| OUROBOROS_SUBAGENT_HARNESS | "" | The one agent program of older versions. It is converted into a row of the catalog, and a review without a target may still use it (§6.10). |
 | OUROBOROS_SUBAGENT_PROFILE | "" | The account that belongs to it |
 | OUROBOROS_HELPER_INPUT_RESERVE_BYTES | unset | Only from the environment: how many bytes must stay free on the disk when files are copied for a delegated run or a helper on this computer. Unset or 0 switches the check off; a value that is no whole number refuses every start that has to copy (DELEGATED_ADMISSION §3b) |
 | OUROBOROS_MAX_ROUNDS | unlimited | Most rounds of one task. It is read when the task starts. |
