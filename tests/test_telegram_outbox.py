@@ -807,7 +807,8 @@ def test_a_wait_ended_edit_replays_its_presentation_before_the_new_host_answer(t
     also gets 429 and reloads: both earlier parts keep their exact identities, unknown never repeats, and the last
     card shows the authoritative answer with no buttons. No lifecycle event is published to rescue the retry."""
     from ouroboros import owner_quiz
-    from tests.test_telegram_outbox_copies import _bridge, _Producer
+    from tests._telegram_bridge import _bridge
+    from tests.test_telegram_outbox_copies import _Producer
 
     data = tmp_path / "data"
 

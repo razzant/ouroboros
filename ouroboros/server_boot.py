@@ -25,6 +25,7 @@ from typing import Any, Callable, Optional
 import uvicorn
 
 from ouroboros import store_switch
+from ouroboros.config import RESTART_NOTICE_SAVE_POLL_SEC, RESTART_NOTICE_SAVE_WAIT_SEC
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.host_notice import SAVED_QUEUE_WORDS as _SAVED_QUEUE_WORDS
 from ouroboros.server_entrypoint import bound_service_socket, finish_admitted_start
@@ -733,19 +734,55 @@ def _finish_assisted_or_smoke(server, finalize, ready, body_stop, stopping):
         assisted_boot.reset(token)
 
 
-def publish_boot_stash_notice(result: dict, *, stopping=lambda: False) -> None:
-    """A conflicted restore keeps the stash; tell the owner its exact recovery command."""
+def publish_boot_stash_notice(result: dict, *, stopping=lambda: False) -> bool:
+    """A conflicted restore keeps the stash; tell the owner its exact recovery command. Return whether a rollback's
+    restart follows (its marker is still there): this one reading decides the exit too. Before that restart a connector
+    saves the rollback notice for the next process, waiting on no network. When it carries a command, a subscriber
+    without that ability gets only the phrase, even without a restart. Other notices go out whole, a finished
+    update's command included. The app's own row is a separate write, which can fail. A reading that fails sends
+    the notice at once and is raised after it, as before."""
+    from supervisor.update_merge import active_update_tx
+
+    try:
+        restarts, unreadable = result.get("rolled_back") is True and bool(active_update_tx()), None
+    except Exception as exc:
+        restarts, unreadable = False, exc
     if result.get("stash_note") and not stopping():
         try:
+            from ouroboros.event_bus import saving_for_restart
+            from ouroboros.host_notice import phrase_only
             from supervisor.message_bus import send_with_budget
             from supervisor.state import load_state
             from supervisor.update_merge import boot_outcome_notice
 
             owner_chat = int((load_state() or {}).get("owner_chat_id") or 0)
             if owner_chat and not stopping():
-                send_with_budget(owner_chat, **boot_outcome_notice(result), role="system", system_type="managed_update_notice")
+                notice = boot_outcome_notice(result)
+                said = notice["progress_meta"]["notice"]
+                rollback = said.get("code") == "managed_update_rolled_back"
+                with saving_for_restart(keep=restarts and rollback,
+                                        legacy_view=phrase_only if rollback and said.get("instruction") else None) as saves:
+                    send_with_budget(owner_chat, **notice, role="system", system_type="managed_update_notice")
+                _wait_restart_saves(saves, stopping)
         except Exception:
             log.debug("stash note owner notification failed", exc_info=True)
+    if unreadable is not None:
+        raise unreadable
+    return restarts
+
+
+def _wait_restart_saves(saves: list, stopping: Callable[[], bool], timeout: float = RESTART_NOTICE_SAVE_WAIT_SEC) -> None:
+    """Wait briefly for connector-local saves, yielding to Stop or Panic; app history is written separately."""
+    deadline = time.monotonic() + timeout
+    while saves and not stopping() and time.monotonic() < deadline:
+        if not wait(saves, timeout=RESTART_NOTICE_SAVE_POLL_SEC).not_done:
+            break
+    for save in saves:
+        saved = save.result() if save.done() and not save.cancelled() and save.exception() is None else False
+        if saved:
+            log.info("The rollback's recovery notice is saved for the next start to send.")
+        elif saved is not None:
+            log.warning("The rollback's recovery notice was not confirmed as saved for the next start.")
 
 
 def publish_boot_update_status(update_status: dict, broadcast_ws_sync: Callable[[dict], Any], *, stopping) -> None:
