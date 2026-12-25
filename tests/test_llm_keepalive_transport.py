@@ -447,14 +447,12 @@ def test_a_socks_proxy_of_windows_carries_every_client(monkeypatch, server, http
     windows_settings(monkeypatch, server)
     assert net_transport.configured_proxies() == {
         scheme: "{}://127.0.0.1:{}".format(*way) for scheme, way in (("http", http), ("https", https))}
-    lists = httpx.AsyncClient(mounts=net_transport.LOOPBACK_MOUNTS)
+    lists = httpx.AsyncClient()
     main, (_sdk, one_call) = LLMClient._new_remote_client(_target()), net_transport.make_no_proxy_client(_target(), 5)
     for client in (main._client, one_call, httpx.Client(), lists):
         for url, way in (("https://openrouter.ai/api/v1", https), ("http://model.example/v1", http)):
             proxy = client._transport_for_url(httpx.URL(url))._pool._proxy_url
             assert (proxy.scheme.decode(), proxy.port) == way, (client, url)
-    here = lists._transport_for_url(httpx.URL("http://127.0.0.1:11434/v1"))._pool
-    assert getattr(here, "_proxy_url", None) is None  # a server on this computer is still asked directly
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Python reads this registry on Windows alone")
@@ -1090,9 +1088,10 @@ def test_the_test_of_the_built_in_model_asks_no_proxy_for_this_computer(monkeypa
     assert _way(built["http_client"], built["base_url"])[0] == ""
 
 
-def test_the_model_list_of_one_server_goes_the_way_its_sends_go(monkeypatch):
+@pytest.mark.parametrize("excepted", ["a network of NO_PROXY", "the system's list"])
+def test_a_list_of_models_is_asked_the_way_its_sends_go(monkeypatch, excepted):
     """A model server in the home network, excepted by its network or in the system's list, answered conversations while
-    its list in Settings was asked through the proxy and did not open."""
+    its list, in Settings and at the first start, was asked through the proxy and did not open."""
     import asyncio
 
     from ouroboros.gateway import models
@@ -1105,9 +1104,20 @@ def test_the_model_list_of_one_server_goes_the_way_its_sends_go(monkeypatch):
 
     monkeypatch.setattr(models, "_fetch_openai_compatible_model_catalog", listed)
     monkeypatch.setattr(models, "load_settings", dict)
-    behind_a_proxy(monkeypatch, exceptions="10.0.0.0/8")
-    for url in ("http://10.1.2.3:8000/v1", "http://127.0.0.1:1234/v1", "https://llm.example.com/v1"):
+    if excepted == "the system's list":
+        behind_a_proxy(monkeypatch, exceptions="10.1.2.3", system=True)
+    else:
+        behind_a_proxy(monkeypatch, exceptions="10.0.0.0/8")
+    way = {"http://10.1.2.3:8000/v1": "", "http://127.0.0.1:1234/v1": "", "https://llm.example.com/v1": "proxy.invalid"}
+    rows = [{"kind": "openai-compatible", "name": f"n{index}", "base_url": url, "api_key": "test-only"}
+            for index, url in enumerate(way)]
+    asyncio.run(models.catalog_payload({"OUROBOROS_CONNECTIONS": rows}, provider_id="openai-compatible@n0"))
+    assert ways == {"http://10.1.2.3:8000/v1": ""}
+    asyncio.run(models._api_catalog({"OUROBOROS_CONNECTIONS": rows}, None, None))
+    assert ways == way
+    ways.clear()
+    for url in way:
         async def body(url=url):
             return {"baseUrl": url, "apiKey": "test-only"}
         assert asyncio.run(models.api_openai_compatible_models(types.SimpleNamespace(json=body))).status_code == 200
-    assert ways == {"http://10.1.2.3:8000/v1": "", "http://127.0.0.1:1234/v1": "", "https://llm.example.com/v1": "proxy.invalid"}
+    assert ways == way

@@ -22,7 +22,8 @@ from starlette.responses import JSONResponse
 
 from ouroboros.config import load_settings
 from ouroboros.llm_pricing import classify_openrouter_tariff, openrouter_catalog_price
-from ouroboros.net_transport import LOOPBACK_MOUNTS, ExtraCaBundleError, verify_kwargs
+from ouroboros.net_transport import (
+    ExtraCaBundleError, env_proxies_configured, model_read_client_options, reaches_directly, verify_kwargs)
 from ouroboros.gateway._helpers import json_error, json_exception, request_json_or, run_sync_to_completion
 from ouroboros.observability import redact_projection
 from ouroboros.openrouter_attribution import is_public_openrouter_api, normalized_openrouter_api_base
@@ -319,6 +320,17 @@ def _connection_loader(kind: str, target: dict, record_image_input: bool, cache_
     return lambda client: _fetch_openai_compatible_model_catalog(client, kind, _CATALOG_LABELS[kind], key, base, **record)
 
 
+def _asked_as_it_is_sent(loader, target):
+    """``loader`` on the way this connection's sends take. One client asks several servers, and httpx reads neither a
+    network of ``NO_PROXY`` nor the system's own exceptions, so past a proxy a list has a client of its own."""
+    async def load(client):
+        if not (env_proxies_configured() and reaches_directly(target)):
+            return await loader(client)
+        async with httpx.AsyncClient(timeout=_CATALOG_HTTP_TIMEOUT_SEC, **model_read_client_options(target)) as direct:
+            return await loader(direct)
+    return load
+
+
 def _labelled_loader(loader, source: ModelCatalogApiSource, *, named: bool):
     """Items of a named connection carry its route spelling and label, so the same model
     on two keys stays two entries; built-in items keep their values (all: ``transport``)."""
@@ -364,8 +376,8 @@ def _provider_specs(
             descriptor: ModelCatalogApiSource = {"id": source, "label": connection_display(kind, name, rows)}
             if modes is not None:
                 descriptor["processing_transport"] = list(modes)
-            specs.append((descriptor, _labelled_loader(_connection_loader(kind, target, record_image_input, cache_ttl),
-                                                  descriptor, named=bool(name))))
+            loader = _asked_as_it_is_sent(_connection_loader(kind, target, record_image_input, cache_ttl), target)
+            specs.append((descriptor, _labelled_loader(loader, descriptor, named=bool(name))))
     return specs
 
 
@@ -800,7 +812,7 @@ async def _api_catalog(settings, provider_id, refused):
         errors.append({"provider_id": provider_id or "extra_ca_bundle", "error": str(exc), "stage": "trust", "duration_ms": 0})
         results = []
     else:
-        async with httpx.AsyncClient(timeout=timeout, mounts=LOOPBACK_MOUNTS, **verify) as client:
+        async with httpx.AsyncClient(timeout=timeout, **verify) as client:
             results = await asyncio.gather(*[
                 _load_provider(client, source["id"], loader)
                 for source, loader in specs
@@ -992,7 +1004,6 @@ _COMPATIBLE_PAIRS = {_DEDICATED_KEY: _DEDICATED_URL,
 
 async def api_openai_compatible_models(request: Request) -> JSONResponse:
     """Proxy the connection's model list so the onboarding wizard avoids browser CORS limits."""
-    from ouroboros.net_transport import model_read_client_options
     try:
         body = await request.json()
         base_url = str(body.get("baseUrl", "") or "").strip()
@@ -1106,16 +1117,14 @@ def _discover_provider_test_model(source_id: str, settings: dict) -> str:
 
     from ouroboros.llm_probe import _target_is_configured
     from ouroboros.llm_routing import resolve_target
-    from ouroboros.net_transport import model_read_client_options
-    target = resolve_target(f"{source_id}::catalog", settings=settings)
-    if not _target_is_configured(target):
+    if not _target_is_configured(resolve_target(f"{source_id}::catalog", settings=settings)):
         return ""
 
     async def load_first() -> str:
         loader = next((loader for source, loader in _provider_specs(settings) if source["id"] == source_id), None)
         if loader is None:
             return ""
-        async with httpx.AsyncClient(timeout=_CATALOG_HTTP_TIMEOUT_SEC, **model_read_client_options(target)) as client:
+        async with httpx.AsyncClient(timeout=_CATALOG_HTTP_TIMEOUT_SEC, **verify_kwargs()) as client:
             items = await loader(client)
         return str((items[0] if items else {}).get("value") or "").strip()
 
