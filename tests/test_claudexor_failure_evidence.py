@@ -1,6 +1,5 @@
 """Complete failed model evidence and known-terminal rejection share existing custody."""
 
-import asyncio
 import base64
 from copy import deepcopy
 from dataclasses import asdict
@@ -32,9 +31,8 @@ def failure_evidence(body=b'\xffprivate-wire-marker\r\ndata: invalid JSON\n\n'):
                         "code": None}]}
 
 
-def call(client, asynchronous, **kwargs):
-    value = (client.chat_async if asynchronous else client.chat)([], MODEL, **kwargs)
-    return asyncio.run(value) if asynchronous else value
+def call(client, **kwargs):
+    return client.chat([], MODEL, **kwargs)
 
 
 def capture_catalog(failure, effort):
@@ -44,16 +42,11 @@ def capture_catalog(failure, effort):
         if enabled]}]
 
 
-@pytest.mark.parametrize(("failure", "effort", "asynchronous"), [
-    (False, False, False),
-    (True, False, True),
-    (False, True, False),
-    (True, True, True),
-])
-def test_capture_is_negotiated_once_without_changing_provider_payload(setup, asynchronous, failure, effort):
+@pytest.mark.parametrize(("failure", "effort"), [(False, False), (True, False), (False, True), (True, True)])
+def test_capture_is_negotiated_once_without_changing_provider_payload(setup, failure, effort):
     root, gateway, client = setup
     gateway.operation_catalog = capture_catalog(failure, effort)
-    _, usage = call(client, asynchronous, model_role="main")
+    _, usage = call(client, model_role="main")
     assert gateway.catalog_reads == 1
     expected = {key: True for key, enabled in (
         ("capture_failure_evidence", failure), ("capture_effort_evidence", effort)) if enabled}
@@ -71,13 +64,8 @@ def test_capture_is_negotiated_once_without_changing_provider_payload(setup, asy
     assert manifest["operation_id"] == "op-0"
 
 
-@pytest.mark.parametrize(("failure", "effort", "asynchronous"), [
-    (False, False, False),
-    (True, False, True),
-    (False, True, False),
-    (True, True, True),
-])
-def test_gateway_replacement_reuses_frozen_capture_after_create(setup, monkeypatch, asynchronous, failure, effort):
+@pytest.mark.parametrize(("failure", "effort"), [(False, False), (True, False), (False, True), (True, True)])
+def test_gateway_replacement_reuses_frozen_capture_after_create(setup, monkeypatch, failure, effort):
     root, gateway, client = setup
     gateway.operation_catalog = capture_catalog(failure, effort)
     gateway.pending = gateway.read_error = True
@@ -106,7 +94,7 @@ def test_gateway_replacement_reuses_frozen_capture_after_create(setup, monkeypat
         manifests.append(json.loads(
             Path(receipt["request_manifest_ref"]["path"]).read_text(encoding="utf-8")))
 
-    answer, usage = call(client, asynchronous, model_operation_observer=observe)
+    answer, usage = call(client, model_operation_observer=observe)
     assert answer == result()["message"]
     assert gateway.catalog_reads == 1 and replacement.catalog_reads == 0
     expected = {key: True for key, enabled in (
@@ -130,8 +118,7 @@ def test_gateway_replacement_reuses_frozen_capture_after_create(setup, monkeypat
     assert [(row["state"], row["revision"]) for row in ledger(root)] == [("settled", 3)]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_catalog_read_failure_does_not_guess_unsupported_or_dispatch(setup, monkeypatch, asynchronous):
+def test_catalog_read_failure_does_not_guess_unsupported_or_dispatch(setup, monkeypatch):
     root, gateway, client = setup
 
     def failed_catalog(**_bounds):
@@ -146,29 +133,27 @@ def test_catalog_read_failure_does_not_guess_unsupported_or_dispatch(setup, monk
     monkeypatch.setattr(transport, "time", SimpleNamespace(
         monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
     with pytest.raises(transport.ClaudexorModelError) as caught:
-        call(client, asynchronous, timeout=0.05)
+        call(client, timeout=0.05)
     assert caught.value.code == "daemon_unreachable"
     assert caught.value.physical_attempt_capture.state == "released"
     assert not gateway.uploads and not gateway.creates and gateway.closed >= 1
     assert [(row["state"], row["revision"]) for row in ledger(root)] == [("released", 2)]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_an_unreadable_catalog_withholds_only_the_optional_evidence_flags(setup, monkeypatch, asynchronous):
+def test_an_unreadable_catalog_withholds_only_the_optional_evidence_flags(setup, monkeypatch):
     root, gateway, client = setup
 
     def unreadable_catalog(**_bounds):
         raise ClaudexorUnavailable("malformed_response", "operation catalog is not a list", status_code=200)
 
     monkeypatch.setattr(gateway, "operations", unreadable_catalog)
-    call(client, asynchronous, model_role="main")
+    call(client, model_role="main")
     assert gateway.capture_requests == [{}] and len(gateway.creates) == 1  # dispatched, nothing negotiated
     manifest = json.loads(next((root / "observability/calls/task-one").glob("*_model_request.json")).read_text())
     assert manifest["capture_failure_evidence"] is False and manifest["capture_effort_evidence"] is False
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_503_malformed_refusal_of_the_catalog_is_reported_and_never_dispatched(setup, monkeypatch, asynchronous):
+def test_a_503_malformed_refusal_of_the_catalog_is_reported_and_never_dispatched(setup, monkeypatch):
     """Synthetic: an HTTP 503 whose body code is ``malformed_response`` is the engine's refusal, not the unreadable 200
     above: the call reports it as received, uploads and creates nothing, and waits on no retry."""
     root, gateway, client = setup
@@ -178,19 +163,16 @@ def test_a_503_malformed_refusal_of_the_catalog_is_reported_and_never_dispatched
 
     monkeypatch.setattr(gateway, "operations", refused_catalog)
     with pytest.raises(transport.ClaudexorModelError) as caught:
-        call(client, asynchronous, timeout=5)
+        call(client, timeout=5)
     assert caught.value.code == "malformed_response"
     assert caught.value.physical_attempt_capture.state == "released"
     assert not gateway.uploads and not gateway.creates and not gateway.capture_requests
     assert [(row["state"], row["revision"]) for row in ledger(root)] == [("released", 2)]
 
 
-@pytest.mark.parametrize(("has_problem", "outcome", "asynchronous"), [
-    (False, "completed", False),
-    (True, "incomplete", True),
-])
+@pytest.mark.parametrize(("has_problem", "outcome"), [(False, "completed"), (True, "incomplete")])
 def test_known_terminal_null_message_settles_then_rejects_without_private_projection(
-    setup, caplog, asynchronous, outcome, has_problem,
+    setup, caplog, outcome, has_problem,
 ):
     root, gateway, client = setup
     gateway.operation_catalog = [deepcopy(CAPTURE_OPERATION)]
@@ -207,7 +189,7 @@ def test_known_terminal_null_message_settles_then_rejects_without_private_projec
 
     gateway.acknowledge_model_result = retained_first
     with pytest.raises(transport.ClaudexorModelError) as caught:
-        call(client, asynchronous, model_role="vision")
+        call(client, model_role="vision")
     error = caught.value
     assert type(error) is transport.ClaudexorModelError
     assert not isinstance(error, ProviderNotDispatched)

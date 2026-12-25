@@ -1,6 +1,5 @@
 """Consume the engine's Processing contract without a second generation owner."""
 
-import asyncio
 import copy
 from types import SimpleNamespace
 
@@ -26,26 +25,24 @@ def source_view(monkeypatch):
         "sources": [{"id": "codex", "processingPreferences": ["standard", "fast", "economy"]}]})
 
 
-@pytest.mark.parametrize(("preference", "asynchronous"), [("standard", False), ("fast", True), ("economy", False)])
-def test_advertised_preference_is_frozen_in_body_and_result_survives_settlement(setup, preference, asynchronous):
+@pytest.mark.parametrize("preference", ["standard", "fast", "economy"])
+def test_advertised_preference_is_frozen_in_body_and_result_survives_settlement(setup, preference):
     root, gateway, client = setup
     observed = receipt(preference, "priority" if preference == "fast" else "flex" if preference == "economy" else "default", preference)
     gateway.results = [{**result(), "processing": observed}]
-    kwargs = dict(messages=[{"role": "user", "content": "input"}], model=MODEL, processing_preference=preference)
-    _message, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    _message, usage = client.chat(messages=[{"role": "user", "content": "input"}], model=MODEL,
+                                  processing_preference=preference)
     assert gateway.uploads[0][0]["options"]["processingPreference"] == preference
     assert usage["processing"] == observed
     assert ledger(root)[-1]["processing"] == observed
     assert ledger(root)[0]["reservation_upper_bound_usd"] is None
 
 
-@pytest.mark.parametrize(("preference", "reason", "asynchronous", "counters", "cash"), [
-    ("economy", "capacity", False, None, None),
-    ("economy", "unsupported", True, 0, None),
-    ("fast", "unsupported", False, 0, 0.0),
+@pytest.mark.parametrize(("preference", "reason", "counters", "cash"), [
+    ("economy", "capacity", None, None), ("economy", "unsupported", 0, None), ("fast", "unsupported", 0, 0.0)
 ])
 def test_response_received_with_proved_no_generation_reprepares_standard(
-        setup, monkeypatch, preference, reason, asynchronous, counters, cash):
+        setup, monkeypatch, preference, reason, counters, cash):
     root, gateway, client = setup
     calls = []
     monkeypatch.setattr(cx, "model_sources", lambda **kwargs: calls.append(kwargs) or {
@@ -69,7 +66,7 @@ def test_response_received_with_proved_no_generation_reprepares_standard(
     monkeypatch.setattr(gateway, "acknowledge_model_result", observe_ack)
     kwargs = dict(messages=[{"role": "user", "content": "input"}], model=MODEL, processing_preference=preference,
                   model_account_override="account-a")
-    _message, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    _message, usage = client.chat(**kwargs)
     first, second = [row[0] for row in gateway.uploads]
     assert {**first, "options": {**first["options"], "processingPreference": "standard"}} == second
     assert len(calls) == 1 and len(gateway.accepted_operations) == 2 and len(gateway.acks) == 2
@@ -123,14 +120,11 @@ def test_only_explicit_no_start_advisory_proof_allows_retry(setup, axis):
         assert gateway.uploads[0][0]["options"]["serviceTier"] == "flex"
 
 
-@pytest.mark.parametrize(("contradiction", "asynchronous", "cash", "knowledge"), [
-    ("usage", False, None, "unknown"),
-    ("price", True, .12, "exact"),
-    ("price", False, .34, "estimated"),
-    ("output", True, None, "unknown"),
-    ("substitution", False, None, "unknown"),
+@pytest.mark.parametrize(("contradiction", "cash", "knowledge"), [
+    ("usage", None, "unknown"), ("price", .12, "exact"), ("price", .34, "estimated"), ("output", None, "unknown"),
+    ("substitution", None, "unknown")
 ])
-def test_a_conflicting_tier_refusal_settles_its_evidence_but_cannot_reask(setup, contradiction, asynchronous, cash, knowledge):
+def test_a_conflicting_tier_refusal_settles_its_evidence_but_cannot_reask(setup, contradiction, cash, knowledge):
     root, gateway, client = setup
     response = refusal()
     if contradiction == "usage":
@@ -147,7 +141,7 @@ def test_a_conflicting_tier_refusal_settles_its_evidence_but_cannot_reask(setup,
     gateway.results = [response]
     kwargs = dict(messages=[], model=MODEL, processing_preference="economy")
     with pytest.raises(cx.ClaudexorModelError) as raised:
-        asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+        client.chat(**kwargs)
     row, = ledger(root)
     assert row["state"] == "settled" and row["cost_usd"] == cash and row["cost_final"] is (knowledge == "exact")
     assert row["cost_estimated"] is (knowledge == "estimated")

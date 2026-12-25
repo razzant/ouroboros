@@ -261,9 +261,9 @@ _STOPPERS = {
         "fault": ("survives: the installation's engine outlives a fault; the launcher's crash path spares it",),
     },
     "companion": {
-        "quit": ("teardown: supervisor.stop_all", "launcher reaper: _pl.force_kill_pid"),
+        "quit": ("teardown: supervisor.stop_all", "launcher reaper: stop_recorded_companions"),
         "restart": ("teardown: supervisor.stop_all", "cleanup: panic_kill_all"),
-        "panic": ("panic: ouroboros.extension_companion.panic_kill_all", "launcher reaper: _pl.force_kill_pid"),
+        "panic": ("panic: ouroboros.extension_companion.panic_kill_all", "launcher reaper: stop_recorded_companions"),
         "fault": ("teardown: supervisor.stop_all", "cleanup: panic_kill_all"),
     },
     "local model": {
@@ -791,110 +791,20 @@ def test_reaper_keeps_genuine_daemon_and_same_session(tmp_path):
 
 
 @_POSIX_ONLY
-def test_reaper_companion_log_only_does_not_kill(tmp_path):
-    # Default (log-only): companion of an uninstalled skill is NOT killed, but a
-    # process_would_reap event is recorded for the safe first rollout.
-    proc = _sleeper(tmp_path, "companion:gone_skill:worker", "daemon")
+@pytest.mark.parametrize("generation", ["current", "earlier"])
+def test_the_sweep_ends_a_companion_only_of_an_earlier_generation(tmp_path, monkeypatch, generation):
+    """The current generation's companions are its supervisor's alone. One a crashed server left has nobody: it ends
+    here whether its skill is on, off or gone, so nothing it holds waits for a start that may never come."""
+    proc = _sleeper(tmp_path, "companion:some_skill:job:42", "daemon")
     try:
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills={"other_skill"})  # gone_skill not in the installed set
-        assert proc.pid not in reaped and proc.poll() is None
-        lines = (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()
-        wr = [json.loads(l) for l in lines if l.strip() and '"process_would_reap"' in l]
-        assert wr, "expected a process_would_reap event"
-        assert wr[-1]["pid"] == proc.pid
-        assert wr[-1]["owner_skill"] == "gone_skill"
-        assert wr[-1]["reason"] == "owner_uninstalled"
-    finally:
-        proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
-def test_reaper_kills_companion_of_uninstalled_skill_when_enforced(tmp_path):
-    proc = _sleeper(tmp_path, "companion:gone_skill:worker", "daemon")
-    try:
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills={"other_skill"}, enforce_companion_reap=True)
-        assert proc.pid in reaped
-        _await_dead(proc)
-        assert proc.poll() is not None
+        if generation == "earlier":
+            monkeypatch.setattr(process_custody, "_SESSION_ID", "next-generation")
+        assert reap_orphaned_processes(tmp_path) == ([proc.pid] if generation == "earlier" else [])
+        assert (proc.poll() is None) is (generation == "current")
     finally:
         if proc.poll() is None:
-            proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
-def test_reaper_empty_live_owner_skills_is_keep_all(tmp_path):
-    # Defense-in-depth: an explicitly EMPTY live_owner_skills is normalized to
-    # unknown (keep-all), NOT "every skill uninstalled" — even under enforce an
-    # empty install set must never mass-reap companions (it can transiently mean
-    # the skills dir was momentarily unreadable).
-    proc = _sleeper(tmp_path, "companion:gone_skill:worker", "daemon")
-    try:
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills=set(), enforce_companion_reap=True)
-        assert proc.pid not in reaped and proc.poll() is None
-        sup = tmp_path / "logs" / "supervisor.jsonl"
-        assert not sup.exists() or '"process_would_reap"' not in sup.read_text(encoding="utf-8")
-    finally:
-        proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
-def test_reaper_keeps_companion_of_installed_skill_same_session(tmp_path):
-    # Installed (in live set) + same session → kept even under enforce (the live
-    # supervisor owns it; killing would race a wanted process).
-    proc = _sleeper(tmp_path, "companion:live_skill:worker", "daemon")
-    try:
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills={"live_skill"}, enforce_companion_reap=True)
-        assert proc.pid not in reaped and proc.poll() is None
-    finally:
-        proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
-def test_reaper_kills_foreign_generation_companion_when_enforced(tmp_path, monkeypatch):
-    # Companion of a STILL-installed skill but from a previous generation is a
-    # stale duplicate (start() always re-spawns a fresh pid) → killed under enforce.
-    proc = _sleeper(tmp_path, "companion:live_skill:worker", "daemon")
-    try:
-        monkeypatch.setattr(process_custody, "_SESSION_ID", "next-generation")
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills={"live_skill"}, enforce_companion_reap=True)
-        assert proc.pid in reaped
-        _await_dead(proc)
-        assert proc.poll() is not None
-    finally:
-        if proc.poll() is None:
-            proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
-def test_reaper_keeps_companion_when_live_set_unknown(tmp_path, monkeypatch):
-    # live_owner_skills=None (could not be computed) → keep, never mass-kill —
-    # even a foreign-generation companion under enforce.
-    proc = _sleeper(tmp_path, "companion:gone_skill:worker", "daemon")
-    try:
-        monkeypatch.setattr(process_custody, "_SESSION_ID", "next-generation")
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills=None, enforce_companion_reap=True)
-        assert proc.pid not in reaped and proc.poll() is None
-    finally:
-        proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
-def test_reaper_parses_companion_owner_as_middle_segment(tmp_path, monkeypatch):
-    # Owner is the MIDDLE field; a colon in the companion NAME must not corrupt it.
-    # Foreign generation + enforce: a CORRECT parse → owner "my_skill" (installed)
-    # → reapable as a stale duplicate → KILLED. A wrong parse (empty owner) would
-    # gate out (reapable=False) and survive — so killing here proves the owner was
-    # parsed as the middle segment, not "job:42"/"42".
-    proc = _sleeper(tmp_path, "companion:my_skill:job:42", "daemon")
-    try:
-        monkeypatch.setattr(process_custody, "_SESSION_ID", "next-generation")
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills={"my_skill"}, enforce_companion_reap=True)
-        assert proc.pid in reaped
-        _await_dead(proc)
-        assert proc.poll() is not None
-    finally:
-        if proc.poll() is None:
-            proc.kill(); proc.wait(timeout=5)
+            proc.kill()
+        proc.wait(timeout=5)
 
 
 @_POSIX_ONLY
@@ -1358,26 +1268,6 @@ def test_forked_kept_service_lifetime_across_worker_exit(tmp_path, monkeypatch, 
                 _wait_identity_gone(pid, birth, timeout=5.0)
 
 
-def test_installed_skill_names_is_disk_derived_and_none_on_failure(monkeypatch):
-    # The reaper's owner-set source: disk-derived, and None (keep-all) on failure
-    # OR empty disk — never an empty set() that would look like "all uninstalled".
-    import server
-    import ouroboros.skill_loader as skl
-    from types import SimpleNamespace
-
-    def _raise(*a, **k):
-        raise RuntimeError("boom")
-    monkeypatch.setattr(skl, "discover_skills", _raise)
-    assert server._installed_skill_names() is None  # raise → keep-all
-
-    monkeypatch.setattr(skl, "discover_skills", lambda *a, **k: [])
-    assert server._installed_skill_names() is None  # empty disk → keep-all (not set())
-
-    monkeypatch.setattr(skl, "discover_skills",
-                        lambda *a, **k: [SimpleNamespace(name="alpha"), SimpleNamespace(name="beta")])
-    assert server._installed_skill_names() == {"alpha", "beta"}
-
-
 # --- OB-06: a birth settles identity; ps's date in a pre-upgrade row settles it only with the command ---
 #
 # ``_told`` is the one answer behind the matcher's two readings: True, False or None ("cannot tell"), which spares
@@ -1640,6 +1530,23 @@ def test_what_each_recorded_form_can_tell(tmp_path, monkeypatch, live, recorded,
         assert _told(entry) is (same_command if same_command == another_command else None)
     finally:
         proc.kill(); proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize("given_again", [False, True])
+def test_a_service_whose_number_another_process_bears_holds_nothing(tmp_path, given_again):
+    """Windows gives a number again soon. An ended service then showed as running in Background, its Stop stayed
+    unconfirmed and Continue of its task was refused, all over a stranger's process."""
+    from ouroboros import launch_custody
+
+    row = record_process(tmp_path, pid=os.getpid(), cmd="svc", purpose="service:web", scope="task", owner_task_id="t1",
+                         reap_process_group=False)
+    if given_again:
+        birth = row["fingerprint"].get("start_time_boot") or row["fingerprint"]["start_time"]
+        earlier = birth.replace(re.search(r"\d+", birth)[0], "1", 1)
+        ledger = ledger_path(tmp_path)
+        ledger.write_text(ledger.read_text(encoding="utf-8").replace(birth, earlier), encoding="utf-8")
+    held = launch_custody.unsettled_rows(tmp_path, {"t1"})
+    assert [(found["pid"], state) for found, state in held] == ([] if given_again else [(os.getpid(), "live")])
 
 
 @_POSIX_ONLY

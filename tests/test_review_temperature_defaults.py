@@ -112,14 +112,14 @@ def api(tmp_path, monkeypatch):
         yield provider
 
 
-def _caller(model, *, asynchronous=False, no_proxy=False):
+def _caller(model, *, no_proxy=False):
     """One logical call through the requested transport path; each resolves its own route."""
     client = LLMClient()
 
     def call(**kwargs):
         kwargs = {"messages": [{"role": "user", "content": "Review"}], "model": model, "no_proxy": no_proxy,
                   "reasoning_effort": "high", "max_tokens": 64, **kwargs}
-        return asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+        return client.chat(**kwargs)
 
     return call
 
@@ -157,15 +157,15 @@ def _strict(gateway, monkeypatch):
     monkeypatch.setattr(gateway, "create_model_operation", checked)
 
 
-@pytest.mark.parametrize(("explicit", "asynchronous"), [(None, False), (0, True), (0.2, False)])
-def test_raw_default_hint_defers_but_explicit_temperature_stays_strict(setup, monkeypatch, asynchronous, explicit):
+@pytest.mark.parametrize("explicit", [None, 0, 0.2])
+def test_raw_default_hint_defers_but_explicit_temperature_stays_strict(setup, monkeypatch, explicit):
     root, gateway, client = setup
     _strict(gateway, monkeypatch)
     kwargs = dict(messages=[{"role": "user", "content": "Review"}], model=MODEL,
                   temperature=explicit, default_temperature=0.2)
 
     def call():
-        return asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+        return client.chat(**kwargs)
 
     if explicit is None:
         _message, usage = call()
@@ -183,18 +183,13 @@ def test_raw_default_hint_defers_but_explicit_temperature_stays_strict(setup, mo
     assert kwargs["temperature"] is explicit and kwargs["default_temperature"] == 0.2
 
 
-@pytest.mark.parametrize(("explicit", "expected", "asynchronous"), [
-    (None, 0.2, False),
-    (0, 0, True),
-    (0.7, 0.7, False),
-])
-def test_api_physical_payload_keeps_host_default_and_explicit_precedence(asynchronous, explicit, expected):
+@pytest.mark.parametrize(("explicit", "expected"), [(None, 0.2), (0, 0), (0.7, 0.7)])
+def test_api_physical_payload_keeps_host_default_and_explicit_precedence(explicit, expected):
     from tests.test_llm_provider_golden import _observe
     from tests.test_multiprovider_conformance import PROVIDER_DRIVERS
 
     driver = PROVIDER_DRIVERS["openai"]
     spec = driver.spec([driver.success_step], chat_kwargs={"temperature": explicit, "default_temperature": 0.2})
-    spec["call"]["name"] = "chat_async" if asynchronous else "chat"
     observed = _observe(spec)
     assert "raised" not in observed
     assert observed["sends"][0]["payload"]["temperature"] == expected
@@ -202,23 +197,19 @@ def test_api_physical_payload_keeps_host_default_and_explicit_precedence(asynchr
     assert observed["physical_attempts"][0]["state"] == "settled"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_local_hint_preserves_the_previous_explicit_sampling_path(asynchronous):
+def test_local_hint_preserves_the_previous_explicit_sampling_path():
     from tests.test_llm_provider_golden import _observe
     from tests.test_multiprovider_conformance import PROVIDER_DRIVERS
 
     driver = PROVIDER_DRIVERS["local"]
     observations = []
     for kwargs in ({"temperature": 0.2}, {"default_temperature": 0.2}):
-        spec = driver.spec([driver.success_step], chat_kwargs=kwargs)
-        spec["call"]["name"] = "chat_async" if asynchronous else "chat"
-        observations.append(_observe(spec))
+        observations.append(_observe(driver.spec([driver.success_step], chat_kwargs=kwargs)))
     assert all("raised" not in observed for observed in observations)
     assert observations[0]["sends"] == observations[1]["sends"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_wait_switch_restores_api_hint_and_later_override_defers_again(live_wait, monkeypatch, asynchronous):
+def test_wait_switch_restores_api_hint_and_later_override_defers_again(live_wait, monkeypatch):
     root, gateway, client, controller, _events, _decide = live_wait
     quota = result(outcome="failed", problem={"code": "subscription_window_exhausted", "message": "quota"})
     gateway.results = [quota, result()]
@@ -243,7 +234,7 @@ def test_wait_switch_restores_api_hint_and_later_override_defers_again(live_wait
     monkeypatch.setattr(controller, "wait", change)
     kwargs = dict(messages=[{"role": "user", "content": "Same review"}], model=MODEL,
                   model_role="reviewer:critic", default_temperature=0.2)
-    call = lambda: asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    call = lambda: client.chat(**kwargs)
     _message, usage = call()
     assert api_calls == [0.2] and usage["model_role_route"]["model"] == "anthropic::other-model"
     assert origins == [0.2], "the hint resolved after the wait stays withdrawable on its effective route"
@@ -345,11 +336,10 @@ def test_explicit_review_temperature_beats_both_host_hints(setup, monkeypatch, n
 
 
 @pytest.mark.parametrize("no_proxy", [False, True], ids=["cached", "no_proxy"])
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("route", chosen_rows(ROUTES, 0, 2))
-def test_refused_hint_is_withdrawn_remembered_and_explicit_values_stay(api, route, asynchronous, no_proxy):
+def test_refused_hint_is_withdrawn_remembered_and_explicit_values_stay(api, route, no_proxy):
     api.rule = _only_one
-    call = _caller(PROVIDER_DRIVERS[route].model, asynchronous=asynchronous, no_proxy=no_proxy)
+    call = _caller(PROVIDER_DRIVERS[route].model, no_proxy=no_proxy)
 
     # A same-number explicit value on a fresh route is the provider's error: one send, nothing learned.
     with pytest.raises(Exception, match="only 1 is allowed"):
@@ -380,10 +370,9 @@ def test_refused_hint_is_withdrawn_remembered_and_explicit_values_stay(api, rout
         assert not {"temperature_hint", "default_temperature"} & set(send["payload"])
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_withdrawal_that_still_fails_teaches_nothing(api, asynchronous):
+def test_a_withdrawal_that_still_fails_teaches_nothing(api):
     api.rule = lambda _payload: KIMI_REFUSAL  # refused with and without the hint alike
-    call = _caller(PROVIDER_DRIVERS["openai-compatible"].model, asynchronous=asynchronous)
+    call = _caller(PROVIDER_DRIVERS["openai-compatible"].model)
     for _attempt in range(2):
         with pytest.raises(Exception, match="only 1 is allowed"):
             call(default_temperature=0.2)
@@ -391,9 +380,8 @@ def test_a_withdrawal_that_still_fails_teaches_nothing(api, asynchronous):
     assert _records(api.root) == []
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_body_refusal_reaches_the_same_withdrawal_and_teaches_only_after_success(api, asynchronous):
-    call = _caller(PROVIDER_DRIVERS["openrouter"].model, asynchronous=asynchronous)
+def test_a_body_refusal_reaches_the_same_withdrawal_and_teaches_only_after_success(api):
+    call = _caller(PROVIDER_DRIVERS["openrouter"].model)
     api.rule = lambda payload: (KIMI_REFUSAL, {"body_error": True}) if "temperature" in payload else None
     _message, usage = call(default_temperature=0.2)
     assert api.temperatures() == [0.2, OMITTED]
@@ -513,69 +501,69 @@ def test_an_unreadable_value_refusal_beside_capability_wording_repairs_nothing(e
     assert _plan(error, hint=hint)[0] is None
 
 
-@pytest.mark.parametrize(("refusal", "origin", "asynchronous"), [
-    pytest.param("temperature rejected, only 3 attempts are allowed", "default_temperature", False, id='a-count-sync'),
-    pytest.param("temperature is fine, but custom_field must be one of 0, 1", "default_temperature", True, id='read-parameter-async'),
-    pytest.param((KIMI_REFUSAL, {"code": "insufficient_quota"}), "default_temperature", False, id='quota-code-sync'),
-    pytest.param("unsupported temperature: only 1 or less is allowed", "temperature", True, id='explicit-bound-async'),
-    pytest.param("invalid max_tokens: only 1 is allowed for temperature-less models", "default_temperature", False, id='a-compound-sync'),
-    pytest.param("unsupported value: temperature must be one of [0, 1", "default_temperature", True, id='unreadable-value-list-async'),
-    pytest.param(("unsupported temperature: only 1 is allowed", {"allowed_values": [0, 1, "2e-1"]}), "default_temperature", False, id='unreadable-typed-list-sync'),
-    pytest.param(("invalid parameter: temperature must be [0, 1; 0.2]", {"code": "invalid_value"}), "default_temperature", True, id='unreadable-value-code-async'),
-    pytest.param(("temperature is not supported; must be at most 1", {"param": "temperature", "code": "unsupported_value"}), "default_temperature", False, id='unsupported-value-code-sync'),
+@pytest.mark.parametrize(("refusal", "origin"), [
+    pytest.param("temperature rejected, only 3 attempts are allowed", "default_temperature", id='a-count'),
+    pytest.param("temperature is fine, but custom_field must be one of 0, 1", "default_temperature", id='read-parameter'),
+    pytest.param((KIMI_REFUSAL, {"code": "insufficient_quota"}), "default_temperature", id='quota-code'),
+    pytest.param("unsupported temperature: only 1 or less is allowed", "temperature", id='explicit-bound'),
+    pytest.param("invalid max_tokens: only 1 is allowed for temperature-less models", "default_temperature", id='a-compound'),
+    pytest.param("unsupported value: temperature must be one of [0, 1", "default_temperature", id='unreadable-value-list'),
+    pytest.param(("unsupported temperature: only 1 is allowed", {"allowed_values": [0, 1, "2e-1"]}), "default_temperature", id='unreadable-typed-list'),
+    pytest.param(("invalid parameter: temperature must be [0, 1; 0.2]", {"code": "invalid_value"}), "default_temperature", id='unreadable-value-code'),
+    pytest.param(("temperature is not supported; must be at most 1", {"param": "temperature", "code": "unsupported_value"}), "default_temperature", id='unsupported-value-code'),
 ])
-def test_a_refusal_that_authorizes_nothing_reaches_the_caller_unrepaired(api, refusal, origin, asynchronous):
+def test_a_refusal_that_authorizes_nothing_reaches_the_caller_unrepaired(api, refusal, origin):
     api.rule = lambda _payload: refusal
     with pytest.raises(Exception, match="attempts|custom_field|only 1|must be"):
-        _caller(PROVIDER_DRIVERS["openai-compatible"].model, asynchronous=asynchronous)(**{origin: 0.2})
+        _caller(PROVIDER_DRIVERS["openai-compatible"].model)(**{origin: 0.2})
     assert api.temperatures() == [0.2] and _records(api.root) == []
 
 
-@pytest.mark.parametrize(("values", "excludes_hint", "asynchronous"), [
-    pytest.param("0, 1, or 0.2", False, False, id='0, 1, or 0.2-False-sync'),
-    pytest.param("0, 1, and 0.2", False, True, id='0, 1, and 0.2-False-async'),
-    pytest.param("[0, 1, 0.2]", False, False, id='[0, 1, 0.2]-False-sync'),
-    pytest.param("0, 1, or 2", True, True, id='0, 1, or 2-True-async'),
-    pytest.param("0, 1, and 2", True, False, id='0, 1, and 2-True-sync'),
-    pytest.param("[0, 1, 2]", True, True, id='[0, 1, 2]-True-async'),
-    pytest.param("0, 1, or exactly 0.2", False, False, id='0, 1, or exactly 0.2-False-sync'),  # incomplete lists authorize nothing
-    pytest.param("0, 1, and", False, True, id='0, 1, and-False-async'),  # incomplete lists authorize nothing
-    pytest.param("0, 1, or 2, got 0.2", True, False, id='0, 1, or 2, got 0.2-True-sync'),  # a known trailing clause is not another allowed value
-    pytest.param("[0, 1], or 0.2", False, True, id='[0, 1], or 0.2-False-async'),
-    pytest.param("0, 1 (or 0.2)", False, False, id='0, 1 (or 0.2)-False-sync'),
-    pytest.param("(0, 1), or 0.2", False, True, id='(0, 1), or 0.2-False-async'),
-    pytest.param("0, 1 for temperature, or 0.2", False, False, id='0, 1 for temperature, or 0.2-False-sync'),
-    pytest.param("(0, 1)", True, True, id='(0, 1)-True-async'),
-    pytest.param("(0, 0.2)", False, False, id='(0, 0.2)-False-sync'),
-    pytest.param("[0, 1; 0.2]", False, True, id='[0, 1; 0.2]-False-async'),  # never closed
-    pytest.param("[0, 1", False, False, id='[0, 1-False-sync'),  # never closed
-    pytest.param("(0, 1; 0.2)", False, True, id='(0, 1; 0.2)-False-async'),  # never closed
-    pytest.param("(0, 1", False, False, id='(0, 1-False-sync'),  # never closed
-    pytest.param("(0, 1]", False, True, id='(0, 1]-False-async'),  # closed by the wrong bracket, or none
-    pytest.param("[0, 1)", False, False, id='[0, 1)-False-sync'),  # closed by the wrong bracket, or none
-    pytest.param("0, 1]", False, True, id='0, 1]-False-async'),  # closed by the wrong bracket, or none
-    pytest.param("0, 1)", False, False, id='0, 1)-False-sync'),  # closed by the wrong bracket, or none
-    pytest.param("[0, 1], [0.2]", False, True, id='[0, 1], [0.2]-False-async'),
-    pytest.param("[0, 1] or [0.2]", False, False, id='[0, 1] or [0.2]-False-sync'),
-    pytest.param("0, 1; 0.2", False, True, id='0, 1; 0.2-False-async'),  # the list runs on
-    pytest.param("0, 1. 0.2", False, False, id='0, 1. 0.2-False-sync'),  # the list runs on
-    pytest.param("0, 1\n0.2", False, True, id='0, 1\n0.2-False-async'),  # the list runs on
-    pytest.param("0, 1...", False, False, id='0, 1...-False-sync'),  # the list runs on
-    pytest.param("[0, 1]; or 0.2", False, True, id='[0, 1]; or 0.2-False-async'),
-    pytest.param("0, 1. and 0.2", False, False, id='0, 1. and 0.2-False-sync'),
-    pytest.param("0, 1. . .", False, True, id='0, 1. . .-False-async'),
-    pytest.param("0, 1 . . . 0.2", False, False, id='0, 1 . . . 0.2-False-sync'),
-    pytest.param("[ 0, 1 ]", True, True, id='[ 0, 1 ]-True-async'),
-    pytest.param("( 0 , 1 )", True, False, id='( 0 , 1 )-True-sync'),
-    pytest.param("[0, 1].", True, True, id='[0, 1].-True-async'),
-    pytest.param("[0, 1]; top_p must be 1", True, False, id='[0, 1]; top_p must be 1-True-sync'),
-    pytest.param("[(0, 1)]", False, True, id='[(0, 1)]-False-async'),  # beyond the grammar's one bracket: unread, so nothing is withdrawn
-    pytest.param("((0, 1))", False, False, id='((0, 1))-False-sync'),  # beyond the grammar's one bracket: unread, so nothing is withdrawn
+@pytest.mark.parametrize(("values", "excludes_hint"), [
+    pytest.param("0, 1, or 0.2", False, id='0, 1, or 0.2-False'),
+    pytest.param("0, 1, and 0.2", False, id='0, 1, and 0.2-False'),
+    pytest.param("[0, 1, 0.2]", False, id='[0, 1, 0.2]-False'),
+    pytest.param("0, 1, or 2", True, id='0, 1, or 2-True'),
+    pytest.param("0, 1, and 2", True, id='0, 1, and 2-True'),
+    pytest.param("[0, 1, 2]", True, id='[0, 1, 2]-True'),
+    pytest.param("0, 1, or exactly 0.2", False, id='0, 1, or exactly 0.2-False'),  # incomplete lists authorize nothing
+    pytest.param("0, 1, and", False, id='0, 1, and-False'),  # incomplete lists authorize nothing
+    pytest.param("0, 1, or 2, got 0.2", True, id='0, 1, or 2, got 0.2-True'),  # a known trailing clause is not another allowed value
+    pytest.param("[0, 1], or 0.2", False, id='[0, 1], or 0.2-False'),
+    pytest.param("0, 1 (or 0.2)", False, id='0, 1 (or 0.2)-False'),
+    pytest.param("(0, 1), or 0.2", False, id='(0, 1), or 0.2-False'),
+    pytest.param("0, 1 for temperature, or 0.2", False, id='0, 1 for temperature, or 0.2-False'),
+    pytest.param("(0, 1)", True, id='(0, 1)-True'),
+    pytest.param("(0, 0.2)", False, id='(0, 0.2)-False'),
+    pytest.param("[0, 1; 0.2]", False, id='[0, 1; 0.2]-False'),  # never closed
+    pytest.param("[0, 1", False, id='[0, 1-False'),  # never closed
+    pytest.param("(0, 1; 0.2)", False, id='(0, 1; 0.2)-False'),  # never closed
+    pytest.param("(0, 1", False, id='(0, 1-False'),  # never closed
+    pytest.param("(0, 1]", False, id='(0, 1]-False'),  # closed by the wrong bracket, or none
+    pytest.param("[0, 1)", False, id='[0, 1)-False'),  # closed by the wrong bracket, or none
+    pytest.param("0, 1]", False, id='0, 1]-False'),  # closed by the wrong bracket, or none
+    pytest.param("0, 1)", False, id='0, 1)-False'),  # closed by the wrong bracket, or none
+    pytest.param("[0, 1], [0.2]", False, id='[0, 1], [0.2]-False'),
+    pytest.param("[0, 1] or [0.2]", False, id='[0, 1] or [0.2]-False'),
+    pytest.param("0, 1; 0.2", False, id='0, 1; 0.2-False'),  # the list runs on
+    pytest.param("0, 1. 0.2", False, id='0, 1. 0.2-False'),  # the list runs on
+    pytest.param("0, 1\n0.2", False, id='0, 1\n0.2-False'),  # the list runs on
+    pytest.param("0, 1...", False, id='0, 1...-False'),  # the list runs on
+    pytest.param("[0, 1]; or 0.2", False, id='[0, 1]; or 0.2-False'),
+    pytest.param("0, 1. and 0.2", False, id='0, 1. and 0.2-False'),
+    pytest.param("0, 1. . .", False, id='0, 1. . .-False'),
+    pytest.param("0, 1 . . . 0.2", False, id='0, 1 . . . 0.2-False'),
+    pytest.param("[ 0, 1 ]", True, id='[ 0, 1 ]-True'),
+    pytest.param("( 0 , 1 )", True, id='( 0 , 1 )-True'),
+    pytest.param("[0, 1].", True, id='[0, 1].-True'),
+    pytest.param("[0, 1]; top_p must be 1", True, id='[0, 1]; top_p must be 1-True'),
+    pytest.param("[(0, 1)]", False, id='[(0, 1)]-False'),  # beyond the grammar's one bracket: unread, so nothing is withdrawn
+    pytest.param("((0, 1))", False, id='((0, 1))-False'),  # beyond the grammar's one bracket: unread, so nothing is withdrawn
 ])
-def test_the_complete_allowed_list_decides_withdrawal_and_learning(api, values, excludes_hint, asynchronous):
+def test_the_complete_allowed_list_decides_withdrawal_and_learning(api, values, excludes_hint):
     refusal = "temperature must be one of " + values
     api.rule = lambda payload: refusal if "temperature" in payload else None
-    call = _caller(PROVIDER_DRIVERS["openai-compatible"].model, asynchronous=asynchronous)
+    call = _caller(PROVIDER_DRIVERS["openai-compatible"].model)
     if excludes_hint:
         _message, usage = call(default_temperature=0.2)
         assert api.temperatures() == [0.2, OMITTED]
@@ -597,14 +585,13 @@ UNREADABLE_LISTS = {
 }
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("node", [("invalid value", {"param": "temperature"}), (KIMI_REFUSAL, {})], ids=["typed", "prose"])
 @pytest.mark.parametrize("values", chosen_rows(UNREADABLE_LISTS.values(), 0, 7), ids=chosen_rows(UNREADABLE_LISTS.keys(), 0, 7))
-def test_a_structured_list_it_cannot_read_whole_withdraws_nothing(api, node, values, asynchronous):
+def test_a_structured_list_it_cannot_read_whole_withdraws_nothing(api, node, values):
     """One unreadable member may be the value that allows the hint: the provider's refusal stands, nothing is learned."""
     message, fields = node
     api.rule = lambda payload: (message, {**fields, "allowed_values": values}) if "temperature" in payload else None
-    call = _caller(PROVIDER_DRIVERS["openai-compatible"].model, asynchronous=asynchronous)
+    call = _caller(PROVIDER_DRIVERS["openai-compatible"].model)
     for origin in ("default_temperature", "temperature"):
         with pytest.raises(Exception, match=message):
             call(**{origin: 0.2})
@@ -619,12 +606,11 @@ def test_an_extreme_structured_member_cannot_break_the_refusal(values):
     assert _plan(_Refused(KIMI_REFUSAL, allowed_values=[0.2, *values]))[0] is None
 
 
-@pytest.mark.parametrize("asynchronous,field,option", [
-    (False, "response_format", {"response_format": {"type": "json_object"}}),
-    (False, "prompt_cache_key", {"cache_affinity": "seat"}),
-    (True, "prompt_cache_key", {"cache_affinity": "seat"}),
-], ids=["sync-response-format", "sync-cache-key", "async-cache-key"])
-def test_a_send_left_unregistered_still_withdraws_its_hint_and_teaches_nothing(api, asynchronous, field, option):
+@pytest.mark.parametrize("field,option", [
+    ("response_format", {"response_format": {"type": "json_object"}}),
+    ("prompt_cache_key", {"cache_affinity": "seat"}),
+], ids=["response-format", "cache-key"])
+def test_a_send_left_unregistered_still_withdraws_its_hint_and_teaches_nothing(api, field, option):
     def rule(payload):
         if payload_effort(payload):
             return "model does not support thinking"
@@ -633,7 +619,7 @@ def test_a_send_left_unregistered_still_withdraws_its_hint_and_teaches_nothing(a
         return "temperature can only be 1" if "temperature" in payload else None
 
     api.rule = rule
-    call = _caller(PROVIDER_DRIVERS["openai-compatible"].model, asynchronous=asynchronous)
+    call = _caller(PROVIDER_DRIVERS["openai-compatible"].model)
     call(default_temperature=0.2, **option)
     assert _sends(api) == [("none", 0.2, "high"), ("none", 0.2, ""), ("none", 0.2, ""), ("none", OMITTED, "")]
     assert _records(api.root) == [], "no candidate was bound to that success"
@@ -695,9 +681,8 @@ def test_a_refused_sibling_field_goes_alone_beside_a_refused_temperature_value(h
     assert reasons == ["provider_unsupported_field"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_field_evidence_and_hint_evidence_never_rewrite_each_other(api, asynchronous):
-    call = _caller(PROVIDER_DRIVERS["openai-compatible"].model, asynchronous=asynchronous)
+def test_field_evidence_and_hint_evidence_never_rewrite_each_other(api):
+    call = _caller(PROVIDER_DRIVERS["openai-compatible"].model)
     api.rule = _only_one
     call(default_temperature=0.2)
     assert api.temperatures() == [0.2, OMITTED]
@@ -733,8 +718,7 @@ def _sends(api):
     return sent
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_prior_dialect_recovery_goes_first_and_the_hint_goes_on_its_rung(api, asynchronous):
+def test_prior_dialect_recovery_goes_first_and_the_hint_goes_on_its_rung(api):
     def rule(payload):
         custom = infer_tool_dialect(payload) == "openai_chat_custom"
         if custom and "temperature" in payload:
@@ -742,7 +726,7 @@ def test_prior_dialect_recovery_goes_first_and_the_hint_goes_on_its_rung(api, as
         return "temperature can only be 1" if "temperature" in payload else None
 
     api.rule = rule
-    call = _caller(PROVIDER_DRIVERS["openai"].model, asynchronous=asynchronous)
+    call = _caller(PROVIDER_DRIVERS["openai"].model)
     _message, usage = call(default_temperature=0.2, tools=TOOLS)
     assert _sends(api) == [("openai_chat_custom", 0.2, "high"), ("function", 0.2, "high"), ("function", OMITTED, "high")]
     assert _applied(usage) == [("pending", HINT_ACTION)]
@@ -752,15 +736,14 @@ def test_prior_dialect_recovery_goes_first_and_the_hint_goes_on_its_rung(api, as
     assert _sends(api) == [("openai_chat_custom", 0.2, "high"), ("function", 0.2, "high")]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_later_dialect_rebuild_does_not_restore_a_withdrawn_hint(api, asynchronous):
+def test_a_later_dialect_rebuild_does_not_restore_a_withdrawn_hint(api):
     def rule(payload):
         if "temperature" in payload:
             return "temperature can only be 1"
         return "custom tools cannot be used" if infer_tool_dialect(payload) == "openai_chat_custom" else None
 
     api.rule = rule
-    call = _caller(PROVIDER_DRIVERS["openai"].model, asynchronous=asynchronous)
+    call = _caller(PROVIDER_DRIVERS["openai"].model)
     _message, usage = call(default_temperature=0.2, tools=TOOLS)
     assert _sends(api) == [
         ("openai_chat_custom", 0.2, "high"), ("openai_chat_custom", OMITTED, "high"), ("function", OMITTED, "high"),
@@ -778,10 +761,9 @@ def test_a_later_dialect_rebuild_does_not_restore_a_withdrawn_hint(api, asynchro
     assert _sends(api) == [("openai_chat_custom", 0.2, "high"), ("function", 0.2, "high")]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_rung_memory_stays_withdrawn_on_the_next_rung_it_reaches(api, asynchronous):
+def test_a_rung_memory_stays_withdrawn_on_the_next_rung_it_reaches(api):
     api.rule = lambda payload: "temperature can only be 1" if "temperature" in payload else None
-    call = _caller(PROVIDER_DRIVERS["openai"].model, asynchronous=asynchronous)
+    call = _caller(PROVIDER_DRIVERS["openai"].model)
     call(default_temperature=0.2, tools=TOOLS)
     assert _sends(api) == [("openai_chat_custom", 0.2, "high"), ("openai_chat_custom", OMITTED, "high")]
 
@@ -798,7 +780,7 @@ def test_the_task_local_rung_keeps_it_withdrawn_and_teaches_nothing(api):
             return "temperature can only be 1"
         if infer_tool_dialect(payload) == "openai_chat_custom":
             return "custom tools cannot be used"
-        return "function tools are not supported" if payload_effort(payload) != "none" else None
+        return "function tools are not supported with reasoning" if payload_effort(payload) != "none" else None
 
     api.rule = rule
     _message, usage = _caller(PROVIDER_DRIVERS["openai"].model)(default_temperature=0.2, tools=TOOLS)
@@ -828,11 +810,8 @@ def test_reasoning_recovery_composes_with_the_withdrawal(api, hint_first):
     assert len(_records(api.root)) == 2
 
 
-@pytest.mark.parametrize(("hint_first", "asynchronous"), [
-    pytest.param(False, False, id='carrier-first-sync'),
-    pytest.param(True, True, id='hint-first-async'),
-])
-def test_a_dropped_carrier_composes_with_the_withdrawal_and_its_memory(api, hint_first, asynchronous):
+@pytest.mark.parametrize("hint_first", [pytest.param(False, id='carrier-first'), pytest.param(True, id='hint-first')])
+def test_a_dropped_carrier_composes_with_the_withdrawal_and_its_memory(api, hint_first):
     def rule(payload):
         carrier_refused = bool(payload_effort(payload))
         if payload.get("temperature", 1) != 1 and (hint_first or not carrier_refused):
@@ -840,7 +819,7 @@ def test_a_dropped_carrier_composes_with_the_withdrawal_and_its_memory(api, hint
         return "model does not support thinking" if carrier_refused else None
 
     api.rule = rule
-    call = _caller(PROVIDER_DRIVERS["openai-compatible"].model, asynchronous=asynchronous)
+    call = _caller(PROVIDER_DRIVERS["openai-compatible"].model)
     call(default_temperature=0.2)
     if hint_first:
         assert _sends(api) == [("none", 0.2, "high"), ("none", OMITTED, "high"), ("none", OMITTED, "")]

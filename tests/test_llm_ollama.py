@@ -9,11 +9,10 @@ from tests._ollama import (
 )
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
-def test_native_guards_are_present_on_every_send(install_http, asynchronous, stream):
+def test_native_guards_are_present_on_every_send(install_http, stream):
     server = install_http(OllamaHTTP())
-    message, usage = chat(asynchronous=asynchronous, stream=stream)
+    message, usage = chat(stream=stream)
     assert message["content"] == "391"
     assert usage["prompt_tokens"] == 25
     assert usage["completion_tokens"] == 4
@@ -26,9 +25,8 @@ def test_native_guards_are_present_on_every_send(install_http, asynchronous, str
         assert body["messages"] == MESSAGES
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("kind", ["json_schema", "json_object"])
-def test_public_chat_carries_structured_output_to_native(install_http, monkeypatch, asynchronous, kind):
+def test_public_chat_carries_structured_output_to_native(install_http, monkeypatch, kind):
     from ouroboros.llm import LLMClient
     from tests._ollama import _compatible_target
 
@@ -40,8 +38,8 @@ def test_public_chat_carries_structured_output_to_native(install_http, monkeypat
     if kind == "json_schema":
         response_format["json_schema"] = {"name": "answer", "schema": schema, "strict": True}
     server = install_http(OllamaHTTP(completed(message={"role": "assistant", "content": '{"value":391}'})))
-    kwargs = dict(messages=MESSAGES, model=TARGET["requested_model"], response_format=response_format, no_proxy=True)
-    message, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    message, usage = client.chat(messages=MESSAGES, model=TARGET["requested_model"], response_format=response_format,
+                                 no_proxy=True)
     assert [body["format"] for body in server.posts] == [schema if kind == "json_schema" else "json"]
     assert message["content"] == '{"value":391}'
     assert usage["response_finish_reason"] == "stop" and "response_status" not in usage
@@ -70,21 +68,21 @@ def test_unrelated_native_400_is_not_reclassified_as_context(install_http):
 
 
 def test_cancellation_propagates_and_closes_native_stream(install_http):
-    class CancelledStream(httpx.AsyncByteStream):
+    class CancelledStream(httpx.SyncByteStream):
         closed = False
 
-        async def __aiter__(self):
+        def __iter__(self):
             yield b'{"message":{"thinking":"unfinished"},"done":false}\n'
             raise asyncio.CancelledError()
 
-        async def aclose(self):
+        def close(self):
             self.closed = True
 
     stream = CancelledStream()
     install_http(OllamaHTTP(lambda _: httpx.Response(200, stream=stream,
                                headers={"Content-Type": "application/x-ndjson"})))
     with pytest.raises(asyncio.CancelledError):
-        chat(asynchronous=True, stream=True)
+        chat(stream=True)
     assert stream.closed, "cancelled native requests must close their connection"
 
 
@@ -97,8 +95,7 @@ def test_discovery_does_not_probe_public_or_other_provider_routes(install_http):
     assert server.gets == []
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_missing_credentials_precede_native_reads_and_send(install_http, asynchronous):
+def test_missing_credentials_precede_native_reads_and_send(install_http):
     from ouroboros import capability_evidence as ce
     from ouroboros.llm_attempt import ConnectionUnavailable
 
@@ -107,7 +104,7 @@ def test_missing_credentials_precede_native_reads_and_send(install_http, asynchr
     ce.probe(ce.canonical_evidence_root(), provider=target["provider"], base_url=target["base_url"],
              model=target["requested_model"], target=target, force=True)
     with pytest.raises(ConnectionUnavailable):
-        chat(asynchronous=asynchronous, target=target, window=80000)
+        chat(target=target, window=80000)
 
 
 def test_known_lan_ollama_recovery_reads_the_same_model_behind_its_route_header(install_http):
@@ -175,7 +172,7 @@ def _one_connection(monkeypatch, named, **fields):
                          ids=["not-chosen", "15-minutes", "30-minutes", "unknown-word"])
 def test_a_connections_keep_alive_goes_with_every_native_generation(install_http, monkeypatch, named, stored, sent):
     """Ollama starts its unload timer anew with each request, so the connection's choice goes with every request of
-    ours that uses the model: a chat on either client, the copy a strict template has the host send again, and the
+    ours that uses the model: a chat, the copy a strict template has the host send again, and the
     Test of Settings and setup. Nothing chosen, or a stored word that is no choice, sends no field: the server's own
     setting decides."""
     from ouroboros.gateway.models import _run_provider_test_with_settings
@@ -184,12 +181,11 @@ def test_a_connections_keep_alive_goes_with_every_native_generation(install_http
     settings = _one_connection(monkeypatch, named, ollama_keep_alive=stored)
     server = install_http(OllamaHTTP(lambda body: completed() if len(server.posts) > 1 else httpx.Response(
         500, json={"error": "conversation roles must alternate"}), template_source="gguf_chat_template"))
-    client, turns = LLMClient(), [*MESSAGES, {"role": "user", "content": "And 18 × 23?"}]
-    client.chat(turns, model=settings["OUROBOROS_MODEL"], no_proxy=True)
-    asyncio.run(client.chat_async(turns, model=settings["OUROBOROS_MODEL"], no_proxy=True))
+    turns = [*MESSAGES, {"role": "user", "content": "And 18 × 23?"}]
+    LLMClient().chat(turns, model=settings["OUROBOROS_MODEL"], no_proxy=True)
     assert _run_provider_test_with_settings("openai-compatible", dict(settings), *(["lab"] if named else [])) == {"ok": True}
-    assert len(server.posts) == 4, "the refused chat, its second copy, the async chat and the Test"
-    assert [body.get("keep_alive", "absent") for body in server.posts] == [sent or "absent"] * 4
+    assert len(server.posts) == 3, "the refused chat, its second copy and the Test"
+    assert [body.get("keep_alive", "absent") for body in server.posts] == [sent or "absent"] * 3
 
 
 @pytest.mark.parametrize("base_url,program", [("http://127.0.0.1:8080/v1", LlamaCppHTTP), ("https://ollama.example/v1", GatewayHTTP)],
@@ -210,15 +206,12 @@ def test_a_keep_alive_choice_is_never_sent_to_v1(install_http, monkeypatch, base
     install_http(recorded)
     for stored in ("", "30m"):
         settings = _one_connection(monkeypatch, True, base_url=base_url, ollama_keep_alive=stored)
-        client = LLMClient()
-        client.chat(MESSAGES, model=settings["OUROBOROS_MODEL"], no_proxy=True)
-        asyncio.run(client.chat_async(MESSAGES, model=settings["OUROBOROS_MODEL"], no_proxy=True))
-    assert len(bodies) == 4 and bodies[:2] == bodies[2:] and not any("keep_alive" in body for body in bodies)
+        LLMClient().chat(MESSAGES, model=settings["OUROBOROS_MODEL"], no_proxy=True)
+    assert len(bodies) == 2 and bodies[0] == bodies[1] and "keep_alive" not in bodies[1]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_identified_ollama_with_unavailable_ps_never_falls_back_to_v1(install_http, asynchronous):
-    from ouroboros.llm_ollama import is_ollama, is_ollama_async, OllamaIntegrityError
+def test_identified_ollama_with_unavailable_ps_never_falls_back_to_v1(install_http):
+    from ouroboros.llm_ollama import is_ollama, OllamaIntegrityError
 
     asked = []
 
@@ -230,10 +223,7 @@ def test_identified_ollama_with_unavailable_ps_never_falls_back_to_v1(install_ht
     target = {**TARGET, "base_url": "http://127.0.0.1:11439/v1"}
     for _ in range(2):
         with pytest.raises(OllamaIntegrityError) as raised:
-            if asynchronous:
-                asyncio.run(is_ollama_async(target))
-            else:
-                is_ollama(target)
+            is_ollama(target)
         assert raised.value.code == "ollama_route_unsettled"
     # The identity is saved only after every read agreed; a withheld discovery
     # is asked again and never turns into a /v1 send.
@@ -270,9 +260,8 @@ def test_physical_attempt_records_requested_effort_and_actual_native_allowance(m
     assert attempt.effort["sent_state"] == ("explicit" if sent else "omitted")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("explicit,expected", [(None, 733.25), (19.5, 19.5)])
-def test_native_dispatch_obeys_shared_transport_timeout(install_http, monkeypatch, asynchronous, explicit, expected):
+def test_native_dispatch_obeys_shared_transport_timeout(install_http, monkeypatch, explicit, expected):
     from ouroboros import config
 
     monkeypatch.setattr(config, "get_llm_transport_read_timeout_sec", lambda: 733.25)
@@ -285,12 +274,11 @@ def test_native_dispatch_obeys_shared_transport_timeout(install_http, monkeypatc
         return server(request)
 
     install_http(handler)
-    chat(asynchronous=asynchronous, timeout=explicit)
+    chat(timeout=explicit)
     assert read_timeouts == [expected]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_padded_refusal_reads_nominal_loaded_window_before_propagating(install_http, monkeypatch, asynchronous):
+def test_padded_refusal_reads_nominal_loaded_window_before_propagating(install_http, monkeypatch):
     from ouroboros import llm_ollama
     from ouroboros.size_refusal import from_exception
 
@@ -301,7 +289,7 @@ def test_padded_refusal_reads_nominal_loaded_window_before_propagating(install_h
     monkeypatch.setattr(llm_ollama, "record_window", lambda target, window, **kw: (
         recorded.append(window) or record_window(target, window, **kw)))
     with pytest.raises(httpx.HTTPStatusError) as raised:
-        chat(asynchronous=asynchronous)
+        chat()
     assert from_exception(raised.value).window == 80_128
     assert from_exception(raised.value).token_window == 80_000
     assert recorded == [80_000], "physical padding must not erase the nominal serving capacity witness"
@@ -326,14 +314,13 @@ def test_refusal_without_post_ps_keeps_only_observed_nominal_window(install_http
     assert (refusal.window, refusal.token_window) == (80_128, 0 if requested else preflight_window)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_native_ndjson_size_error_reaches_existing_refusal_parser(install_http, asynchronous):
+def test_native_ndjson_size_error_reaches_existing_refusal_parser(install_http):
     from ouroboros.size_refusal import from_exception
 
     install_http(OllamaHTTP([{"error": "request (90068 tokens) exceeds the available context size "
                                       "(80128 tokens), try increasing it"}]))
     with pytest.raises(Exception) as raised:
-        chat(asynchronous=asynchronous, stream=True)
+        chat(stream=True)
     refusal = from_exception(raised.value)
     assert refusal is not None
     assert (refusal.requested, refusal.window, refusal.token_window) == (90_068, 80_128, 80_000)
@@ -360,8 +347,7 @@ def test_fake_ollama_negative_control_unguarded_20216_tokens_silently_loses_hist
     assert len(server.posts) == 2
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_native_identity_survives_restart_and_unrelated_window_evidence(tmp_path, monkeypatch, install_http, asynchronous):
+def test_native_identity_survives_restart_and_unrelated_window_evidence(tmp_path, monkeypatch, install_http):
     from ouroboros import capability_evidence as ce, llm_ollama
 
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
@@ -379,8 +365,6 @@ def test_native_identity_survives_restart_and_unrelated_window_evidence(tmp_path
     install_http(handler)
 
     def discover():
-        if asynchronous:
-            return asyncio.run(llm_ollama.is_ollama_async(target))
         return llm_ollama.is_ollama(target)
 
     assert discover()
@@ -395,8 +379,7 @@ def test_native_identity_survives_restart_and_unrelated_window_evidence(tmp_path
     assert asked == ["/api/version", "/api/ps", "/api/show"], "a known native route must not re-probe then fall back to /v1"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_native_identity_persistence_failure_never_authorizes_v1_fallback(tmp_path, monkeypatch, install_http, asynchronous):
+def test_native_identity_persistence_failure_never_authorizes_v1_fallback(tmp_path, monkeypatch, install_http):
     from ouroboros import capability_evidence as ce, llm_ollama
 
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
@@ -404,22 +387,18 @@ def test_native_identity_persistence_failure_never_authorizes_v1_fallback(tmp_pa
     server = install_http(OllamaHTTP())
     target = {**TARGET, "base_url": "http://127.0.0.1:11452/v1"}
     with pytest.raises(llm_ollama.OllamaIntegrityError):
-        if asynchronous:
-            asyncio.run(llm_ollama.is_ollama_async(target))
-        else:
-            llm_ollama.is_ollama(target)
+        llm_ollama.is_ollama(target)
     assert server.gets == ["/api/version", "/api/ps"]
     assert len(server.shows) == 1
     assert server.posts == []
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("status,error", [
     (200, "Unexpected endpoint or method. (GET /api/version)"),
     (200, {"code": 404, "message": "File Not Found", "type": "not_found_error"}),
     (404, "not found"), (501, "not implemented"),
 ])
-def test_passive_non_ollama_lookup_reuses_the_negative_verdict(install_http, monkeypatch, asynchronous, status, error):
+def test_passive_non_ollama_lookup_reuses_the_negative_verdict(install_http, monkeypatch, status, error):
     from ouroboros import llm_ollama
 
     server = LlamaCppHTTP()
@@ -432,7 +411,7 @@ def test_passive_non_ollama_lookup_reuses_the_negative_verdict(install_http, mon
     target = {**TARGET, "base_url": "http://127.0.0.1:11462/v1"}
 
     def discover():
-        return asyncio.run(llm_ollama.is_ollama_async(target)) if asynchronous else llm_ollama.is_ollama(target)
+        return llm_ollama.is_ollama(target)
 
     assert not discover()
     assert server.paths == [("GET", "/api/version")]
@@ -448,10 +427,8 @@ def test_passive_non_ollama_lookup_reuses_the_negative_verdict(install_http, mon
     assert server.paths == [("GET", "/api/version")] * 3, "a route error asks again"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("version_reply", ["ollama", "unreachable"])
-def test_native_404_keeps_identity_when_ollama_answers_or_address_is_unreachable(
-        install_http, asynchronous, version_reply):
+def test_native_404_keeps_identity_when_ollama_answers_or_address_is_unreachable(install_http, version_reply):
     from ouroboros import capability_evidence as ce, llm_ollama
 
     target = {**TARGET, "base_url": "http://127.0.0.1:11465/v1"}
@@ -466,7 +443,7 @@ def test_native_404_keeps_identity_when_ollama_answers_or_address_is_unreachable
 
     install_http(handler)
     with pytest.raises(httpx.HTTPStatusError) as raised:
-        chat(target=dict(target), asynchronous=asynchronous)
+        chat(target=dict(target))
     assert raised.value.response.status_code == 404
     assert "not found" in raised.value.response.text, "Ollama's own 404 is shown as it is"
     assert llm_ollama.is_ollama(target)
@@ -484,8 +461,7 @@ def test_single_label_ollama_host_is_discovered_but_public_one_is_not(install_ht
     assert server.gets[:1] == ["/api/version"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_identity_needs_version_ps_and_show_and_is_saved_after_all_of_them(tmp_path, install_http, asynchronous):
+def test_identity_needs_version_ps_and_show_and_is_saved_after_all_of_them(tmp_path, install_http):
     from ouroboros import capability_evidence as ce, llm_ollama
 
     order = []
@@ -498,8 +474,7 @@ def test_identity_needs_version_ps_and_show_and_is_saved_after_all_of_them(tmp_p
 
     install_http(handler)
     target = {**TARGET, "base_url": "http://127.0.0.1:11466/v1"}
-    found = asyncio.run(llm_ollama.is_ollama_async(target)) if asynchronous else llm_ollama.is_ollama(target)
-    assert found
+    assert llm_ollama.is_ollama(target)
     assert order == [("/api/version", False), ("/api/ps", False), ("/api/show", False)]
     assert server.shows == [{"model": "mock-model"}]
     assert ce._read(ce.canonical_evidence_root())["native_protocols"]
@@ -577,9 +552,8 @@ def test_show_signal_accepts_an_unpulled_model_but_rejects_a_mimic(install_http,
     assert bool(ce._read(ce.canonical_evidence_root()).get("native_protocols")) is found
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("failure", [408, 429, 503, "malformed", httpx.ReadTimeout, httpx.ConnectError, httpx.ProxyError, "lan-down"])
-def test_first_version_unknown_withholds_every_real_send(install_http, monkeypatch, asynchronous, failure):
+def test_first_version_unknown_withholds_every_real_send(install_http, monkeypatch, failure):
     """A busy, unreachable or cut-short read withholds the send; a refused one (401/403) states nothing and
     belongs to ``test_llm_ollama_gateway``."""
     from tests._ollama import _compatible_target
@@ -602,10 +576,7 @@ def test_first_version_unknown_withholds_every_real_send(install_http, monkeypat
     client = LLMClient()
     for _ in range(2):
         with pytest.raises(llm_ollama.OllamaRouteUnsettledError) as caught:
-            if asynchronous:
-                asyncio.run(client.chat_async(MESSAGES, model=TARGET["requested_model"]))
-            else:
-                client.chat(MESSAGES, model=TARGET["requested_model"])
+            client.chat(MESSAGES, model=TARGET["requested_model"])
         from ouroboros.transport_custody import is_pre_dispatch_transport_failure
         verdict = classify_llm_exception(caught.value)
         assert is_pre_dispatch_transport_failure(caught.value)
@@ -622,8 +593,7 @@ def test_first_version_unknown_withholds_every_real_send(install_http, monkeypat
     assert paths == ["/api/version"] * 2
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_expired_negative_does_not_authorize_chat_on_a_busy_address(install_http, monkeypatch, asynchronous):
+def test_expired_negative_does_not_authorize_chat_on_a_busy_address(install_http, monkeypatch):
     from tests._ollama import _compatible_target
     from ouroboros.llm import LLMClient
     from ouroboros import llm_ollama
@@ -646,17 +616,13 @@ def test_expired_negative_does_not_authorize_chat_on_a_busy_address(install_http
     for _ in range(2):
         client = LLMClient()
         with pytest.raises(llm_ollama.OllamaRouteUnsettledError):
-            if asynchronous:
-                asyncio.run(client.chat_async(MESSAGES, model=TARGET["requested_model"]))
-            else:
-                client.chat(MESSAGES, model=TARGET["requested_model"])
+            client.chat(MESSAGES, model=TARGET["requested_model"])
     assert server.paths == [("GET", "/api/version")]
     assert versions == [False, True, True]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("status", [429, 503])
-def test_native_404_and_busy_version_retain_protocol(install_http, asynchronous, status):
+def test_native_404_and_busy_version_retain_protocol(install_http, status):
     from ouroboros import llm_ollama
     target = dict(TARGET)
     server = install_http(OllamaHTTP(httpx.Response(404, json={"error": "missing model"})))
@@ -667,18 +633,17 @@ def test_native_404_and_busy_version_retain_protocol(install_http, asynchronous,
         return server(request)
     install_http(handler)
     with pytest.raises(httpx.HTTPStatusError) as caught:
-        chat(target=target, asynchronous=asynchronous)
+        chat(target=target)
     assert caught.value.response.status_code == 404
     assert len(server.posts) == 1 and llm_ollama.is_ollama(target)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_malformed_ndjson_has_typed_physical_failure(install_http, asynchronous):
+def test_malformed_ndjson_has_typed_physical_failure(install_http):
     from ouroboros.llm_ollama_wire import OllamaIntegrityError
     from ouroboros.usage_accounting import last_physical_attempt_capture
     server = install_http(OllamaHTTP(lambda _: httpx.Response(200, content=b'{broken\n')))
     with pytest.raises(OllamaIntegrityError, match="invalid NDJSON"):
-        chat(asynchronous=asynchronous, stream=True)
+        chat(stream=True)
     assert len(server.posts) == 1
     capture = last_physical_attempt_capture()
     assert capture is not None
@@ -724,9 +689,8 @@ def test_history_guard_requires_both_native_request_flags(install_http, monkeypa
         assert not caught.value.retryable and not server.posts
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("previous", ["native", "compatible"])
-def test_old_replacement_withholds_generation_even_after_recent_success(install_http, monkeypatch, asynchronous, previous):
+def test_old_replacement_withholds_generation_even_after_recent_success(install_http, monkeypatch, previous):
     from tests._ollama import _compatible_target
     from ouroboros.llm import LLMClient
     from ouroboros.llm_ollama import OllamaRouteUnsettledError
@@ -746,7 +710,7 @@ def test_old_replacement_withholds_generation_even_after_recent_success(install_
     install_http(handle)
     client = LLMClient()
     def send():
-        return asyncio.run(client.chat_async(MESSAGES, model=model)) if asynchronous else client.chat(MESSAGES, model=model)
+        return client.chat(MESSAGES, model=model)
 
     assert send()[0]["content"] == ("391" if previous == "native" else "from llama.cpp")
     initial = False
@@ -755,9 +719,8 @@ def test_old_replacement_withholds_generation_even_after_recent_success(install_
     assert not caught.value.retryable and sends == ["/api/chat" if previous == "native" else "/v1/chat/completions"]
 
 
-@pytest.mark.parametrize("asynchronous,previous", [(True, "compatible"), (False, "native"),
-                                                   (True, "native"), (False, "compatible")])
-def test_slot_wait_rechecks_the_program_before_the_only_post(install_http, monkeypatch, tmp_path, asynchronous, previous):
+@pytest.mark.parametrize("previous", ["native", "compatible"])
+def test_slot_wait_rechecks_the_program_before_the_only_post(install_http, monkeypatch, tmp_path, previous):
     from ouroboros import model_concurrency as slots, usage_accounting as ua
     from ouroboros.llm import LLMClient
     from ouroboros.llm_ollama import OllamaUpgradeRequired
@@ -786,10 +749,7 @@ def test_slot_wait_rechecks_the_program_before_the_only_post(install_http, monke
     client, model = LLMClient(), target["capability_route"]["model"]
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="queue", root_task_id="queue")):
         with pytest.raises(OllamaUpgradeRequired, match="Upgrade to 0.12.6"):
-            if asynchronous:
-                asyncio.run(client.chat_async(MESSAGES, model=model))
-            else:
-                client.chat(MESSAGES, model=model)
+            client.chat(MESSAGES, model=model)
     assert queued and not server.posts and ("POST", "/v1/chat/completions") not in compatible.paths
     [prepared] = attempt_rows_in_start_order(tmp_path)
     assert prepared["state"] == "released"
@@ -858,7 +818,7 @@ def test_old_version_on_an_address_without_ps_needs_program_evidence(install_htt
 
 def test_a_client_of_ones_own_server_opens_connections_a_send_can_cut(monkeypatch):
     """``_client_options``: at a loopback address or with no proxy configured every request opens its own connection,
-    recorded where it opens (``net_transport.cuttable_transport``), sync and async; a private address behind a
+    recorded where it opens (``net_transport.cuttable_transport``); a private address behind a
     configured proxy keeps the default transport, whose environment mounts reach it."""
     from ouroboros import llm_ollama, net_transport
 
@@ -866,10 +826,9 @@ def test_a_client_of_ones_own_server_opens_connections_a_send_can_cut(monkeypatc
     with monkeypatch.context() as unproxied:
         unproxied.setattr(net_transport, "env_proxies_configured", lambda: False)
         for target in (loopback, lan):
-            for asynchronous, backend in ((False, net_transport._RecordingBackend), (True, net_transport._RecordingAsyncBackend)):
-                options = llm_ollama._client_options(target, 5.0, async_client=asynchronous)
-                assert type(options["transport"]._pool._network_backend) is backend
-                assert options["follow_redirects"] is False and options["trust_env"] is False  # no proxy to read
+            options = llm_ollama._client_options(target, 5.0)
+            assert type(options["transport"]._pool._network_backend) is net_transport._RecordingBackend
+            assert options["follow_redirects"] is False and options["trust_env"] is False  # no proxy to read
     monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
     monkeypatch.setenv("NO_PROXY", "")
     assert "transport" in llm_ollama._client_options(loopback, 5.0)
@@ -877,9 +836,7 @@ def test_a_client_of_ones_own_server_opens_connections_a_send_can_cut(monkeypatc
     assert "transport" not in proxied and proxied["trust_env"] is True
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_reply_states_the_amount_its_attempt_row_settled_from_the_owners_tariff(install_http, monkeypatch, tmp_path,
-                                                                                  asynchronous):
+def test_a_reply_states_the_amount_its_attempt_row_settled_from_the_owners_tariff(install_http, monkeypatch, tmp_path):
     """The owner's tariff prices a native Ollama reply once, in its attempt's settlement; the reply shows that row's
     amount, carried by the attempt's own capture, and reads the ledger no second time."""
     import json
@@ -901,7 +858,7 @@ def test_a_reply_states_the_amount_its_attempt_row_settled_from_the_owners_tarif
     monkeypatch.setattr(llm_ollama, "_result", shown)
     install_http(OllamaHTTP())
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="manual", root_task_id="manual")):
-        _message, usage = chat(asynchronous=asynchronous)
+        _message, usage = chat()
     [row] = attempt_rows_in_start_order(tmp_path)
     assert usage["cost"] == row["cost_usd"] == pytest.approx((25 * 2.0 + 4 * 10.0) / 1e6)
     assert (usage["price_source"], usage["cost_estimated"], row["cost_final"]) == ("manual", True, False)

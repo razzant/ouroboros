@@ -592,10 +592,15 @@ def _widget_schema_findings(skill_dir: pathlib.Path, manifest: Optional[SkillMan
         if row.get("entry_type") != "module":
             continue
         if eligible is None:
-            from ouroboros.skill_loader import _iter_payload_files
+            from ouroboros.skill_loader import SkillPayloadUnreadable, _iter_payload_files
 
             root = skill_dir.resolve()
-            eligible = {p.relative_to(root).as_posix() for p in _iter_payload_files(root)}
+            try:
+                eligible = {p.relative_to(root).as_posix() for p in _iter_payload_files(root)}
+            except SkillPayloadUnreadable as exc:
+                findings.append({"item": "widget_assets_exist", "source": row["source"], "verified": True, "ok": False,
+                                 "detail": str(exc)})
+                continue
         paths = [row["entry"], *row["assets"]]
         missing = [p for p in paths if p not in eligible or any(
             part.is_symlink() for part in (root / p, *(root / p).parents)

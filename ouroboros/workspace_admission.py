@@ -816,7 +816,7 @@ def compose_workspace_block(
         + f"workspace_mode: {workspace_mode or 'external'}\n"
         f"memory_mode: {memory_mode}\n"
         f"{render_workspace_preflight_summary(workspace_preflight)}\n"
-        "The project's own instructions, where its root has them (AGENTS.md, CONTRIBUTING.md, README), come before the first edit.\n"
+        "Before editing, account for target-repo docs or root-level instructions if present.\n"
         "Dependencies may be installed inside the project; a system-wide or global install is for runtime_mode=pro or cyber_pro and must run without prompts.\n"
         "Task-local Git (clone, branch, commit, push to task-local remotes) is allowed when the task needs it; Ouroboros still protects its own repo and data paths.\n"
         "A Git folder's changes are compared with the preflight base; an ordinary folder's stay in place with captured output references, without a Git patch or a promise of full rollback.\n"

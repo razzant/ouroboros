@@ -246,26 +246,14 @@ def test_runtime_policy_blocks_are_semantic_tool_failures():
     assert _extract_result_metadata("write_file", cognitive, False)["status"] == "ok"
 
 
-def test_artifact_registered_flag_set_from_full_result():
-    # The legacy substring fallback remains only for non-process producers.
-    long_tail = "log line\n" * 500
-    result = long_tail + "\nARTIFACT_OUTPUTS:\n- registered output /x -> artifact_store:x"
-    assert _extract_result_metadata(
-        "write_file", result, False,
-    ).get("artifact_registered") is True
-    assert "artifact_registered" not in _extract_result_metadata(
-        "stop_service", result, False,
-    )
-
-    typed = ToolResult(
-        status="ok",
-        code="OK",
-        text=result,
-        meta={"artifact_registered": True},
-    )
-    assert _extract_result_metadata(
-        "stop_service", result, False, typed,
-    ).get("artifact_registered") is True
+def test_a_registered_file_is_a_typed_fact_never_a_word_in_the_text():
+    """A read of a log that quotes the word, a foreign tool that writes it and an editor that states no fact have put
+    no file among the task's results."""
+    result = "log line\n" * 500 + "\nARTIFACT_OUTPUTS:\n- registered output /x -> artifact_store:x"
+    typed = ToolResult(status="ok", code="OK", text=result, meta={"artifact_registered": True})
+    for tool in ("read_file", "write_file", "stop_service", "mcp_notes__read", "ext_1_r_x_notes"):
+        assert "artifact_registered" not in _extract_result_metadata(tool, result, False), tool
+        assert _extract_result_metadata(tool, result, False, typed).get("artifact_registered") is True, tool
 
     partial_failure = ToolResult(
         status="error",

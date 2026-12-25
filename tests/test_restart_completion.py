@@ -92,7 +92,6 @@ ouroboros.tools.shell_process.kill_all_tracked_subprocesses = lambda **kw: []
 ouroboros.tools.services.kill_all_services = lambda *a, **kw: []
 ouroboros.workspace_executor.kill_all_foreground = lambda *a, **kw: []
 ouroboros.extension_companion.panic_kill_all = lambda **kw: []
-platform_layer.kill_process_on_port = lambda port: None
 platform_layer.request_process_tree_kill = lambda proc: {"requested": True, "pid": proc.pid}
 process_custody.kill_process_tree = lambda proc: None
 
@@ -335,7 +334,6 @@ def test_restart_fallback_runs_pin_handoff_before_retained_executor_cleanup(monk
     monkeypatch.setattr(server, "stop_owned_work", lambda root: calls.append(("owned-stop", {"root": root})))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda: calls.append(("companions", {})))
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda port: pytest.fail("restart must not kill an unrelated listener by port"))
     server._emergency_process_cleanup()
     assert [name for name, kw in calls] == ["workers", "pin", "owned-stop", "companions"]
     assert calls[0][1]["preserve_pending"] is True

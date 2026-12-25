@@ -93,9 +93,8 @@ def test_the_rearmed_contract_never_rewrites_an_already_sent_row(tmp_path):
 
 @pytest.mark.parametrize("choice", ["wait", "finish"])
 def test_pending_review_rides_beside_the_verb_and_is_recorded_on_every_answer(tmp_path, choice):
-    """WP-7: the optional wait/finish choice is a sibling of ``acceptance_subject``,
-    never an extra key that invalidates the body, and every control answer records
-    it (an answer without the key means wait)."""
+    """WP-7: the optional wait/finish choice is never an extra key that invalidates the
+    body, and every control answer records it (an answer without the key means wait)."""
     from tests.test_delivery_control_lineage import _start_control_episode
     from ouroboros.loop_delivery import completion_observation, consume_completion_request
     from ouroboros.tools.control_runtime import stage_completion_request

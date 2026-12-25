@@ -34,7 +34,6 @@ def no_network(monkeypatch):
         raise AssertionError("owner-wait model-state fixture attempted a provider/catalog call")
 
     monkeypatch.setattr("ouroboros.llm.LLMClient.chat", refuse)
-    monkeypatch.setattr("ouroboros.llm.LLMClient.chat_async", refuse)
     monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", refuse)
     monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "max")
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")

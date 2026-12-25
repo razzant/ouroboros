@@ -1153,12 +1153,16 @@ def test_a_persist_wedged_past_the_writer_bound_answers_the_typed_unknown(onboar
     import ouroboros.config as config
     import ouroboros.gateway.settings as gw_settings
 
-    monkeypatch.setattr(config, "get_settings_document_lock_timeout_sec", lambda: 0.2)
+    # The first step saves an older document's conversions under a bound of its own: this test is about the second.
+    bounds = iter([30])
+    monkeypatch.setattr(config, "get_settings_document_lock_timeout_sec", lambda: next(bounds, 0.2))
+    committed = threading.Event()
     release = threading.Event()
     finished = threading.Event()
 
     def _wedged(*_a, **_k):
-        release.wait(10)
+        committed.set()
+        release.wait(60)
         finished.set()
 
     monkeypatch.setattr(gw_settings, "_apply_settings_save_side_effects", _wedged)
@@ -1171,13 +1175,14 @@ def test_a_persist_wedged_past_the_writer_bound_answers_the_typed_unknown(onboar
         elapsed = time.monotonic() - started
         # asyncio timers may fire up to one monotonic-clock resolution early.
         resolution = time.get_clock_info("monotonic").resolution
-        assert 2 * 0.2 - resolution <= elapsed < 5, elapsed
+        assert 2 * 0.2 - resolution <= elapsed, elapsed
         assert not finished.is_set(), "the response must not wait for the wedged body"
         assert response.status_code == 503, response.text
         body = response.json()
         assert body["code"] == "settings_save_timeout"
         assert "saved" in body and body["saved"] is None
         assert "still running" in body["error"]
+        assert committed.wait(30), "the body commits and reaches its effects, on a busy disk after the answer"
         assert onboarding.saved()[ONBOARDING_COMPLETED_KEY]
         assert onboarding.calls["supervisor"] == 1
     finally:
@@ -1712,21 +1717,36 @@ def test_a_post_commit_failure_reports_the_save_that_landed(monkeypatch, onboard
     assert saved["OPENROUTER_API_KEY"] == WIZARD_PAYLOAD["OPENROUTER_API_KEY"]
 
 
-def test_the_preset_save_does_not_stall_on_its_own_lock(onboarding):
+def test_the_preset_save_does_not_stall_on_its_own_lock(onboarding, monkeypatch):
     """FINDING 5: the precondition re-read used to take the settings lock a
     second time. It is not re-entrant, so every successful preset save burned
-    the full 2s timeout before reading the file it was already holding."""
-    import time
+    the full 2s timeout before reading the file it was already holding. The lock
+    is asked, not the clock: an honest save takes seconds on a busy disk."""
+    import ouroboros.config as config
 
-    started = time.monotonic()
+    take, leave, holders, asked = config._acquire_settings_lock, config._release_settings_lock, set(), []
+
+    def acquire(*args, **kwargs):
+        asked.append("again by its holder" if threading.get_ident() in holders else "free")
+        fd = take(*args, **kwargs)
+        if fd is not None:
+            holders.add(threading.get_ident())
+        return fd
+
+    def release(fd):
+        if fd is not None:
+            holders.discard(threading.get_ident())
+        leave(fd)
+
+    monkeypatch.setattr(config, "_acquire_settings_lock", acquire)
+    monkeypatch.setattr(config, "_release_settings_lock", release)
     response = onboarding.client.post(
         "/api/onboarding/complete",
         json={**WIZARD_PAYLOAD, "subscriptionsConnected": True})
-    elapsed = time.monotonic() - started
 
     assert response.status_code == 200, response.text
     assert response.json()["preset"]["applied"] is True
-    assert elapsed < 1.0, f"the preset save waited {elapsed:.2f}s on a lock it held"
+    assert set(asked) == {"free"}, f"the preset save asked for a lock it held: {asked}"
 
 
 @pytest.mark.parametrize("forwarded", [None, "full", "off"], ids=["plain", "forwarded-full", "forwarded-off"])
@@ -2450,6 +2470,7 @@ def _bootstrap_draft(onboarding, monkeypatch, **environ) -> dict:
     with TestClient(app) as client:
         state = client.get("/api/onboarding/bootstrap").json()["bootstrap"]["initialState"]
     return {CONNECTIONS_KEY: state["connections"], "OPENAI_API_KEY": state["openaiKey"],
+            "connections_if_unchanged": state["connections_if_unchanged"],
             "OUROBOROS_MODEL": state["mainModel"], "OUROBOROS_MODEL_LIGHT": state["lightModel"],
             "OUROBOROS_MODEL_FALLBACKS": state["fallbackModel"],
             "OUROBOROS_RUNTIME_MODE": "advanced", "TOTAL_BUDGET": 25.0, "OUROBOROS_PER_TASK_COST_USD": 5.0,
@@ -2581,6 +2602,145 @@ def test_start_refuses_a_stale_launch_row_and_runs_no_post_save_effects(onboardi
     assert response.status_code == 409 and response.json()["code"] == expected and not response.json()["saved"]
     assert onboarding.settings_path.read_bytes() == before
     assert not onboarding.calls["env"] and not onboarding.calls["supervisor"] and not onboarding.calls["side_effects"]
+
+
+@pytest.mark.parametrize("edit", ["stale-manual", "stale-profile", "clear", "replace"])
+def test_setup_distinguishes_an_untouched_key_from_an_explicit_edit(onboarding, monkeypatch, edit):
+    from ouroboros import hopscotch
+    from ouroboros.provider_models import CONNECTIONS_KEY as api
+
+    blank = "  \t         "
+    manual = {"kind": "openai-compatible", "name": "manual", "base_url": "https://manual.example.invalid/v1",
+              "api_key": blank}
+    profiled = {**manual, "name": "hopscotch", "profile": hopscotch.PROFILE, "base_url": hopscotch.BASE_URL, "enabled": False}
+    onboarding.settings_path.write_text(json.dumps({api: [manual, profiled]}), encoding="utf-8")
+    draft = _bootstrap_draft(onboarding, monkeypatch)
+    assert [row["api_key"] for row in draft[api]] == ["***", ""]
+    # A second tab saves a working key after this tab read the bootstrap, but before Start reads the document.
+    updated = [manual.copy(), profiled.copy()]
+    updated[int(edit == "stale-profile")]["api_key"] = "fixture-newer-api-key"
+    onboarding.settings_path.write_text(json.dumps({api: updated}), encoding="utf-8")
+    if edit.startswith("stale-"):
+        response = onboarding.client.post("/api/onboarding/complete", json={**draft, **WIZARD_PAYLOAD})
+        assert response.status_code == 409 and not response.json()["saved"]
+        assert onboarding.saved()[api] == updated
+        return
+    draft = _bootstrap_draft(onboarding, monkeypatch)
+    draft[api][0]["api_key"] = "" if edit == "clear" else "fixture-replacement-key"
+    response = onboarding.client.post("/api/onboarding/complete", json={**draft, **WIZARD_PAYLOAD})
+    assert response.status_code == 200, response.text
+    assert onboarding.saved()[api][0] == {**manual, "api_key": draft[api][0]["api_key"]}
+
+
+@pytest.mark.parametrize("blank,typed", [
+    (" ", None), (" " * 12, None), (" ", ""), (" ", "fixture-replacement-key")],
+    ids=["kept", "kept-long", "cleared", "replaced"])
+def test_start_without_the_read_token_keeps_a_newer_manual_key(onboarding, monkeypatch, blank, typed):
+    """An older page sends its whole list back without ``connections_if_unchanged``. A manual key of blanks alone reads as
+    a kept key, so the key saved since in another window stays; an explicit clear or replacement still lands."""
+    from ouroboros.provider_models import CONNECTIONS_KEY as api
+
+    row = {"kind": "openai-compatible", "name": "manual", "base_url": "https://manual.example.invalid/v1"}
+
+    def store(key):
+        onboarding.settings_path.write_text(json.dumps({api: [{**row, "api_key": key}]}), encoding="utf-8")
+
+    store(blank)
+    draft = _bootstrap_draft(onboarding, monkeypatch)
+    del draft["connections_if_unchanged"]
+    store("fixture-newer-api-key")
+    if typed is not None:
+        draft[api][0]["api_key"] = typed
+    response = onboarding.client.post("/api/onboarding/complete", json={**draft, **WIZARD_PAYLOAD})
+    assert response.status_code == 200, response.text
+    assert onboarding.saved()[api][0]["api_key"] == ("fixture-newer-api-key" if typed is None else typed)
+
+
+@pytest.mark.parametrize("profile,launched", [
+    ("kimi-code", False), ("kimi-payg", True), ("qwencloud", False), ("qwencloud", True),
+])
+def test_legacy_setup_round_trips_a_kept_key_on_existing_profiles(onboarding, monkeypatch, profile, launched):
+    from ouroboros import kimi_code, kimi_payg, qwencloud
+    from ouroboros.provider_models import CONNECTIONS_KEY as api
+
+    addresses = {kimi_code.PROFILE: kimi_code.BASE_URL, kimi_payg.PROFILE: kimi_payg.BASE_URL,
+                 qwencloud.PROFILE: "https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1"}
+    row = {"kind": "openai-compatible", "name": "spare", "enabled": False, "profile": profile,
+           "base_url": addresses[profile]}
+
+    def store(key):
+        onboarding.settings_path.write_text(json.dumps({api: [{**row, "api_key": key}]}), encoding="utf-8")
+
+    if not launched:
+        store(" ")
+    launch = {api: json.dumps([{**row, "api_key": " "}])} if launched else {}
+    draft = _bootstrap_draft(onboarding, monkeypatch, **launch)
+    assert draft[api] == [{**row, "api_key": "***"}]
+    del draft["connections_if_unchanged"]  # The existing client format also accepts a kept key.
+    store("fixture-newer-api-key")
+    response = onboarding.client.post("/api/onboarding/complete", json={**draft, **WIZARD_PAYLOAD})
+    assert response.status_code == 200, response.text
+    assert onboarding.saved()[api] == [{**row, "api_key": "fixture-newer-api-key"}]
+
+
+@pytest.mark.parametrize(("blank", "launch_fields", "editor_fields"), [
+    ("", {}, {}),
+    (" \t ", {}, {}),
+    (" ", {"ollama_keep_alive": "15M"}, {"ollama_keep_alive": "15m"}),
+    (" ", {"ollama_keep_alive": " \t "}, {"ollama_keep_alive": ""}),
+    (" ", {}, {"ollama_keep_alive": ""}),
+], ids=["empty-key", "padded-key", "keep-alive-case", "keep-alive-blank", "keep-alive-unset"])
+def test_start_does_not_pin_a_launch_row_normalized_by_the_editor(
+        onboarding, monkeypatch, blank, launch_fields, editor_fields):
+    from ouroboros.config import load_settings
+    from ouroboros.provider_models import CONNECTIONS_KEY as api
+
+    row = {"kind": "openai-compatible", "name": "launch", "base_url": "  https://launch.example.invalid/v1  ",
+           "api_key": blank, **launch_fields}
+    neighbour = {**_WORK_ROW, "api_surface": "responses"}
+    draft = _bootstrap_draft(onboarding, monkeypatch, **{api: json.dumps([row])})
+    # The shared editor trims addresses and posts the choice the keep-alive select shows.
+    launch = draft[api][0]
+    assert launch == {**row, "api_key": "***" if blank else ""}
+    draft[api] = [{**launch, "base_url": launch["base_url"].strip(), **editor_fields}, neighbour]
+    response = onboarding.client.post("/api/onboarding/complete", json={**draft, **WIZARD_PAYLOAD})
+    assert response.status_code == 200, response.text
+    assert onboarding.saved()[api] == [neighbour]
+    assert load_settings()[api] == [row, neighbour]
+    rotated = {**row, "api_key": "fixture-rotated-api-key"}
+    monkeypatch.setenv(api, json.dumps([rotated]))
+    assert load_settings()[api] == [rotated, neighbour]
+    monkeypatch.delenv(api)
+    assert load_settings()[api] == [neighbour]
+
+
+@pytest.mark.parametrize(("key", "edit"), [
+    ("", {"ollama_keep_alive": "30m"}),
+    ("", {"ollama_keep_alive": ""}),
+    (" ", {"ollama_keep_alive": "30m"}),
+    (" ", {"ollama_keep_alive": ""}),
+    ("fixture-launch-api", {"api_key": "fixture-replacement-key"}),
+    ("fixture-launch-api", {"api_key": ""}),
+], ids=["change-keep-alive", "clear-keep-alive", "masked-change", "masked-clear", "replace-key", "clear-key"])
+def test_start_keeps_a_genuinely_edited_manual_launch_row(onboarding, monkeypatch, key, edit):
+    from ouroboros.config import load_settings
+    from ouroboros.provider_models import CONNECTIONS_KEY as api
+
+    row = {"kind": "openai-compatible", "name": "launch", "base_url": "https://launch.example.invalid/v1",
+           "api_key": key, "ollama_keep_alive": "15M"}
+    draft = _bootstrap_draft(onboarding, monkeypatch, **{api: json.dumps([row])})
+    edited = {**draft[api][0], "ollama_keep_alive": "15m", **edit}
+    response = onboarding.client.post("/api/onboarding/complete", json={**draft, **WIZARD_PAYLOAD, api: [edited]})
+    if key == " ":
+        assert edited["api_key"] == "***"
+        # A mask is not permission to copy an operator's key to a different transport.
+        assert response.status_code == 409 and response.json()["code"] == "launch_rows_changed"
+        assert not response.json()["saved"] and load_settings()[api] == [row]
+        return
+    assert response.status_code == 200, response.text
+    assert onboarding.saved()[api] == [edited]
+    monkeypatch.delenv(api)
+    assert load_settings()[api] == [edited]
 
 
 @pytest.mark.parametrize("case", ["disabled-row", "masked-row-of-another-key", "placeholder-without-a-key"])

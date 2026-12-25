@@ -804,7 +804,7 @@ def test_a_cold_helper_s_late_held_map_keeps_its_restored_return_addresses(tmp_p
 def test_an_elapsed_deadline_names_the_recovered_clarification_only_for_an_older_answer(tmp_path, monkeypatch, answer):
     """No request follows an elapsed deadline either way. An answer prepared after recovered owner input, stale since
     for other evidence, is not reported as unrevised, nor is a recovery that found no prepared answer at all: the
-    ordinary deadline notice ends those runs."""
+    ordinary deadline notice ends those runs, over the prepared answer where there is one."""
     from datetime import datetime, timedelta, timezone
 
     from ouroboros.loop_completion_schema import drain_before_completion
@@ -835,7 +835,8 @@ def test_an_elapsed_deadline_names_the_recovered_clarification_only_for_an_older
         assert text == "⚠️ The task stopped before it could revise its answer using your recovered clarification."
         assert usage["terminal_origin"] == "host_notice"
     else:
-        assert text == "⚠️ Task reached its deadline; local finalization produced no answer."
+        saved = "\n\nThe last complete answer, written before the latest work was done:\n\n> The chart title is blue."
+        assert text == "⚠️ Task reached its deadline; local finalization produced no answer." + saved * (answer == "revised")
 
 
 @pytest.mark.parametrize("recovered", [False, True])
@@ -887,8 +888,8 @@ def test_restored_answer_observes_new_owner_clarification(tmp_path, monkeypatch,
     from ouroboros.chat_uploads import store_upload
     from ouroboros.llm_attempt import _physical_candidate
     from ouroboros.llm_messages import project_wire_messages
-    from ouroboros.loop_delivery import DeliveryCandidate
-    from ouroboros.loop_messages import _extract_plain_text_from_content, prepare_acceptance_observation
+    from ouroboros.loop_delivery import DeliveryCandidate, completion_observation
+    from ouroboros.loop_messages import _extract_plain_text_from_content
     from ouroboros.owner_mailbox import acknowledged_task_message_ids
     from ouroboros.store import StoreError
     from ouroboros.task_results import load_task_result
@@ -906,8 +907,8 @@ def test_restored_answer_observes_new_owner_clarification(tmp_path, monkeypatch,
         messages.append({"role": "assistant", "content": original})
         first._ctx._delivery_candidate = DeliveryCandidate(original, sha256(original.encode()).hexdigest(), 1, 0, "", {})
     else:
-        prepare_acceptance_observation(first._ctx, trace, queue.Queue(), messages)
         arguments = {"action": "finish", "answer": original}
+        first._ctx._completion_observation = completion_observation(first._ctx, trace)
         receipt = stage_completion_request(first._ctx, arguments)
         assert json.loads(receipt)["status"] == "completion_requested"
         messages += [{"role": "assistant", "tool_calls": [{"id": "finish-chart", "type": "function", "function": {
@@ -1079,8 +1080,9 @@ def test_restored_answer_observes_new_owner_clarification(tmp_path, monkeypatch,
     if followup:
         assert reasoning not in result
         replies = {row["tool_call_id"]: row["content"] for row in resumed._ctx.messages if row.get("role") == "tool"}
-        assert words in replies["more"]
-        assert ("NOT STARTED" if cut else words) in replies["last-read"]
+        on_page = words.replace("\n", "\n  ")  # a history page indents every line of a row's text
+        assert on_page in replies["more"]
+        assert ("NOT STARTED" if cut else on_page) in replies["last-read"]
         if cut:
             from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 
@@ -1146,7 +1148,7 @@ def test_restored_answer_observes_new_owner_clarification(tmp_path, monkeypatch,
 def test_context_carriage_does_not_void_the_restored_completion_selection(tmp_path, monkeypatch, card):
     from ouroboros import dialogue_store, owner_held_state, owner_relay
     from ouroboros.loop_completion_schema import drain_before_completion
-    from ouroboros.loop_messages import prepare_acceptance_observation
+    from ouroboros.loop_delivery import completion_observation
     from ouroboros.owner_quiz import quiz_answer_frame
     from ouroboros.tools.control_runtime import stage_completion_request
 
@@ -1156,7 +1158,7 @@ def test_context_carriage_does_not_void_the_restored_completion_selection(tmp_pa
     messages, incoming, trace = [], queue.Queue(), {"tool_calls": []}
     ctx = registry._ctx
     ctx._open_relays = {}
-    prepare_acceptance_observation(ctx, trace, incoming, messages)
+    ctx._completion_observation = completion_observation(ctx, trace)
     stage_completion_request(ctx, {"action": "finish", "answer": "The chart is ready."})
     staged = ctx._completion_request
     assert staged
@@ -1176,8 +1178,10 @@ def test_context_carriage_does_not_void_the_restored_completion_selection(tmp_pa
         teller_task_id="fixture-parent", quotes=[owner_relay.owner_quote(tmp_path, row, address=address)],
         canonical_root=tmp_path, host_carried={"went_to": "", "handled_by_source_room": True})[1]
     controls = drain_before_completion(registry, SimpleNamespace(messages=messages, incoming_messages=incoming,
-        drive_root=tmp_path, task_id=ident, event_queue=None, owner_msg_seen=set(), llm_trace=trace), pending_candidate=False)
-    assert ctx._completion_request is staged and not controls.get("owner_carried_addressed")
+        drive_root=tmp_path, status_drive_root=tmp_path, task_id=ident, root_task_id=ident, event_queue=None,
+        owner_msg_seen=set(), llm_trace=trace), pending_candidate=False)
+    assert ctx._completion_selected is staged and not controls.get("owner_carried_addressed")
+    assert ctx._delivery_candidate.full_text == "The chart is ready." and ctx._completion_request is None
     frame = "\n".join(str(item.get("content") or "") for item in messages)
     delivered = [item for item in messages if owner_held_state.OWNER_INPUT_STAMP_KEY in item]
     assert len(delivered) == 1 and delivered[0][owner_held_state.OWNER_INPUT_STAMP_KEY][1] is False

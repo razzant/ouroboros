@@ -1400,14 +1400,10 @@ def test_a_reservation_that_waited_is_admitted_again_before_it_reads_a_cloudru_t
     assert admissions == [0] and [read[0] for read in tariffs.reads] == [catalog] * stands
 
 
-@pytest.mark.parametrize("case, asynchronous, waited", [
-    ("funded", False, ""), ("free", False, ""), ("free", True, ""), ("paid", True, ""),
-    ("free", False, "stands"), ("free", True, "stands"),
-    ("free", False, "gone waiting"), ("free", True, "gone waiting"),
-    ("free", False, "gone reading"), ("free", True, "gone reading"),
+@pytest.mark.parametrize("case, waited", [
+    ("funded", ""), ("free", ""), ("paid", ""), ("free", "stands"), ("free", "gone waiting"), ("free", "gone reading")
 ])
-def test_ordinary_chat_second_look_reseals_one_unsent_attempt(data_root, monkeypatch, tariffs, case, asynchronous,
-                                                              waited):
+def test_ordinary_chat_second_look_reseals_one_unsent_attempt(data_root, monkeypatch, tariffs, case, waited):
     """``waited``: the first reservation waited for the money store. Its caller is asked again before the second look
     reads the catalogue, and the copy resealed by that catalogue still knows its call waited: it is asked once more
     before it is reserved and before it is sent. A call that did not wait is asked nothing."""
@@ -1462,13 +1458,13 @@ def test_ordinary_chat_second_look_reseals_one_unsent_attempt(data_root, monkeyp
           ua.physical_attempt_limit(1), with_queue_wait_admission(admission)):
         if waited.startswith("gone"):
             with pytest.raises(LinkedRowsWithheld):
-                run_driver(create, kwargs, target, asynchronous=asynchronous)
+                run_driver(create, kwargs, target)
         elif case == "paid":
             with pytest.raises(ua.BudgetExceeded) as refused:
-                run_driver(create, kwargs, target, asynchronous=asynchronous)
+                run_driver(create, kwargs, target)
             assert refused.value.limit_scope == "global"
         else:
-            run_driver(create, kwargs, target, asynchronous=asynchronous)
+            run_driver(create, kwargs, target)
     assert [read[0] for read in tariffs.reads] == ([] if case == "funded" or waited == "gone waiting" else [model])
     assert admissions == {"stands": [0, 1, 1], "gone waiting": [0], "gone reading": [0, 1]}.get(waited, [])
     attempts = [row for row in ledger_rows(data_root) if row["model"] == model]

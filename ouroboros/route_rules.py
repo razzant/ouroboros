@@ -480,16 +480,15 @@ def _gate(exc: BaseException) -> Optional[BaseException]:
     attempt's preparation failure before dispatch, ``usage_accounting._pre_dispatch_failure``), None when ``exc``
     states it itself or carries none: an ordinary failure stays its own."""
     from ouroboros.llm_attempt import ROUTING_REFUSED, ROUTING_WITHHELD
-    from ouroboros.transport_custody import transport_exception_cause
 
-    seen, cause = {id(exc)}, transport_exception_cause(exc)
+    seen, cause = {id(exc)}, exc.__cause__
     if getattr(exc, "code", "") in (ROUTING_WITHHELD, ROUTING_REFUSED):
         return None
     while isinstance(cause, BaseException) and id(cause) not in seen:
         if getattr(cause, "code", "") in (ROUTING_WITHHELD, ROUTING_REFUSED) and getattr(cause, "presend_guidance", ""):
             return cause
         seen.add(id(cause))
-        cause = transport_exception_cause(cause)
+        cause = cause.__cause__
     return None
 
 

@@ -13,7 +13,7 @@ from ouroboros.config import SETTINGS_DEFAULTS, VALID_RUNTIME_MODES, retained_ti
 from ouroboros.local_model_launch import local_model_settings
 from ouroboros.review_run_isolation import run_cap_from_env
 from ouroboros.provider_models import (
-    DIRECT_PROVIDER_DEFAULTS, MINIMAX_REGION_ENDPOINTS, OPENAI_RESPONSES_DIRECT_DEFAULTS, PROVIDER_KINDS, choice_error,
+    CONNECTIONS_KEY, DIRECT_PROVIDER_DEFAULTS, MINIMAX_REGION_ENDPOINTS, OPENAI_RESPONSES_DIRECT_DEFAULTS, PROVIDER_KINDS, choice_error,
 )
 from ouroboros.secret_masking import (
     CONFIGURED_SECRET_PLACEHOLDER,
@@ -313,6 +313,7 @@ ATTEMPT_ID_FIELD = "attempt_id"
 # The token of the tier source and effective role map setup read; a draft that sends it posts that map only
 # as the owner's choice, and Start refuses it once the saved tiers moved (``gateway/onboarding._tiers_refusal``).
 TIERS_READ_FIELD = "role_tiers_if_unchanged"
+CONNECTIONS_READ_FIELD = "connections_if_unchanged"
 # The setup's Consciousness switch (owner decision 2026-11-20): the optional completion field, and the completion fact
 # that carries "on" into the first state a mint creates (``state_initialization.first_state``). It counts only while
 # that first state is still to come; afterwards the state's flag alone decides and the fact is history.
@@ -540,7 +541,7 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
         value, error = parse_budget_setting(field["settingKey"], settings.get(field["settingKey"]), use_default_for_blank=True)
         budget_state[field["stateKey"]] = float(field["default"] if error or value is None else value)
     state = {
-        "connections": mask_connections(list(connection_rows(settings.get("OUROBOROS_CONNECTIONS")))),
+        "connections": mask_connections(list(connection_rows(settings.get(CONNECTIONS_KEY)))),
         # Read-only here: an older install's endpoint, paired with OPENAI_API_KEY while the dedicated
         # address is empty (``compatible_endpoint``). No provider field: completion keeps it as saved.
         "legacyCompatibleBaseUrl": _string(settings.get("OPENAI_BASE_URL")),
@@ -589,6 +590,9 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
     if retained := retained_tier_fact(document):  # the map above holds its fill; the wizard redraws it on new routes
         state["retainedTier"] = retained
     if document is not None:
+        from ouroboros.gateway.owner_settings import setting_tokens
+
+        state[CONNECTIONS_READ_FIELD] = setting_tokens(document, [CONNECTIONS_KEY], effective=settings)[CONNECTIONS_KEY]
         state[TIERS_READ_FIELD] = setup_tier_read_token(settings, document, retained=retained)
     # A loaded settings document carries every slot (defaults-merged), so a blank one
     # is a saved "inherit Main" and shows as saved; only a slot the document lacks

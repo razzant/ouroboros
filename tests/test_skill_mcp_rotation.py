@@ -313,7 +313,8 @@ def test_rotated_grant_restarts_live_task_session_with_new_value(installed, monk
     import shutil
     from ouroboros import mcp_task_session
     from ouroboros.skill_loader import load_skill, save_review_state, save_skill_grants, SkillReviewState
-    from tests.test_mcp_task_session import _registry, owner, call, body, alive, eventually, restarted
+    from tests._invocation_harness import _registry, owner
+    from tests._mcp_task_harness import alive, body, call, eventually, restarted
 
     registry, _, _ = _registry(installed.data, monkeypatch)
     log = installed.data / "session.jsonl"

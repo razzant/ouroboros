@@ -886,7 +886,7 @@ def test_actual_profile_catalogs_carry_every_tool_lead_whole(tmp_path, profile):
 #: that names them. A tool joins the list only together with the fact that needed the room, named in the commit; it never
 #: joins unnoticed, and one whose texts were rewritten to fit leaves it.
 _FIELD_TEXTS_LEFT_OUT = frozenset({
-    "chronicle_write", "commit_reviewed", "delegate_start", "delegate_wait", "escalate", "finish_task", "get_task_result",
+    "chronicle_write", "commit_reviewed", "delegate_start", "delegate_wait", "escalate", "get_task_result",
     "github_read", "github_write", "knowledge_write", "manage_schedules", "memory_read", "plan_task", "query_data",
     "review_change", "schedule_followup", "schedule_subagent", "start_task", "verify_and_record",
 })

@@ -710,25 +710,41 @@ def test_write_file_batch_partial_failure_is_semantic_failure(tmp_path, monkeypa
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
     registry, _repo, data, _desktop = _registry_under_fake_home(tmp_path, monkeypatch)
+    shelf = data / "task_results" / "artifacts" / "task1"
 
-    result = registry.execute_result(
-        "write_file",
-        {
-            "root": "artifact_store",
-            "files": [
-                {"path": "ok.html", "content": "<p>ok</p>"},
-                {"path": ".artifact_manifest.json", "content": "{}"},
-            ],
-        },
-    )
+    def batch(*files):
+        return registry.execute_result("write_file", {"root": "artifact_store", "files": [
+            {"path": path, "content": content} for path, content in files]})
 
-    assert result.text.startswith("⚠️ WRITE_FILE_BATCH_PARTIAL_FAILURE"), result.text
-    assert "OK:" in result.text
-    assert "WRITE_FILE_BLOCKED" in result.text
+    # A target no tool may write refuses the call before its first write, as in a repository.
+    refused = batch(("ok.html", "<p>ok</p>"), (".artifact_manifest.json", "{}")).text
+    assert refused.startswith("⚠️ WRITE_FILE_BLOCKED: artifact_store path blocked: "), refused
+    assert refused.endswith("(.artifact_manifest.json). Nothing was written.") and not (shelf / "ok.html").exists()
+
+    # What only the landing can tell stays per item: the others stand, and the call fails as that item failed.
+    assert batch(("long.txt", "x" * 200)).text.startswith("OK:")
+    result = batch(("ok.html", "<p>ok</p>"), ("long.txt", "x"))
+    assert result.text.startswith("⚠️ WRITE_BLOCKED: new content for 'long.txt'"), result.text
+    assert "OK: wrote artifact_store:ok.html" in result.text and "accidental truncation" in result.text
     assert _typed_execution_failure(True, result)
-    assert _typed_result_metadata("write_file", result.text, True, result)["status"] == "write_file_blocked"
-    assert (data / "task_results" / "artifacts" / "task1" / "ok.html").exists()
-    assert not (data / "task_results" / "artifacts" / "task1" / ".artifact_manifest.json").exists()
+    assert _typed_result_metadata("write_file", result.text, True, result)["status"] == "blocked"
+    assert (shelf / "ok.html").exists() and (shelf / "long.txt").read_text(encoding="utf-8") == "x" * 200
+
+
+def test_a_read_the_disk_refuses_answers_alike_on_every_root(tmp_path, monkeypatch):
+    """On the repository and runtime roots the error escaped the reader, so nobody recorded that the read had ended."""
+    registry, repo, data, desktop = _registry_under_fake_home(tmp_path, monkeypatch)
+
+    def refused(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr("ouroboros.tools.core_file_tools._read_source_text", refused)
+    for root, folder in (("active_workspace", repo), ("runtime_data", data), ("user_files", desktop)):
+        (folder / "note.txt").write_text("x", encoding="utf-8")
+        result = registry.execute_result("read_file", {"root": root, "path": str(folder / "note.txt") if root == "user_files" else "note.txt"})
+        assert (result.status, result.code) == ("error", "LEGACY_TOOL_ERROR"), (root, result.text)
+        assert result.text.startswith("⚠️ READ_FILE_ERROR: PermissionError: "), (root, result.text)
+        assert result.meta["operation_outcome"] == "completed_no_effect", root
 
 
 def test_run_script_light_explicit_task_drive_outputs_are_artifacts(tmp_path, monkeypatch):
@@ -1011,6 +1027,20 @@ def test_run_command_says_outputs_were_captured_as_found_only_when_every_record_
     assert ("captured_as_found" in result.meta) is (case in {"found", "found_in_repo"}), result.meta
     if case == "changed_before_copy":  # the note says what the fact says
         assert "captured as found" not in result.text, result.text
+
+
+@pytest.mark.parametrize("ending,code,saved", [("", "ARTIFACT_OUTPUT_ERROR", [1]), ("; raise SystemExit(3)", "SHELL_EXIT_ERROR", None)],
+                         ids=["a-missing-output", "a-failed-command"])
+def test_run_command_says_which_of_its_declared_outputs_it_saved(tmp_path, monkeypatch, ending, code, saved):
+    """What the call still owes is the other one: a later command that saves just that repairs it. What a failed command
+    left may be half of a file: it is kept, and answers for nothing."""
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
+    registry, _repo, _data, desktop = _registry_under_fake_home(tmp_path, monkeypatch)
+    write = "from pathlib import Path; Path('first.csv').write_text('1')" + ending
+    result = registry.execute_result("run_command", {"cmd": [sys.executable, "-c", write], "cwd": str(desktop),
+                                                     "outputs": ["second.csv", "first.csv"]})
+    assert result.code == code and result.meta.get("outputs_saved") == saved, (result.text, result.meta)
 
 
 def test_run_command_outputs_missing_is_semantic_failure(tmp_path, monkeypatch):

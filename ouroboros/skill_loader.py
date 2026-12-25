@@ -331,7 +331,9 @@ def _iter_payload_files(
     stay listed (reviewers see them); the release digest leaves them out
     (skill_identity). A credential-like name refuses or hides nothing: ``.env``,
     ``credentials.json`` or ``id_rsa`` is payload, hashed and reviewed in every mode.
-    A review can collect ordinary directories during the same walk.
+    A review can collect ordinary directories during the same walk. A folder or a declared entry
+    nobody could look at raises :class:`SkillPayloadUnreadable`: a digest without it would let a
+    review pass over what it never saw.
     """
     out: List[pathlib.Path] = []
     seen: set[pathlib.Path] = set()
@@ -348,29 +350,36 @@ def _iter_payload_files(
             return
         if ".." in pathlib.PurePosixPath(rel).parts:
             return
-        resolved = (skill_dir / rel).resolve()
         try:
+            resolved = (skill_dir / rel).resolve()
             resolved.relative_to(resolved_root)
             # is_file() hides ELOOP; an unreadable declared entry cannot be omitted from its hash.
             if stat.S_ISREG(resolved.stat().st_mode):
                 _add(resolved)
         except (ValueError, FileNotFoundError, NotADirectoryError):
             return
+        except (OSError, RuntimeError) as exc:  # RuntimeError: a loop of links, before Python 3.13
+            raise SkillPayloadUnreadable(rel, exc) from exc
 
     if resolved_root.is_dir():
         paths = []
         pending = [resolved_root]
         while pending:
             directory = pending.pop()
-            for path in directory.glob("*"):
-                if path.name in _SKILL_DIR_CACHE_NAMES:
-                    continue
-                if path.is_dir() and not path.is_symlink():
-                    if directories is not None:
-                        directories.add(path)
-                    pending.append(path)
-                else:
-                    paths.append(path)
+            try:
+                with os.scandir(directory) as found:
+                    names = [entry.name for entry in found if entry.name not in _SKILL_DIR_CACHE_NAMES]
+                for path in (directory / name for name in names):
+                    if path.is_dir() and not path.is_symlink():
+                        if directories is not None:
+                            directories.add(path)
+                        pending.append(path)
+                    else:
+                        paths.append(path)
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # gone since its parent was listed
+            except OSError as exc:
+                raise SkillPayloadUnreadable(directory.relative_to(resolved_root).as_posix(), exc) from exc
         for path in sorted(paths):
             if not path.is_file():
                 continue

@@ -168,7 +168,7 @@ def test_an_administrative_close_is_no_duration_before_or_after_the_never_starte
     maintenance.run_job(tmp_path, "subagent_metrics")
     row = metrics.read(tmp_path, "worker")["rows"][0]
     assert row["dispatched"] == 1 and row["duration_samples"]["count"] == 0
-    assert release_pre_dispatch_attempt(attempt, ProviderNotDispatched("engine proves not_started"))
+    assert release_pre_dispatch_attempt(attempt, ProviderNotDispatched("engine proves not_started")) == "released"
     record_task_execution(task, {"llm_call_refs": [call]}, drive_root=tmp_path)
     maintenance.run_job(tmp_path, "subagent_metrics")
     assert metrics.read(tmp_path, "worker")["rows"][0]["duration_samples"]["count"] == 0, "a re-offer"

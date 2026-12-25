@@ -320,13 +320,13 @@ def _write_fd_fully(fd: int, data: bytes, target: pathlib.Path) -> None:
 
 
 def write_bytes_atomic(path: pathlib.Path, content: bytes, *, fsync: bool = False,
-                       attest: bool = False) -> Optional[os.stat_result]:
+                       attest: bool = False, publication=None) -> Optional[os.stat_result]:
     """Atomically overwrite ``path`` with exact bytes.
 
     A crash leaves the complete old or new file; ``fsync`` is opt-in, so power-loss
     durability is not promised, and appends are a separate non-atomic contract.
-    No newline translation. With `attest`, return the staging stat if available.
-    Device, inode, size and mtime survive publication; rename can change ctime.
+    No newline translation. With `attest`, return the staging stat if available. Device, inode, size and mtime survive
+    publication; rename can change ctime. `publication(replace, staged, path)` makes each attempt at the rename.
     """
 
     def _write(tmp: pathlib.Path) -> None:
@@ -341,7 +341,7 @@ def write_bytes_atomic(path: pathlib.Path, content: bytes, *, fsync: bool = Fals
         finally:
             os.close(fd)
 
-    return _atomic_overwrite(path, _write, attest=attest)
+    return _atomic_overwrite(path, _write, publication=publication, attest=attest)
 
 
 def write_owner_only_bytes(path: pathlib.Path, content: bytes, *, landing: str = "") -> None:
@@ -399,12 +399,12 @@ def fsync_folder(path: pathlib.Path) -> None:
         os.close(fd)
 
 
-def write_text_atomic(path: pathlib.Path, content: str, *, fsync: bool = False) -> None:
+def write_text_atomic(path: pathlib.Path, content: str, *, fsync: bool = False, publication=None) -> None:
     """Atomically overwrite ``path`` with ``content`` encoded UTF-8, BYTE-EXACT: the newlines the caller
     wrote are the newlines on disk on every platform — the contract of durable JSON state (``atomic_write_json``),
     receipts, run manifests, projection files and the agent's own file writes/edits, which round-trip source
     text that Python reads back with universal newlines."""
-    write_bytes_atomic(pathlib.Path(path), content.encode("utf-8"), fsync=fsync)
+    write_bytes_atomic(pathlib.Path(path), content.encode("utf-8"), fsync=fsync, publication=publication)
 
 
 _POSIX_SURROGATE_RE = _re.compile(r"[\udc80-\udcff]")
@@ -1108,10 +1108,10 @@ def truncate_for_log(s: str, max_chars: int = 4000) -> str:
     return s[: max_chars // 2] + "\n...\n" + s[-max_chars // 2:]
 
 
-def error_fields(exc: Any, tb: str, max_chars: int = 2000) -> Dict[str, str]:
-    """``error`` and ``traceback`` of a log row about ``exc``: masked as the text logs mask it, before the cut."""
+def error_fields(exc: Any, tb: str = "", max_chars: int = 2000) -> Dict[str, str]:
+    """``error``, and ``traceback`` where one is given, of a log row about ``exc``: masked before the cut."""
     return {"error": sanitize_tool_result_for_log(repr(exc)),
-            "traceback": truncate_for_log(sanitize_tool_result_for_log(tb), max_chars)}
+            **({"traceback": truncate_for_log(sanitize_tool_result_for_log(tb), max_chars)} if tb else {})}
 
 
 def short(s: Any, n: int = 120) -> str:

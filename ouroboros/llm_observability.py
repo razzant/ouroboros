@@ -299,8 +299,8 @@ def round_receipt() -> Dict[str, Any]:
            if rusage else {})}}
 
 
-def retain_cancelled_response(request, response, capture, *, control_reason: str = "caller_cancelled") -> dict:
-    """Keep a received physical response before cancellation unwinds its caller.
+def retain_abandoned_response(request, response, capture) -> dict:
+    """Keep a received physical response whose caller an owner Pause already released.
 
     Reuse private CAS and the ordinary call reader. This records the provider
     object (model_dump for SDK responses), not a completed task/review verdict.
@@ -315,7 +315,7 @@ def retain_cancelled_response(request, response, capture, *, control_reason: str
         payload={"response": body, "physical_attempt_capture": asdict(capture)}, keep_raw=True,
         manifest={"attempt_id": capture.attempt_id, "model": capture.model,
                   "provider": capture.provider, "state": capture.state,
-                  "status": "received", "control_reason": control_reason},
+                  "status": "received", "control_reason": "owner_pause_abandoned"},
     )
 
 
@@ -777,7 +777,7 @@ def failed_call_last(error: BaseException, accumulated_usage: Dict[str, Any]) ->
     before it broke. The last is a display fact even when the bill remains unresolved."""
     from ouroboros._usage_response import UnusableReplyError, chat_usage_receipt, processing_receipt
     from ouroboros.lead_fact import PROCESSING_LAST_KEY
-    from ouroboros.transport_custody import _capture_on_chain, answer_on_chain, transport_exception_cause
+    from ouroboros.transport_custody import _capture_on_chain, answer_on_chain
     from ouroboros.usage_accounting import PhysicalAttemptCapture
 
     usage, replied, seen, current = None, False, set(), error
@@ -794,7 +794,7 @@ def failed_call_last(error: BaseException, accumulated_usage: Dict[str, Any]) ->
             usage = own if kept or not isinstance(settled, dict) else {"processing": settled}
         if sent and not stated and (stream := chat_usage_receipt(current)) and stream.attempt_id == sent:
             stated = stream.tiers.words()
-        current = transport_exception_cause(current)
+        current = current.__cause__
     receipt = (usage or {}).get("processing")
     if not isinstance(receipt, dict) and stated and isinstance(capture, PhysicalAttemptCapture):
         receipt = processing_receipt(capture.provider, {}, requested=capture.processing_preference,

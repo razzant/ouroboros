@@ -1185,7 +1185,7 @@ def test_a_browser_file_intake_reads_a_work_file_as_read_file_does_never_through
     The mocked ``cat`` is the namespace boundary a real container gives; the service opens nothing there by name."""
     from ouroboros import mcp_browser_guard
     from ouroboros.artifacts import task_artifact_dir_path
-    from tests.test_mcp_browser_guard import _ask
+    from tests._mcp_task_harness import _ask
 
     _managed(env, monkeypatch)
     repo = _work_repo(env.work / "app", {"upload/direct.bin": "placeholder\n"})
