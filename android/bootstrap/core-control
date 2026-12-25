@@ -12,7 +12,7 @@ flag="$data/state/panic_stop.flag"
 if [ "$action" = panic ]; then
   # Stop, saved before the core is asked: Panic's input for this installation, placed whole under its one name
   # (installation_stop.panic_input_path). The launcher of a core that is starting, or hangs, ends it by this file
-  # (launcher_background.watch_saved_panic). It needs no port, Linux entry or body file; a port it can read it says,
+  # (launcher_server_reaper.watch_saved_panic). It needs no port, Linux entry or body file; a port it can read it says,
   # so the app asks the core without a second root call.
   mkdir -p "$data/state"
   placing="$data/state/.panic_stop.flag.$$"

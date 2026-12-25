@@ -102,10 +102,10 @@ from ouroboros.launcher_onboarding import (
 )
 from ouroboros.launcher_background import (Background, DesktopApi, activate_running_instance, background_env, other_copy_line,
                                            request_panic_consciousness_start, request_tray_cleanup,
-                                           restore_tray_after_handoff, stop_tray_before_exit, watch_saved_panic,
+                                           restore_tray_after_handoff, stop_tray_before_exit,
                                            yield_to_panic_exit)
 from ouroboros.launcher_server_reaper import (PanicExit, QuitEngineStop, end_process, kill_runtime_orphans,
-                                              reap_same_install_strays as _reap_same_install_strays_impl)
+                                              reap_same_install_strays as _reap_same_install_strays_impl, watch_saved_panic)
 from ouroboros.launcher_startup_failure import CrashFuse, FailurePageApi, StartOutput, StartupFailure, log_hint, show_git_required
 from ouroboros.launcher_context_menu import attach_every_window, enable_quote_menu
 from ouroboros.launcher_readiness import binding_is_current, wait_for_generation_endpoint, wait_for_ready_port

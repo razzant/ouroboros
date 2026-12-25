@@ -44,7 +44,7 @@ from ouroboros.desktop_notifications import UNAVAILABLE, capability, native_noti
 from ouroboros.launcher_appearance import NativeAppearance
 from ouroboros.launcher_page_zoom import PageZoom
 from ouroboros.launcher_pre_main import PreMainClose
-from ouroboros.launcher_server_reaper import yield_to_panic_exit
+from ouroboros.launcher_server_reaper import request_captured_stops, yield_to_panic_exit
 from ouroboros.launcher_window_chrome import WindowChrome
 from ouroboros.loopback_http import open_url
 from ouroboros.platform_layer import request_native_attention, signal_pid
@@ -58,7 +58,6 @@ CONSENT_MESSAGE = ("Ouroboros will keep working in the background: tasks, schedu
                    "Keep it running in the background, or quit?")
 INDICATOR_WAIT_SEC = 3.0
 CAPTURED_STOP_WAIT_SEC = 3.5  # Panic's coordinator waits this long for the captured walk (``ps``: 3 s)
-SAVED_PANIC_GRACE_SEC = 5.0  # a server that took the Panic itself has ended by then (``watch_saved_panic``)
 # Launcher, onboarding and startup notices pass ``private_mode=False`` to every ``webview.start``:
 # pywebview's private mode erases the WebView's website data each time a window opens (ARCHITECTURE §3).
 PERSISTENT_WEBVIEW_STORAGE = True
@@ -424,89 +423,6 @@ class Indicator:
         return bool(window.create_confirmation_dialog(title, message))
 
 
-def _request_captured_stops(child, notes: list) -> None:
-    """Panic's stop requests for what this launcher itself started: its server's tree, then its bootstrap commands. Each
-    is asked whatever became of the other; ``notes`` takes the lines to log later."""
-    try:
-        proc, job = child()
-        if proc is not None and proc.poll() is None:
-            from ouroboros.platform_layer import IS_WINDOWS, kill_process_tree, request_process_tree_kill
-
-            if IS_WINDOWS:
-                stopped = request_process_tree_kill(proc, job_handle=job)
-                notes.append((f"Panic captured server stop: {stopped}", None))
-            else:
-                # Capture descendants before server exit orphans workers' separate-session children.
-                kill_process_tree(proc)
-    except Exception as exc:
-        notes.append(("Captured server stop request failed; installation Panic continues.", exc))
-    finally:  # the bootstrap requests too, before the coordinator: a frozen POSIX child has no guardian (#5015)
-        try:
-            from ouroboros.launcher_bootstrap import stop_bootstrap_commands
-
-            notes.append((f"Bootstrap stop requests: {stop_bootstrap_commands()}", None))
-        except Exception as exc:
-            notes.append(("Bootstrap stop request failed; installation Panic continues.", exc))
-
-
-def _panic_placed(path) -> tuple:
-    """The file at Panic's name: its inode, the whole second it was written and whether it holds anything; () for none."""
-    try:
-        entry = os.lstat(path)
-    except OSError:
-        return ()
-    return entry.st_ino, int(entry.st_mtime), entry.st_size > 0
-
-
-def watch_saved_panic(shutdown, child, exiting, lifecycle) -> threading.Thread:
-    """Android's launcher has no window or tray to press Panic in: it carries out one that reaches it as its saved input.
-    Stop saves that (``android/bootstrap/core-control``) before it asks the core, which may still be starting, or hang.
-
-    Every such input is a new file at the one name; boot only empties the one it received, in place. So a file other
-    than the one that stood when Start was pressed (``OUROBOROS_PANIC_AT_START``) is a Panic pressed since, received or
-    not. A server that took it itself ends within the grace, and this launcher by it; else the stop here is a tray
-    Panic's, with this launcher's own exit code. ``child``: its server's Popen and Job; ``exiting``: which thread owns
-    the Panic exit; ``lifecycle``: the thread that starts its servers, None before the first."""
-    from ouroboros.config import DATA_DIR
-    from ouroboros.installation_stop import panic_input_path
-    from ouroboros.server_control import _bounded, execute_panic_stop, panic_input_stands
-
-    path = panic_input_path(DATA_DIR)
-    pressed = os.environ.get("OUROBOROS_PANIC_AT_START", "")  # empty: nobody could tell, so this looks itself
-    named = re.fullmatch(r"(\d+) (\d+)", pressed)
-    stood = () if pressed == "none" else (int(named[1]), int(named[2]), True) if named else _panic_placed(path)
-
-    def pressed_since() -> bool:
-        now = _panic_placed(path)
-        return bool(now) and (not stood or now[0] != stood[0] or now[2] and now[1] != stood[1])
-
-    def serving() -> bool:
-        server = child()[0]
-        return server is not None and server.poll() is None
-
-    def run() -> None:
-        while not pressed_since():
-            if shutdown.wait(1.0):
-                return
-        if served := serving():
-            shutdown.wait(SAVED_PANIC_GRACE_SEC)
-        if not exiting.claim():
-            return
-        shutdown.set()
-        notes = [("Saved Panic: this launcher stops the installation.", None)]
-        _request_captured_stops(child, notes)
-        if not served and (starting := lifecycle()) and starting.is_alive():
-            starting.join(CAPTURED_STOP_WAIT_SEC)  # it may build the phone's app: at that latch it ends the build, then itself
-        if (standing := _panic_placed(path)) and standing[2]:  # saved again, it would stop a Start pressed meanwhile
-            panic_input_stands(DATA_DIR)
-        _bounded(lambda: [log.error(line, exc_info=exc) for line, exc in notes], 0.5)
-        execute_panic_stop(None, data_dir=DATA_DIR, panic_exit_code=0, log=log)
-
-    watch = threading.Thread(target=run, name="ouroboros-saved-panic", daemon=True)
-    watch.start()
-    return watch
-
-
 class Background:
     """The desktop window's close policy, its indicator (None where there is none) and the way back."""
 
@@ -824,7 +740,7 @@ class Background:
         except Exception as exc:
             notes.append(("Panic input publication unavailable; installation Panic continues.", exc))
         try:
-            _request_captured_stops(self.panic_child, notes)
+            request_captured_stops(self.panic_child, notes)
         finally:
             walked.set()
         if inline is not None:
