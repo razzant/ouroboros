@@ -445,7 +445,7 @@ export function initSkills(ctx = {}) {
 
     // ---- shared reads (Browse and Sources reuse them) -------------------------------------------
     const cache = { sources: null, sourcesValue: null, sourcesError: null, sourcesProblem: '', sourceSuggestions: [], catalog: null, catalogValue: null };
-    const sourceSnapshot = () => ({ rows: cache.sourcesValue, error: cache.sourcesError, problem: cache.sourcesProblem });
+    const sourceSnapshot = () => ({ rows: cache.sourcesValue, error: cache.sourcesError, problem: cache.sourcesProblem, unusable: cache.sourcesUnusable });
     // Browse says how an entry installs from the shown catalog, not this list. The list can establish that the
     // source of an open offer was removed, in which case the sheet keeps its identity but withdraws its actions.
     function paintSourceFacts() {
@@ -468,6 +468,7 @@ export function initSkills(ctx = {}) {
                     cache.sourcesValue = list;
                     cache.sourcesError = null;
                     cache.sourcesProblem = String(data?.problem || '');
+                    cache.sourcesUnusable = Array.isArray(data?.unusable) ? data.unusable : [];
                     cache.sourceSuggestions = Array.isArray(data?.suggestions) ? data.suggestions : [];
                     paintSourceFacts();
                 }
