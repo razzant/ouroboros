@@ -853,7 +853,9 @@ def test_maintenance_of_old_and_two_generation_duties_keeps_active_choice_and_ne
     assert not continuable_seats(unknown_settled)
 
 
-def test_duty_free_initial_wave_ended_before_start_or_at_unsent_handoff_exposes_not_dispatched_to_s2(stopped_wave, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("given_up_first", [False, True])
+def test_duty_free_initial_wave_ended_before_start_or_at_unsent_handoff_exposes_not_dispatched_to_s2(
+        stopped_wave, monkeypatch, given_up_first):  # noqa: F811
     """Initial wave with ZERO predecessor OWED_SET duties: exercises pre-decision refusal/crash hygiene, S stopping before
     START_REQUESTED, S2 stopping at HANDOFF_UNSENT vs S3 at ambiguous HANDOFF_ENTERED, and reference-only reads with 0 posts."""
     from types import SimpleNamespace
@@ -955,17 +957,24 @@ def test_duty_free_initial_wave_ended_before_start_or_at_unsent_handoff_exposes_
     assert len(owed_s2) == 1 and owed_s2[0]["left_review"]["task_id"] == s2
     write_task_result(canonical, s2, "failed", chat_id=7)
 
-    # The START's retirement meets contention after its roster row was stamped unsent: that pass discharges nothing
-    # and sends nothing (duty, record and START stay owed), and the next pass retires and settles it below.
-    real_emit, marks = delegate_custody.emit, len(published)
-    monkeypatch.setattr(delegate_custody, "emit", lambda root, kind, *rest, **kw: kind != delegate_custody.START_FAILED
-                        and real_emit(root, kind, *rest, **kw))
-    assert replay_owed_late_reviews(canonical) == {"settled": 0, "waiting": 0, "retired": 0, "failed": 1}
-    monkeypatch.setattr(delegate_custody, "emit", real_emit)
-    with store.open_store(canonical, write=False) as txn:
-        assert [row["left_review"]["task_id"] for row in txn.set_rows(OWED_SET).values()] == [s2]
-    assert load_record(canonical, record_id)["state"] == "pending" and len(published) == marks
-    assert delegate_custody.invocation_record(canonical, tok_s2)["state"] == "pending" and len(a.engine.posts) == posts_before
+    if given_up_first:  # the pass over ended reviews' starts came first (#5843): the duty still settles the carried seat
+        from ouroboros.delegate_engine_claims import retire_reserved_start
+
+        [reserved] = [row for row in delegate_custody.pending_invocations(canonical) if row["invocation_id"] == tok_s2]
+        assert retire_reserved_start(canonical, reserved, wait=False)
+        assert load_record(canonical, record_id)["state"] == "pending"
+    else:
+        # The START's retirement meets contention after its roster row was stamped unsent: that pass discharges nothing
+        # and sends nothing (duty, record and START stay owed), and the next pass retires and settles it below.
+        real_emit, marks = delegate_custody.emit, len(published)
+        monkeypatch.setattr(delegate_custody, "emit", lambda root, kind, *rest, **kw: kind != delegate_custody.START_FAILED
+                            and real_emit(root, kind, *rest, **kw))
+        assert replay_owed_late_reviews(canonical) == {"settled": 0, "waiting": 0, "retired": 0, "failed": 1}
+        monkeypatch.setattr(delegate_custody, "emit", real_emit)
+        with store.open_store(canonical, write=False) as txn:
+            assert [row["left_review"]["task_id"] for row in txn.set_rows(OWED_SET).values()] == [s2]
+        assert load_record(canonical, record_id)["state"] == "pending" and len(published) == marks
+        assert delegate_custody.invocation_record(canonical, tok_s2)["state"] == "pending" and len(a.engine.posts) == posts_before
     report_2 = replay_owed_late_reviews(canonical)
     assert report_2 == {"settled": 1, "waiting": 0, "retired": 0, "failed": 0} and len(a.engine.posts) == posts_before
     assert delegate_custody.invocation_record(canonical, tok_s2)["state"] == "failed_definite"
