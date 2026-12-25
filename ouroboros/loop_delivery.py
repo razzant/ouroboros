@@ -350,7 +350,7 @@ def _publish_delivery_candidate(
         "degraded": candidate.degraded,
         "degraded_reason": candidate.degraded_reason,
         "owner_source_sha256": candidate.owner_source_sha256,
-        "owner_source_current": not (candidate.overtaken or delivery_seal._owner_generation_changed(tools._ctx)),
+        "owner_source_current": not delivery_seal.words_overtook(tools._ctx, candidate),
         "subject_sha256": subject,
         **({} if subject else {"evidence_status": "unavailable"}),
     }
@@ -455,15 +455,15 @@ def _live_delivery_candidate(ctx: _RoundLimitContext) -> Optional[DeliveryCandid
 
 
 def with_kept_answer(ctx: _RoundLimitContext, line: str) -> str:
-    """The host's line of an ending whose call gives nothing, over the complete answer kept so far, quoted. An answer that
+    """The host's line of an ending that has no newer answer, over the complete answer kept so far, quoted. An answer that
     newer words or work overtook is neither lost nor passed off as an answer to them: the words stay unanswered (a host
     text never answers: ``unanswered_owner_mail``) and its ``FINAL ANSWER:`` line is no program's result. A silent answer
     stays unspoken; a current one goes by itself. Asked when the text is given: what lands during a last call counts."""
     kept = _live_delivery_candidate(ctx)
     if kept is None or kept.quiet or kept.full_text == line:  # a provider's ending already speaks its words
         return line
-    unread = kept.overtaken or delivery_seal._owner_generation_changed(getattr(getattr(ctx, "tools", None), "_ctx", None))
-    since = "the newest words arrived" if unread else "the latest work was done"
+    unread = delivery_seal.words_overtook(getattr(getattr(ctx, "tools", None), "_ctx", None), kept)
+    since = "the newest words arrived" if unread else "the work last changed"
     return f"{line}\n\nThe last complete answer, written before {since}:\n\n> " + kept.full_text.replace("\n", "\n> ")
 
 

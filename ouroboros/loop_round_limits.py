@@ -932,9 +932,8 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext, reply: Any = None) ->
             ctx, llm_trace, candidate.full_text, REASON_OWNER_REQUESTED_FINALIZATION,
             retained_source="owner_stop_retained_candidate", provider_notice=notice,
         )
-    return _loop()._forced_fallback_result(
-        ctx, llm_trace,
-        f"⏹ {'A restart or shutdown' if host else 'The owner'} stopped this chat turn; no further work was done.{notice}",
+    return _loop()._forced_fallback_result(ctx, llm_trace, _loop().with_kept_answer(
+        ctx, f"⏹ {'A restart or shutdown' if host else 'The owner'} stopped this chat turn; no further work was done.{notice}"),
         REASON_OWNER_REQUESTED_FINALIZATION, source="owner_stopped_direct_turn",
     )
 

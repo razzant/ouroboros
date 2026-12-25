@@ -648,7 +648,9 @@ def _handle_budget_exceeded(
         if limit_ctx is not None:
             return no_call_answer(limit_ctx, ctx.llm_trace, latched, "budget_exhausted", source="budget_latched_fallback")
         return latched, ctx.accumulated_usage, ctx.llm_trace
-    if candidate_seen is not None and limit_ctx is not None:
+    from ouroboros.delivery_seal import words_overtook
+
+    if candidate_seen is not None and not words_overtook(ctx.tools._ctx, candidate_seen):
         return no_call_answer(limit_ctx, ctx.llm_trace, candidate_seen.full_text, "budget_exhausted",
                               source="budget_stale_candidate_preserved")
     message = (
@@ -663,8 +665,8 @@ def _handle_budget_exceeded(
         )
     )
     if limit_ctx is not None:
-        return no_call_answer(limit_ctx, ctx.llm_trace, message, "budget_exhausted", source="budget_host_fallback",
-                              **({"host_words": True} if own_stop else {}))
+        return no_call_answer(limit_ctx, ctx.llm_trace, _loop().with_kept_answer(limit_ctx, message), "budget_exhausted",
+                              source="budget_host_fallback", **({"host_words": True} if own_stop else {}))
     if own_stop:
         ctx.accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_HOST_NOTICE
     return message, ctx.accumulated_usage, ctx.llm_trace

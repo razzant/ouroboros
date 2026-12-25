@@ -1152,7 +1152,8 @@ def _forced_fallback_result(
     if not fresh and ends_before_revision(tool_ctx, live_candidate, reason_code, ctx.deadline_ts):
         draft = (getattr(tool_ctx, "_recovered_tool_draft", None)
                  if reason_code in {"deadline_local", "finalization_grace"} else None)
-        fallback_text, fallback_is_retained_model_text, host_words = draft or RECOVERED_REVISION_NOTICE, False, not draft
+        fallback_text = draft or _loop().with_kept_answer(ctx, RECOVERED_REVISION_NOTICE)
+        fallback_is_retained_model_text, host_words = False, not draft
     elif fallback_is_retained_model_text and live_candidate is not None:
         candidate = _publish_stale_forced_candidate(
             ctx,
@@ -1306,7 +1307,7 @@ def _timeout_repeat_final(
     reason, the parent that chose the actor gets the saved work and the repeat's facts."""
     timeout_repeat_blocked(ctx.accumulated_usage)  # a restored dispatch reads as UNKNOWN
     ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
-    salvaged = _loop()._last_assistant_text(ctx.messages)
+    salvaged = "" if _loop()._live_delivery_candidate(ctx) is not None else _loop()._last_assistant_text(ctx.messages)
     return _loop()._forced_fallback_result(
         ctx, llm_trace, salvaged or fallback_text, reason_code,
         source=_loop().provider_no_call_source(ctx.accumulated_usage, False)[0],
@@ -1428,8 +1429,8 @@ def _forced_final_answer(
             if not attempt:
                 raise  # the provider-terminal caller retains the original failed round
             ctx.accumulated_usage.update(_acting_route_failure=refusal.failure)
-            return _loop()._forced_fallback_result(
-                ctx, llm_trace, "⚠️ The provider rejected a request field. Your directive is saved; resume the task for a current answer.",
+            return _loop()._forced_fallback_result(ctx, llm_trace, _loop().with_kept_answer(
+                ctx, "⚠️ The provider rejected a request field. Your directive is saved; resume the task for a current answer."),
                 reason_code, source="same_route_refusal_no_resend", provider_terminal=provider_terminal, host_words=True)
         except (BillingAuthorityUnavailable, ControlAuthorityUnavailable) as error:
             _loop()._drain_forced_owner_directives(ctx, llm_trace)
@@ -1468,13 +1469,12 @@ def _forced_final_answer(
                                         or failure_kind == CODEX_CONTENT_POLICY_DENIED)):
             break
         if unknown:
-            return _loop()._forced_fallback_result(
-                ctx, llm_trace,
-                "⚠️ Provider outcome unknown; directive retained. Resume the task without a blind resend.",
+            return _loop()._forced_fallback_result(ctx, llm_trace, _loop().with_kept_answer(
+                ctx, "⚠️ Provider outcome unknown; directive retained. Resume the task without a blind resend."),
                 reason_code, source="provider_outcome_unknown_no_resend", host_words=True)
         if single_semantic_turn or attempt == 1:
-            return _loop()._forced_fallback_result(
-                ctx, llm_trace, "⚠️ Another directive arrived. Resume the task for a current answer.",
+            return _loop()._forced_fallback_result(ctx, llm_trace, _loop().with_kept_answer(
+                ctx, "⚠️ Another directive arrived. Resume the task for a current answer."),
                 reason_code, source="late_owner_directive_requires_resume",
                 provider_terminal=provider_terminal, host_words=True)
         parameter_failure = recap_parameter_failure(ctx.accumulated_usage) or parameter_failure

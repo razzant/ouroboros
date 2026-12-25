@@ -1359,12 +1359,15 @@ def test_second_forced_owner_arrival_returns_exact_resume_fallback(tmp_path, mon
     )
 
 
-@pytest.mark.parametrize("rail", ["round_limit", "grace", "owner_stop", "owner_stop_window", "budget", "tools"])
+@pytest.mark.parametrize("rail", ["round_limit", "grace", "owner_stop", "owner_stop_window", "budget", "hard_budget",
+                                  "timeout_repeat", "tools"])
 def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_words_overtook(tmp_path, monkeypatch, rail):
     """My human wrote after the answer was complete, and the work ends: its last call gives nothing, or there is no time
-    for one. The complete answer goes out under the host's own line, which says what it was written before. The host
-    speaks in that row of the room, so the newer words stay unanswered; a silent answer stays unspoken."""
+    or money for one. The complete answer goes out under the host's own line, which says what it was written before. The
+    host speaks in that row of the room, so the newer words stay unanswered; a silent answer stays unspoken."""
+    import ouroboros.usage_accounting as accounting
     from ouroboros import loop_round_limits
+    from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY
     from ouroboros.loop_messages import owner_source_sha256
     from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION, selected_final_answer
     from ouroboros.task_finalization import prepare_terminal_send_event
@@ -1382,13 +1385,23 @@ def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_wor
     monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_args, **_kwargs: (None, 0.0))
     if rail == "owner_stop_window":
         monkeypatch.setattr(loop_round_limits, "_owner_stop_window_elapsed", lambda _ctx: True)
+    if rail == "timeout_repeat":  # a sentence beside later work is no answer to put in the kept one's place
+        ctx.messages.append({"role": "assistant", "content": "Now the prices."})
+        ctx.accumulated_usage[TIMEOUT_REPEAT_KEY] = {"owed": True}
+    monkeypatch.setattr(accounting, "usage_breakdown", lambda *_args, **_kwargs: {"physical_calls": 1, "integrity_degraded": False})
+    exit_ctx = loop._LoopExitContext(tools=registry, drive_root=tmp_path, task_id="parent1", event_queue=None,
+        drive_logs=tmp_path / "logs", accumulated_usage=ctx.accumulated_usage, llm_trace=trace)
     ends = {"grace": lambda: loop_round_limits._handle_forced_finalization(ctx, "deadline"),
             "owner_stop": lambda: loop_round_limits._handle_forced_finalization(ctx, REASON_OWNER_REQUESTED_FINALIZATION),
             "budget": lambda: loop._forced_final_answer(ctx, prompt="[BUDGET LIMIT]", fallback_text="Budget exhausted.",
-                                                        reason_code="budget_exhausted")}
+                                                        reason_code="budget_exhausted"),
+            "hard_budget": lambda: loop._handle_budget_exceeded(accounting.BudgetExceeded(
+                "root budget closed", limit_scope="root", root_task_id="parent1"), exit_ctx, limit_ctx=ctx),
+            "timeout_repeat": lambda: loop._forced_final_answer(ctx, prompt="[DEADLINE]", fallback_text="Time is up.",
+                                                                reason_code="deadline_local")}
     ends["owner_stop_window"] = ends["owner_stop"]
     end = ends.get(rail, lambda: loop_round_limits._handle_round_limit(ctx))
-    since = "the latest work was done" if rail == "tools" else "the newest words arrived"
+    since = "the work last changed" if rail == "tools" else "the newest words arrived"
     text, usage, _trace = end()
     line, _, saved = text.partition("\n\nThe last complete answer, written before ")
     assert line and "report" not in line and saved == f"{since}:\n\n> The complete report.\n> \n> FINAL ANSWER: 42"
@@ -1401,22 +1414,38 @@ def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_wor
     assert "report" not in end()[0]
 
 
-def test_words_that_land_during_a_last_call_that_gives_nothing_are_named_in_its_ending(tmp_path, monkeypatch):
-    """The kept answer was current when the last call began. My human wrote while it ran, the one repeat gave nothing
-    either: the ending says what the answer was written before as things stand then, not as they stood at the start."""
+@pytest.mark.parametrize("met, line", [
+    ("nothing", "⚠️ The limit was reached."),
+    ("a_draft_that_read_nothing_new", "⚠️ Another directive arrived. Resume the task for a current answer."),
+    ("an_unknown_outcome", "⚠️ Provider outcome unknown; directive retained. Resume the task without a blind resend."),
+    ("a_refused_field", "⚠️ The provider rejected a request field. Your directive is saved; resume the task for a current answer."),
+])
+def test_words_that_land_during_a_last_call_that_cannot_answer_them_are_named_in_its_ending(tmp_path, monkeypatch, met, line):
+    """The kept answer was current when the last call began. My human wrote while it ran, and no call is left that could
+    answer them: the ending says what the answer was written before as things stand then, not as they stood at the start."""
     loop, registry, ctx, trace = _forced_test_context(tmp_path, incoming=queue.Queue())
     loop._replace_delivery_candidate(registry, ctx, trace, "The complete report.", control="candidate")
     calls = []
 
-    def nothing(*_args, **_kwargs):
-        calls.append(ctx.incoming_messages.put("Leave the prices out.") if not calls else None)
-        return None, 0.0
+    def late(*_args, **_kwargs):
+        calls.append(None)
+        if met.startswith("a_draft") or len(calls) == 1:
+            ctx.incoming_messages.put(f"Leave the prices out, {len(calls)}.")
+        if met == "an_unknown_outcome":
+            ctx.accumulated_usage["_last_llm_error_kind"] = "provider_outcome_unknown"
+        if met == "a_refused_field":
+            ctx.accumulated_usage["_last_llm_failure"] = {
+                "model": ctx.active_model, "use_local": ctx.active_use_local, "status_code": 400,
+                "failure_code": "bad_request", "request_parameter_code": "unsupported_parameter",
+                "attempt_custody_state": "settled", "attempt_end_known": True}
+        return ({"role": "assistant", "content": "A draft."} if met.startswith("a_draft") else None), 0.0
 
-    monkeypatch.setattr(loop, "call_llm_with_retry", nothing)
-    text, _usage, _trace = loop._forced_final_answer(ctx, prompt="finalize", fallback_text="⚠️ The limit was reached.",
-                                                     reason_code="round_limit")
-    assert len(calls) == 2 and text == ("⚠️ The limit was reached.\n\nThe last complete answer, written before the newest "
-                                        "words arrived:\n\n> The complete report.")
+    monkeypatch.setattr(loop, "call_llm_with_retry", late)
+    text, usage, _trace = loop._forced_final_answer(ctx, prompt="finalize", fallback_text="⚠️ The limit was reached.",
+                                                    reason_code="round_limit")
+    assert len(calls) == (2 if met in ("nothing", "a_draft_that_read_nothing_new") else 1)
+    assert text == line + "\n\nThe last complete answer, written before the newest words arrived:\n\n> The complete report."
+    assert usage["terminal_origin"] == "host_notice"
 
 
 @pytest.mark.parametrize("met", ["row_and_new_evidence", "stop_now_and_no_money"])
