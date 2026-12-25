@@ -249,6 +249,23 @@ def test_every_skipped_file_is_named_and_what_tools_leave_is_one_row_with_its_co
     assert {"path": "part00.env", "reason": "dotenv secret"} in row["left_out"]
 
 
+def test_a_repository_or_a_folder_link_made_inside_is_named_as_left_out_not_as_delivered(tmp_path):
+    """No patch carries a library a helper cloned into its folder; the manifest said "included", so nobody knew to take it."""
+    from ouroboros.workspace_patch_rules import format_patch_exclusions
+
+    repo = _genesis_repo(tmp_path / "repo")
+    _files(repo, "app.py")
+    git_repository(repo / "vendor" / "lib", unborn=True)
+    links = () if os.name == "nt" else ("assets",)
+    for link in links:
+        (repo / link).symlink_to("vendor")
+    patch, manifest = _capture(repo, tmp_path / "artifacts")
+    assert "app.py" in patch and manifest["untracked_included"] == ["app.py"]
+    assert {row["path"]: row["reason"].split(":")[0] for row in manifest["untracked_excluded"]} == {
+        "vendor/lib/": "a folder with a Git repository of its own", **{link: "a link to a folder" for link in links}}
+    assert "vendor/lib/ (a folder with a Git repository of its own" in format_patch_exclusions(manifest)
+
+
 def test_a_terminal_reads_the_sentence_of_the_card():
     """The rows and the words of web/tests/result_files.test.js, and silence where nothing was left out or an older
     server does not say."""

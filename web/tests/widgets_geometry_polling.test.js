@@ -10,6 +10,7 @@ import {
     frameCatch,
     frameFitAfter,
     frameRequest,
+    mountTabInto,
 } from '../modules/widgets.js';
 import {
     moduleResizeScript,
@@ -17,6 +18,7 @@ import {
 import { boardFrameGeometry, mountModuleWidget } from '../modules/widget_module.js';
 import { draggedWidgetHeight, WIDGET_HEIGHT_KEY_STEP } from '../modules/widget_size.js';
 import { installCardDom } from './helpers/card_dom.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import { joinFrame } from './helpers/fake_channel.js';
 import {
     classifyWidgetJobStatus,
@@ -2408,4 +2410,19 @@ test('a content height said in two windows is caught at every height; one window
     assert.equal(caught([[900, 560], [900, 760], [900, 760, 16]]), 0, 'a stop: no catch');
     assert.equal(caught([[900, 560], [900, 760], [900, 760, 16], [900, 760]]), 0, 'after a stop');
     assert.equal(frameCatch(null), 0, 'nothing known yet');
+});
+
+test('what the Widgets page says of a failure is its own phrase around the reason; a widget\'s name and kind are never asked for', async (t) => {
+    const page = overlayPage(t);
+    const mount = page.doc.createElement('div');
+    await mountTabInto(mount, { skill: 'quill', render: { kind: 'quill-board' } });
+    page.read(mount);
+    assert.equal(mount.textContent, 'Widget render kind quill-board is not supported yet.');
+    assert.deepEqual(page.asked(), ['Widget render kind <1></1> is not supported yet.']);
+    const source = readFileSync(new URL('../modules/widgets.js', import.meta.url), 'utf8');
+    for (const words of ['Failed to load widgets: {error}', 'widget failed: {error}', 'The card was not removed: {error}', 'Chat visibility was not saved: {error}']) {
+        assert.ok(source.includes(`fmt('${words}'`), words);
+    }
+    // A body that scrolls is named after its widget (bindScrollFade): marked first, as the title in its head is.
+    assert.match(source, /mount\.setAttribute\('data-i18n-skip-attrs', ''\);[^\n]*\n\s*const disposeFade = bindScrollFade\(mount, \{ region: tab\.title/);
 });

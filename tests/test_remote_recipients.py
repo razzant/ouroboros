@@ -542,6 +542,63 @@ def test_main_move_leaves_followers_old_account_and_window_on_the_old_engine(com
                    for role in ("light", "consciousness"))
 
 
+API_MAIN, API_SPARE = "openai::fixture-main", "openai::fixture-spare"
+CLAUDE, CODEX = "claudexor::claude=fixture-opus", "claudexor::codex=fixture-gpt"
+
+
+@pytest.mark.parametrize("launch", [False, True], ids=["whole-maps", "launch-maps"])
+def test_a_dormant_api_account_never_becomes_a_claude_pin(isolated_runtime, monkeypatch, launch):  # noqa: F811
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, normalize_model_role_options
+    from ouroboros.llm_attempt import ConnectionUnavailable
+
+    following = ("main", "light", "safety", "consciousness")
+    accounts = json.dumps({**dict.fromkeys(following, "old-codex"), "vision": "own-route", "fallback": ["", "old-codex"]})
+    if launch:
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, accounts)
+    _write(_settings(API_MAIN, OUROBOROS_MODEL_FALLBACKS=API_SPARE, **({} if launch else {MODEL_ACCOUNTS_KEY: accounts})))
+    with pytest.raises(ConnectionUnavailable) as refused:
+        model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=config.load_settings(), model=CLAUDE)
+    assert refused.value.reason == "account_pinned_on_another_source"
+
+    _change(authority=True, OUROBOROS_MODEL=CLAUDE, OUROBOROS_MODEL_FALLBACKS=f"{API_SPARE},{CLAUDE}")
+
+    served = config.load_settings()
+    assert {role: model_role_option(MODEL_ACCOUNTS_KEY, role, settings=served, model=CLAUDE)
+            for role in following} == dict.fromkeys(following, "")
+    saved, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, served[MODEL_ACCOUNTS_KEY])
+    assert saved["vision"] == "own-route"  # its own route never moved
+    assert not any(saved.get("fallback", []))  # the new Claude position takes no dormant account either
+
+
+@pytest.mark.parametrize("move", [CODEX, f"{CLAUDE}|chosen", f"{CLAUDE}|scoped"],
+                         ids=["legacy-codex-keeps", "same-write-choice", "scoped-choice"])
+def test_an_api_account_follows_only_to_codex_or_when_chosen_again(isolated_runtime, move):  # noqa: F811
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+
+    _write(_settings(API_MAIN, **{MODEL_ACCOUNTS_KEY: json.dumps({"main": "kept", "light": "kept"})}))
+    target, _, chosen = move.partition("|")
+    again = {"main": "kept"} if chosen == "scoped" else {"main": "kept", "light": "kept"}  # a whole map is all of it
+    fields = {"OUROBOROS_MODEL": target, **({MODEL_ACCOUNTS_KEY: json.dumps(again)} if chosen else {})}
+    _owner_update_settings(fields_on_saved_document(fields), allow_safety_lowering=True,
+                           role_options="main" if chosen == "scoped" else "")
+
+    served = config.load_settings()
+    assert model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=served, model=target) == "kept"
+    assert model_role_option(MODEL_ACCOUNTS_KEY, "light", settings=served, model=target) == (
+        "" if chosen == "scoped" else "kept")
+
+
+def test_a_dormant_account_never_becomes_a_server_engines_pin():
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, normalize_model_role_options
+
+    before = {"OUROBOROS_MODEL": API_MAIN, MODEL_ACCOUNTS_KEY: '{"main": "mac-account"}'}
+    prepared = {**before, "OUROBOROS_MODEL": "claudexor@orchard::codex=fixture-gpt"}
+    note = recipients._clear_rebound_options(prepared, before, prepared, set(), {})
+    assert "Main: account" in note
+    assert "main" not in normalize_model_role_options(MODEL_ACCOUNTS_KEY, prepared[MODEL_ACCOUNTS_KEY])[0]
+
+
 @pytest.mark.parametrize("configured", [False, True], ids=["legacy", "configured"])
 def test_main_moves_only_with_the_answer_to_that_exact_preview_and_keeping_the_checker_changes_nothing_of_it(composer, configured):
     from ouroboros import safety_config

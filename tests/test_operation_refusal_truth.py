@@ -44,6 +44,17 @@ def test_a_control_that_asked_for_nothing_is_not_recorded_as_done(tmp_path, monk
     assert result.meta["operation_outcome"] == "completed_no_effect" and not registry._ctx.pending_events
 
 
+@pytest.mark.parametrize("error, said", [(ValueError(), "ValueError"), (TypeError(), "TypeError"), (ValueError("bad row"), "bad row")])
+def test_an_error_without_words_is_named_by_its_kind(tmp_path, monkeypatch, error, said):
+    registry, _, _ = _registry(tmp_path, monkeypatch)
+
+    def body(*_args, **_kwargs):
+        raise error
+
+    registry.override_handler("knowledge_read", body)
+    assert registry.execute_result("knowledge_read", {"topic": "probe"}).text == f"⚠️ TOOL_ERROR (knowledge_read): {said}"
+
+
 @pytest.mark.parametrize("bound", [False, True])
 def test_post_effect_refusal_preserves_whole_call_phase(tmp_path, monkeypatch, bound):
     registry, _, _ = _registry(tmp_path, monkeypatch)

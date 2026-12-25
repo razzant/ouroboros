@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from '../modules/settings_controls.js';
+import { CONFIRMS, bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, saveWords, sinceWords, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from '../modules/settings_controls.js';
+import { ENGLISH, RUSSIAN, overlayPage, speak } from './helpers/overlay_page.js';
 import { STATE_READ_LIFETIME_MS } from '../modules/api_client.js';
 import { setRowMeta } from '../modules/ui_primitives.js';
 import { isLivePage } from '../modules/live_pages.js';
@@ -346,6 +347,13 @@ test('a refusal keeps the typed text and says the server\'s sentence; a value re
     assert.equal(view.field(ALLOWANCE).value, '-1');
     await view.container.fire('input', { target: view.field(ALLOWANCE) });
     assert.equal(view.line(ALLOWANCE), '', 'an edit of the row ends its result');
+    // In another language the page's own reason is said in it, inside the same phrase; the server's stays as it came.
+    speak({ ...RUSSIAN, entries: { 'Not saved. {message}': { text: 'Не сохранено. {message}' }, 'Enter a number, {n} or more.': { text: 'Введите число от {n}.' },
+        '{line}. Changes made since are not saved yet.': { text: '{line}. Новое ещё не сохранено.' } } });
+    t.after(() => speak(ENGLISH));
+    await view.type(TOTAL, 'abc');
+    assert.equal(view.line(TOTAL), 'Не сохранено. Введите число от 0.01.');
+    assert.equal(sinceWords({ state: 'refused', message: 'quill refused it' }, true).text, 'Не сохранено. quill refused it. Новое ещё не сохранено.');
 });
 
 test('the model concurrency row refuses a fraction and accepts zero, negative and positive whole numbers, and a blank', async (t) => {
@@ -1029,4 +1037,17 @@ test('a shared cold Settings read whose body stalls expires and permits one new 
     await settle();
     assert.deepEqual([requests, settingsSnapshot().T_SWITCH, settingsReadMessage()], [2, true, '']);
     assert.deepEqual(server.posts, []);
+});
+
+test('a result line quotes the host’s message as written and asks for its own words alone; Remove names an entry the same way', async (t) => {
+    const page = overlayPage(t);
+    const message = 'quill refused it';
+    const said = [outcomeLine(SWITCH, { state: 'refused', message }), outcomeLine(SWITCH, { state: 'saved_then_failed', message }),
+        saveWords({ state: 'refused', partly: true, message }), saveWords({ state: 'saved', effect: 'next_task', message }, 'Order saved')].map((line) => line.text);
+    assert.deepEqual(said, ['Not saved. quill refused it', 'Saved. quill refused it', 'Partly saved. quill refused it', 'Order saved · applies to new tasks. quill refused it']);
+    await CONFIRMS.removeEntry({ name: 'Settings' }, null, null, async ({ title }) => { said.push(title); return false; });
+    assert.equal(said.at(-1), 'Remove Settings?', 'an entry may be called Settings');
+    const root = page.draw(said.map((line) => `<p>${line}</p>`).join(''));
+    assert.deepEqual(root.querySelectorAll('p').map((node) => node.textContent), said);
+    assert.deepEqual(page.asked(), ['Not saved. {message}', 'Saved. {message}', 'Partly saved. {rest}', 'Order saved', 'applies to new tasks', 'Remove {name}?']);
 });

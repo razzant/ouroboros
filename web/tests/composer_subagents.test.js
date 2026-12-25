@@ -101,8 +101,13 @@ test('a refused save keeps the saved value and says why', async () => {
     await m.chooseSub('off');
     assert.equal(await m.controls.pendingSave(), false);
     assert.deepEqual(m.toasts.at(-1), ['Choose off, auto or swarm.', 'error']);
+    assert.deepEqual(m.asWritten, [], 'the page\'s own sentence is translated');
     assert.deepEqual([m.subagentsEl.dataset.mode, value(m.subagentsEl)], ['auto', 'Auto'], 'never shown as saved');
     assert.deepEqual(said(m.subHint), ['Auto', SUBAGENT_MEANINGS.auto, CHANGE_RULE, '']);
+    m.subagentAnswer.value = Promise.reject(Object.assign(new Error('quill holds this room'), { status: 409 }));
+    await m.chooseSub('off');
+    await m.controls.pendingSave();
+    assert.deepEqual(m.asWritten, ['quill holds this room'], 'a server\'s answer stays as it said it');
 });
 
 test('Settings-off: Off with a lock, only Off can be chosen, the hint says why with Open Settings; the room keeps its value', async () => {

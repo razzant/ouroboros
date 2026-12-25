@@ -231,6 +231,7 @@ function ledgerRows(view, attempt, format) {
         const uncounted = actorAnswered(actor) && Object.values(actor.answers || {}).reduce((n, answer) => n + (Number(answer?.uncounted) || 0), 0);
         const meta = [state.tone === 'error' && state.findings > 1 && findingCount(state.findings),
             actor.read_by_light === true && tx('verdict read by the Light model'),
+            actor.author_wrote_to_it === true && tx('Ouroboros wrote to it during the review'),
             uncounted > 0 && fmt('{n} not counted', { n: uncounted }), seatLimitText(actor),
             actorAnswered(actor) && !answerSaved && tx('full text not saved')].filter(Boolean).join(' · ');
         return seatRow({
@@ -288,6 +289,7 @@ function planRows(view, attempt, format, live) {
         return seatRow({
             key: `${attempt.id}:${seatId}`, identity: format.executions?.(participant, { showModel: false }) || '', name, note,
             role: tx(participant.owner_marked ? 'counts' : 'added — never holds'), state, said,
+            meta: list(participant.capability_delta).some(delta => delta?.author_wrote_to_it) ? tx('Ouroboros wrote to it during the review') : '',
             read: readButtons(text(ref?.sha256) ? [{ role: 'response', part: '', status: 'retained', sha256: text(ref.sha256) }] : [],
                 { owner: view.presentationOwnerTaskId, recordId: text(attempt.id).replace(/^ask:/, ''), seatId,
                     name: note ? `${name} (${note})` : name, domain: 'plan' }),

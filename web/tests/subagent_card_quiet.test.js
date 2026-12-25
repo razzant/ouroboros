@@ -7,7 +7,8 @@ import test from 'node:test';
 
 import { ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL, profileOptionsFor } from '../modules/route_editor_primitives.js';
 import { availableSubagentRowMarkup, createAvailableSubagentsEditor } from '../modules/subagents_settings.js';
-import { rowStatus, rowStatusReason, sessionRouteVerdict } from '../modules/subagent_status_primitives.js';
+import { lastReviewRunText, rowStatus, rowStatusReason, rowTaskRun, sessionRouteVerdict } from '../modules/subagent_status_primitives.js';
+import { RUSSIAN, overlaid, speak } from './helpers/overlay_page.js';
 
 const QUIET = { catalogKnown: false, accountsKnown: false, quotaKnown: false, statusError: '', snapshot: null };
 const api = (extra = {}) => ({ subagent_id: 'scout', recommended_use: 'Research.',
@@ -154,9 +155,9 @@ test('Details & history keeps review cost, both histories, the stored spelling, 
         { usd_per_review: 0.5, basis: 'observed_reviews', reviews: 1, low: 0.5, high: 0.5 }]]);
     assert.match(availableSubagentRowMarkup(api({ review_eligible: true }), { ...state, reviewCosts: measured }, 0),
         /<div><dt>Review cost<\/dt><dd data-subagent-review-facts>≈\$0\.50 per review \(1 measured\)<\/dd><\/div>/);
-    assert.match(details, /<div data-subagent-last-review><dt>Last review<\/dt><dd>API model · gpt-x · record rev_9<\/dd>/);
+    assert.match(details, /<div data-subagent-last-review><dt>Last review<\/dt><dd data-i18n-authored>API model · gpt-x · record rev_9<\/dd>/);
     assert.match(details, /<div hidden data-subagent-last-task><dt>Last task run<\/dt>/, 'no receipt, nothing claimed');
-    assert.match(details, /<dt>Stored as<\/dt><dd>openai::gpt-x<\/dd>/);
+    assert.match(details, /<dt>Stored as<\/dt><dd data-i18n-authored>openai::gpt-x<\/dd>/);
     assert.match(details, /<dt>Origin<\/dt><dd>Factory reviewer<\/dd>/);
     assert.doesNotMatch(html.slice(0, html.indexOf('data-subagent-details')), /rev_9|openai::gpt-x<|Factory reviewer/);
     const sessionHtml = availableSubagentRowMarkup(session(), QUIET, 0);
@@ -189,4 +190,22 @@ test('the toolbar names Delegation and one intent word; edit-toggled pool lines 
         'a line a row edit toggles never sits above the rows it would push');
     assert.ok(html.indexOf('data-review-pool-note') < list, 'read failures stay at the top');
     editor.destroy();
+});
+
+test('a pinned account, a model and a computer in an agent\'s status are never asked of the translator; the sentence is', (t) => {
+    const row = (target, pin = '') => ({ ...session(), route: { kind: ROUTE_KIND_AGENT_SESSION, target_id: target, ...(pin ? { credential_profile_id: pin } : {}) } });
+    const state = { catalogKnown: true, accountsKnown: true, quotaKnown: true, snapshot: { harnesses: [{ id: 'codex', status: 'ok', models: [{ id: 'other' }], models_error: 'busy' }] } };
+    const away = { ...state, computers: { new_sessions: 'q', agents: {}, engines: [{ name: 'q', label: 'Quill box', trusted: true, enabled: true }] } };
+    const { page, asked } = overlaid(() => [rowStatus(row('codex=quill-1', 'quill@private.test'), state), rowStatus(row('codex=quill-1'), { ...state, snapshot: { harnesses: [{ id: 'codex', status: 'ok', models: [{ id: 'other' }] }] } }),
+        rowStatus(row('codex=quill-1'), away), rowStatus(api(), QUIET)].map(({ label, text }) => `<span title="${text}">${label}</span>`).join(''));
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    assert.match(page.querySelector('span').getAttribute('title'), /^codex · pinned account quill@private\.test currently unavailable/);
+    for (const key of ['{agent} · pinned account {account} currently unavailable', '{agent} · selected model {model} currently unavailable', '{provider} API model · availability is checked when a child starts',
+        'Starts on {computer} · its accounts there are checked when a session starts; a request in chat may place it elsewhere', 'Unavailable']) assert.ok(asked.includes(key), `${key} is asked for`);
+    // A record of Details is shown as written, so its own words are said before it is drawn.
+    t.after(() => speak());
+    speak({ ...RUSSIAN, entries: { 'Settings not reported': { text: 'Настройки неизвестны' }, 'record {id}': { text: 'запись {id}' } } });
+    const receipt = { selected_subagent_id: 'builder', requested_model: 'quill-1', applied_model: 'quill-1', route: 'codex' };
+    assert.match(rowTaskRun(session(), { snapshot: { subagent_last_delegation: receipt } }), /^Настройки неизвестны · codex session · quill-1/);
+    assert.match(lastReviewRunText({ effective: { model: 'quill-1' }, record_id: 'rev_quill' }), / · запись rev_quill$/);
 });
