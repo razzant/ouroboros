@@ -19,7 +19,7 @@ HOST_INSTRUCTIONS = (
     "captures changes against its recorded baseline and decides whether to integrate "
     "them. A private delegated snapshot can preserve committed changes in that diff, "
     "but a moved HEAD is disclosed as an instruction violation; it does not authorize "
-    "a commit or apply. A self_worktree capture separately requires an unchanged HEAD. "
+    "a commit or apply. A self_worktree capture fails if HEAD leaves the line of its baseline. "
     "Do not review or accept your own change, do not "
     "touch the host's runtime controls, or modify its memory or skills; unless your assignment "
     "restricts reads, you may read the memory files your session references name. If your environment "

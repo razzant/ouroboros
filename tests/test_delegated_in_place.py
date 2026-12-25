@@ -634,6 +634,38 @@ def test_a_background_collection_requests_no_capture_job(tmp_path, monkeypatch):
     assert current.run(tmp_path, entry.run_id).capture_job == {} and not requests
 
 
+def test_a_run_that_commits_in_the_helper_copy_does_not_cost_the_helper_its_result(tmp_path, monkeypatch):
+    """Against its instructions a run committed there. The helper's capture holds the commit and the helper's own edit; the
+    parent applies both and reads that HEAD moved, in the words a run's own copy uses."""
+    from ouroboros import headless
+    from ouroboros.delegate_collection import collect_terminal
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.tools.subagent_integration import _integrate_subagent_patch
+    from ouroboros.workspace_patch_rules import head_moved
+    from tests import _isolated_copy_shared as copies
+    from tests._workspace_git import git
+    from tests.test_delegate_body_collection import terminal
+
+    case = copies.case.__wrapped__(tmp_path, monkeypatch)
+    folder, task = copies.admit(case, "helper", "parent")
+    write_task_result(case[2], "helper", "running", **{key: value for key, value in task.items() if key != "id"})
+    assert custody.record_started(case[2], custody.RunCustody(
+        run_id="run-place", task_id="helper", route_id="fake", invocation_id="start", execution_root=str(folder),
+        target_root=str(folder), resource_ref=dict(IN_PLACE)))
+    (folder / "run.txt").write_text("the run's edit\n", encoding="utf-8")
+    git(folder, "add", "run.txt")
+    git(folder, "-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-qm", "the run committed")
+    (folder / "own.txt").write_text("the helper's edit\n", encoding="utf-8")
+    collect_terminal(case[2], "run-place", detail=terminal("run-place"))
+    write_task_result(case[2], "helper", "completed", result="done")
+    headless.finalize_task_artifacts(case[2], task)
+    row = load_task_result(case[2], "helper")
+    assert row["artifact_status"] == "ready_with_changes" and not row.get("native_capture_pending"), row
+    out = _integrate_subagent_patch(copies.parent_context(case), task_id="helper")
+    assert "✅ Integrated" in out and head_moved("", "")["note"] in out, out
+    assert (case[1] / "run.txt").is_file() and (case[1] / "own.txt").is_file()
+
+
 @pytest.mark.parametrize("decision", ["apply", "reject"])
 def test_integrate_refuses_an_in_place_run_and_changes_nothing(tmp_path, monkeypatch, decision):
     from ouroboros.tools.subagent_integration import _integrate_delegated_patch
