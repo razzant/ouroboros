@@ -15,6 +15,7 @@ from ouroboros.task_results import load_task_result
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tool_policy import format_capability_omissions
 from tests._mcp_loopback import loopback  # noqa: F401 -- the HTTP fixture of a real answer
+from tests._mcp_task_harness import raw_server
 
 
 @pytest.fixture(autouse=True)
@@ -1038,52 +1039,6 @@ def test_a_local_refusal_or_interruption_leaves_the_record_and_a_transport_failu
     assert failing["ok"] is False and failing["code"] == "MCP_ERROR" and failing["since"] == failing["at"]
     call_with(manager, _local_refusal(kind))
     assert call_now() == failing  # and an open series keeps its start
-
-
-RAW_SERVER = r'''import json, sys, time
-slow = 0  # a "slow_listing" call's seconds: the SDK's output-schema listing after it takes that long
-for line in sys.stdin:
-    request = json.loads(line)
-    if "id" not in request:
-        continue
-    reply = {"jsonrpc": "2.0", "id": request["id"]}
-    if request["method"] == "initialize":
-        reply["result"] = {"protocolVersion": request["params"]["protocolVersion"],
-                           "capabilities": {"tools": {}}, "serverInfo": {"name": "raw", "version": "1"}}
-    elif request["method"] == "tools/list":
-        if slow:
-            open(__file__ + ".listed", "w").close()
-            time.sleep(slow)
-        reply["result"] = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}},
-                                    {"name": "typed", "inputSchema": {"type": "object"},
-                                     "outputSchema": {"type": "object", "required": ["value"]}}]}
-    elif request["method"] == "tools/call":
-        mode = request["params"]["arguments"]["mode"]
-        if mode == "disconnect":
-            break
-        if mode == "protocol":
-            reply["error"] = {"code": request["params"]["arguments"].get("code", -32602),
-                              "message": "raw server: invalid params"}
-        elif mode == "invalid_result":  # the call's id with a result the SDK cannot parse
-            reply["result"] = {"content": [{"type": "text", "text": {"wrong": "type"}}]}
-        else:
-            slow = request["params"]["arguments"].get("seconds", 0) if mode == "slow_listing" else 0
-            reply["result"] = {"content": [{"type": "text", "text": mode}], "isError": mode == "tool_error"}
-            if mode == "bad_output":
-                reply["result"]["structuredContent"] = {}
-    else:
-        reply["result"] = {}
-    print(json.dumps(reply), flush=True)
-'''
-
-
-def raw_server(tmp_path, **extra):
-    import sys
-
-    script = tmp_path / "raw_server.py"
-    script.write_text(RAW_SERVER, encoding="utf-8")
-    return {"id": "demo", "enabled": True, "transport": "stdio", "command": sys.executable, "args": [str(script)],
-            **extra}
 
 
 def test_a_server_that_answered_is_answering_even_with_an_error_and_a_closed_connection_is_not(tmp_path):

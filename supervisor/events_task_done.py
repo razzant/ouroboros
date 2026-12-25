@@ -23,7 +23,7 @@ from ouroboros.outcomes import (
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.project_completion_facts import recorded_task_name
 from ouroboros.project_naming import summary_name_word
-from ouroboros.subagent_messages import requested_executor_route, subagent_message_meta
+from ouroboros.subagent_messages import copied_final_delivery_id, requested_executor_route, subagent_message_meta
 from ouroboros.task_carrier import admitted_opening
 from ouroboros.delivery_facts import silence_facts
 from ouroboros.task_finalization import schedule_report_fields, send_provider_death_notice, work_label
@@ -389,17 +389,21 @@ def _maybe_notify_provider_death(
     _events()._PROVIDER_DEATH_NOTIFIED.add(str(task_id))
 
 
-def _terminal_notice_identity(task: dict, task_done_event: Dict[str, Any], task_id: str) -> Dict[str, Any]:
+def _terminal_notice_identity(task: dict, task_done_event: Dict[str, Any], task_id: str, result: Dict[str, Any],
+                              answer_id: str) -> Dict[str, Any]:
     """A child's terminal notice's identity beside its record's: the executor the delegation selected, so a card first
-    met at its end names it too (absent, never ``{}``), and the physical attempt this end closes (its
-    ``execution_owner``), so a card that missed a retry never keeps an earlier attempt's run report as its history."""
+    met at its end names it too (absent, never ``{}``), the physical attempt this end closes (its ``execution_owner``),
+    so a card that missed a retry never keeps an earlier attempt's run report as its history, and that attempt's own
+    final its ``result`` repeats (``copied_final_delivery_id``)."""
+    from ouroboros.terminal_time import execution_owner_attempt
+
     facts: Dict[str, Any] = {}
     if selected := requested_executor_route(task):
         facts["requested_executor_route"] = selected
-    owner = task_done_event.get("execution_owner")
-    attempt = owner.get("task_attempt") if isinstance(owner, dict) and owner.get("task_id") == task_id else None
-    if type(attempt) is int and attempt >= 0:
+    if (attempt := execution_owner_attempt(task_id, task_done_event.get("execution_owner"))) is not None:
         facts["task_attempt"] = attempt
+        if copied := copied_final_delivery_id(task_id, attempt, result, answer_id):
+            facts["copied_final_delivery_id"] = copied
     return facts
 
 
@@ -670,6 +674,7 @@ def _finish_task_done_dispatch(
                 verb = _completed_lifecycle_display(task_done_event, effective_result) or verb
             result_text = str(effective_result.get("result") or "")
             trace_text = str(effective_result.get("trace_summary") or "")
+            error_text = str(effective_result.get("error") or "")
             constraint = effective_result.get("task_constraint")
             constraint = constraint if isinstance(constraint, dict) else {}
             # The seed keeps the frame's long-standing shape (the honest name
@@ -715,7 +720,8 @@ def _finish_task_done_dispatch(
                 "result_truncated": len(result_text) > 4000,
                 "trace_summary": truncate_for_log(trace_text, 4000),
                 "trace_summary_truncated": len(trace_text) > 4000,
-                "error": truncate_for_log(str(effective_result.get("error") or ""), 1000),
+                "error": truncate_for_log(error_text, 1000),
+                "error_truncated": len(error_text) > 1000,
                 "artifact_status": str(effective_result.get("artifact_status") or ""),
                 # The terminal frame carries the route so the finished card's chip can be
                 # rebuilt on replay, and the completion-seam EVIDENCE (below) so the chip
@@ -726,8 +732,9 @@ def _finish_task_done_dispatch(
                 "effort_requested": str(effective_result.get("effort_requested") or ""),
                 "effort_source": str(effective_result.get("effort_source") or ""),
             })
-            # The executor the delegation selected and the physical attempt this end closes (_terminal_notice_identity).
-            for key, value in _terminal_notice_identity(task, task_done_event, str(task_id or "")).items():
+            # The executor the delegation selected, the attempt this end closes and the final it repeats.
+            for key, value in _terminal_notice_identity(task, task_done_event, str(task_id or ""), effective_result,
+                                                        str(evt.get("_child_answer_id") or "")).items():
                 progress_meta.setdefault(key, value)
             if isinstance(_envelope.get("execution_evidence"), dict):
                 progress_meta["execution_evidence"] = _envelope["execution_evidence"]

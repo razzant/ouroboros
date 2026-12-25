@@ -210,7 +210,7 @@ ouroboros/ — agent core and shared runtime (§6)
   mcp_schema.py, mcp_catalog.py — literal-safe metadata; catalogs
   mcp_oauth.py, oauth_engine.py — MCP sign-in; shared OAuth engine
   mcp_headers.py, mcp_import.py — origin-bound headers; draft import
-  mcp_task_session.py, mcp_browser_guard.py — task stdio sessions; browser policy
+  mcp_task_session.py, mcp_browser_guard.py, cancel_stop_observation.py — task stdio sessions, browser policy, in-flight Stop (§5)
   skill_mcp.py — skill-declared MCP binding
   safety.py — Safety Supervisor call/policy (§6 Safety Supervisor outcomes)
   safety_config.py — work/consciousness coverage, checker, migration (§7)

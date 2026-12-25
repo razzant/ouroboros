@@ -5,7 +5,7 @@ import pytest
 
 from skills.unix_computer_use import macos_native as native
 from tests._unix_computer_use import mac, receipt
-from tests.test_unix_computer_use_element_act import FakeAX, deck
+from tests._unix_window_fakes import FakeAX, deck
 from tests.test_unix_computer_use_one_process import Clock
 
 
