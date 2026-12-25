@@ -830,10 +830,9 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
     parsed_budget: dict[str, float] = {}
     for field in _BUDGET_FIELDS:
         key = field["settingKey"]
-        if key not in data and current_settings.get(key) not in (None, ""):
-            parsed_budget[key] = current_settings[key]  # left out: the limit stays as it stands, "no limit" (0) too
-            continue
-        value, error = parse_budget_setting(key, data.get(key), use_default_for_blank=True)
+        value, error = parse_budget_setting(key, data.get(key, current_settings.get(key)), use_default_for_blank=True)
+        if error and key not in data:  # a saved limit setup cannot show (0 is none) stood there as the default: that is what was seen
+            value, error = field["default"], None
         if error:
             return {}, error
         parsed_budget[key] = float(value)

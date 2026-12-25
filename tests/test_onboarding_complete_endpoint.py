@@ -2675,10 +2675,11 @@ def test_start_keeps_a_built_in_key_the_page_never_showed(onboarding, sent, key)
     assert {**older, "OPENAI_COMPATIBLE_API_KEY": ""}.items() <= onboarding.saved().items()
 
 
-@pytest.mark.parametrize("limit", [5.0, 0], ids=["lowered", "no-limit"])
-def test_start_keeps_the_access_and_the_limits_chosen_in_another_window(onboarding, limit):
+@pytest.mark.parametrize("limit,kept", [(5.0, 5.0), (0, 200.0)], ids=["lowered", "none-shown-as-the-default"])
+def test_start_keeps_the_access_and_the_limits_chosen_in_another_window(onboarding, limit, kept):
     """The page opened with Advanced and other limits. Chosen since in another window, they are money and rights, so a
-    page that did not change them does not name them (``ownChanges``) and Start leaves them; a limit cleared there is an answer."""
+    page that did not change them does not name them (``ownChanges``) and Start leaves them; a limit cleared there is an
+    answer. The page cannot show "no limit" (0) and shows the default: Start saves the ceiling the person saw."""
     from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 
     lowered = {"OUROBOROS_RUNTIME_MODE": "light", "TOTAL_BUDGET": limit, "OUROBOROS_PER_TASK_COST_USD": 2.0,
@@ -2687,7 +2688,7 @@ def test_start_keeps_the_access_and_the_limits_chosen_in_another_window(onboardi
     body = {key: value for key, value in WIZARD_PAYLOAD.items() if key not in lowered}
     response = onboarding.client.post("/api/onboarding/complete", json=body)
     assert response.status_code == 200, response.text
-    assert lowered.items() <= onboarding.saved().items()
+    assert {**lowered, "TOTAL_BUDGET": kept}.items() <= onboarding.saved().items()
     assert onboarding.client.post("/api/onboarding/complete", json={**body, "TOTAL_BUDGET": ""}).status_code == 200
     assert {**lowered, "TOTAL_BUDGET": SETTINGS_DEFAULTS["TOTAL_BUDGET"]}.items() <= onboarding.saved().items()
 
