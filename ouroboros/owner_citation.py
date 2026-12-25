@@ -169,20 +169,22 @@ def sent_time(row: Mapping[str, Any]) -> str:
 
 def _answers(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     """What a place's message answers, under its own author. Its room is named: another room's work reads this. So are its
-    words as they were, by their digest: a message edited between two answers to it, or two that came with no id, are two
-    questions, and every later reader pairs by this name. A passage selected in it is this message's own (``excerpt``, as
-    a Reply in the app keeps it): "yes" to the second of two questions is no answer to the first."""
+    author and words as they were, by their digest: a message edited between two answers to it, or two that came with no
+    id, are two questions, and every later reader pairs by this name. A passage selected in it is this message's own
+    (``excerpt``, as a Reply in the app keeps it): "yes" to the second of two questions is no answer to the first."""
     from ouroboros.owner_relay import SOURCE_AVAILABLE
     from ouroboros.presence_message_facts import reply_target, reply_word_field
     from ouroboros.utils import sha256_text
 
     message = _mapping(_mapping(row.get("transport")).get("message"))
     target, quote = reply_target(message, room=f"room {row.get('chat_id')}"), _mapping(message.get("quote"))
-    if not (target and target["text"]):
+    selected, at = quote.get("text"), quote.get("position")
+    picks = isinstance(selected, str) and bool(selected.strip())
+    if not (target and (target["text"] or picks)):
         return target
-    words, selected, at = target["text"], quote.get("text"), quote.get("position")
-    target["address"] += f", as it read then (#{sha256_text(words)[:12]})"
-    if reply_word_field(_mapping(message.get("reply_to_message"))) is None or not (isinstance(selected, str) and selected.strip()):
+    words = target["text"]
+    target["address"] += f", as it read then (#{sha256_text(json.dumps([target['author'], words]))[:12]})"
+    if not picks or reply_word_field(_mapping(message.get("reply_to_message"))) is None:
         return target  # a passage that came without its message stands as that, by its author's label
     wire, picked = words.encode("utf-16-le"), selected.encode("utf-16-le")
     if not (type(at) is int and at >= 0 and wire[2 * at:2 * at + len(picked)] == picked):  # not told, or they do not stand there

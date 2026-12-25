@@ -224,6 +224,32 @@ def test_each_answer_stays_with_the_words_it_was_given_to(desk):  # noqa: F811
         assert [work_words_text(reader).count(question) for question in dict.fromkeys(asked.values())] == [1] * 6
 
 
+def test_equal_words_of_two_people_and_a_passage_are_not_one_question(desk):  # noqa: F811
+    """Kate and Max ask the same where their chat gives no ids; a passage of a longer message reads as a whole one did; the
+    message a passage is from came with no words. Each answer keeps its author, its "excerpt" and its passage."""
+    from ouroboros.owner_words import safety_sources
+
+    door.place(desk.root)
+    site = door.started(desk, door.owner_turn(desk), "Site")
+    kate, max_ = {"first_name": "Kate"}, {"first_name": "Max"}
+    said = {"Monday": {"reply_to_message": {"from": kate, "text": "When?"}}, "Tuesday": {"reply_to_message": {"from": max_, "text": "When?"}},
+            "Sure": {"reply_to_message": {"from": kate, "message_id": 8, "text": "Ready?"}},
+            "In part": {"reply_to_message": {"from": kate, "message_id": 8}, "quote": {"text": "Ready?"}},
+            "Green": {"reply_to_message": {"from": kate, "text": ""}, "quote": {"text": "Which colour?"}}}
+    turn = door.place_turn(desk, MINE, text="Monday", **said["Monday"])
+    for n, text in enumerate([*said][1:], 2):
+        door.heard(desk.root, MINE, sid=f"e-{n}", text=text, **said[text])
+    named = [_address(desk.root, f"e-{n}") for n in range(1, len(said) + 1)]
+    assert "Queued for" in _tell_task(turn, site.task_id, "", quote=named)
+    _heard(desk, site)
+    for reader in (site, door.helper(desk, site)):
+        given = {row["content"]: row for row in safety_sources(reader) if row.get("content") in said}
+        assert {text: (row["reply_to"]["author"], row["reply_to"]["text"]) for text, row in given.items()} == {
+            "Monday": ('"Kate"', "When?"), "Tuesday": ('"Max"', "When?"), "Sure": ('"Kate"', "Ready?"),
+            "In part": ('"Kate" (quoted excerpt)', "Ready?"), "Green": ('"Kate"', "")}
+        assert given["Green"]["reply_citation"].endswith('UTF-16 offset unknown, citation only] "Which colour?"')
+
+
 def test_a_long_description_is_cut_with_a_reader_that_opens_it(desk):  # noqa: F811
     from ouroboros.chat_chain import resolve_row
 
