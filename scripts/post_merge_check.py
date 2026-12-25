@@ -51,8 +51,9 @@ LINT_ARGS = ("check", "--select", "F", "--output-format", "json", "--exit-zero")
 SIZE_DECLARATIONS = (r"^[[:space:]]*@pytest\.mark\.size_ratchet([^[:alnum:]_]|$)",
                      r"^[[:space:]]*pytestmark[[:space:]]*[:=].*pytest\.mark\.size_ratchet([^[:alnum:]_]|$)")
 ZERO_SHA = "0" * 40
-# Retry, probe and re-check sessions keep the per-test bound of the selected passes
-# (ouroboros/preflight_runner.py SERIAL_PASS_FLAGS). On Linux SIGALRM fails only the hung test;
+# Retry, probe and re-check sessions keep the per-test bound of the ordinary passes
+# (ouroboros/preflight_runner.py SERIAL_PASS_FLAGS; on Windows post-merge.yml gives the selected ones
+# more, which these steps have no time for). On Linux SIGALRM fails only the hung test;
 # on Windows the thread method ends the session, whose journal still names the test that was
 # running. Either way a hang ends as a named failure instead of the job's timeout, and a module
 # that does not import leaves the other ids running.
@@ -252,6 +253,13 @@ def _failure_phases(session: dict) -> dict[str, dict[str, str]]:
     for nodeid in session["running"]:
         found.setdefault(nodeid, {})["unfinished"] = "was running when the session ended"
     return found
+
+
+def _seen_failing(directory: Path) -> dict[str, dict[str, str]]:
+    """What a pass saw fail or crash before it broke off; a test that was only running then has run again since."""
+    seen = {nodeid: {phase: why for phase, why in phases.items() if phase != "unfinished"}
+            for nodeid, phases in _failure_phases(read_session(directory)).items()}
+    return {nodeid: phases for nodeid, phases in seen.items() if phases}
 
 
 def candidates(session: dict) -> dict[str, str]:
@@ -717,6 +725,14 @@ def _selected_pass(outcome, inventory, session, red) -> tuple[int, str]:
     return calls, ""
 
 
+def unfinished(evidence: Path, label: str) -> str:
+    """Why this check could not count the pass `label` of the selected run recorded in `evidence`, "" when it could."""
+    selection = _read_json(Path(evidence) / "selection.json") or {}
+    inventory = (selection.get("inventory") or {}).get(label) or {}
+    session = read_session(Path(evidence) / label, session_id=inventory.get("session"))
+    return _selected_pass((selection.get("outcomes") or {}).get(label), inventory, session, _failure_phases(session))[1]
+
+
 def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, size=None,
              read_source=working_source, checkpoint=lambda record: None) -> dict:
     """FAILED and FLAKY of the selected run after exactly one more execution of each red.
@@ -737,7 +753,7 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
         return record
     record["base"] = selection.get("base")
     record["selection"] = {key: selection.get(key) for key in ("tier", "file_count", "available", "node", "outcome", "outcomes",
-                                                               "deferred_full", "node_tests")}  # None: the whole lane
+                                                               "deferred_full", "node_tests", "shared", "machines")}  # None: the whole lane
     outcomes_by_lane = selection["outcomes"] if isinstance(selection.get("outcomes"), dict) else {}
     inventories = selection["inventory"] if isinstance(selection.get("inventory"), dict) else {}
     found = {}  # id -> (pass, why)
@@ -768,6 +784,10 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
             calls[label] = count
         if not session["final"] and outcome in ("success", "failure"):
             record.setdefault("diagnostics_incomplete", []).append(label)
+    for folder, label in (selection.get("cut") or {}).items():  # a pass that broke off on another machine and ran again here
+        for nodeid, phases in _seen_failing(evidence / folder).items():
+            original_phases.setdefault(nodeid, set()).update(phases)
+            found.setdefault(nodeid, (label, ", ".join(phases.values()) + " on the machine that began this pass"))
     if problem := selection.get("node_problem"):
         record["problems"].append(problem)
     elif selection.get("node") == "failure":
@@ -1053,10 +1073,13 @@ def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: st
         broken = {node.split("::", 1)[0] for node in session["collection"]}
         spoiled.update(bad - expected, _shared(session), (node for node in wanted if node.split("::", 1)[0] in broken))
         reported |= names
+    ran = {node.split("::", 1)[0] for node in reported}
+    for folder in (selection.get("cut") or ()) if isinstance(selection, dict) else ():  # red once in this run: its row stays
+        spoiled.update(seen := _seen_failing(evidence / folder))
+        reported.update(seen)
     settled = {node: "passed" if node in passed else "xfailed" for node in sorted(wanted & (passed ^ xfailed) - spoiled)
                if node not in xfailed or ({"parallel", "serial", *outcome_by_pass} <= covered.keys() and seen_in_passes[node] == 1
                    and not any(_inside(node, scope) for skips in covered.values() for scope in skips))}
-    ran = {node.split("::", 1)[0] for node in reported}
     kept = [node for node in sorted(wanted - settled.keys()) if node in reported or (
         not recheck_unselected and (module := node.split("::", 1)[0]) not in ran and working_source(module) is not None)]
     return {**settled, **dict.fromkeys(kept, "kept")}
@@ -1270,6 +1293,11 @@ def render_summary(evidence: Path, merged=(), web: str = "", system: str = "linu
                  + (" A full escalation was deferred to the release matrix: this leg ran the contract floor and what the "
                     "other changes select."
                     if selection.get("deferred_full") else ""))
+    if shared := selection.get("shared"):
+        left = [f"{label} ({_cell(why)})" for label, why in shared.items() if why]
+        lines.append(f"The parallel pass was shared by {selection.get('machines')} machines in {len(shared)} parts, dealt out one "
+                     "by one: the first failure of a test is in the log of the machine that ran its part. "
+                     + (f"Left to this machine: {', '.join(left)}." if left else "They finished every part."))
     if calls := selection.get("calls"):
         lines.append("Pytest calls: " + ", ".join(f"{label} {count}" if count else f"{label} empty"
                                                  for label, count in calls.items()) + ".")

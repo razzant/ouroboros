@@ -2005,6 +2005,24 @@ def _bound_inventory(label, ids, code, **changes):
             "exitcode": code, **({} if ids else {"collectors": []}), **changes}
 
 
+def test_what_a_pass_saw_failing_before_it_ran_again_keeps_its_row(tmp_path):
+    """A pass that broke off on another machine ran again here (`cut`): its red is never settled by this run, also where the
+    repeat reports other ids, as after a module that did not collect."""
+    module, node = "tests/a.py", "tests/a.py::test_x"
+    _selection(tmp_path, inventory={"parallel": _bound_inventory("parallel", [node], 0), "serial": _bound_inventory("serial", [], 5)})
+    _identified(tmp_path / "parallel", _whole(node), collected=1, session="parallel")
+    _identified(tmp_path / "serial", [], selected=[], session="serial", exit_code=5)
+    ask = lambda: pmc.same_run_verdicts(tmp_path, [module, node], head=HEAD, system="linux", run_id="77", attempt="1")  # noqa: E731
+    assert ask() == {node: "passed"}
+    _identified(tmp_path / "cut", [], collection=[module])
+    record = json.loads((tmp_path / "selection.json").read_text(encoding="utf-8"))
+    (tmp_path / "selection.json").write_text(json.dumps({**record, "cut": {"cut": "parallel"}}), encoding="utf-8")
+    assert ask() == {module: "kept", node: "passed"}
+    again = lambda _ids, directory: _identified(directory, _whole(node), selected=[node])  # noqa: E731
+    assert [(row["id"], row["pass"]) for row in pmc.classify(tmp_path, run=again, node=lambda: 0)["flaky"] + pmc.classify(
+        tmp_path, run=again, node=lambda: 0)["failed"]] == [(module, "parallel")]
+
+
 def test_only_tests_this_run_passed_whole_at_its_head_on_its_system_spare_a_recheck(tmp_path):
     ids = ["tests/t.py::test_a", "tests/t.py::test_flaky", "tests/t.py::test_skip", "tests/s.py::test_serial",
            "tests/t.py::test_breach", "tests/t.py::test_not_selected", "tests/t.py::test_torn", "tests/u.py",
