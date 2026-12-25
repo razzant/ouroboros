@@ -485,7 +485,7 @@ def test_the_gate_reviews_a_conflict_anchor_outside_the_delta(tmp_path, monkeypa
 
 def test_a_chapter_opening_naming_a_touched_file_is_sent_once(tmp_path, monkeypatch):
     """A chapter's first paragraph that names a file (chapter 12.1's names ``ouroboros/places.py``) is picked by
-    the selector for a change to it, and the packet navigation (which carries every introduction) then skips it, so the
+    the selector for a change to it, and the packet navigation (which carries an introduction that names a touched file) then skips it, so the
     reviewer reads it once and its bytes are not paid twice (the gate assembles through the same governance selector)."""
     from ouroboros.reference_books import _preamble, load_reference_book
     from ouroboros.tools import review as review_tool

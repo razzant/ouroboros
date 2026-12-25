@@ -851,7 +851,8 @@ def governance_context(
         PACKET_CHANGE_INDEX if packet else "",
         _left_out_line(left_out, inline_texts) if packet else "",
         design_map,
-        *(_book_navigation(root, book_id, book, load_governance_doc, instructions=not packet, touched=touched,
+        # an introduction that names a touched file was skipped above because this index carries it
+        *(_book_navigation(root, book_id, book, load_governance_doc, instructions=not packet, touched=touched | arch_introduced | dev_introduced,
                            inline="\n".join(text for _title, text in tier1 + selected)) for book_id, book in ((DEVELOPMENT_BOOK_ID, dev_book),
                                                                                   (ARCHITECTURE_BOOK_ID, arch_book))),
     ])

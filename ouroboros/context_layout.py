@@ -312,10 +312,11 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
     callers declare the VIEW they want and both shapes answer.
 
     ``lines_of``, for a reader who can neither open a file nor ask for lines (a change's packet): only the chapters
-    at these paths, the ones the change touches, keep their introduction and their headings with ranges, which place a
-    hunk of the diff. Any other chapter is one line, its title and file: more about a text he cannot open would only
-    take room from the changed files, and more of it with every longer book. ``None`` keeps every range: a plan's
-    participant without tools names the lines he lacks, and the author attaches them.
+    at these paths keep their introduction and their headings with ranges: those the change touches, where the ranges
+    place a hunk of the diff, and those whose introduction names a touched file, which is sent nowhere else. Any other
+    chapter is one line, its title and file: more about a text he cannot open would only take room from the changed
+    files, and more of it with every longer book. ``None`` keeps every range: a plan's participant without tools names
+    the lines he lacks, and the author attaches them.
     """
     if book.legacy:
         return generate_doc_nav_map(
@@ -341,7 +342,7 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
 PACKET_INDEX = ("Indexes: `first-last title` per heading, inclusive lines of the file above; a heading within another's "
                 "range is its subheading. An introduction inlined above is not repeated.")
 # The index of a change's or a skill's packet (``book_navigation``, ``lines_of``): one string, sent and bound whole.
-PACKET_CHANGE_INDEX = f"{PACKET_INDEX} A chapter named without an index is not part of what you review."
+PACKET_CHANGE_INDEX = f"{PACKET_INDEX} A chapter named without an index is not touched by what you review."
 PACKET_CHAPTER_DIR = "Chapters in `{folder}/`:"
 PACKET_ATLAS = "Reference Atlas: not delivered in this packet; a seat without tools opens none of its documents."
 
