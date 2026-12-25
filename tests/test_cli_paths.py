@@ -243,7 +243,8 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
         posts.append(("ordinary", request.full_url, json.loads(request.data)))
         return io.BytesIO(b'{"task_id":"synthetic"}')
 
-    monkeypatch.setattr(cli.urllib.request, "urlopen", urlopen)
+    for command in (cli, packaged_cli):
+        monkeypatch.setattr(command, "open_url", urlopen)
     main = cli.main
     if route == "packaged":
         runtime = packaged_cli.PackagedRuntime(tmp_path / "bundle", tmp_path / "python", tmp_path,
@@ -328,3 +329,80 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
             assert spawn.call_args.kwargs["env"]["OUROBOROS_SUBAGENT_WORKTREE_ROOT"] == str(input_base / "worktrees")
     else:
         spawn.assert_not_called()
+
+
+class _FinishedRun:
+    """A server whose one task is already done: what was sent to it, and the patch and result it answers with."""
+    base_url, timeout, patch = "http://127.0.0.1:1", 30.0, b"diff --git a/a b/a\n"
+
+    def __init__(self):
+        self.sent = []
+
+    def request(self, method, _path, body=None, **_options):
+        if method == "POST":
+            self.sent.append(body)
+            return {"task_id": "synthetic"}
+        return {"status": "completed", "result": "the answer", "artifact_status": "ready",
+                "artifacts": [{"kind": "workspace_patch", "name": "workspace.patch"}]}
+
+    def get_bytes(self, _path):
+        return self.patch
+
+
+@pytest.fixture
+def folders(tmp_path, monkeypatch):
+    """The folder a person runs the command in, and the managed repository the app's inner command runs in, where the
+    versions before this one left the files of their runs."""
+    caller, managed = tmp_path / "caller", tmp_path / "managed"
+    for folder, words in ((caller, "the caller's words"), (managed, "other words")):
+        folder.mkdir()
+        (folder / "prompt.txt").write_text(words, encoding="utf-8")
+    for name in ("result.patch", "result.json"):
+        (managed / name).write_text("an older run's", encoding="utf-8")
+    server = _FinishedRun()
+    monkeypatch.setattr(cli, "_client", lambda *_args, **_options: server)
+    monkeypatch.chdir(managed)
+    monkeypatch.setenv("OUROBOROS_PACKAGED_CLI", "1")
+    monkeypatch.setenv(CALLER_DIR_ENV, str(caller))
+    return caller, managed, server
+
+
+@pytest.mark.parametrize("packaged", [True, False])
+def test_the_files_of_a_run_are_those_of_the_folder_it_was_called_from(folders, monkeypatch, capsys, packaged):
+    caller, managed, server = folders
+    before = {path.name: path.read_bytes() for path in managed.iterdir()}
+    if not packaged:
+        monkeypatch.delenv("OUROBOROS_PACKAGED_CLI")
+        monkeypatch.chdir(caller)
+    assert cli.main(["run", "--no-stream", "--prompt-file", "prompt.txt", "--patch-out", "result.patch",
+                     "--result-json-out", "result.json"]) == 0
+    assert [body["description"] for body in server.sent] == ["the caller's words"]
+    assert (caller / "result.patch").read_bytes() == server.patch
+    assert json.loads((caller / "result.json").read_text(encoding="utf-8"))["result"] == "the answer"
+    assert capsys.readouterr().out.strip() == "the answer"
+    assert {path.name: path.read_bytes() for path in managed.iterdir()} == before, "nothing lands in the app's own folder"
+
+
+def test_a_prompt_file_is_the_one_that_was_named_or_nothing_is_sent(folders, capsys):
+    """Only the exact name counts: its neighbour without the leading space holds somebody else's words."""
+    caller, _managed, server = folders
+    (caller / " prompt.txt").write_text("the words named", encoding="utf-8")
+    assert cli.main(["run", "--no-stream", "--prompt-file", " prompt.txt"]) == 0
+    assert [body["description"] for body in server.sent] == ["the words named"]
+    (caller / "latin.txt").write_bytes("caf\xe9".encode("latin-1"))
+    for named in ("latin.txt", "absent.txt"):
+        assert cli.main(["run", "--no-stream", "--prompt-file", named]) == 2
+        assert f"--prompt-file '{named}' is unreadable" in capsys.readouterr().err and len(server.sent) == 1
+
+
+@pytest.mark.parametrize("flag", ["--prompt-file", "--patch-out", "--result-json-out"])
+def test_an_older_app_that_names_no_folder_is_told_so_before_a_task_exists(folders, monkeypatch, capsys, flag):
+    """The outer command changes only with the app, so it may hand over no folder: the task must not run first."""
+    caller, managed, server = folders
+    monkeypatch.delenv(CALLER_DIR_ENV)
+    words = [] if flag == "--prompt-file" else ["do it"]
+    assert cli.main(["run", "--no-stream", flag, "prompt.txt", *words]) == 2
+    said = capsys.readouterr().err
+    assert flag in said and "absolute path; nothing was sent" in said and server.sent == []
+    assert cli.main(["run", "--no-stream", flag, str(caller / "prompt.txt"), *words]) == 0
+    assert len(server.sent) == 1 and (managed / "prompt.txt").read_text(encoding="utf-8") == "other words"

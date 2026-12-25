@@ -1,6 +1,6 @@
 # 11. Frozen Contracts v1 (`ouroboros/contracts/`)
 
-I extend frozen client and code contracts (§11.1, `ouroboros/contracts/`) by explicit extension or versioned successor. `gateway/schema.py` publishes Python wire shapes at `GET /api/contract`. JSDoc keeps client views, open payload fields and legacy replies lacking named schemas. `web/modules/api_types.js` retains the `VERSION` carrier and limits owned by `tools/core_artifacts.py` (links, quiz options) and `gateway/task_decision.py` (comments).
+I extend frozen client and code contracts (§11.1, `ouroboros/contracts/`) by explicit extension or versioned successor. `gateway/schema.py` publishes Python wire shapes at `GET /api/contract`. JSDoc keeps client views, open payload fields and legacy replies lacking named schemas. `web/modules/api_types.js` retains the `VERSION` carrier and limits owned by `tools/core_artifacts.py` (links, quiz options).
 
 ### 11.1 What is frozen
 

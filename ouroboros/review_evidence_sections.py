@@ -4,7 +4,7 @@ in force at a result ask (the readings, and the room's late reviews kept apart).
 
 Each section carries its sources' own text and discloses omissions. Readers: result
 review (``tools.review_result``), delivery criteria (``loop_delivery``), owner
-words, post-task synthesis and plan facts; ``review_evidence`` re-exports them.
+words, post-task synthesis and plan facts.
 The retired task-acceptance packet's budget and content revision stay below only
 while other modules' acceptance branches still name them.
 """

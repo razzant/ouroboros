@@ -443,8 +443,8 @@ def test_retrieving_triad_receives_shared_tiers_in_its_actual_task(repo, monkeyp
         [ReviewSlot(slot_id="triad_1", model="openai/native")], delivery="retrieving")
     # The builder the two-part brief calls (review_brief_coupling.build_retrieving_brief).
     task = build_triad_session_task(
-        governance_repo_dir=repo, goal_section="goal", scope_section="scope", checklist_section=checklist,
-        rebuttal_section="", review_history_section="", governance=context)
+        goal_section="goal", scope_section="scope", checklist_section=checklist,
+        rebuttal_section="", review_history_section="", governance=context, subject_section="(subject)")
 
     assert task.count("P1 Continuity.") == 1
     assert task.count("A standing disclosure.") == 1

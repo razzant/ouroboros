@@ -1,8 +1,8 @@
 """Reviewable file classification and the touched-file pack read from the tree.
 
-Owns what counts as sensitive, binary, oversized or vendored, the porcelain and
-name-status parsers that name the changed paths, the tracked-path listing the
-repository index walks, and the post-change pack of the touched files the commit
+Owns what counts as sensitive, binary, oversized or vendored, the NUL-separated
+status and the name-status parsers that name the changed paths, the tracked-path
+listing the repository index walks, and the post-change pack of the touched files the commit
 triad packet carries, read from the reviewed Git tree (``read_reviewed_files``),
 with the disclosed exclusion classes (span-only release carriers,
 prefix-duplicated governance docs). A file the pack includes keeps its
@@ -177,33 +177,6 @@ def list_changed_paths_from_git_status(
     )
 
 
-def parse_changed_paths_from_porcelain(changed_files_text: str) -> list[str]:
-    """Extract path list from `git status --porcelain` text."""
-    if not changed_files_text or changed_files_text.startswith("(clean"):
-        return []
-    paths: list[str] = []
-    for line in changed_files_text.splitlines():
-        paths.extend(
-            paths_from_porcelain_line(line, include_sources_for_renames=False)
-        )
-    return paths
-
-
-def paths_from_porcelain_line(line: str, *, include_sources_for_renames: bool = True) -> list[str]:
-    if not line or len(line) < 4:
-        return []
-    status, entry = line[:2], line[3:].strip()
-    if not entry:
-        return []
-    if ("R" in status or "C" in status) and " -> " in entry:
-        paths = tuple(p.strip() for p in entry.rsplit(" -> ", 1))
-    else:
-        paths = (entry,)
-    if not include_sources_for_renames:
-        paths = paths[-1:]
-    return [path for path in paths if path]
-
-
 def parse_git_name_status(name_status_text: str) -> list[tuple[str, str, str]]:
     entries: list[tuple[str, str, str]] = []
     for line in str(name_status_text or "").splitlines():
@@ -234,16 +207,6 @@ def preflight_path_status(entries: Iterable[tuple[str, str, str]]) -> list[tuple
 def format_name_status_for_preflight(name_status_text: str, *, fallback: str = "") -> str:
     paths = preflight_path_status(parse_git_name_status(name_status_text))
     return "\n".join(f"{status}  {path}" for status, path in paths) or fallback
-
-
-def paths_from_name_status(name_status_text: str, *, include_sources_for_renames: bool = True) -> list[str]:
-    paths: list[str] = []
-    for status, current_path, source_path in parse_git_name_status(name_status_text):
-        if include_sources_for_renames and status in ("R", "C"):
-            paths.extend([source_path, current_path])
-        else:
-            paths.append(current_path)
-    return [path for path in paths if path]
 
 
 # Git names are bytes and the changed names are decoded with replacement (``review_subject.name_status_rows``), so a
@@ -466,30 +429,26 @@ def _git_blob_text(repo_dir: Path, spec: str) -> str:
 
 
 # The one disclosure every pack attaches to a span-only release-carrier cut
-# (owner decision, F3 Q4 = A: "the same one-line cut with the same disclosure"
-# in the commit triad, the scope pack and the advisory pack).
+# (owner decision, F3 Q4 = A: "the same one-line cut with the same disclosure").
 CARRIER_CUT_REASON = (
     "release carrier changed only inside its declared version spans "
-    "(release_sync VERSION_CARRIER_SPANS); the release preflight has already verified "
-    "every carrier against VERSION (version_carrier_desyncs)"
+    "(release_sync VERSION_CARRIER_SPANS); the release preflight checks the carriers against VERSION and README's "
+    "Version History for its row (release_metadata_findings), and what it found, if anything, stands in the preflight exhibit"
 )
 
 
 def span_only_release_carriers(
-    repo_dir: Path, paths: list[str], *, worktree: bool = False, files: dict[str, ReviewedFile] | None = None,
+    repo_dir: Path, paths: list[str], *, files: dict[str, ReviewedFile] | None = None,
 ) -> list[str]:
     """The touched release carriers whose reviewed change sits entirely inside
-    their declared version spans — the ONE carrier-cut predicate the commit
-    triad, the scope pack and the advisory pack share.
+    their declared version spans — the ONE carrier-cut predicate of a packet.
 
     ``paths`` must name ``VERSION`` (a release bump: the release preflight has
     verified every carrier against it); otherwise nothing is cut. The pair
-    compared is each pack's OWN reviewed change: HEAD→index for the commit
-    packs (triad, scope; ``files`` is that reviewed side where the triad has
-    already read it), HEAD→working tree (``worktree=True``) for the advisory,
-    which reviews the live tree the pack reads. A carrier edited outside its
-    spans, one new or deleted at either end, and a malformed or duplicate
-    anchor all keep the full text (``carrier_only_change``)."""
+    compared is the packet's OWN reviewed change, HEAD→index (``files`` is that
+    reviewed side where the packet has already read it). A carrier edited
+    outside its spans, one new or deleted at either end, and a malformed or
+    duplicate anchor all keep the full text (``carrier_only_change``)."""
     from ouroboros.tools.release_sync import CARRIER_SPAN_PATHS, carrier_only_change
 
     if "VERSION" not in paths:
@@ -498,12 +457,7 @@ def span_only_release_carriers(
     for rel in paths:
         if rel not in CARRIER_SPAN_PATHS:
             continue
-        if worktree:
-            try:
-                after = (repo_dir / rel).read_text(encoding="utf-8")
-            except Exception:
-                continue
-        elif files is not None:
+        if files is not None:
             after = _reviewed_text(files, rel) or ""
         else:
             after = _git_blob_text(repo_dir, f":{rel}")
@@ -559,8 +513,8 @@ def triad_pack_exclusions(
       (``span_only_release_carriers`` over the ``release_sync`` carrier SSOT;
       uv.lock's 730 KB root-version bump is the money case). The staged diff
       carries the complete change and the commit preflight
-      (``version_carrier_desyncs``, ``tools/review.py``) has already verified
-      every staged carrier against VERSION;
+      (``release_metadata_findings``, ``commit_admission.py``) checks the
+      staged carriers against VERSION and shows its findings beside it;
     * governance documents whose reviewed text (``files``, as the pack reads
       them) is byte-identical to the copy already inlined in this same prompt's
       governance prefix (``prefix_texts``: path -> the prefix's text) — pure
@@ -633,106 +587,11 @@ def _raw_bytes_binary(sample: bytes) -> bool:
 
 
 def list_git_tracked_paths(repo_dir: Path) -> list[str]:
-    """Return git-tracked repo paths using the normal subprocess path."""
-    result = subprocess.run(
-        ["git", "ls-files"],
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
+    """Tracked paths under Git's exact names, decoded as the changed names are (``review_subject.name_status_rows``)."""
+    result = subprocess.run(["git", "ls-files", "-z"], cwd=repo_dir, capture_output=True, timeout=10)
     if result.returncode != 0:
-        err = result.stderr.strip()[:200] if result.stderr else "unknown error"
+        err = result.stderr.decode("utf-8", "replace").strip()[:200] or "unknown error"
         raise RuntimeError(
             f"list_git_tracked_paths: git ls-files failed (exit {result.returncode}): {err}"
         )
-    return result.stdout.splitlines()
-
-
-def iter_repo_pack_entries(
-    repo_dir: Path,
-    *,
-    tracked_paths: list[str] | None = None,
-    exclude_paths: set[str] | None = None,
-    skip_dir_prefixes: tuple[str, ...] = _FULL_REPO_SKIP_DIR_PREFIXES,
-    max_file_bytes: int = _MAX_FULL_REPO_FILE_BYTES,
-    include_oversized_placeholder: bool = False,
-) -> tuple[list[tuple[str, str, str, str]], list[str]]:
-    """Return reviewable tracked-file entries and omissions for repo packs.
-
-    Each entry is ``(rel, exact_text, language, note)``; ``note`` stays in the
-    public shape and is empty: included text is never rewritten."""
-    exclude_paths = exclude_paths or set()
-    tracked = tracked_paths if tracked_paths is not None else list_git_tracked_paths(repo_dir)
-
-    entries: list[tuple[str, str, str, str]] = []
-    omitted: list[str] = []
-    repo_dir_resolved = repo_dir.resolve()
-
-    for rel in tracked:
-        if rel in exclude_paths:
-            continue
-
-        rel_norm = rel.replace("\\", "/")
-
-        if rel_norm.startswith(skip_dir_prefixes):
-            omitted.append(f"{rel} (excluded dir)")
-            continue
-
-        fp = repo_dir / rel
-
-        # Reject tracked symlinks/paths that resolve outside the repo root.
-        try:
-            fp_resolved = fp.resolve()
-            fp_resolved.relative_to(repo_dir_resolved)
-        except (OSError, ValueError):
-            omitted.append(f"{rel} (path escapes repository root)")
-            continue
-
-        if not fp.is_file():
-            continue
-
-        fname = fp.name.lower()
-        fsuffix = fp.suffix.lower()
-
-        if fname in _SENSITIVE_NAMES or fsuffix in _SENSITIVE_EXTENSIONS:
-            omitted.append(f"{rel} (sensitive)")
-            continue
-
-        if fsuffix in _FULL_REPO_BINARY_EXTENSIONS:
-            omitted.append(f"{rel} (binary/media)")
-            continue
-
-        if fname in _VENDORED_NAMES or rel_norm in _VENDORED_PATHS or any(fname.endswith(s) for s in _VENDORED_SUFFIXES):
-            omitted.append(f"{rel} (vendored/minified)")
-            continue
-
-        # Size guard before content sniffer.
-        try:
-            size = fp.stat().st_size
-        except OSError:
-            omitted.append(f"{rel} (stat error)")
-            continue
-
-        if size > max_file_bytes:
-            omitted.append(f"{rel} (>{max_file_bytes // 1024}KB)")
-            if include_oversized_placeholder:
-                entries.append((rel, f"[SKIPPED: file too large ({size} bytes)]", "", ""))
-            continue
-
-        if _is_probably_binary(fp):
-            omitted.append(f"{rel} (binary content)")
-            continue
-
-        try:
-            content = fp.read_text(encoding="utf-8", errors="replace")
-        except Exception:
-            omitted.append(f"{rel} (read error)")
-            _rh().logger.warning("Could not read repo file: %s", rel, exc_info=True)
-            continue
-
-        ext = fp.suffix.lstrip(".")
-        lang = ext if ext else ""
-        entries.append((rel, content, lang, ""))
-
-    return entries, omitted
+    return [name.decode("utf-8", "replace") for name in result.stdout.split(b"\0") if name]

@@ -385,6 +385,7 @@ ln -s /Applications "$DMG_STAGE_DIR/Applications"
 cp packaging/cli/install-ouroboros-cli-macos.command "$DMG_STAGE_DIR/Install CLI.command"
 chmod +x "$DMG_STAGE_DIR/Install CLI.command"
 for attempt in 1 2 3; do
+    mounted="$(ls -d /Volumes/Ouroboros* 2>/dev/null || true)"
     if hdiutil create -volname Ouroboros -srcfolder "$DMG_STAGE_DIR" -ov -format UDZO "$DMG_PATH"; then
         break
     fi
@@ -393,8 +394,12 @@ for attempt in 1 2 3; do
         exit 1
     fi
     echo "WARNING: hdiutil create failed (attempt $attempt/3); waiting for disk image helpers to settle."
-    hdiutil detach "/Volumes/Ouroboros" -force >/dev/null 2>&1 || true
-    pkill -f diskimages-helper >/dev/null 2>&1 || true
+    # Only what this attempt left mounted: an Ouroboros volume that stood there before is somebody's open image.
+    for volume in /Volumes/Ouroboros*; do
+        if [ -d "$volume" ] && ! grep -qxF -- "$volume" <<< "$mounted"; then
+            hdiutil detach "$volume" -force >/dev/null 2>&1 || true
+        fi
+    done
     rm -f "$DMG_PATH"
     sleep 5
 done

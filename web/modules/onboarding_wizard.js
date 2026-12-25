@@ -859,7 +859,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     function renderAccountsStep() {
         return `
             ${stepHeader({ title: 'Accounts', copy: null })}
-            ${agentsStepHtml({ compact: true, showRoster: false })}
+            ${agentsStepHtml()}
             <div id="onboarding-access-row" class="wizard-access-row" hidden>
                 <div id="onboarding-access-note" class="wizard-inline-note" role="status" hidden></div>
                 <button id="onboarding-access-retry" class="btn btn-default" type="button" hidden>Retry model discovery</button>

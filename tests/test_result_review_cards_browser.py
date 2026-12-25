@@ -174,8 +174,9 @@ RECEIPT = "No confirmed check run or result review examined the latest result; o
 # name: (independent warning at the end, late verdict, headline after, words the collapsed line never says after)
 LATE = {
     "late-pass": ("", "PASS", "Done", BEFORE),
-    # Nothing examined the result is a detail: the headline is Done and the line still says it (9 Nov 2026).
-    "late-pass-receipt": ("receipt_absent", "PASS", "Done", BEFORE),
+    # Nothing examined the result is a detail: the headline is Done, Details say it and the line stays the work's own
+    # (owner, 9 Nov and 24 Dec 2026).
+    "late-pass-receipt": ("receipt_absent", "PASS", "Done", RECEIPT),
     "late-fail": ("", "FAIL", "Done with warnings", RECEIPT),
     # A newer state (a custody debt recorded after the late PASS) is shown first; the late frame, published after it,
     # still carries the older revision.
@@ -207,7 +208,7 @@ def test_a_late_pass_repaints_the_open_card_and_its_reload_reads_the_same(direct
     existing ``review_late_result`` event carries its CURRENT outcome, delivered here as ``bridge.push_log`` frames it
     (``address_task_event``; the route itself: tests/test_log_forwarding.py). The open card repaints only on a PASS of
     exactly the delivered answer and drops only the warning that wait caused: an independent ``receipt_absent`` stays
-    as a detail (Done, its sentence still in the line),
+    as a detail (Done, its sentence in Details and not in the line),
     a late FAIL keeps its warning, a replay changes nothing, a seat's result without an outcome touches no card, a task
     with no card here gets none, and a late outcome older than a newer state the card shows never paints over it, even
     published after it: its revision orders it, not its later ``ts`` (the card's clock; Astra, 10 Nov 2026). A reload
@@ -345,13 +346,17 @@ def test_a_late_pass_repaints_the_open_card_and_its_reload_reads_the_same(direct
                         assert look(page, "late-stale", "Done with warnings", step + "-delayed") == lines["late-stale"][step]
                     assert page.locator('.chat-live-card[data-task-id="card-ghost"]').count() == 0, step
                     page.screenshot(path=str(evidence / f"{engine}-{step}.png"), animations="disabled")
+                    if step.endswith("reloaded"):  # what left the line is one press away
+                        receipt = page.locator('.chat-live-card[data-task-id="card-late-pass-receipt"]')
+                        receipt.locator("[data-live-disclosure]").click()
+                        expect(receipt.locator("[data-live-timeline]")).to_contain_text(RECEIPT)
                 assert not errors.unexpected(), errors
                 context.close()
         finally:
             browser.close()
     for name, seen in lines.items():  # one current outcome: the live card's line is the line its reloads read
         assert seen["light-live"] == seen["light-reloaded"] == seen["dark-reloaded"], (name, seen)
-    assert RECEIPT in lines["late-pass-receipt"]["light-live"] and BEFORE in lines["late-fail"]["light-live"]
+    assert BEFORE not in lines["late-pass-receipt"]["light-live"] and BEFORE in lines["late-fail"]["light-live"]
 
 
 CHILD = {"parent_task_id": "card-parent", "root_task_id": "card-parent", "delegation_role": "subagent",

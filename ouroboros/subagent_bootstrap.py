@@ -932,10 +932,9 @@ def append_startup_receipt(
             + (f"{ends} delegate_wait collects such an outcome; if collection is still pending, the call may wait. "
                "Otherwise liveness" if ends else "Liveness")
             + " is unobserved. Use delegate_wait for a known run, or retry_of with "
-            "the exact pending_invocation_id to resolve a pending start. Use the restored "
-            "conversation and custody facts to decide; do not repeat completed effects "
-            "or resend an unresolved invocation under a new identity. A further delegate_start remains your decision "
-            "under the existing custody checks."
+            "the exact pending_invocation_id to resolve a pending start. What the restored conversation shows as done "
+            "has happened; an unresolved invocation may already be running, and resending it under a new identity "
+            "starts a second one. A further delegate_start remains your decision under the existing custody checks."
         )
     elif receipt_status == "configured_session_startup_fault" and isinstance(receipt.get("startup"), dict) \
             and _document_retry_wake(receipt["startup"]):

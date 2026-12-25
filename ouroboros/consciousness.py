@@ -782,6 +782,7 @@ class BackgroundConsciousness:
             # except on a spending-limit stop, where the unseen window stays open for the next wake (Q3=A).
             bound = ((row or {}).get("metadata") or {}).get(WAKE_OBSERVATION_KEY)
             accepted = bound.get("accepted_boundary") if isinstance(bound, dict) else None
+            chat_read = isinstance(bound, dict) and (bound.get("window") or {}).get("upper") is not None
             if not budget_stopped and isinstance(accepted, dict) and accepted.get("task_id") == task_id:
                 observation = {OBSERVATION_STATE_KEY: accepted}
             if budget_stopped:
@@ -808,7 +809,7 @@ class BackgroundConsciousness:
             self._settlement_epoch += 1  # invalidate old preparation, and the spend shown, even after the claim is released
             self._last_wake_at, self._last_wake_task_id = now, str(task_id)
             finished = self._own_wake = {**wake, "finished": True}
-            if observation and (captured := parse_deadline_ts(observation[OBSERVATION_STATE_KEY].get("captured_at"))) is not None:
+            if observation and chat_read and (captured := parse_deadline_ts(observation[OBSERVATION_STATE_KEY].get("captured_at"))) is not None:
                 self._observation_bootstrap_since = captured.timestamp()
             # Like the predecessor id, retain this computation when the state write fails.
             self._continuity = wake_continuity_after(row, task_id, self._continuity)
@@ -1116,7 +1117,7 @@ class BackgroundConsciousness:
         """The Main-lane host facts an owner turn in this chat gets (the routing manifest,
         the addressable roots). A wake is an ordinary Main turn, so the results it may
         continue must be addressable the same way; a failed seam is disclosed and the wake
-        still starts fresh work with ``predecessor_task_id=""``."""
+        still starts fresh work."""
         try:
             facts = self._routing_metadata_fn(int(chat_id)) if self._routing_metadata_fn else {}
         except Exception:

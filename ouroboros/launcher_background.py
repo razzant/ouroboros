@@ -35,9 +35,7 @@ import re
 import signal
 import sys
 import threading
-import urllib.error
 import urllib.parse
-import urllib.request
 from contextlib import contextmanager
 
 from ouroboros.config import PANIC_EXIT_CODE, read_version
@@ -48,6 +46,7 @@ from ouroboros.launcher_page_zoom import PageZoom
 from ouroboros.launcher_pre_main import PreMainClose
 from ouroboros.launcher_server_reaper import yield_to_panic_exit
 from ouroboros.launcher_window_chrome import WindowChrome
+from ouroboros.loopback_http import open_url
 from ouroboros.platform_layer import request_native_attention, signal_pid
 from ouroboros.win_hosting_consent import DesktopHostingApproval
 
@@ -95,7 +94,7 @@ def status_line(port: int) -> str:
     try:
         # The line reads no task bindings: it names the revision the server last sent, so that map stays home.
         seen = f"?bindings_since={urllib.parse.quote(_bindings_seen)}" if _bindings_seen else ""
-        with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/api/state{seen}", timeout=5) as response:
+        with open_url(f"http://127.0.0.1:{int(port)}/api/state{seen}", timeout=5) as response:
             state = json.loads(response.read().decode("utf-8"))
         works = [work for work in state["works"] if isinstance(work, dict)]
         summary = state["work_summary"]
@@ -147,7 +146,7 @@ def signin_startup_on(port: int) -> bool:
     """Sign-in startup as the OS reports it (``desktop_autostart.autostart_status``), asked of the server:
     the packaged-launcher facts it needs live in the server's environment, not in this process."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/api/desktop/autostart", timeout=10) as response:
+        with open_url(f"http://127.0.0.1:{int(port)}/api/desktop/autostart", timeout=10) as response:
             return json.loads(response.read().decode("utf-8")).get("state") == "on"
     except Exception:
         log.warning("Sign-in startup state unreadable; the window is shown.", exc_info=True)
@@ -193,7 +192,7 @@ def other_copy_line(lock_path, port_file, bundle_dir) -> str:
     theirs = app_copy(pathlib.Path((tail if seeded else command.split(" --", 1)[0]).strip().strip('"')))
     try:
         port = int(pathlib.Path(port_file).read_text(encoding="utf-8").strip())
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=2) as response:
+        with open_url(f"http://127.0.0.1:{port}/api/health", timeout=2) as response:
             app_version = str(json.loads(response.read().decode("utf-8")).get("app_version") or "").strip()
     except Exception:
         app_version = ""
@@ -727,7 +726,7 @@ class Background:
             walked.wait(CAPTURED_STOP_WAIT_SEC)
             from ouroboros.server_control import execute_panic_stop
 
-            execute_panic_stop(None, None, data_dir=DATA_DIR, panic_exit_code=PANIC_EXIT_CODE, log=log)
+            execute_panic_stop(None, data_dir=DATA_DIR, panic_exit_code=PANIC_EXIT_CODE, log=log)
 
         try:  # A main() returning at the shutdown latch must not lose the stop marker.
             threading.Thread(target=stop, name="ouroboros-indicator-panic", daemon=False).start()
@@ -892,7 +891,7 @@ def request_panic_consciousness_start(port: int, confirm_fn, send_stdin) -> dict
     if not port:
         return {"submitted": False, "error": "The local server is restarting; try again in a moment."}
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/api/consciousness?switch=on", timeout=15) as resp:
+        with open_url(f"http://127.0.0.1:{int(port)}/api/consciousness?switch=on", timeout=15) as resp:
             preview = json.loads(resp.read().decode("utf-8") or "{}")
     except (OSError, ValueError) as exc:
         return {"submitted": False, "error": f"Could not read the consciousness preview from the local server: {exc}"}

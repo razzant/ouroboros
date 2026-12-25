@@ -1199,16 +1199,15 @@ def scheduled_admission_rejection(
         )
         extra = {}
     else:
-        lifecycle = str(admitted.get("_acceptance_fence_status") or "active")
-        detail = (
-            "Subagent not scheduled: the root task is in its atomic task-acceptance "
-            f"phase ({lifecycle}); admission is closed until an explicit revision round."
-        )
-        reason = "task_acceptance_fence"
+        from ouroboros.project_dialogue import ROUTING_REFUSAL_CAUSES
+
+        cause = str(admitted.get("_admission_detail") or ROUTING_REFUSAL_CAUSES.get(reason) or reason)
+        detail = ("Subagent admission not confirmed: the queue did not confirm that it saved it, and may still hold it."
+                  if reason == "restart_admission_unconfirmed" else f"Subagent not scheduled: {cause}.")
         extra = {
             "acceptance_fence_token": str(admitted.get("_acceptance_fence_token") or ""),
-            "acceptance_fence_status": lifecycle,
-        }
+            "acceptance_fence_status": str(admitted.get("_acceptance_fence_status") or "active"),
+        } if reason == "task_acceptance_fence" else {}
     return {
         "detail": detail,
         "reason_code": reason,

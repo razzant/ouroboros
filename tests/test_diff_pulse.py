@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from tests._cases import case_folders
 from tests._reference_book_fixtures import BODY, CHAPTER, ENTRY
 from tests._reference_book_fixtures import _registry
 from tests._review_change_fixtures import GOAL, SCOPE, _brief_text, staged_body  # noqa: F401 -- the fixture
+from tests._seat_brief import seat_brief
 
 
 OFFICIAL = "https://github.com/razzant/ouroboros.git"
@@ -540,7 +542,6 @@ def test_every_seat_of_a_body_wave_reads_the_pulse_and_a_core_brief_does_not(
     import ouroboros.review_substrate as substrate
     from ouroboros import review_ledger
     from ouroboros.tools import review as review_tools
-    from ouroboros.tools.review_admission import build_two_part_brief
     from ouroboros.tools.review_change import run_review_change
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
     from tests import _contributor_packet_shared as shared
@@ -579,16 +580,10 @@ def test_every_seat_of_a_body_wave_reads_the_pulse_and_a_core_brief_does_not(
     assert (record["subject"]["base"], record["subject"]["tree_sha"]) == (frozen.parent_sha, frozen.tree_sha)
     if head_moves:
         assert shared.git(repo, "rev-parse", "HEAD") != frozen.parent_sha
-        preview = build_two_part_brief(frozen, {"slot_id": "s1", "model": "openai/gpt-5.6-sol",
-            "route": "api_chat", "retrieves": True}, drive_root=ctx.drive_root, task_id="pulse-preview",
-            goal=GOAL, scope=SCOPE)
-        assert preview["delivery"] == "retrieving"
-        assert label in preview["system"] and pulse in preview["system"]
-    row = next(row for row in record["rows"] if row["seat_id"] == "t1")
-    seat = {"slot_id": "t1", "model": row["requested"]["model"], "route": row["requested"]["route"],
-            "retrieves": False, "session_profile": row["requested"]["profile"], "subagent_id": row["subagent_id"]}
-    assert pulse in build_two_part_brief(frozen, seat, goal=GOAL, scope=SCOPE)["system"]
-    assert fact not in build_two_part_brief(frozen, seat, layer="core", goal=GOAL, scope=SCOPE)["system"]
+        return
+    core = replace(frozen, spec=replace(frozen.spec, layer="core"))
+    seat = {"slot_id": "t1", "model": "openai/gpt-5.6-sol", "retrieves": False}
+    assert fact not in seat_brief(core, seat, drive_root=tmp_path / "core-drive", goal=GOAL, scope=SCOPE)["system"]
 
 
 # ---------------------------------------------------------------- the body's manuals beside a change (BIBLE P1)

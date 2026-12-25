@@ -12,6 +12,7 @@ from ouroboros.contracts.task_contract import build_task_contract
 from ouroboros.contracts.task_constraint import TaskConstraint
 from ouroboros.subagent_work_order import compile_external_work_order
 from ouroboros.subagents import delegated_run_shape
+from ouroboros.tool_access import resource_root_path
 from ouroboros.tools.delegate_integration import _mutation_authority
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from supervisor.events_subagent_admission import _resolve_subagent_constraint
@@ -172,6 +173,81 @@ def test_matching_named_start_and_write_root_preserve_existing_external_surface(
     event = registry._ctx.pending_events[-1]
     assert event["task_constraint"]["mode"] == "acting_subagent"
     assert event["task_constraint"]["write_root"] == str(folder)
+
+
+@pytest.mark.parametrize("surface", ["external_workspace", "self_worktree"])
+def test_a_writer_named_a_folder_inside_git_is_answered_by_the_call_and_every_lawful_start_still_starts(
+        start_registry, monkeypatch, surface):
+    """One helper per corner of my own Git folder was the week's usual refused start, and it came later, as a failed
+    child each. The call answers now, with the folder that works, and schedules nothing. The worktree root, an ordinary
+    folder, a reader in the same corner and a Git that cannot be asked now go on to admission."""
+    from ouroboros import workspace_admission
+
+    registry, args, home, _repo, _data, _outside = start_registry
+    monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "true")
+    root, plain = home / "shop", home / "trip"
+    corner = root / "docs" / "api"
+    corner.mkdir(parents=True)
+    (plain / "italy").mkdir(parents=True)
+    subprocess.run(["git", "init", "--quiet", str(root)], check=True, capture_output=True)
+    registry._ctx.workspace_root, registry._ctx.workspace_mode = str(root), "external"
+    key = "write_root" if surface == "external_workspace" else "workspace_root"
+
+    def start(folder, **more):
+        return registry.execute_result("schedule_subagent", {**args, "write_surface": surface, key: str(folder), **more})
+
+    refused = start(corner)
+    assert refused.code == "TOOL_ARG_ERROR" and not registry._ctx.pending_events, refused
+    assert f"{corner} lies inside the Git worktree {root}, so no writing child can take it and none was scheduled" in refused.text
+    assert f"{key}={root}" in refused.text and "with the subfolder named in its objective" in refused.text
+    assert start(root).status == "ok"
+    if surface == "external_workspace":
+        # Named twice, the corner is still answered once: the repair says what to do with the other argument.
+        both = start(corner, workspace_root=str(corner))
+        assert f"write_root={root}, workspace_root the same or omitted" in both.text, both.text
+        assert start(root, workspace_root=str(root)).status == "ok"
+        registry._ctx.workspace_root = str(plain)
+        assert start(plain / "italy").status == "ok"
+    else:  # a clone in my own task drive is a lawful copy source: its corner is answered like any other
+        clone = resource_root_path(registry._ctx, "task_drive") / "clone"
+        (clone / "docs").mkdir(parents=True)
+        subprocess.run(["git", "init", "--quiet", str(clone)], check=True, capture_output=True)
+        assert f"workspace_root={clone}," in start(clone / "docs").text and start(clone).status == "ok"
+    reader = registry.execute_result("schedule_subagent", {**args, "workspace_root": str(corner)})
+    assert reader.status == "ok" and registry._ctx.pending_events[-1]["workspace_root"] == str(corner)
+    # My human's home under Git (dotfiles) holds Ouroboros too: its root is no folder a child can take, so it is not offered.
+    subprocess.run(["git", "init", "--quiet", str(_repo.parent)], check=True, capture_output=True)
+    alone = start(plain / "italy")
+    assert alone.code == "TOOL_ARG_ERROR" and f"{key}={_repo.parent}" not in alone.text and "git init" in alone.text, alone.text
+    # Unknown is not a refusal: admission asks again when the child starts.
+    monkeypatch.setattr(workspace_admission.subprocess, "run",
+                        lambda *_a, **_k: (_ for _ in ()).throw(subprocess.TimeoutExpired("git", 5)))
+    assert start(corner).status == "ok"
+
+
+@pytest.mark.parametrize("parent", ["with a folder", "without a folder"])
+def test_an_omitted_write_root_is_the_folder_its_description_names(start_registry, monkeypatch, tmp_path, parent):
+    """Omitted, a shared writer goes into the folder it starts in, else its parent's own; only a parent without a
+    folder gets a new shared Git tree. The words a caller reads before the call say so."""
+    from ouroboros.tools import control_delegation
+
+    registry, args, home, _repo, _data, _outside = start_registry
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(tmp_path / "projects"))
+    monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "true")
+    monkeypatch.setattr(control_delegation, "_COOP_SHARED_ROOTS", {})
+    folder = home / "room"
+    folder.mkdir()
+    if parent == "with a folder":
+        registry._ctx.workspace_root, registry._ctx.workspace_mode = str(folder), "external"
+    result = registry.execute_result("schedule_subagent", {**args, "write_surface": "external_workspace"})
+    assert result.status == "ok", result.text
+    written = Path(registry._ctx.pending_events[-1]["task_constraint"]["write_root"])
+    if parent == "with a folder":
+        assert written == folder and not (tmp_path / "projects").exists()
+    else:
+        assert (written / ".git").exists() and tmp_path / "projects" in written.parents
+    said = registry.get_schema_by_name("schedule_subagent")["function"]["parameters"]["properties"]["write_root"]["description"]
+    assert "Omitted: workspace_root, else my own folder; work without a folder gets one new Git tree" in said
 
 
 @pytest.mark.parametrize("surface", ["read_only", "self_worktree"])

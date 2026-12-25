@@ -61,31 +61,39 @@ def test_a_managed_session_reads_the_asks_own_books_from_their_copies(monkeypatc
     work engine runs, as a retrieving seat reads the serving checkout, and DESIGN's map names that copy. While a copy is
     missing the books stay inline (its transport pages them) and no file of the serving checkout is named for reading.
     Packet and native seats keep their prompts."""
+    from ouroboros.tools.plan_ask import StablePrompts
+    from ouroboros.tools.plan_body_pack import body_governance
+
     design = "# DESIGN\n\n## Room\n\nplain\n"
-    pack = dict(bible_text="Exact constitution", architecture_text="The assembled chapters", design_text=design,
-                design_nav_map=f"Map of {tmp_path / 'docs' / 'DESIGN.md'}", bible_locator=str(tmp_path / "BIBLE.md"),
-                architecture_locator=str(tmp_path / "docs" / "ARCHITECTURE.md"),
-                architecture_chapter_locators=(str(tmp_path / "docs" / "architecture" / "01-runtime.md"),))
-    monkeypatch.setattr(plan_packet, "body_governance", lambda *_: dict(pack))
-    packet, native, capture = plan_ask.stable_prompts(body=True, system_root=tmp_path, managed_session=True)
-    assert (packet, native) == plan_ask.stable_prompts(body=True, system_root=tmp_path)
-    assert "Exact constitution" in packet and "Exact constitution" not in native
-    assert f"`{tmp_path / 'BIBLE.md'}`" in native
-    books = plan_packet.work_engine_books(capture)
-    assert books == {"BIBLE.md": b"Exact constitution", "ARCHITECTURE.md": b"The assembled chapters",
-                     "DESIGN.md": design.encode("utf-8")}
+    files = {"BIBLE.md": "Exact constitution\n", "docs/DESIGN.md": design,
+             "docs/ARCHITECTURE.md": "# Body\n\nThe map.\n\n## Chapters\n\n- [1. Runtime](architecture/01-runtime.md)\n",
+             "docs/architecture/01-runtime.md": "# 1. Runtime\n\nThe loop.\n\n## Parts\n\nThe needed chapter.\n",
+             "docs/DEVELOPMENT.md": "# Change\n\nHow.\n\n## Chapters\n\n- [Naming](development/01-naming.md)\n",
+             "docs/development/01-naming.md": "# Naming\n\nPlain names.\n\n## Rule\n\nThe needed rule.\n",
+             "ouroboros/domains.toml": ('[domains]\nD01 = "Core"\n\n[references]\nD01 = ["docs/architecture/01-runtime.md"]\n'
+                                        '"prompts/" = ["docs/development/01-naming.md"]\n\n[modules]\n"ouroboros/loop.py" = "D01"\n')}
+    for path, text in files.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text, encoding="utf-8", newline="\n")
+    pack = body_governance(tmp_path, lambda root, path: (root / path).read_text(encoding="utf-8"),
+                           ["ouroboros/loop.py", "prompts/SYSTEM.md"])
+    prompts, books = StablePrompts("ROW", pack), pack.books()
+    assert set(books) == {"BIBLE.md", "ARCHITECTURE.md", "DEVELOPMENT.md", "DESIGN.md"}
+    assert b"The needed chapter." in books["ARCHITECTURE.md"] and b"The needed rule." in books["DEVELOPMENT.md"]
     placed = {name: f"/staging/scratch/obs-1/w/0123456789abcdef/{name}" for name in books}
-    read = plan_packet.work_engine_prompt(capture, placed)
-    assert "MANDATORY FULL READS" in read
-    assert f"`{placed['BIBLE.md']}`" in read and f"`{placed['ARCHITECTURE.md']}`" in read
+    read = prompts.work_engine(placed)
+    assert "MANDATORY FULL READS" in read and f"- `{placed['BIBLE.md']}`: the constitution\n" in read
+    assert f"- `{placed['ARCHITECTURE.md']}`, chapter \"1. Runtime\": owns 1 of the declared files\n" in read
+    assert f"- `{placed['DEVELOPMENT.md']}`, chapter \"Naming\": owns 1 of the declared files\n" in read  # each in its own book
     assert f"Source: {placed['DESIGN.md']}." in read and "- Room — lines 3-5" in read  # the map of the copy it opens
-    assert "Exact constitution" not in read and "The assembled chapters" not in read and str(tmp_path) not in read
-    for missing in ("DESIGN.md", "BIBLE.md"):
-        inline = plan_packet.work_engine_prompt(capture, {name: path for name, path in placed.items()
-                                                          if name != missing})
-        assert "Exact constitution" in inline and "The assembled chapters" in inline and "attached DESIGN" in inline
+    assert not any(text in read for text in ("Exact constitution", "The needed chapter.", str(tmp_path)))
+    assert 'root="system_repo"' not in read + prompts.retrieving()  # a hosted session has no such tool
+    for missing in ("DESIGN.md", "DEVELOPMENT.md", "BIBLE.md"):
+        inline = prompts.work_engine({name: path for name, path in placed.items() if name != missing})
+        assert all(text in inline for text in ("Exact constitution", "The needed chapter.", "The needed rule.", "attached DESIGN"))
         assert "MANDATORY FULL READS" not in inline and "Navigation only." in inline
         assert str(tmp_path) not in inline and "/staging/" not in inline
+    assert f"`{tmp_path / 'BIBLE.md'}`" in prompts.retrieving() and "Exact constitution" in prompts.packet()
 
 
 @pytest.fixture
@@ -461,7 +469,7 @@ def test_a_body_plans_session_reads_its_books_from_the_room_copys_placement(harn
     ctx.task_contract["context_requires_self_body_docs"] = True
     preview = _prepared(harness, ctx, place_copies=False)
     before = preview.delivery["slot_session_tasks"]["sess1"]
-    assert "## BIBLE.md (constitution" in before and "## ARCHITECTURE.md (architecture" in before
+    assert "## BIBLE.md (constitution" in before and "## `docs/ARCHITECTURE.md`: the whole book" in before
     assert work.imports == [] and work.owners == []
     sent = _prepared(harness, ctx)
     [members] = work.imports

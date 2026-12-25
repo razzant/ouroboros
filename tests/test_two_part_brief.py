@@ -1,11 +1,10 @@
-"""One brief, two parts (PR-3 B): ``review_admission.build_two_part_brief``.
+"""One brief, two parts (PR-3 B): what the gate sends ONE seat for a frozen subject (``_seat_brief.seat_brief``).
 
-The pure builder renders the brief ONE seat would receive for a frozen subject,
-callable outside the gate (step R). A retrieving seat is asked both questions —
-Part 1 the change, Part 2 the coupling — and answers contract B; a packet seat
-is asked the change alone and answers contract A; a coupling-only seat answers
-the coupling alone. Every brief carries exactly one anti pattern-lock guard and
-the author's questions ride the goal section.
+A retrieving seat is asked both questions — Part 1 the change, Part 2 the
+coupling — and answers contract B; a packet seat is asked the change alone and
+answers contract A; a coupling-only seat answers the coupling alone. Every brief
+carries exactly one anti pattern-lock guard and the author's questions ride the
+goal section.
 """
 
 from __future__ import annotations
@@ -22,12 +21,12 @@ import pytest
 from ouroboros import work_domain
 from ouroboros.review_ledger import PART_CHANGE, PART_COUPLING, seat_parts
 from ouroboros.tools import review_file_pack as file_pack
-from ouroboros.tools.review_admission import build_two_part_brief
 from ouroboros.tools.review_prompt_text import format_prompt_code_block
 from ouroboros.tools.review_brief_coupling import COUPLING_CHECKLIST_SECTION, answer_format_section
 from ouroboros.tools.review_multi_model import TRIAD_USER_TURN
 from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
 from ouroboros.triad_review import REVIEW_JSON_ARRAY_CONTRACT, REVIEW_TWO_PART_OBJECT_CONTRACT
+from tests._seat_brief import seat_brief
 
 GUARD_HEADING = "Before returning, challenge the behavior promised"
 
@@ -86,20 +85,20 @@ def test_seat_parts_without_the_derived_property_use_the_delivery_predicate_not_
 
 
 def test_retrieving_seat_gets_both_parts_and_contract_b(tmp_path):
-    frozen, _repo = _subject(tmp_path)
-    brief = build_two_part_brief(frozen, RETRIEVING, goal="raise f", commit_message="bump f",
-                                 author_questions=["Is the new value covered by a test?"])
+    from ouroboros.tools.review_helpers import goal_with_author_questions
 
-    assert brief["parts"] == [PART_CHANGE, PART_COUPLING] and brief["delivery"] == "retrieving"
-    assert brief["user"] == TRIAD_USER_TURN
+    frozen, _repo = _subject(tmp_path)
+    brief = seat_brief(frozen, RETRIEVING, commit_message="bump f",
+                       goal=goal_with_author_questions("raise f", ["Is the new value covered by a test?"]))
+
+    assert brief["parts"] == [PART_CHANGE, PART_COUPLING]
     system = brief["system"]
     assert "## Part 1 — The change" in system and "## Part 2" in system
     assert "## Staged diff" in system and "return 2" in system
     assert COUPLING_CHECKLIST_SECTION.split(" / ")[0] in system or "coupling" in system.lower()
     # Contract B is the answer format of a seat asked both questions.
     assert REVIEW_TWO_PART_OBJECT_CONTRACT.strip() in system
-    # The author's questions ride the goal as the ONE owner renders them for every
-    # door (review_change, the gate, this builder): numbered, as asked.
+    # The author's questions ride the goal as their one owner renders them: numbered, as asked.
     assert "Author questions (answer each as asked):\n1. Is the new value covered by a test?" in system
     # Exactly ONE anti pattern-lock guard per brief.
     assert system.count(GUARD_HEADING) == 1
@@ -111,15 +110,15 @@ def test_retrieving_seat_gets_both_parts_and_contract_b(tmp_path):
     assert manifest["sha"] == sha and manifest["first_send_bound"] > 0
 
 
-def test_builder_is_pure_over_the_frozen_subject(tmp_path):
+def test_one_subject_and_one_intent_give_one_brief(tmp_path):
     frozen, _repo = _subject(tmp_path)
-    one = build_two_part_brief(frozen, RETRIEVING, goal="raise f", commit_message="bump f")
-    two = build_two_part_brief(frozen, RETRIEVING, goal="raise f", commit_message="bump f")
+    one = seat_brief(frozen, RETRIEVING, goal="raise f", commit_message="bump f")
+    two = seat_brief(frozen, RETRIEVING, goal="raise f", commit_message="bump f")
     assert one["sha"] == two["sha"] and one["system"] == two["system"]
     # A different intent is a different brief — the sha is the brief's, not the seat's:
     # Part 1 carries the intent, so its sha moves; Part 2 is the coupling question over
     # the same subject's tree and the same history, so its sha does not.
-    other = build_two_part_brief(frozen, RETRIEVING, goal="lower f", commit_message="bump f")
+    other = seat_brief(frozen, RETRIEVING, goal="lower f", commit_message="bump f")
     assert other["sha"]["brief"] != one["sha"]["brief"]
     assert other["sha"]["change_prompt_sha"] != one["sha"]["change_prompt_sha"]
     assert other["sha"]["coupling_brief_sha"] == one["sha"]["coupling_brief_sha"] != ""
@@ -127,21 +126,19 @@ def test_builder_is_pure_over_the_frozen_subject(tmp_path):
 
 def test_packet_seat_gets_the_change_alone_and_contract_a(tmp_path):
     frozen, _repo = _subject(tmp_path)
-    brief = build_two_part_brief(frozen, PACKET, goal="raise f", commit_message="bump f")
+    brief = seat_brief(frozen, PACKET, goal="raise f", commit_message="bump f")
 
-    assert brief["parts"] == [PART_CHANGE] and brief["delivery"] == "packet"
-    assert brief["user"] == TRIAD_USER_TURN and brief["stable_prefix_len"] > 0
+    assert brief["parts"] == [PART_CHANGE] and brief["stable_prefix_len"] > 0
     system = brief["system"]
     assert "## Part 2" not in system and REVIEW_TWO_PART_OBJECT_CONTRACT.strip() not in system
     assert REVIEW_JSON_ARRAY_CONTRACT.strip() in system
     assert "## Staged diff" in system and "return 2" in system
     assert system.count(GUARD_HEADING) == 1
-    assert brief["sha"]["coupling_brief_sha"] == "" and brief["sha"]["change_prompt_sha"] == brief["sha"]["brief"]
 
 
 def test_coupling_only_seat_answers_the_coupling_alone(tmp_path):
     frozen, _repo = _subject(tmp_path)
-    brief = build_two_part_brief(frozen, RETRIEVING, goal="raise f", commit_message="bump f", coupling_only=True)
+    brief = seat_brief(frozen, RETRIEVING, goal="raise f", commit_message="bump f", parts=(PART_COUPLING,))
 
     assert brief["parts"] == [PART_COUPLING]
     system = brief["system"]
@@ -155,26 +152,6 @@ def test_answer_format_names_the_parts_asked():
     assert REVIEW_TWO_PART_OBJECT_CONTRACT.strip() in both
     change_only = answer_format_section((PART_CHANGE,))
     assert REVIEW_JSON_ARRAY_CONTRACT.strip() in change_only and REVIEW_TWO_PART_OBJECT_CONTRACT.strip() not in change_only
-
-
-def test_slot_object_seat_is_accepted(tmp_path):
-    frozen, _repo = _subject(tmp_path)
-    seat = SimpleNamespace(slot_id="seat-obj", model="openai/gpt-x", route=SimpleNamespace(value="api_chat"),
-                           retrieves=True, subagent_id="", session_profile="", use_local=None)
-    brief = build_two_part_brief(frozen, seat, goal="raise f", commit_message="bump f")
-    assert brief["parts"] == [PART_CHANGE, PART_COUPLING]
-
-
-def test_packet_fit_failure_is_a_typed_error(tmp_path, monkeypatch):
-    from ouroboros.tools import review as _facade, review_admission
-
-    # The gate facade binds its own alias of the fit ladder at its first import (``review._fit_triad_prompt``): import
-    # it before the replacement, or a first import here would keep the refusing stub for every later test.
-    assert _facade._fit_triad_prompt is review_admission.fit_triad_prompt
-    frozen, _repo = _subject(tmp_path)
-    monkeypatch.setattr(review_admission, "fit_triad_prompt", lambda *a, **k: ("", 0, "pack does not fit"))
-    with pytest.raises(ValueError, match="pack does not fit"):
-        build_two_part_brief(frozen, PACKET, goal="raise f", commit_message="bump f")
 
 
 # --- what a tool-less packet seat receives, against the pre-PR target ------------------------------------------
@@ -405,8 +382,7 @@ def test_a_tool_less_packet_delivers_at_least_its_measured_delivery(tmp_path, mo
         monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: window)
         where = f"packet fixed cost grew past the measured delivery: {(touched, added, window)}"
         try:
-            text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive",
-                                        goal="Review these edits")["system"]
+            text = seat_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
         except ValueError as refusal:
             assert delivered == "refused" and "REVIEW_BLOCKED" in str(refusal), where
             continue
@@ -441,7 +417,7 @@ def test_a_tool_less_packet_delivers_at_least_its_measured_delivery(tmp_path, mo
 def test_every_gate_variant_reads_one_structured_path_set_for_file_bodies(tmp_path, monkeypatch):
     """Default Git quotes a UTF-8 name in its display output; the gate's touched-file pack reads the NUL-decoded path
     set, so a pure rename to ``web/café.js`` arrives with its body on the synchronous, the read-only and the frozen
-    gate, as it does through the public builder."""
+    gate."""
     import contextlib
 
     from ouroboros.tools import git_review_cycle, review as review_tool
@@ -546,15 +522,15 @@ def test_a_tool_less_reviewer_without_the_snapshot_gets_the_target_row_of_the_to
     frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(repo), "index", surface="commit_gate",
                                                    governance_root=str(root), layer="body"))
     monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 131_072)
-    text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
+    text = seat_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
     assert "Full post-change snapshots were omitted" in text, path
     assert row in text, (path, row)
 
 
-def test_the_frozen_builder_reviews_a_conflict_anchor_outside_the_delta(tmp_path, monkeypatch):
+def test_the_gate_reviews_a_conflict_anchor_outside_the_delta(tmp_path, monkeypatch):
     """A managed resolution that keeps a conflict file at its mechanical-merge bytes leaves it out of the Git delta;
-    the reviewed set is the delta and the anchors (``ManagedReviewSubject.touched_paths``), as at the gate, so the
-    packet's changed-files list names the anchor."""
+    the reviewed set is the delta and the anchors (``ManagedReviewSubject.touched_paths``), so the packet's
+    changed-files list names the anchor."""
     from ouroboros.tools.registry import ToolContext
     from tests import test_managed_review_subject as managed_fixture
 
@@ -566,7 +542,7 @@ def test_the_frozen_builder_reviews_a_conflict_anchor_outside_the_delta(tmp_path
     frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(repo), "index", surface="commit_gate",
                                                    layer="body"))
     assert frozen.managed is not None and "conflict.txt" not in {path for _s, path in frozen.name_status}
-    system = build_two_part_brief(frozen, PACKET, goal="g", commit_message="m")["system"]
+    system = seat_brief(frozen, PACKET, ctx=ctx, goal="g", commit_message="m")["system"]
     for path in ("conflict.txt", "resolver_note.txt"):  # a reviewed path: a file heading, or a changed-files row
         assert f"\n### {path}\n" in system or path in system[system.index("## Changed files"):], path
 
@@ -587,7 +563,7 @@ def test_a_chapter_opening_naming_a_touched_file_is_sent_once(tmp_path, monkeypa
     frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(repo), "index", surface="commit_gate",
                                                    governance_root=str(root), layer="body"))
     monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 1_000_000)
-    built = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
+    built = seat_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
     assert built.count(opening) == 1
 
 
@@ -761,7 +737,7 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
     root = pathlib.Path(__file__).resolve().parents[1]
     _ctx, frozen = _frozen_index(_replayed_subject(tmp_path, files), tmp_path / "drive")
     monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: window)
-    text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review")["system"]
+    text = seat_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review")["system"]
     got = "diff" if "Full post-change snapshots were omitted" in text else "full"
     assert RANK[got] >= RANK[rung]
     for address in sections:
@@ -861,7 +837,7 @@ def _brief(state, frozen, drive, limit: int):
     """The packet seat's brief at ``limit``, or None where the irreducible packet is refused."""
     state.update(limit=limit, staged=frozen.diff_text, steps=[], settles=[])
     try:
-        return build_two_part_brief(frozen, PACKET, drive_root=drive, goal="Review")["system"]
+        return seat_brief(frozen, PACKET, drive_root=drive, goal="Review")["system"]
     except ValueError:
         return None
 
@@ -1240,7 +1216,7 @@ def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path
     frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(subject), "index", surface="commit_gate",
                                                    governance_root=str(root), layer="body"))
     monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 264_500)
-    text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
+    text = seat_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
     assert "Full post-change snapshots were omitted" not in text and CHANGED_FILES_ARE_HEADINGS in text
     bodies = {path: (subject / path).read_text(encoding="utf-8").rstrip("\n") for path in paths}
     assert len(set(bodies.values())) == len(paths)
@@ -1278,17 +1254,14 @@ def test_the_fallback_step_buys_no_second_density_probe(monkeypatch):
     assert probes == ["openai/gpt-y"]
 
 
-@pytest.mark.parametrize("entry", ["frozen-brief", "commit-gate"])
-def test_both_packet_callers_restore_the_words_section_on_fallback(tmp_path, monkeypatch, entry):
+def test_the_gate_restores_the_words_section_on_fallback(tmp_path, monkeypatch):
     """The primary selection cannot fit even after dropping optional evidence; the fallback fits the full section."""
     from ouroboros.review_words import HEADING
     from ouroboros.tools import review as review_tool, review_admission
     from ouroboros.tools.governance_context import GovernanceContext
-    from ouroboros.tools.registry import ToolContext
-    from tests.review_pool_rosters import set_review_pool
 
     old, new = "The notebook is blue.", "The notebook is green."
-    frozen, repo = _subject(tmp_path, before=f'def caption():\n    return "{old}"\n',
+    frozen, _repo = _subject(tmp_path, before=f'def caption():\n    return "{old}"\n',
                            after=f'def caption():\n    return "{new}"\n')
     fallback = "Fixture governance for the fallback packet."
     governance = GovernanceContext(selected_inline="Selected fixture governance.\n" + "x" * 10_000,
@@ -1300,15 +1273,7 @@ def test_both_packet_callers_restore_the_words_section_on_fallback(tmp_path, mon
     monkeypatch.setattr(review_tool, "calibrated_input_token_limit", lambda *a, **k: 8_000)
     monkeypatch.setattr(review_admission, "density_probe_before_size_refusal", lambda *a, **k: "no_sample")
 
-    if entry == "frozen-brief":
-        text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "data")["system"]
-    else:
-        set_review_pool(monkeypatch, [PACKET["model"]])
-        monkeypatch.setattr(review_tool, "_preflight_check", lambda *a: None)
-        ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "data")
-        prepared, early, exited = review_tool._prepare_unified_review(ctx, "Review this caption")
-        assert not exited and prepared, early
-        text = prepared["prompt"]
+    text = seat_brief(frozen, PACKET, drive_root=tmp_path / "data")["system"]
 
     assert fallback in text and "Selected fixture governance." not in text
     assert text.count(HEADING) == 1
@@ -1317,55 +1282,13 @@ def test_both_packet_callers_restore_the_words_section_on_fallback(tmp_path, mon
     assert "OMISSION NOTE" not in words
 
 
-def test_the_brief_counts_the_tests_exhibit_before_it_omits_the_words(tmp_path, monkeypatch):
-    """The pure builder takes the fit ladder's first step as the gate does: a packet over its seat's limit by the
-    tests exhibit's full form alone counts the runs and keeps the words to the owner whole; where even the counted
-    exhibit does not fit, the words are omitted too, the exhibit still counted (astra c5 B2)."""
-    from ouroboros.preflight_receipts import execution_section
-    from ouroboros.tools import review as review_tool, review_admission
-
-    frozen, _repo = _subject(tmp_path, before='def caption():\n    return "The notebook is blue."\n',
-                             after='def caption():\n    return "The notebook is green."\n')
-    run = {"source": "host_test_run", "runner": "scripts/safe_test.py", "outcome": "exited", "exit": 0,
-           "relation": "same_bytes", "command": "python scripts/run_tests.py", "evidence": "test-evidence/run-a"}
-    exhibit = {"status": "not_run", "reason": "skipped by the author (skip_tests)", "observed": [run, {**run, "exit": 1}]}
-    cap, packets, fit = [10**9], [], review_admission.fit_triad_prompt
-
-    def fitted(*args, **kwargs):  # the ladder's own answer: the packet it settled on and any refusal
-        packets.append(fit(*args, **kwargs))
-        return packets[-1]
-    monkeypatch.setattr(review_admission, "fit_triad_prompt", fitted)
-    monkeypatch.setattr(review_tool, "_load_checklist_section", lambda *a, **k: "Fixture checklist.")
-    monkeypatch.setattr(review_tool, "estimate_tokens", len)
-    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 1_000_000)
-    monkeypatch.setattr(review_tool, "calibrated_input_token_limit", lambda *a, **k: cap[0])
-    monkeypatch.setattr(review_admission, "density_probe_before_size_refusal", lambda *a, **k: pytest.fail("no probe"))
-
-    def packet():
-        build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "data", preflight_execution=exhibit)
-        prompt, _stable, refusal = packets[-1]
-        assert not refusal, refusal
-        return prompt
-
-    full = packet()
-    whole, counted = execution_section(exhibit), execution_section(exhibit, compact=True)
-    words, omitted = frozen.review_words.render(10**9), frozen.review_words.omission()
-    assert whole in full and words in full
-    expected = full.replace(whole, counted)  # over the limit by the exhibit's full form alone
-    cap[0] = len(expected) + 1
-    assert len(full) > cap[0] and packet() == expected  # the words whole, the runs counted
-    expected = expected.replace(words, omitted)
-    cap[0] = len(expected) + 1
-    assert len(full.replace(whole, counted)) > cap[0] and packet() == expected
-
-
 # razzant/ouroboros#4330: a packet reviewer's full files are the reviewed Git tree's, never a later edit of the folder.
 # After ``git add`` (B) the working file may already hold another revision (C). The diff shows B, so the touched-file
 # pack beside it, and each decision taken from that text, must hold B in every door that assembles a packet: the
-# public builder, the gate over a frozen subject and the gate over the live staged index. A name keeps its line feed,
+# gate over a frozen subject and the gate over the live staged index. A name keeps its line feed,
 # an index restaged under the gate's live reads is refused rather than mixed, what Git cannot give is named as a gap,
 # and the number of files never multiplies Git processes.
-DOORS = ["brief", "gate_frozen", "gate_live_index"]
+DOORS = ["gate_frozen", "gate_live_index"]
 INSTALLED = (pathlib.Path(__file__).resolve().parents[1] / MODULE_SIZE).read_text(encoding="utf-8")
 NAMES = ["mod[1].py", "mod1.py"]  # close literal names: as a pathspec the first also matches the second
 
@@ -1412,9 +1335,8 @@ def _files_section(packet: str) -> str:
 
 
 def _door(door: str, repo, drive, monkeypatch, *, limit: int = 10**9, renders=None):
-    """``door``'s answer through its real assembler and fit ladder: the packet seat's text, or the gate's
-    ``(prepared, early, exited)`` with the context whose warnings it wrote. ``renders`` receives the diff of every
-    rendering the ladder assembles."""
+    """``door``'s answer through its real assembler and fit ladder: the gate's ``(prepared, early, exited)`` with the
+    context whose warnings it wrote. ``renders`` receives the diff of every rendering the ladder assembles."""
     from ouroboros.tools import review as review_tool
     from ouroboros.tools import review_admission
     from tests.review_pool_rosters import set_review_pool
@@ -1426,8 +1348,6 @@ def _door(door: str, repo, drive, monkeypatch, *, limit: int = 10**9, renders=No
             renders.append(parts["diff_text"])
             return assemble(**parts)
         monkeypatch.setattr(review_admission, "assemble_packet_prompt", recorded)
-    if door == "brief":
-        return build_two_part_brief(frozen, PACKET, drive_root=drive, goal="Review")["system"]
     monkeypatch.setattr(review_tool, "_preflight_check", lambda *a: None)
     set_review_pool(monkeypatch, [PACKET["model"]])
     return ctx, review_tool._prepare_unified_review(ctx, "Review", subject=frozen if door == "gate_frozen" else None)
@@ -1435,10 +1355,7 @@ def _door(door: str, repo, drive, monkeypatch, *, limit: int = 10**9, renders=No
 
 def _packet(door: str, repo, drive, monkeypatch) -> str:
     """What the packet seat is sent through ``door``."""
-    answer = _door(door, repo, drive, monkeypatch)
-    if door == "brief":
-        return answer
-    _ctx, (prepared, early, exited) = answer
+    _ctx, (prepared, early, exited) = _door(door, repo, drive, monkeypatch)
     assert prepared and not exited, early
     return prepared["prompt"]
 
@@ -1489,7 +1406,7 @@ def test_a_line_feed_in_a_name_never_brings_in_the_neighbour_its_tail_names(tmp_
         assert "### lf\nmod1.py" not in section and "LF_STAGED" not in section
 
 
-@pytest.mark.parametrize("door", ["gate_frozen", "gate_live_index"])
+@pytest.mark.parametrize("door", DOORS)
 def test_an_index_restaged_under_the_gates_reads_is_refused_never_mixed(tmp_path, monkeypatch, door):
     """B is frozen; C is staged before the gate's own reads (the frozen door: ``review_change``'s synchronous gate
     subject) or between its diff and its file list (the live door: the commit gate of a synchronous author). One
@@ -1631,14 +1548,14 @@ def test_the_duplicate_rule_reads_the_files_the_pack_reads(tmp_path):
 
 
 @pytest.mark.parametrize("damage", ["missing", "corrupt"])
-def test_an_unavailable_object_is_a_named_gap_and_its_neighbours_stay_whole(tmp_path, monkeypatch, damage):
-    """The object of the middle file is gone or damaged after the subject froze: its place says so, the folder's text
-    never fills it, and the files before and after it keep their reviewed bodies."""
+def test_an_unavailable_object_is_a_named_gap_and_its_neighbours_stay_whole(tmp_path, damage):
+    """The object of the middle file is gone or damaged after its tree was written: its place says so, the folder's
+    text never fills it, and the files before and after it keep their reviewed bodies."""
     names = ["a.py", "b.py", "c.py"]
     repo = _repo(tmp_path, {name: "base\n" for name in names})
     _write(repo, {name: f"reviewed {name}\n" * 200 for name in names})
     _git(repo, "add", "-A")
-    _ctx, frozen = _frozen_index(repo, tmp_path / "drive")
+    tree = _git(repo, "write-tree").stdout.strip()
     oid = _git(repo, "rev-parse", ":b.py").stdout.strip()
     stored = repo / ".git" / "objects" / oid[:2] / oid[2:]
     stored.chmod(0o644)
@@ -1648,11 +1565,10 @@ def test_an_unavailable_object_is_a_named_gap_and_its_neighbours_stay_whole(tmp_
         raw = stored.read_bytes()
         stored.write_bytes(raw[:-8] + bytes(8))
     _write(repo, {name: "UNSTAGED_C\n" for name in names})
-    _ladder(monkeypatch).update(window=10**7, limit=10**9, staged=frozen.diff_text)
-    section = _files_section(build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review")["system"])
-    assert "### b.py\n\n*(omitted — its reviewed Git object is missing or damaged)*\n" in section
-    assert "OMISSION NOTE: 1 file(s) omitted from direct context: b.py" in section and "UNSTAGED_C" not in section
-    assert all(_entry(name, f"reviewed {name}\n" * 200) in section for name in ("a.py", "c.py"))
+    pack, omitted = file_pack.build_touched_file_pack(repo, names, files=file_pack.read_reviewed_files(repo, tree, names))
+    assert omitted == ["b.py"] and "UNSTAGED_C" not in pack
+    assert "### b.py\n\n*(omitted — its reviewed Git object is missing or damaged)*\n" in pack
+    assert all(_entry(name, f"reviewed {name}\n" * 200) in pack for name in ("a.py", "c.py"))
 
 
 def test_an_unreadable_tree_is_a_gap_for_every_file(tmp_path):
@@ -1751,7 +1667,7 @@ def test_eighty_five_files_cost_the_git_processes_of_two(tmp_path, monkeypatch):
         commands = []
         with monkeypatch.context() as patch:
             patch.setattr(subprocess, "Popen", Counted)
-            packet = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review")["system"]
+            packet = seat_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review")["system"]
         assert all(_entry(name, f"X = 2  # {name}\n") in packet for name in names)
         # ``review_words`` reads each preimage the diff names for its own section; everything else is counted.
         counts[number] = [args[:3] for args in commands if args[:3] != ["git", "cat-file", "blob"]]
@@ -1786,9 +1702,9 @@ def _required(door: str, repo, drive, monkeypatch) -> tuple:
     store = coupling._store_review_source
     monkeypatch.setattr(coupling, "_store_review_source", lambda repo_dir, brief, raw, source_id, **k: (
         briefs.__setitem__(source_id, raw.decode("utf-8")), store(repo_dir, brief, raw, source_id, **k))[1])
-    if door == "brief":
+    if door == "gate_frozen":
         _ctx, frozen = _frozen_index(repo, drive)
-        brief = build_two_part_brief(frozen, RETRIEVING, drive_root=drive, task_id="t-4330", goal="Review")
+        brief = seat_brief(frozen, RETRIEVING, drive_root=drive, task_id="t-4330", goal="Review")
         rows, text = brief["manifest"]["native_required_sources"], brief["system"]
     else:
         import ouroboros.reviewer_slot_config as slot_cfg
@@ -1814,7 +1730,7 @@ def _required(door: str, repo, drive, monkeypatch) -> tuple:
 
 
 @pytest.mark.parametrize("paged", [False, True], ids=["inline", "paged"])
-@pytest.mark.parametrize("door", ["brief", "gate_live_index"])
+@pytest.mark.parametrize("door", DOORS)
 def test_a_retrieving_seat_is_owed_the_reviewed_text_of_a_required_source(tmp_path, monkeypatch, door, paged):
     """BIBLE.md is staged as B and rewritten in the folder as C before the wave. The path the seat would open gives C,
     so its row names B's tree and says the source is unavailable, with no identity a read of C or the BIBLE the live
@@ -1901,7 +1817,7 @@ def test_a_required_name_with_a_trailing_space_is_owed_as_git_names_it_never_as_
     if (repo / "prompts" / "answer.md").read_bytes() != b"NEIGHBOUR text\n":
         pytest.skip("this filesystem keeps no name with a trailing space apart from its neighbour")
     _git(repo, "add", "-A")
-    rows, _text = _required("brief", repo, drive, monkeypatch)
+    rows, _text = _required("gate_frozen", repo, drive, monkeypatch)
     assert "prompts/answer.md" not in {row["path"] for row in rows}
     [row] = [row for row in rows if row["path"] == "prompts/answer.md "]
     assert row["coverage_basis"] == "source_unavailable" and "'prompts/answer.md'" in row["reason"]
@@ -1911,7 +1827,7 @@ def test_a_required_name_with_a_trailing_space_is_owed_as_git_names_it_never_as_
     assert "NEIGHBOUR text" in opened and "SPACED" not in opened
     _write(repo, {"prompts/answer.md": "NEIGHBOUR edited\n"})
     _git(repo, "add", "-A")
-    rows, _text = _required("brief", repo, drive, monkeypatch)
+    rows, _text = _required("gate_frozen", repo, drive, monkeypatch)
     plain = {row["path"]: row for row in rows}["prompts/answer.md"]
     assert (plain["coverage_basis"], plain["source_revision"]) == (
         "candidate_blob", hashlib.sha256(b"NEIGHBOUR edited\n").hexdigest())
@@ -1931,7 +1847,7 @@ def test_a_seat_in_the_isolated_checkout_reads_the_reviewed_text_its_row_names(t
     _write(repo, {"prompts/SYSTEM.md": "UNSTAGED_C prompt\n"})
     ctx, frozen = _frozen_index(repo, drive)
     with isolated_checkout(ctx, frozen.spec) as isolated:
-        brief = build_two_part_brief(isolated, RETRIEVING, drive_root=drive, task_id="t-4330", goal="Review")
+        brief = seat_brief(isolated, RETRIEVING, drive_root=drive, task_id="t-4330", goal="Review")
         [row] = [row for row in brief["manifest"]["native_required_sources"] if row["path"] == "prompts/SYSTEM.md"]
         opened = (pathlib.Path(isolated.checkout) / "prompts" / "SYSTEM.md").read_bytes()
         assert opened == b"STAGED_B prompt\n"
@@ -1975,7 +1891,7 @@ def test_a_deleted_name_never_brings_its_surviving_lookalike_into_a_packet(tmp_p
     assert _entry("prompts/Имя с пробелом.md", "ПРАВКА\n") in section
 
 
-@pytest.mark.parametrize("door", ["brief", "gate_live_index"])
+@pytest.mark.parametrize("door", DOORS)
 def test_a_deleted_name_never_brings_its_surviving_lookalike_as_a_preimage(tmp_path, monkeypatch, door):
     """``git show HEAD:prompts/�.md`` would succeed, with the neighbour's text. The row says why no preimage is read,
     names no address for one, and nothing of the neighbour is stored or sent."""

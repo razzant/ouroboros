@@ -687,16 +687,32 @@ def test_comment_edges_survive_verbatim(tmp_path, monkeypatch):
     assert resp.json()["comment"] == "  edges kept  "
 
 
-def test_comment_is_verbatim_or_refused(tmp_path, monkeypatch):
+@pytest.mark.parametrize("option", [None, 1])
+@pytest.mark.parametrize("words", ["x" * 2001, "😀" * 2500, "Шаг, который нельзя потерять.\n" * 2000],
+                         ids=["ascii", "wide", "long-paste"])
+def test_a_long_answer_is_recorded_and_delivered_whole(tmp_path, monkeypatch, words, option):
+    """An answer is the owner's message: like any message it has no length limit, and no hop shortens it — alone or
+    beside a pressed option."""
+    from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER, drain_owner_entries
+    from tests._dialogue import chat_rows
+
+    record_asked(tmp_path, "task-1", quiz_id="q1", question="?", options=["A", "B"], chat_id=1)
+    app = _decision_app(tmp_path, monkeypatch, live_task={"id": "task-1", "chat_id": 1})
+    answered = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1", "comment": words,
+                           **({} if option is None else {"option_index": option})})
+    assert answered.status_code == 200, answered.text[:400]
+    assert answered.json()["comment"] == words == quiz_states(tmp_path, "task-1")["q1"]["comment"]
+    letters = [entry for entry in drain_owner_entries(tmp_path, "task-1", set()) if entry.get("kind") == KIND_QUIZ_ANSWER]
+    assert [words in letter["text"] for letter in letters] == [True]
+    assert [row["quiz"]["comment"] for row in chat_rows(tmp_path) if row.get("type") == "quiz_answer"] == [words]
+
+
+def test_an_answer_that_is_no_text_is_refused(tmp_path, monkeypatch):
     record_asked(tmp_path, "task-1", quiz_id="q1", question="?", options=["A", "B"])
     app = _decision_app(tmp_path, monkeypatch, live_task={"id": "task-1"})
-    too_long = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1",
-                           "option_index": 0, "comment": "x" * 2001})
-    assert too_long.status_code == 400
-    assert too_long.json()["reason_code"] == "comment_too_long"
-    bad_type = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1",
-                           "option_index": 0, "comment": 7})
-    assert bad_type.status_code == 400
+    refused = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1", "option_index": 0, "comment": 7})
+    assert refused.status_code == 400 and refused.json()["reason_code"] == "comment_invalid"
+    assert quiz_states(tmp_path, "task-1")["q1"]["state"] == STATE_OPEN
 
 
 def test_own_answer_needs_no_option_index(tmp_path, monkeypatch):

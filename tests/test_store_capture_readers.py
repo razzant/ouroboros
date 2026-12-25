@@ -200,7 +200,9 @@ def test_task_readers_answer_what_the_pre_change_readers_answered(tmp_path, monk
     where, params = task_store.lineage_where(ids[0], ids[0], direct_only=False)
     assert task_store.select_lineage(tmp_path, ids[0], ids[0]) == [document for _tid, document in
                                                                   _old_documents(tmp_path, where, params)]
-    assert task_store.filtered_list_candidates(tmp_path, ["completed", "failed"], 4) == _old_list_candidates(
+    monkeypatch.setattr(task_store, "_PAGE", 5)
+    pages = list(task_store.filtered_list_candidates(tmp_path, ["completed", "failed"], 4))
+    assert max(map(len, pages)) <= 5 and [document for page in pages for document in page] == _old_list_candidates(
         tmp_path, ["completed", "failed"], 4)
     versions = {}
     assert (task_store.display_documents(tmp_path, ids[::2], versions), versions) == _old_display(tmp_path, ids[::2])

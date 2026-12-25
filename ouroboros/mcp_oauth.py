@@ -40,7 +40,7 @@ from ouroboros import config, oauth_engine
 from ouroboros.net_transport import ExtraCaBundleError
 from ouroboros.oauth_engine import SIGN_IN_REQUIRED, SIGNED_IN
 from ouroboros.oauth_engine import parse_return  # noqa: F401 -- MCP's route, tool and tests read a paste here
-from ouroboros.utils import read_json_dict, utc_now_iso
+from ouroboros.utils import read_json_dict, read_json_strict, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -236,11 +236,12 @@ def prune(configs: list) -> None:
     wanted = {cfg.id: cfg.url for cfg in configs}
     for path in directory.glob("server-*.json"):
         expected = wanted.get(path.stem[len("server-"):])
-        if expected != (read_json_dict(path) or {}).get("url"):
-            with contextlib.suppress(OSError, store.StoreBusy):
-                with store.name_lock(config.DATA_DIR, f"mcp/oauth/{path.stem}.lock", timeout_sec=0):
-                    if expected != (read_json_dict(path) or {}).get("url"):
-                        path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError, store.StoreBusy):  # not read: a configured server's sign-in is not "another's"
+            if expected and expected == (read_json_strict(path) or {}).get("url"):
+                continue
+            with store.name_lock(config.DATA_DIR, f"mcp/oauth/{path.stem}.lock", timeout_sec=0):
+                if not expected or expected != (read_json_strict(path) or {}).get("url"):
+                    path.unlink(missing_ok=True)
 
 
 async def current_token(cfg: Any, rejected: Optional[str] = None) -> str:

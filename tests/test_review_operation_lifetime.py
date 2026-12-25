@@ -96,7 +96,7 @@ def env(tmp_path, monkeypatch):
 
 
 def _request(subject="complete answer", retry_key="acceptance-op-one", *, drain=True):
-    return ReviewRequest(surface="task_acceptance", task_id=TASK, goal="goal", subject=subject,
+    return ReviewRequest(surface="task_acceptance", task_id=TASK, goal="goal", subject=subject, messages=[subject],
                          evidence={"requirement": "exact"}, retry_key=retry_key,
                          drain_deadline=time.monotonic() if drain else None)
 

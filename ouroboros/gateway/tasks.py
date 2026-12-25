@@ -691,18 +691,13 @@ def _create_task_from_body(request: Request, body: Any, *, host_facts: Optional[
     workspace_preflight_summary: Dict[str, Any] = {}
     if workspace_root:
         metadata["workspace_root"] = str(workspace_root)
+        report: Dict[str, Any] = {"workspace_root": str(workspace_root)}
         try:
-            preflight = collect_workspace_preflight(workspace_root)
-            workspace_preflight_summary = summarize_workspace_preflight(preflight)
-            metadata["workspace_preflight"] = workspace_preflight_summary
-            artifacts.append(write_workspace_preflight_artifact(drive_root, task_id, preflight))
-        except Exception as exc:
-            workspace_preflight_summary = {
-                "schema_version": 1,
-                "workspace_root": str(workspace_root),
-                "error": f"{type(exc).__name__}: {exc}",
-            }
-            metadata["workspace_preflight"] = workspace_preflight_summary
+            collect_workspace_preflight(workspace_root, report)
+            artifacts.append(write_workspace_preflight_artifact(drive_root, task_id, report))
+        except Exception as exc:  # what was measured stays, the starting commit above all: the work's patch needs it
+            report["error"] = f"{type(exc).__name__}: {exc}"
+        workspace_preflight_summary = metadata["workspace_preflight"] = summarize_workspace_preflight(report)
 
     try:
         attachment_authority = attachment_manifest_projection(effective_drive, task_id, attachment_manifest)
@@ -812,7 +807,7 @@ def _tasks_list_payload(
     """Assemble the /api/tasks response off the event loop.
 
     Filtered requests overlay every uncertain row plus the newest matching
-    stable rows, then take the global effective top N. Only the returned page
+    stable rows by raw ts, then take the effective top N. Only the returned page
     pays the public deep clone. Unfiltered requests retain their raw-ts slice
     followed by effective sorting within it: a child can still move an older
     task outside that slice until copy-back rewrites its raw ts.
@@ -826,14 +821,15 @@ def _tasks_list_payload(
     # rebase copies, no artifact-dir scans, no disposition/sha claims) on a GET list.
     if wanted:
         from ouroboros.task_store import filtered_list_candidates
-        stored = filtered_list_candidates(drive_root, wanted, limit)
-        rows = [effective_task_result(
-            drive_root, row, materialize_artifacts=False, _events_index=events_index,
-        ) for row in stored]
-        rows = [row for row in rows if str(row.get("status") or "").lower() in wanted]
-        rows.sort(key=lambda item: str(item.get("ts") or ""), reverse=True)
-        if limit is not None:
-            rows = rows[:limit]
+        rows: List[Dict[str, Any]] = []
+        for stored in filtered_list_candidates(drive_root, wanted, limit):
+            effective = (effective_task_result(
+                drive_root, row, materialize_artifacts=False, _events_index=events_index,
+            ) for row in stored)
+            rows.extend(row for row in effective if str(row.get("status") or "").lower() in wanted)
+            rows.sort(key=lambda item: str(item.get("ts") or ""), reverse=True)
+            if limit is not None:
+                del rows[limit:]
         return {"tasks": [_compact_list_row(row) for row in rows],
                 "queue": _queue_snapshot(drive_root)}
     from ouroboros.task_store import documents_by_ids, newest_ids

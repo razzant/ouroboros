@@ -213,10 +213,49 @@ _TASK_RECORDS: dict = {}   # (drive, task) -> (index stamp, ids, parse gaps): on
 _TASK_RECORDS_HELD = 16
 
 
+_SEGMENT_TASKS: dict = {}  # an archived index segment (path, mtime, size) -> (the tasks its rows name, its parse gaps)
+# A damaged index row names nobody: it can hide only a record no other row names, and it stays until the index rotates.
+DAMAGED_ROWS = frozenset({"malformed_jsonl", "unreadable_bytes", "invalid_jsonl_row"})
+
+
+def _tasks_named(path: Any, gaps: set) -> frozenset:
+    """The tasks an archived index segment names, read once per process: a segment is written once and never changes.
+    One that cannot be opened is a gap of this reading and is asked again at the next."""
+    from ouroboros.utils import iter_jsonl_objects
+
+    try:
+        stat, reasons = path.stat(), set()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        if key not in _SEGMENT_TASKS:
+            named = frozenset(str(row.get("task_id") or "") for row in iter_jsonl_objects(path, gap_reasons=reasons))
+            _SEGMENT_TASKS[key] = named, frozenset(reasons)
+    except OSError:
+        gaps.add("unreadable_segment")
+        return frozenset()
+    gaps.update(_SEGMENT_TASKS[key][1])
+    return _SEGMENT_TASKS[key][0]
+
+
+def task_rows(drive_root: Any, task_id: str, *, surface: str = "") -> tuple[list, set]:
+    """``(rows, gaps)``: every index row of this exact task, newest first, one per record at its highest revision, in the
+    hot index and the archive alike, and what of the index could not be read. Only the segments that name the task are
+    parsed again, so no reader needs to settle for the hot index and take a rotated review for an absent one."""
+    from ouroboros import review_ledger
+
+    gaps: set = set()
+
+    def naming():  # runs once the hot index was read
+        for path in reversed(review_ledger._index_segments(drive_root, gaps)):
+            if task_id in _tasks_named(path, gaps):
+                yield path
+    return review_ledger._index_rows(drive_root, task_id=task_id, exact_task=True, surface=surface, gap_reasons=gaps,
+                                     segments=naming()), gaps
+
+
 def task_record_ids(drive_root: Any, task_id: str) -> tuple[list, set]:
     """Every review record of this exact task in the ledger index, hot and rotated segments, oldest first, and the
     parse gaps of the segments read (``utils.iter_jsonl_objects``: a damaged row can hide a record named only there):
-    one pass over the index (never the first page, never ``recent_records``, which also matches descendants),
+    ``task_rows`` (never the first page, never ``recent_records``, which also matches descendants),
     memoized with its parse gaps under ``review_ledger.index_stamp`` so the readers of one round share it and a
     partial read is never taken for a complete one. A reading that could not list the archive or open a segment (or
     whose stamp could not) is never memoized: it is read again, so a transient failure heals at the next reading
@@ -231,10 +270,8 @@ def task_record_ids(drive_root: Any, task_id: str) -> tuple[list, set]:
     held = _TASK_RECORDS.get(key)
     if held is not None and held[0] == stamp and not listing:
         return list(held[1]), set(held[2])
-    reasons: set = set()
-    ids = [str(row["record_id"]) for row in reversed(review_ledger._index_rows(
-        drive_root, task_id=task_id, exact_task=True, gap_reasons=reasons))
-        if str(row.get("surface") or "") not in _PLAN_SURFACES]
+    rows, reasons = task_rows(drive_root, task_id)
+    ids = [str(row["record_id"]) for row in reversed(rows) if str(row.get("surface") or "") not in _PLAN_SURFACES]
     if not listing and not reasons & {"unreadable_segment", "unlistable_archive"}:
         while len(_TASK_RECORDS) >= _TASK_RECORDS_HELD:
             _TASK_RECORDS.pop(next(iter(_TASK_RECORDS)))
@@ -578,16 +615,12 @@ def _paid_view(drive: Any, rid: str, inputs: dict, supplied: Any, *, root: Any, 
     return history
 
 
-def wave_preparation(ctx: Any, frozen: Any, supplied: Any = (), *, drive: Any, own: Any, task: str,
-                     surface: str = "change", exclude: str = "") -> dict:
+def wave_preparation(ctx: Any, frozen: Any, supplied: Any, *, drive: Any, own: Any, task: str, surface: str,
+                     exclude: str) -> dict:
     """A new wave's reading of the task's one dispute, bound to nothing: every record found cold with both data
     folders (the canonical ledger ``drive`` and the task's ``own``, where its commit gate writes), ``series_heads`` of
     the frozen subject's own checkout and the Git comparison against them and the author's named review (code
-    alone). The gate binds it (``prepare_history``); the public brief renders it as it is (Astra RA2: the cold public
-    brief lost the task folder's attempt and the comparison), without a tool context (``ctx`` None)."""
-    from types import SimpleNamespace
-
-    ctx = SimpleNamespace(drive_root=drive, task_id=task) if ctx is None else ctx
+    alone). The gate binds it (``prepare_history``)."""
     root = frozen.spec.root if frozen is not None else getattr(ctx, "repo_dir", None)
     history = review_dispute_history(supplied, drive_root=drive, repo_root=None, task_id=task, exclude_record_id=exclude,
                                      attempts_root=own, discover=True, series_root=root, series_surface=surface)
@@ -1022,6 +1055,7 @@ def review_decision_aliases(history: dict, entry: dict) -> list[tuple[list, Any]
     Unknown renderer shapes remain full; equal prose alone is never identity.
     """
     from ouroboros.review_history_view import _decision_ref, _decision_alias
+    from ouroboros.triad_review import uncounted_row
     row, binding = entry["row"], entry["bound_decision"]
     source = _decision_ref(row.get("source"))
     alias, paths, kind = _decision_alias(binding), [], row["decision_kind"]
@@ -1063,20 +1097,14 @@ def review_decision_aliases(history: dict, entry: dict) -> list[tuple[list, Any]
                             **({"model": item["model"]} if item.get("model") else {}),
                             **({"obligation_id": item["obligation_id"]} if item.get("obligation_id") else {})}
                             for item in answer.get("findings", []) if item.get("verdict") == "FAIL"]
-                        if answer.get("status") != "responded":
-                            error = str(answer.get("error") or "")
-                            model = (seat.get("requested") or {}).get("model") or ""
-                            diagnostics = []
-                            if error:
-                                diagnostics.append((f"review_{row['part']}_unanswered", f"Part '{row['part']}' unanswered: {error}", model))
-                            for item in answer.get("discarded") or []:
-                                diagnostics.append((str(item.get("item", "?")),
-                                    f"not counted ({row['part']} answer unanswered: {error or 'invalid'}); "
-                                    f"the seat's {str(item.get('severity') or 'advisory')} FAIL said: {item.get('reason', '')}",
-                                    item.get("model") or model))
-                            commit_items.extend({"severity": "advisory", "item": item, "reason": reason,
-                                "tag": "triad", "verdict": "FAIL", **({"model": model} if model else {})}
-                                for item, reason, model in diagnostics)
+                        model = (seat.get("requested") or {}).get("model") or ""
+                        diagnostics = [(str(item.get("item") or "?"), uncounted_row(row["part"], answer, item),
+                                        item.get("model") or model) for item in answer.get("discarded") or []]
+                        if answer.get("status") != "responded" and (error := str(answer.get("error") or "")):
+                            diagnostics.append((f"review_{row['part']}_unanswered", f"Part '{row['part']}' unanswered: {error}", model))
+                        commit_items.extend({"severity": "advisory", "item": item, "reason": reason,
+                            "tag": "triad", "verdict": "FAIL", **({"model": model} if model else {})}
+                            for item, reason, model in diagnostics)
                         verdict = wave.get("verdict")
                         if not isinstance(verdict, dict):
                             continue  # answer aliases above still apply; scalar verdict has no nested mirrors

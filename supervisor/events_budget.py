@@ -410,9 +410,9 @@ def _handle_budget_pause(evt: Dict[str, Any], ctx: Any) -> None:
         if not any(str(item.get("id") or "") == task_id for item in ctx.PENDING):
             ctx.PENDING.append(resumed_task)
             ctx.sort_pending()
-        worker_id = evt.get("worker_id")
-        if worker_id in ctx.WORKERS and ctx.WORKERS[worker_id].busy_task_id == task_id:
-            ctx.WORKERS[worker_id].busy_task_id = None
+        slot = ctx.WORKERS.get(evt.get("worker_id"))  # a dead worker's is its reaper's to let go
+        if slot is not None and slot.busy_task_id == task_id and not getattr(slot, "reaping", False):
+            slot.busy_task_id = None
     from ouroboros.pause_notices import notice_fields
     episode_id = uuid.uuid4().hex
     try:
@@ -609,9 +609,9 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
                     paused_task.pop("_budget_pause_resume", None)
                 ctx.PENDING.append(paused_task)
                 sort_pending()
-            worker_id = evt.get("worker_id") if evt else meta.get("worker_id")
-            if worker_id in ctx.WORKERS and ctx.WORKERS[worker_id].busy_task_id == task_id:
-                ctx.WORKERS[worker_id].busy_task_id = None
+            slot = ctx.WORKERS.get(evt.get("worker_id") if evt else meta.get("worker_id"))  # a dead worker's is its reaper's to let go
+            if slot is not None and slot.busy_task_id == task_id and not getattr(slot, "reaping", False):
+                slot.busy_task_id = None
             mark_dirty_locked("budget_pause_exact_continuation")
         if not deferred:
             finish_exact_park(ctx, paused_task, marker, ticket,

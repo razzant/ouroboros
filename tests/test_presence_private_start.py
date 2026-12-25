@@ -1444,7 +1444,7 @@ def test_a_late_refusal_reaches_the_turn_that_asked_as_one_letter(
         [letter] = [row for row in drain_owner_entries(r.root, ctx.task_id) if row.get("work_attention")]
         cause = "the project folder could not be attached: clone_failed: fatal" if failed else "its owner answer could not be read"
         assert letter["provenance"] == "system" and letter["text"].startswith(
-            f'Task {tid} "{PRIVATE_START["title"]}", sent by {ctx.task_id}, did not start: {cause}'), letter
+            f'Task {tid} "{PRIVATE_START["title"]}", sent by "chat" ({ctx.task_id}), did not start: {cause}'), letter  # its coined name
         assert not host.PENDING and tid not in task_queue.ADMISSION_RESERVATIONS
         assert not hasattr(ctx, "_swarm_handoff_attempt")
         admission = load_task_result(r.root, tid)["promotion_admission"]
