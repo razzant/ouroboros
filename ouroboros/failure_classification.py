@@ -1360,6 +1360,20 @@ def confirmed_subscription_refusal(error: Exception, *, model: str = "", use_loc
 
 
 PRIMARY_ACCESS_WAIT_REASONS = {"auth_error": "auth", "quota_exhausted": "quota"}
+# Why no further subscription account was asked, for the person who reads the refusal. The codes are those of
+# ``llm_substitution.AccountRotation``, whose event keeps them; the pool's own verdict has its own sentence.
+ROTATION_STOP_WORDS = {
+    "pinned_account": "this model is pinned to one account",
+    "refused_before_dispatch": "the engine refused before anything was sent",
+    "outcome_not_settled": "it is not known how the refused request ended",
+    "generation_not_excluded": "the model may already have begun its answer",
+    "account_unobserved": "the engine did not say which account refused",
+    "engine_reselected_refused_account": "the engine chose an account that had already refused",
+    "rotation_ceiling": "too many accounts in a row had refused",
+    "admitted_candidate": "this request may be sent only exactly as it was approved",
+    "deadline_spent": "the time for this request was over",
+    "send_budget_spent": "this request had no sends left",
+}
 
 
 def raised_refusal_conflicts(error: BaseException, status: Optional[int], *, payload: Any = None, provider: str = "") -> bool:

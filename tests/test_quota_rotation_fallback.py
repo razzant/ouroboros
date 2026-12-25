@@ -140,6 +140,10 @@ def test_an_engine_verdict_or_a_stream_level_refusal_is_never_asked_again(setup,
     with pytest.raises(transport.ClaudexorModelError) as refused:
         client.chat(_history(), MODEL, model_role="main")
     assert refused.value.account_rotation["stop"] == stop and len(gateway.accepted_operations) == 1
+    hint = provider_recovery_hint({RESOURCE_REFUSAL_KEY: {"reason": "unavailable",
+                                                          "account_rotation": refused.value.account_rotation}})
+    assert ("every compatible account blocked." in hint if stop == "pool_exhausted" else
+            "No further account was asked: the model may already have begun its answer." in hint)
 
 
 def test_an_unknown_outcome_is_never_rotated_or_resent(setup):
@@ -1226,7 +1230,8 @@ def test_the_terminal_hint_claims_every_account_only_from_the_pool_verdict():
     unproven = provider_recovery_hint({**base, RESOURCE_REFUSAL_KEY: {
         "account_rotation": {"stop": "engine_reselected_refused_account", "pool_exhausted": False}}})
     assert "every compatible account blocked" in proven and FALLBACK in proven
-    assert "every compatible account" not in unproven and "unproven" in unproven
+    assert "No further account was asked: the engine chose an account that had already refused." in unproven
+    assert "every compatible account" not in unproven
     assert "scheduled" not in proven + unproven and "nothing sleeps" in unproven
 
 
