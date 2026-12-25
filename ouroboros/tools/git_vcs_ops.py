@@ -25,6 +25,7 @@ from ouroboros.tools.registry import ToolContext
 from ouroboros.tool_access import ResolvedResourceBinding
 from ouroboros.tools.git_plumbing import _publish_git_error, _sanitize_git_error
 from ouroboros.tools.tool_result import ToolResult, LegacyTextResultAdapter, _publish_tool_result, _replace_tool_result
+from ouroboros.tools.vcs_read import READ_GIT
 from ouroboros.utils import path_for_prose
 
 
@@ -70,7 +71,7 @@ def _git_display_text(cmd: List[str], repo_dir: pathlib.Path) -> tuple[str, str]
             text, escaped = raw.decode("utf-8", "backslashreplace"), True
         return text.replace("\r\n", "\n").replace("\r", "\n"), escaped
 
-    res = work_domain.run(cmd, cwd=str(repo_dir), capture_output=True, env=host_git_env())
+    res = work_domain.run([*READ_GIT, *cmd[1:]], cwd=str(repo_dir), capture_output=True, env=host_git_env())
     stdout, escaped = decode(res.stdout)
     if res.returncode != 0:
         stderr, stderr_escaped = decode(res.stderr)
@@ -173,7 +174,7 @@ def _git_diff(
                 tree = _object(repo_dir, ref, "tree", field=name)  # an unresolved one is named with Git's answer
                 revisions.append(tree)
                 comparison.update({f"{name}_ref": ref, f"{name}_tree": tree})
-        cmd = ["git", "diff"]
+        cmd = ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-color"]
         if staged:
             cmd.append("--staged")
         if name_only:
@@ -199,9 +200,10 @@ def _git_diff(
         if protected_block:
             return _vcs_result(protected_block, binding)
         # name_only paths are parsed, not displayed: only displayed output takes escapes.
-        output, note = (_git().run_cmd(cmd, cwd=repo_dir), "") if name_only else _git_display_text(cmd, repo_dir)
+        read = lambda args: _git().run_cmd([*READ_GIT, *args[1:]], cwd=repo_dir)  # noqa: E731
+        output, note = (read(cmd), "") if name_only else _git_display_text(cmd, repo_dir)
         if name_only:
-            paths = numstat_paths(output, cmd, lambda args: _git().run_cmd(args, cwd=repo_dir))
+            paths = numstat_paths(output, cmd, read)
             output = "\n".join(json.dumps(path, ensure_ascii=False)
                                if any(ord(c) < 32 or c in '\\"' for c in path) else path for path in paths)
         text = _vcs_result(_limit_git_output(output, max_chars) + note, binding)
