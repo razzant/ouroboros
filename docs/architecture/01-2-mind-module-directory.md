@@ -75,7 +75,7 @@ ouroboros/continuation_tools.py — chooses the tools of a work that comes back 
 ouroboros/owner_continue.py — decides whether an ended work may get a successor through Continue and gathers what it takes along (§6.2)
 ouroboros/schedule_continuation.py — gives Continue the order of a work that a schedule started, as the schedule's text, not my human's (§6.2)
 ouroboros/api_continuation.py — gives Continue the request that opened a work through the task API or a letter, under its real author (§6.2)
-ouroboros/task_carrier.py — records whether an attempt runs in a pool worker or on a server thread (§5 "Event bus, timeouts and worker readiness")
+ouroboros/task_carrier.py — records whether an attempt runs in a pool worker or on a server thread (§5 "Conversation lane")
 ouroboros/deadline_utils.py — computes how long a wait, a send or a review may still take (§6.6 "Context fitting, retry, and compaction")
 ouroboros/live_conversation.py — runs a live call as one turn of mine and gives the call skill its `LiveHost`: context, tools, history, money and End (§13.1)
 ouroboros/live_connections.py — opens and closes a call's provider connections, prepares the next while one serves and keeps key and cost of each apart (§13.1)

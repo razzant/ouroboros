@@ -289,7 +289,7 @@ ouroboros/body_candidate.py — gives each author of my code a separate copy of 
 ouroboros/genesis_project.py — creates an empty Git project for a helper that builds from nothing or for a new Project
 ouroboros/owner_keep.py — saves my human's Keep on one task, which every cleaner reads before it removes that task's files (PERSISTENCE)
 ouroboros/tools/task_retention.py — registers `set_task_retention`: sets or releases a Keep, only from a root and on words of my human in this turn
-ouroboros/owner_stop_receipt.py — records at Wrap up what was saved of a work, its helpers and runs (§5 "Stop policy and hurry")
+ouroboros/owner_stop_receipt.py — records at Wrap up what was saved of a work, its helpers and runs (§5.1 "Stop policy and hurry")
 ouroboros/subagent_messages.py — defines which fields identify a helper's message; keeps what the host observed apart from the helper's own words
 ouroboros/helper_receipt.py — writes the receipt of a helper's start: what was asked, prepared and seen
 ouroboros/subagent_history.py — records per catalog row when it last ran, on which model and account (`state/subagent_last_delegation.json`)
@@ -499,7 +499,7 @@ ouroboros/outcome_ending.py — decides once, for every page and for me, how a w
 ouroboros/tool_error_words.py — puts in plain words which tool call failed or why a check did not pass (§3.1 "Task cards, errors and reason lines")
 ouroboros/terminal_projection.py — publishes the result of an ended root in its Project and in Main without a model (§3.1 "Main rows and host-stamped card rows")
 ouroboros/terminal_time.py — keeps when each attempt of a task ended, apart from its publication (§6.5 "Post-task work")
-ouroboros/pause_notices.py — words why a work pauses for a technical reason; keeps the notice owed until the chat has it (§5 "Bridge intake and commands")
+ouroboros/pause_notices.py — words why a work pauses for a technical reason; keeps the notice owed until the chat has it (§5 "Bridge intake")
 ouroboros/headless.py — prepares a task's own data folder, takes over the results of a helper, publishes the patch and files of an ended task (§6.1)
 ouroboros/headless_status.py — names the states of a task's files, from pending to ready or failed; constants only
 ouroboros/history_retention.py — separates what of a helper's work is taken over at once from the history that follows later (`memory_export.json`)
