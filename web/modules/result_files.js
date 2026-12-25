@@ -7,7 +7,7 @@ import { escapeHtmlAttr, escapeHtmlText as escapeHtml } from './utils.js';
 import { formatBytes, number } from './storage_format.js';
 
 const RESULT_FILE_ROWS = 8;
-const FOLDER_TOOLTIP_PATHS = 20;
+const FOLDER_LIST_PATHS = 20;
 const EARLIER_CAPTURE_GAP = 'The earlier capture could not be linked to this run. The shared folder was not captured again. Earlier files may be incomplete.';
 const TYPED_CAPTURE_GAPS = { retired_source: 'The workspace capture is unavailable.',
     not_saved_at_stop: 'The changes in the task\'s folder could not be saved when it was stopped.' };
@@ -56,7 +56,7 @@ function folderArchive(taskId, name, archives) {
 
 /**
  * A root file stays one row; every nested tree is one folder record (name, file count,
- * size, member paths in its tooltip). Files from earlier captures can be opened by exact
+ * size, member paths that open under its row). Files from earlier captures can be opened by exact
  * recorded address from that folder. A stat-only listing says `unverified`. A folder
  * offers its `.zip` only where the host's `artifact_archives` calls it available, with the
  * host's member count/size and `excluded` rows; a folder the host refuses says `no
@@ -159,11 +159,6 @@ function fileCountText(count, more = false) {
 }
 const metaTail = (parts) => parts.filter(Boolean).map((part) => ` · ${escapeHtml(part)}`).join('');
 
-function folderTooltip(folder) {
-    const shown = folder.relpaths.slice(0, FOLDER_TOOLTIP_PATHS);
-    const more = folder.relpaths.length - shown.length;
-    return shown.map(artifactNameText).join('\n') + (more > 0 ? `\n${fmt('… {count} more', { count: number(more) })}` : '');
-}
 
 function fileHtml(file) {
     const label = escapeHtml(artifactNameText(file.relpath || file.name));
@@ -174,6 +169,14 @@ function fileHtml(file) {
 }
 
 const fileRow = (html) => `<span class="md-li">• ${html}</span>`;
+
+// A folder's row opens the list of its files with a tap, on a phone too.
+function folderHtml(folder, line) {
+    const shown = folder.relpaths.slice(0, FOLDER_LIST_PATHS).map((path) => fileRow(escapeHtml(artifactNameText(path))));
+    const more = folder.relpaths.length - shown.length;
+    if (more > 0) shown.push(`<span class="md-li">${escapeHtml(fmt('… {count} more', { count: number(more) }))}</span>`);
+    return `<details class="ui-disclosure md-li"><summary>${line}</summary><div>${shown.join('')}</div></details>`;
+}
 
 function earlierFilesHtml(files) {
     if (!files) return '';
@@ -222,8 +225,7 @@ function resultArtifactsHtml(view, limit = RESULT_FILE_ROWS) {
         ...view.folders.map((folder) => ({
             files: folder.fileCount,
             historical: Boolean(folder.earlierFiles),
-            html: fileRow(`<span title="${escapeHtmlAttr(folderTooltip(folder))}">`
-                + (folder.archive?.available
+            html: folderHtml(folder, (folder.archive?.available
                     ? `<a class="md-link" href="${escapeHtmlAttr(folder.archive.url)}" download="${escapeHtmlAttr(folder.archive.name)}">${escapeHtml(artifactNameText(folder.name))}/</a>`
                     : `${escapeHtml(artifactNameText(folder.name))}/`)
                 + metaTail(folder.archive?.available
@@ -231,8 +233,7 @@ function resultArtifactsHtml(view, limit = RESULT_FILE_ROWS) {
                         folder.archive.excluded ? fmt('{count} not archived', { count: number(folder.archive.excluded), n: folder.archive.excluded }) : '']
                     : [tx('folder'), fileCountText(folder.fileCount), artifactBytes(folder.bytes),
                         folder.unavailableCount ? fmt('{count} unavailable', { count: number(folder.unavailableCount), n: folder.unavailableCount }) : '',
-                        folder.archive ? tx('no archive') : ''])
-                + '</span>') + earlierFilesHtml(folder.earlierFiles),
+                        folder.archive ? tx('no archive') : ''])) + earlierFilesHtml(folder.earlierFiles),
         })),
     ];
     const earlier = view.captureGap ? rows.filter((row) => row.historical) : [];

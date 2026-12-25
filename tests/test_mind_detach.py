@@ -101,7 +101,8 @@ def test_ready_detach_arms_then_parks_same_id_and_sleep_grant_is_single_use(tmp_
 
 
 def test_a_turn_taken_to_the_background_still_names_the_folder_it_writes_in(tmp_path, monkeypatch):
-    """The real row, parked by the supervisor and restored from the saved queue, keeps the next work out as it runs."""
+    """The real row, parked by the supervisor and restored from the saved queue, keeps the next work out as it runs, and
+    the next turn taken to the background from that room."""
     from ouroboros import budget_pause
     from ouroboros.project_admission import project_admission_basis
     from ouroboros.project_lease import candidate_is_leasable, lane_holders
@@ -129,7 +130,8 @@ def test_a_turn_taken_to_the_background_still_names_the_folder_it_writes_in(tmp_
     workers.PENDING[:] = []
     assert q.restore_pending_from_snapshot() == 1
     [parked] = workers.PENDING
-    assert not candidate_is_leasable(work, lane_holders([{"task": parked}], [work]))
+    for later in (work, {**parked, "id": "next", "root_task_id": "next"}):
+        assert not candidate_is_leasable(later, lane_holders([{"task": parked}], [later]))
 
 
 @pytest.mark.parametrize("kind", ["service", "delegated_run", "custody_unreadable"])

@@ -77,15 +77,16 @@ const ARCHIVES = {
     venv: { name: 'venv.zip', files: 0, size: 0, excluded: 1, available: false },
 };
 
-test('the Files row renders real links and a folder tooltip, never a nested file address', () => {
+test('the Files row renders real links and a folder that opens its list, never a nested file address', () => {
     const html = render(projectResultArtifacts(TASK, RECORDS, ARCHIVES));
     assert.match(html, /data-result-files/);
     assert.match(html, /<span class="chat-live-line-time">6 files<\/span>/);
     assert.match(html, /<a class="md-link" href="\/api\/tasks\/task-files\/artifacts\/report\.md" download="report\.md">report\.md<\/a> · 2\.1 KB/);
     assert.match(html, /notes\.md · 10 bytes · missing/);
     assert.match(html, /listed\.txt<\/a> · 5 bytes · unverified/);
-    assert.match(html, /<span title="repo\/README\.md\nrepo\/src\/app\.py"><a class="md-link" href="\/api\/tasks\/task-files\/artifacts\/repo\.zip\?archive=repo" download="repo\.zip">repo\/<\/a> · folder · 1 file · 500 bytes · 1 not archived<\/span>/);
-    assert.match(html, /<span title="venv\/lib\/json\.py">venv\/ · folder · 1 file · 1\.0 KB · no archive<\/span>/);
+    assert.match(html, /<summary><a class="md-link" href="\/api\/tasks\/task-files\/artifacts\/repo\.zip\?archive=repo" download="repo\.zip">repo\/<\/a> · folder · 1 file · 500 bytes · 1 not archived<\/summary><div><span class="md-li">• repo\/README\.md<\/span><span class="md-li">• repo\/src\/app\.py<\/span><\/div>/);
+    assert.match(html, /<summary>venv\/ · folder · 1 file · 1\.0 KB · no archive<\/summary><div><span class="md-li">• venv\/lib\/json\.py<\/span><\/div>/);
+    assert.doesNotMatch(html, /title=/, 'a phone has no hover');
     assert.equal((html.match(/href=/g) || []).length, 3);
     assert.doesNotMatch(html, /artifacts\/json\.py|artifacts\/README|relpath=/, 'no bare or nested member address');
 });
@@ -118,13 +119,13 @@ test('earlier capture members keep distinct exact addresses under one folder dis
     assert.doesNotMatch(html, /href="[^"]*\/(current|missing|released|pending|invalid)\.txt/);
 });
 
-test('the row bounds its length, escapes names and lists at most twenty tooltip paths', () => {
+test('the row bounds its length, escapes names and lists at most twenty files of a folder', () => {
     const many = Array.from({ length: 12 }, (_, index) => ({ name: `f${index}.txt`, size: 1, status: 'ready' }));
     const tree = Array.from({ length: 25 }, (_, index) => ({ name: `m${index}`, relpath: `tree/m${index}`, size: 1 }));
     const html = render(projectResultArtifacts(TASK, [...many, ...tree]));
     assert.equal((html.match(/class="md-li">•/g) || []).length, 8);
     assert.match(html, /\+29 more files/, 'four root files and the 25-file folder are counted, not dropped');
-    assert.match(render(projectResultArtifacts(TASK, tree)), /tree\/m19\n… 5 more"/);
+    assert.match(render(projectResultArtifacts(TASK, tree)), /• tree\/m19<\/span><span class="md-li">… 5 more<\/span><\/div>/);
     const hostile = render(projectResultArtifacts(TASK, [
         { name: '<img src=x onerror=1>.md', size: 1, status: 'missing' },
         { name: 'a', relpath: '"><b>/a', size: 1, status: 'ready' },
@@ -151,7 +152,7 @@ test('the Files row and material reader distinguish POSIX name bytes from litera
     assert.ok(html.includes(String.raw`fixture-\xff.txt · download unavailable`));
     assert.ok(html.includes(String.raw`fixture-\\xff.txt · download unavailable`));
     assert.ok(html.includes(String.raw`folder\x80/ · folder · 1 file · no archive`));
-    assert.ok(html.includes(`title="${String.raw`regular/fixture-\xff.txt`}\n${String.raw`regular/fixture-\\xff.txt`}"`));
+    assert.ok(html.includes(String.raw`• regular/fixture-\xff.txt</span><span class="md-li">• regular/fixture-\\xff.txt</span>`));
     assert.equal((html.match(/href=/g) || []).length, 1);
     assert.match(html, /файл🪶\.txt<\/a>/);
     assert.doesNotMatch(html, /[\uD800-\uDFFF]/u);
