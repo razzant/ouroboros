@@ -90,7 +90,7 @@ If the brief is still too large, the whole brief becomes such a page. A native s
 
 - each touched file that is a prompt, a frozen contract or another protected file;
 - the whole family if one of its files is touched, because its behaviour is spread over all of them: the Git operations (`GIT_OPS_FAMILY_PATHS`), the dispatch of tools and the safety checks;
-- both sides of a value that is declared twice: the version and the limits that the browser repeats (§11.1). For the limit on links the list still names `tools/core_artifacts.py`, not `link_actions.py`, where it is set.
+- both sides of a value that is declared twice: the version and the limits that the browser repeats (§11.1).
 
 The list is a minimum. The whole diff is there in any case, and every other file can be read. Each row fixes the revision and the exact text (`source_revision`, `complete_sha256`, `complete_chars`), and a row whose text the reviewer cannot get says why. `required_sources_ref` identifies the list in the request and in the record of what was read. Whoever changes what belongs on the list raises `SCOPE_REQUIRED_SOURCES_POLICY`. This number is part of the review contract, and a saved answer is not reused under another contract (`commit_gate.commit_review_contract_fingerprint`).
 

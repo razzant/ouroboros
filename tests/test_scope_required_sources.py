@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import pathlib
+import re
 import subprocess
 from types import SimpleNamespace
 
@@ -19,6 +21,8 @@ from ouroboros.tools.scope_required_sources import (
     RANGE_BASIS,
     REQUIRED_SOURCE_ROOT,
     SCOPE_REQUIRED_SOURCES_POLICY,
+    _BROWSER_VALUE_OWNERS,
+    _BROWSER_VALUES,
     coverage_state,
     render_required_sources,
     render_touched_manifest,
@@ -125,7 +129,7 @@ def test_the_tool_dispatch_family_is_read_from_the_protection_constant(tmp_path)
 
 def test_required_sources_keep_value_twins_but_not_retired_shape_mirrors(tmp_path):
     web = "web/modules/api_types.js"
-    owners = ("VERSION", "ouroboros/tools/core_artifacts.py")
+    owners = ("VERSION", "ouroboros/tools/core_artifacts.py", "ouroboros/link_actions.py")
     shape_owners = ("ouroboros/gateway/contracts.py", "ouroboros/contracts/tool_abi.py")
     for rel in (web, *owners, *shape_owners):
         _write(tmp_path, rel, f"{rel}\n")
@@ -144,6 +148,17 @@ def test_required_sources_keep_value_twins_but_not_retired_shape_mirrors(tmp_pat
     assert owed("ouroboros/gateway/task_decision.py") == {}  # the limit it shared with the page is gone (#6138)
 
 
+def test_the_list_names_the_files_that_set_the_limits_the_page_repeats():
+    """A limit that moves to another module is still importable from the old one, so only this notices the list."""
+    def names(path, pattern):
+        text = (pathlib.Path(__file__).resolve().parents[1] / path).read_text(encoding="utf-8")
+        return set(re.findall(pattern, text, re.MULTILINE))
+
+    limits = names(_BROWSER_VALUES, r"^export const (MAX_\w+) = ")
+    sets = {path: limits & names(path, r"^_(MAX_\w+) = ") for path in _BROWSER_VALUE_OWNERS if path != "VERSION"}
+    assert all(sets.values()) and set().union(*sets.values()) == limits, sets
+
+
 @pytest.mark.parametrize("order", ["modified_first", "deleted_first"])
 def test_a_joint_edit_keeps_both_direct_statuses_in_either_input_order(tmp_path, order):
     """A touched path's own status outranks the ``twin`` label in BOTH orders.
@@ -154,7 +169,7 @@ def test_a_joint_edit_keeps_both_direct_statuses_in_either_input_order(tmp_path,
     fix each order silently downgraded one of the two to ``twin``.
     """
     web = "web/modules/api_types.js"
-    owners = ("VERSION", "ouroboros/tools/core_artifacts.py")
+    owners = ("VERSION", "ouroboros/tools/core_artifacts.py", "ouroboros/link_actions.py")
     for path in owners:
         _write(tmp_path, path, f"{path}\n")
     # The browser twin is DELETED in this change: absent from the candidate tree.
@@ -178,7 +193,7 @@ def test_a_joint_edit_keeps_both_direct_statuses_in_either_input_order(tmp_path,
 def test_a_joint_edit_of_two_modified_twins_keeps_both_direct_statuses(tmp_path, order):
     """The same order-independence without the deletion: both sides stay ``modified``."""
     web = "web/modules/api_types.js"
-    owners = ("VERSION", "ouroboros/tools/core_artifacts.py")
+    owners = ("VERSION", "ouroboros/tools/core_artifacts.py", "ouroboros/link_actions.py")
     for path in (*owners, web):
         _write(tmp_path, path, f"{path}\n")
     pairs = [("M", "VERSION"), ("M", web)]
@@ -190,6 +205,7 @@ def test_a_joint_edit_of_two_modified_twins_keeps_both_direct_statuses(tmp_path,
         "VERSION": "modified",
         web: "modified",
         "ouroboros/tools/core_artifacts.py": "twin",
+        "ouroboros/link_actions.py": "twin",
     }
     assert all(row["coverage_basis"] == "candidate_blob" for row in rows)
 
