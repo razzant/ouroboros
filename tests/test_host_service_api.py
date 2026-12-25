@@ -11,7 +11,7 @@ from ouroboros.task_results import write_task_result
 # Import host_call before another test temporarily replaces host_service._authenticated
 # (a lazy first import during a Places fixture would otherwise bind that fixture's stub).
 from ouroboros.gateway import host_call  # noqa: F401
-from ouroboros.gateway.host_service import create_host_service_app
+from ouroboros.gateway.host_service import HostServiceContext, create_host_service_app
 from ouroboros.event_bus import CHAT_OUTBOUND, publish_event
 from ouroboros.skill_loader import SkillReviewState, save_enabled, save_review_state
 from tests._host_service_shared import _seed_token  # Retain the existing import for other tests.
@@ -1187,6 +1187,25 @@ def test_allocate_internal_chat_ids_are_distinct(tmp_path: pathlib.Path) -> None
     assert first < 0
     assert second < 0
     assert second != first
+
+
+def test_a_count_that_was_not_read_gives_out_no_chat_id_and_a_damaged_one_starts_anew(tmp_path, monkeypatch) -> None:
+    """The same id given twice would join two conversations; a damaged file holds no count to wait for."""
+    ctx = HostServiceContext(tmp_path)
+    counter = ctx.skills_state_dir / "a2a" / "chat_id_counter.json"
+    given = [ctx.allocate_internal_chat_id("a2a", "a2a") for _ in range(2)]
+    kept = counter.read_bytes()
+    with monkeypatch.context() as broken:
+        def unread(path):
+            raise OSError(f"fixture: {path} was not read")
+
+        broken.setattr("ouroboros.utils.read_text_across_replace", unread)
+        broken.setattr(pathlib.Path, "read_text", lambda self, *_a, **_k: unread(self))
+        with pytest.raises(OSError, match="was not read"):
+            ctx.allocate_internal_chat_id("a2a", "a2a")
+    assert counter.read_bytes() == kept
+    counter.write_text("{", encoding="utf-8")
+    assert given == [-1, -2] and ctx.allocate_internal_chat_id("a2a", "a2a") == -1
 
 
 def test_chat_inject_requires_permission_grant(tmp_path: pathlib.Path) -> None:
