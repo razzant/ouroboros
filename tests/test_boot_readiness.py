@@ -1187,7 +1187,7 @@ def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app
     no setup is offered over the file. The chat, a command and the log say the same, for whoever has no screen."""
     from starlette.testclient import TestClient
 
-    from ouroboros import config, server_liveness
+    from ouroboros import config, server_liveness, server_runtime
 
     srv, root = boot_app
     document = server_liveness.BootDocument()  # a failed boot stays out of later fixtures that start no lifespan
@@ -1200,6 +1200,7 @@ def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app
     else:
         config.SETTINGS_PATH.mkdir()
     owed = []
+    monkeypatch.setattr(server_runtime, "_SETTINGS_PATIENCE_SEC", 0)  # its waiting has its own test
     monkeypatch.setattr(srv.server_boot, "_retry_previous_stops", owed.append)
     monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
     monkeypatch.setattr(srv.store_switch, "start", lambda *_a, **_kw: pytest.fail("a store opened on settings nobody read"))
