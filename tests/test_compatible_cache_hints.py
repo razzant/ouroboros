@@ -798,11 +798,8 @@ def _has_reasoning_content(candidate):
     (REASONING_EXTRA, 400),
     (PYDANTIC_REASONING_422, 422),
 ], ids=["openai-400", "pydantic-422-echoed-prose"])
-@pytest.mark.parametrize("asynchronous", [False, True])
 def test_named_reasoning_content_refusal_drops_only_reasoning_content_learns_and_never_notes_omission(
-    evidence_root, tmp_path, body, status, asynchronous,
-):
-    import asyncio
+        evidence_root, tmp_path, body, status):
     from ouroboros.reasoning_artifacts import note_replay_omission, pop_replay_omission
 
     target = _target()
@@ -817,26 +814,12 @@ def test_named_reasoning_content_refusal_drops_only_reasoning_content_learns_and
             raise _Refusal(body, status=status)
         return _Response()
 
-    async def create_async(**candidate):
-        return create(**candidate)
-
     client = LLMClient(api_key="unused")
-
-    async def run_async():
-        note_replay_omission(True)
-        with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "async", task_id="rc-async")):
-            resp = await client._create_chat_completion_with_retries_async(create_async, copy.deepcopy(kwargs), target)
-            _m, usage = client._normalize_remote_response(resp.model_dump(), target, skip_cost_fetch=True)
-        return usage, pop_replay_omission()
-
-    def run_sync():
-        note_replay_omission(True)
-        with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "sync", task_id="rc-sync")):
-            resp = client._create_chat_completion_with_retries(create, copy.deepcopy(kwargs), target)
-            _m, usage = client._normalize_remote_response(resp.model_dump(), target, skip_cost_fetch=True)
-        return usage, pop_replay_omission()
-
-    usage, omitted = asyncio.run(run_async()) if asynchronous else run_sync()
+    note_replay_omission(True)
+    with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "first", task_id="rc-1")):
+        resp = client._create_chat_completion_with_retries(create, copy.deepcopy(kwargs), target)
+        _m, usage = client._normalize_remote_response(resp.model_dump(), target, skip_cost_fetch=True)
+    omitted = pop_replay_omission()
     assert len(sent) == 2
     assert _has_reasoning_content(sent[0]) and not _has_reasoning_content(sent[1])
     # Echoed "reasoning high effort cache" in Pydantic input must NOT drop effort or cache markers.

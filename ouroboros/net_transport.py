@@ -25,21 +25,22 @@ binds a direct OpenAI client to the organization and project its target resolved
 
 And the cut of a send to the person's own model (``SendCut``, ``cuttable_transport``): the sockets a
 send opened, shut from another thread when that send must stop (``model_concurrency``: a background
-call gives a local engine to the owner's turn; on Windows, where a shutdown wakes no read, a sync read
-checks its cut between slices and an async connection is closed on its own loop). Every client of a
-route to such a server records them (``local_http_client``, the one-call clients, ``llm_ollama``),
-whether or not its server stated itself yet.
+call gives a local engine to the owner's turn; on Windows, where a shutdown wakes no read, the send's read
+checks its cut between slices). Every client of a route to such a server records them
+(``local_http_client``, the one-call clients, ``llm_ollama``), whether or not its server stated itself yet.
 """
 from __future__ import annotations
 
 import contextlib
 import contextvars
 import os
+import re
 import socket
 import stat
 import sys
 import threading
 import time
+import urllib.request
 from collections.abc import Mapping
 from typing import Any, Dict, Optional, Tuple
 
@@ -86,7 +87,6 @@ def load_extra_ca_file(extra, context=None, *, identity=None) -> bytes:
     ``cafile`` semantics. A bare revocation list loads but adds no certificate. Count in an unseeded context:
     a root already in the client's trust is also a valid file. This keeps ``TRUSTED CERTIFICATE`` auxiliary
     trust and permits comments and a UTF-8 BOM. The bytes come back as stored, a byte-order mark included."""
-    import re
     import ssl
 
     before = _ca_file_identity(extra) if identity is None else identity
@@ -225,12 +225,11 @@ def requests_verify_kwargs() -> Dict[str, Any]:
 
 
 def remote_httpx_transport(
-    async_client: bool = False,
     *,
     limits: Optional[Any] = None,
     extra_ca: bool = True,
 ):
-    """Build the shared keepalive (Async)HTTPTransport.
+    """Build the shared keepalive HTTPTransport.
 
     Socket options live on the transport (httpx ignores ``socket_options``
     on the Client itself). An explicit transport reads no proxy, in any
@@ -250,9 +249,8 @@ def remote_httpx_transport(
         kwargs.update(verify_kwargs())
     if limits is not None:
         kwargs["limits"] = limits
-    transport_cls = httpx.AsyncHTTPTransport if async_client else httpx.HTTPTransport
     try:
-        return transport_cls(**kwargs)
+        return httpx.HTTPTransport(**kwargs)
     except TypeError:
         # httpx < 0.25 has no ``socket_options`` parameter; the dependency pin
         # is a bare ``httpx``, so such a venv is legal. Rebuild without the
@@ -260,7 +258,7 @@ def remote_httpx_transport(
         # call at client construction — same guard shape as the openai
         # Default-client getattr fallback below.
         kwargs.pop("socket_options", None)
-        return transport_cls(**kwargs)
+        return httpx.HTTPTransport(**kwargs)
 
 
 def _sdk_pool_limits():
@@ -279,15 +277,13 @@ def _sdk_pool_limits():
 
 _SEND_CUT: contextvars.ContextVar = contextvars.ContextVar("ouroboros_send_cut", default=None)
 
-# A shutdown wakes a read blocked on its socket on macOS and Linux. On Windows it wakes neither a pending ``select`` (a
-# socket with a timeout) nor the Proactor loop's overlapped ``WSARecv``: there a cut send's sync read checks its cut
-# between slices (``_RecordedStream.read``) and its async connection is closed on its own loop (``_LoopClose``). Tests
-# take that path on any platform: ``_WINDOWS_CUT`` set, and a shutdown that sends its FIN but wakes no read, as there
+# A shutdown wakes a read blocked on its socket on macOS and Linux. On Windows it does not wake a pending ``select`` (a
+# socket with a timeout): there a cut send's read checks its cut between slices (``_RecordedStream.read``). Tests take
+# that path on any platform: ``_WINDOWS_CUT`` set, and a shutdown that sends its FIN but wakes no read, as there
 # (``_SHUT_HOW = socket.SHUT_WR``).
 _WINDOWS_CUT = sys.platform == "win32"
 _SHUT_HOW = socket.SHUT_RDWR
 _READ_SLICE_SEC = 0.05  # a transport poll, the step the queue itself polls at (``model_concurrency._POLL_SEC``)
-_LOOP_CLOSES: set = set()  # the close tasks a cut started on connections' own loops, each held until done
 
 
 class SendCut:
@@ -298,13 +294,12 @@ class SendCut:
     through ``local_model_server.install_abandoned_request_stop``). A send blocked in its client cannot be stopped through
     that client from another thread, and closing the client does not reliably reach a request already in flight;
     a socket shut down (``SHUT_RDWR``) wakes the read blocked on it on macOS and Linux, and on Windows the shut send's
-    sync read sees the cut within a slice and its async connection is closed on its loop (``_WINDOWS_CUT``). ``cut``
-    shuts every connection recorded so far and every one recorded after it: a cut that comes before the connection
-    opens stops it there."""
+    read sees the cut within a slice (``_WINDOWS_CUT``). ``cut`` shuts every connection recorded so far and every one
+    recorded after it: a cut that comes before the connection opens stops it there."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._sockets: list = []  # each connection's socket; on Windows an async one's ``_LoopClose``
+        self._sockets: list = []
         self.cut_at: Optional[float] = None  # ``time.monotonic()`` of the cut; None while the send may run
         self._severed = False
 
@@ -324,26 +319,13 @@ class SendCut:
             else:
                 self._severed = _shut(sock) or self._severed
 
-    def record_loop_close(self, loop_close: "_LoopClose") -> bool:
-        """Windows: record an async connection the cut closes on its loop; True when the cut came first, so its opener
-        closes it before its request is written."""
-        with self._lock:
-            if self.cut_at is None:
-                self._sockets.append(loop_close)
-                return False
-            self._severed = True
-            return True
-
     def cut(self) -> None:
         with self._lock:
             if self.cut_at is None:
                 self.cut_at = time.monotonic()
             sockets, self._sockets = self._sockets, []
             for sock in sockets:
-                if isinstance(sock, _LoopClose):
-                    sock.close()  # severed on its loop, if still open there
-                else:
-                    self._severed = _shut(sock) or self._severed
+                self._severed = _shut(sock) or self._severed
 
 
 def _shut(sock: Any) -> bool:
@@ -361,41 +343,6 @@ def _shut(sock: Any) -> bool:
     return True
 
 
-class _LoopClose:
-    """Windows: an async connection the cut closes on its own loop. Its stream's ``aclose`` aborts the transport, which
-    cancels the overlapped read pending on it (a shutdown from another thread does not) and wakes that read as closed
-    (``anyio.ClosedResourceError``, so ``httpcore.ReadError``). Over TLS it stays the plain stream under it, so no TLS
-    close runs. ``closed``: the connection's own client closed it first."""
-
-    __slots__ = ("cut", "stream", "sock", "loop", "closed")
-
-    def __init__(self, cut: SendCut, stream: Any, loop: Any):
-        self.cut, self.stream, self.loop, self.closed = cut, stream, loop, False
-        self.sock = stream.get_extra_info("socket")
-
-    def close(self) -> None:
-        """From any thread: have the connection's own loop close it."""
-        with contextlib.suppress(RuntimeError):  # its loop has closed, and its connections with it
-            self.loop.call_soon_threadsafe(self._close)
-
-    def _close(self) -> None:
-        """On the connection's loop: one still open there is the cut's (``SendCut.severed``) and its ``aclose`` runs as
-        a task held until done (``_LOOP_CLOSES``); one that ended first keeps its own end."""
-        if self.closed or (self.sock is not None and self.sock.fileno() == -1):
-            return
-        with self.cut._lock:
-            self.cut._severed = True
-        task = self.loop.create_task(_quiet_close(self.stream))
-        _LOOP_CLOSES.add(task)
-        task.add_done_callback(_LOOP_CLOSES.discard)
-
-
-async def _quiet_close(stream: Any) -> None:
-    """A close that fails leaves the send to its own end, an answer or its own timeout."""
-    with contextlib.suppress(Exception):
-        await stream.aclose()
-
-
 @contextlib.contextmanager
 def send_cut_scope(cut: Optional[SendCut]):
     """Bind ``cut`` to the sends made in this context: a ``cuttable_transport`` records their sockets in it."""
@@ -406,36 +353,31 @@ def send_cut_scope(cut: Optional[SendCut]):
         _SEND_CUT.reset(token)
 
 
-def _record_stream(stream: Any, recorded: type) -> Any:
-    """Record ``stream``'s socket in the bound cut and hand it on as ``recorded`` (``_RecordedStream``): its TLS upgrade
-    records the upgraded stream's socket too. With no cut bound the stream passes as it is."""
+def _record_stream(stream: Any) -> Any:
+    """Record ``stream``'s socket in the bound cut and hand it on as a ``_RecordedStream``: its TLS upgrade records the
+    upgraded stream's socket too. With no cut bound the stream passes as it is."""
     cut = _SEND_CUT.get()
     if cut is None:
         return stream
     sock = stream.get_extra_info("socket")
     if sock is not None:
         cut.record(sock)
-    return recorded(stream, cut)
+    return _RecordedStream(stream, cut)
 
 
-class _Recorded:
-    """A connection's stream and the cut bound where it opened (on Windows an async one's ``_LoopClose`` too); all but
-    what a subclass names is the stream's own."""
+class _RecordedStream:
+    """A connection's stream and the cut bound where it opened. Its TLS upgrade (``start_tls``) records the socket the
+    upgraded stream reads: TLS moves the descriptor into a new socket object (``ssl.SSLContext.wrap_socket``), so the
+    one recorded where the connection opened no longer shuts it. All else is the stream's own."""
 
-    def __init__(self, inner: Any, cut: SendCut, loop_close: Optional[_LoopClose] = None):
-        self._inner, self._cut, self._loop_close = inner, cut, loop_close
+    def __init__(self, inner: Any, cut: SendCut):
+        self._inner, self._cut = inner, cut
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
-
-class _RecordedStream(_Recorded):
-    """A connection's stream whose TLS upgrade (``start_tls``) records the socket the upgraded stream reads: TLS moves
-    the descriptor into a new socket object (``ssl.SSLContext.wrap_socket``), so the one recorded where the
-    connection opened no longer shuts it."""
-
     def start_tls(self, *args: Any, **kwargs: Any) -> Any:
-        return _record_stream(self._inner.start_tls(*args, **kwargs), _RecordedStream)
+        return _record_stream(self._inner.start_tls(*args, **kwargs))
 
     def read(self, max_bytes: int, timeout: Optional[float] = None) -> bytes:
         """On Windows, where a shutdown wakes no read (``_WINDOWS_CUT``), the read goes in slices of at most
@@ -459,22 +401,6 @@ class _RecordedStream(_Recorded):
                     raise httpcore.ReadError("connection cut") from None
 
 
-class _RecordedAsyncStream(_Recorded):
-    """As ``_RecordedStream``, on an event loop. On Windows the connection's ``_LoopClose`` stays its own through TLS,
-    and its own close marks it closed first."""
-
-    async def start_tls(self, *args: Any, **kwargs: Any) -> Any:
-        upgraded = await self._inner.start_tls(*args, **kwargs)
-        if self._loop_close is None:
-            return _record_stream(upgraded, _RecordedAsyncStream)
-        return _RecordedAsyncStream(upgraded, self._cut, self._loop_close)
-
-    async def aclose(self) -> None:
-        if self._loop_close is not None:
-            self._loop_close.closed = True
-        await self._inner.aclose()
-
-
 class _RecordingBackend:
     """The pool's own network backend, recording each connection's socket where it opens."""
 
@@ -482,62 +408,42 @@ class _RecordingBackend:
         self._inner = inner
 
     def connect_tcp(self, *args: Any, **kwargs: Any) -> Any:
-        return _record_stream(self._inner.connect_tcp(*args, **kwargs), _RecordedStream)
+        return _record_stream(self._inner.connect_tcp(*args, **kwargs))
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
 
-class _RecordingAsyncBackend(_RecordingBackend):
-    async def connect_tcp(self, *args: Any, **kwargs: Any) -> Any:
-        stream, cut = await self._inner.connect_tcp(*args, **kwargs), _SEND_CUT.get()
-        if cut is None or not _WINDOWS_CUT:
-            return _record_stream(stream, _RecordedAsyncStream)
-        import asyncio
-
-        import httpcore
-
-        try:
-            loop_close = _LoopClose(cut, stream, asyncio.get_running_loop())
-        except RuntimeError:  # no asyncio loop (trio): recorded as elsewhere
-            return _record_stream(stream, _RecordedAsyncStream)
-        if cut.record_loop_close(loop_close):  # the cut came first: closed before its request is written
-            await stream.aclose()
-            raise httpcore.ConnectError("connection cut")
-        return _RecordedAsyncStream(stream, cut, loop_close)
-
-
-def cuttable_transport(async_client: bool = False, *, extra_ca: bool = True):
-    """The (Async)HTTPTransport of a client that talks to a model on this computer: every request on a fresh
-    connection (a pooled one would carry no record; a loopback handshake costs nothing beside a model call), each
-    connection's socket recorded in the ``SendCut`` bound where it opens (``send_cut_scope``) and again where TLS
-    upgrades it (``_RecordedStream``; on Windows an async connection's ``_LoopClose``, once). The backend sits on
-    httpx's private pool (httpx 0.28, httpcore 1.0: ``_pool._network_backend``); a transport without it is the
-    plain one and its sends cannot be cut, which ``tests/test_model_concurrency.py`` pins."""
+def cuttable_transport(*, extra_ca: bool = True):
+    """The HTTPTransport of a client that talks to a model on this computer: every request on a fresh connection (a
+    pooled one would carry no record; a loopback handshake costs nothing beside a model call), each connection's
+    socket recorded in the ``SendCut`` bound where it opens (``send_cut_scope``) and again where TLS upgrades it
+    (``_RecordedStream``). The backend sits on httpx's private pool (httpx 0.28, httpcore 1.0:
+    ``_pool._network_backend``); a transport without it is the plain one and its sends cannot be cut, which
+    ``tests/test_model_concurrency.py`` pins."""
     import httpx
 
-    transport = remote_httpx_transport(async_client, limits=httpx.Limits(max_keepalive_connections=0),
-                                       extra_ca=extra_ca)
+    transport = remote_httpx_transport(limits=httpx.Limits(max_keepalive_connections=0), extra_ca=extra_ca)
     pool = getattr(transport, "_pool", None)
     inner = getattr(pool, "_network_backend", None)
     if inner is not None:
-        pool._network_backend = (_RecordingAsyncBackend if async_client else _RecordingBackend)(inner)
+        pool._network_backend = _RecordingBackend(inner)
     return transport
 
 
-def local_http_client(async_client: bool = False, *, follow_redirects: bool = True, extra_ca: bool = True):
-    """The openai SDK's Default(Async)HttpxClient on a ``cuttable_transport``, for a route to the person's own model
+def local_http_client(*, follow_redirects: bool = True, extra_ca: bool = True):
+    """The openai SDK's DefaultHttpxClient on a ``cuttable_transport``, for a route to the person's own model
     (the built-in server, ``llm_openai_compatible.local_server_route``); None for an SDK without that class, whose
     default client then serves uncut. ``follow_redirects=False`` is held by the client itself (openai<2 has no
     per-request redirect option); ``extra_ca`` says whether the owner's bundle joins the transport's trust
     (``remote_httpx_transport``). With an explicit transport httpx mounts no environment proxy."""
     import openai
 
-    cls = getattr(openai, "DefaultAsyncHttpxClient" if async_client else "DefaultHttpxClient", None)
+    cls = getattr(openai, "DefaultHttpxClient", None)
     if cls is None:
         return None
     try:
-        return cls(transport=cuttable_transport(async_client, extra_ca=extra_ca),
+        return cls(transport=cuttable_transport(extra_ca=extra_ca),
                    **({} if follow_redirects else {"follow_redirects": False}))
     except TypeError:  # an SDK generation whose Default client rejects a transport: its default construction
         return None
@@ -561,8 +467,6 @@ def reaches_directly(target: Mapping[str, Any]) -> bool:
         return True
     if not url:
         return False
-    import urllib.request
-
     from httpx import URL
     from requests.utils import should_bypass_proxies
 
@@ -577,7 +481,7 @@ def way_out(target: Mapping[str, Any]) -> tuple:
     return () if reaches_directly(target) else tuple(sorted(configured_proxies().items()))
 
 
-def sdk_http_client(target: Mapping[str, Any], async_client: bool = False, *, follow_redirects: bool = True):
+def sdk_http_client(target: Mapping[str, Any], *, follow_redirects: bool = True):
     """The http client of ``target``'s openai SDK client: for a route to the person's own model
     (``llm_openai_compatible.local_server_route``) this process reaches directly (``reaches_directly``) one whose sends
     can be cut (``local_http_client``); for any other route ``keepalive_http_client``. None: the SDK's default client
@@ -585,8 +489,21 @@ def sdk_http_client(target: Mapping[str, Any], async_client: bool = False, *, fo
     from ouroboros.llm_openai_compatible import local_server_route
 
     if local_server_route(target) and reaches_directly(target):
-        return local_http_client(async_client=async_client, follow_redirects=follow_redirects)
-    return keepalive_http_client(async_client=async_client, follow_redirects=follow_redirects, target=target)
+        return local_http_client(follow_redirects=follow_redirects)
+    return keepalive_http_client(follow_redirects=follow_redirects, target=target)
+
+
+def _read_socks_as_socks5(module: Any) -> None:
+    """A SOCKS proxy in Windows' settings is used as SOCKS5. The settings name no version, Python writes ``socks4://``
+    for it, and httpx, which asks Python for the proxies in every client it builds, ours and a library's, knows no
+    SOCKS4 and fails right there. The programs behind such a setting speak SOCKS5; the names are looked up by them."""
+    read = getattr(module, "getproxies_registry", None)  # Windows alone; asked anew for every client
+    if read is not None:
+        module.getproxies_registry = lambda: {
+            scheme: re.sub("^socks4a?://", "socks5h://", url) for scheme, url in read().items()}
+
+
+_read_socks_as_socks5(urllib.request)
 
 
 def configured_proxies() -> Dict[str, str]:
@@ -602,14 +519,10 @@ def configured_proxies() -> Dict[str, str]:
     transport there would silently break the install's only working egress.
     A lone ``no``/NO_PROXY entry does not count.
     """
-    import urllib.request
-
     from ouroboros.utils import transport_no_proxy
 
     proxies = (urllib.request.getproxies_environment if transport_no_proxy() else urllib.request.getproxies)()
-    # Windows makes ``socks4://`` of a SOCKS-only setting; httpx knows no SOCKS4 and fails where a client is built.
-    return {scheme: url for scheme, url in proxies.items()
-            if scheme in ("http", "https", "all") and not str(url).lower().startswith("socks4")}
+    return {scheme: url for scheme, url in proxies.items() if scheme in ("http", "https", "all")}
 
 
 def env_proxies_configured() -> bool:
@@ -618,15 +531,15 @@ def env_proxies_configured() -> bool:
 
 
 def redirect_free_sdk_client() -> bool:
-    """Whether this openai SDK has the Default client classes, sync and async, that ``keepalive_http_client`` and
-    ``local_http_client`` build to refuse redirects; without them the SDK's own client serves, which follows one."""
+    """Whether this openai SDK has the Default client class that ``keepalive_http_client`` and ``local_http_client``
+    build to refuse redirects; without it the SDK's own client serves, which follows one."""
     import openai
 
-    return all(getattr(openai, name, None) is not None for name in ("DefaultHttpxClient", "DefaultAsyncHttpxClient"))
+    return getattr(openai, "DefaultHttpxClient", None) is not None
 
 
-def keepalive_http_client(async_client: bool = False, *, follow_redirects: bool = True, target: Any = None):
-    """openai Default(Async)HttpxClient on the keepalive transport, or None.
+def keepalive_http_client(*, follow_redirects: bool = True, target: Any = None):
+    """openai DefaultHttpxClient on the keepalive transport, or None.
 
     ``target`` is what it sends to; one reached directly (``reaches_directly``) takes that transport on any install.
     None on proxy-routed installs without a trust bundle: they keep the SDK
@@ -642,17 +555,13 @@ def keepalive_http_client(async_client: bool = False, *, follow_redirects: bool 
         return None
     import openai
 
-    cls = getattr(
-        openai,
-        "DefaultAsyncHttpxClient" if async_client else "DefaultHttpxClient",
-        None,
-    )
+    cls = getattr(openai, "DefaultHttpxClient", None)
     if cls is None:
         return None  # keep SDK default construction rather than fail over optional pool tuning
     # Only the no-explicit-transport case keeps env proxy mounts; both paths use the trust bundle.
     kwargs: Dict[str, Any] = (
         verify_kwargs() if proxied
-        else {"transport": remote_httpx_transport(async_client, limits=_sdk_pool_limits())}
+        else {"transport": remote_httpx_transport(limits=_sdk_pool_limits())}
     )
     if not follow_redirects:
         kwargs["follow_redirects"] = False
@@ -751,7 +660,7 @@ def _profiled_client_class(base):
     return _profiled_client_classes[base]
 
 
-def openai_client_class(target: Dict[str, Any], *, async_client: bool = False):
+def openai_client_class(target: Dict[str, Any]):
     """The SDK client for ``target``. Missing required address/key refuses before SDK defaults. Only a compatible
     route explicitly saved without auth gets the keyless class, and a key always wins. That class waives openai 2.x's
     blank-key construction check and explicitly omits ``Authorization`` on every request, including credentials
@@ -763,11 +672,11 @@ def openai_client_class(target: Dict[str, Any], *, async_client: bool = False):
 
     require_endpoint(target)  # a compatible route without its address never reaches the SDK's default host
     require_key(target)
-    client = openai.AsyncOpenAI if async_client else openai.OpenAI
+    client = openai.OpenAI
     if _keyless(target):
         keyless = _keyless_client_classes.get(client)
         if keyless is None:
-            keyless = _keyless_client_classes[client] = _keyless_client_class(client, async_client)
+            keyless = _keyless_client_classes[client] = _keyless_client_class(client)
         client = keyless
     elif profiled_client(target):
         client = _profiled_client_class(client)
@@ -836,13 +745,13 @@ def sdk_environment_identity(target: Dict[str, Any]) -> list:
     return list(dict.fromkeys(added))
 
 
-def new_openai_client(target: Dict[str, Any], *, async_client: bool = False, **kwargs: Any):
+def new_openai_client(target: Dict[str, Any], **kwargs: Any):
     """``target``'s SDK client, sending the organization and project the target resolved, or neither.
 
     The SDK reads its environment again as it is built; what it took there for these two headers is replaced by the
     target's pair, while a header the route passed itself (``default_headers``) still decides. A target that resolved
     no ``sdk_account`` (every route but direct OpenAI) keeps the SDK's own construction."""
-    client_class = openai_client_class(target, async_client=async_client)
+    client_class = openai_client_class(target)
     account = target.get("sdk_account")
     if account is None:
         return client_class(**kwargs)
@@ -854,7 +763,7 @@ def new_openai_client(target: Dict[str, Any], *, async_client: bool = False, **k
     return client
 
 
-def _keyless_client_class(base, async_client: bool):
+def _keyless_client_class(base):
     import inspect
 
     from openai import Omit
@@ -862,11 +771,6 @@ def _keyless_client_class(base, async_client: bool):
     # openai<2 has no construction check to waive: it already accepts a blank key.
     waiver = ({"_enforce_credentials": False}
               if "_enforce_credentials" in inspect.signature(base.__init__).parameters else {})
-
-    def omit_authorization(options):
-        headers = options.headers if isinstance(options.headers, Mapping) else {}
-        options.headers = {**headers, "Authorization": Omit()}
-        return options
 
     class Keyless(base):
         def __init__(self, **kwargs):  # ``copy()``/``with_options()`` rebuild through here too
@@ -879,29 +783,24 @@ def _keyless_client_class(base, async_client: bool):
             headers.pop("Authorization", None)
             return headers
 
-    if async_client:
-        class KeylessAsync(Keyless):
-            async def _prepare_options(self, options):
-                return omit_authorization(await super()._prepare_options(options))
-        client = KeylessAsync
-    else:
-        class KeylessSync(Keyless):
-            def _prepare_options(self, options):
-                return omit_authorization(super()._prepare_options(options))
-        client = KeylessSync
+        def _prepare_options(self, options):
+            options = super()._prepare_options(options)
+            headers = options.headers if isinstance(options.headers, Mapping) else {}
+            options.headers = {**headers, "Authorization": Omit()}
+            return options
 
-    client.__name__ = client.__qualname__ = f"Keyless{base.__name__}"
-    return client
+    Keyless.__name__ = Keyless.__qualname__ = f"Keyless{base.__name__}"
+    return Keyless
 
 
-def _one_shot_model_transport(target: Mapping[str, Any], *, async_client: bool = False) -> dict[str, Any]:
+def _one_shot_model_transport(target: Mapping[str, Any]) -> dict[str, Any]:
     """Keep direct local sends cancellable; leave proxy mounts to httpx for a proxied send."""
     from ouroboros.llm_openai_compatible import local_server_route
 
     if not reaches_directly(target):
         return {"trust_env": True, **verify_kwargs()}  # an explicit transport would disable httpx's proxy mounts
     build = cuttable_transport if local_server_route(target) else remote_httpx_transport
-    return {"trust_env": False, "mounts": {}, "transport": build(async_client)}
+    return {"trust_env": False, "mounts": {}, "transport": build()}
 
 
 def model_read_client_options(target: Mapping[str, Any]) -> dict[str, Any]:
@@ -934,28 +833,6 @@ def make_no_proxy_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any
     )
     oa_client = new_openai_client(
         target,
-        api_key=str(target.get("api_key") or ""),
-        base_url=str(target.get("base_url") or ""),
-        default_headers=dict(target.get("default_headers") or {}),
-        http_client=http_client,
-        max_retries=0,
-    )
-    return oa_client, http_client
-
-
-def make_no_proxy_async_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any]:
-    """Async variant of :func:`make_no_proxy_client`.
-
-    ``timeout`` is the caller's explicit per-call bound, as above.
-    """
-    import httpx
-
-    http_client = httpx.AsyncClient(
-        timeout=timeout,
-        **_one_shot_model_transport(target, async_client=True),
-    )
-    oa_client = new_openai_client(
-        target, async_client=True,
         api_key=str(target.get("api_key") or ""),
         base_url=str(target.get("base_url") or ""),
         default_headers=dict(target.get("default_headers") or {}),

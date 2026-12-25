@@ -924,6 +924,7 @@ test('a retained merge row refreshes its later review and report without another
         assert.match(rendered, /Its later review: FAIL/);
         assert.match(rendered, /data-body-format="text"/, 'coverage and later review keep their visible line break');
         assert.match(rendered, /href="\/api\/tasks\/[^" ]+\/reviews\/[^" ]+"/);
+        assert.match(rendered, /download="review\.txt"/, 'the report is saved under a name a program opens');
         assert.ok(rendered.indexOf('merge: merged') < rendered.indexOf('Its later review: FAIL'));
         const [head, detail] = old.text.replace(/^⚠️ /u, 'Warning: ').split('\n'); // the carrier badge becomes a severity word in the card
         assert.ok(rendered.includes(`class="chat-live-line-title">${head}</span>`), 'the receipt keeps its head');

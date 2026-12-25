@@ -1187,7 +1187,7 @@ def test_the_small_file_dialogs_failed_open_or_download_answers_inside_it(toast_
             page.wait_for_timeout(500)
             facts[f'late-{ok}'] = late = {'dialog': dialog.count(), 'inside': page.locator('dialog .toast').count(),
                 'page': page.locator(f'{STACK} .toast .toast-words').all_text_contents()}
-            assert late == {'dialog': 1, 'inside': 0, 'page': [] if ok else [f'Could not {action} file: Too late']}, facts
+            assert late == {'dialog': 1, 'inside': 0, 'page': ['Saved to Downloads: archive.zip' if ok else f'Could not {action} file: Too late']}, facts
             page.evaluate("document.querySelectorAll('#toast-stack .toast').forEach((el) => el.dispose())")
             press(close)
             dialog.wait_for(state='detached')

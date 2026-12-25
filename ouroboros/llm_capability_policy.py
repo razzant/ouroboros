@@ -25,8 +25,8 @@ from ouroboros.gateways.claudexor import ClaudexorUnavailable, operation_query_s
 # The moved warnings keep the logger identity they were emitted under.
 log = logging.getLogger("ouroboros.llm")
 
-# Effort clamp/projection disclosure slot: a ContextVar isolates threads AND
-# concurrent asyncio tasks (same isolation contract as the reasoning pin note).
+# Effort clamp/projection disclosure slot: a ContextVar isolates concurrent calls
+# (same isolation contract as the reasoning pin note).
 _EFFORT_CLAMP_CVAR = contextvars.ContextVar("ouroboros_effort_clamp_note", default=None)
 
 
@@ -361,7 +361,7 @@ class _CapabilityPolicyMixin:
         return pending if isinstance(pending, dict) else None
 
     def _pop_effort_clamp_disclosure(self) -> Optional[Dict[str, Any]]:
-        """The pending clamp record for THIS call's context (thread or asyncio task)."""
+        """The pending clamp record for THIS call's context."""
         pending = _EFFORT_CLAMP_CVAR.get()
         _EFFORT_CLAMP_CVAR.set(None)
         return pending if isinstance(pending, dict) else None

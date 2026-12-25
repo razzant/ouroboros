@@ -187,12 +187,9 @@ class TestPreservedThinking:
         ("reasoning_content", THOUGHT), ("messages[1].reasoning_content", THOUGHT),
         ("messages.1.reasoning_content", THOUGHT), ("reasoning_content", ""),
     ])
-    @pytest.mark.parametrize("asynchronous", [False, True])
-    def test_a_refusal_naming_the_echo_is_answered_once_without_it(self, zai_wire, tmp_path, field, echo, asynchronous):
+    def test_a_refusal_naming_the_echo_is_answered_once_without_it(self, zai_wire, tmp_path, field, echo):
         """Z.ai's documented 1214 names the field. One retry omits it, the transcript adopts what was read, the
         route learns nothing, and the next turn carries only the new reasoning."""
-        import asyncio
-
         from ouroboros.request_wire_contract import REQUEST_WIRE_STATE_FILE
         from ouroboros.send_clock import main_send_scope
 
@@ -203,13 +200,7 @@ class TestPreservedThinking:
         fresh = json.loads(json.dumps(history))
         options = dict(model="zai::glm-5.3", tools=[TOOL], max_tokens=128)
 
-        async def send_async(messages):
-            with main_send_scope(None, messages):
-                return await client.chat_async(messages=messages, **options)
-
         def send(messages):
-            if asynchronous:
-                return asyncio.run(send_async(messages))
             with main_send_scope(None, messages):
                 return client.chat(messages=messages, **options)
 
@@ -294,12 +285,9 @@ class TestPreservedThinking:
         else:
             assert json.dumps(history) == saved
 
-    @pytest.mark.parametrize("asynchronous", [False, True])
     @pytest.mark.parametrize("reply_kind", ["sse_network_error", "sse_legacy_function_call", "json_empty",
                                             "json_blank", "json_error_with_text", "json_malformed_tool"])
-    def test_unsuccessful_echo_retry_does_not_change_history(self, zai_wire, asynchronous, reply_kind):
-        import asyncio
-
+    def test_unsuccessful_echo_retry_does_not_change_history(self, zai_wire, reply_kind):
         import httpx
         from ouroboros.send_clock import main_send_scope
 
@@ -331,15 +319,8 @@ class TestPreservedThinking:
             answers.append(httpx.Response(200, json=completion(model="glm-5.3", choices=choices)))
         options = dict(messages=history, model=route, tools=[TOOL], max_tokens=128, stream=streamed)
 
-        async def send_async():
-            with main_send_scope(None, history):
-                await client.chat_async(**options)
-
-        if asynchronous:
-            asyncio.run(send_async())
-        else:
-            with main_send_scope(None, history):
-                client.chat(**options)
+        with main_send_scope(None, history):
+            client.chat(**options)
 
         assert len(sent) == 3
         assert sent[1][1]["messages"][1]["reasoning_content"] == THOUGHT
@@ -602,8 +583,7 @@ class TestEffortCarriage:
 
 @pytest.mark.parametrize(('finish', 'mode'), [
     ('network_error', 'stream'), ('sensitive', 'json'), ('model_context_window_exceeded', 'stream'),
-    ('model_context_window_exceeded', 'async'), ('network_error', 'late'), ('network_error', 'json'),
-    ('network_error', 'json_async'), ('tool_calls', 'stream'),
+    ('network_error', 'late'), ('network_error', 'json'), ('tool_calls', 'stream'),
     ('tool_calls', 'json'), ('network_error', 'compatible'), ('network_error', 'json_tokens'),
     ('network_error', 'stream_tokens'), ('network_error', 'stream_unmetered'), ('sensitive', 'json_unmetered'),
 ])
@@ -655,8 +635,7 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
             *([{'choices': [], 'usage': usage}] if usage else [])))
 
     def dispatch():
-        reply = run_driver(send, payload(model='glm-5.4', tools=[schema], stream=streamed), route,
-                           asynchronous=mode.endswith('async'))
+        reply = run_driver(send, payload(model='glm-5.4', tools=[schema], stream=streamed), route)
         for call in reply.model_dump()['choices'][0]['message']['tool_calls']:
             fn = call['function']
             result = registry.execute_result(fn['name'], load_tool_call_arguments(fn['arguments']))
@@ -698,9 +677,8 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
             assert retained['choices'][0]['message']['tool_calls'] == calls
 
 
-@pytest.mark.parametrize(('nested_bill', 'asynchronous'), [(False, False), (True, False), (True, True)],
-                         ids=['route-health', 'nested-bill', 'nested-bill-async'])
-def test_interrupted_json_keeps_its_bill_and_leaves_connection_health_alone(isolated, nested_bill, asynchronous):
+@pytest.mark.parametrize("nested_bill", [False, True], ids=['route-health', 'nested-bill'])
+def test_interrupted_json_keeps_its_bill_and_leaves_connection_health_alone(isolated, nested_bill):
     from types import SimpleNamespace
 
     import httpx
@@ -726,7 +704,7 @@ def test_interrupted_json_keeps_its_bill_and_leaves_connection_health_alone(isol
     else:
         body['usage']['cost'] = 0.25  # No error sidecar to hide the arguments from a refusal reader.
     with pytest.raises(RuntimeError, match='Interrupted tool batch') as caught:
-        run_driver(lambda **_: SimpleNamespace(model_dump=lambda: body), request, route, asynchronous=asynchronous)
+        run_driver(lambda **_: SimpleNamespace(model_dump=lambda: body), request, route)
 
     row, = rows(isolated)
     capture = caught.value.physical_attempt_capture
@@ -750,7 +728,7 @@ def test_interrupted_json_keeps_its_bill_and_leaves_connection_health_alone(isol
         raise AuthenticationError(error['message'], response=response, body=error)
 
     with pytest.raises(AuthenticationError) as control:
-        run_driver(refuse, request, route, asynchronous=asynchronous)
+        run_driver(refuse, request, route)
 
     kept_row, refusal_row = rows(isolated)
     control_capture = control.value.physical_attempt_capture
@@ -986,9 +964,8 @@ def test_zai_standalone_stream_error_checks_the_freshness_of_zero(isolated, monk
     assert not estimates
 
 
-@pytest.mark.parametrize(('shape', 'asynchronous'), [
-    ('delta', False), ('snapshot', False), ('snapshot', True), ('repeated-snapshot', False), ('quiet', False)])
-def test_zai_timeout_observes_output_before_rejecting_the_frame(isolated, shape, asynchronous):
+@pytest.mark.parametrize("shape", ['delta', 'snapshot', 'repeated-snapshot', 'quiet'])
+def test_zai_timeout_observes_output_before_rejecting_the_frame(isolated, shape):
     from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.transport_custody import attempt_custody_event_fields, attempt_end_known
 
@@ -1003,8 +980,7 @@ def test_zai_timeout_observes_output_before_rejecting_the_frame(isolated, shape,
         if shape == 'repeated-snapshot':
             first['choices'][0]['message'] = failed['choices'][0]['message'].copy()
     with pytest.raises(ProviderStreamError) as caught:
-        run_driver(lambda **_: WireResponse(sse(first, failed)), payload(stream=True), _zai_target(),
-                   asynchronous=asynchronous)
+        run_driver(lambda **_: WireResponse(sse(first, failed)), payload(stream=True), _zai_target())
 
     failure = caught.value
     facts = attempt_custody_event_fields(failure)
@@ -1113,12 +1089,9 @@ def test_zai_same_frame_conflict_survives_counter_growth(isolated, outer, inner,
         assert row['cost_invalid'] and row['reservation_upper_bound_usd'] == 1.0
 
 
-@pytest.mark.parametrize(('case', 'asynchronous'), [
-    ('mixed', False), ('trailing', False), ('trailing', True), ('standalone', False), ('compatible', False),
-    ('overflow', False), ('ordinary-overflow', False)])
+@pytest.mark.parametrize("case", ['mixed', 'trailing', 'standalone', 'compatible', 'overflow', 'ordinary-overflow'])
 @pytest.mark.parametrize('configured_api_child', [False, True], ids=['primary', 'api-child'])
-def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monkeypatch, case, asynchronous,
-                                                                 configured_api_child):
+def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monkeypatch, case, configured_api_child):
     from ouroboros import loop_llm_call
     from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.loop_transport import _provider_terminal_text, owner_provider_answer
@@ -1150,8 +1123,7 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
     elif case in {'mixed', 'compatible'}:
         final['choices'] = chunk(finish='sensitive')['choices']
     with pytest.raises(ProviderStreamError) as caught:
-        run_driver(lambda **_: WireResponse(sse(*prefix, final)), payload(stream=True), route,
-                   asynchronous=asynchronous)
+        run_driver(lambda **_: WireResponse(sse(*prefix, final)), payload(stream=True), route)
 
     failure = caught.value
     ordinary = loop_llm_call.classify_llm_exception(ProviderStreamError(failure.body))
@@ -1325,11 +1297,10 @@ def test_zai_early_quota_refusal_still_opens_wait_and_connection_notice(isolated
     _assert_zai_quota_access_outcome(isolated, monkeypatch, caught.value, after_output=False)
 
 
-@pytest.mark.parametrize(('ending', 'asynchronous'), [
-    ('prior', False), ('same-frame', False), ('same-frame', True), ('eof', False), ('timeout', False),
-    ('timeout-504', False), ('timeout-typed', False), ('standalone', False)])
-def test_zai_mixed_error_usage_is_drained_only_for_a_completed_interruption(isolated, monkeypatch, ending,
-                                                                            asynchronous):
+@pytest.mark.parametrize("ending", [
+    'prior', 'same-frame', 'eof', 'timeout',
+    'timeout-504', 'timeout-typed', 'standalone'])
+def test_zai_mixed_error_usage_is_drained_only_for_a_completed_interruption(isolated, monkeypatch, ending):
     from ouroboros.llm_stream import IncompleteProviderStream, ProviderStreamError, RejectedProviderStream
     from ouroboros.transport_custody import attempt_end_known
 
@@ -1349,8 +1320,7 @@ def test_zai_mixed_error_usage_is_drained_only_for_a_completed_interruption(isol
     expected = (IncompleteProviderStream if ending == 'eof' else
                 ProviderStreamError if timeout or ending == 'standalone' else RejectedProviderStream)
     with pytest.raises(expected) as result:
-        run_driver(lambda **_: WireResponse(sse(*frames, done=ending != 'eof')), payload(stream=True), _zai_target(),
-                   asynchronous=asynchronous)
+        run_driver(lambda **_: WireResponse(sse(*frames, done=ending != 'eof')), payload(stream=True), _zai_target())
     error = result.value
     assert type(error) is expected
     if expected is ProviderStreamError:

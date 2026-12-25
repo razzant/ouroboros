@@ -6,7 +6,7 @@ split); loop.py re-exports every name."""
 from __future__ import annotations
 
 from ouroboros.context_fit import _physical_context_for_fit, extract_plain_text_from_content
-from ouroboros.context_measurement import main_context_profile as _main_context_profile
+from ouroboros.context_measurement import main_context_profile as _main_context_profile, measure_main_context_view as _measure_main_context_view
 from ouroboros.context_assembly_trace import bind_contribution_input, carry_contributions, settle_copied_contributions
 
 import logging
@@ -19,18 +19,18 @@ import queue
 import sys
 import time
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import task_pacing, routing_wait, density_identity
 from ouroboros import loop_output_exhaustion as output_recovery
 from ouroboros.capability_breakage import carried_once_dispatched, hold_round_change
-from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _refusal_target, _refusal_window, lapse_round_refusal,
-                                      _restore_context_fit_usage, _snapshot_context_fit_usage, cited_limit_refusal,
-                                      main_input_anchor, measured_units, record_input_anchor, reservation_refusal,
-                                      reserve_retry_smaller, retry_smaller, sent_reply_tokens)
+from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _failed_capture_is_comparable, _refusal_target, _refusal_window,
+                                      _refused_candidate, _restore_context_fit_usage, _snapshot_context_fit_usage,
+                                      _strict_context_shrink_predicate, cited_limit_refusal, lapse_round_refusal, main_input_anchor,
+                                      measured_units, record_input_anchor, reservation_refusal, sent_reply_tokens)
 from ouroboros.context_budget import (  # one rung order; dispatch stays in this driver
-    BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKENS, REFUSAL_PASSES, REQUIRED_BOOK_UNFIT_KEY, WHOLE_CATEGORY)
+    BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKENS, READ_PASSES, REFUSAL_PASSES, REQUIRED_BOOK_UNFIT_KEY, WHOLE_CATEGORY)
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
 from ouroboros.llm import LLMClient
@@ -49,7 +49,9 @@ from ouroboros.tools.registry import ToolRegistry
 from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_prefix, remember_attempt_prefix, rewrite_epoch,
                                          rewrite_view, with_attempt_prefix)
 from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
-from ouroboros.window_learning import fit_route_tool_ceiling as _fit_route_tool_ceiling, route_schema_trials, within_preparation_limit
+from ouroboros.window_learning import (ASKED, NANO_STEP_KEY, emit_physical_mode as _emit_physical_mode, fit_route_tool_ceiling as _fit_route_tool_ceiling,
+                                       HEARD, holds_low_start, in_nano, in_walk, leave_nano, nano_follows, note_nano, only_long, past_estimate, route_schema_trials,
+                                       sent_as, step_route, stopped_by_size, within_preparation_limit)
 
 
 log = logging.getLogger("ouroboros.loop")
@@ -183,7 +185,7 @@ def _run_cross_model_fallback_chain(
                 is_primary=is_primary, usage=accumulated_usage, round_idx=round_idx)
         plan, mode = _loop()._rebind_context_fit_plan(basis, tools, rows, model=model, use_local=use_local,
             start_mode=mode, tool_schemas=schemas, model_role=role, model_route={}, credential_profile_id=checked,
-            publish=is_primary is None)
+            publish=is_primary is None, long_to_nano=True)  # no round of its own to make room in: the form that holds this length
         if is_primary is None:  # an already acting route retries in its own canonical lists
             messages[:] = rows
             settle_copied_contributions(slot, messages)
@@ -410,7 +412,8 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
     role = str(getattr(context_fit_plan, "model_role", "") or "")
     rows = _route_candidates(ctx, model, use_local, role, waiter) if msg is None else []
     deferred = getattr(ctx, "_deferred_resource_refusal", None)
-    walk = (msg is None and not fenced
+    limit_ctx.step_ahead = msg is None and not fenced and stopped_by_size(limit_ctx, context_fit_plan, active_context_mode)
+    walk = (msg is None and not fenced and not limit_ctx.step_ahead  # the acting model's own last step comes before any other model
             and (rows or (deferred is not None and deferred_owner_wait_allowed(waiter, deferred.fact)))
             and _loop()._fallback_chain_allowed(ctx, kind, episode, usage, primary_acting=not rows or not rows[0][3]))
     prior = episode if walk else None
@@ -442,6 +445,8 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
                 usage["_pending_transport_outcome"] = outstanding
     elif msg is None and (unasked := unasked_refusal_row(usage, model, use_local)):  # no configured route is asked
         emit_progress(unasked)
+    if limit_ctx.step_ahead:  # it goes out at once: nothing to wait for, and no end of the round yet
+        return msg, model, use_local, context_fit_plan, active_context_mode, None
     if episode is None and prior is not None and not getattr(prior, "ended_detail", ""):
         episode = prior  # a different route can keep a temporarily displaced loss wait and its original bound
     withheld = msg is None and usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD
@@ -468,6 +473,34 @@ from ouroboros.loop_routes import (_FirstContactHint, adopt_ordinary_first_conta
 _walk_fenced = walk_fenced  # the loop's historical name for ``loop_routes.walk_fenced``
 
 
+def _route_now(plan: Any, tools: ToolRegistry, *, model: str, use_local: bool, model_role: str, model_route: Optional[Dict[str, Any]] = None,
+               credential_profile_id: Optional[str] = None, preferred: bool = False, load: Optional[Dict[str, Any]] = None) -> Tuple[Dict, Any]:
+    """The route a view is to go out on and what is known of its window now (a failed read is asked again after ten minutes)."""
+    from ouroboros.capability_evidence import carried_model_route
+    from ouroboros.context import _context_fit_route
+    from ouroboros.context_fit import _failed_route_evidence
+    from ouroboros.context_timing import timed
+    from ouroboros.context_window import native_load_window_binding
+
+    metadata = found if isinstance(found := getattr(tools._ctx, "task_metadata", None), dict) else {}
+    task = {
+        "model": model,
+        "use_local_model": use_local,
+        "task_metadata": metadata,
+        "delegation_role": metadata.get("delegation_role"),
+        "model_role": model_role,
+        "model_route": model_route if model_route is not None else carried_model_route(plan, model),
+        "credential_profile_id": credential_profile_id, **({"model_route_preferred": True} if preferred else {}),
+    }
+    task["load_window_binding"] = native_load_window_binding(plan) if load is None else load
+    try:
+        # The send itself still owns Ollama's version guard.
+        return timed("rebind.route", _context_fit_route, task, allow_fetch=True)
+    except Exception:
+        log.debug("Route-switch capability probe failed; preserving unknown Max", exc_info=True)
+        return _failed_route_evidence(task)
+
+
 def _rebind_context_fit_plan(
     plan: Any,
     tools: ToolRegistry,
@@ -480,13 +513,16 @@ def _rebind_context_fit_plan(
     model_role: str = "",
     model_route: Optional[Dict[str, Any]] = None,
     credential_profile_id: Optional[str] = None,
-    start_mode: Optional[str] = None,  # the task's mode: a new route may lower it; a return to the primary resumes its held view
+    # The task's mode: a route may lower it, a return to the primary resumes its held view, and a Nano my human did not
+    # choose ends on the first route that holds this work's Low start (``holds_low_start``), the acting one included.
+    start_mode: Optional[str] = None,
     route_is_preference: bool = False,  # ``model_route`` is the account a send will prefer (a restore), not one observed serving
     reasoning_effort: Optional[str] = None,  # the effort of the send this prepares; None: the acting one (``active_effort``)
     restoring_held: bool = False,
     publish: bool = True,
     schema_trials: Optional[Callable] = None,  # cold restore owns reconciliation and publication
     load_window_binding: Optional[Dict[str, Any]] = None,
+    long_to_nano: bool = False,  # a wrap-up or a call inside the walk: this work's length alone may take it to Nano there, its tools with it
 ) -> Tuple[Any, str]:
     if plan is None or not all(
         hasattr(plan, name) for name in ("max_projection", "low_projection", "core_sha256")
@@ -494,36 +530,17 @@ def _rebind_context_fit_plan(
         raise RuntimeError(
             "CONTEXT_FIT_REBUILD_FAILED: immutable context core is unavailable for route switch"
         )
-    from ouroboros.context import _context_fit_route
-    from ouroboros.context_timing import timed
     from ouroboros.primary_route_observation import form_replay, held_primary_view
-    from ouroboros.capability_evidence import carried_model_route, evidence_model_route
-    from ouroboros.context_fit import (_failed_route_evidence, _route_calibration_ratio, own_count,
-                                       estimate_context_prompt_tokens, main_output_reserve_tokens, resolved_api_surface)
-    from ouroboros.context_window import native_load_window_binding, resolve_window, route_window_kwargs
+    from ouroboros.capability_evidence import evidence_model_route
+    from ouroboros.context_fit import (_route_calibration_ratio, estimate_context_prompt_tokens, main_output_reserve_tokens, own_count, resolved_api_surface)
+    from ouroboros.context_window import resolve_window, route_window_kwargs
 
     role = model_role or getattr(plan, "model_role", "main")
     shown_mode = start_mode or getattr(plan, "initial_mode", None)
     previous = plan  # the plan acting until now: its model and provider, and the only count a rebind carries on
     plan, start_mode = held_primary_view(tools._ctx, plan, start_mode, model=model, use_local=use_local, role=role)
-    metadata = getattr(tools._ctx, "task_metadata", {})
-    metadata = metadata if isinstance(metadata, dict) else {}
-    task = {
-        "model": model,
-        "use_local_model": use_local,
-        "task_metadata": metadata,
-        "delegation_role": metadata.get("delegation_role"),
-        "model_role": role,
-        "model_route": model_route if model_route is not None else carried_model_route(plan, model),
-        "credential_profile_id": credential_profile_id, **({"model_route_preferred": True} if route_is_preference else {}),
-    }
-    task["load_window_binding"] = native_load_window_binding(plan) if load_window_binding is None else load_window_binding
-    try:
-        # The send itself still owns Ollama's version guard.
-        route, evidence = timed("rebind.route", _context_fit_route, task, allow_fetch=True)
-    except Exception:
-        log.debug("Route-switch capability probe failed; preserving unknown Max", exc_info=True)
-        route, evidence = _failed_route_evidence(task)
+    route, evidence = _route_now(plan, tools, model=model, use_local=use_local, model_role=role, model_route=model_route,
+                                 credential_profile_id=credential_profile_id, preferred=route_is_preference, load=load_window_binding)
     plan, start_mode = first_contact_route(plan, start_mode, route, tools._ctx, messages)  # an unsent start hint
     # Account/server changes have their own anchors and durable window observations.
     scope, tokenizer = route.get("window_observation_fp", evidence.route_fp), density_identity.route_scope(route, evidence)
@@ -538,21 +555,25 @@ def _rebind_context_fit_plan(
              "reasoning_effort": str((getattr(tools._ctx, "active_effort", "") if reasoning_effort is None
                                       else reasoning_effort) or ""), "base_url": str(route.get("base_url") or ""),
              "api_surface": resolved_api_surface(route)}
-    mode = start_mode or preferred
-    trials = schema_trials or (None if route_is_preference else route_schema_trials(
-        tools, messages, tool_schemas, shown_mode or mode, model, use_local, reselect=(not route_is_preference and (
-            (model, shape["provider"]) != (previous.model, previous.provider) or bool(shown_mode and shown_mode != mode)))))
-    schemas, note = trials(mode).price() if trials else (tool_schemas, [])
-    fit_rows = [*messages, *note] if note else messages
     sample = previous.cold_sample if tokenizer == getattr(previous, "density_scope", "") else None
-    ratio, carried = 1.0, None
-    if route_window_kwargs(evidence)["window_basis"] != "estimator":  # estimated windows already use fit units
-        raw = estimate_context_prompt_tokens(plan.reproject_transcript(fit_rows, mode), schemas, **shape)
-        ratio, carried = anchor.view_terms(raw) if anchor is not None else (_route_calibration_ratio(
-            None, str(getattr(evidence, "route_fp", "") or ""), str(route.get("model") or model),  # canonical root
-            min(raw, window.usable or math.inf), view_kind=plan.view_kind, sample=sample,
-            effort=shape["reasoning_effort"], tokenizer=tokenizer), None)
-    rebound = replace(
+
+    def terms(mode):  # the tool list a view in ``mode`` carries on this route, and what its request weighs there
+        trials = schema_trials or (None if route_is_preference and not long_to_nano else route_schema_trials(
+            tools, messages, tool_schemas, shown_mode or mode, model, use_local, reselect=(
+                (model, shape["provider"]) != (previous.model, previous.provider) or bool(shown_mode and shown_mode != mode))))
+        schemas, note = trials(mode).price() if trials else (tool_schemas, [])
+        fit_rows = [*messages, *note] if note else messages
+        ratio, carried = 1.0, None
+        if route_window_kwargs(evidence)["window_basis"] != "estimator":  # estimated windows already use fit units
+            raw = estimate_context_prompt_tokens(plan.reproject_transcript(fit_rows, mode), schemas, **shape)
+            ratio, carried = anchor.view_terms(raw) if anchor is not None else (_route_calibration_ratio(
+                None, str(getattr(evidence, "route_fp", "") or ""), str(route.get("model") or model),  # canonical root
+                min(raw, window.usable or math.inf), view_kind=plan.view_kind, sample=sample,
+                effort=shape["reasoning_effort"], tokenizer=tokenizer), None)
+        return trials, dict(ratio=ratio, output_reserve=output_reserve, tool_schemas=tool_schemas, reasoning_effort=shape["reasoning_effort"],
+                            tool_frames=(lambda selected: trials(selected).price()) if trials else None), carried
+
+    on_route = replace(
         plan, cold_sample=own_count(sample, getattr(evidence, "route_fp", ""), shape["reasoning_effort"]),
         preferred_mode=preferred,
         model=str(route.get("model") or model),
@@ -563,20 +584,42 @@ def _rebind_context_fit_plan(
         density_scope=tokenizer,
         status=str(getattr(evidence, "status", "") or ""),
         stale=bool(getattr(evidence, "stale", False)),
-        model_role=task["model_role"],
+        model_role=role,
         requested_load_window=window.load,
         model_route=evidence_model_route(evidence, str(route.get("model") or model)) if route.get("provider") == "claudexor" else {},
         evidence_source=str(getattr(evidence, "source", "") or ""),
         **route_window_kwargs(evidence), window_record=window, window_tokens=window.total_equivalent,  # with its own frame
         window_witness_bound=bound, route_base_url=str(route.get("base_url") or ""), account_pin=str(route.get("account_pin") or ""),
-    ).reproject_for_route(  # the shown view kept while this route admits it (``WindowRecord.admitted``), else narrowed
-        window_tokens=window.total_equivalent, known_window=window.usable is not None, ratio=ratio, admitted=True,
-        measured_input_tokens=carried, input_anchor=anchor if carried is not None else None,
-        output_reserve=output_reserve, tool_schemas=tool_schemas, start_mode=start_mode, current_messages=messages,
-        room_if_narrowed=True, telling_floor=True, reasoning_effort=shape["reasoning_effort"], restoring_held=restoring_held,
-        choose_level=form_replay(tools._ctx, plan) if route_is_preference else None,  # a restore's walk keeps my forms
-        tool_frames=(lambda selected: trials(selected).price()) if trials else None, unsent_start=start_unread(tools._ctx))
+        low_start=None, low_room=None)  # this route's own answer
+    step = (getattr(tools._ctx, "_accumulated_usage", None) or {}).get(NANO_STEP_KEY)  # a round's last step: its route goes to Nano by decision,
+    to_nano, length = step_route(on_route) == step, long_to_nano or bool(step)  # any other bound to a Nano view there is asked beside this length
+    walked, begin, held = long_to_nano and not route_is_preference, start_mode, None
+    if start_mode == "nano" != preferred and not (long_to_nano or to_nano):  # where only its length is in the way: beside this transcript
+        length, (trials, fitted, carried) = length or only_long(plan, on_route), terms("low")
+        held = window.usable is not None and holds_low_start(  # a window nobody could read decides nothing: the work keeps its form
+            on_route, window, window.total_equivalent, rows=messages if length else None, **fitted)
+        begin, on_route = "low" if held else start_mode, replace(on_route, low_start=held)
+    if not held:
+        trials, fitted, carried = terms(start_mode or preferred)
+
+    def fit(start=begin, **memory):  # the shown view kept while this route admits it (``WindowRecord.admitted``), else narrowed
+        return on_route.reproject_for_route(
+            window_tokens=window.total_equivalent, known_window=window.usable is not None, admitted=True, start_mode=start,
+            measured_input_tokens=carried, input_anchor=anchor if carried is not None else None, current_messages=messages,
+            room_if_narrowed=True, restoring_held=restoring_held, long_to_nano=long_to_nano, to_nano=to_nano, anew=bool(held),
+            choose_level=form_replay(tools._ctx, plan) if route_is_preference or held else None,  # a restore, a return keep my forms
+            unsent_start=start_unread(tools._ctx), **fitted, **memory)
+
+    rebound = fit(telling_floor=True)
     mode = rebound.initial_mode
+    if rebound.low_start and mode == "low":
+        schemas, note = trials(mode).price() if trials else (tool_schemas, [])
+        if _measure_main_context_view(rebound, [*rebound.reproject_transcript(messages, mode), *note], schemas, mode, shape["reasoning_effort"],
+                                      "", getattr(tools._ctx, "_accumulated_usage", None)).get("predicted_capacity_miss"):
+            rebound = replace(fit(mode, tellings_only=True, books_rung=begin == "max" and map_at_parts(rebound.projection(mode))),
+                              low_start=True)  # too long for this route: its rows pay before my memory goes below a telling
+    if mode == "nano" != preferred and (to_nano or window.usable is not None) and not walked:  # its next request is the acting route's: that one asks
+        rebound = in_nano(rebound, window, fitted["ratio"], messages if length else None)
     shown = messages[0] if messages else None
     messages[:] = rebound.reproject_transcript(messages, mode)
     if trials and schema_trials is None:
@@ -636,30 +679,6 @@ def _adopt_view_facts(tool_ctx: Any, plan: Any, mode: str) -> None:
         trace[VIEW_TRACE_KEY] = dict(tool_ctx.memory_view_facts)
 
 
-def _emit_physical_mode(event_queue: Any, task_id: str, drive_logs: Any, plan: Any, mode: str) -> None:
-    """The known window lowered this plan's starting mode (no shorter view fit): one owner-visible checkpoint, with
-    the recorded reason the Context capsule reads (``cause``: ``context_measurement.mode_cause``, never recomputed).
-
-    The sent projection's own fact says so (``mode_switch``); a lower mode a task kept from before
-    (task-local Low after an overflow, an earlier route's choice) is not this window's doing.
-    """
-    from ouroboros.context_measurement import mode_cause
-
-    projection = plan.projection(mode) if hasattr(plan, "projection") else None
-    switch = ((getattr(projection, "memory_facts", None) or {}).get("floor") or {}).get("mode_switch")
-    if not switch or mode != str(getattr(plan, "initial_mode", "") or ""):
-        return
-    _loop()._emit_checkpoint_event(event_queue, task_id, drive_logs, {
-        "checkpoint_kind": "context_fit_physical_mode",
-        "route_fp": str(getattr(plan, "route_fp", "") or ""),
-        "preferred_mode": str(switch.get("from") or ""),
-        **shown_fields(mode),
-        "cause": mode_cause(plan, mode),
-        "window_tokens": int(getattr(plan, "window_tokens", 0) or 0),
-        "owner_visible": True,
-    })
-
-
 @dataclass
 class _RoundModelCallContext:
     llm: LLMClient
@@ -701,6 +720,7 @@ class _RoundModelCallContext:
     refusal_policy: Optional[Dict[str, int]] = None  # current pass's memory bound and source-view permissions
     unsent_max: Any = None  # my human's Max I asked back, prepared for this call and not yet sent (``loop_routes.UnsentMax``)
     refusal_view: Optional[tuple] = None  # baseline after any unsent local start steps, not the first offer
+    past_estimate: Optional[str] = None  # the route whose provider was asked past this host's own size estimate: its word sizes the rest of the round
 
 
 def _context_fit_round_id(ctx: _RoundModelCallContext) -> str:
@@ -763,33 +783,6 @@ def _measure_round_main_fit(
     return disposition
 
 
-def _measure_main_context_view(plan, messages, schemas, mode, effort, round_id, usage=None) -> dict:
-    """Measure an authored candidate without changing Main's dispatch policy.
-
-    Predictions inform the next ordinary reclaim/send; neither capacity nor
-    economy estimates veto a useful authored view. No route probe or model runs.
-    ``usage`` (the task's) supplies this conversation's own anchor; a candidate
-    view is a rewrite, so its estimate is labelled as one.
-    """
-    from ouroboros.context_fit import estimate_context_prompt_tokens, measure_main_fit
-    from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
-
-    if plan is None:
-        return {"accepted": True, "strict_bound_proven": False,
-                "estimated_input_tokens": estimate_context_prompt_tokens(messages, schemas, reasoning_effort=effort),
-                "response_reserve_tokens": MAIN_LOOP_MAX_TOKENS, "capacity_total_tokens": None,
-                "measurement_basis": "cold_estimate", "reason": "main_route_capacity_unknown"}
-    anchor, accepted = main_input_anchor(usage, plan)
-    disposition = measure_main_fit(
-        plan, messages, schemas, profile=_main_context_profile(plan, mode),
-        rendered_mode=mode, round_id=round_id, reasoning_effort=effort,
-        anchor=anchor, accepted_input_tokens=accepted,
-    )
-    return {"accepted": True, "strict_bound_proven": False,
-            "predicted_capacity_miss": disposition.predicted_capacity_miss,
-            **asdict(disposition.measurement)}
-
-
 @contextlib.contextmanager
 def _presend_context_fit(ctx: _RoundModelCallContext | None = None, admitted: Optional[Dict[str, int]] = None):
     """Use the final physical candidate for the existing strict-shrink recovery, without a paid send;
@@ -802,7 +795,11 @@ def _presend_context_fit(ctx: _RoundModelCallContext | None = None, admitted: Op
 
     def admit(request):
         nonlocal refused, admitted_any
-        if (refused := main_context_fit_refusal(request)) is None:
+        refused = main_context_fit_refusal(request)
+        if (refused is not None and refused.get("cause") == "known_window_prediction"
+                and getattr(ctx, "past_estimate", None) == getattr(getattr(request, "physical_context", None), "route_fp", "")):
+            refused = None  # the send past this host's own estimate (``window_learning.past_estimate``) and the retries its refusal sized
+        if refused is None:
             admitted_any = True
             if ctx is not None:
                 (on_admit := getattr(ctx, "_on_presend_admit", None)) and on_admit()
@@ -860,9 +857,7 @@ def _dispatch_round_model(
 
     waiter = current_model_wait()
     plan = getattr(ctx, "context_fit_plan", None) or getattr(ctx.tools._ctx, "context_fit_plan", None)
-    role, account = task_model_binding({"model_role": getattr(ctx, "model_role", ""),
-        "task_metadata": getattr(ctx.tools._ctx, "task_metadata", {})},
-        context_fit_plan=plan, overrides=waiter.overrides if waiter else None, send_route=(ctx.active_model, ctx.active_use_local))
+    role, account = sent_as(ctx, ctx.tools, plan).values()
     if account is not None: ctx.checked_account = account  # a wait re-resolves it against the actual replacement
     restricted = bool(getattr(ctx.tools._ctx, "_late_report_ref", ""))
     letter = unheld_letter(ctx, role, take_letter_send(ctx, role=role, account=account)) if restricted or carry_letter else None
@@ -886,7 +881,8 @@ def _dispatch_round_model(
         if waiter is not None:
             access_wait = not (restricted or letter or ctx.output_recovery_fallback or round_provider_outcome_unknown(ctx.accumulated_usage))
             held_override = waiter.overrides.get(role)
-            defer_allowed = waiter.waits_allowed and (_fallback_route_follows(ctx) if round_entry else defer_wait)
+            defer_allowed = waiter.waits_allowed and (candidate_predicate is None and getattr(ctx, "past_estimate", None) and nano_follows(
+                ctx, plan, ctx.active_context_mode) or (_fallback_route_follows(ctx) if round_entry else defer_wait))  # the asked request alone: a smaller one follows
             deferral = binding.enter_context(waiter.defer_resource_wait(role, defer_allowed=defer_allowed))
             binding.enter_context(waiter.register_reprepare(
                 role, lambda kwargs: _reprepare_waiting_main(ctx, kwargs, max_tokens, hint=hint, held_override=held_override,
@@ -982,6 +978,7 @@ def _dispatch_round_model(
     from ouroboros.primary_route_observation import own_call_record, record_round_route_result
     call = own_call_record(ctx.accumulated_usage, True, previous_call, None) if result[0] is not None else {}
     if result[0] is not None:
+        note_nano(ctx)
         author = call.get("model") or ctx.active_model
         observe_authoring_response(ctx.tools._ctx, author)
         ctx.tools._ctx._completion_observation["model"] = author
@@ -1062,7 +1059,7 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
     ctx.context_fit_plan, ctx.active_context_mode = _loop()._rebind_context_fit_plan(
         ctx.context_fit_plan, ctx.tools, ctx.messages, model=model, use_local=use_local,
         start_mode=ctx.active_context_mode, tool_schemas=ctx.tool_schemas,
-        model_role=role, model_route=observed or {},
+        model_role=role, model_route=observed or {}, long_to_nano=in_walk(ctx),
         credential_profile_id=kwargs.get("model_account_override"), publish=getattr(ctx, "fallback_source", None) is None)
     ctx.active_model, ctx.active_use_local, ctx.model_role = model, use_local, role
     ctx.tools._ctx.active_model, ctx.tools._ctx.active_use_local = model, use_local
@@ -1173,7 +1170,7 @@ def _reproject_actual_overflow_low(ctx: _RoundModelCallContext, *, books_must_sa
         tool_frames=(lambda selected: trials(selected).price()) if trials else None,
         measured_input_tokens=fit.measurement.reprojection_input_tokens, admitted=True, books_must_save=books_must_save,
         books_rung=True, input_anchor=getattr(fit.measurement, "reprojection_anchor", None),
-        unsent_start=start_unread(ctx.tools._ctx, ctx.accumulated_usage),
+        unsent_start=start_unread(ctx.tools._ctx, ctx.accumulated_usage), long_to_nano=in_walk(ctx),
         reasoning_effort=str(getattr(ctx, "active_effort", "") or ""))  # the shape the round measured
     before, after = plan.projection(active), rebound.projection(mode := rebound.initial_mode)
     stepped = map_at_parts(after)
@@ -1196,56 +1193,6 @@ def _reproject_actual_overflow_low(ctx: _RoundModelCallContext, *, books_must_sa
         **shown_fields(mode),
         "owner_visible": True,
     })
-
-
-def _refused_candidate(facts: Dict[str, Any]) -> Any:
-    """A pre-dispatch size refusal/prediction as this round's own comparison candidate."""
-    physical = facts.get("physical_context")
-    return SimpleNamespace(**{**facts, "physical_context": PhysicalAttemptContext(**physical) if physical else None,
-                              "refused_before_dispatch": True})
-
-
-def _failed_capture_is_comparable(capture: Any) -> bool:
-    return bool(
-        capture is not None
-        and (getattr(capture, "state", None) in {"dispatched", "settled", "unresolved"}
-             or getattr(capture, "refused_before_dispatch", False))
-        and capture.candidate_measurement_kind == "canonical_json_v1"
-        and capture.candidate_raw_sha256
-        and capture.candidate_context_size_bytes is not None
-        and capture.physical_context is not None
-    )
-
-
-def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, moved: bool = False,
-                                     exact: bool = False) -> Callable[[Any], bool]:
-    """Admit only a strictly smaller candidate of the same provider/model, or a refused raised reply resent at the reserve.
-    ``moved``: a start whose work went to its exact source; no failed reply ceiling, and its exact tokens where counted.
-    ``exact``: its exact tokens where counted, the failed reply ceiling kept (a refreshed whole input, Astra r28).
-
-    Size recovery also binds the round. Output recovery may carry its exact
-    comparison with an unsent prepared view in the saved task across rounds.
-
-    The account vetoes no retry: a same-model Auto rotation seen on the refusal cannot veto it
-    semantically, and a local instance only picks tokens or bytes (``retry_smaller``). Its fresh
-    capacity still binds the retry physically: the dispatcher rebinds the plan to the observed
-    route, and the retry is measured and sent under that route's own ``physical_context``.
-    """
-    def predicate(request: Any) -> bool:
-        return bool(
-            request.candidate_measurement_kind == "canonical_json_v1"
-            and request.provider == failed.provider
-            and request.model == failed.model
-            and (moved or request.max_completion_tokens <= failed.max_completion_tokens)  # the failed allowance
-            and (not same_round or None not in (request.physical_context, failed.physical_context)
-                 and request.physical_context.round_id == failed.physical_context.round_id)
-            and request.candidate_raw_sha256 != failed.candidate_raw_sha256
-            and request.candidate_context_size_bytes is not None
-            and (retry_smaller(failed, request, exact=moved or exact, one_notice=same_round)  # ``context_anchor``
-                 or same_round and reserve_retry_smaller(failed, request))  # may carry the host's report of the refusal
-        )
-
-    return predicate
 
 
 def _emit_overflow_retry_skipped(ctx: _RoundModelCallContext, reason: str, *, rung: Optional[str] = None) -> None:
@@ -1364,6 +1311,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     if ctx.defer_resource_wait is None and (facts := with_refusal_facts(ctx, facts)):  # first own round after a switch or a refusal
         ctx.tools._ctx._route_facts_pending = ""
         _loop()._append_or_merge_user_message(ctx.messages, facts)
+    leave_nano(ctx)
     _fit_route_tool_ceiling(ctx)
     routing_wait.append_routing_receipts(ctx)
     from ouroboros.project_placement import append_placement_notice
@@ -1450,10 +1398,14 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
     # A change known now is priced once in the refused line (#4207).
     if hold_round_change(ctx) and (told := _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)):
         target, fit = None if target is None else target + told.measurement.estimated_input_tokens - fit.measurement.estimated_input_tokens, told
-    provider_started = getattr(failed_capture, "predicted_free_tokens", None) is None
+    provider_started, opened = getattr(failed_capture, "predicted_free_tokens", None) is None, failed_capture
+    refused_there = provider_started  # by the provider itself, in this recovery
     pending, passes = prepared, iter((("runtime_refresh",),) + REFUSAL_PASSES + BOOK_YIELD_PASSES)
-    while steps := (pending,) if pending else next(passes, ()):
-        ready, pending = bool(pending), ""
+    while steps := (pending,) if pending else next(passes, ()) or past_estimate(ctx, failed_capture, fit, opened, done, changed):
+        if steps == HEARD:
+            provider_started, opened, passes = True, failed_capture, iter(READ_PASSES)
+            continue
+        ready, pending = bool(pending) or steps == ASKED, ""
         if steps == ("runtime_refresh",):
             from ouroboros.context_input_selection import project_start_input
             from ouroboros.context_sections import refresh_runtime_for_overflow
@@ -1476,10 +1428,12 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         density, ctx.refused_density = ctx.refused_density, None
         if (fit := _loop()._measure_round_main_fit(ctx, automatic_pass_used=True)) is None:
             return None, cost, ctx.active_context_mode
-        moved = steps == (INPUT_POINTER_STEP,)  # the work went to its source: the reply follows the view it left
+        moved, asking = steps == (INPUT_POINTER_STEP,), steps == ASKED  # the work went to its source: the reply follows the view it left
         try:
-            retry_msg, retry_cost = _loop()._dispatch_round_model(ctx, fit, attempt_cap=1, tell_changes=False, start_captions=start_captions,
-                candidate_predicate=_strict_context_shrink_predicate(failed_capture, moved=moved, exact=steps == (REFRESHED_INPUT_STEP,)),
+            retry_msg, retry_cost = _loop()._dispatch_round_model(
+                ctx, fit, attempt_cap=1 if refused_there else ctx.attempt_cap,  # the first request the provider sees is an ordinary one
+                tell_changes=False, start_captions=start_captions,
+                candidate_predicate=None if asking else _strict_context_shrink_predicate(failed_capture, moved=moved, exact=steps == (REFRESHED_INPUT_STEP,)),
                 max_tokens=None if moved else min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0) or MAIN_REPLY_RESERVE_TOKENS, MAIN_REPLY_RESERVE_TOKENS))
         except PhysicalAttemptPreconditionFailed:
             _emit_overflow_retry_skipped(ctx, "context_candidate_not_strictly_smaller", rung="+".join(steps))
@@ -1489,6 +1443,11 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         if retry_msg is None and (sized and ctx.accumulated_usage.get("_last_llm_error_kind") == "request_too_large" or cited_limit_refusal(
                 ctx.accumulated_usage, _loop().last_physical_attempt_capture(), fit.measurement, ctx.context_fit_plan)):
             ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"
+        if (retry_msg is None and (ctx.accumulated_usage.get("_last_llm_error_kind") in (("request_too_large", "quota_exhausted") if asking else ("request_too_large",))
+                                   or asking and getattr(ctx.tools._ctx, "_deferred_resource_refusal", None))  # its question waits for the smaller form's own
+                and nano_follows(ctx, ctx.context_fit_plan, ctx.active_context_mode)):
+            ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"  # of the reply alone, or of the price of the whole request:
+            break  # the miss that opened this recovery stays the round's while its last step still asks for less
         if retry_msg is not None or str(ctx.accumulated_usage.get("_last_llm_error_kind") or "") != "context_overflow":
             return (retry_msg, cost, ctx.active_context_mode) if retry_msg is not None else lapse_round_refusal(ctx, cost)
         refused = ctx.accumulated_usage.get(REFUSED_CANDIDATE_KEY)
@@ -1502,6 +1461,9 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
             return _skipped("failed_candidate_not_comparable")
         if refused or getattr(failed_capture, "state", None) == "settled":
             pending = withhold_media_for_fit(ctx.accumulated_usage, refused)
+        refused_there = refused_there or getattr(failed_capture, "predicted_free_tokens", None) is None
+        if asking:  # the provider refused what only this host's estimate had: its word opens the reads, and judges their retries
+            provider_started, opened, passes = refused_there, failed_capture, iter(READ_PASSES)
         fit = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit
         target, slack = _refusal_target(ctx, fit, failed_capture)
         fit = (_loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit) if ctx.refused_density else fit
@@ -1516,11 +1478,12 @@ def _apply_refusal_pass(ctx: _RoundModelCallContext, steps: Tuple[str, ...], fit
     Each step is sized by what the earlier ones left: host copies that freed the room leave every body in place,
     bodies that paid the measured excess leave memory the slack (the owner's gradual order); an unknown target lets
     each step take its whole category, memory its slack first beside a known window. After a further refusal memory
-    pays the rest before a just-chosen body, which goes last, only in a round a provider's refusal started
+    pays the rest before a just-chosen body, which goes last, only once the provider itself refused
     (``refused``): for the measured target left, or against an unknown one when nothing in the round changed
-    (``earlier_change``, owner 2A). No step pays for a directly required handbook (owner 1.11): an excess it alone
-    explains, or an unknown one beside it, stops the pass; an unread start yields one map for it (owner 23.11, 1).
-    A ``BOOK_YIELD_PASSES`` step changes nothing else. ``numberless``: the first pass holds memory at my tellings.
+    (``earlier_change``, owner 2A), and once only reads are left (``READ_PASSES``) when no shown one yielded. No step pays
+    for a directly required handbook (owner 1.11): an excess it alone explains, or an unknown one beside it, stops the
+    pass; an unread start yields one map for it (owner 23.11, 1). A ``BOOK_YIELD_PASSES`` step changes nothing else.
+    ``numberless``: the first pass holds memory at my tellings.
     ``by`` names its source views among this history's changes (``window_learning.within_preparation_limit`` its own).
     """
     changed, remaining, charged = False, target, 0  # below: a shown chosen read yields only to a provider
@@ -1541,7 +1504,8 @@ def _apply_refusal_pass(ctx: _RoundModelCallContext, steps: Tuple[str, ...], fit
         if shed is not None:
             changed = True
             remaining = None if remaining is None else remaining - shed
-    if refused and "unseen_bodies" in steps and (not (changed or earlier_change) if remaining is None else remaining > 0):
+    if refused and (not earlier_change if steps == READ_PASSES[1] else "unseen_bodies" in steps and (
+            not (changed or earlier_change) if remaining is None else remaining > 0)):
         if ctx.refusal_policy.get("facts_priced"):
             fit = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit
         changed |= _run_emergency_address_pass(ctx, fit, rung="chosen_bodies", goal_tokens=remaining).status == "applied"

@@ -182,6 +182,19 @@ _STRUCTURE = {
 }
 
 
+@pytest.mark.parametrize("tool, field, words", [
+    ("pause_task", "", "The work's own agent sessions are asked to stop and what they did is kept"),
+    ("journal_write", "", "Writing it sends nobody a message."),
+    ("delegate_to_ouroboros", "cost_ceiling_usd", "beside its own per-work limit, which always holds"),
+    ("schedule_subagent", "supervisor", "never a temporary fallback"),
+    ("schedule_subagent", "memory_view", "room_page false omits the room's page"),
+])
+def test_a_description_names_the_effect_its_code_has(tmp_path, tool, field, words):
+    """Each once said the opposite, or left out what the caller pays for: a stop, a digest, a second limit, a route, a page."""
+    schema = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data").get_schema_by_name(tool)["function"]
+    assert words in (schema["parameters"]["properties"][field]["description"] if field else schema["description"])
+
+
 def _without_prose(value):
     if isinstance(value, dict):
         return {key: _without_prose(item) for key, item in value.items()

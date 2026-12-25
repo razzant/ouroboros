@@ -315,18 +315,17 @@ def test_a_request_asked_again_repeats_its_boundary(setup, connected):
 
 
 def test_every_way_to_send_a_round_names_the_same_boundary(setup, connected, monkeypatch):
-    """The async send, and the wrap-up candidate a forced answer is priced from before it is sent."""
+    """The ordinary send, and the wrap-up candidate a forced answer is priced from before it is sent."""
     engine, built, request = _Engine(), [], transport._request
     connected(engine)
     monkeypatch.setattr(transport, "_request", lambda *args: built.append(request(*args)) or built[-1])
     messages, client = _rounds(2)[-1], setup[2]
     client.chat(messages, CLAUDE, tools=TOOLS, reasoning_effort="high")
-    asyncio.run(client.chat_async(messages, CLAUDE, tools=TOOLS, reasoning_effort="high"))
     task_pacing.prospective_wrapup_attempt_request(llm=client, messages=messages, model=CLAUDE, reasoning_effort="high",
                                                    tools=TOOLS, cache_affinity="")
-    assert engine.sent[0] == engine.sent[1] and len(engine.sent) == 2
+    assert len(engine.sent) == 1
     assert built[0]["options"] == {PREFIX: 7, LIFETIME: "1h", "reasoningEffort": "high"}
-    assert built[0] == built[1] == built[2]
+    assert built[0] == built[1]
 
 
 def _offered(model=LISTED):

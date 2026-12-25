@@ -716,14 +716,11 @@ def test_the_projection_keeps_every_text_once_and_alternates_for_three_hundred_t
 
 # --- The first review wave on #4770 (r2): physical sends, the repair contract, the copy and its readers ---------------
 
-def _send(rows, *, asynchronous=False, stream=False, max_tokens=64):
-    """Main's send of ``rows`` under its clock, through ``chat`` or ``chat_async``."""
-    import asyncio
-
-    client, args = LLMClient(), (copy.deepcopy(rows), "openai-compatible::mock-model")
-    options = dict(tools=TOOLS, reasoning_effort="high", max_tokens=max_tokens, no_proxy=True, stream=stream)
+def _send(rows, *, stream=False, max_tokens=64):
+    """Main's send of ``rows`` under its clock."""
     with sc.main_send_scope(POLICY, []):
-        return asyncio.run(client.chat_async(*args, **options)) if asynchronous else client.chat(*args, **options)
+        return LLMClient().chat(copy.deepcopy(rows), "openai-compatible::mock-model", tools=TOOLS, reasoning_effort="high",
+                                max_tokens=max_tokens, no_proxy=True, stream=stream)
 
 
 def _v1_replies(install_http, monkeypatch, reply):  # noqa: F811
@@ -754,11 +751,10 @@ def _users(body):
     return sum(row["role"] == "user" for row in body["messages"])
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("scope", ["letter", "timeout repeat"])
 @pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
 def test_a_one_send_scope_sends_once_and_its_refusal_is_the_servers(tmp_path, monkeypatch, install_http, data_root,
-                                                                    lane, scope, asynchronous):  # noqa: F811
+                                                                    lane, scope):  # noqa: F811
     """A strict one-send scope (a late result's letter, a timeout repeat: ``transport_custody.single_physical_send``)
     gets no second send on either lane that repairs after a refusal: a strict route without a live record fails with
     its server's own refusal, as before this change, never with the scope's accounting refusal; the route learns
@@ -781,7 +777,7 @@ def test_a_one_send_scope_sends_once_and_its_refusal_is_the_servers(tmp_path, mo
             raise ua.PhysicalAttemptPreconditionFailed("timeout repeat already dispatched")
 
     with single_physical_send(claim), pytest.raises(Exception) as refused:
-        _send(rows, asynchronous=asynchronous)
+        _send(rows)
     assert len(posts) == 1 and len(claims) == 1 and not local_role_order._records
     assert not isinstance(refused.value, ua.UsageAccountingError) and _status_of(refused.value) == 400
 
@@ -828,10 +824,9 @@ def test_the_built_in_model_in_a_one_send_scope_sends_once_the_copy_its_counts_a
     assert isinstance(usage["wire_layout"][ALTERNATING_TURNS_KEY], dict)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("second", ["refusal", "size"])
 def test_an_error_body_on_the_alternating_send_is_a_second_refusal(tmp_path, monkeypatch, install_http, data_root,
-                                                                   second, asynchronous):  # noqa: F811
+                                                                   second):  # noqa: F811
     """An HTTP 200 whose body is an error, answering the alternating copy, is that copy's refusal: no record, no
     alternating fact, and the first refusal goes out as it would have; a body that states a size goes out itself (a
     smaller request answers it). The route's next call is sent the ordinary copy."""
@@ -845,13 +840,13 @@ def test_an_error_body_on_the_alternating_send_is_a_second_refusal(tmp_path, mon
     posts = _v1_replies(install_http, monkeypatch, lambda n: httpx.Response(400, json=ROLES) if n == 1 else
                         httpx.Response(200, json=body) if n == 2 else None)
     with pytest.raises(Exception) as refused:
-        _send(rows, asynchronous=asynchronous)
+        _send(rows)
     assert len(posts) == 2 and not local_role_order._records
     if second == "size":
         assert is_size_refusal(refused.value, any_status=True)
     else:
         assert isinstance(refused.value, openai.BadRequestError) and "roles must alternate" in str(refused.value)
-    _send(rows, asynchronous=asynchronous)
+    _send(rows)
     assert len(posts) == 3 and _users(posts[2]) == _users(posts[0])
 
 
@@ -987,9 +982,7 @@ def test_native_ollamas_own_output_facts_in_an_error_body_are_generation(monkeyp
     assert len(server.posts) == (2 if facts == "prompt_eval_count alone" else 1)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_second_send_that_began_its_answer_surfaces_its_own_failure(tmp_path, monkeypatch, install_http, data_root,
-                                                                      asynchronous):  # noqa: F811
+def test_a_second_send_that_began_its_answer_surfaces_its_own_failure(tmp_path, monkeypatch, install_http, data_root):  # noqa: F811
     """When the alternating copy's send began its answer and was cut off, that attempt's own failure goes out (its
     receipt: output received, an outcome no same-request retry may repeat), never the first refusal; the first stays
     primary only after a second refusal confirmed before generation."""
@@ -1000,7 +993,7 @@ def test_a_second_send_that_began_its_answer_surfaces_its_own_failure(tmp_path, 
     posts = _v1_replies(install_http, monkeypatch, lambda n: httpx.Response(
         500, json={"error": {"code": 500, "message": "template failed"}}) if n == 1 else _sse(chunk))
     with pytest.raises(Exception) as caught:
-        _send(rows, asynchronous=asynchronous, stream=True)
+        _send(rows, stream=True)
     assert len(posts) == 2 and not local_role_order._records
     assert (getattr(caught.value, "stream_receipt", None) or {}).get("model_output_received") is True
     assert classify_llm_exception(caught.value).retry_same_request is False
@@ -1042,8 +1035,7 @@ def test_a_5xx_teaches_the_route_only_when_it_meets_it_again(tmp_path, monkeypat
         assert bool(local_role_order._records) is strict
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_calls_sharing_one_bound_share_its_one_repair(install_http, monkeypatch, data_root, asynchronous):  # noqa: F811
+def test_calls_sharing_one_bound_share_its_one_repair(install_http, monkeypatch, data_root):  # noqa: F811
     """The host's repair widens a caller's bound once, however many threads or coroutines share it: two calls in one
     ``physical_attempt_limit(2)`` against a strict server make three sends between them, not four."""
     import asyncio
@@ -1054,7 +1046,7 @@ def test_calls_sharing_one_bound_share_its_one_repair(install_http, monkeypatch,
         client, asked = LLMClient(), dict(messages=[{"role": "user", "content": label}], tools=TOOLS, max_tokens=64,
                                           model="openai-compatible::mock-model", reasoning_effort="high", no_proxy=True)
         with sc.main_send_scope(POLICY, []):
-            return await (client.chat_async(**asked) if asynchronous else asyncio.to_thread(client.chat, **asked))
+            return await asyncio.to_thread(client.chat, **asked)
 
     async def both():
         with ua.physical_attempt_limit(2):
@@ -1396,13 +1388,9 @@ def test_a_forced_final_with_an_image_on_native_ollama_admits_either_turn_order(
         assert _users(answers[2][0]) == _users(answers[1][0]) < _users(answers[0][0])
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
-def test_the_repair_and_its_record_reach_the_async_lanes(tmp_path, monkeypatch, install_http,  # noqa: F811
-                                                         data_root, lane, asynchronous):  # noqa: F811
-    """``chat_async`` repairs as ``chat`` does (``_create_chat_completion_with_retries_async``,
-    ``chat_ollama_async`` with ``alternating_sent_async``): one refusal, the alternating copy taken in the same call,
-    the record, and the next call sent that copy at once."""
+def test_the_repair_and_its_record_reach_both_lanes(tmp_path, monkeypatch, install_http, data_root, lane):  # noqa: F811
+    """One refusal, the alternating copy taken in the same call, the record, and the next call sent that copy at once."""
     rows = _first_request(tmp_path, monkeypatch)
     if lane == "/v1":
         server = _V1(STRICT, 400)
@@ -1412,7 +1400,7 @@ def test_the_repair_and_its_record_reach_the_async_lanes(tmp_path, monkeypatch, 
     install_http(server)
     _compatible_target(monkeypatch, V1 if lane == "/v1" else OLLAMA)
     for _call in range(2):
-        _message, usage = _send(rows, asynchronous=asynchronous)
+        _message, usage = _send(rows)
         assert isinstance(usage["wire_layout"][ALTERNATING_TURNS_KEY], dict)
     assert [status for _body, _shown, status in answers] == [400, 200, 200] and local_role_order._records
 
@@ -1606,9 +1594,8 @@ def test_counted_reasoning_or_a_declared_cost_is_output_and_earns_no_second_send
         assert len(posts) == 1 and _status_of(refused.value) == 500 and not local_role_order._records
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_an_answer_that_finished_with_an_error_is_no_success_of_the_alternating_copy(
-        tmp_path, monkeypatch, install_http, data_root, asynchronous):  # noqa: F811
+        tmp_path, monkeypatch, install_http, data_root):  # noqa: F811
     """An HTTP 200 answering the alternating copy whose choice finished with ``error`` (no top-level error object) is
     no success (``_usage_response.failed_chat_completion``, as Main reads it): no record, and since it carries partial
     output it goes out as the second send's failure with that send's receipt and no same-request repeat; the route's
@@ -1622,12 +1609,12 @@ def test_an_answer_that_finished_with_an_error_is_no_success_of_the_alternating_
     posts = _v1_replies(install_http, monkeypatch, lambda n: httpx.Response(400, json=ROLES) if n == 1 else
                         httpx.Response(200, json=partial) if n == 2 else None)
     with ua.usage_scope(_scope(data_root)), pytest.raises(Exception) as caught:
-        _send(rows, asynchronous=asynchronous)
+        _send(rows)
     attempts = [row["attempt_id"] for row in _final_rows(data_root)]
     assert len(posts) == len(attempts) == 2 and not local_role_order._records
     assert caught.value.physical_attempt_capture.attempt_id == attempts[1]
     assert classify_llm_exception(caught.value).retry_same_request is False
-    _send(rows, asynchronous=asynchronous)
+    _send(rows)
     assert len(posts) == 3 and _users(posts[2]) == _users(posts[0])
 
 

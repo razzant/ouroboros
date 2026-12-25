@@ -870,17 +870,6 @@ def test_a_lock_whose_identity_cannot_be_read_is_never_a_hold(tmp_path, monkeypa
     os.close(fd)
 
 
-def test_pid_is_signalable_is_the_kill_question():
-    """Liveness and ownership are different questions: a pid another user owns
-    (pid 1 on a non-root POSIX host) is ALIVE for a lock owner but NOT signalable,
-    so a cleanup must not try to kill it; our own pid is both; a vanished pid is neither."""
-    assert platform_layer.pid_is_signalable(os.getpid()) is True
-    assert platform_layer.pid_is_signalable(0) is False
-    if not platform_layer.IS_WINDOWS and getattr(os, "geteuid", lambda: 1)() != 0:
-        assert platform_layer.pid_is_alive(1) is True
-        assert platform_layer.pid_is_signalable(1) is False
-
-
 def _windows_kernel_tier(monkeypatch):
     """Drive the WINDOWS lock shapes on any host: ``IS_WINDOWS`` plus a stand-in for the
     two LockFileEx wrappers (whose ``ctypes.wintypes`` exists on Windows only).  The

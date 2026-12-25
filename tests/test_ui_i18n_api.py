@@ -41,6 +41,20 @@ def test_get_is_english_when_nothing_is_chosen(tmp_path, monkeypatch):
     assert not (tmp_path / "state" / "i18n").exists()  # a read never creates anything
 
 
+def test_a_start_held_over_settings_nobody_could_read_keeps_the_language_the_window_last_showed(tmp_path, monkeypatch):
+    """The choice stands in the very file that cannot be read. Any other start goes by the settings alone."""
+    from ouroboros import server_liveness
+
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "")
+    monkeypatch.setattr(server_liveness, "BOOT", server_liveness.BootDocument())
+    with _client(tmp_path) as client:
+        ask = lambda last: client.get("/api/ui/i18n", headers={"X-Ouroboros-Language": last}).json()["language"]  # noqa: E731
+        assert ask("ru") == ""
+        server_liveness.BOOT.step_ended("settings", error="held")
+        server_liveness.BOOT.fail("held")
+        assert (ask("ru"), ask(""), ask("not a tag!")) == ("ru", "", "")
+
+
 def test_language_post_writes_the_setting_creates_the_memory_and_refuses_non_tags(tmp_path, monkeypatch):
     from ouroboros import config
 

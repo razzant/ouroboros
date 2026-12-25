@@ -513,7 +513,7 @@ def lowered_line(mode: str, lowered_from: str, fact: Optional[Mapping[str, Any]]
         return (f"{head} An earlier, larger request was refused on this connection and the refusal stated no window: "
                 "this first send carries the body map at its parts and addresses and my memory as that mode holds it.")
     if not fact:
-        return f"{head} The body map, my memory in its shortest tellings and the work's room did not fit the window."
+        return f"{head} The body map, my memory in its shortest tellings and the work's room did not fit the window that lowered it."
     cause, need = lowered_need(fact)
     short = need - fact["window"]
     route = (", a disclosed fact of this route: folding my memory or dropping tool schemas cannot make room here"

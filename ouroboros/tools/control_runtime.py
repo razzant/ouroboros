@@ -353,7 +353,7 @@ def _request_deep_self_review(ctx: ToolContext, reason: str, reviewer: str = "")
     else:
         unavailable, identity = deep_review_route()
     if unavailable:
-        return deep_review_unavailable_text(unavailable)
+        return publish_no_effect(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=deep_review_unavailable_text(unavailable)))
     # A consciousness turn names itself: the review root then goes through the ONE
     # admission door and its spend stays inside the consciousness allowance.
     ctx.pending_events.append({"type": "deep_self_review_request", "reason": reason, "reviewer": reviewer,
@@ -1037,7 +1037,7 @@ def _toggle_evolution(ctx: ToolContext, enabled: bool, objective: str = "") -> s
         except Exception:
             block = ""
         if block:
-            return block
+            return publish_no_effect(ctx, ToolResult(status="blocked", code="LIGHT_MODE_BLOCKED", text=block))
     from ouroboros.consciousness_authority import consciousness_origin_metadata
 
     ctx.pending_events.append({
