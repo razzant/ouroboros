@@ -44,6 +44,7 @@ from typing import Any, Callable, Iterator
 
 from ouroboros.usage_accounting import (BillingAuthorityUnavailable, ControlAuthorityUnavailable,
                                        POSITIVE_PHYSICAL_ATTEMPT_STATES, current_usage_scope)
+from ouroboros.reply_wait import ReplyWait
 from ouroboros.task_store import patch_handoff, put_handoffs
 from ouroboros.utils import utc_now_iso
 
@@ -685,6 +686,7 @@ class TaskModelWait:
         # Public facts every new row of this owner carries (a review operation
         # names its exact controller); the waiting slot is stamped per row.
         self.row_facts: dict[str, dict] = {}
+        self.reply_wait = ReplyWait(self)  # what the chat that asked was told of this work's waits, an outage's too
 
     @property
     def waits_allowed(self) -> bool:
@@ -1019,6 +1021,12 @@ class TaskModelWait:
         with self.lock:
             return {str(row.get("_slot_id") or "") for row in self.waits.values() if row.get("state") == "waiting"}
 
+    def author_call_awaited(self) -> bool:
+        """The author's own call whose answer the owner awaits: a reviewer's or a review operation's is its panel's."""
+        return bool(self.tool_context is not None and not self.row_facts
+                    and not getattr(current_usage_scope(), "review_slot_id", "")
+                    and owner_awaits_current_call(any_root=True))
+
     def wait(self, llm: Any, error: Exception, kwargs: dict, *, after_fallback_walk: bool = False) -> dict:
         """Hold this call's live stack; metadata checks never generate an answer."""
         from ouroboros import config, failure_classification, kimi_code, kimi_payg, route_health
@@ -1099,6 +1107,7 @@ class TaskModelWait:
         resolution = "task_ended"
         unconfirmed, ignored_slot = {}, ()
         backoff, next_check = float(config.NETWORK_WAIT_BACKOFF_START_SEC), 0.0
+        awaited = not api_reason and self.author_call_awaited()  # Main hears of a refused key
         callback = kwargs.get("model_poll_control")
 
         def check_control():
@@ -1160,6 +1169,8 @@ class TaskModelWait:
                         pass  # catalog absence is no failed generation or logout: the typed refusal stands
                     next_check = now + backoff
                     backoff = min(backoff * 2, config.NETWORK_WAIT_BACKOFF_MAX_SEC)
+                if awaited:  # also when the look ends this wait: its call may be refused again at once
+                    self.reply_wait.on_access(row, checked=not passive)
                 if passive:
                     check_control()
                     with self.lock:  # A sibling can apply Off while the catalog is in flight.
@@ -1184,6 +1195,7 @@ class TaskModelWait:
                         continue
                 time.sleep(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
         finally:
+            self.reply_wait.left(wait_id)
             if row["state"] != "resolved" and self._publish(row, resolution=resolution) is not None:
                 self.quota_leave(wait_id, slot_id)  # custody was lost, but this call no longer waits
             if resolution in {"resource_available", "model_switched", "retry_requested",
@@ -1222,12 +1234,7 @@ class TaskModelWait:
             self.answer_consumer_id = uuid.uuid4().hex
             self.answer_consumer_bound = False
         if bound:
-            try:
-                retire_model_consumers(self.canonical_root, self.task_id, {old: self.attempt})
-            except Exception:
-                logging.getLogger(__name__).warning("Abandoned model consumer retirement owed for %s",
-                                                    self.task_id, exc_info=True)
-                _owe_consumer_retirement(self.canonical_root, self.task_id, {old: self.attempt})
+            _retire_or_owe(self.canonical_root, self.task_id, {old: self.attempt})
 
     def close(self) -> None:
         with self.lock:
@@ -1242,26 +1249,16 @@ class TaskModelWait:
 
         if custody_owed.pending():
             custody_owed.drain()  # scope close: one bounded attempt for what this process owes
-        if not bound:
-            return
-        # Positive retirement of THIS consumer, not terminal task status, PID
-        # absence or the pool's current assignment. Cash and remote custody stay.
-        try:
-            retire_model_consumers(self.canonical_root, self.task_id, {self.answer_consumer_id: self.attempt})
-        except Exception:
-            logging.getLogger(__name__).warning("Model consumer retirement owed for %s", self.task_id,
-                                                exc_info=True)
-            # The receiver IS closed on a live host: this process owes that positive
-            # fact and writes it later (custody_owed); never a second census or a PID test.
-            _owe_consumer_retirement(self.canonical_root, self.task_id, {self.answer_consumer_id: self.attempt})
+        if bound:
+            _retire_or_owe(self.canonical_root, self.task_id, {self.answer_consumer_id: self.attempt})
 
 
-def _owe_consumer_retirement(root: Any, task_id: str, consumers: dict[str, int]) -> None:
-    """A positive receiver closure whose durable retirement failed: this process owes the
-    SAME write (``custody_owed``) instead of leaving the receiver open for a later inference."""
+def _retire_or_owe(root: Any, task_id: str, consumers: dict[str, int]) -> None:
+    """Positive retirement of a receiver this live host closed: not terminal task status, PID absence or the
+    pool's current assignment. Cash and remote custody stay. When that durable write fails, this process owes
+    the SAME write and makes it later (``custody_owed``), never a second census or a PID test, instead of
+    leaving the receiver open for a later inference."""
     from ouroboros import custody_owed
-
-    consumers = dict(consumers)
 
     def write():
         from ouroboros.store import acquisition_budget
@@ -1274,8 +1271,13 @@ def _owe_consumer_retirement(root: Any, task_id: str, consumers: dict[str, int])
             if type(exc.__cause__) is not LookupError:  # only "the task's row is gone" is done
                 raise
             logging.getLogger(__name__).warning("Owed receiver retirement dropped: task %s is gone", task_id)
-    custody_owed.owe(("consumers", str(root), str(task_id), tuple(sorted(consumers))), write,
-                     label=f"consumers:{task_id}")
+
+    try:
+        retire_model_consumers(root, task_id, consumers)
+    except Exception:
+        logging.getLogger(__name__).warning("Model consumer retirement owed for %s", task_id, exc_info=True)
+        custody_owed.owe(("consumers", str(root), str(task_id), tuple(sorted(consumers))), write,
+                         label=f"consumers:{task_id}")
 
 
 def retire_model_consumers(root: Any, task_id: str, consumers: dict[str, int], *, record: dict | None = None) -> None:

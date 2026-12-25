@@ -89,9 +89,11 @@ def test_catalog_enumerates_every_host_table_by_code_with_its_english():
     from ouroboros.gateway.owner_settings import settings_notice_catalog
     from ouroboros.gateway.ws import WS_NOTICE_TEMPLATES
     from ouroboros.host_notice import HISTORY_TEMPLATES, legacy_fixed_sources
+    from ouroboros.reply_wait import REPLY_WAIT_NOTICE_TEMPLATES
     from ouroboros.server_liveness import BOOT_NOTICE_TEMPLATES, HELD_WORDS
 
-    passive = (HISTORY_TEMPLATES, WS_NOTICE_TEMPLATES, MODEL_CHOICE_NOTICE_TEMPLATES, BOOT_NOTICE_TEMPLATES, HELD_WORDS)
+    passive = (HISTORY_TEMPLATES, WS_NOTICE_TEMPLATES, MODEL_CHOICE_NOTICE_TEMPLATES, BOOT_NOTICE_TEMPLATES, HELD_WORDS,
+               REPLY_WAIT_NOTICE_TEMPLATES)
     assert {key: item["text"] for key, item in entries.items() if not key.startswith("code:")} == {
         **{memory.key_text(text): text for templates in passive for text in templates.values()},
         **{key: text for key, (text, _note) in settings_notice_catalog().items() if not memory.is_code_key(key)},
