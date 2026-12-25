@@ -17,7 +17,9 @@ room or of a reader's page did. Two sections moved on 24.12.2026, compared line 
 until I tell them: the floor note says how theirs in other rooms leave (``alpha.fit.max.max``), and the listing of
 conversations no longer counts them among the words that await a page (``read.rooms``). With them, field by field against
 the development branch: the version of the forms and the order of the elements in each tight fit's receipt, and in Main's
-captured room the number of its last told reply (``replied``). No text of a view did.
+captured room the number of its last told reply (``replied``). No text of a view did. The twelve tight fits moved once more
+when the floor note lost its ledger of what holds the room: that line and the fact ``holding`` are gone, and where something
+of mine stands by less than my telling the note names the call that weighs my memory. Compared field by field, nothing else moved.
 """
 from __future__ import annotations
 
@@ -53,19 +55,19 @@ DAY0 = {
     "main.at.work_progress": "f649d5480dd887ca3a60", "main.at.story_ordinary": "62c06ee0384c7f70e613",
     "main.at.story_openings": "a054f2e7e59c342a7dd6", "main.at.protected_replies": "c660b816ccd28d8b6a27",
     "main.at.story_count": "23169a9df237cad1b2b4", "main.at.room_ranges": "855617f258a0470bc425",
-    "main.at.owner": "3e6688dffdf6a886a647", "main.fit.max.max": "764c8b8fa94276d89787",
-    "main.fit.low.max": "b0333c4bcc13d53f5f05", "main.fit.low.low": "f9c293ba278ff7b72886",
-    "main.fit.nano.nano": "76c498ab3effcad0e699", "alpha.elements": "708a1808cd9d06970009",
+    "main.at.owner": "3e6688dffdf6a886a647", "main.fit.max.max": "03f7eccb217941d51465",
+    "main.fit.low.max": "479ab357240514645788", "main.fit.low.low": "cea50fc6ee89487992e1",
+    "main.fit.nano.nano": "52d752c834dc70b8fb91", "alpha.elements": "708a1808cd9d06970009",
     "alpha.at.remote_told": "242010961b86880a1439", "alpha.at.remote_gists": "1587cfe054a74a5d60d4",
     "alpha.at.remote_all": "2cb4bc7233a30290dc72", "alpha.at.remote_last": "fc98fd3b1367278953fc",
     "alpha.at.story_openings": "72ca300c6e3deadb55b1", "alpha.at.remote_count": "9315cc095490e1d1f470",
     "alpha.at.story_count": "ff6c0d0b7f2684650737", "alpha.at.owner": "94e9cb0119392d68fdc5",
-    "alpha.fit.max.max": "9ffe79926e047b4d7e32", "alpha.fit.low.max": "5809ff7d30eebdfe646c",
-    "alpha.fit.low.low": "8e9b69c1bc5edc17afd8", "alpha.fit.nano.nano": "e25af63f9471347f8f58",
+    "alpha.fit.max.max": "08755a9648abe8c09024", "alpha.fit.low.max": "98ef73f56f27c937fc1d",
+    "alpha.fit.low.low": "b234d29d2cd9d6024dc6", "alpha.fit.nano.nano": "1160f6a6e3434f637bd6",
     "child.elements": "3182d3a42494b3a86de4", "child.at.story_ordinary": "03c30bea90dd12d024ae",
     "child.at.story_openings": "e0ba550042dbce9dcf27", "child.at.story_count": "d8c071b1617c2459ecf5",
-    "child.fit.max.max": "29bce8228c188c1c8fd9", "child.fit.low.max": "4c50d59a91afc4685015",
-    "child.fit.low.low": "838dc3db3a3a3d991f73", "child.fit.nano.nano": "67b11161027fb6121346",
+    "child.fit.max.max": "6b246a5d8fc8035ca7ca", "child.fit.low.max": "64fcbb134394af8ceeba",
+    "child.fit.low.low": "03eff3c21fda54952e09", "child.fit.nano.nano": "21f3ce5cf7ba8d1349ca",
     "inventory": "7a84d0cb4b9d665ae60e", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "356c4d3613d447c91031",
     "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "f9f44fe9ff4b8ae00f27",
     "fallback": "acc607121f29c5c89ddc",

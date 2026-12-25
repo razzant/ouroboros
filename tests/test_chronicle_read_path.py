@@ -840,7 +840,8 @@ def test_automatic_view_omits_only_the_page_row_array_on_the_pinned_cut(tmp_path
         with capture(tmp_path, **capture_args):  # an ordinary view_plan changes tail/seals, not the record contract
             assert store.get(ident) == exact and store.acting_pages() == acting
             full_size, full = bytes_seen["page"], mv.capture_memory_view(tmp_path, task, spec)
-            assert full.active and any(seal["id"] == ident for seal in full.room["sealed_by"])
+            # The page took the row; what stands in view over it now is the account that tells its part.
+            assert full.active and [seal["id"] for seal in full.room["sealed_by"]] == [account.record["id"]]
 
         mv._STORIES.clear()
         statements.clear()

@@ -180,15 +180,29 @@ def sealing_records(store, story_records=None):
     return capture_memo(store.data_root, "sealing_records", project)
 
 
-def room_seals(store, room, label):
-    """A room's telling count and the addresses of pages and tellings homed elsewhere that took its rows."""
+def in_view_over(store, ident):
+    """The record in view over this one, through every holder (``ChronicleStore.holder_of``), or itself. Every start asks,
+    so any journal answers: a holder whose own line cannot be read and a part still proposed stand nowhere, and two that
+    hold each other end where the chain first returns."""
+    seen = {ident}
+    while (over := store.holder_of(ident)) and over not in seen and (found := store.get(over)):
+        if store.interpret([found], sources=False)[0].get("status") == "candidate":
+            break
+        seen.add(over)
+        ident = over
+    return ident
+
+
+def room_seals(store, room):
+    """A room's telling count, and what stands now over the rows that pages and tellings homed elsewhere took here: the
+    record in view over each (``in_view_over``), once."""
     from ouroboros import memory_view_telling as tellings
 
     sealing = [record for record in sealing_records(store) if room in tellings.rooms_of(record)]
+    standing = dict.fromkeys(in_view_over(store, record["id"]) for record in sealing if str(record["room_id"]) != room)
     return tellings.room_fact(sealing), [
-        {"id": record["id"], "revision": record["revision"], "room_id": str(record["room_id"]),
-         "label": str(mapping(record.get("metadata")).get("room_label") or label(record["room_id"])),
-         **tellings.kind_fact(record)} for record in sealing if str(record["room_id"]) != room]
+        {"id": record["id"], "kind": record["kind"], "revision": record["revision"], "room_id": str(record["room_id"])}
+        for record in store.interpret([store.get(ident) for ident in standing], sources=False)]
 
 
 def _terminal_writer(record):
