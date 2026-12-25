@@ -59,6 +59,8 @@ For a new assignment the host tries to start the run before it first calls the n
 
 **What is fixed when I ask.** The chosen row is copied into the task when I schedule the helper (`subagent_runtime.select_subagent_snapshot`), and my request travels as one list of fields through admission, queue and worker (`subagents.subagent_intent_fields`). So neither a change of the row nor a restart alters what a waiting helper was asked for. Two things are decided only at the start: whether the route can run, and the effort on it (`choose_effort`, §6.7), where `auto` means the same as leaving it out.
 
+**Counts of helpers.** The host tries to save each request that starts helpers in the parent's own row (`swarm_fanouts`) before the log line, so a lost line loses no count, and a failed write blocks no start. In Swarm a recorded start of a delegated run counts too. `ouroboros/swarm_rollup.py` adds them to a base whose origin is recorded. A base that is not proven is worked out again from the event log at the first read, outside the store's lock. Damaged history makes the counts unknown and never zero. `swarm_efficiency` on the result gives the helpers asked for, the requests, the time between them and, where it can be read, the depth. It claims neither how many ran at once nor how long I waited.
+
 ### The model of a nanny, and Persistent reasoning
 
 **Who thinks for a nanny.** With the argument `supervisor` I name the row whose model does the watching; its effort is fixed at once, not at the start. It must be a switched-on row with credentials that runs an API model, one served through a subscription included. Any other is refused before the helper exists, and nothing takes its place. An API child takes no `supervisor`.
@@ -149,6 +151,8 @@ The event covers all attempts of the run, so it names no model. Its `claudexor` 
 
 **The provider's cache.** A fresh run asks for the cache lifetime that Settings held when the task started, if the route offers it (`promptCacheTtl`, `effort_evidence.session_prompt_cache_ttl_request`). The setting `default` sends nothing, nor does a continued session, which keeps what its first request asked for.
 
+**When the bill of a delegated run changes,** because the run is requested, starts, fails to start, ends, is booked or closes, the same transaction marks its task and its root in the `delegated_runs` set of `state/current.sqlite`. Once the task has ended, the ordinary pass over delegated runs works the marked cost out again. If that changes the result, it reports `task_cost_finalized` in `logs/events.jsonl`, the row that explains why the amount on a card moved. The pass clears only the mark that it read, so a later change stays owed. An import marks only runs that are still open, so closed history is not reported again.
+
 ### Child handoffs and task waits
 
 **What a read returns.** By default `get_task_result` returns a helper's whole handoff, its answer and how the work ended, and so does `wait_task` once the helper has ended. `wait_tasks` returns one row per helper with outcome, cost and answer, and with `view=full` the ended ones whole. A helper's cost is marked `cost_final=false` while it works, and afterwards as long as a charge is open, estimated or unknown ("Delegated spend and token reads"). A helper that only the queue knows so far has the cost `null`, not zero, and no hash of a result.
@@ -176,7 +180,7 @@ Where a result names the saved output of a run, `delegate_output.project_task_ou
 
 If `wait_task` returns before a helper with a record has ended, it lists the helper's open runs with their dates, except those of reviewers (`delegated_runs`). Old or missing facts there prove neither that a run lives nor that it is dead. `wait_task` also counts my other helpers that still work, without their texts, and says nothing if it cannot.
 
-**How a wait ends.** A wait normally puts me to sleep and, if all can be saved, frees my worker (§6.2 "The model's own sleep"). It returns
+**How a wait ends.** A wait normally puts me to sleep and, if all can be saved, frees my worker (§6.8 "The model's own sleep"). It returns
 
 - when the helpers have ended (`SETTLED_STATUSES`), with `mode=any_terminal` at the first;
 - earlier, when one of them asks for attention, a message comes or the time I set is up;
