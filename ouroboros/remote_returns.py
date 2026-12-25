@@ -74,6 +74,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Set, 
 from ouroboros.remote_collector import (_CLASSIFY, _COLLECT_REASONS, _FRAMES, _VERIFY, _WALK, BASELINE_GONE_EXIT,
                                         COLLECTOR_FAILED_EXIT, COPY_MOVED_EXIT, _collect_entries, bounded,
                                         collector_git, host_way)
+from ouroboros.workspace_patch_rules import environment_roots, exclude_reason_by_name
 
 IGNORED_FILE_MAX = 5 * 1024 * 1024
 EVIDENCE_FILE_MAX = 50 * 1024 * 1024
@@ -86,12 +87,6 @@ TAR_READER_MISSING = "tar_data_filter_unavailable"  # this Python's tarfile pred
 RETURNED_DIRNAME, RETURNED_MANIFEST = "returned", "returned.json"  # a delegated run's kept outputs, in its capture
 _LOCALE = "LC_ALL=C; LANGUAGE=C; export LC_ALL LANGUAGE; "
 _PERMISSION = frozenset({"EACCES", "EPERM", "EROFS"})
-
-
-def _rule(rel: str) -> str:
-    from ouroboros.workspace_patch_rules import _patch_exclude_reason, _sensitive_untracked_reason
-
-    return _sensitive_untracked_reason(rel) or _patch_exclude_reason(rel)
 
 
 def evidence_too_large(member: Any) -> bool:
@@ -376,7 +371,7 @@ def promised(entries: Iterable[str], held: Iterable[str] = ()) -> Dict[str, List
     for entry in entries:
         if _under(entry, held):
             continue
-        if reason := _rule(entry.rstrip("/")):
+        if reason := exclude_reason_by_name(entry):
             out["kept_by_rule"].append({"path": entry, "reason": reason})
         elif not plain_relative(entry.rstrip("/")):
             out["unplain"].append(owed(entry, None, "its name is not a plain path here"))
@@ -769,6 +764,7 @@ def return_ignored(host: Mapping[str, Any], way: Tuple[str, List[str]], top: pat
                            "unreturned": list(split["unplain"]), "settled": [], "adopted": {}}
     eligible, held = split["eligible"], [root.rstrip("/") for root in held if root]
     walked = _walk(host, way, eligible) if eligible else {"state": "listed", "items": [], "partial": {}}
+    environments = environment_roots(path for kind, _size, path in walked["items"] if kind == "f")
     out["unreturned"] += [owed(entry, None, why) for entry, why in walked["partial"].items()]
     out["settled"] += [entry for entry in eligible if entry.endswith("/") and entry not in walked["partial"]]
     chosen: Dict[str, int] = {}
@@ -787,7 +783,8 @@ def return_ignored(host: Mapping[str, Any], way: Tuple[str, List[str]], top: pat
             continue
         try:  # what is here already: declared, or placed by an earlier return that wrote no row
             found = (_kept_here(top, path, kept.get(path) or placing.get(path), path in placing) if path in kept
-                     or adopt and not _rule(path) and (path in placing or not _like_scratch(path)) else None)
+                     or adopt and not exclude_reason_by_name(path, environments)
+                     and (path in placing or not _like_scratch(path)) else None)
         except OSError as exc:  # its bytes here could not be read: never written over, and a later try asks again
             out.update(state="local_write_failed", code=errno_name(exc))
             out["unreturned"].append(owed(path, size if kind == "f" else None, f"unreadable here ({errno_name(exc)})"))
@@ -799,7 +796,7 @@ def return_ignored(host: Mapping[str, Any], way: Tuple[str, List[str]], top: pat
                 budget.spend(found["bytes"])
         elif path in kept and (kind != "f" or size != kept[path].get("bytes")):  # never over its declared version
             out["unreturned"].append(owed(path, size if kind == "f" else None, _NOT_DECLARED))
-        elif reason := _rule(path):
+        elif reason := exclude_reason_by_name(path, environments):
             out["kept_by_rule"].append({"path": path, "reason": reason})
         elif path in named and found is not False:  # one its ``placing`` row names, unread here, is not asked for
             items.append((kind, size, path))

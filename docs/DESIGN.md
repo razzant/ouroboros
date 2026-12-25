@@ -597,7 +597,7 @@ work, wake of consciousness or role: Main the role is Settings › Models' to ch
 **A pick of another model makes the next message a new task.** In the window that made it Send reads `New task` and the
 empty field `New task...` until that message goes: it starts its own work on it; no running work
 takes it. Back on the room's model (for a follower Main's as it is now), or after a tier alone, it is ordinary; a
-slash command and a Reply to a work's card or a row inside it go their own way and spend nothing. Any other Reply is
+host command and a Reply to a work's card or a row inside it go their own way and spend nothing. Any other Reply is
 the host's to place (its work takes it; a plain quote starts the task): Send stays `Send`, the field says both, and no
 Reply is held back. The message names the saved choice, never a model, and the host assigns from what is saved. Where
 another window changed the model first, nothing goes on either, the pick falls and the words stay in the field (a
@@ -1324,7 +1324,7 @@ the mind wrote earlier for a later moment (a note left with
 signature line, `Reminder · Ouroboros · written <when> · for <when>` (plus
 `· delivered <when>` when downtime held it back), and keeps the words verbatim,
 never rewritten, summarized or re-timed; the next turn reads the row as a host
-fact (`📋 [reminder]`), so Ouroboros knows what the owner was shown. A skill
+fact (type `reminder`), so Ouroboros knows what the owner was shown. A skill
 holding the owner's `notify_owner` grant speaks the same way in its own name: a
 `skill_notice` System row signed `Notice · <skill>`; under `project_notice`, a `project_notice` System row in the open Project it names; memory reads its words only as that skill's data. The Safety Supervisor does too, once
 per work, destination and level: when Ouroboros's identical re-issue goes ahead over a DANGEROUS
@@ -1871,8 +1871,10 @@ reviews create child tasks or prove execution.
   n`), each with its state and a time · tally line; only an opened row takes the
   tray. A reviewer is two lines: model (else the requested one, `requested · not
   reported`), counted or adviser, outcome; then its critical finding (or that it
-  is only in the full answer), else a note, else the engine's own cause, with
-  Read. A review Ouroboros itself could not complete (owner 01.11, #2516 taken:
+  is only in the full answer), else a note, else the engine's own cause (a
+  reviewer's own first words, where no verdict could be read from its answer),
+  with Read. A verdict the Light model read from a reviewer's story says so, and
+  Read opens the story, then that reading. A review Ouroboros itself could not complete (owner 01.11, #2516 taken:
   the review reaches the parent with its cause) says so in one line before its
   reviewers, with Read of its saved note, secrets masked; a reviewer it never
   sent, or whose outcome it lost, then adds no cause line. A narrow card (its own
@@ -2057,9 +2059,9 @@ Anatomy, top to bottom:
    Shift+Enter breaks the line (§3 "Controls and editable choices"). No option
    ever has to be the least wrong one: the text rides with an option click as
    the owner's remark, or goes alone as the owner's own answer. It uses the
-   card's own ink and surface tokens (never the legacy chat input), is capped
-   by the shared Python↔JS constant (`MAX_DECISION_COMMENT`), and disappears
-   the moment the card settles.
+   card's own ink and surface tokens (never the legacy chat input), takes text
+   of any length, as the chat composer does, and disappears the moment the card
+   settles.
    Origin-local drafts and frozen attempts persist across closure only with a
    persistent browser profile (older private WebViews erase them: Appearance above).
    Restore reads, never resends; storage failure warns to keep/copy words.
@@ -2252,7 +2254,7 @@ file (owner choice 1C/2A/3A/4A/5A/6A with mobile first-class).
   field stays focusable (read-only, not disabled) while files upload, so a phone
   keeps its keyboard. `/restart` typed with staged files stays the Restart
   command (the files ride its row); any other words are a message. A sent
-  message (words or files; a bare slash command is a command) is not yet saved:
+  message (words or files, never a bare host command) is not yet saved:
   if the socket closes, or the host refuses the frame, before its "Input saved"
   echo, the bubble says "Not confirmed as saved" with "Send again", which
   resends the same frame and id (the host rejoins it if it was saved after all,
@@ -2353,7 +2355,9 @@ value, never that card's token), narrower than a reply (680 px, 72 % of a wide c
 full width in a narrow panel and on a phone), the object radius, the rest shadow. Its head
 is an address: the sender (a Project's reference built by `project_reference.js`; `Main`
 from a work's room; `Another Main work` when a Main work writes where the reader is also
-in Main; `Another work` for a note saved before rooms were recorded), a decorative arrow,
+in Main; a place's own room name, then who opened the turn that work comes from: `· you` by
+the host's word alone, a name somebody chose in quotes, on a closed stack only where every
+note shares it; `Another work` for a note saved before rooms were recorded), a decorative arrow,
 the receiver (`this work` in a work's room; in Main the work's display name, its
 suggested name else its title, as the host stamped it when the note was written, so a
 renamed work keeps the old name on old notes; `this work` for rows before the stamp or a
@@ -2686,7 +2690,9 @@ the field returns the place to that.
 “Your accounts here” uses status: “It writes here as {label}
 · reads as {labels}”. Only users match confirmed accounts: unconfirmed senders
 offer “This is my account” via “This is me”; confirmed senders say “It writes here as
-you ({label})”, revoked by account-list Remove. Bots say “It writes here as the
+you ({label})”, revoked by account-list Remove. It takes back the pressed confirmation alone: one person
+on one account. Someone confirmed for several accounts has a row for each, then named with its account,
+and the done line says so when they still count here. Bots say “It writes here as the
 Ouroboros bot ({label})”, never “as you” or the confirm action. Pending/failed/
 malformed/undeclared identity adds nothing; reader-only names its readers. A confirmed
 account saved without a name shows the provider's name its senders here carry (username
@@ -2842,7 +2848,7 @@ narration, a late live row is dropped and renames nothing; a saved narration
 still competes, because history adds its row to the timeline. This never
 changes the earliest transcript anchor, explicit name, child identity or final
 lifecycle.
-The collapsed line names the recorded cause in the same words as the durable row and expanded body, so `Done with warnings` never stands beside an unrelated last action. A clean ending's summary replaces the last narration (owner 01.11 10:52, A). The badge means “look at this”. A loud leftover is an undelivered effect, a Safety-stopped send or command, a failed tool of unknown kind (including MCP/extensions), or a command killed by a signal or missing its declared output. Failed `PURE_READ_TOOLS` reads, commands that failed or timed out, argument refusals, unknown tools, and a failure its tool later got past where the record cannot say whether that was the same act (ARCHITECTURE §6.1) stay in details. A handled Git/review refusal shows its own warning detail without adding an error. `tool_error_words` names the first loud failure (step noun and what happened, not a tool name, raw result or path) and counts the rest; a row predating the flags keeps its recorded word. For a failed check show its cause as in its “Check did not pass” row if the receipt supports it, and the number of later passes. That row includes the command, if any; file observations have none. Disclose what an older record cannot tell. Successful calls fold
+The collapsed line names the recorded cause in the same words as the durable row and expanded body, so `Done with warnings` never stands beside an unrelated last action. A clean ending's summary replaces the last narration (owner 01.11 10:52, A). A fact that asks nothing of a person (nothing examined the result, a recorded check did not pass, a helper's result has no decision, only an earlier version was approved) takes neither that line nor an earlier episode's: the expanded body says it, where the card has one (owner 24.12, A). The badge means “look at this”. A loud leftover is an undelivered effect, a Safety-stopped send or command, a failed tool of unknown kind (including MCP/extensions), or a command killed by a signal or missing its declared output. Failed `PURE_READ_TOOLS` reads, commands that failed or timed out, argument refusals, unknown tools, and a failure its tool later got past where the record cannot say whether that was the same act (ARCHITECTURE §6.1) stay in details. A handled Git/review refusal shows its own warning detail without adding an error. `tool_error_words` names the first loud failure (step noun and what happened, not a tool name, raw result or path) and counts the rest; a row predating the flags keeps its recorded word. For a failed check show its cause as in its “Check did not pass” row if the receipt supports it, and the number of later passes. That row includes the command, if any; file observations have none. Disclose what an older record cannot tell. Successful calls fold
 into ONE evidence row per block (`N tool calls`, `N tool calls · M errors` once
 a call failed) at the first call's position and time, patched in place; its Details
 shows per-tool counts (`read_file ×3 · web_search`), and the phase (`calling`

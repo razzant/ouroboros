@@ -3,8 +3,7 @@
 Commit review freezes the task's browser/vision records once
 (``capture_commit_review_evidence``) and reads them back for a reconciled attempt;
 ``collect_review_evidence`` projects the durable commit review record of a
-task or checkout. Status renderers and the shared section helpers live in their
-leaves and are re-exported here.
+task or checkout.
 """
 
 from __future__ import annotations
@@ -16,32 +15,9 @@ import logging
 import pathlib
 from typing import Any, Dict, Optional
 
+from ouroboros.review_evidence_sections import _ACCEPT_NOTES_CAP
 from ouroboros.utils import truncate_within_limit
 log = logging.getLogger(__name__)
-
-
-# Commit-review status renderers: extracted to the ``review_status_projection``
-# leaf (module size gate); re-exported here so every historical import site keeps
-# resolving. The private ``_review_status_*`` renderers are part of that surface
-# — they are imported by name from this module today.
-from ouroboros.review_status_projection import (
-    build_review_projection as build_review_projection,
-)
-from ouroboros.review_status_projection import (
-    build_review_status_payload as build_review_status_payload,
-)
-from ouroboros.review_status_projection import (
-    _review_status_attempt_payload as _review_status_attempt_payload,
-)
-from ouroboros.review_status_projection import (
-    _review_status_attempt_to_dict as _review_status_attempt_to_dict,
-)
-from ouroboros.review_status_projection import (
-    _review_status_actor_summary as _review_status_actor_summary,
-)
-from ouroboros.review_status_projection import (
-    _review_status_message as _review_status_message,
-)
 
 
 def _commit_source_payload(ctx: Any, ref: dict, *, manifest: bool = False) -> dict:
@@ -453,20 +429,6 @@ def _continuation_to_dict(item: Any) -> Dict[str, Any]:
         "readiness_warnings": [str(x) for x in (getattr(item, "readiness_warnings", []) or [])],
     })
     return data
-
-
-# v7next F2.3a (D06): moved spans live in their owner leaves; re-exported
-# here so this facade stays the single import surface for callers and tests.
-from ouroboros.review_evidence_sections import (  # noqa: E402, F401 -- intentional public re-exports
-    _ACCEPT_NOTES_CAP,
-    _accept_effective_claims,
-    _accept_owner_directives,
-    _accept_receipt_exhibits,
-    _accept_cap,
-    _accept_task_contract,
-    _accept_verification_summary,
-    _owner_content_projection,
-)
 
 
 def evidence_material(deliveries: tuple) -> list:

@@ -20,15 +20,17 @@ def update_place(root, place_id: str, body: dict) -> dict:
     mapping = {"state": ("set_state", "state"), "wakes": ("set_wakes", "wakes"),
                "add_note": ("add_note", "text"), "remove_note": ("remove_note", "note_id"),
                "working_folder": ("set_working_folder", "working_folder"), "model": ("set_model", "model"),
-               "revoke_owner_account": ("revoke_owner_account", "platform_actor_id"),
                "circle_id": ("set_circle", "circle_id"), "description": ("set_description", "description")}
     for field, value in body.items():
         if field == "expected_revision":
             continue
         if field == "peer":  # a linked Ouroboros's two facts, {mine, may_start}: written here, by my human, only
             actions.append(("set_peer", value if isinstance(value, dict) and set(value) <= {"mine", "may_start"} else {}))
-        elif field == "confirm_owner_account":
-            if not isinstance(value, dict) or set(value) - {"platform_actor_id", "label", "account_id"}:
+        elif field in {"confirm_owner_account", "revoke_owner_account"}:
+            if field == "revoke_owner_account" and isinstance(value, str):  # a bare id: for the place's own account
+                value = {"platform_actor_id": value}
+            allowed_keys = {"platform_actor_id", "account_id", *(("label",) if field == "confirm_owner_account" else ())}
+            if not isinstance(value, dict) or set(value) - allowed_keys:
                 raise PlaceError("place_account_invalid")
             actions.append((field, value))
         else:

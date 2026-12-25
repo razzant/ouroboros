@@ -855,10 +855,11 @@
     },
     {
       "id": "anthropic.dispatch.no_proxy_session",
-      "route": "no_proxy uses a trust_env=False requests session on the native lane",
+      "route": "a process that may not look a proxy up sends by a trust_env=False requests session on the native lane",
       "spec": {
         "env": {
-          "ANTHROPIC_API_KEY": "anthropic-fixture-key"
+          "ANTHROPIC_API_KEY": "anthropic-fixture-key",
+          "OUROBOROS_PROXY_LOOKUP_FORBIDDEN": "1"
         },
         "transport": [
           {
@@ -897,7 +898,6 @@
               }
             ],
             "model": "anthropic::claude-sonnet-4.6",
-            "no_proxy": true,
             "timeout": 60.0
           }
         }

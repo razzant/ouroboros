@@ -2,7 +2,6 @@
 // outbox: restoration and recovery only GET; only a new owner press can POST. Drafts
 // save as they are typed and an emptied field releases them: no separate control
 // clears them (docs/DESIGN.md "Quiz card").
-import { MAX_DECISION_COMMENT } from './api_types.js';
 import { ANSWERABLE_QUIZ_STATES, hasAnswerFiles } from './question_presentation.js';
 import { fmt, tx, withPassiveLookups } from './i18n.js';
 import { openConfirmDialog } from './confirm_dialog.js';
@@ -28,9 +27,11 @@ function bounded(promise, ms, view) {
     return Promise.race([promise, timeout]).finally(() => { clearTimeout(timer); view.waits.delete(cancel); });
 }
 
+// `reason`: an earlier page still open in this browser refuses a record without it.
+const unsent = (draft = '') => ({ v: 1, draft, reason: '', attempt: null });
+
 function validRecord(value, quiz) {
-    if (!value || value.v !== 1 || typeof value.draft !== 'string' || typeof value.reason !== 'string'
-        || value.draft.length > MAX_DECISION_COMMENT || value.reason.length > MAX_DECISION_COMMENT) return false;
+    if (!value || value.v !== 1 || typeof value.draft !== 'string') return false;
     if (!value.attempt) return true;
     const body = value.attempt;
     return typeof body.request_id === 'string' && body.request_id.length > 0
@@ -38,8 +39,7 @@ function validRecord(value, quiz) {
         && (!Object.hasOwn(body, 'option_index') || (Number.isInteger(body.option_index) && body.option_index >= 0
             && body.option_index < quiz.options.length))
         && !Object.hasOwn(body, 'action')
-        && (!Object.hasOwn(body, 'comment') || (typeof body.comment === 'string' && body.comment.length <= MAX_DECISION_COMMENT))
-        && (!Object.hasOwn(body, 'reason') || (typeof body.reason === 'string' && body.reason.length <= MAX_DECISION_COMMENT));
+        && (!Object.hasOwn(body, 'comment') || typeof body.comment === 'string');
 }
 
 export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, onDomWrite, showToast = () => {},
@@ -51,11 +51,11 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         try {
             const store = storage();
             const raw = store?.getItem(attemptKey(quiz)) || store?.getItem(keyOf(quiz));
-            if (!raw) return { record: { v: 1, draft: '', reason: '', attempt: null }, storageFailed: false };
+            if (!raw) return { record: unsent(), storageFailed: false };
             const record = JSON.parse(raw);
             if (!validRecord(record, quiz)) throw new Error('Invalid local quiz reply');
             return { record, storageFailed: false };
-        } catch { return { record: { v: 1, draft: '', reason: '', attempt: null }, storageFailed: true }; }
+        } catch { return { record: unsent(), storageFailed: true }; }
     }
     function adopt(view, stored) {
         const changed = JSON.stringify(view.record.attempt) !== JSON.stringify(stored.record.attempt);
@@ -63,11 +63,8 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         if (changed || (view.record.attempt && !view.phase)) {
             view.note = ''; view.phase = view.record.attempt ? 'unknown' : '';
         }
-        if (!view.record.attempt) for (const [selector, value] of [
-            ['.chat-quiz-comment', view.record.draft], ['.chat-quiz-close-reason', view.record.reason],
-        ]) {
-            const field = view.card.querySelector(selector); if (field) field.value = value;
-        }
+        const field = view.record.attempt ? null : view.card.querySelector('.chat-quiz-comment');
+        if (field) field.value = view.record.draft;
         view.sizing?.sync();
         return changed;
     }
@@ -82,7 +79,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
                 store.removeItem(attemptKey(view.quiz)); store.removeItem(keyOf(view.quiz));
             } else if (operation === 'draft' || operation === 'refused') {
                 const draft = { ...view.record, attempt: null };
-                if (!draft.draft && !draft.reason) store.removeItem(keyOf(view.quiz));
+                if (!draft.draft) store.removeItem(keyOf(view.quiz));
                 else store.setItem(keyOf(view.quiz), JSON.stringify(draft));
                 if (operation === 'refused') {
                     const raw = store.getItem(attemptKey(view.quiz));
@@ -130,18 +127,16 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
             card.querySelector('.chat-quiz-comment-box')?.setAttribute('aria-busy',
                 sending || (held && view.phase === 'checking') ? 'true' : 'false');
             const field = card.querySelector('.chat-quiz-comment');
-            const reason = card.querySelector('.chat-quiz-close-reason');
             if (field) {
                 field.readOnly = held;
                 if (held && field.value !== record.draft) { field.value = record.draft; view.sizing?.sync(); }
             }
             const send = card.querySelector('.chat-quiz-send');
-            if (send && field) send.disabled = !ANSWERABLE_QUIZ_STATES.includes(card.dataset.state) || !String(field.value || '').trim() || String(field.value).length > MAX_DECISION_COMMENT;
+            if (send && field) send.disabled = !ANSWERABLE_QUIZ_STATES.includes(card.dataset.state) || !String(field.value || '').trim();
             const close = card.querySelector('.chat-quiz-close');
             if (close) close.disabled = held || !ANSWERABLE_QUIZ_STATES.includes(card.dataset.state) || Boolean(String(field?.value || '').trim());
-            if (reason) { reason.readOnly = held; if (held && reason.value !== record.reason) reason.value = record.reason; }
             // The recorded choice stays inert (chat_decision.setCardState keeps it focusable for a Reply's landing).
-            for (const selector of ['.chat-quiz-option', '.chat-quiz-send', '.chat-quiz-close', '.chat-quiz-close-submit', '.chat-quiz-dismiss'])
+            for (const selector of ['.chat-quiz-option', '.chat-quiz-send', '.chat-quiz-close', '.chat-quiz-dismiss'])
                 card.querySelectorAll(selector).forEach(button => button.setAttribute('aria-disabled',
                     held || button.classList.contains('chosen') ? 'true' : 'false'));
             card.querySelectorAll('.chat-quiz-option').forEach((button, index) =>
@@ -156,7 +151,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
     }
     function settle(view, frame) {
         if (!terminal(frame?.state)) return false;
-        view.record = { v: 1, draft: '', reason: '', attempt: null };
+        view.record = unsent();
         view.phase = ''; view.note = '';
         save(view, 'settled');
         accept(view.card, frame);
@@ -302,14 +297,12 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
                 return;
             }
             if (view.record.attempt) { paint(view); return; }
-            view.record = { v: 1, draft: card.querySelector('.chat-quiz-comment')?.value || '',
-                reason: card.querySelector('.chat-quiz-close-reason')?.value || '', attempt: null };
+            view.record = unsent(card.querySelector('.chat-quiz-comment')?.value || '');
             // Emptying the unsent words also releases a refusal about them; a frozen attempt never gets here.
-            if (!view.record.draft && !view.record.reason) view.note = '';
+            if (!view.record.draft) view.note = '';
             save(view, 'draft'); paint(view);
         };
         card.querySelector('.chat-quiz-comment')?.addEventListener('input', edited);
-        card.querySelector('.chat-quiz-close-reason')?.addEventListener('input', edited);
         check.addEventListener('click', () => { if (!check.disabled) void reconcile(view); });
         retry.addEventListener('click', async () => {
             if (retry.disabled) return;
@@ -333,16 +326,14 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
                 adopt(view, current); paint(view);
                 return;
             }
-            view.record = { v: 1, draft: '', reason: '', attempt: null }; view.phase = ''; view.note = '';
-            const field = card.querySelector('.chat-quiz-comment'), reason = card.querySelector('.chat-quiz-close-reason');
-            if (field) field.value = ''; if (reason) reason.value = '';
+            view.record = unsent(); view.phase = ''; view.note = '';
+            const field = card.querySelector('.chat-quiz-comment');
+            if (field) field.value = '';
             view.sizing?.sync();
             save(view, 'forget'); accept(card, null); paint(view);
         });
         const field = card.querySelector('.chat-quiz-comment');
-        const reason = card.querySelector('.chat-quiz-close-reason');
         if (field) field.value = view.record.draft;
-        if (reason) reason.value = view.record.reason;
         view.sizing?.sync();
         if (terminal(card.dataset.state)) settled(card);
         else { paint(view); if (view.record.attempt) void reconcile(view); }
@@ -351,7 +342,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         const view = views.get(card);
         if (!view) return;
         if (terminal(card.dataset.state)) {
-            view.record = { v: 1, draft: '', reason: '', attempt: null }; view.phase = ''; view.note = ''; save(view, 'settled');
+            view.record = unsent(); view.phase = ''; view.note = ''; save(view, 'settled');
             // A settled card has dropped its answer field; its sizing observers go with it.
             view.sizing?.dispose(); view.sizing = null;
         }
@@ -362,13 +353,11 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         if (!view || !canUse(card) || card.dataset.pending === '1' || view.record.attempt || !ANSWERABLE_QUIZ_STATES.includes(card.dataset.state)) return;
         const stored = load(quiz);
         if (stored.record.attempt) { adopt(view, stored); paint(view); void reconcile(view); return; }
-        if (String(text).length > MAX_DECISION_COMMENT) return;
         // Read-only fields retain verbatim bytes. A new deliberate submission gets
         // a new ID; the recovery button alone can reuse this frozen body.
         view.record = { ...view.record,
             dispatch: null,
             draft: card.querySelector('.chat-quiz-comment')?.value || '',
-            reason: card.querySelector('.chat-quiz-close-reason')?.value || '',
             attempt: { request_id: nonce(),
                 decision_id: `quiz:${quiz.taskId}:${quiz.quizId}`,
                 ...(Number.isInteger(index) ? { option_index: index } : {}),

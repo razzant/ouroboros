@@ -423,7 +423,7 @@ def test_a_namespaced_registry_offer_installs_beside_a_same_leaf_skill(skills_br
             # The queue accepts the full slug before the adapter names the installed folder.
             landed_digest = "b" * 64
             skills.set_skills([*LISTING, {
-                "name": "steipete__weather", "source": "clawhub", "registry_slug": "steipete/weather",
+                "name": "weather-steipete", "source": "clawhub", "registry_slug": "steipete/weather",
                 "source_key": registry_key, "version": "1.0.4", "enabled": True, "review_status": "clean",
                 "executable_review": True, "content_hash": landed_digest, "manifest_file": "SKILL.md",
                 "grants": {"all_granted": True},
@@ -443,7 +443,7 @@ def test_a_namespaced_registry_offer_installs_beside_a_same_leaf_skill(skills_br
         assert [path for path, _ in skills.posts] == ["/api/skill-catalog/install"], "no separate uninstall"
         expect(claw).to_contain_text("On · v1.0.4")
         _tab(page, "installed")
-        expect(page.locator('.skills-card[data-skill="steipete__weather"]')).to_be_visible()
+        expect(page.locator('.skills-card[data-skill="weather-steipete"]')).to_be_visible()
         expect(page.locator('.skills-card[data-skill="weather"]')).to_be_visible()
     finally:
         if skills:

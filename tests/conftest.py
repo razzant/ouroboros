@@ -1835,7 +1835,7 @@ def _fail_if_the_password_resolver_leaked(item):
         return
     server_auth.get_configured_network_password = _PRISTINE_PASSWORD_RESOLVER or (
         lambda: server_auth.resolve_network_password(
-            os.environ.get(server_auth.NETWORK_PASSWORD_KEY, ""), server_auth.load_settings))
+            os.environ.get(server_auth.NETWORK_PASSWORD_KEY, ""), server_auth._saved_password))
     pytest.fail(f"{item.nodeid} left ouroboros.server_auth.get_configured_network_password patched "
                 f"({type(current).__name__}); a started patch was never stopped", pytrace=False)
 

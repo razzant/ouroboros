@@ -8,7 +8,7 @@ Architecture, constitution and procedure flows receive applicable governance as 
 
 **Review surfaces.** Briefs per layer (`tools/governance_context.py`, `review_body_fact.layer_for`), body tiers and the universal core/foreign section: ARCHITECTURE §6 "Governance delivery".
 
-**Plan review.** Body governance follows declared `affected_paths`, never prose or plan kind (P5): a path into the installed repo or recognized copy, or folderless research with explicit `context_requires_self_body_docs=true` and accepted `task_design_source` — never Main/cwd or `[]` alone. Reviewers of a body plan must read BIBLE and ARCHITECTURE in full, regardless of the planner's context mode. Required assembly failures raise `PlanPacketError`; unattached evidence stays named; a repeat seat continues only from its own retained thread or delivery and reply (`continued=true`); an unreadable source means a fresh send recorded as `continued=false`, never a borrowed or invented transcript (ARCHITECTURE §6 "Plan construction and review", `tools/plan_packet.py`).
+**Plan review.** Body governance follows declared `affected_paths`, never prose or plan kind (P5): a path into the installed repo or recognized copy, or folderless research with explicit `context_requires_self_body_docs=true` and accepted `task_design_source` — never Main/cwd or `[]` alone. Reviewers of a body plan must read BIBLE, the key invariants and the frozen contracts in full, regardless of the planner's context mode. The declared paths then choose the chapters that own those files and the sections that name them, and every other chapter is named: by the Body Map for a seat with tools, by the packet index for a seat without. What a packet's window had no room for is named in the packet and on that participant's row (`tools/plan_body_pack.py`). Required assembly failures raise `PlanPacketError`; unattached evidence stays named; a repeat seat continues only from its own retained thread or delivery and reply (`continued=true`); an unreadable source means a fresh send recorded as `continued=false`, never a borrowed or invented transcript (ARCHITECTURE §6 "Plan construction and review", `tools/plan_packet.py`).
 
 **DESIGN delivery.** Authors get the bible before mutation in every mode. Sessions on the work's folder use the same scoped reader after root preparation, pinning view/path/SHA from one read in start instructions, not the work order. Plans get headings; plan/CODE/coupling/preflight use installed governance. ARCHITECTURE §6.4 owns packet selection, fitting and gaps. A map gives a packet no reader and proves no reading or application.
 
@@ -23,7 +23,7 @@ The context-delivery registry:
 | Preflight (`review_change(surface=preflight)`: one named row over the system repository's worktree) | the `review_change` body row | as BIBLE | as BIBLE |
 | The coupling question (Part 2 of the retrieving seat's brief, `tools/review_brief_coupling.py`) | full tier 1 beside the `Coupling questions` section, in every context mode | tier 3 navigation | tier 2 within the usable-window share |
 | Skill review (`review_change(subject="skill")`) | full inline (packet) / declared mandatory full read (retrieving) | tier 3 navigation | tier 2: owed chapters + selected contracts |
-| Plan review (`tools/plan_review.py`) | body only: mandatory full read (staged on managed engines); inline for packets or if staging fails. No other plan gets a map | as BIBLE | by attachment only |
+| Plan review (`tools/plan_review.py`) | body only: mandatory full read (staged on managed engines); inline for packets or if staging fails. No other plan gets a map | body only: §10 and §11 as BIBLE; the chapters that own a declared file and the sections that name one, where a seat with tools starts and which a packet carries as far as its window holds; the rest by the Map or the packet index | the same choice for a chapter that owns a declared file; else by attachment |
 | Deep self-review (`deep_self_review.py`) | full tier 1 on both deliveries | tier 3 navigation | tier 2 within the row's share (ARCHITECTURE §6 "Deep self-review") |
 
 `tools/scope_required_sources.py` sets a body reading floor, not a ceiling; core manifests stay empty and staged diffs complete. Reading coverage and window size never change review authority or buy another review: coverage is diagnostic, window size only shapes delivery, and the mind decides further reads (DEVELOPMENT §5 "Review pool and paid cycles"). `plan_ask.planning_roots` and `read_admission` bind planning roots and attachments (data roots: own stores only), so external plans never fall back to Ouroboros and user-managed skill paths only classify (`denied_path`, never self-modification or attachable evidence).
@@ -34,7 +34,7 @@ Review history keeps the operative contract, current author/critic statuses and 
 
 ### Invariant: Exact premises with explicit source ownership
 
-Plan from the complete retained room — both speakers, options and answers exact (`dialogue_evidence.py`, `ouroboros/tools/plan_dialogue.py`) — with no independent dialogue byte cap, never from the bounded post-consolidation reader or the owner-directive ledger (`review_evidence._accept_owner_directives`). JSONL records and chat line selectors split on physical LF only, never inside valid Unicode.
+Plan from the complete retained room — both speakers, options and answers exact (`dialogue_evidence.py`, `ouroboros/tools/plan_dialogue.py`) — with no independent dialogue byte cap, never from the bounded post-consolidation reader or the owner-directive ledger (`_accept_owner_directives`). JSONL records and chat line selectors split on physical LF only, never inside valid Unicode.
 
 ### Invariant: Compaction must earn its rewrite
 
@@ -72,7 +72,7 @@ Applicable body governance reaches review/reasoning whatever the `touched_paths`
 
 A new flow reasoning about structure, architecture or standards must:
 
-1. Explicitly deliver Architecture as a row of the registry above: `ARCHITECTURE.md` whole, or the Body Map with its chapters readable at their addresses (plus BIBLE.md for constitutional reasoning).
+1. Explicitly deliver Architecture as a row of the registry above: `ARCHITECTURE.md` whole, the Body Map with its chapters readable at their addresses, or for a reader without tools the chosen chapters with an index that names the rest (plus BIBLE.md for constitutional reasoning).
 2. Log a warning when it is missing/unavailable — never skip silently; an unfit required artifact fails assembly ("No silent truncation").
 3. Add a presence test on the assembled prompt/context (enforcing surface; CHECKLISTS item 22 `context_building`, advisory, backstops review).
 

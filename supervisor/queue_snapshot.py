@@ -29,11 +29,9 @@ from supervisor.task_admission import (
     restore_terminalization_retry_rows,
     restored_handoff_unproven,
 )
+from supervisor.ended_work_helpers import cancelled_after_look
 from supervisor.queue_transitions import clear_budget_root_fence_for_settled_tree, sweep_orphaned_budget_fences
-from supervisor.task_lifecycle import (
-    _cancel_result_fields,
-    restore_queue_fences, snapshot_acceptance_roots,
-)
+from supervisor.task_lifecycle import restore_queue_fences, snapshot_acceptance_roots
 
 
 def _queue():
@@ -724,7 +722,7 @@ def _refuse_restore_invalid_fences(snapshot_pending: list, *, budget: bool = Fal
     number of retained rows.
     """
     from ouroboros.task_results import (
-        _TRULY_TERMINAL_STATUSES, STATUS_CANCELLED, load_task_result, write_task_result,
+        _TRULY_TERMINAL_STATUSES, STATUS_CANCELLED, load_task_result, task_result_ended, write_task_result,
     )
     from supervisor.events_budget import (
         HOLD_INVALID_ACCEPTANCE_FENCE_SNAPSHOT, HOLD_INVALID_BUDGET_FENCE_SNAPSHOT,
@@ -781,12 +779,10 @@ def _refuse_restore_invalid_fences(snapshot_pending: list, *, budget: bool = Fal
     try:
         for task in ([] if budget else snapshot_pending):
             task_id = str(task.get("id") or "")
-            if task_id and task_id in cancelled:
-                existing = load_task_result(_queue().DRIVE_ROOT, task_id) or {}
+            if task_id and task_id in cancelled and not task_result_ended(load_task_result(_queue().DRIVE_ROOT, task_id)):
                 write_task_result(
-                    _queue().DRIVE_ROOT, task_id, STATUS_CANCELLED,
-                    **_cancel_result_fields(
-                        task, existing=existing,
+                    _queue().DRIVE_ROOT, task_id, STATUS_CANCELLED, **cancelled_after_look(
+                        _queue(), task, task_id,
                         result="Task was not restored because its acceptance-fence snapshot was invalid."),
                 )
     except Exception:
@@ -1405,7 +1401,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
     from supervisor.restart_retention import conserve_unreadable_pending
     from ouroboros.task_results import (
         _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED, STATUS_CANCELLED,
-        load_task_result, write_task_result,
+        load_task_result, task_result_ended, write_task_result,
     )
 
     fenced_roots, malformed_fences, malformed_budget = fences
@@ -1439,15 +1435,16 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
                 dict(task), _queue().DRIVE_ROOT, reason=HOLD_ROOT_ACCEPTANCE_FENCED,
                 detail="the root entered acceptance review; the saved pause is retained, not cancelled")
             acceptance_held.append(task_id)
+        elif fenced and task_result_ended(load_task_result(_queue().DRIVE_ROOT, task_id)):
+            skipped_terminal += 1  # its own ending stands: no refusal is written over it
+            continue
         elif fenced:
             skipped_fenced.append(task_id)
             try:
-                existing = load_task_result(_queue().DRIVE_ROOT, task_id) or {}
                 stored = write_task_result(
-                    _queue().DRIVE_ROOT, task_id, STATUS_CANCELLED,
-                    **_cancel_result_fields(task, existing=existing,
-                        result="Task was not restored after restart because its root had entered acceptance review.",
-                    ),
+                    _queue().DRIVE_ROOT, task_id, STATUS_CANCELLED, **cancelled_after_look(
+                        _queue(), task, task_id,
+                        result="Task was not restored after restart because its root had entered acceptance review."),
                 )
                 if not isinstance(stored, dict) or stored.get("status") != STATUS_CANCELLED:
                     raise RuntimeError("Acceptance cancellation was not confirmed")

@@ -347,7 +347,7 @@ def test_a_failed_terminal_file_preparation_stamps_the_artifact_axis_with_its_bu
 def test_effective_result_preserves_workspace_patch_kind_with_child_drive(tmp_path, monkeypatch):
     from pathlib import Path
     from ouroboros.artifacts import copy_file_to_task_artifacts
-    from ouroboros.cli import _patch_from_result
+    from ouroboros.cli import _patch_bytes_from_result
     from ouroboros.task_results import STATUS_COMPLETED
     from ouroboros.task_status import load_effective_task_result
 
@@ -402,8 +402,8 @@ def test_effective_result_preserves_workspace_patch_kind_with_child_drive(tmp_pa
     with task_file_client(parent) as http:
         client, _ = use_cli_http(monkeypatch, http)
         public = http.get(f"/api/tasks/{task_id}").json()
-        expected_patch = Path(patch_artifacts[0]["path"]).read_bytes().decode("utf-8")
-        assert _patch_from_result(client, task_id, public, strict=True) == expected_patch
+        expected_patch = Path(patch_artifacts[0]["path"]).read_bytes()
+        assert _patch_bytes_from_result(client, task_id, public, strict=True) == expected_patch
 
 
 
@@ -657,28 +657,24 @@ def test_an_entry_whose_first_read_fails_lets_the_row_decide_under_the_lock(tmp_
     assert reads[0] == {"strict": True} and load_task_result(data, "unread") == reopened
 
 
-def test_a_queued_stop_after_the_entry_settles_missing_never_the_earlier_capture(tmp_path):
-    """#3248's known residual: only the finish, a running task's Stop or a closure captures the entered tree. A Stop
-    of the row queued again after its entry captures nothing, so the row settles ``missing``; the earlier capture
-    stays history with its bytes and is never offered as the current one."""
-    import pytest
-
+def test_a_queued_stop_after_the_entry_captures_the_entered_tree_beside_the_earlier_capture(tmp_path):
+    """The finish, a running task's Stop, a closure and a Stop of the row queued again after its entry (#3248) all
+    capture the entered tree; the earlier capture stays history with its bytes, never offered as the current one."""
     from ouroboros.headless import current_workspace_manifest, reopen_capture_at_entry
     from ouroboros.task_results import load_task_result
-    from supervisor.cancel_publication import _cancel_result_fields
+    from supervisor.ended_work_helpers import cancelled_after_look
 
     data, _taken, manifest = _entering(tmp_path, "queued-stop")
     reopen_capture_at_entry(data, "queued-stop")
     entered = load_task_result(data, "queued-stop")
-    write_task_result(data, "queued-stop", "cancelled", _cancel_observed=True, **_cancel_result_fields(
-        {"id": "queued-stop", "workspace_root": entered["workspace_root"]}, existing=entered, result="Stopped."))
+    parked = {"id": "queued-stop", "admitted_dispatch": "possible", "workspace_root": entered["workspace_root"]}
+    write_task_result(data, "queued-stop", "cancelled", _cancel_observed=True, **cancelled_after_look(
+        SimpleNamespace(DRIVE_ROOT=data, _task_drive_for_task=lambda *_a: data), parked, "queued-stop", result="Stopped."))
     row = load_task_result(data, "queued-stop")
-    settled = (row["status"], row["artifact_status"], row["artifact_bundle"]["status"])
-    assert settled == ("cancelled", "missing", "missing")
+    assert row["status"] == "cancelled" and row["artifact_status"].startswith("ready"), row
     assert manifest.is_file() and str(manifest) in {
         item["path"] for item in row["artifacts"] if item.get("kind") == "workspace_capture_history"}
-    with pytest.raises(FileNotFoundError, match="current capture has not been published"):
-        current_workspace_manifest(data, "queued-stop", row)
+    assert current_workspace_manifest(data, "queued-stop", row)
 
 
 def test_task_artifact_endpoint_serves_only_declared_artifacts(tmp_path):

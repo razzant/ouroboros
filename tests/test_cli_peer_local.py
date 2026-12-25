@@ -33,6 +33,7 @@ import pytest
 
 from ouroboros import cli, platform_layer, platform_tcp_owner, server_entrypoint, server_process
 from ouroboros.platform_tcp_owner import TcpRow
+from ouroboros.process_custody import process_fingerprint
 
 _REPO = pathlib.Path(__file__).resolve().parents[1]
 _WINDOWS = pytest.mark.skipif(sys.platform != "win32", reason="live Winsock options and the Win32 TCP table")
@@ -239,7 +240,7 @@ def test_without_a_live_main_binding_no_link_command_connects_anywhere(recorded,
     owner, state = loopback(_owner), installation.root / "state"
     if recorded == "replaced":  # the recorded identity no longer names a running process
         binding = _record_main(installation.root, owner.port)
-        binding["fingerprint"]["creation_time" if os.name == "nt" else "start_time"] = "1"
+        binding["fingerprint"].update({"creation_time": "1"} if os.name == "nt" else process_fingerprint(os.getppid()))
         (state / "server_port.bindings.json").write_text(json.dumps({"main": binding}), encoding="utf-8")
     if recorded == "launcher_only":
         (state / "server_port").write_text(str(owner.port), encoding="utf-8")

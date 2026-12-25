@@ -16,11 +16,12 @@ from starlette.background import BackgroundTask
 
 from ouroboros import deployment_policy as _deployment_policy, get_version
 from ouroboros.gateway._helpers import (boot_precondition, json_error, json_exception, request_drive_root,
-                                        request_json_or, request_repo_dir, run_sync_to_completion)
+                                        request_json_or, request_repo_dir, run_sync_to_completion, unopened_error)
 from ouroboros.gateway.ws import broadcast_ws_sync
 from ouroboros.gateway import update_progress
 from ouroboros.git_observation import local_git_objects
-from ouroboros.server_control import owner_chat_command, request_owner_restart, restart_consumer_is_live
+from ouroboros.owner_commands import read_command
+from ouroboros.server_control import request_owner_restart, restart_consumer_is_live
 from ouroboros.utils import utc_now_iso
 from supervisor.git_ops_updates import boot_checkout_refusal, fetching_update_check
 
@@ -188,7 +189,7 @@ async def api_command(request: Request) -> JSONResponse:
     try:
         body = await request.json()
         cmd = body.get("cmd", "")
-        panic = owner_chat_command(cmd) == "/panic"
+        panic = read_command(cmd).name == "/panic"
         # A real emergency stop outranks the note door: a body carrying an actual `/panic` command is handled as
         # the command whatever else it names, while a note's own words (a `/panic` inside `text`) stay literal data.
         if "author" in body and not panic:  # an agent's note: literal text, never a command (§15)
@@ -268,13 +269,13 @@ async def api_command(request: Request) -> JSONResponse:
                 send_kwargs["task_metadata"].update(reply_excerpt=reply["excerpt"], reply_reference=reply)
             # Publication precedes readiness. Bind the independent owner, keeping
             # this transport's metadata if the supervisor becomes ready meanwhile.
-            if bridge is None or str(cmd).strip().lower() == "/restart":
+            if bridge is None or read_command(cmd).name == "/restart":
                 callback = getattr(request.app.state, "startup_owner_command", None)
                 action = callback(cmd, send_kwargs=send_kwargs) if callable(callback) else None
                 if action is not None:
                     return JSONResponse({"status": "ok"}, background=BackgroundTask(action))
             if bridge is None:
-                return json_error("Complete provider setup before sending this command.", 409, accepted=False)
+                return unopened_error(request.app.state, "Complete provider setup before sending this command.")
             bridge.ui_send(cmd, **send_kwargs)
             if visible_task_id:
                 _RECENT_VISIBLE_COMMANDS[visible_task_id] = time.monotonic()

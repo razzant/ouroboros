@@ -259,6 +259,7 @@ def test_cancel_workspace_task_records_terminal_artifact_state(tmp_path, monkeyp
     workspace.mkdir()
     task = {
         "id": "workspacecancel",
+        "admitted_dispatch": "none",  # never handed to a worker: there is no work of its own to look for
         "chat_id": 0,
         "workspace_root": str(workspace),
         "metadata": {"workspace_root": str(workspace)},

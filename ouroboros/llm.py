@@ -118,7 +118,6 @@ from ouroboros.request_wire_recovery import (
     request_wire_scoped,
 )
 from ouroboros.request_wire_recovery import resolve_temperature_hint
-from ouroboros.transport_custody import is_loopback_base_url  # noqa: F401
 from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS  # noqa: F401 -- historical public import surface
 from ouroboros.usage_accounting import (
     AttemptRequest,  # noqa: F401
@@ -315,7 +314,12 @@ class LLMClient(
         tools_optional: bool = False,
         default_response_format: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """Single LLM call returning (message, usage); no_proxy avoids macOS fork proxy crashes.
+        """Single LLM call returning (message, usage).
+
+        ``no_proxy`` asks for three things: a client of this one call, closed after it (a caller whose ``LLMClient``
+        lives for one call leaves no cached one open), no live catalogue read before the send, and no live tariff read
+        after it. It does not choose the way to the provider: the process and the address do
+        (``net_transport.reaches_directly``).
 
         ``response_format`` (e.g. ``{"type": "json_object"}``) is request intent: the
         OpenAI-compatible/OpenRouter lanes carry it; local, Anthropic-native and GigaChat
@@ -369,8 +373,8 @@ class LLMClient(
                     bind_projected_originals(messages, model, {}), tools, max_tokens, tool_choice, **local_kwargs,
                 )
             else:
-                # The spawner's transport policy (``utils.transport_no_proxy``): a forked child
-                # avoids OS proxy lookup; a spawned carrier keeps the server's policy.
+                # The spawner's transport policy (``utils.transport_no_proxy``): a child forked on macOS sends by a
+                # client of one call, whoever asks.
                 no_proxy = no_proxy or transport_no_proxy()
                 target = self._resolve_remote_target(model)
                 # An original reaches the resolved address or none, never a redirect's.
@@ -435,9 +439,9 @@ class LLMClient(
         *,
         tools_optional: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """Async remote chat; no_proxy keeps forked macOS workers off OS proxy APIs.
+        """Async remote chat.
 
-        Temperature hints, resource waiting and caller conversation identity
+        ``no_proxy``, temperature hints, resource waiting and caller conversation identity
         follow ``chat``'s effective-route contract, and so does a service call's effort."""
         from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
@@ -510,7 +514,7 @@ class LLMClient(
             with capture_attempt_ids() as attempt_ids:
                 result = await self._chat_anthropic_async(
                     target, messages, tools, reasoning_effort,
-                    max_tokens, tool_choice, temperature, no_proxy, timeout,
+                    max_tokens, tool_choice, temperature, timeout,
                     **({"stream": True} if stream else {}),
                 )
             result[1]["ledger_attempt_ids"] = list(attempt_ids)
@@ -523,19 +527,19 @@ class LLMClient(
             with capture_attempt_ids() as attempt_ids:
                 result = await asyncio.to_thread(
                     self._chat_gigachat, target, messages, tools, reasoning_effort,
-                    max_tokens, tool_choice, temperature, no_proxy, timeout,
+                    max_tokens, tool_choice, temperature, timeout,
                 )
             result[1]["ledger_attempt_ids"] = list(attempt_ids)
             return result
         from ouroboros.llm_routing import configured_window
         from ouroboros.llm_ollama import OllamaProgramChanged, chat_ollama_async, is_ollama_async, route_notices
         retired_attempt_ids = []
-        if await is_ollama_async(target, no_proxy=no_proxy, before_send=True):
+        if await is_ollama_async(target, before_send=True):
             try:
                 with capture_attempt_ids() as attempt_ids:
                     result = await chat_ollama_async(
                         target, omit_unmapped_originals(messages, "native Ollama chat", target), tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                        no_proxy=no_proxy, timeout=timeout, stream=stream, model_role=model_role,
+                        timeout=timeout, stream=stream, model_role=model_role,
                         window=configured_window(target), response_format=response_format,
                         **({"tools_optional": tools_optional} if tools_optional else {}))
                 result[1]["ledger_attempt_ids"] = list(attempt_ids)

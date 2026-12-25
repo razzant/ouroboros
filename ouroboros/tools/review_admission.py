@@ -16,9 +16,8 @@ rollback + retry).
 
 One brief, two parts (PR-3 B): there is no scope role. Every seat answers the
 change (Part 1); a seat that retrieves also answers the coupling
-questions (Part 2) in the same brief — ``build_two_part_brief`` is the pure
-builder over a frozen subject, ``assemble_packet_prompt`` the packet seat's
-Part-1 prompt, ``retrieving_brief_for_seat`` the retrieving seat's brief
+questions (Part 2) in the same brief — ``assemble_packet_prompt`` is the packet
+seat's Part-1 prompt, ``retrieving_brief_for_seat`` the retrieving seat's brief
 (``review_brief_coupling``). A retrieving seat is never fit-checked against a
 packet limit: its brief carries the diff, the touched manifest and the
 required-source manifest, and the reviewer reads the rest itself.
@@ -44,7 +43,6 @@ $0 refusal naming the binding fence.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import pathlib
@@ -615,9 +613,7 @@ def counted_retrieving_seats(row_plan: dict, api_indices: Sequence[int]) -> Tupl
 
 # ---------------------------------------------------------------------------
 # One brief, two parts (PR-3 B): the packet seat's prompt and the retrieving
-# seat's brief are assembled here, one builder each, and ``build_two_part_brief``
-# is the pure entry over a frozen subject that an operator can call outside the
-# gate (step R: build the brief of an old subject and hand it to sessions).
+# seat's brief are assembled here, one builder each.
 # ---------------------------------------------------------------------------
 
 # The packet prompt is assembled STABLE-FIRST for provider prompt caching: fixed
@@ -690,7 +686,7 @@ def assemble_packet_prompt(*, layer: str, checklist_section: str, governance: An
     """The packet seat's Part-1 prompt: ``(prompt, stable_prefix_len)``. The stable
     governance prefix is byte-identical across rounds and becomes the cache-marked
     block; the change-class governance block opens the dynamic half."""
-    from ouroboros.tools.review_helpers import anti_pattern_lock_guard, review_preamble
+    from ouroboros.tools.review_helpers import REPO_ANTI_PATTERN_LOCK_GUARD, review_preamble
     from ouroboros.triad_review import REVIEW_JSON_ARRAY_CONTRACT
 
     stable_inline = str(getattr(governance, "stable_inline", "") or "")
@@ -701,7 +697,7 @@ def assemble_packet_prompt(*, layer: str, checklist_section: str, governance: An
                                           str(getattr(governance, "navigation", "") or "")) if part.strip())
     stable = PACKET_TEMPLATE_STABLE.format(
         preamble=review_preamble(layer),
-        json_contract=REVIEW_JSON_ARRAY_CONTRACT, anti_pattern_lock_guard=anti_pattern_lock_guard(layer),
+        json_contract=REVIEW_JSON_ARRAY_CONTRACT, anti_pattern_lock_guard=REPO_ANTI_PATTERN_LOCK_GUARD,
         checklist_section=checklist_section,
     ) + (f"\n{stable_inline}\n" if stable_inline.strip() else "")
     dynamic = (f"{tail}\n\n" if tail else "") + PACKET_TEMPLATE_DYNAMIC.format(
@@ -717,7 +713,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
     """``(every seat, packet, retrieving)``: what the review contract (``commit_gate.commit_review_contract_fingerprint``)
     counts of the change brief on ``layer``, a delivery's part built only when ``packet`` / ``retrieving`` seats sit:
     each owner's seat-visible text rendered over fixed placeholder data in its branches, a round-dependent section in
-    every round, and on the body the diff pulse's judgment question and growth rule. The subject, the author's words,
+    every round, and on the body the diff pulse's judgment question and size rules. The subject, the author's words,
     host records (the pulse's counts and paths too) and guide bodies are data; the session and native wrappers are
     their owners' (``seat_brief_material``)."""
     from types import SimpleNamespace
@@ -725,7 +721,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
     from ouroboros.owner_words import reviewer_words_material
     from ouroboros.review_words import words_material
     from ouroboros.preflight_receipts import execution_material
-    from ouroboros.reference_books import BOOK_GROWTH_RULE, CHAPTER_BAND_RULE
+    from ouroboros.reference_books import CHAPTER_BAND_RULE, SIZE_RULE
     from ouroboros.review import DIFF_PULSE_QUESTION
     from ouroboros.review_evidence import evidence_material
     from ouroboros.review_history_brief import history_material
@@ -740,7 +736,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
 
     every = [*intent_material(), *wave_label_material(), *round_material(), *history_material(), *words_material(),
              *reviewer_words_material(), *execution_material(), *managed_material((True,)), *plan_of_work_material(),
-             *((DIFF_PULSE_QUESTION, BOOK_GROWTH_RULE, CHAPTER_BAND_RULE) if layer == "body" else ())]
+             *((DIFF_PULSE_QUESTION, SIZE_RULE, CHAPTER_BAND_RULE) if layer == "body" else ())]
     if not packet:
         return every, [], [*retrieving_material(layer), *evidence_material(("session", "native")),
                            *managed_material((False,))] if retrieving else []
@@ -956,163 +952,6 @@ def prepare_retrieving_seats(ctx: Any, row_plan: dict, models: list, row_routes:
                                          "sha")}})
     row_plan.update(session_tasks=session_tasks, session_policies=session_policies, brief_shas=brief_shas)
     return row_plan, retrieving_manifests, brief_texts, None
-
-
-def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str] = None, goal: str = "",
-                         scope: str = "", author_questions: Sequence[str] = (), commit_message: str = "",
-                         review_rebuttal: str = "", review_history: Sequence[dict] = (),
-                         coupling_history: Sequence[dict] = (), owner_words: str = "",
-                         task_evidence_section: str = "", drive_root: Any = None, task_id: str = "",
-                         source_root: str = "", coupling_only: bool = False,
-                         preflight_execution: Optional[dict] = None, attempts_root: Any = None) -> dict:
-    """The brief ONE seat would receive for a frozen subject — pure over the
-    subject, callable outside the gate (step R).
-
-    ``frozen_subject`` is a ``review_subject.FrozenSubject`` (its ``review_root``
-    is read, its ``spec.governance_root`` governs, its ``diff_text`` is the
-    change); ``seat`` is a ``ReviewSlot``/``ConfiguredReviewerSlot``-like object or a
-    row dict (``slot_id``, ``model``, ``route``, ``retrieves``, ``subagent_id``,
-    ``session_profile``, ``use_local``). ``author_questions`` ride the goal
-    section as the author's own questions to the panel. Returns ``{"system",
-    "user", "parts", "sha", "delivery", "manifest", "stable_prefix_len"}``:
-    ``system`` is the whole brief text a seat is sent (the packet prompt behind
-    the constitutional head for a packet seat, the two-part brief for a
-    retrieving seat), ``user`` the one user turn every seat opens with, ``sha``
-    = ``{"brief", "change_prompt_sha", "coupling_brief_sha"}``.
-    ``preflight_execution`` is the frozen test execution exhibit a gate wave renders; the
-    pulse uses the wave's reader; live measurements are not bound to the subject. The reviewing work's plan
-    (``plan_delivery.plan_of_work_section``) is not among its inputs. A retrieving seat's paged and
-    history sources are stored under ``source_root``, by default the canonical ``drive_root`` the gate uses.
-    """
-    from ouroboros.review_ledger import seat_parts
-    from ouroboros.tools import review as _rv
-    from ouroboros.tools.review_brief_coupling import BriefIntent
-    from ouroboros.tools.review_helpers import (
-        build_rebuttal_section, build_scope_section, goal_forms, goal_with_author_questions, review_subject_pulse)
-    from ouroboros.tools.review_multi_model import TRIAD_USER_TURN, triad_api_messages
-    from ouroboros.review_records import ReviewSlot
-    from ouroboros.review_history import wave_preparation
-    from ouroboros.review_history_brief import history_choice, packet_reader, shortened
-
-    def _field(name: str, default: Any = "") -> Any:
-        if isinstance(seat, dict):
-            return seat.get(name, default)
-        return getattr(seat, name, default)
-
-    layer = str(layer or getattr(frozen_subject.spec, "layer", "") or "body")
-    review_root = pathlib.Path(frozen_subject.review_root)
-    governance_root = pathlib.Path(frozen_subject.spec.governance_root or review_root)
-    parts = tuple(seat_parts(seat, coupling_only=coupling_only))
-    checklist_section = _rv._load_checklist_section(layer)
-    # The author's questions and the prior rounds are rendered by the owners the
-    # gate and review_change use (D5-004): the text here IS the text a seat is sent.
-    from ouroboros.preflight_receipts import execution_section
-
-    goal_text, execution = goal_with_author_questions(goal, author_questions), execution_section(preflight_execution)
-    pulse = review_subject_pulse(review_root, layer, frozen_subject.managed, frozen_subject)
-    goals = goal_forms(goal_text, scope, commit_message, owner_words, preflight_execution, pulse)
-    scope_section = build_scope_section(scope)
-    rebuttal_section = build_rebuttal_section(review_rebuttal)
-    # The task's one dispute, found as the gate prepares a new wave (cold: the ledger index and the task's own folder
-    # ``attempts_root``, its comparison computed); a prepared or paid history passes as it was given.
-    if not (isinstance(review_history, dict) and review_history.get("kind") == "review_dispute_history"):
-        review_history = wave_preparation(None, frozen_subject, review_history, drive=drive_root, own=attempts_root,
-                                          task=task_id, surface=str(frozen_subject.spec.surface or "change"))
-    choice = history_choice(review_history, drive_root=drive_root, repo_root=frozen_subject.spec.root, task_id=task_id,
-                            reader=packet_reader)  # the packet branch below; a retrieving seat builds its own readers
-    history_section = choice["whole"]  # every round whole unless the seat cannot hold them (A2_REWORK 12)
-    model, slot_id = str(_field("model") or ""), str(_field("slot_id") or "")
-    route = _field("route", None)
-    delegated = str(getattr(route, "value", route) or "") == "agent_session"
-    # Even a live reader owes the pinned sources, not whatever the index gives now.
-    path_subject = frozen_subject.managed if frozen_subject.managed is not None else frozen_subject
-    intent = BriefIntent(goal=goal_text, scope=scope, review_rebuttal=review_rebuttal, review_history=review_history,
-                         coupling_history=list(coupling_history or []), owner_words=owner_words,
-                         preflight_execution=execution, diff_pulse=pulse)
-    if "coupling" in parts:
-        text, manifest = retrieving_brief_for_seat(
-            review_root=review_root, governance_root=governance_root, path_subject=path_subject,
-            managed_subject=frozen_subject.managed, diff_text=frozen_subject.diff_text, layer=layer,
-            checklist_section=checklist_section, commit_message=commit_message, intent=intent, parts=parts,
-            delegated=delegated, model=model, slot_id=slot_id, session_profile=str(_field("session_profile") or ""),
-            subagent_id=str(_field("subagent_id") or ""),
-            use_local=_field("use_local", None), task_evidence_section=task_evidence_section, drive_root=drive_root,
-            task_id=task_id, source_root=source_root or str(drive_root or ""),  # the gate's root by default (Astra RA4D)
-            review_words=frozen_subject.review_words, history_root=frozen_subject.spec.root)
-        return {"system": text, "user": TRIAD_USER_TURN, "parts": list(parts), "sha": manifest["sha"],
-                "delivery": "retrieving", "manifest": manifest, "stable_prefix_len": 0}
-    # A packet seat: the assembled change evidence, fit to the seat's window.
-    from ouroboros.tools.review_file_pack import pack_omission_note, triad_pack_exclusions
-    from ouroboros.review_words import section_budget
-
-    words = frozen_subject.review_words
-
-    # A managed resolution reviews its delta and its conflict anchors, as the gate does (``touched_paths``).
-    touched_paths = frozen_subject.managed.touched_paths() if frozen_subject.managed is not None else [
-        path for _status, path in frozen_subject.name_status]
-    slot = ReviewSlot(slot_id=slot_id, model=model, session_profile=str(_field("session_profile") or ""),
-                      use_local=_field("use_local", None))
-    words_section = words.render(section_budget(_rv._triad_governance_usable_window([model], [slot])))
-    managed = frozen_subject.managed
-    pack = {"represent_binary": managed is not None, "m0_tree": getattr(managed, "m0_tree", "") or "",
-            "staged_tree": getattr(managed, "staged_tree", "") or "", "exclude_paths": set()}
-    carries = pack_carries(review_root, touched_paths, pack, tree=frozen_subject.tree_sha)
-    governance = _rv._triad_governance_context(
-        None, touched_paths, checklist_section, [model], [slot], governance_root=governance_root, layer=layer,
-        subject_root=review_root if layer != "body" else None, review_words=words, full_files=carries)
-    pack["exclude_paths"], exclusion_note = (set(), "") if managed is not None else triad_pack_exclusions(
-        review_root, touched_paths, prefix_texts=dict(governance.inline_whole_documents), files=pack["files"])
-    files_section, omitted = carries.section()
-    if omitted:
-        files_section += f"\n\n{pack_omission_note(omitted)}"
-    if exclusion_note:
-        files_section += f"\n\n{exclusion_note}"
-    changed = "\n".join(touched_paths)
-
-    def _assemble(files: str, diff: str) -> Tuple[str, int]:
-        return assemble_packet_prompt(
-            layer=layer, checklist_section=checklist_section, governance=governance, goal_section=goals.text,
-            scope_section=scope_section, files_section=files or "(no touched files could be read)", diff_text=diff,
-            changed_files=changed, rebuttal_section=rebuttal_section, review_history_section=history_section,
-            task_evidence_section=task_evidence_section, words_section=words_section)
-
-    def _compact_words():
-        nonlocal words_section
-        words_section = words.omission()
-    if words_section:
-        _assemble.compact_optional_evidence = _compact_words
-    _assemble.compact_tests_exhibit = goals.shorten  # the ladder's first step, before anything is cut
-
-    def _shorten(reason: str) -> None:
-        nonlocal history_section
-        history_section, _assemble.shorten_history = shortened(choice, reason), None
-    _assemble.shorten_history = _shorten if choice["choice"] else None
-
-    def _fallback():  # the older selection, with the compactions undone: the words and the exhibit may fit beside it
-        nonlocal governance, words_section
-        governance, words_section, goals.text = governance.fallback, full_words, goals.whole
-    full_words = words_section
-    _assemble.fallback = _fallback if getattr(governance, "fallback", None) else None
-
-    def _settle(candidate):  # the fit ladder's word on the governance: without full files, then settled by fit
-        nonlocal governance
-        governance = candidate
-    _assemble.governance, _assemble.settle = (lambda: governance), _settle
-
-    prompt, stable_len, fit_error = fit_triad_prompt(
-        [model], _assemble, files_section, frozen_subject.diff_text, changed, str(review_root), ctx=None,
-        subject=managed, slots=[slot],
-        compact_diff=lambda: frozen_subject.render_prompt_diff(0))
-    if fit_error:
-        raise ValueError(fit_error)
-    messages, _bible = triad_api_messages(prompt, stable_len, TRIAD_USER_TURN, layer=layer)
-    system = "".join(str(block.get("text") or "") if isinstance(block, dict) else str(block)
-                     for block in (messages[0]["content"] if isinstance(messages[0]["content"], list) else [messages[0]["content"]]))
-    sha = hashlib.sha256(system.encode("utf-8")).hexdigest()
-    return {"system": system, "user": TRIAD_USER_TURN, "parts": list(parts),
-            "sha": {"brief": sha, "change_prompt_sha": sha, "coupling_brief_sha": ""},
-            "delivery": "packet", "manifest": {"governance_manifest": list(governance.manifest), "prompt_chars": len(prompt)},
-            "stable_prefix_len": stable_len}
 
 
 def commit_gate_paid_seats(prepared, exited) -> list:

@@ -649,7 +649,7 @@ def _lifecycle_row(
     existence/surface flags are kept whole; a non-dict row is bounded as text).
 
     ``bound`` is the caller's string bound — the SSOT truncator by default, and
-    ``review_evidence._accept_cap`` wherever the row reaches a reviewer."""
+    ``review_evidence_sections._accept_cap`` wherever the row reaches a reviewer."""
     if not isinstance(item, dict):
         return bound(str(item), cap)
     if "path" not in item:
@@ -668,7 +668,7 @@ def receipt_identity_projection(
     """The ONE shared disclosed projection of a receipt's reconciliation identity.
 
     Both fixed reviewer projections (``verification_receipt_ledger_row`` and
-    ``review_evidence._accept_verification_summary``) render the identity through
+    ``review_evidence_sections._accept_verification_summary``) render the identity through
     THIS function, so the components reconciliation actually compared can never
     diverge between them: every component that participates —
     ``criterion_id`` / normalized ``check`` text / observed ``paths`` set — is

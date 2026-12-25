@@ -49,9 +49,25 @@ def test_compose_subagent_text_surfaces_budget():
     assert "mutating descendants permitted" in txt
     assert "build the whole game, delegate per subsystem" in txt
 
+    # The cap on direct children counts every child ever admitted, so the child learns it before it plans.
+    def said(**limits):
+        return _compose_subagent_text("obj", role="builder", expected_output="out", constraints="", context="",
+                                      delegation_budget={"may_delegate": True, "depth_remaining": 1, **limits})
+    assert "at most" not in said(may_fan_out=True, max_children=None) and "fan out" in said(may_fan_out=True)
+    three, one = said(may_fan_out=True, max_children=3), said(may_fan_out=False, max_children=3)
+    assert "at most 3 direct children in your whole life, finished ones counted" in three and "fan out" in three
+    assert "at most 1 direct child in your whole life" in one and "fan out" not in one
+    # With no right left, nothing a child could do is offered: the call would refuse it (``check_delegation_admission``).
+    for none_left in ({"depth_remaining": 0}, {"may_delegate": False}):
+        spent = said(may_mutate=True, may_fan_out=True, max_children=3, **none_left)
+        assert spent.endswith("\nYou may not delegate further via schedule_subagent."), spent
+        assert "still available to you" not in spent, spent
+
     # no budget -> no section (back-compat with callers that don't pass one)
     txt2 = _compose_subagent_text("obj", role="r", expected_output="out", constraints="", context="")
     assert "[DELEGATION BUDGET]" not in txt2
+    # Depth is no measure of strength; no field of the call asks for a stronger model lane, so none is offered.
+    assert "never how strong a descendant is" in txt2 and "lane you need" not in txt2
 
 
 def test_absorption_full_then_whole_pointer_and_grandchild_rollup():
@@ -221,12 +237,11 @@ def test_child_budget_strict_boolean_parsing():
 
 
 def test_requested_depth_is_recorded_as_telemetry_and_never_narrows_the_cap():
-    """A nanny chain had no way to SAY how deep it meant to nest, so the root's
-    depth summary read "request unknown" and a shallow outcome could not be told
-    apart from a reduced capability. The request is now recorded — and recording
-    it must not become a second cap: asking for less than the configured depth
-    used to narrow what the descendants were permitted."""
-    from ouroboros.depth_evidence import build_depth_summary
+    """A nanny chain had no way to SAY how deep it meant to nest, so a shallow
+    outcome could not be told apart from a reduced capability. The request is now
+    recorded on the child — and recording it must not become a second cap: asking
+    for less than the configured depth used to narrow what the descendants were
+    permitted."""
     from ouroboros.tools.control_delegation import child_budget_for_schedule
 
     root = {"delegation_budget": {"may_delegate": True}}
@@ -250,9 +265,6 @@ def test_requested_depth_is_recorded_as_telemetry_and_never_narrows_the_cap():
     over_cap = _schedule(requested_depth=99)
     assert over_cap["requested_depth"] == 99
     assert over_cap["permitted_depth"] == 4
-    assert build_depth_summary(
-        {"delegation_budget": {"depth_provenance": over_cap}}, [],
-    )["status"] == "capability_reduced"
     # A non-integer fails SOFT: the handler validates argument names, not value
     # types, and refusing a whole schedule over a telemetry field would trade a
     # real capability for bookkeeping.
@@ -290,43 +302,7 @@ def test_assignment_stamp_without_a_permitted_fact_uses_the_configured_cap():
     assert provenance["permitted_depth"] == 4
 
 
-def test_the_swarm_rollup_reports_requested_permitted_and_achieved_depth(tmp_path):
-    from ouroboros.task_finalization import build_swarm_efficiency
-    from ouroboros.task_results import STATUS_COMPLETED, write_task_result
-    from ouroboros.utils import append_jsonl
-
-    root_id = "depth-root"
-    (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
-    append_jsonl(tmp_path / "logs" / "events.jsonl", {
-        "type": "swarm_fanout", "parent_task_id": root_id, "task_ids": ["c1"],
-        "requested_count": 1, "ts": "2026-09-03T10:00:00Z",
-    })
-    write_task_result(
-        tmp_path, "c1", STATUS_COMPLETED, result="done",
-        parent_task_id=root_id, root_task_id=root_id, delegation_role="subagent",
-        depth_provenance={
-            "requested_depth": 2, "permitted_depth": 4,
-            "attempted_depth": 1, "achieved_depth": 1,
-        },
-    )
-    rollup = build_swarm_efficiency(
-        SimpleNamespace(drive_root=tmp_path),
-        {
-            "id": root_id, "budget_drive_root": str(tmp_path),
-            "task_contract": {"delegation_budget": {
-                "depth_provenance": {"requested_depth": 2, "permitted_depth": 4},
-            }},
-        },
-    )
-    assert rollup["subagent_count"] == 1
-    assert rollup["depth"]["requested_depth"] == 2
-    assert rollup["depth"]["permitted_depth"] == 4
-    assert rollup["depth"]["achieved_depth"] == 1
-    assert rollup["depth"]["status"] == "chosen_shallower"
-    assert rollup["depth"]["host_visible_only"] is True
-
-
-def test_a_plain_task_gets_no_depth_block(tmp_path):
+def test_a_plain_task_gets_no_swarm_block(tmp_path):
     from ouroboros.task_finalization import build_swarm_efficiency
 
     assert build_swarm_efficiency(

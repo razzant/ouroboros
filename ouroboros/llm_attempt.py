@@ -29,6 +29,7 @@ from ouroboros._usage_response import (
 )
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS, size_refusal
 from ouroboros.llm_helper_window import _helper_attempt_context, helper_context_for, priced_for, recipient_scope
+from ouroboros.loopback_http import is_loopback_base_url
 from ouroboros.opencode_go import is_go_chat_route
 from ouroboros.transport_custody import (  # noqa: F401 -- shared with the catalog and native send builders
     apply_processing_preference, attempt_pricing_fields, processing_transport_modes, provider_reported_cost_only,
@@ -38,9 +39,8 @@ from ouroboros.request_wire_contract import physical_candidate_bytes as _canonic
 from ouroboros.request_wire_google import google_chat_endpoint
 from ouroboros.request_wire_recovery import prepare_wire_payload_for_send
 from ouroboros.transport_custody import (  # noqa: F401 -- consumers import these two scopes through this module
-    ProcessingNotStarted, ProviderNotDispatched, YieldedToOwnerTurn, attempt_end_known, is_loopback_base_url,
-    is_processing_refusal, physical_attempt_tracker, single_physical_send,
-    single_physical_send_active, track_physical_attempts)
+    ProcessingNotStarted, ProviderNotDispatched, YieldedToOwnerTurn, attempt_end_known, is_processing_refusal,
+    physical_attempt_tracker, single_physical_send, single_physical_send_active, track_physical_attempts)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 from ouroboros.transcript_prefix import sent_tools
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
@@ -227,7 +227,8 @@ ROUTING_REFUSED = "model_routing_refused"  # the routing rules refuse this route
 
 
 class RoutingRefusal(ProviderPolicyRefusal, ProviderNotDispatched):
-    """A send the routing rules of its work do not admit (``route_rules.lead_send``), refused before any provider is
+    """A send the routing rules of its work do not admit (``route_rules.lead_send``), or whose saved provider
+    preferences could not be read (``sent_openrouter_routing``), refused before any provider is
     asked ($0). ``code``: ``ROUTING_WITHHELD`` when a recipient they need is unconfirmed, they are unreadable, or the
     consent the lead they chose stood on is gone (the host's veto: no other model is asked), else ``ROUTING_REFUSED``
     (this route alone); ``presend_guidance`` is what my human reads. A server engine states the same codes on its own
@@ -236,6 +237,21 @@ class RoutingRefusal(ProviderPolicyRefusal, ProviderNotDispatched):
     def __init__(self, code: str, words: str) -> None:
         super().__init__(f"{code}: {words}")
         self.code, self.presend_guidance = code, words
+
+
+def sent_openrouter_routing(target: Dict[str, Any], messages: Optional[list], **composition: Any) -> Dict[str, Any]:
+    """``llm_route_options.openrouter_chat_routing`` for a request about to leave. Where nobody could read what is saved for
+    its route it does not leave: my human may have said where it must never go. Refused unsent and on this route alone, so a
+    fallback through another provider still answers."""
+    from ouroboros.llm_route_options import openrouter_chat_routing
+    from ouroboros.serving_preferences import UNREADABLE
+
+    routing = openrouter_chat_routing(target, messages, **composition)
+    composed = target.get("_routing_provenance") or {}
+    if composed.get("_drop_code") == UNREADABLE:
+        model = str(target.get("usage_model") or target.get("resolved_model") or "").strip() or "This model"
+        raise RoutingRefusal(ROUTING_REFUSED, f"{model} was not asked. {composed['_drop_message']}")
+    return routing
 
 
 def _is_provider_policy_refusal(exc: BaseException) -> bool:
@@ -973,7 +989,6 @@ def _finalized_physical_candidate(
     if (parameters := target.pop("_raised_openrouter_parameters", None)) is not None:
         from functools import cache
         from ouroboros.llm_helper_window import wire_input_counts
-        from ouroboros.llm_route_options import openrouter_chat_routing
         from ouroboros.openrouter_attribution import seal_openrouter_session_id
         from ouroboros.openrouter_serving_fit import request_parameters
         from ouroboros.pricing import _read_endpoint_catalog
@@ -983,7 +998,7 @@ def _finalized_physical_candidate(
             fit_catalog = _read_endpoint_catalog(str(target.get("usage_model") or physical["model"]), allow_live_fetch=False)
 
         def compare(route_target, body, counted, fields):
-            return openrouter_chat_routing(route_target, body["messages"], tools=body.get("tools"),
+            return sent_openrouter_routing(route_target, body["messages"], tools=body.get("tools"),
                 reply_tokens=body["max_tokens"], parameters=fields, input_counts=counted, catalog=fit_catalog,
                 processing_mode=submitted_processing_mode(route_target, body))
 

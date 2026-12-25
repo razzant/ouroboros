@@ -207,12 +207,12 @@ def test_truncated_primary_output_is_resolved_from_the_full_artifact(tmp_path, f
     fake_route.detail = _terminal_detail(full[:20], truncated=True, path="primary.md",
                                          reported_bytes=len(full.encode()))
     fake_route.artifact_bytes = full.encode()
-    result = run_review_request(_agent_request(), slots=[_agent_slot()],
+    result = run_review_request(_agent_request(policy={"parts": ["result"], "output_shape": "array"}), slots=[_agent_slot()],
                                 drive_root=tmp_path, llm=FakeLLM())
     actor = result.actors[0]
     assert fake_route.instances[0].artifact_gets == [("run-1", "primary.md")]
     assert actor["status"] == "ok"
-    assert empty_array_is_verified_clean(actor["raw_text"])
+    assert actor["raw_text"].startswith(full) and actor["outcome"]["verdict"] == "PASS"
 
 
 def test_unresolvable_truncated_output_refuses_instead_of_judging_a_preview(tmp_path, fake_route):

@@ -185,7 +185,7 @@ def test_the_health_probe_waits_while_the_child_lives_and_ends_on_its_exit(launc
             raise ConnectionRefusedError(url)
         return _Response(b'{"status": "ok", "boot": {"phase": "serving", "dialogue_ready": false, "tasks_ready": false}}')
 
-    monkeypatch.setattr(launcher.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(launcher_readiness, "open_url", urlopen)
     child = SimpleNamespace(poll=lambda: None)
     assert launcher._wait_for_server(1, proc=child) is True
     assert len(probes) == 15 and set(probes) == {2}, "the per-probe HTTP timeout is the only clock, a transport bound"

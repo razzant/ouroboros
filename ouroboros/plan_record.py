@@ -201,40 +201,55 @@ _OBJECTIONS = re.compile(r'"objections"\s*:')
 _FENCE_AND_BLANKS = "` \r\n\t"  # what may follow the reply object
 
 
-def _reply_object(text: str) -> Optional[Dict[str, Any]]:
-    """The reply object in a participant's text: scanning every ``{``, the first JSON object
-    that carries at least one of ``prose`` / ``objections`` / ``withdrawn``. A quoted
-    ``done_when`` row, a fenced example or any other object in a preamble is not a reply;
-    nesting deeper than the decoder can follow is no object either, never a crash. Once a reply
-    object has broken, only one that ends the text is the reply: any other may be a quote inside it."""
+def _reply_object(text: str) -> tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """The reply object in a participant's text, and the different ones that stand before it: scanning
+    every ``{``, the last JSON object that carries at least one of ``prose`` / ``objections`` / ``withdrawn``
+    (the contract: nothing after it). A quoted ``done_when`` row, a fenced example or any other object is not a
+    reply; nesting deeper than the decoder can follow is no object either, never a crash. Once a reply object has
+    broken, only one that ends the text is the reply: any other may be a quote inside it."""
     raw, decoder = str(text or ""), json.JSONDecoder()
-    start, broken = raw.find("{"), False
+    start, broken, found, tail = raw.find("{"), False, [], ""
     while start >= 0:
         try:
             value, end = decoder.raw_decode(raw, start)
         except (ValueError, RecursionError):
             value, end, broken = None, start, broken or bool(_REPLY_START.match(raw, start))
-        if (isinstance(value, dict) and any(key in value for key in _REPLY_KEYS)
-                and not (broken and raw[end:].strip(_FENCE_AND_BLANKS))):
-            return value
+        if isinstance(value, dict) and any(key in value for key in _REPLY_KEYS):
+            found.append(value)
+            tail = raw[end:]
+            start = end - 1  # an object inside a reply is a part of it
         start = raw.find("{", start + 1)
-    return None
+    if not found or (broken and tail.strip(_FENCE_AND_BLANKS)):
+        return None, []
+    return found[-1], [value for value in found if value != found[-1]]
 
 
-def _normalized_id(value: Any) -> str:
-    """An LLM-written id made addressable: whitespace trimmed and collapsed to ``_`` so the
-    same seat's later withdrawal of the same id matches; empty when nothing usable remains."""
-    text = "_".join(_as_text(value).split())
-    return text if _ID_RE.fullmatch(text) else ""
+def _own_id(value: Any) -> str:
+    """A participant's id for its objection as it wrote it, outer blanks off and inner ones one space: two ids it
+    wrote differently are two objections, in any alphabet; empty when it wrote none."""
+    return " ".join(_as_text(value).split())
 
 
 def parse_reply(text: str) -> tuple[Optional[Dict[str, Any]], str]:
     """A participant's reply → ``({prose, objections[{id,text}], withdrawn[{id,why}]}, "")``
-    or ``(None, error)``: no reply object at all. One it began and broke is still read (``_damaged_reply``)."""
-    payload = _reply_object(text)
+    or ``(None, error)``: no reply object at all. One it began and broke is still read (``_damaged_reply``). Of
+    several different ones the host cannot tell the reply from a quote or a draft: everybody reads the whole text,
+    every objection in it stands (of one id the last wording) and nothing in it withdraws one."""
+    raw = str(text or "")
+    payload, others = _reply_object(raw)
+    if others:  # before the last one is checked: a list it mistyped costs no objection that stands beside it
+        listed = [item for value in (*others, payload) if isinstance(value.get("objections"), list) for item in value["objections"]]
+        return _told_whole(raw, listed, ["withdrawn"], "the text holds several reply objects; read it")
     reply, error = _read_reply(payload) if payload is not None else (
         None, "no reply object found (no JSON object carrying prose, objections or withdrawn)")
-    return (reply, "") if reply is not None else _damaged_reply(str(text or ""), error)
+    return (reply, "") if reply is not None else _damaged_reply(raw, error)
+
+
+def _told_whole(raw: str, listed: Any, lost: List[str], reason: str) -> tuple[Dict[str, Any], str]:
+    """The text itself as the prose, the objections that stand, and what of the reply was not taken, with why."""
+    reply, _ = _read_reply({"prose": raw.encode("utf-8", "replace").decode("utf-8"), "objections": listed})
+    return {**reply, "ignored": [*reply.get("ignored", []), *(
+        {"key": key, "index": "all", "id": "", "reason": reason} for key in lost)]}, ""
 
 
 def _damaged_reply(text: str, error: str) -> tuple[Optional[Dict[str, Any]], str]:
@@ -254,10 +269,7 @@ def _damaged_reply(text: str, error: str) -> tuple[Optional[Dict[str, Any]], str
         if isinstance(value["objections"], (list, type(None))) and not rest[end:].strip(_FENCE_AND_BLANKS):
             listed, lost = value["objections"], ["withdrawn"]
             break
-    reply, _ = _read_reply({"prose": raw, "objections": listed})
-    reply["ignored"] = [*reply.get("ignored", []), *(
-        {"key": key, "index": "all", "id": "", "reason": "the reply object is broken; read its text"} for key in lost)]
-    return reply, ""
+    return _told_whole(raw, listed, lost, "the reply object is broken; read its text")
 
 
 def not_taken(reply: Any) -> List[str]:
@@ -267,10 +279,10 @@ def not_taken(reply: Any) -> List[str]:
 
 def _read_reply(payload: Mapping[str, Any]) -> tuple[Optional[Dict[str, Any]], str]:
     """The reply object by its contract. A missing list is an empty list (an omitted ``withdrawn`` keeps
-    every objection). A malformed ITEM — not an object, no usable id, a body that is not
+    every objection). A malformed ITEM — not an object, no id, a body that is not
     text — is skipped and NAMED under ``ignored`` while the valid items act: one bad id never
     voids the withdrawal beside it. A list that is not a list, or prose that is not text, is
-    an error for the whole object. Ids are normalized (``_normalized_id``)."""
+    an error for the whole object. An id stays its writer's (``_own_id``)."""
     prose = payload.get("prose", "")
     if prose is not None and not isinstance(prose, str):
         return None, "prose must be text"
@@ -290,11 +302,11 @@ def _read_reply(payload: Mapping[str, Any]) -> tuple[Optional[Dict[str, Any]], s
                 ignored.append({"key": key, "index": index, "id": "", "reason": "not an object"})
                 continue
             raw_id, body = _as_text(item.get("id")), item.get(text_key, "")
-            item_id = _normalized_id(raw_id)
+            item_id = _own_id(raw_id)
             if _LONE_SURROGATE.search(raw_id):
                 ignored.append({"key": key, "index": index, "id": "", "reason": "id is not valid Unicode text"})
             elif not item_id:
-                ignored.append({"key": key, "index": index, "id": raw_id, "reason": "no usable id"})
+                ignored.append({"key": key, "index": index, "id": raw_id, "reason": "no id"})
             elif body is not None and not isinstance(body, str):
                 ignored.append({"key": key, "index": index, "id": item_id, "reason": f"{text_key} must be text"})
             elif _LONE_SURROGATE.search(body or ""):
@@ -655,7 +667,7 @@ def read_view(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = N
                                                                "owner_marked", "status", "dispatched", "executions",
                                                                "not_dispatched_reason", "error", "parse_error",
                                                                "failure_code", "reported_cause", "reset_at", "unresolved",
-                                                               "room_delivery", "room_read_coverage")},
+                                                               "room_delivery", "room_read_coverage", "books_left_out")},
                                     "request_model": plan_request_model(p),
                                     "awaits_dispatch": awaits_dispatch(p),
                                     **({HELD_BEFORE_SEND: True, "repeats_choice": (p.get("superseded_operation_ids") or [None])[-1]}

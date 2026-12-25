@@ -54,8 +54,7 @@ export function createOwnerSendReceipts({ feed, chatId, unconfirmed, replies, co
         if (msg.system_type === 'initialization_notice') {
             // The model it was sent on is no longer the room's: the pick made in this window does not stand either.
             if (msg.reason_code === 'model_choice_changed') composer()?.refuseNewWork(msg.client_message_id);
-            // The server recognised a command rather than a path. It never accepts a command with this quote,
-            // even on retry: keep the unsaved words, but the next message can already use the choice.
+            // An older host takes a path in a Reply to a letter's part for a command: the choice waits for the next message.
             if (msg.reason_code === 'peer_letter_reply_command') composer()?.releaseNewWork(msg.client_message_id);
             unconfirmed.refused(msg);  // its typed cause decides a copy's word (chat_attachments.js)
             return '';

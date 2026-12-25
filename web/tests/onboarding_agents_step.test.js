@@ -1,7 +1,6 @@
 // The first-run Agents step (phase 3C). What is asserted here is what the
-// owner is PROMISED: the ladder's honesty, the rotation artwork's inertness,
-// what zero / one / several connected accounts declare to the completion
-// endpoint, and that the step holds nothing open after it is disposed.
+// owner is PROMISED: what zero / one / several connected accounts declare to
+// the completion endpoint, and that the step holds nothing open after it is disposed.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -15,9 +14,7 @@ import { ALLOW_EMPTY_REVIEW_POOL } from '../modules/subagents_settings.js';
 import { accessEditorDom } from './helpers/subagents_editor.js';
 import {
     AGENT_FAMILIES,
-    LADDER_FOOTNOTE,
     MALFORMED_RECEIPT_CODE,
-    VALUE_LADDER,
     accessRowState,
     agentsOnlyAccess,
     agentsOutcomeText,
@@ -30,11 +27,9 @@ import {
     followKeptFallback,
     heldModelPreview,
     keptLocalFallback,
-    ladderHtml,
     mainSourceReason,
     onboardingSettingsDraft,
     readCompletionAnswer,
-    rotationDiagramSvg,
     setupMainBinding,
     subscriptionDeclaration,
     subagentPreviewStatusSignature,
@@ -88,53 +83,11 @@ test('Setup can use an enabled managed login for a model while other verified pr
     assert.equal(agentsOnlyAccess(connected, sources, both), false);
 });
 
-// ---------------------------------------------------------------------------
-// The ladder.
-// ---------------------------------------------------------------------------
-
-test('the ladder is three rungs and states the launch gate honestly', () => {
-    assert.equal(VALUE_LADDER.length, 3);
-
-    const [runs, better, best] = VALUE_LADDER;
-    assert.match(runs.title, /Codex subscription/i);
-    assert.match(runs.body, /models and agents without an API key/i);
-    assert.match(better.body, /API keys and local models work on their own/i);
-    assert.match(better.body, /Claude Code, Cursor, and Antigravity connect as agents/i);
-    assert.match(better.body, /Claude Code can also supply model roles once you turn that on in Settings › Accounts and keys/i);
-    // Rung 3: rotation, in the owner's own terms.
-    assert.match(best.body, /rotate/i);
-    assert.match(best.body, /window is spent/i);
-
-    // Access is subscription-backed, not a promise of unlimited free service.
-    for (const rung of VALUE_LADDER) {
-        assert.doesNotMatch(rung.body, /guaranteed free|unlimited/i);
-    }
-});
-
-test('the footnote refuses both easy lies: "free", and "every reviewer moves"', () => {
-    assert.match(LADDER_FOOTNOTE, /not free/i);
-    assert.match(LADDER_FOOTNOTE, /already\s+pay for/i);
-    // Owner R2 (2026-09-01): a task's result review runs on the review pool too — the
-    // footnote states the RULE (what is routed moves), never "everything moves".
-    assert.match(LADDER_FOOTNOTE, /result reviews all take their reviewers from the review pool\s+\(the rows marked Reviewer\)/i);
-    assert.doesNotMatch(LADDER_FOOTNOTE, /triad/i);
-    assert.match(LADDER_FOOTNOTE, /puts each review on the subscription/i);
-    // R12: the disclosure points at measured prices, never adjectives or a stale constant; the cost
-    // follows the reviewers asked, never every pool row.
-    assert.match(LADDER_FOOTNOTE, /Settings → Agents shows what one review by each API row actually cost/i);
-    assert.match(LADDER_FOOTNOTE, /a wave costs the reviewers it asks/i);
-    assert.doesNotMatch(LADDER_FOOTNOTE, /\$\d/);
-    assert.doesNotMatch(LADDER_FOOTNOTE, /per model row|all run on the review pool/i);
-    assert.match(LADDER_FOOTNOTE, /minutes of your window per review/i);
-    assert.doesNotMatch(LADDER_FOOTNOTE, /stays on the API|API-only/i);
-    assert.doesNotMatch(LADDER_FOOTNOTE, /all reviewers|every reviewer/i);
-});
-
-test('the step renders the ladder, one row per family, and the editable actor host', () => {
+test('the step renders one card with one row per family, its sign-in and its outcome', () => {
     const html = agentsStepHtml();
     const rows = familyListHtml(snapshotWith([]));
 
-    for (const rung of VALUE_LADDER) assert.ok(html.includes(rung.title), rung.title);
+    assert.equal(html.match(/class="panel-card"/g).length, 1);
     for (const family of AGENT_FAMILIES) {
         const label = familyLabel(family.harness, null, { catalogKnown: false });
         assert.ok(rows.includes(label), label);
@@ -143,7 +96,6 @@ test('the step renders the ladder, one row per family, and the editable actor ho
     }
     assert.ok(html.includes('id="agents-login-host"'));
     assert.ok(html.includes('id="agents-outcome"'));
-    assert.ok(html.includes('id="onboarding-available-subagents"'));
     // Continue stays non-blocking on this step; final completion validates the
     // canonical draft once it has been previewed.
     assert.doesNotMatch(html + rows, /\srequired(?:\s|>)/);
@@ -308,43 +260,6 @@ test('an account Google refuses where it runs is listed unavailable, never the p
 });
 
 // ---------------------------------------------------------------------------
-// The rotation artwork.
-// ---------------------------------------------------------------------------
-
-test('the rotation diagram is inert artwork: no script, no animation, aria-hidden', () => {
-    const svg = rotationDiagramSvg();
-
-    assert.match(svg, /aria-hidden="true"/);
-    assert.match(svg, /focusable="false"/);
-    assert.match(svg, /role="presentation"/);
-    assert.doesNotMatch(svg, /<script|<foreignObject|<animate|<set\b/i);
-    // No event handlers and no external references of any kind.
-    assert.doesNotMatch(svg, /\son[a-z]+=/i);
-    assert.doesNotMatch(svg, /https?:\/\//);
-    // Colour and size come from CSS classes so the figure inherits the theme;
-    // the only url() is the local arrow marker.
-    assert.doesNotMatch(svg, /\sfill="(?!none)/);
-    assert.doesNotMatch(svg, /\sstroke="/);
-    assert.doesNotMatch(svg, /font-size=/);
-
-    // The three things it must draw for the loop to read at a glance.
-    assert.match(svg, /API key or local model/);
-    assert.match(svg, /runs the main agent/);
-    assert.match(svg, /Agent plans/);
-    assert.match(svg, /one window spent/);
-    assert.match(svg, /the next takes over/);
-});
-
-test('the ladder text survives on its own — the artwork carries no unique fact', () => {
-    const html = ladderHtml();
-    for (const rung of VALUE_LADDER) assert.ok(html.includes(rung.title), rung.title);
-    // Everything the figure says is also in the prose beside it, which is what
-    // the short-viewport rule keeps when it drops the figure.
-    assert.match(html, /rotate/i);
-    assert.match(html, /window is spent/i);
-});
-
-// ---------------------------------------------------------------------------
 // Zero / one / several connected accounts.
 // ---------------------------------------------------------------------------
 
@@ -412,7 +327,7 @@ test('the access row never offers what Continue refuses, and calls the API secti
 });
 
 test('the limits warning stands under the rows in every state, before any connection', () => {
-    const html = agentsStepHtml({ compact: true, showRoster: false });
+    const html = agentsStepHtml();
     const [rows, warning, login] = ['id="agents-family-list"', 'Subscription limits still apply.', 'id="agents-login-host"'].map((part) => html.indexOf(part));
     assert.ok(rows >= 0 && rows < warning && warning < login, 'rows, then the warning, then any sign-in');
     assert.match(html, /does not enable paid credits or change your provider's spending limits\./);
