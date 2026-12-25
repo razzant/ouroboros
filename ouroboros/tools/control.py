@@ -359,6 +359,7 @@ def helper_finish_schema(schema: dict) -> dict:
     fields = schema["parameters"]["properties"]
     for name in ("pending_review", "about_work", "silent", "summary", "fold_read"):
         fields.pop(name, None)
+    fields["answer"]["description"] = "The complete reply to my parent, corrections included."
     fields["rationale"]["description"] = (
         "Required for a stop (what remains, whose step it is, why I end now). With a finish: why I deliver over the findings "
         "of a review I asked for, or before it answers. My human sees it on the task row.")

@@ -206,7 +206,7 @@ def test_a_helpers_finish_offers_only_what_its_ending_has(tmp_path, profile):
     assert "silent" in whole["description"] and GIST_RULE in whole["description"]
     said = json.dumps(form)
     assert not [word for word in ("silent", "summary", "gist", "visible", "Continue", "escalate", "\\n\\n\\n") if word in said], said
-    assert "a child reports to its parent" in said and "stop: a step is still open" in said
+    assert "The complete reply to my parent" in said and "stop: a step is still open" in said
     result = registry.execute_result("finish_task", {"action": "finish", "answer": "Done.", "summary": "What it did."})
     assert "unsupported argument" not in result.text, result.text
 
