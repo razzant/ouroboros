@@ -15,12 +15,13 @@ import hashlib
 import json
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.chronicle_quotes import QuoteResolver, QuoteSource
-from ouroboros.chronicle_store import ChronicleStore, ChronicleWriteUnconfirmed, PublishResult, source_time_span, verify_quotes
+from ouroboros.chronicle_store import (ChronicleStore, ChronicleWriteUnconfirmed, PublishResult, is_late_review_mark,
+                                       source_time_span, verify_quotes)
 from ouroboros.chronicle_task_coverage import task_rows
 from ouroboros.dialogue_provenance import quote_parts, row_author
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
@@ -352,6 +353,34 @@ def _unconfirmed_write(ctx: Any, operation: str, exc: ChronicleWriteUnconfirmed,
     return _reply(ctx, {"ok": False, "operation": operation, "reason": "write_unconfirmed", "detail": str(exc),
                         "record_ids": exc.record_ids, **fields}, code="TOOL_REPORTED_FAILURE",
                   meta={"operation_outcome": "unknown"})
+
+
+def told_out(root: Path, last: Mapping[str, int]) -> List[str]:
+    """The Projects' rooms among ``last`` (a room: the position of the last row taken there) told to their very last row:
+    a Project is one matter, and this is how it most often ends in my memory. Main and the outside places go on."""
+    projects = memory_inventory.membership_facts(root).project_chat_ids if last else ()
+    return [room for room, pos in last.items() if room.isdecimal() and int(room) in projects
+            and pos >= chat_chain.last_room_position(root, room)]
+
+
+def marks_on(store: ChronicleStore, rows: Iterable[Any], records: Iterable[Any], tasks: Iterable[Any],
+             rooms: Iterable[str] = ()) -> List[str]:
+    """The acting marks a page or a telling meets, by id: those whose target it takes (a row, a record or note, a work
+    it tells) and those of ``rooms`` it told out (``told_out``). Kept in the record's coverage facts, so that its receipt
+    names them (``memory_fold_receipt.standing_marks``). The host's late reviews are no marks of mine."""
+    rooms = set(rooms)
+    taken = {("chat_row", str(row)) for row in rows} | {("chronicle", str(ident)) for ident in records} | {
+        ("task", str(task)) for task in tasks}
+    key = {"chat_row": "row_sha256", "chronicle": "id", "task": "task_id"}
+    found = []
+    for mark in store.active_marks(None):
+        target = mark.get("target_ref") if isinstance(mark.get("target_ref"), dict) else {}
+        kind = str(target.get("kind") or "")
+        met = kind in key and (kind, str(target.get(key[kind]) or "")) in taken or (
+            mark.get("scope") != "global" and str(mark.get("room_id")) in rooms)
+        if met and not is_late_review_mark(mark):
+            found.append(str(mark["id"]))
+    return found
 
 
 def _quote_resolver(root: Path, lineage: Dict[str, Any],

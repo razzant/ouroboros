@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping
 
 from ouroboros import chat_chain
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES, ChronicleStore, is_late_review_mark
@@ -19,6 +19,7 @@ from ouroboros.mark_anchors import describe as describe_anchor
 from ouroboros.memory_inventory import minute as _minute
 from ouroboros.memory_view_legacy import INDENT, indented as _indented
 from ouroboros.memory_view_parts import mapping as _mapping, rendered as _rendered
+from ouroboros.store import StoreError
 
 if TYPE_CHECKING:
     from ouroboros.memory_view import ViewSpec
@@ -76,16 +77,69 @@ def mark_in_view(mark: Mapping[str, Any], spec: ViewSpec, *, running: bool = Fal
     return (spec.marks == "all" and not running) or mark.get("scope") == "global" or str(mark.get("room_id")) == spec.room_id
 
 
-def mark_entry(mark: Mapping[str, Any], label: Callable[..., str]) -> Dict[str, Any]:
+def mark_sources(root: Any, marks: Iterable[Mapping[str, Any]], lineage: Mapping[str, Any] | None = None) -> Dict[str, Dict[str, Any]]:
+    """Who spoke in the chat rows these marks stand on, by the rows' digests: ``header``, the author and the address as
+    every view heads a row (``memory_row_header``), and for a row of my human's (``human``, one name whatever door it
+    came by) the words they typed there whole (``said``) and the option they pressed (``pressed``: the card's text,
+    never their words).
+
+    Read from the row as it stands now, never from the quote and never kept on the mark: a quote can be another
+    agent's, a pressed option cannot be quoted, and an account my human confirms later changes whose row it is. A row
+    that cannot be read is left out, and its mark says so."""
+    from ouroboros.answer_facts import pressed_index
+    from ouroboros.chronicle_import import row_lineage
+    from ouroboros.dialogue_provenance import memory_row_header, owner_speech, quote_parts, row_author
+
+    targets = {str(target["row_sha256"]): dict(target) for target in (_mapping(mark.get("target_ref")) for mark in marks)
+               if target.get("kind") == "chat_row" and target.get("row_sha256") and chat_chain.address_text(dict(target)) != "?"}
+    found: Dict[str, Dict[str, Any]] = {}
+    if not targets:
+        return found
+    lineage = row_lineage(root) if lineage is None else lineage
+    for digest, row in chat_chain.read_by_address(root, targets.values()):
+        try:
+            author = row_author(row, pos=None, **lineage)
+        except TypeError:  # an outgoing row from before the lineage epoch needs its place in the stream
+            author = row_author(row, pos=chat_chain.stream_position_of(root, targets[digest]), **lineage)
+        if not owner_speech(row, author):
+            found[digest] = {"header": memory_row_header(targets[digest], row, author=author)}
+            continue
+        quiz, words = _mapping(row.get("quiz")), [part for part in quote_parts(row, root) if part.strip()]
+        index, options = pressed_index(quiz), quiz.get("options")
+        found[digest] = {"header": f"[My human; {chat_chain.address_text(targets[digest])}]", "human": True, "said": "\n".join(words),
+                         "pressed": str(options[index]) if index is not None and isinstance(options, list)
+                         and 0 <= index < len(options) else ""}
+    return found
+
+
+def sources_read(root: Any, marks: Iterable[Mapping[str, Any]], lineage: Mapping[str, Any] | None = None) -> Dict[str, Dict[str, str]]:
+    """``mark_sources``, or none where the conversations cannot be read: the marks themselves stand all the same, each
+    saying that its speaker was not read."""
+    try:
+        return mark_sources(root, marks, lineage)
+    except (OSError, TimeoutError, ValueError, KeyError, TypeError, StoreError):
+        log.warning("the rows my marks stand on could not be read", exc_info=True)
+        return {}
+
+
+def mark_entry(mark: Mapping[str, Any], label: Callable[..., str], sources: Mapping[str, Mapping[str, str]] = {}) -> Dict[str, Any]:
     """A mark as every view names it: its words, who marked it and when, its target, its quote while visibility
-    is full, and the action it is tied to."""
-    author = _mapping(mark.get("author"))
+    is full, and the action it is tied to. ``sources`` (``mark_sources``) says who spoke in the row it stands on
+    (``on``), gives my human's words there where the mark quotes none (``said``: the quote, else those; ``of``: how long
+    their message is when the quote is a part of it) and names the option they pressed."""
+    author, target, full = _mapping(mark.get("author")), _mapping(mark.get("target_ref")), mark.get("visibility", "full") == "full"
+    row = str(target.get("row_sha256") or "") if target.get("kind") == "chat_row" else ""
+    source, quote = sources.get(row, {}) if row else {}, str(mark.get("quote") or "") if full else ""
+    place = _mark_target(target)
     by = _mapping(author.get("focus")).get("role") or (
         "the old dialogue writer" if author.get("kind") == "legacy_helper" else author.get("kind") or "not recorded")
     return {"id": mark["id"], "scope": str(mark.get("scope") or "room"),
             "room": label(mark.get("room_id")), "text": str(mark.get("text") or ""), "by": str(by),
-            "date": _minute(mark.get("ts")).split(" ")[0], "target": _mark_target(mark.get("target_ref")),
-            "quote": str(mark.get("quote") or "") if mark.get("visibility", "full") == "full" else "",
+            "date": _minute(mark.get("ts")).split(" ")[0], "target": place, "quote": quote,
+            "on": source.get("header") or (f"[speaker not read; {place}]" if row and place != "?" else place),
+            "human": bool(source.get("human")), "pressed": source.get("pressed", ""),
+            "said": quote or (source.get("said", "") if full else ""),
+            "of": len(source["said"]) if quote and len(source.get("said", "")) > len(quote) else 0,
             "anchor": describe_anchor(mark["anchor"]) if isinstance(mark.get("anchor"), dict) else ""}
 
 
@@ -115,7 +169,7 @@ def journal_alone(store: ChronicleStore, spec: ViewSpec, label: Callable[..., st
         exc, "marks", *(["story"] if story is not None else []))
 
 
-def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., str], marks=None) -> List[Dict[str, Any]]:
+def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., str], marks=None, lineage=None) -> List[Dict[str, Any]]:
     """The acting marks a role keeps in view (``mark_in_view``).
 
     Late review feedback the host keeps in view belongs to the room of its work whatever the role's
@@ -126,15 +180,19 @@ def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., s
     """
     if spec.marks == "none":
         return []
-    marks = store.active_marks(None) if marks is None else marks
-    entries = []
-    for mark in (mark for mark in marks if mark_in_view(mark, spec)):
+    marks = [mark for mark in (store.active_marks(None) if marks is None else marks) if mark_in_view(mark, spec)]
+    sources, entries = sources_read(store.data_root, marks, lineage), []
+    for mark in marks:
         if is_late_review_mark(mark):
             if str(mark.get("room_id")) == spec.room_id:
                 entries.append(late_review_entry(mark, label))
             continue
-        entries.append(mark_entry(mark, label))
-    return sorted(entries, key=lambda entry: (entry["scope"] == "global", "" if entry["scope"] == "global" else entry["room"]))
+        entry = mark_entry(mark, label, sources)
+        if spec.owner_words and entry["human"] and not entry["quote"]:
+            entry["said"] = ""  # this reader has the marked row whole among my human's words (``owner_words``)
+        entries.append(entry)
+    return sorted(entries, key=lambda entry: (not entry.get("human"), entry["scope"] != "global",
+                                              "" if entry["scope"] == "global" else entry["room"]))
 
 
 LATE_REVIEW_INTRO = ("Reviewer feedback that settled after its work ended, kept here by the host for this room "
@@ -156,14 +214,49 @@ def _late_reviews_text(marks: List[Dict[str, Any]], role: str, part=_rendered) -
     return "\n".join(lines)
 
 
+MARKS_HEAD = ("Each mark is my own text. Words in «» before it were said by the one named there; what follows Mine: is what I "
+              "make of them. Each ends with its id; I release marks with memory_mark(release_ids=['<id>', …], reason=…).")
+
+
+def mark_lines(mark: Mapping[str, Any]) -> List[str]:
+    """One ordinary mark as my view and the answers of my memory tools draw it: the words it stands on first, under the
+    name of the one who said them, then my own text, so that neither borrows the other's authority. An entry of a view
+    saved before marks named their speaker has its target and its quote alone."""
+    lead, on = f"- [{mark['scope']}; {mark['room']}] ", _indented(mark.get("on") or mark["target"]).lstrip()
+    words = mark.get("said", mark.get("quote"))
+    first = (f" pressed «{_indented(mark['pressed']).lstrip()}» (the option is the card's text)" + " and wrote" * bool(words)
+             if mark.get("pressed") else "") + (": «" + _indented(words).lstrip() + "»" if words else "") + (
+                 f" ({len(words):,} of {mark['of']:,} characters)" if mark.get("of") else "")
+    return [*[lead + on + first][:bool(first)], (f"{INDENT}Mine: " if first else lead) + _indented(mark["text"]).lstrip() + " — "
+            + ("" if first else f"on {on}; ") + f"marked by {mark['by']} on {mark['date']}; "
+            + (f"tied to {mark['anchor']}; " if mark.get("anchor") else "") + f"id {mark['id']}"]
+
+
+def named_marks(root: Any, marks: List[Mapping[str, Any]], tool: str) -> List[str]:
+    """Marks as an answer of a memory tool names them: each drawn whole as my view draws it, within a quarter of that
+    answer (``tool_result_limit``), the rest by id. A fact for the mind: it says nothing about releasing them, and
+    credits nothing as read (``memory_reading``)."""
+    from ouroboros.memory_view import room_labeler
+    from ouroboros.tool_capabilities import tool_result_limit
+
+    if not marks:
+        return []
+    label, sources, space = room_labeler(root), sources_read(root, marks), tool_result_limit(tool) // 4
+    lines: List[str] = []
+    for shown, mark in enumerate(marks):
+        drawn = mark_lines(mark_entry(mark, label, sources))
+        if (space := space - sum(map(len, drawn))) < 0 and shown:
+            return [*lines, f"- and {len(marks) - shown} more: " + ", ".join(str(each["id"]) for each in marks[shown:])]
+        lines += drawn
+    return lines
+
+
 def _marks_text(marks: List[Dict[str, Any]], part=_rendered) -> str:
-    lines = part(["## Marks I keep in view", "Each mark ends with its id; I release marks with memory_mark(release_ids=['<id>', …], reason=…).", ""])
-    for mark in marks:
-        entry = [f"- [{mark['scope']}; {mark['room']}] " + _indented(mark["text"]).lstrip()
-                     + f" — marked by {mark['by']} on {mark['date']}; target {mark['target']}; "
-                     + (f"tied to {mark['anchor']}; " if mark.get("anchor") else "")
-                     + f"id {mark['id']}"]
-        if mark.get("quote"):
-            entry.append(f"{INDENT}quote: " + _indented(mark["quote"]).lstrip())
-        lines += part(entry, "mark", [mark])
+    lines = part(["## Marks I keep in view", MARKS_HEAD, ""])
+    told = any("human" in mark for mark in marks)  # a view saved before marks named their speaker is one list
+    for human, heading in ((True, "### On my human's words"), (False, "### On other words and on my own work")) if told else ((None, ""),):
+        group = [mark for mark in marks if not told or bool(mark.get("human")) is human]
+        lines += part([heading]) if heading and group else []
+        for mark in group:
+            lines += part(mark_lines(mark), "mark", [mark])
     return "\n".join(lines)

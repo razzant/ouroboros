@@ -194,7 +194,8 @@ def test_a_marked_row_of_my_human_travels_to_the_work_readers_and_my_own_view_sh
     that row, verbatim and dated, into the set every helper, session, plan council and reviewer of a work in the
     mark's room reads (``owner_words.work_words``): a Main mark reaches each work outside the Projects and no
     Project work, a global mark every work; a mark on a row of mine, a task or a record carries nothing. My own view
-    shows the mark's text, its quote while visibility is full, and its target's address (``memory_view._marks_text``).
+    shows who spoke in the marked row, their quoted words while visibility is full, and the mark's text as mine
+    (``memory_view_marks.mark_lines``).
     A release ends that mark's carriage while the mark, its reason and the row stay readable, and another mark on the
     same row keeps carrying it."""
     from ouroboros import chat_chain, dialogue_store as ds, memory_view as mv, owner_words as ow
@@ -228,11 +229,10 @@ def test_a_marked_row_of_my_human_travels_to_the_work_readers_and_my_own_view_sh
     assert carried("work0002") == [("marked", ts, "Keep the old cookie name")]  # mine stays out
     assert carried("work0003") == []  # a Main mark is no Project work's
     shown = my_marks()
-    line = next(line for line in shown.split("\n") if "Their standing ask" in line)
-    assert f"; target {rows['cm-1']};" in line and "\n  quote: old cookie" in shown
+    assert f"[My human; {rows['cm-1']}]: «old cookie» (10 of 24 characters)\n  Mine: Their standing ask — marked by " in shown
     assert "Keep the old cookie name" not in shown  # the row's words travel to the others, not into my mark
     assert json.loads(_memory_mark(ctx, mark_id=theirs["mark_id"], visibility="meaning", reason="meaning only"))["ok"]
-    assert "Their standing ask" in my_marks() and "quote: old cookie" not in my_marks()
+    assert f"Their standing ask — on [My human; {rows['cm-1']}]; marked by " in my_marks() and "«old cookie»" not in my_marks()
     twin = json.loads(_memory_mark(ctx, address=rows["cm-1"], text="The same ask, read again"))
     assert json.loads(_memory_mark(ctx, release_ids=[theirs["mark_id"]], reason="scope it wider"))["ok"]
     assert carried("work0002") == [("marked", ts, "Keep the old cookie name")]  # another mark still carries the row

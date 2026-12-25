@@ -184,16 +184,24 @@ def anchored_note(ctx: Any, tool: str, args: Any, call_id: str = "") -> str:
             by_call = getattr(ctx, "_schemas_opened", None) or {}
             opened = by_call.pop(str(call_id or ""), None) or by_call.pop("", None) or set()
             setattr(ctx, "_schemas_opened", by_call or None)
-        notes = []
+        met = []
         for mark in _anchored_marks(ctx):
             mark_id, anchor = str(mark.get("id") or ""), mark["anchor"]
             if mark_id in delivered or not (matches(anchor, tool, args)
                                             or (set(anchor) == {"tool"} and anchor["tool"] in opened)):
                 continue
             delivered.add(mark_id)
-            notes.append(f"⚠️ Mark I tied to {describe(mark['anchor'])} ({mark_id}): "
-                         f"{str(mark.get('text') or '').strip()}")
-        return "\n".join(notes)
+            met.append(mark)
+        if not met:
+            return ""
+        from ouroboros.memory_view import room_labeler
+        from ouroboros.memory_view_marks import mark_entry, mark_lines, sources_read
+        from ouroboros.tool_access import canonical_data_root
+
+        root = canonical_data_root(ctx)
+        label, sources = room_labeler(root), sources_read(root, met)
+        return "\n".join(line for mark in met for line in (  # as my view draws it: their words first, at the very act
+            f"⚠️ Mark I tied to {describe(mark['anchor'])} ({mark['id']}):", *mark_lines({**mark_entry(mark, label, sources), "anchor": ""})))
     except Exception:
         log.debug("anchored marks: no note for %s", tool, exc_info=True)
         return ""
@@ -229,13 +237,13 @@ def superseded_change_rows(messages: List[Dict[str, Any]]) -> set:
     return superseded
 
 
-def _change_lines(change: Dict[str, Any], label: Any) -> List[str]:
-    """One change: its journal sequence and mark, what changed, who and when, then the mark's own words indented."""
+def _change_lines(change: Dict[str, Any], label: Any, sources: Any) -> List[str]:
+    """One change: its journal sequence and mark, what changed, who and when, then the words the mark stands on and its own."""
     from ouroboros.memory_inventory import minute as _minute
     from ouroboros.memory_view_marks import mark_entry
     from ouroboros.memory_view_legacy import INDENT, indented
 
-    entry, kind = mark_entry(change["mark"], label), change.get("kind")
+    entry, kind = mark_entry(change["mark"], label, sources), change.get("kind")
     author = change.get("author") if isinstance(change.get("author"), dict) else {}
     focus = author.get("focus") if isinstance(author.get("focus"), dict) else {}
     who = ", ".join(part for part in (str(focus.get("role") or author.get("kind") or "not recorded"),
@@ -244,10 +252,11 @@ def _change_lines(change: Dict[str, Any], label: Any) -> List[str]:
     what = {"mark": "marked", "mark_release": "released"}.get(kind) or f"view changed to {change.get('visibility')}"
     lines = [f"- #{change['sequence']} mark {entry['id']}: {what} by {who} at {_minute(change.get('ts'))}; "
              f"[{entry['scope']}; {entry['room']}]" + (f", marked by {entry['by']} on {entry['date']}" if kind != "mark" else "")
-             + f"; target {entry['target']}"
+             + f"; on {entry['on']}"
              + (f"; tied to {entry['anchor']}" if entry["anchor"] else "")]
-    lines += [indented(entry["text"])] if entry["text"] else []
-    lines += [f"{INDENT}quote: " + indented(entry["quote"]).lstrip()] if entry["quote"] else []
+    lines += [f"{INDENT}they pressed «{indented(entry['pressed']).lstrip()}» (the option is the card's text)"] if entry["pressed"] else []
+    lines += [f"{INDENT}said there: «" + indented(entry["said"]).lstrip() + "»"] if entry["said"] else []
+    lines += [(f"{INDENT}Mine: " if entry["said"] or entry["pressed"] else INDENT) + indented(entry["text"]).lstrip()] if entry["text"] else []
     lines += [f"{INDENT}reason: " + indented(change["reason"]).lstrip()] if change.get("reason") else []
     return lines
 
@@ -292,7 +301,7 @@ def append_mark_changes(ctx: Any, messages: List[Dict[str, Any]]) -> bool:
         from ouroboros.context_budget import bound_host_row
         from ouroboros.context_view_facts import memory_snapshot
         from ouroboros.memory_view import room_labeler
-        from ouroboros.memory_view_marks import mark_in_view
+        from ouroboros.memory_view_marks import mark_in_view, sources_read
         from ouroboros.tool_access import canonical_data_root
 
         plan = getattr(ctx, "context_fit_plan", None)
@@ -334,8 +343,8 @@ def append_mark_changes(ctx: Any, messages: List[Dict[str, Any]]) -> bool:
                          key=lambda change: change["sequence"])
         if not missing:
             return False
-        label = room_labeler(root)
-        text = "\n".join([_CHANGES_HEADER, *(line for change in missing for line in _change_lines(change, label))])
+        label, sources = room_labeler(root), sources_read(root, [change["mark"] for change in missing])
+        text = "\n".join([_CHANGES_HEADER, *(line for change in missing for line in _change_lines(change, label, sources))])
         messages.append(bound_host_row(MARK_CHANGES_KIND, text))
         return True
     except Exception:

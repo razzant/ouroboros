@@ -65,7 +65,7 @@ from ouroboros.tools.arg_feedback import with_argument_notes
 from ouroboros.tools.chronicle_coverage import (  # noqa: F401  (the tool's import surface: the fallback writer, tests)
     HIDES_UNTOLD, _NotActivated, _activated, _arg_error, _existing_store, _expand, _failure, _not_activated, _page_covers_hint,
     _published, _quote_resolver, _refused, _reply, _room, _root, _source_bytes, _unconfirmed_write, check_quotes, host_stamp,
-    opening_refs, page_covers, page_room_label, record_left)
+    marks_on, opening_refs, page_covers, page_room_label, record_left, told_out)
 from ouroboros.tools.chronicle_marks import (  # noqa: F401  (the tool's import surface: tests)
     _mark_target, _memory_mark, _source_texts, _task_final_quote_parts, mark_tool)
 from ouroboros.tools.chronicle_telling import write_telling
@@ -111,6 +111,8 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
             facts = {**facts, "rows": len(rows), "notes": len(covers["note_ids"]), "left_open": left,
                      **({"rooms": len(covers["rooms"])} if covers.get("rooms") else {}),
                      "by_author": dict(sorted(Counter(row_author(r, pos=p, **lineage)["kind"] for _a, r, p in rows).items()))}
+        told = told_out(root, {} if covers.get("rooms") or not rows else {room: max(pos for _a, _r, pos in rows)})
+        facts = {**facts, "mark_ids": marks_on(store, covers["rows"], covers["note_ids"], covers["task_ids"], told)}
         stamp = host_stamp(root, covers["task_ids"], rows=rows)
         resolver = _quote_resolver(root, lineage, {address["row_sha256"]: pos for address, _r, pos in rows})
         label = page_room_label(root, room, rows)
@@ -169,7 +171,8 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
                       last=chat_chain.format_address(covers["last"]) if covers["last"] else None,
                       stamp=dict(sorted(statuses.items())), effect=receipts.fold_receipt(
                           result.record, lambda: [
-                              *receipts.page_lines(result.record, rows, root=root), *receipts.owner_lines(open_left, result.record)]))
+                              *receipts.page_lines(result.record, rows, root=root), *receipts.standing_marks(store, result.record),
+                              *receipts.owner_lines(open_left, result.record)]))
 
 
 def _unread(store: ChronicleStore, reading: Dict[str, Any], author: Dict[str, Any], refs: Iterable[Any]) -> List[Dict[str, Any]]:

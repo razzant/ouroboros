@@ -240,23 +240,24 @@ def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
     target. The room is ``"Project room <chat id>"`` as the tree is bound now, else the one the work's own memory view
     reads (``memory_view.view_room_id``): a place turn's ``"conversation <chat id>"``, otherwise ``"Main"``. A reading
     has its ``id``, ``scope``, ``text``, author (``who``: ``chronicle_store.draft_signer`` for the mind, else the
-    author's kind), the day it was marked (``date``), its ``target`` as the marks block names it (a chat row's address
-    carries the row's own time, never the day the mark was placed; an incomplete one reads ``?``) and whether the work
+    author's kind), the day it was marked (``date``), its ``target`` as the marks block names it (a chat row by who
+    spoke there and its address, which carries the row's own time, never the day the mark was placed) and whether the work
     under review set it itself (``own``). The host's late reviews of the room are no readings: each is the room view's
     own entry (``late_review``: its source and sha) with its full source's ``path`` in the runtime data, kept apart as
     advice. Raises what the store raised: the caller names it."""
     from ouroboros.chronicle_store import ChronicleStore, draft_signer, is_late_review_mark
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.memory_view import view_role, view_room_id
-    from ouroboros.memory_view_marks import late_review_entry, mark_entry
+    from ouroboros.memory_view_marks import late_review_entry, mark_entry, sources_read
     from ouroboros.projects_registry import project_chat_for_task_tree
 
     meta, store = getattr(ctx, "task_metadata", None) or {}, ChronicleStore(ctx.drive_root)
     task = {"metadata": meta, "task_contract": getattr(ctx, "task_contract", None)}
     project = project_chat_for_task_tree(ctx.drive_root, task_id, meta.get("parent_task_id"), meta.get("root_task_id"))
     room = str(project or view_room_id(task, ctx, ctx.drive_root, project_chat_ids=(), presence=view_role(task) == "presence"))
-    readings = []
-    for mark in store.active_marks(room) if store.log_path.exists() else []:
+    marks, readings = store.active_marks(room) if store.log_path.exists() else [], []
+    sources = sources_read(ctx.drive_root, [mark for mark in marks if not is_late_review_mark(mark)])
+    for mark in marks:
         if is_late_review_mark(mark):  # its full source by the path a reading seat opens, not a reader it cannot call
             readings.append({**late_review_entry(mark, str), "path": _runtime_path(mark)})
             continue
@@ -264,7 +265,7 @@ def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
         readings.append({"id": mark.get("id"), "scope": mark.get("scope") or "room", "text": mark.get("text") or "",
                          "who": draft_signer(author) if author.get("kind") == "mind" else author.get("kind") or "not recorded",
                          "date": str(mark.get("ts") or "")[:10] or "date not recorded",
-                         "target": mark_entry(mark, str)["target"], "own": str(author.get("task_id") or "") == task_id})
+                         "target": mark_entry(mark, str, sources)["on"], "own": str(author.get("task_id") or "") == task_id})
     name = f"Project room {room}" if project else "Main" if room == str(WEB_UI_CHAT_ID) else f"conversation {room}"
     return name, readings
 
