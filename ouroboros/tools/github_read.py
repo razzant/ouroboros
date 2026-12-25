@@ -868,11 +868,11 @@ SCHEMA: Dict[str, Any] = {
                  "description": "Required for get, list, search and download"},
         "target": {"type": ["integer", "string"], "default": "",
                    "description": "issue/PR/discussion number; comment id; release tag; label name; "
-                                  "PR number or 40-hex commit SHA for checks; run id for get run/list artifact, artifact id for download"},
+                                  "PR number or 40-hex SHA for checks; run id for get run/list artifact, artifact id for download"},
         "include": {"type": "array", "items": {"type": "string", "enum": list(FACETS)}, "default": [],
-                    "description": "get: the first page of each. A PR has all but log (threads gives the ids for github_write resolve_thread), an issue comments, a run log"},
-        "job_id": {"type": "integer", "default": 0, "description": "Run log: job id belonging to the selected run/attempt; omitted reads all jobs"},
-        "attempt": {"type": "integer", "default": 0, "description": "Run: 0 is the latest"},
+                    "description": "get: the first page of each. A PR has all but log, an issue has comments, a run has log; threads gives the ids for github_write resolve_thread"},
+        "job_id": {"type": "integer", "default": 0, "description": "Run log: a job of that run and attempt; omitted reads all jobs"},
+        "attempt": {"type": "integer", "default": 0, "description": "The run's attempt; 0 is the latest"},
         "failed_only": {"type": "boolean", "default": False, "description": "Run log: failed steps only; empty when none failed"},
         "max_bytes": {"type": "integer",
                       "description": (
@@ -880,7 +880,7 @@ SCHEMA: Dict[str, Any] = {
                           "size and says so; a longer log of one job, read while its run goes on, is refused and none of it "
                           "is kept. gh's own cache is not bounded by it. Artifact download: required, at most 64 MiB."
                       )},
-        "tail_lines": {"type": "integer", "default": 120, "description": "Run log preview: last 1–2000 lines, clipped to 400 chars each"},
+        "tail_lines": {"type": "integer", "default": 120, "description": "Run log: the last 1–2000 lines, 400 chars of each"},
         "since": {"type": "string", "default": "", "description": "ISO-8601 UTC instant; labels cannot be filtered by it"},
         "cursor": {"type": "string", "default": "", "description": "next_cursor of the previous page (list, search, or get with one facet)"},
         "limit": {"type": "integer", "default": _LIMIT_DEFAULT, "minimum": 1, "maximum": _LIMIT_MAX, "description": "Page size, 1–100"},

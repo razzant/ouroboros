@@ -464,11 +464,12 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "schedule_followup",
                 "description": (
-                    "Schedule a later root task, or with notify=true a note to my human, by exactly one of run_at (once), "
-                    "cron (repeatedly) or watch (when a read my human asked to follow changes). It fires only while "
+                    "Schedule a later root task by exactly one of run_at (once), cron (repeatedly) or watch (a "
+                    "changed answer of a read my human asked to follow), or with notify=true a note to my human by run_at "
+                    "or cron. It fires only while "
                     "Ouroboros runs; after downtime what was missed is caught up once, not per missed cron tick, and not "
                     "at all once its until has come. A later task can read files of this task's task_drive and "
-                    "artifact_store by the paths you name, not an earlier task's. From a Presence conversation or work "
+                    "artifact_store by path, not an earlier task's. From a Presence conversation or work "
                     "acting for a place, independent work needs destination; elsewhere omit it. manage_schedules changes "
                     "or withdraws a schedule."
                 ),
@@ -477,7 +478,7 @@ def get_tools() -> List[ToolEntry]:
                     "properties": {
                         "name": {"type": "string", "description": "A label, in your own words."},
                         "relation": {"type": "string", "enum": ["related", "independent"],
-                                     "description": "related = this work continued: its money limit, hard deadline and Stop still hold. independent = separate work. The author, cron and text do not decide it. A note is always independent."},
+                                     "description": "related = this work continued, under its money limit, hard deadline and Stop. independent = separate work. Author, cron and text do not decide it. A note is always independent."},
                         "destination": {"type": "string", "enum": ["place", "owner"], "description": (
                             "'place': this place's promise. 'owner' schedules "
                             "nothing: start the owner's private work with start_task(destination='owner', owner_quote=...) "
@@ -520,8 +521,8 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "reasoning_effort": {
                             "type": "string", "enum": list(EFFORT_SCALE),
-                            "description": "The effort each future task starts on, in Cyber Pro only; otherwise, and when "
-                                           "omitted, my human's recommended level.",
+                            "description": "The effort each future task starts on, in Cyber Pro only; else my human's "
+                                           "recommended level.",
                         },
                         "owner_words": {"type": "string", "description": (
                             _OWNER_WORDS_PARAM + " Their independent work does not wait for Consciousness to be on.")},
@@ -548,8 +549,8 @@ def get_tools() -> List[ToolEntry]:
                 "or hold stays; disable = pause; delete = withdraw, which restore undoes until retention removes the row; "
                 "restore = turn a paused or withdrawn one on, or release a hold. disable and delete stop future starts; "
                 "work already started goes on. A schedule with nothing left to fire starts again only with a new run_at, "
-                "cron or watch, or a later until. Only a root task changes schedules; a place sees and withdraws only its "
-                "own."
+                "cron or watch, or a later until. An edit of time or state keeps the schedule's author; my human takes one "
+                "over on the Schedules page. Only a root task changes schedules; a place sees and withdraws only its own."
             ),
             "parameters": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["list", "get", "update", "disable", "delete", "restore"]},
@@ -572,8 +573,7 @@ def get_tools() -> List[ToolEntry]:
                 "owner_words": {"type": "string", "description": (
                     "Update: my human's request for a new objective, context or watch: their words verbatim, the complete "
                     "label they pressed, or the row address of either. One message can hold two requests; a spent press "
-                    "authorizes no new one. Cited independent work does not wait for Consciousness. Other edits keep the "
-                    "author; my human takes a schedule over on the Schedules page.")},
+                    "authorizes no new one. Cited independent work does not wait for Consciousness.")},
                 "owner_choice": owner_choice,
                 "mine": {"type": "boolean", "description": (
                     "Update: the new objective or context is your own. Your own assignments, including an uncited "

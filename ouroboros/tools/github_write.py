@@ -531,8 +531,8 @@ def run_write(ctx: ToolContext, method: str = "", repo: str = "", **args: Any) -
 SCHEMA: Dict[str, Any] = {
     "name": "github_write",
     "description": (
-        "Write to GitHub as the identity github_read whoami names. Merging is pr_merge; nothing here pushes or forks. "
-        "Methods: comment = on an issue, a PR or a discussion, or a reply in a PR's code thread or a "
+        "Write to GitHub as the identity github_read whoami names. Merging is pr_merge. Methods: "
+        "comment = on an issue, a PR or a discussion, or a reply in a PR's code thread or a "
         "discussion (reply_to); create_issue; create_pr = open a PR from a branch already on GitHub, with expect head_sha "
         "and base_sha; update = the title, body, state or labels of an issue or PR; with kind='pr' also base or draft, and "
         "title, body, base and draft then take expect head_sha, base also base_sha; review = submit a PR review; "
@@ -542,7 +542,7 @@ SCHEMA: Dict[str, Any] = {
     "parameters": {"type": "object", "properties": {
         "method": {"type": "string", "enum": list(METHODS)},
         "kind": {"type": "string", "enum": ["issue", "pr", "discussion"],
-                 "description": "comment: 'discussion' for a discussion; issue and pr are one conversation. update: 'pr' as above"},
+                 "description": "comment: 'discussion' for a discussion; an issue and a PR are one conversation. update: 'pr' edits a PR's title, body, base or draft, with expect"},
         "target": {"type": ["integer", "string"], "default": "",
                    "description": "issue/PR/discussion number; for resolve_thread the review thread node id"},
         "body": {"type": "string", "description": "Markdown body; PR update: omitted leaves it, empty clears it"},

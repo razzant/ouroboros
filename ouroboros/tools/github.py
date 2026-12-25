@@ -924,6 +924,6 @@ def get_tools() -> List[ToolEntry]:
     for entry in tools:
         entry.schema["parameters"]["properties"]["repo"] = {
             "type": "string", "default": "",
-            "description": "[HOST/]OWNER/REPO; omitted: the active Project's. Required if it has no repository folder, for api routes too. Without HOST: gh's own.",
+            "description": "[HOST/]OWNER/REPO; omitted: the active Project's. Required if it has no repository folder, for api routes too. Without HOST gh takes its default.",
         }
     return tools
