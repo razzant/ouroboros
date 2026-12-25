@@ -477,6 +477,23 @@ def way_out(target: Mapping[str, Any]) -> tuple:
     return () if reaches_directly(target) else tuple(sorted(configured_proxies().items()))
 
 
+def through_proxy(route: Any) -> str:
+    """The words that name the proxy a request to ``route`` (a target, or a model's id) takes, for one that did not get
+    through; "" for a direct one. Host and port alone: the rest of a proxy's address may be a password."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import resolve_target
+
+    try:
+        target = resolve_target(route) if isinstance(route, str) else route
+    except ConnectionUnavailable:
+        return ""
+    url, proxies = str(target.get("base_url") or ""), configured_proxies()
+    if not url or reaches_directly(target):
+        return ""
+    proxy = proxies.get(url.partition(":")[0].lower()) or proxies["all"]
+    return f" through the proxy {proxy.rpartition('@')[2].rpartition('://')[2].partition('/')[0]} set on this computer"
+
+
 def sdk_http_client(target: Mapping[str, Any], *, follow_redirects: bool = True):
     """The http client of ``target``'s openai SDK client: for a route to the person's own model
     (``llm_openai_compatible.local_server_route``) this process reaches directly (``reaches_directly``) one whose sends

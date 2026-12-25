@@ -685,6 +685,18 @@ def test_catalog_is_used_only_for_compatible_discovery(monkeypatch):
     assert probes[-1] == "openai-compatible::catalog-first"
 
 
+def test_a_failed_test_names_the_proxy_its_request_took(monkeypatch):
+    from ouroboros.llm_probe import controlled_probe_error
+    from tests._proxies import behind_a_proxy
+
+    behind_a_proxy(monkeypatch, "http://anna:secret@proxy.example:8080", exceptions="home.example")
+    refused = httpx.ProxyError("407 Proxy Authentication Required")
+    said = [controlled_probe_error(refused, {"provider": "openai-compatible", "base_url": f"https://{host}/v1"})["error"]
+            for host in ("llm.example.com", "home.example")]
+    assert said == ["Could not reach provider through the proxy proxy.example:8080 set on this computer",
+                    "Could not reach provider"]
+
+
 @pytest.mark.parametrize(
     "discovery,error",
     [

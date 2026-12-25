@@ -433,6 +433,7 @@ def reconcile_transport_wait(
 ) -> Optional[TransportWaitEpisode]:
     """Reconcile an open wait before and after the configured walk; only a usable answer closes the round's losses."""
     from ouroboros.failure_classification import acting_vendor_delay, format_wait_duration, live_retry_binding, sync_vendor_timer
+    from ouroboros.net_transport import through_proxy
     usage = getattr(ctx, "_accumulated_usage", None)
     usage = usage if isinstance(usage, dict) else {}
     now = time.monotonic()
@@ -502,8 +503,8 @@ def reconcile_transport_wait(
                                        "work keeps its model, tries no other route and retries automatically within its existing "
                                        "limits.", mixed) if episode.engine_unanswered else
                            _paid_words(CONSENT_WAIT_WORDS, mixed) if episode.consent_unconfirmed else
-                           _paid_words("🌐 The request did not reach the provider — waiting and redialing automatically (failed "
-                                       "attempts are $0).", mixed or sent_in_round(usage, round_idx)))
+                           _paid_words(f"🌐 The request did not reach the provider{through_proxy(model)} — waiting and redialing "
+                                       "automatically (failed attempts are $0).", mixed or sent_in_round(usage, round_idx)))
                           + " Stop cancels.", incident=None)
     was_unconfirmed = episode.consent_unconfirmed
     old_cause, granted = episode.wait_cause, episode.continuation_granted
