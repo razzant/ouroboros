@@ -62,12 +62,24 @@ def test_review_status_explains_the_pool_gate_codes_in_the_gates_words():
         "selected_attempt": SimpleNamespace(status="blocked", block_reason="skill_unanswered", tool_name="review_skill"),
         "effective_status": "stale"})
     assert skill.startswith("Last skill review BLOCKED (skill_unanswered)"), skill
-    for code in ("critical_findings", "review_late_result_pending"):  # a result is delivered again, never committed
-        rendered = _review_status_message({
-            "selected_attempt": SimpleNamespace(status="blocked", block_reason=code, tool_name="review_result"),
+    # One ledger holds every kind: each row is named as its own, and what the row recorded is all that is said of it.
+    # What may be done next, and what it costs, is ``next_step``'s: no kind is told to commit or to try again here.
+    for tool, kind in (("review_change", "change review"), ("review_result", "result review"),
+                       ("review_skill", "skill review"), ("commit_reviewed", "commit attempt")):
+        for code in ("infra_failure", "critical_findings", "review_late_result_pending", "coupling_not_performed",
+                     "change_unanswered", "pool_empty", "fingerprint_unavailable", "overlap_guard"):
+            said = _review_status_message({
+                "selected_attempt": SimpleNamespace(status="failed", block_reason=code, tool_name=tool),
+                "effective_status": "stale"}).split("  |  ")[0]
+            assert said.startswith(f"Last {kind} FAILED ({code}): "), said
+            told = said.removeprefix(f"Last {kind} FAILED ({code}): ").lower()
+            assert not any(word in told for word in ("commit_reviewed", "retry", "re-run", "rebut", "openrouter")), said
+    # A row past the newest ones keeps its counts and its cause; that its seat rows are gone is said of such a row alone.
+    for stripped in (True, False):
+        said = _review_status_message({"selected_attempt": SimpleNamespace(
+            status="blocked", block_reason="critical_findings", tool_name="review_change", raw_stripped=stripped),
             "effective_status": "stale"})
-        assert "commit" not in rendered.split("|")[0].replace("Last result review", ""), rendered
-        assert "commit" in line(code).split("|")[0].replace("Last commit", ""), line(code)
+        assert ("Its seat rows were dropped with age" in said) is stripped, said
 
 
 def test_a_recorded_exhaustion_is_past_tense_in_its_own_kind_and_guides_only_when_spent_now():

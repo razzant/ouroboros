@@ -508,7 +508,7 @@ def _accept_owner_directives(ctx: Any, drive_root: Any, task_id: str) -> List[Di
         from ouroboros.safety_evidence import trusted_mail_kind
         for item in recorded:
             if isinstance(item, dict):
-                facts = {key: item[key] for key in ("words", "ts", "received") if key in item} | accepted_answer_stamp(item, retained=True)
+                facts = {key: item[key] for key in ("words", "ts", "received", "sent_at", "edited_at") if key in item} | accepted_answer_stamp(item, retained=True)
                 if item.get("source") in {"initial_user", "origin_message"} and item.get("carried"):
                     facts["carried"] = True
                 if item.get("attachments"):

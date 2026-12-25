@@ -623,7 +623,7 @@ def test_a_repointed_data_folder_link_moves_no_stop_write_off_the_pinned_folder(
         monkeypatch.setattr(target, lambda: None)
     monkeypatch.setattr("ouroboros.local_model.get_manager", lambda **_kw: None)
     monkeypatch.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **_kw: None)  # its settlement fails
-    monkeypatch.setattr("ouroboros.execution_domain.panic_scope", lambda: None)
+    monkeypatch.setattr("ouroboros.execution_domain.panic_scope", lambda: ((), ""))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
     monkeypatch.setattr(server_control.os, "_exit", exits.append)
     monkeypatch.setattr(server, "DATA_DIR", link)

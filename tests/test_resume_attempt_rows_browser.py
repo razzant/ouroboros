@@ -1,7 +1,7 @@
 """#2380/#2411 in the real SPA: a refused Resume stays dated on its work's row, in Main and in a Project.
 
 The page (index.html, app.js, room_work.js, work_status.js and their CSS) runs in Chromium and WebKit over the
-controlled transport of ``test_room_work_browser``; its ``/api/state`` work fields are the server's own projection
+controlled transport of ``_room_work_browser``; its ``/api/state`` work fields are the server's own projection
 (``gateway/work_projection.works_snapshot``) of these census rows with the latest attempt each stored record keeps,
 bound to the control it answered about (``work_stop.attempt_record``). The owner's refused Resume ends its Pause's
 line, dated; Ouroboros's is said as its own beside the app stop; an attempt about another Pause says nothing; a
@@ -16,18 +16,17 @@ import re
 
 import pytest
 
-from tests import test_room_work_browser as room_work
-from tests._work_projection_shared import work_fields
+from tests._room_work_browser import Transport, open_app, open_project
 from tests.test_room_work_browser import (  # noqa: F401 - pytest fixtures (room_ui, subscription_ui)
-    PROJECT, Transport, activity, capture, evidence, facts, open_app, open_project, room_ui, row, row_main,
-    subscription_ui, trigger, wait_facts,
+    PROJECT, activity, capture, evidence, facts, room_ui, row, row_main, subscription_ui, trigger, wait_facts,
 )
 
 pytestmark = [pytest.mark.ui_browser]
 
 _NOW = datetime.now(timezone.utc).replace(microsecond=0)
 PRESSED = (_NOW - timedelta(minutes=24)).isoformat()
-REFUSED = (_NOW - timedelta(minutes=9)).isoformat()
+ASKED = (_NOW - timedelta(minutes=9)).isoformat()
+ANSWERED = (_NOW - timedelta(minutes=4)).isoformat()  # The row dates the request, even when the answer came later.
 OWNER_PAUSE = {"cause": "pause", "scope": "tree", "ui_code": "owner_paused", "release": "resume"}
 SAVED = {"reason": "saved_work_hold", "release": "resume", "held_at": PRESSED,
          "by": {"actor": "host", "task_id": "", "text": "", "at": PRESSED}}
@@ -37,7 +36,7 @@ QUEUED = "task h1 is queued to run; task h2 is queued to run"
 
 
 def _attempt(by, control, answer, **extra):
-    return {"at": REFUSED, "answered_at": REFUSED, "by": by, "control": control, "ok": False, **extra,
+    return {"at": ASKED, "answered_at": ANSWERED, "by": by, "control": control, "ok": False, **extra,
             "answer": {"ok": False, **answer}}
 
 
@@ -83,6 +82,7 @@ def _transport(page):
                                      continuation={"predecessor_task_id": "ra-pred"})
     transport.results = {"ra-pred": {"task_id": "ra-pred", "status": "failed", "suggested_name": NAMES["ra-start"]}}
     transport.fences = {task_id: _fence(task_id) for task_id in ("ra-owner", "ra-earlier", "ra-project")}
+    transport.attempts = ATTEMPTS
     return transport
 
 
@@ -110,9 +110,7 @@ def _shots(page, engine, stem, scope="main"):
     return shots
 
 
-def test_refused_resumes_and_a_refused_start_stay_dated_on_their_rows(room_ui, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(room_work, "work_fields",
-                        lambda rows, raw=None, **reads: work_fields(rows, raw, attempts=ATTEMPTS, **reads))
+def test_refused_resumes_and_a_refused_start_stay_dated_on_their_rows(room_ui):  # noqa: F811
     transport = _transport(room_ui["page"])
     page = open_app(room_ui, transport, theme="light", viewport={"width": 1148, "height": 808})
     # The instants are fixed when this module is collected and the browser reads them later: a shard that passes
@@ -123,7 +121,7 @@ def test_refused_resumes_and_a_refused_start_stay_dated_on_their_rows(room_ui, m
         const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
         return new Date().toDateString() === d.toDateString()
             ? hhmm : `${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}, ${hhmm}`; }"""
-    clock = page.evaluate(stamp, REFUSED)
+    clock = page.evaluate(stamp, ASKED)
     pressed = page.evaluate(stamp, PRESSED)
     assert all(re.fullmatch(r"([A-Z][a-z]{2} \d{1,2}, )?\d\d:\d\d", moment) for moment in (clock, pressed)), (clock, pressed)
     trigger(page).click()

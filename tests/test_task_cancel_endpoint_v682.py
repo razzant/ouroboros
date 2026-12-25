@@ -64,8 +64,10 @@ def test_a_failing_teardown_is_reported_and_recorded_never_swallowed(tmp_path, m
         [{"id": "root", "chat_id": 0, "root_task_id": "root"}],
     )
 
+    key = "sk-or-v1-" + "a" * 64
+
     def _boom(task_id, **_kw):
-        raise RuntimeError("teardown exploded")
+        raise RuntimeError(f"teardown exploded with {key}")
 
     monkeypatch.setattr(queue, "cancel_task_by_id", _boom)
     with _client(tmp_path) as client:
@@ -87,7 +89,7 @@ def test_a_failing_teardown_is_reported_and_recorded_never_swallowed(tmp_path, m
     rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     errors = [row for row in rows if row.get("type") == "task_cancel_cascade_error"]
     assert errors and errors[0]["task_id"] == "root"
-    assert "teardown exploded" in errors[0]["error"]
+    assert "teardown exploded" in errors[0]["error"] and key not in errors[0]["error"]
 
 
 def test_non_boolean_cascade_is_a_client_error_not_a_subtree_cancel(tmp_path, monkeypatch):
