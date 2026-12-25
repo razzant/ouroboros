@@ -151,8 +151,8 @@ def test_the_public_schema_says_what_true_costs_and_a_subject_caller_omits_it():
     # The conditions stand in this field alone, and the custom codec, which has no room for every field, still sends them.
     wire = project_function_tools_to_openai_custom([{"type": "function", "function": schema}]).wire_tools()[0]
     sent = (wire.get("custom") or wire)["description"]
-    clause = ("about 120,000 tokens, in every mode, for a task that itself needs the whole handbook, never for its subject "
-              "alone; a route too small for it refuses the task.")
+    clause = ("about 120,000 tokens, in every mode, for a task that itself needs the whole book, never for its subject; "
+              "a route too small for it refuses the task.")
     assert clause in description and sent.count(clause) == 1 and KEY not in schema["description"]
     # What true costs is the book's own size, to a fifth: on 25.12.2026 it grew from 47 to 122 thousand in a day, and
     # a route that had held it refused the task. A book that outgrows the number states it anew here.
