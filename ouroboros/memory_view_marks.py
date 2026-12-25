@@ -188,8 +188,8 @@ def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., s
                 entries.append(late_review_entry(mark, label))
             continue
         entry = mark_entry(mark, label, sources)
-        if spec.owner_words and entry["human"] and not entry["quote"]:
-            entry["said"] = ""  # this reader has the marked row whole among my human's words (``owner_words``)
+        if spec.role in DELEGATED_FOCUS_ROLES and entry["human"] and not entry["quote"]:
+            entry["said"] = ""  # a helper has the marked row whole among my human's words (``owner_words``)
         entries.append(entry)
     return sorted(entries, key=lambda entry: (not entry.get("human"), entry["scope"] != "global",
                                               "" if entry["scope"] == "global" else entry["room"]))
