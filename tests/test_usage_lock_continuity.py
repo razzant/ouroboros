@@ -190,7 +190,8 @@ def test_first_generation_binding_waits_out_a_real_writer_and_keeps_the_answer(r
     assert sends == [1] and bindings == ["gen-fixture"] and refusals == [("contention", {})]
     [row] = rows(root)
     assert row["state"] == "settled" and row["provider_receipt_binding"]["generation_id"] == "gen-fixture"
-    assert ua.last_physical_attempt_capture().attempt_id == row["attempt_id"]
+    capture = ua.last_physical_attempt_capture()
+    assert (capture.attempt_id, capture.state) == (row["attempt_id"], "settled")
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -416,6 +417,7 @@ def test_same_chain_preparation_stamp_claim_and_one_send(root, short_acquisition
                                            before_dispatch=before) is response
         capture = ua.last_physical_attempt_capture()
         assert ua._PHYSICAL_LIMIT.get().used == 1 and ua._PHYSICAL_LIMIT.get().claimed_ids == {capture.attempt_id}
+        assert capture.state == "settled"
     assert released_by == ["contention"], "the hold must end at the attempt's real contended slice"
     assert len(calls) == len(prepared) == len(stamps) == 1
     assert [(row["attempt_id"], row["state"]) for row in rows(root)] == [(capture.attempt_id, "settled")]
