@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import sqlite3
 from pathlib import Path
 
@@ -785,7 +786,7 @@ def test_search_reports_an_empty_virtual_scan_cut_by_its_deadline(tmp_path, monk
     data.mkdir()
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
     ctx = ToolContext(repo_dir=tmp_path, drive_root=data)
-    clock, phases = {"now": 0, "deadline": 0}, []
+    clock, phases = {"now": 0}, []
     monkeypatch.setattr(tsv, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
 
     def loose_files(*args, **kwargs):
@@ -795,23 +796,19 @@ def test_search_reports_an_empty_virtual_scan_cut_by_its_deadline(tmp_path, monk
 
     def discover(phase, deadline):
         phases.append(phase)
-        clock["deadline"] = deadline
         if phase == expiry:
             clock["now"] = deadline + 1
         return []
 
-    def packs(root, *, deadline):
+    def drives(root, unread, *, deadline):
         found = discover("packs", deadline)
-        return [(data, "fixture", None)] if expiry == "pack-members" else found
-
-    def names(root, task_id):
-        discover("pack-members", clock["deadline"])
-        return {}
+        return [data] if expiry == "pack-members" else found
 
     monkeypatch.setattr(code_search_rg, "search_with_rg", loose_files)
-    monkeypatch.setattr(tsv, "_container_targets", lambda root, *, deadline: discover("containers", deadline))
-    monkeypatch.setattr(tsv, "_pack_search_targets", packs)
-    monkeypatch.setattr(tsv, "_packed_checkpoint_names", names)
+    monkeypatch.setattr(tsv, "_container_targets", lambda root, unread, *, deadline: discover("containers", deadline))
+    monkeypatch.setattr(tsv, "_admitted_artifact_roots", drives)
+    monkeypatch.setattr(evidence_packs, "packed_checkpoints",
+                        lambda *_a, deadline, **_k: discover("pack-members", deadline))
     result = core._code_search(ctx, root="runtime_data", query="absent fixture text")
     assert result.startswith("No matches found"), result
     assert ("results may be incomplete" in result) == (expiry is not None), result
@@ -850,6 +847,610 @@ def test_search_reports_the_file_cap_between_source_containers(tmp_path, monkeyp
         complete = core._code_search(ctx, needle, path="task_results/artifacts/a", **options)
         assert complete.startswith("No matches found") and "Scan stopped" not in complete
     assert f"b/{rel}:1: {needle}" in core._code_search(ctx, needle, **options)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_search_keeps_every_other_match_beside_an_unreadable_pack_index(tmp_path, monkeypatch, fallback):
+    """A damaged index hides only its own handles: loose hits and other tasks' packed hits still come back."""
+    from ouroboros import code_search_rg
+
+    data, needle = tmp_path / "data", "HELD_BESIDE_DAMAGE"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    ref = artifacts.store_actor_source_bytes(
+        data, "task-z", category="context_checkpoints", source_id="cp",
+        data=json.dumps({"note": needle}).encode("utf-8"), extension="json",
+    )
+    assert legacy.pack_task(data, "task-z") is not None
+    (evidence_packs.packs_dir(data) / "task-a.members.json").write_text("{ cut", encoding="utf-8")
+    loose = artifacts.task_artifacts_dir(data, "task-a", create=True) / "loose.txt"
+    loose.write_text(needle, encoding="utf-8")
+
+    def loose_files(*_args, **_kwargs):
+        if fallback:
+            raise FileNotFoundError("simulated missing rg")
+        return code_search_rg.RgSearchResult([code_search_rg.RgMatch(loose, 1, needle)], False, False, False, 1)
+
+    monkeypatch.setattr(code_search_rg, "search_with_rg", loose_files)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=data)
+    for path, packed in ((".", True), ("task_results/artifacts/task-a", False)):  # every index, then only the damaged one
+        result = core._code_search(ctx, needle, path=path, root="runtime_data")
+        assert "task-a/loose.txt:1:" in result and (f"task-z/{ref['path']}:1:" in result) == packed, result
+        assert " 1 checkpoint archive(s) could not be listed" in result and "read_error" not in result, result
+    note = code_search_rg.format_dropped_files_note({"oversized": 2, "unlisted_archives": 1})
+    assert "2 file(s)" in note and "oversized=2" in note and "1 checkpoint archive(s)" in note, note  # told apart
+
+
+def _two_generations_first_damaged(drive, needle, *, index):
+    """One task packed twice, a checkpoint each time; then its first sidecar is cut and the shared index kept or lost."""
+    refs = []
+    for turn in (1, 2):
+        refs.append(artifacts.store_actor_source_bytes(
+            drive, "two", category="context_checkpoints", source_id=f"cp{turn}",
+            data=json.dumps({"turn": turn, "note": needle}).encode("utf-8"), extension="json"))
+        assert legacy.pack_task(drive, "two")["generation"] == turn
+    (evidence_packs.packs_dir(drive) / "two.members.json").write_text("{ cut", encoding="utf-8")
+    if index == "absent":
+        (evidence_packs.packs_dir(drive) / evidence_packs.INDEX_NAME).unlink()
+    return refs
+
+
+@pytest.mark.parametrize("index", ["valid", "absent"])
+def test_a_search_reports_the_generation_it_could_not_read(tmp_path, monkeypatch, index):
+    """A task's damaged generation never passes for an absence: the index still places its handles, or the search
+    returns the readable generation's match and counts the loss, without naming the file. A handle that was found
+    has no gap of its own, and a limit gives the first by name, whichever way each was found."""
+    from ouroboros import code_search_rg
+
+    data, needle = tmp_path / "data", "HELD_IN_TWO_GENERATIONS"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.setattr(code_search_rg, "search_with_rg",
+                        lambda *_a, **_k: code_search_rg.RgSearchResult([], False, False, False, 0))
+    lost, kept = _two_generations_first_damaged(data, needle, index=index)
+    ctx, folder = ToolContext(repo_dir=tmp_path, drive_root=data), "task_results/artifacts/two"
+    for path, held in ((".", [lost, kept]), (folder, [lost, kept]), (f"{folder}/{lost['path']}", [lost]),
+                       (f"{folder}/{kept['path']}", [kept])):
+        result = core._code_search(ctx, needle, path=path, root="runtime_data")
+        found = [ref for ref in held if f"{folder}/{ref['path']}:1:" in result]
+        assert found == (held if index == "valid" else [ref for ref in held if ref is kept]), result
+        assert result.count(" 1 checkpoint archive(s) could not be listed") == int(found != held), result
+        assert "read_error" not in result and "members.json" not in result and "NOT_FOUND" not in result, result
+    first = lost if index == "valid" else kept
+    result = core._code_search(ctx, needle, path=folder, root="runtime_data", max_results=1)
+    assert [ref for ref in (lost, kept) if f"{folder}/{ref['path']}:1:" in result] == [first], result
+    assert result.count(" 1 checkpoint archive(s) could not be listed") == int(first is kept), result
+
+
+def _as_it_lies(tree):
+    """Every name under ``tree`` with its time and bytes: what a read leaves alone."""
+    return {path.relative_to(tree).as_posix(): (path.stat().st_mtime_ns, path.is_file() and path.read_bytes())
+            for path in (tree, *tree.rglob("*"))}
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("index", ["valid", "absent"])
+def test_a_search_only_reads_archives_that_lie_in_a_project(tmp_path, monkeypatch, index, fallback):
+    """Archives copied into an ordinary project are searched as its files are: whatever address the search is given, no
+    ``state`` folder, lock or repair mark appears there. The readable generation answers from its own sidecar and the
+    damaged one is told; the index lying beside them is not this installation's, so it is not asked."""
+    from ouroboros import code_search_rg
+
+    data, exported, project = tmp_path / "data", tmp_path / "exported", tmp_path / "project"
+    needle, folder = "HELD_IN_A_PROJECT", "task_results/artifacts/two"
+    lost, kept = _two_generations_first_damaged(exported, needle, index=index)
+    for part in ("task_results", "observability"):
+        shutil.copytree(exported / part, project / part)
+    data.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+
+    def loose_files(*_args, **_kwargs):
+        if fallback:
+            raise FileNotFoundError("simulated missing rg")
+        return code_search_rg.RgSearchResult([], False, False, False, 0)
+
+    monkeypatch.setattr(code_search_rg, "search_with_rg", loose_files)
+    ctx, before = ToolContext(repo_dir=project, drive_root=data), _as_it_lies(project)
+    for path, found, told in ((".", [kept], 1), (folder, [kept], 1), (f"{folder}/{kept['path']}", [kept], 0),
+                              (f"{folder}/{lost['path']}", [], 1)):
+        result = core._code_search(ctx, needle, path=path)
+        assert _as_it_lies(project) == before, path
+        assert [ref for ref in (lost, kept) if f"{folder}/{ref['path']}:1:" in result] == found, result
+        assert result.count(" 1 checkpoint archive(s) could not be listed") == told, result
+        assert "NOT_FOUND" not in result and "folder(s)" not in result, result
+
+
+def test_a_child_drive_met_by_its_folder_name_is_only_read(tmp_path, monkeypatch):
+    """The data root a search was admitted to asks its own index about a damaged generation. A child drive beneath it,
+    found by the layout's folder names, is another tree: its damaged generation is told and nothing is written there,
+    whether the search starts at the root, at the child's task folder or at the lost address itself."""
+    from ouroboros import code_search_rg
+
+    data, needle, folder = tmp_path / "data", "HELD_ON_TWO_DRIVES", "task_results/artifacts/two"
+    child, below = data / "task_drives" / "child", f"task_drives/child/{folder}"
+    lost, kept = _two_generations_first_damaged(data, needle, index="valid")
+    for part in ("task_results", "observability"):  # the same archives and index again, under the child's folder
+        shutil.copytree(data / part, child / part)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.setattr(code_search_rg, "search_with_rg",
+                        lambda *_a, **_k: code_search_rg.RgSearchResult([], False, False, False, 0))
+    ctx, before = ToolContext(repo_dir=tmp_path, drive_root=data), _as_it_lies(child)
+    for path, found in ((".", [(folder, lost), (folder, kept), (below, kept)]), (below, [(below, kept)]),
+                        (f"{below}/{lost['path']}", [])):
+        result = core._code_search(ctx, needle, path=path, root="runtime_data")
+        assert _as_it_lies(child) == before, path
+        assert [(base, ref) for base in (folder, below) for ref in (lost, kept)
+                if f"runtime_data:{base}/{ref['path']}:1:" in result] == found, result
+        assert result.count(" 1 checkpoint archive(s) could not be listed") == 1 and "NOT_FOUND" not in result, result
+
+
+def test_a_generation_indexed_a_moment_after_the_listing_is_still_told(tmp_path, monkeypatch):
+    """One read of the index lists a task's handles and says whose pack its unreadable sidecar is: a generation the
+    repair writes right after that read stays a gap this search tells, and the next search finds it."""
+    from ouroboros import task_source_views as tsv
+
+    data, needle, opened = tmp_path / "data", "INDEXED_A_MOMENT_LATER", evidence_packs.open_index
+    lost, kept = _two_generations_first_damaged(data, needle, index="valid")
+    folder = data / "task_results" / "artifacts" / "two"
+    with opened(data, write=True) as conn:
+        late = [tuple(conn.execute("SELECT * FROM packs WHERE path='two.xz'").fetchone())]
+        conn.execute("DELETE FROM packs WHERE path='two.xz'")
+
+    @contextlib.contextmanager
+    def repaired_after(*args, **kwargs):
+        with opened(*args, **kwargs) as conn:
+            yield conn
+        if late:
+            with opened(data, write=True) as conn:
+                conn.execute("INSERT INTO packs VALUES (?,?,?,?,?,?,?)", late.pop())
+
+    monkeypatch.setattr(evidence_packs, "open_index", repaired_after)
+    for found, told in (([kept], {"unlisted_archives": 1}), ([lost, kept], {})):
+        dropped: dict = {}
+        matches, *_rest = tsv.search_virtual_sources(folder, needle, regex=False, dropped=dropped,
+                                                     index_drives={data.resolve()})
+        assert {match.path for match in matches} == {folder / ref["path"] for ref in found} and dropped == told
+
+
+def test_a_saved_state_stays_while_the_index_lacks_one_damaged_generation(tmp_path, monkeypatch):
+    """The index answers for a sidecar that does not read only by holding that very generation. With the other one's
+    rows alone, and no fault recorded, the listing is not whole: the finished work keeps its saved state, for a line
+    "its bytes are kept nowhere" would be false. Once the index holds the generation, the state goes and its line
+    names the archive."""
+    import hashlib
+
+    from ouroboros.startup_migrations import prepare_startup_state
+    from tests.test_worked_copy_retirement import DAYS, _file, _ledger, _prune, _queue, _task
+
+    data, states = tmp_path / "data", []
+    prepare_startup_state(data)
+    monkeypatch.setenv("OUROBOROS_GC_RETENTION_DAYS", str(DAYS))
+    monkeypatch.setattr("ouroboros.task_status._SNAPSHOT_OWNERSHIP_FRESH_SEC", 600.0)  # as that module's fixture
+    _queue(data)
+    handles = _task(data, "partial")
+    with monkeypatch.context() as older_body:  # it packed saved states too, one generation a pass
+        older_body.setattr(ssr, "worked_copy", lambda folder, name: None)
+        for wait, text in (("8", "first generation"), ("9", "second generation")):
+            sha = hashlib.sha256(text.encode()).hexdigest()
+            states.append(_file(handles / "context_checkpoints" / f"owner-wait-{wait * 32}-{sha}.json", text))
+            legacy.pack_task(data, "partial")
+    first = states[0]
+    assert evidence_packs.materialize_handle(data, "partial", f"source_handles/context_checkpoints/{first.name}")
+    (evidence_packs.packs_dir(data) / "partial.members.json").write_text("{ cut", encoding="utf-8")
+    with evidence_packs.open_index(data, write=True) as conn:
+        row = tuple(conn.execute("SELECT * FROM packs WHERE path='partial.xz'").fetchone())
+        conn.execute("DELETE FROM packs WHERE path='partial.xz'")
+    report = _prune(data)
+    assert report["held"] == {"packs_unknown": 1} and first.exists() and not _ledger(handles), report
+    with evidence_packs.open_index(data, write=True) as conn:
+        conn.execute("INSERT INTO packs VALUES (?,?,?,?,?,?,?)", row)
+    report = _prune(data)
+    assert report["removed"] == 1 and not first.exists(), report
+    assert [line["packed"] for line in _ledger(handles)] == [["observability/packs/partial.xz"]]
+
+
+def test_a_packed_checkpoint_the_policy_refuses_is_never_decoded(tmp_path, monkeypatch):
+    """The read policy judges a packed checkpoint by its address and size before its archive is opened, and what it
+    refuses is no gap of the search."""
+    from ouroboros import task_source_views as tsv
+
+    data, asked, dropped = tmp_path / "data", [], {}
+    ref = artifacts.store_actor_source_bytes(data, "two", category="context_checkpoints", source_id="cp",
+                                             data=b'{"note": "HELD_BUT_REFUSED"}', extension="json")
+    assert legacy.pack_task(data, "two") is not None
+    monkeypatch.setattr(evidence_packs, "member_bytes", lambda *_a, **_k: pytest.fail("decoded a refused checkpoint"))
+    matches, *_rest = tsv.search_virtual_sources(data, "HELD_BUT_REFUSED", regex=False, dropped=dropped,
+                                                 path_allowed=lambda path, **facts: asked.append((path, facts)))
+    held = data / "task_results" / "artifacts" / "two" / ref["path"]
+    assert asked == [(held, {"virtual": True, "size": ref["size"]})] and matches == [] and dropped == {}
+
+
+def test_a_limit_cuts_packed_matches_in_one_fixed_order(tmp_path, monkeypatch):
+    """Tasks come as their first sidecars are listed, also when that one holds no checkpoint (``c.2``), and a task's
+    names are sorted over all its generations: here each pack holds its names in the opposite order, and the second
+    pack of ``a`` and then another task's (``a.b``) are listed before the first. A search cut at one match has read the
+    sidecars up to its first task's last, once each, and one archive: the earlier copy of a name packed twice. A search
+    of one task keeps that order, also when its first sidecar is damaged and the index alone places those names, and an
+    address finds itself alone."""
+    import hashlib
+
+    from ouroboros import task_source_views as tsv
+
+    data, needle, held = tmp_path / "data", "HELD_IN_ONE_ORDER", {}
+    folder = data / "task_results" / "artifacts"
+    folder.mkdir(parents=True)
+    for task, generation, names in (("a", 1, "ca"), ("a", 2, "dba"), ("a.b", 1, "a"),
+                                    ("c", 1, "a"), ("c", 2, ""), ("c.b", 1, "a")):
+        members = []
+        for name in names:
+            raw = json.dumps({"name": name, "note": needle}).encode("utf-8")
+            path = f"source_handles/context_checkpoints/{name}-{hashlib.sha256(raw).hexdigest()}.json"
+            members.append(legacy.member(raw, path=path))
+            held[task, name] = folder / task / path
+        legacy.write_pack(data, task, generation, members or [legacy.member(b'"a blob, no checkpoint"')])
+    order = [held[task, name] for task, names in (("a", "abcd"), ("a.b", "a"), ("c", "a"), ("c.b", "a"))
+             for name in names]
+
+    def search(root, **limit):
+        dropped: dict = {}
+        found, truncated, *cut, _files = tsv.search_virtual_sources(root, needle, regex=False, dropped=dropped, **limit)
+        assert cut == [False, False] and dropped == {}  # neither the file cap nor the deadline, and no gap
+        return [match.path for match in found], truncated
+
+    for limit in range(1, len(order) + 2):
+        assert search(data, max_results=limit) == (order[:limit], limit <= len(order)), limit
+    opened, read, decode = [], evidence_packs.read_sidecar, evidence_packs.member_bytes
+    with monkeypatch.context() as seen:
+        seen.setattr(evidence_packs, "read_sidecar", lambda path, **kw: opened.append(path.name) or read(path, **kw))
+        seen.setattr(evidence_packs, "member_bytes", lambda pack, ref: opened.append(pack.name) or decode(pack, ref))
+        assert search(data, max_results=1) == (order[:1], True)
+    assert opened == ["a.2.members.json", "a.b.members.json", "a.members.json", "a.xz"]
+    for place in ("a", "a/source_handles", "a/source_handles/context_checkpoints"):
+        assert search(folder / place) == (order[:4], False), place
+        assert search(folder / place, max_results=1) == (order[:1], True), place
+    for address in order:
+        assert search(address) == ([address], False), address
+    evidence_packs.ensure_index(data)
+    (evidence_packs.packs_dir(data) / "a.members.json").write_text("{ cut", encoding="utf-8")
+    decoded, asked = [], {"index_drives": {data.resolve()}}
+    with monkeypatch.context() as seen:
+        seen.setattr(evidence_packs, "member_bytes", lambda pack, ref: decoded.append(pack.name) or decode(pack, ref))
+        assert search(folder / "a", **asked) == (order[:4], False)
+    assert decoded == ["a.xz", "a.2.xz", "a.xz", "a.2.xz"]  # by name; the later copy of ``a`` is not read
+    for limit in range(1, 6):
+        assert search(folder / "a", max_results=limit, **asked) == (order[:4][:limit], limit <= 4), limit
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_a_refused_archive_folder_is_unknown_and_costs_no_held_match(tmp_path, monkeypatch, fallback):
+    """A folder of archives that refuses its listing, or the look for one task's names, is never an absence: the loose
+    match and another drive's packed one stay, and no second walk of the tree starts. The folder is told once, without
+    its name, also when the walk of the files on disk could list it just before: only a refusal that walk has counted,
+    of this folder or of one above it, is not counted again."""
+    from ouroboros import code_search_rg, task_source_views as tsv
+
+    data, needle, folder, refs = tmp_path / "data", "HELD_BESIDE_A_REFUSAL", "task_results/artifacts/two", {}
+    child, packs, walk, walked = data / "task_drives" / "child", evidence_packs.packs_dir(data), os.walk, []
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    for drive in (data, child):
+        refs[drive] = artifacts.store_actor_source_bytes(
+            drive, "two", category="context_checkpoints", source_id="cp",
+            data=json.dumps({"note": needle}).encode("utf-8"), extension="json")["path"]
+        assert legacy.pack_task(drive, "two") is not None
+    loose = artifacts.task_artifacts_dir(data, "two", create=True) / "loose.txt"
+    loose.write_text(needle, encoding="utf-8")
+
+    def refusing(names):
+        def look(root, *task):
+            if Path(root).name == "data":
+                raise PermissionError(13, "fixture: the folder refuses")
+            return names(root, *task)
+        return look
+
+    def loose_files(*_args, **_kwargs):  # rg's walk, as Python's own below, can list every folder
+        if fallback:
+            raise FileNotFoundError("simulated missing rg")
+        return code_search_rg.RgSearchResult([code_search_rg.RgMatch(loose, 1, needle)], False, False, False, 1)
+
+    for reader in ("_sidecar_names", "_task_sidecar_names"):
+        monkeypatch.setattr(evidence_packs, reader, refusing(getattr(evidence_packs, reader)))
+    monkeypatch.setattr(code_search_rg, "search_with_rg", loose_files)
+    monkeypatch.setattr(os, "walk", lambda top, **kwargs: walked.append(top) or walk(top, **kwargs))
+    for unlisted, told in (([], {"unlisted_directories": 1}), ([packs], {}), ([packs.parent], {}),
+                           ([child, loose.parent, f"{packs}-old"], {"unlisted_directories": 1})):
+        dropped: dict = {}
+        matches, *_rest = tsv.search_virtual_sources(data, needle, regex=False, dropped=dropped,
+                                                     unlisted=[str(refused) for refused in unlisted])
+        assert [match.path for match in matches] == [child / folder / refs[child]] and dropped == told, unlisted
+    assert walked == []
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=data)
+    for path, held, walks in ((".", True, 1), (folder, True, 1), (f"{folder}/{refs[data]}", False, 0)):
+        walked.clear()
+        result = core._code_search(ctx, needle, path=path, root="runtime_data")
+        assert ("two/loose.txt:1:" in result) == held and "NOT_FOUND" not in result, result
+        assert result.count(" 1 folder(s) could not be listed") == 1 and "archive(s)" not in result, result
+        assert "observability" not in result.split("\n\n")[0] and len(walked) == (walks if fallback else 0), result
+
+
+def test_a_failed_artifact_listing_preserves_the_other_drives(tmp_path, monkeypatch):
+    from ouroboros import task_source_views as tsv
+
+    data = tmp_path / "data"
+    child = data / "task_drives" / "child"
+    rel = "source_handles/context_checkpoints/cp.txt"
+    for drive in (data, child):
+        tss.put_source(drive, "two", rel, b"match", category="context_checkpoints", source_id="cp")
+    folder = child / "task_results" / "artifacts"
+    scan = os.scandir
+
+    def listing(path):
+        if path == folder:
+            raise PermissionError(13, "unavailable", str(folder))
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", listing)
+    for unlisted in ([], [str(folder)]):
+        dropped = {}
+        matches, *_ = tsv.search_virtual_sources(data, "match", regex=False, dropped=dropped, unlisted=unlisted)
+        assert [hit.path for hit in matches] == [data / "task_results" / "artifacts" / "two" / rel]
+        assert dropped == ({} if unlisted else {"unlisted_directories": 1})
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("refused_look", ["containers", "packs", "both"])
+@pytest.mark.parametrize(("layout", "tail"), [("task_drives", ""), ("state/headless_tasks", "data")])
+def test_a_refused_folder_of_child_drives_is_unknown_and_costs_no_held_match(
+        tmp_path, monkeypatch, layout, tail, refused_look, fallback):
+    """The walk of the files on disk can list a folder of child drives a moment before the look for ``sources.sqlite``,
+    the look for archives, or both, are refused it. The matches beside it stay and the folder is told once, unless that
+    walk counted it or one above it; a limit reached among the containers does not hide it. Without a refusal nothing
+    is told, and a folder that is gone by then held nothing."""
+    from ouroboros import code_search_rg, task_source_views as tsv
+
+    data, needle, rel = tmp_path / "data", "HELD_BESIDE_THE_DRIVES", "source_handles/context_checkpoints/cp.txt"
+    base, folder = data / layout, "task_results/artifacts/two"
+    child = base / "child" / tail
+    for drive in (data, child):
+        tss.put_source(drive, "two", rel, needle.encode("utf-8"), category="context_checkpoints", source_id="cp")
+    held, below = data / folder / rel, child / folder / rel
+    admitted, scandir, looks, refusal = tsv._admitted_artifact_roots, os.scandir, [], [PermissionError]
+
+    def look(*args, **kwargs):  # refused inside this look alone: every other listing of the folder goes through
+        looks.append("packs" if looks else "containers")
+
+        def listing(path):
+            if refusal and os.path.realpath(path) == os.path.realpath(base) and refused_look in (looks[-1], "both"):
+                raise refusal[0](13, "fixture: the folder refuses", str(path))
+            return scandir(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "scandir", listing)
+            return admitted(*args, **kwargs)
+
+    monkeypatch.setattr(tsv, "_admitted_artifact_roots", look)
+
+    def search(**options):
+        looks.clear()
+        dropped: dict = {}
+        matches, *_rest = tsv.search_virtual_sources(data, needle, regex=False, dropped=dropped, **options)
+        return {match.path for match in matches}, dropped
+
+    found = {held, below} if refused_look == "packs" else {held}
+    for unlisted, told in (([], {"unlisted_directories": 1}), ([base], {}), ([base.parent], {}),
+                           ([base / "child"], {"unlisted_directories": 1})):
+        assert search(unlisted=[str(path) for path in unlisted]) == (found, told), unlisted
+    cut, told = search(max_results=1)  # the archives are not asked any more
+    assert len(cut) == 1 and told == ({} if refused_look == "packs" else {"unlisted_directories": 1})
+    refusal[:] = [FileNotFoundError]
+    assert search() == (found, {})
+
+    def loose_files(*_args, **_kwargs):  # rg's walk, as Python's own, lists every folder
+        if fallback:
+            raise FileNotFoundError("simulated missing rg")
+        return code_search_rg.RgSearchResult([], False, False, False, 0)
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.setattr(code_search_rg, "search_with_rg", loose_files)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=data)
+    for refuses, told in ((True, 1), (False, 0)):
+        refusal[:] = [PermissionError] if refuses else []
+        looks.clear()
+        result = core._code_search(ctx, needle, root="runtime_data")
+        assert f"runtime_data:{folder}/{rel}:1:" in result, result
+        assert (f"{layout}/child" in result) == (not refuses or refused_look == "packs"), result
+        assert result.count(" 1 folder(s) could not be listed") == told and "archive(s)" not in result, result
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="mode 0 denies a folder only to a POSIX non-root")
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("denied", ["observability", "observability/packs"])
+def test_a_denied_archive_folder_is_told_once(tmp_path, monkeypatch, denied, fallback):
+    """The walk of the files on disk and the look for archives can meet one denied folder. A search of the whole root,
+    of the task's folder and of a packed address each count it once, keep the loose match and call nothing absent; the
+    whole listing retirement asks for is unknown."""
+    from ouroboros import code_search_rg
+
+    data, needle, folder = tmp_path / "data", "HELD_BESIDE_A_DENIAL", "task_results/artifacts/two"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    ref = artifacts.store_actor_source_bytes(data, "two", category="context_checkpoints", source_id="cp",
+                                             data=json.dumps({"note": needle}).encode("utf-8"), extension="json")
+    assert legacy.pack_task(data, "two") is not None
+    (artifacts.task_artifacts_dir(data, "two", create=True) / "loose.txt").write_text(needle, encoding="utf-8")
+
+    def no_rg(*_args, **_kwargs):
+        raise FileNotFoundError("simulated missing rg")
+
+    if fallback:
+        monkeypatch.setattr(code_search_rg, "search_with_rg", no_rg)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=data)
+    (data / denied).chmod(0)
+    try:
+        for path, held in ((".", True), (folder, True), (f"{folder}/{ref['path']}", False)):
+            result = core._code_search(ctx, needle, path=path, root="runtime_data")
+            assert ("two/loose.txt:1:" in result) == held and "NOT_FOUND" not in result, result
+            assert result.count(" 1 folder(s) could not be listed") == 1 and "archive(s)" not in result, result
+        assert evidence_packs.packed_handle_packs(data, "two", complete=True) is None
+    finally:
+        (data / denied).chmod(0o755)
+
+
+def test_unreadable_pack_sidecars_are_counted_one_by_one(tmp_path):
+    """The gap count is of the sidecars: two that fail with one text (the same name on two drives) are two, and one
+    met by the walk and again by its task's listing is one; a task with no readable generation left counts each.
+    A handle its container still answers has no gap: its search asks no archive."""
+    from ouroboros import task_source_views as tsv
+
+    data, needle = tmp_path / "data", "COUNTED_ONE_BY_ONE"
+    drives = {drive: _two_generations_first_damaged(drive, needle, index="absent")
+              for drive in (data, data / "task_drives" / "child")}
+    folders = {drive: drive / "task_results" / "artifacts" / "two" for drive in drives}
+    dropped: dict = {}
+    matches, *_rest = tsv.search_virtual_sources(data, needle, regex=False, dropped=dropped)
+    assert {m.path for m in matches} == {folders[drive] / kept["path"] for drive, (_lost, kept) in drives.items()}
+    assert dropped == {"unlisted_archives": 2}
+    (evidence_packs.packs_dir(data) / "two.2.members.json").write_text("{ cut", encoding="utf-8")
+    for folder in (folders[data], folders[data] / "source_handles" / "context_checkpoints"):
+        dropped = {}
+        assert tsv.has_virtual_source(folder)  # nothing calls it absent, whatever is left of it on disk
+        assert tsv.search_virtual_sources(folder, needle, regex=False, dropped=dropped)[0] == []
+        assert dropped == {"unlisted_archives": 2}
+    held, dropped = drives[data][0]["path"], {}
+    tss.put_source(data, "two", held, needle.encode("utf-8"), category=tss.CHECKPOINT_CATEGORY, source_id="cp1")
+    matches, *_rest = tsv.search_virtual_sources(folders[data] / held, needle, regex=False, dropped=dropped)
+    assert [m.path for m in matches] == [folders[data] / held] and dropped == {}
+
+
+@pytest.mark.parametrize("index", ["valid", "absent"])
+def test_a_wide_search_keeps_a_task_whose_only_sidecar_is_damaged(tmp_path, monkeypatch, index):
+    """A search of many tasks learns them from their sidecars, and the task of one that does not read from the index,
+    whose row alone says whose a dotted name is (``a.2``: the second pack of ``a``; ``b.2``: that task's own first).
+    No match is lost then and no gap is told. Without the index only the readable archive answers and each other one
+    is told. While every sidecar reads, the folder is listed once, each is read once and the index stays closed, to a
+    search of one task as well."""
+    from ouroboros import task_source_views as tsv
+
+    data, needle, held = tmp_path / "data", "HELD_BY_THE_INDEX", {"a": set(), "b": set(), "b.2": set()}
+    for task, source in (("a", "first"), ("a", "second"), ("b", "only"), ("b.2", "only")):
+        ref = artifacts.store_actor_source_bytes(
+            data, task, category="context_checkpoints", source_id=source,
+            data=json.dumps({"task": task, "source": source, "note": needle}).encode("utf-8"), extension="json")
+        assert legacy.pack_task(data, task) is not None
+        held[task].add(data / "task_results" / "artifacts" / task / ref["path"])
+    legacy.index(data, *legacy.write_pack(data, "c", 1, [legacy.member(b'"a blob, no checkpoint"')]))
+    names, listings, every = evidence_packs._sidecar_names, [], set().union(*held.values())
+    read, reads = evidence_packs.read_sidecar, []
+    assert names(data) == {f"{stem}.members.json" for stem in ("a", "a.2", "b", "b.2", "c")}
+
+    def search(root):
+        dropped: dict = {}
+        matches, *_rest = tsv.search_virtual_sources(root, needle, regex=False, dropped=dropped,
+                                                     index_drives={data.resolve()})
+        return {match.path for match in matches}, dropped
+
+    directory, folder = evidence_packs.packs_dir(data), data / "task_results" / "artifacts" / "b"
+    with monkeypatch.context() as healthy:
+        healthy.setattr(evidence_packs, "open_index", lambda *_a, **_k: pytest.fail("the index was opened"))
+        healthy.setattr(evidence_packs, "_sidecar_names", lambda root: listings.append(root) or names(root))
+        healthy.setattr(evidence_packs, "read_sidecar", lambda path, **kw: reads.append(path.name) or read(path, **kw))
+        assert search(data) == (every, {}) and listings == [data] and sorted(reads) == sorted(names(data))
+        assert search(folder) == (held["b"], {})
+    for stem in ("a", "a.2", "b.2", "c"):
+        (directory / f"{stem}.members.json").write_text("{ cut", encoding="utf-8")
+    if index == "valid":
+        assert search(data) == (every, {}) and search(folder) == (held["b"], {})
+    else:
+        (directory / evidence_packs.INDEX_NAME).unlink()
+        assert search(data) == (held["b"], {"unlisted_archives": 4})
+        assert search(folder) == (held["b"], {"unlisted_archives": 1})  # ``b.2`` may be its second pack
+
+
+def test_a_run_of_damaged_sidecars_ends_by_the_deadline_and_keeps_no_document(tmp_path, monkeypatch):
+    """Damaged sidecars in a row yield nothing between their reads: a wide search and one task's listing alike read the
+    deadline before each one, and it bounds the wait for the index asked about them. A fault's traceback holds the
+    whole document, so none outlives its own read (the collector is off: a cycle would stay)."""
+    import gc
+    import weakref
+    from types import SimpleNamespace
+
+    from ouroboros import store, store_access, task_source_views as tsv
+
+    data, clock, faults, kept, waits, runs = tmp_path / "data", {"now": 0.0}, [], [], [], []
+    directory, folder = evidence_packs.packs_dir(data), data / "task_results" / "artifacts" / "a"
+    for path in (directory, folder):
+        path.mkdir(parents=True)
+    for stem in ("a", "a.2", "a.3", "b"):  # three may be the task ``a``'s own
+        (directory / f"{stem}.members.json").write_text("{ cut", encoding="utf-8")
+    read, lock = evidence_packs.read_sidecar, store.name_lock
+
+    def alive():
+        return sum(fault() is not None for fault in faults)
+
+    def slow_read(path, **kwargs):
+        clock["now"] += 1.0
+        kept.append(alive())
+        try:
+            return read(path, **kwargs)
+        except evidence_packs.SidecarCorrupt as exc:
+            faults.append(weakref.ref(exc))
+            raise
+
+    def seen_lock(root, name, *, timeout_sec, **kwargs):
+        waits.append(timeout_sec)
+        return lock(root, name, timeout_sec=timeout_sec, **kwargs)
+
+    monkeypatch.setattr(evidence_packs, "read_sidecar", slow_read)
+    monkeypatch.setattr(store, "name_lock", seen_lock)
+    for module in (evidence_packs, store_access, tsv):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for root, deadline in ((data, 1.5), (data, 4.5), (folder, 1.5), (folder, None)):
+            clock["now"], dropped = 0.0, {}
+            *_rest, hit, _files = tsv.search_virtual_sources(
+                root, "x", regex=False, deadline=deadline, dropped=dropped, index_drives={data.resolve()})
+            runs.append((len(faults), max([*kept, alive()]), hit, dropped, waits[:]))
+            for seen in (faults, kept, waits):
+                seen.clear()
+        clock["now"] = 2.0  # no time left for the look before a search: unknown, never an absence, and nothing is read
+        assert tsv.has_virtual_source(folder, deadline=1.5) and not faults
+    finally:
+        if enabled:
+            gc.enable()
+    assert runs == [(2, 0, True, {"unlisted_archives": 2}, []), (4, 0, False, {"unlisted_archives": 4}, [0.5]),
+                    (2, 0, True, {"unlisted_archives": 2}, []),
+                    (3, 0, False, {"unlisted_archives": 3}, [evidence_packs.INDEX_WAIT_SEC])]
+
+
+def test_the_search_budget_counts_the_archive_probe_which_a_path_on_disk_skips(tmp_path, monkeypatch):
+    """A path not on disk is looked for in the archives within the search's own time; one that is needs no look."""
+    import time
+
+    from ouroboros import code_search_rg, task_source_views as tsv
+
+    data, folder, probes, deadlines = tmp_path / "data", "task_results/artifacts/two", [], []
+    (data / folder).mkdir(parents=True)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+
+    def probe(path, *, index_drives, deadline):
+        probes.append((path.name, index_drives, deadline, time.monotonic()))
+        while time.monotonic() == probes[-1][-1]:  # until a coarse clock ticks
+            pass
+        return True
+
+    def merged(result, *_args, deadline, **_kwargs):
+        deadlines.append(deadline)
+        return result
+
+    monkeypatch.setattr(code_search_rg, "search_with_rg",
+                        lambda *_a, **_k: code_search_rg.RgSearchResult([], False, False, False, 0))
+    monkeypatch.setattr(tsv, "has_virtual_source", probe)
+    monkeypatch.setattr(tsv, "merge_virtual_search", merged)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=data)
+    for path in (folder, f"{folder}/source_handles/context_checkpoints/gone.json"):
+        core._code_search(ctx, "needle", path=path, root="runtime_data")
+    ((name, drives, deadline, started),) = probes
+    assert name == "gone.json" and drives == {data.resolve()}
+    assert max(deadline, deadlines[1]) <= started + code_search_rg._search_wall_clock_sec()
 
 
 @pytest.mark.parametrize("linked", ["task_results", "task_folder"])
@@ -1327,8 +1928,9 @@ def test_packed_copy_answers_every_reader_while_the_container_is_contended(tmp_p
                 read = tss._ro_conn
                 mp.setattr(tss, "_ro_conn", opening)
                 mp.setattr(tss, "_read_snapshot_chunks", busy_read)
-                mp.setattr(tsv, "time", SimpleNamespace(monotonic=lambda: 10 + int(elapsed * 64) / 64,
-                                                         perf_counter=lambda: 25 + elapsed))
+                for module in (tsv, evidence_packs):
+                    mp.setattr(module, "time", SimpleNamespace(monotonic=lambda: 10 + int(elapsed * 64) / 64,
+                                                               perf_counter=lambda: 25 + elapsed))
                 dropped = {}
                 matches, _, _, hit, count = tsv.search_virtual_sources(
                     art_dir, "XZ_ANSWERS", regex=False, deadline=10.120, dropped=dropped)

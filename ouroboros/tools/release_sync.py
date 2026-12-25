@@ -408,8 +408,8 @@ VERSION_CARRIER_SPANS: Tuple[VersionCarrierSpan, ...] = (
     VersionCarrierSpan("readme_windows_links", "README.md", _README_WINDOWS_LINKS_RE, optional=True),
     VersionCarrierSpan("readme_windows_quickstart", "README.md", _README_WINDOWS_QUICKSTART_RE, optional=True),
     VersionCarrierSpan("architecture_header", "docs/ARCHITECTURE.md", _ARCH_HEADER_RE),
-    # uv.lock mirrors the editable root package version (ARCHITECTURE "Version
-    # carriers"); the descriptor rides the same structural regex sync_version
+    # uv.lock mirrors the editable root package version (DEVELOPMENT "Release
+    # sync"); the descriptor rides the same structural regex sync_version
     # already writes through, so a managed-update or tactical-rebase conflict in
     # this section resolves by span policy instead of falling to assisted.
     VersionCarrierSpan("uv_lock_root_package", "uv.lock", _UV_LOCK_ROOT_RE),

@@ -148,7 +148,7 @@ class Candidates(NamedTuple):
     dirty: int
     uncovered: int
     generation: str
-    more: bool  # more candidates than the caller's ``limit``: ``seqs`` is then empty and the caller scans
+    more: bool  # more candidates than the caller's ``limit``: no ``seqs``, the counts are floors, the caller scans
 
 
 # The rows no posting covers yet: each chat unit from the ledger, then its rows at or above its mark through the
@@ -163,8 +163,8 @@ def candidates(conn: sqlite3.Connection, query: Any, *, upper: int, limit: Optio
                ) -> Optional[Candidates]:
     """The candidate coordinates on this read connection, or ``None`` when the reader must scan (no FTS5, no
     sound generation, a first pass not finished yet, an expression the table refuses). During the first build
-    every unposted row would be a candidate. With ``limit`` at most ``limit + 1`` posting ids are collected, and
-    more candidates than ``limit`` answer ``more`` with no coordinates."""
+    every unposted row would be a candidate. With ``limit`` at most ``limit + 1`` coordinates of each kind are
+    collected, and more candidates than ``limit`` answer ``more`` with no coordinates."""
     if not fts5_available():
         return None
     try:
@@ -175,8 +175,8 @@ def candidates(conn: sqlite3.Connection, query: Any, *, upper: int, limit: Optio
         posted = {seq for (seq,) in conn.execute(
             "SELECT rowid FROM dw_post WHERE dw_post MATCH ? AND rowid < ? LIMIT ?",
             (match_expression(query), int(upper), cap))}
-        dirty = {seq for (seq,) in conn.execute("SELECT seq FROM dw_dirty WHERE seq < ?", (int(upper),))}
-        uncovered = {seq for (seq,) in conn.execute(_UNCOVERED, (int(upper),))}
+        dirty = {seq for (seq,) in conn.execute("SELECT seq FROM dw_dirty WHERE seq < ? LIMIT ?", (int(upper), cap))}
+        uncovered = {seq for (seq,) in conn.execute(_UNCOVERED + " LIMIT ?", (int(upper), cap))}
     except sqlite3.Error:
         log.debug("word postings unreadable; the reader scans", exc_info=True)
         return None

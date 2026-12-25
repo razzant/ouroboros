@@ -12,7 +12,7 @@ import { isStackLayout } from './layout.js';
  * clearance. Neither measurement inherits (style.css); the surrounding boxes follow by layout.
  * The stored width on :root is inherited by every element, so writing it per frame restyled the whole
  * document, about half of a drag frame on the owner's Main in WebKit; it is written once, when the drag ends.
- * CW10 note: the DEVELOPMENT.md "no inline styles in JS" rule targets static styling
+ * CW10 note: the DEVELOPMENT.md rule "Keep the look out of scripts and markup" targets static styling
  * that belongs in a stylesheet — the drag's transient `userSelect:none` was that, and
  * is now the `.resizing-panels` class. A measured width in a narrowly named custom property is the exception
  * DEVELOPMENT "Design System" names.

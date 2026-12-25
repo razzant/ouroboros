@@ -119,6 +119,60 @@ def test_words_changed_while_the_turn_was_thinking_are_refused_and_so_is_a_withd
     assert "Owner words quoted verbatim" not in text and _orders(site) == [] and "He changed his mind." in text
 
 
+@pytest.mark.parametrize("carried", [False, True], ids=["root", "helper"])
+@pytest.mark.parametrize("confirmed", [True, False], ids=["confirmed", "withdrawn"])
+def test_a_letter_waits_whole_while_nobody_can_read_whose_accounts_are_my_humans(desk, monkeypatch, confirmed, carried):  # noqa: F811
+    """My human corrects a work from the group, and just as it takes its mail the place record cannot be read. That is no
+    refusal: the letter stays unread, wakes one more wait and no third, and the first drain that can read the record, also
+    after a restart, takes it whole: my human's order, or, from an account withdrawn meanwhile, the note alone."""
+    from types import SimpleNamespace
+
+    from ouroboros import owner_relay
+    from ouroboros.loop_transport import _owner_signal_pending
+    from ouroboros.owner_mailbox import OwnerMailboxPeek, acknowledged_task_message_ids
+
+    made = door.place(desk.root)
+    ctx, turn = door.started(desk, door.owner_turn(desk), "Site"), door.place_turn(desk, MINE, text="Leave the prices out")
+    assert "Queued for" in _tell_task(turn, ctx.task_id, "He writes this in the group.", quote=opening_address(turn))
+    desk.catch_up()
+    if carried:  # the same row, mailed on by the host to a helper of that work
+        [letter] = desk.mail(ctx.task_id)
+        ctx = SimpleNamespace(task_id="helper", task_attempt=1, drive_root=desk.root, budget_drive_root=desk.root, current_chat_id=1,
+                              task_metadata={"delegation_role": "subagent"}, pending_events=[], event_queue=None)
+        owner_relay.write_relay(desk.root, "helper", relay_id="turn-1", note="", chat_id=1, teller_task_id="lead",
+                                quotes=[owner_relay.owner_quote(desk.root, letter["owner_rows"][0])],
+                                canonical_root=desk.root, host_carried={"went_to": ""})
+    seen, real = set(), places.place_owner_accounts
+
+    def unreadable(_root):
+        raise places.PlaceError("places_unreadable")
+
+    def drain():
+        messages = []
+        controls = _drain_incoming_messages(messages, stdqueue.Queue(), desk.root, ctx.task_id, None, seen, owner_ctx=ctx)
+        return controls, "\n".join(str(row["content"]) for row in messages)
+
+    def taken():
+        return bool(acknowledged_task_message_ids(desk.root, ctx.task_id, attempt_key=1))
+
+    monkeypatch.setattr(places, "place_owner_accounts", unreadable)
+    for wakes_a_wait in (True, False, False):
+        controls, text = drain()
+        assert not taken() and text == "" and controls["mailbox_read_failed"] is True
+        assert _owner_signal_pending(None, desk.root, ctx.task_id, seen, 1, OwnerMailboxPeek()) is wakes_a_wait
+
+    monkeypatch.setattr(places, "place_owner_accounts", real)
+    if not confirmed:
+        places.edit_place(desk.root, made.place_id, "revoke_owner_account", author="owner", platform_actor_id="11", account_id="bot-1")
+    seen = set(json.loads(json.dumps(sorted(seen))))  # as a checkpoint keeps it
+    controls, text = drain()
+    assert taken() and "mailbox_read_failed" not in controls and ("He writes this" in text) is not carried
+    assert ("]\nLeave the prices out" in text) is confirmed is ("prices" in text)
+    assert bool(controls.get("owner_carried_addressed")) is (carried and confirmed)
+    assert _orders(ctx) == (["Leave the prices out"] if confirmed and not carried else [])
+    assert "prices" not in drain()[1], "it is shown once"
+
+
 def test_what_the_message_answers_and_its_files_go_with_it_and_are_kept_for_a_continue(desk, tmp_path):  # noqa: F811
     """"Take this one" is nothing without the message it answers, the passage selected in it and the picture under it. The
     answered words stay their author's, the room is named, and one copy of the file serves every quote."""

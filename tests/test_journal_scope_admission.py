@@ -14,7 +14,7 @@
    separate copy stays separate; an identity that cannot be observed is neither a match nor a confirmed
    difference, so the guard keeps comparing the remaining candidates and, with none observable, refuses.
 
-Negative cases decide over fictional ids with no stored data, and the source loader fails if called.
+Negative cases use fictional ids. The packed search has one synthetic pack and records every materialization.
 Positive controls read bytes only of objects the actor may read.
 """
 from __future__ import annotations
@@ -223,25 +223,42 @@ def test_retained_focus_admission_uses_the_artifact_object(tmp_path, monkeypatch
 
 
 def test_packed_source_is_checked_before_materialization(tmp_path, monkeypatch):
-    from pathlib import Path
+    import hashlib
 
     from ouroboros import evidence_packs
     from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.task_source_views import search_virtual_sources
     from ouroboros.tools.core_file_tools import _runtime_data_read_check
+    from tests import _legacy_packs as legacy
 
     monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
-    locator = _focus_ref()
+    data, locator = b"SYNTHETIC-FOCUS-SNAPSHOT\n", _focus_ref()
+    path = locator["path"].replace("0" * 64, hashlib.sha256(data).hexdigest())
+    legacy.write_pack(tmp_path, locator["task_id"], 1, [legacy.member(data, path=path)])
     base = task_artifact_dir_path(tmp_path, locator["task_id"])
-    assert not (base / locator["path"]).exists()
-    from ouroboros.task_source_views import search_virtual_sources
+    source, events, read = base / path, [], evidence_packs.member_bytes
 
-    evidence_packs.packs_dir(tmp_path).mkdir(parents=True)
-    name = Path(locator["path"]).name
-    monkeypatch.setattr(evidence_packs, "packed_handle_packs", lambda *_a, **_k: {name: "observability/packs/x.xz"})
-    monkeypatch.setattr(evidence_packs, "handle_info", lambda *_a, **_k: {"size": 3, "sha256": "0" * 64, "loose": False})
-    monkeypatch.setattr(evidence_packs, "handle_bytes", lambda *_a, **_k: pytest.fail("must decide before reading"))
-    check = _runtime_data_read_check(_actor(tmp_path, "child"), root="artifact_store")
-    assert search_virtual_sources(base, "x", regex=False, path_allowed=lambda path: not check(path))[0] == []
+    def reading(*args, **kwargs):
+        events.append("read")
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(evidence_packs, "member_bytes", reading)
+
+    def search(kind):
+        events.clear()
+        check = _runtime_data_read_check(_actor(tmp_path, kind), root="artifact_store")
+
+        def admit(target, **_kwargs):
+            refusal = check(target)
+            events.append((target, "retained focus source" in refusal))
+            return not refusal
+
+        return [match.path for match in search_virtual_sources(base, "SYNTHETIC", regex=False, path_allowed=admit)[0]]
+
+    assert search("child") == [] and events == [(source, True)]
+    # The same pack is readable: only admission kept its bytes from the child.
+    assert search("root") == [source] and events == [(source, False), "read"]
+    assert not source.exists()
 
 
 def test_selection_reader_uses_receiver_scope_and_narrowed_profile(tmp_path, monkeypatch):
