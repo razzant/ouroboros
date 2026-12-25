@@ -55,7 +55,8 @@
   or full of NULs), refuses the write and keeps its bytes, except the records whose call says that a damaged one
   starts anew. `utils.append_jsonl`: one compact `machine_json`
   object per line (readers accept spaced rows), O_APPEND plus sidecar lock unless noted. Only opens retry;
-  on a write or close error the row stays unconfirmed and the append sink stays silent. A producer may
+  on a write or close error the row stays unconfirmed and the append sink stays silent. A failed write
+  makes a blank line of its own half row, which readers skip, so a full disk leaves no torn line; a power cut still can. A producer may
   still report a diagnostic independently (e.g. `loop_llm_call` and `llm_observability` via `log_event`).
   `outcome['write_attempted']` identifies a possible write.
   `ensure_record_boundary` separates a torn tail for the next record; ordinary high-volume logs skip
