@@ -223,7 +223,7 @@ def test_runtime_section_workspace_rule_preserves_system_review_commit_authority
     ({"mode": "acting_subagent", "surface": "genesis"}, {"may_delegate": False}, False),
     ({"mode": "acting_subagent", "surface": "genesis"}, {"depth_remaining": 2}, True)])
 def test_a_helper_is_offered_a_writer_only_where_its_call_for_one_can_start(tmp_path, monkeypatch, constraint, rights, offered):
-    """The list says "schedulable now"; a read-only helper read all three surfaces there and was refused each of them."""
+    """The list names what this work may schedule; a read-only helper read all three surfaces there and was refused each."""
     from ouroboros.tools.control_delegation import check_delegation_admission
     from ouroboros.tools.control_scheduling import _select_subagent_constraint
 

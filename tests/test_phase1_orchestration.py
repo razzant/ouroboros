@@ -204,7 +204,7 @@ def test_a_new_hold_on_a_lane_is_refused_and_a_saved_one_holds_and_is_released(t
     [note] = [entry.schema for entry in get_tools() if entry.name == "tree_note"]
     offered = note["parameters"]["properties"]["payload"]["properties"]["directive"]["enum"]
     refused = _tree_note(root, "delegation_constraint", "Heavy only", payload=payload)
-    assert refused.startswith("⚠️ TOOL_ARG_ERROR (tree_note)") and "require_lane" not in [*offered, refused]
+    assert refused.startswith("⚠️ TOOL_ARG_ERROR (tree_note)") and "require_lane" not in refused and "require_lane" not in offered
     assert all(word in refused for word in offered) and ledger.open_delegation_constraints("root") == []
     with monkeypatch.context() as older:  # a body before this one wrote it
         older.setattr(ledger, "DELEGATION_CONSTRAINT_DIRECTIVES", (*offered, "require_lane"))
