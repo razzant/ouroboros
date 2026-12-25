@@ -108,7 +108,7 @@ _EDIT_BATCH_ITEM_KEYS: Tuple[str, ...] = tuple(_EDIT_BATCH_ITEM_PROPERTIES)
 _EDIT_BATCH_ITEM_REQUIRED: Tuple[str, ...] = ("path", "old_str", "new_str")
 _FILE_ROOT_DESCRIPTION = (
     "Omitted: a relative path is in active_workspace, an absolute one in the permitted root that holds it "
-    "(a home path in user_files). A named root is kept: a path outside it is refused."
+    "(a home path in user_files). A path outside a named root is refused; a read may come from the right root and says so."
 )
 # Reference for sibling file tools co-resident with read_file (standing in every mode, Nano included).
 _FILE_ROOT_REF = "Omitted: as read_file.root."
@@ -1236,9 +1236,9 @@ def get_tools() -> List[ToolEntry]:
                 "*** End Patch\n"
                 "The @@ line is optional: the hunk is searched from that line's first hit on, and the context must match "
                 "exactly once there. A second '*** Update File:' for a file goes on from the patched text. Delete File first "
-                "keeps the file's exact bytes as a task artifact. On a repo root Python/JSON that does not parse, a new "
-                "file's too, is written and reported, not refused. For a rewrite of most of a file the patch grows as "
-                "large as the file; write_file is shorter."
+                "keeps the file's exact bytes as a task artifact. On a repo root, Python or JSON that does not parse is "
+                "still written, in a new file too, and the answer says so. For a rewrite of most of a file the patch "
+                "grows as large as the file; write_file is shorter."
             ),
             "parameters": {"type": "object", "properties": {
                 "patch": {"type": "string", "description": "The patch text; the Begin and End lines may be left out."},

@@ -697,14 +697,14 @@ def get_tools() -> List[ToolEntry]:
                 "timeout_sec. start_service with keep_alive=true outlives the task. A stop by pid reaches exactly that process (your own $!, start_service's pid); "
                 "a name or command-line pattern (pkill -f, killall) also reaches other tasks', the owner's and this installation's processes. "
                 "read_file, search_code/query_code and write_file/edit_text do the work of cat/head/sed, grep/find and redirects "
-                "with source addresses and a kept original."
+                "with source addresses and, for a person's file, a kept original."
             ),
             "parameters": {"type": "object", "properties": {
                 "cmd": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Argv as an array: [\"git\", \"log\", \"--oneline\", \"-10\"]. No shell reads it: a pipe, &&, "
+                        "Argv as an array, one word per element: [\"git\", \"log\", \"-10\"]. No shell reads it: a pipe, &&, "
                         "a glob, $VAR or a builtin (cd, export) needs [\"sh\", \"-c\", \"cd x && a | b\"]. For a folder "
                         "alone there is cwd."
                     ),
@@ -718,7 +718,7 @@ def get_tools() -> List[ToolEntry]:
 	                    "type": "array",
 	                    "items": {"type": "string"},
 	                    "default": [],
-	                    "description": "Files to capture as results, e.g. ['report.txt']: each stays where it is and a copy goes to the task's artifact_store. Success captures unchanged ones too, failure only those the run created or changed; a system_repo file outside Cyber Pro needs uncommitted changes. What a file outside the run's Git project held before is kept. The rules of cwd and the file tools hold for each path, '../' is read like an absolute path, and one refused path stops the launch.",
+	                    "description": "Files to capture as results, e.g. ['report.txt']: each stays where it is and a copy goes to the task's artifact_store. Success captures unchanged ones too, failure only those the run created or changed; a system_repo file outside Cyber Pro needs uncommitted changes. What a file outside the run's Git project held before is kept. The rules of cwd and the file tools hold for each path; only here may a relative one use '../', taken from cwd and checked like an absolute path. One refused path stops the launch.",
 	                },
 	                "scratch": {
 	                    "type": "array",
@@ -726,9 +726,9 @@ def get_tools() -> List[ToolEntry]:
 	                    "default": [],
 	                    "description": (
 	                        (
-    'Throwaway files this run makes to check something, inside a cwd that is in a Git worktree: new untracked '
-    'ones, or untracked ones this task made earlier (declaring them again is safe). They are no results: no '
-    'artifact, not in the workspace patch, no note about undeclared files. A tracked file or a directory is refused.'
+    'Throwaway files for a check, inside a cwd that is in a Git worktree: new untracked ones, or untracked ones '
+    'this task made earlier (declaring them again is safe). They are not results: no artifact, not in the workspace '
+    'patch, no note about undeclared files. A tracked file or a directory is refused.'
 )
 	                    ),
 	                },

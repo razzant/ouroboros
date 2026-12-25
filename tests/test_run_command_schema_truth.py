@@ -91,7 +91,8 @@ def test_the_command_field_says_that_no_shell_reads_it_and_how_to_get_one():
     assert "No shell reads it" in fields["cmd"]["description"], "why a builtin, a pipe or a glob does not work there"
     assert 'a builtin (cd, export) needs ["sh", "-c", "cd x' in fields["cmd"]["description"], "cd inside sh -c works"
     # One place says it: the field the value is written into.
-    assert "builtin" not in _schema()["description"] + fields["cwd"]["description"]
+    for elsewhere in (_schema()["description"], fields["cwd"]["description"]):
+        assert not [word for word in ("builtin", "cd is rejected", "rejected cd") if word in elsewhere]
 
 
 def test_description_states_what_happens_to_a_background_child():

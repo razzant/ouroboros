@@ -625,12 +625,12 @@ def get_tools() -> List[ToolEntry]:
                 "start_line": {"type": "integer", "default": 1, "description": "1-indexed first line."},
                 "start_char": {"type": "integer", "default": 0,
                                "description": "Characters (Unicode code points) of the selected lines to skip, line numbers "
-                                              "not counted: the way on WITHIN a line longer than one turn can hold. A "
+                                              "not counted; it moves on WITHIN a line longer than one turn can hold. A "
                                               "partial view names the start_char of what it left out."},
                 "max_chars": {"type": "integer", "minimum": 1,
                               "description": "How many characters to show after start_char, line numbers not counted. "
-                                             "Omitted: all the selected lines, and what one turn cannot hold of them is "
-                                             "cut from outside."},
+                                             "Omitted: all the selected lines; the host cuts what one turn cannot hold "
+                                             "and says where."},
                 "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
             }, "required": ["path"]},

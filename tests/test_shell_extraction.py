@@ -143,7 +143,7 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for run_command alone: cmd says that no shell reads it (the builtin rule moved there), outputs and scratch
     # say facts instead of orders, timeout_sec names the limit when omitted; 0 structure drift (b8004568... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "a0471b83a3ab52f043c33e3e938c7a8166153b1bb9ad8fa6c342a54e0f126c2e"
+        "3cc6ae80f7d63ae1e2483f75832eea01f0eb7c3fc19ad186de78412139d370b4"
     )
     original = json.loads(schema_bytes)
     for schema in original:
@@ -164,7 +164,7 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # derived digest rolled with the one above.
     assert hashlib.sha256(json.dumps(original, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":")).encode()).hexdigest() == (
-        "af440c35e20e8714defbaf412b640ac3a11a8230f3be2aeaed59b1f3d4171a99"
+        "6acb1be4446067f671e5e071e3dd65238063648487774962ff667779428df110"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

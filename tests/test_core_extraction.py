@@ -211,7 +211,7 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for read_file, write_file and edit_text: each fact once, where it is in time; what left stands in SYSTEM.md
     # (artifact_store) or in the tool's own answer (the diff after an overwrite); 0 structure drift (a59299f1... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "8145d1239b614996de333d42de6bce3b7957efe09c16558c582e46313fa39ad4"
+        "7e1727ddb18a41ba4cd7ac96f166ed91e9c190b07cd57f507d41f4e382085241"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
