@@ -733,7 +733,7 @@ def test_a_panic_after_an_acknowledged_restart_returns_nothing_by_itself(tmp_pat
     assert budget_hold_fact(rows["queued"]) is not None, "the queue waits for Resume too"
 
 
-@pytest.mark.parametrize("behavior", ["once", "persistent", "damaged", "stop"])
+@pytest.mark.parametrize("behavior", ["once", "away", "persistent", "damaged", "stop"])
 def test_a_start_asks_again_before_it_gives_up_the_work_a_crash_interrupted(tmp_path, monkeypatch, behavior):
     """One refused look at the record of answers cancelled hours of saved work. A start asks again, for half a minute
     in all; a damaged record is no passing failure, and a stop meanwhile decides nothing."""
@@ -741,7 +741,7 @@ def test_a_start_asks_again_before_it_gives_up_the_work_a_crash_interrupted(tmp_
 
     from ouroboros.cancel_intents import has_active_intent
     from ouroboros.utils import JsonDamaged
-    from supervisor import queue_snapshot, restart_returns, terminal_delivery
+    from supervisor import queue_snapshot, restart_retention, restart_returns, terminal_delivery
 
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     _working_run(tmp_path, workers, "saved-root")
@@ -752,26 +752,31 @@ def test_a_start_asks_again_before_it_gives_up_the_work_a_crash_interrupted(tmp_
     monkeypatch.setattr(restart_returns, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
     def read_registry(root):
-        if behavior != "once" or not refused:
+        if behavior not in ("once", "away") or not refused:
             refused.append(behavior)
-            raise JsonDamaged("cut") if behavior == "damaged" else PermissionError(13, "refused just now")
+            raise JsonDamaged("cut") if behavior == "damaged" else FileNotFoundError(2, "its volume is away") if (
+                behavior == "away") else PermissionError(13, "refused just now")
         return real(root)
 
     def stopped():
-        return behavior == "stop" and "unreadable" in waits
+        return behavior == "stop" and "saved_work" in waits
 
     def waiting(code, _detail):
         waits.append(code)
-        clock[0] += 8 if code == "unreadable" else 0
+        clock[0] += 8 if code == "saved_work" else 0
         return not stopped()
 
     monkeypatch.setattr(terminal_delivery, "_read_registry", read_registry)
+    if behavior == "persistent":  # an update that gives up asks under the queue lock: one look there
+        rows = json.loads(before)["running"]
+        assert restart_retention.recover_saved_running(rows, tmp_path, transaction={}, cause="update_aborted") == []
+        assert len(refused) == 1
     restored = queue.restore_pending_from_snapshot(waiting=waiting, terminalized=(terminalized := []), stop_requested=stopped)
-    assert waits == ["read"] + ["unreadable"] * {"once": 1, "persistent": 4, "damaged": 0, "stop": 1}[behavior]
+    assert waits == ["read"] + ["saved_work"] * {"once": 1, "away": 1, "persistent": 4, "damaged": 0, "stop": 1}[behavior]
     given_up = behavior in ("persistent", "damaged")
     assert terminalized == (["saved-root"] if given_up else [])
     assert has_active_intent(tmp_path, "saved-root", strict=True) is given_up
-    if behavior == "once":
+    if behavior in ("once", "away"):
         [saved] = workers.PENDING
         assert saved["_working_recovery"]["source_task_id"] == "saved-root"
         assert budget_hold_fact(saved)["reason"] == HOLD_SAVED_WORK

@@ -157,14 +157,14 @@ def catalog_entries() -> Dict[str, Dict[str, Any]]:
     from ouroboros.gateway.owner_settings import settings_notice_catalog
     from ouroboros.gateway.ws import WS_NOTICE_TEMPLATES
     from ouroboros.host_notice import HISTORY_TEMPLATES, legacy_fixed_sources
-    from ouroboros.server_liveness import BOOT_NOTICE_TEMPLATES
+    from ouroboros.server_liveness import BOOT_NOTICE_TEMPLATES, HELD_WORDS
 
     out = {memory.key_text(text): {"text": text, "context": {"table": prefix, "role": "host-text", "note": note}}
            for prefix, templates, note in (
                ("notice.history", HISTORY_TEMPLATES.values(), "Archived project openings and retained skills"),
                ("notice.fixed", sorted(legacy_fixed_sources()), "Fixed System notices"),
                ("notice.ws", (*WS_NOTICE_TEMPLATES.values(), *MODEL_CHOICE_NOTICE_TEMPLATES.values()), "Chat connection and composer notices"),
-               ("notice.boot", BOOT_NOTICE_TEMPLATES.values(), "Startup and recovery notices"),
+               ("notice.boot", (*BOOT_NOTICE_TEMPLATES.values(), *HELD_WORDS.values()), "Startup and recovery notices"),
                ("notice.reconnect", ("Restart complete",), "First chat connection after an update"),
            ) for text in templates}
     out.update({key: {"text": text, "context": {"table": "notice.settings", "role": "host-text", "note": note}}

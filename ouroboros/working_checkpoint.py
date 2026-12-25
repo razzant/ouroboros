@@ -467,7 +467,14 @@ def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) ->
     from ouroboros.utils import JsonDamaged
     from supervisor.terminal_delivery import _read_registry, terminal_answer_receipts
 
-    document = _read_registry(root) if strict else None  # its own failure says whether asking again can help
+    document = None
+    if strict:
+        try:
+            document = _read_registry(root)
+        except JsonDamaged:  # asking again cannot help
+            raise
+        except Exception as exc:  # any other failure is no answer, a link whose volume is away among them
+            raise OSError("the terminal delivery registry cannot answer now") from exc
     receipts = terminal_answer_receipts(root, task_id, registry=(lambda: document) if strict else None)
     if strict and receipts.get("registry") == "unreadable":
         raise JsonDamaged("the terminal delivery registry holds rows nobody can use")

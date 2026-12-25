@@ -755,7 +755,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const route = clearBtn.dataset.clearRoute || '';
         if (route === '*' && await openConfirmDialog({
             title: 'Clear all saved provider preferences?',
-            body: 'They are deleted, and conversations go through OpenRouter without them until you set them again. If you still need them, copy state/serving_preferences.json from the data folder first.',
+            body: 'They are deleted, and until you set them again, messages through OpenRouter may go to any provider. If you still need them, copy state/serving_preferences.json from the data folder first.',
             confirmLabel: 'Clear all', danger: true,
         }) !== true) return;
         const rowEl = clearBtn.closest?.('[data-pref-route]');

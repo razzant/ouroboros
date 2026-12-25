@@ -139,7 +139,7 @@ test('Costs says why saved preferences were not read and asks before it starts t
         assert.equal(asked, '', 'one press deletes nothing');
         const button = document.body.querySelector(answer);
         const dialog = button.closest('[role="dialog"]');
-        assert.match(dialog.textContent, /conversations go through OpenRouter without them/);
+        assert.match(dialog.textContent, /messages through OpenRouter may go to any provider/);
         await dialog.parentElement.fire('click', { target: button });
         await pending;
     }

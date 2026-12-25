@@ -1,6 +1,6 @@
 // The host's start as the Main and Project headers read it from /api/state: Starting… until the
 // body states readiness, and the boot phases that say which part of the start runs or failed.
-import { catalogChrome, chromeAttributeSource, fmt, tr } from './i18n.js';
+import { catalogChrome, chromeAttributeSource, fmt, sentence, tr } from './i18n.js';
 
 // В9: one /api/state body's `supervisor_ready`, null when it states nothing. Only
 // true ends Starting…; a `supervisor_error` is not readiness and is not read here.
@@ -28,6 +28,7 @@ export function bootPhase(data) {
 // the list says why and the owner's step, and that a message sent then needs sending again if Ouroboros restarts first.
 export const START_FAILED_LEAD = 'Ouroboros could not finish starting.';
 const QUEUE_WAITS = {
+    saved_work: 'Work saved before the restart cannot be read yet; Ouroboros tries again.',
     unreadable: 'The saved task queue cannot be read yet; it stays unchanged, tasks wait and Ouroboros retries.',
     unpreserved: 'The saved task queue is damaged and a copy could not be kept yet; it stays unchanged, tasks wait and Ouroboros retries.',
     damaged: 'The saved task queue is damaged and Emergency Stop could not be confirmed. Work waits. With Ouroboros stopped, restore the queue from a working backup and keep the current file. Some work may not return.',
@@ -110,6 +111,13 @@ export function startHeld(boot) {
         .some((step) => ['reset', 'settings'].includes(step?.name) && step.state === 'failed');
 }
 
+/** A held start's cause: the words for its owner, in their language, and the technical line below them
+ *  (server_liveness.HELD_WORDS). */
+export function heldWords(cause) {
+    const [plain, ...why] = String(cause || '').split('\n');
+    return { words: sentence(plain) ?? plain, why: why.join('\n') };
+}
+
 /**
  * The first line of a room's Shade while its start failed (U001/U003): the capsule and the Shade read the same state
  * (the badge setStatus writes from startingStatus), so the Shade says the failure, never "starting", with Restart
@@ -136,11 +144,10 @@ export function createStartFailure(doc, { restart }) {
         el,
         paint(text, held = false) {
             el.hidden = text === null;
-            // A held start's words stand first, its technical cause on a line of its own (server_liveness.HELD_WORDS).
-            const [plain, ...why] = held ? String(text || '').split('\n') : [];
-            const behind = held ? why.join('\n') : text || '';
+            const { words: first, why: behind } = held ? heldWords(text)
+                : { words: tr('room_work.failed.lead', START_FAILED_LEAD), why: text || '' };
             if (text !== null) {
-                for (const [node, words] of [[lead, held ? plain : tr('room_work.failed.lead', START_FAILED_LEAD)],
+                for (const [node, words] of [[lead, first],
                     [button, tr('room_work.failed.restart', 'Restart')], [summary, tr('room_work.failed.details', 'Details')]]) {
                     if (node.textContent !== words) node.textContent = words;
                 }

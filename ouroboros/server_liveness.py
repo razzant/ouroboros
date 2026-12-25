@@ -1086,11 +1086,11 @@ HELD_WORDS = {  # why a start is held for its owner and what to do; a technical 
                            "then restart Ouroboros.",
     "settings_damaged": f"The file settings.json is damaged, and Ouroboros could not read it, {_NOT_STARTED} Repair it or "
                         "restore a copy of it in the data folder, then restart Ouroboros.",
-    # what a power loss leaves; the only way on for whoever has no copy, and what goes with the file is said where they decide
+    # what a power loss leaves; what goes with the file is said before the only way on for whoever has no copy
     "settings_empty": f"The file settings.json is empty, {_NOT_STARTED} Restore a copy of it in the data folder, then restart "
-                      "Ouroboros. Without a copy, delete the file and restart: your chats stay, your keys, limits and model "
-                      "are to be set again, and if this server is open to the network, anybody can enter until a password "
-                      "is set.",
+                      "Ouroboros. No copy? Your chats stay, but your keys, limits and model are to be set again, and if this "
+                      "server is open to the network, anybody can enter until a password is set. If that is fine, delete the "
+                      "file and restart Ouroboros.",
 }
 BOOT_NOTICE_TEMPLATES = {
     **{f"boot_held_{code}": f"{words} This message was not saved." for code, words in HELD_WORDS.items()},

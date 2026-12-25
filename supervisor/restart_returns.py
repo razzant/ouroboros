@@ -40,7 +40,7 @@ def require_return_read_answer(exc: Exception) -> bool:
     return False
 
 
-RESTORE_PATIENCE_SEC = 30.0  # how long one start asks again about the work it interrupted, before it gives any up
+RESTORE_PATIENCE_SEC = 25.0  # how long one start asks again about interrupted work before it gives any up; a last pause may add to it
 
 
 class RestoreStopped(Exception):
@@ -66,7 +66,7 @@ def _retry_return_read(waiting, task_id, until, operation, /, *args, **kwargs):
             over = time.monotonic() >= until if until and waiting is not None else looks > 1
             if over or not return_read_gap(exc) or until and isinstance(exc, JsonDamaged):
                 raise
-            if waiting is not None and not waiting("unreadable", f"saved work task:{task_id}: {exc}"):
+            if waiting is not None and not waiting("saved_work" if until else "unreadable", f"saved work task:{task_id}: {exc}"):
                 if until:
                     raise RestoreStopped(task_id) from exc
                 raise

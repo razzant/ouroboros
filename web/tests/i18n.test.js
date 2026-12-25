@@ -1196,6 +1196,25 @@ test('a string that is already a translation in the memory is never reported as 
     applyPayload(RU);
 });
 
+test('a read of the memory names the language this window last showed', async () => {
+    const { refreshDictionary } = await import('../modules/i18n.js');
+    const savedFetch = globalThis.fetch;
+    const named = [];
+    globalThis.fetch = async (_url, init) => {
+        named.push(new Headers(init?.headers).get('X-Ouroboros-Language'));
+        return { ok: true, status: 200, json: async () => ({ language: '', english: true, entries: {} }) };
+    };
+    try {
+        applyPayload(RU);
+        await refreshDictionary();
+        await refreshDictionary();
+        assert.deepEqual(named, [RU.language, null], 'a start that cannot read the choice answers by it; English needs none');
+    } finally {
+        globalThis.fetch = savedFetch;
+        applyPayload(RU);
+    }
+});
+
 test('the read behind the first socket open brings an update that landed before the subscription existed', async () => {
     const { markBootRead, pendingBootRead, refreshDictionary, dictionaryRevision } = await import('../modules/i18n.js');
     const { apiClient } = await import('../modules/api_client.js');

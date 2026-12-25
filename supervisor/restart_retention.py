@@ -1525,7 +1525,7 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
         auto = task_id in returning
         selected = auto and cause != "update_aborted"
-        reader = None if auto and not selected else return_reader(waiting, task_id, 0.0 if selected else until)
+        reader = None if cause == "update_aborted" else return_reader(waiting, task_id, 0.0 if selected else until)
         read = reader or _read_once
         try:
             stored = read(load_task_result, root, task_id, strict=True) or {}

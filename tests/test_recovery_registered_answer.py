@@ -240,10 +240,10 @@ def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qen
         "failed", "unreadable" if refused == "every read" else "owed")
 
 
-@pytest.mark.parametrize("refused", [1, 2, "every"])
+@pytest.mark.parametrize("refused", [1, 2, "every", "another row"])
 def test_a_restarts_stop_finds_the_answer_a_direct_turn_owes_by_one_read_asked_again(qenv, monkeypatch, refused):
     """The turn had spoken and only its result was not saved. One refused look wrote "stopped" beside the answer owed;
-    a refused second look put a notice in the words' place."""
+    a refused second look put a notice in the words' place. Another owed row that lost its contents hides no answer."""
     from ouroboros import cancel_intents, terminal_outbox
     from supervisor import cancel_publication
 
@@ -255,6 +255,11 @@ def test_a_restarts_stop_finds_the_answer_a_direct_turn_owes_by_one_read_asked_a
     monkeypatch.setattr(qenv.workers, "get_event_q", lambda **_kw: bus)
     monkeypatch.setattr(qenv.workers, "DRIVE_ROOT", qenv.drive)
     looks, real = [], terminal_outbox._read_registry
+    if refused == "another row":
+        path = qenv.drive / "state" / "terminal_deliveries.json"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved["pending"][f"cancel:{tid}:earlier"] = None
+        path.write_text(json.dumps(saved), encoding="utf-8")
 
     def read_registry(root):
         looks.append(root)
@@ -266,7 +271,7 @@ def test_a_restarts_stop_finds_the_answer_a_direct_turn_owes_by_one_read_asked_a
         for owner in (terminal_outbox, td):
             patch.setattr(owner, "_read_registry", read_registry)
         first = qenv.tl.cancel_task_custody(tid)
-        if refused != 2:
+        if refused in (1, "every"):
             assert first == qenv.q.CANCEL_FAILED and load_task_result(qenv.drive, tid)["status"] == "running"
             assert cancel_intents.active_intent(qenv.drive, tid), "the Stop waits for its next look"
             if refused == "every":  # and not for ever
