@@ -378,7 +378,7 @@ def test_a_protocol_error_naming_the_token_is_masked(tmp_path, monkeypatch):
         mcp_task_session.close_context_sessions(registry._ctx)
 
 
-@pytest.mark.parametrize("gone", ["working directory", "executable"])
+@pytest.mark.parametrize("gone", ["working directory", "executable", "right to run"])
 def test_a_launch_that_lost_its_folder_or_program_is_a_proven_no_send(tmp_path, monkeypatch, gone):
     registry, _, _ = _registry(tmp_path, monkeypatch)
     folder, program = tmp_path / "work", tmp_path / "program"
@@ -392,12 +392,15 @@ def test_a_launch_that_lost_its_folder_or_program_is_a_proven_no_send(tmp_path, 
     wire(monkeypatch, registry, raw)
     if gone == "executable":
         program.unlink()
+    elif gone == "right to run":  # met only by the start itself, which leaves nothing behind either
+        program.chmod(0o644)
     else:
         folder.rmdir()
     try:
         with owner(registry):
             refused = call(registry, "bump")
-            assert refused.status == "error" and f"local MCP {gone} is missing before launch" in refused.text, refused
+            said = "PermissionError" if gone == "right to run" else f"local MCP {gone} is missing before launch"
+            assert refused.status == "error" and said in refused.text, refused
             assert refused.meta["mcp_call_not_sent"] is True
             assert refused.meta["operation_outcome"] == "completed_no_effect"
             assert len(rows(log, "start")) == 1 and eventually(lambda: not claims(tmp_path))
