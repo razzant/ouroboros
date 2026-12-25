@@ -13,6 +13,7 @@ import io
 import json
 import importlib.util
 import pathlib
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -519,6 +520,24 @@ def test_swebench_helper_records_cli_timeout_with_continue(tmp_path, monkeypatch
     assert run_timeouts == [68]
     assert (logs_dir / "inst1" / "ouroboros.stdout").read_text(encoding="utf-8") == "partial-out"
     assert (logs_dir / "inst1" / "ouroboros.stderr").read_text(encoding="utf-8") == "partial-err"
+
+
+def test_swebench_helper_takes_a_patch_in_any_encoding(tmp_path, monkeypatch):
+    """``run --patch`` prints a patch as it is, and the files of a repository may be in any encoding: read as strict
+    UTF-8, the first other byte ended the whole paid run, with every instance after it."""
+    from devtools.benchmarks.swe_bench import swebench_predictions as helper
+
+    workspace, rows, command, output = (tmp_path / name for name in ("workspace", "rows.jsonl", "command.py", "predictions.jsonl"))
+    workspace.mkdir()
+    rows.write_text(json.dumps({"instance_id": "inst1", "workspace_root": str(workspace), "problem_statement": "fix"}) + "\n", encoding="utf-8")
+    command.write_text(r'import sys; sys.stdout.buffer.write(b"+caf\xe9\n")', encoding="utf-8")
+    run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kwargs: run(cmd, **kwargs) if cmd[0] != "git" else
+                        subprocess.CompletedProcess(cmd, 0, stdout="abc\n" if cmd[1] == "rev-parse" else "", stderr=""))
+    monkeypatch.setattr(sys, "argv", ["swebench_predictions.py", "--allow-dirty-seed", "--input", str(rows), "--output", str(output),
+                                      "--cli", shlex.join([sys.executable, str(command)])])
+    assert helper.main() == 0
+    assert [json.loads(line)["model_patch"] for line in output.read_text(encoding="utf-8").splitlines()] == ["+caf\ufffd\n"]
 
 
 def test_terminal_bench_harbor_adapter_imports_without_harbor():
