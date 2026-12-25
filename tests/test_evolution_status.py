@@ -57,6 +57,8 @@ def test_evolution_status_reports_waiting_for_idle(monkeypatch):
 
     assert snapshot["status"] == "waiting_for_idle"
     assert snapshot["pending_count"] == 1
+    # Any row holds the next cycle, one that stands paused for a week too: the words name both and where to look.
+    assert snapshot["detail"] == "The next cycle starts once no other task is left, paused ones included. Activity lists them."
 
 
 @pytest.mark.parametrize("enabled,failures,remaining,status", [
