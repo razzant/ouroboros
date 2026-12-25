@@ -6,7 +6,7 @@ The browser's own ``Sec-Fetch-Site`` and ``Origin`` headers, which no page scrip
 those apart from the core's own pages when the browser sends them. Native clients (the CLI, the
 launcher, sidecars, skills, Android's native side) send neither header and pass. ``NetworkAuthGate``
 applies the boundary to every HTTP request and WebSocket handshake before any handler runs, on
-loopback too.
+loopback too, except reads under a widget's lease, whose token is their whole authority.
 
 A limit, not a guarantee: browsers send Fetch Metadata only to potentially trustworthy origins
 (HTTPS, ``localhost``, loopback addresses) and omit ``Origin`` on simple GET/HEAD loads. When the

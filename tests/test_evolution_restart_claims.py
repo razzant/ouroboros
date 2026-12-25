@@ -557,7 +557,7 @@ def test_supervisor_rechecks_evolution_claim_immediately_before_restart(tmp_path
     assert "owner_stopped" in messages[0][1]
 
 
-@pytest.mark.parametrize("own, campaign_after", [(False, ("active", True, "")), (True, ("paused", False, "its restart was refused: Failed deps sync"))])
+@pytest.mark.parametrize("own, campaign_after", [(False, ("active", True, None, None)), (True, ("paused", False, "restart_refused", "Failed deps sync"))])
 def test_a_refused_restart_pauses_the_campaign_only_when_the_campaign_asked_for_it(tmp_path, monkeypatch, own, campaign_after):
     import server
     from supervisor import evolution_lifecycle, state
@@ -581,7 +581,7 @@ def test_a_refused_restart_pauses_the_campaign_only_when_the_campaign_asked_for_
     server._perform_supervisor_restart(ctx, restart_reason="cycle", evolution_restart=own)
 
     after = evolution_lifecycle._read_evolution_campaign()
-    assert (after["status"], bool(state.load_state()["evolution_mode_enabled"]), after.get("pause_reason", "")) == campaign_after
+    assert (after["status"], bool(state.load_state()["evolution_mode_enabled"]), after.get("pause_reason"), after.get("pause_detail")) == campaign_after
 
 
 def test_supervisor_blocks_evolution_restart_if_marker_disappears_during_drain(tmp_path):

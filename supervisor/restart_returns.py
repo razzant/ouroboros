@@ -28,9 +28,11 @@ def returned_ids(receipt: dict) -> set[str]:
 def return_read_gap(exc: Exception) -> bool:
     """The selected return's policy: a store that did not answer is not evidence of absence."""
     from ouroboros.store import StoreError
+    from ouroboros.usage_ledger import UsageLockUnavailable
     from supervisor.schedule_occurrence import unanswered_read
 
-    return isinstance(exc, StoreError) or unanswered_read(exc)
+    return (isinstance(exc, StoreError) or unanswered_read(exc)
+            or isinstance(exc, UsageLockUnavailable) and exc.reason == "contention")  # the money store's own word for busy
 
 
 def require_return_read_answer(exc: Exception) -> bool:

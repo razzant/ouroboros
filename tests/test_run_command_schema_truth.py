@@ -86,21 +86,21 @@ def test_description_pays_for_its_words_inside_the_issue_502_budget():
     assert len(description) <= _DESCRIPTION_CHARS_BEFORE + _ALLOWANCE, len(description)
 
 
-def test_description_states_the_bare_builtin_refusal_and_the_sh_c_escape():
-    description = _schema()["description"]
-    assert "cmd[0]" in description, "the refusal is about a builtin as cmd[0], not about cd anywhere"
-    assert "cd is rejected" not in description, "cd inside sh -c works; the blanket sentence was false"
-    assert '["sh", "-c"' in description
-    # The cwd parameter no longer repeats the refusal the description already names.
-    assert "rejected cd" not in _schema()["parameters"]["properties"]["cwd"]["description"]
+def test_the_command_field_says_that_no_shell_reads_it_and_how_to_get_one():
+    fields = _schema()["parameters"]["properties"]
+    assert "No shell reads it" in fields["cmd"]["description"], "why a builtin, a pipe or a glob does not work there"
+    assert 'a builtin (cd, export) needs ["sh", "-c", "cd x' in fields["cmd"]["description"], "cd inside sh -c works"
+    # One place says it: the field the value is written into.
+    for elsewhere in (_schema()["description"], fields["cwd"]["description"]):
+        assert not [word for word in ("builtin", "cd is rejected", "rejected cd") if word in elsewhere]
 
 
 def test_description_states_what_happens_to_a_background_child():
     description = _schema()["description"]
     # What the empirical tests below prove: the call stalls until timeout_sec while the
     # child holds stdio, and on a local POSIX run the TASK's end ends it by scope.
-    for word in ("&", "nohup", "stalls the call until timeout_sec", "it ends with this task",
-                 "start_service keep_alive=true outlives the task"):
+    for word in ("&", "nohup", "keeps the call waiting until timeout_sec", "it ends with this task",
+                 "start_service with keep_alive=true outlives the task"):
         assert word in description, word
     assert "nothing tracks it" not in description, "the old untracked-forever contract is gone (owner 2A)"
     assert "cleaned up" not in description  # no promise the host does not keep
@@ -111,7 +111,7 @@ def test_description_limits_the_task_end_to_local_posix_runs(monkeypatch):
     Windows ``end_scope`` reports ``unsupported`` and ends nothing, and a Docker backend's
     children run in its container, outside the host census. The sentence says so."""
     description = _schema()["description"]
-    assert "it ends with this task (local POSIX runs only;" in description
+    assert "on local macOS/Linux it ends with this task, unless the task has service_teardown=keep and completes" in description
     assert "lives until this task ends" not in description, "the unqualified lifetime promise is gone"
     monkeypatch.setattr(ps._pl, "IS_WINDOWS", True)
     outcome = ps.end_scope(marker=ps.mint_marker(ps.TASK_SCOPE_PREFIX), captured=[{"pid": 4242, "birth": "x"}])

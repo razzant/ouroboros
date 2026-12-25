@@ -140,8 +140,10 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for repeat-only deduplication on run_script (points shared outputs/scratch/timeout_sec/env_from_settings/
     # bucket/skill_name to co-resident run_command and removes top-level module_format repeat while preserving the
     # override trigger) and RESULT_VIEW_PARAMS tightening (0 structure drift; 72b81900... before).
+    # Rolled for run_command alone: cmd says that no shell reads it (the builtin rule moved there), outputs and scratch
+    # say facts instead of orders, timeout_sec names the limit when omitted; 0 structure drift (b8004568... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "b8004568bd66be107a96b872a242c2f7896b93b35ae69baa10cb33ebc2216c32"
+        "3cc6ae80f7d63ae1e2483f75832eea01f0eb7c3fc19ad186de78412139d370b4"
     )
     original = json.loads(schema_bytes)
     for schema in original:
@@ -162,7 +164,7 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # derived digest rolled with the one above.
     assert hashlib.sha256(json.dumps(original, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":")).encode()).hexdigest() == (
-        "f861e920f8e8c7e0a9ba1c565c1d56b6a0052f087ad3979db4ff0a3eac9d48f7"
+        "6acb1be4446067f671e5e071e3dd65238063648487774962ff667779428df110"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
