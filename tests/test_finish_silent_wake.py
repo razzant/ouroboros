@@ -728,7 +728,8 @@ def test_owner_words_at_admission_close_void_quiet_bytes(wake, monkeypatch, hidd
     assert written and len(wake.calls) == 2
     assert "wake_silent" not in usage and text == ""
     pending, stored = emit(wake, text, usage, trace)
-    assert [e["text"] for e in sends(pending)] == ["⚠️ Model returned an empty response. Try rephrasing your request."]
+    assert [e["text"] for e in sends(pending)] == [
+        "⚠️ The model returned an empty response, and why is not known. What this work did before that stays recorded."]
     assert "wake_silent" not in stored
 
 

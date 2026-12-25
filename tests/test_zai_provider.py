@@ -1043,10 +1043,10 @@ def test_zai_later_timeout_repeats_the_erased_output_once(wire_env, monkeypatch,
     answer, _ = call_llm_with_retry(llm, [{'role': 'user', 'content': 'Read'}], 'zai::glm-5.3', None,
         'low', 3, wire_env / 'logs', CHILD, 1, None, usage, 'task', configured_api_child=True)
 
-    assert answer is None  # The fixture's tool-call bytes are never dispatched as a tool.
-    if shape == 'name-only':
-        assert len(llm.sent) == 1 and TIMEOUT_REPEAT_KEY not in usage
+    if shape == 'name-only':  # Nothing was received: a timeout like any other, whatever text it echoes.
+        assert answer['content'] == 'Recovered answer.' and TIMEOUT_REPEAT_KEY not in usage
     else:
+        assert answer is None  # The fixture's tool-call bytes are never dispatched as a tool.
         assert len(llm.sent) == 2
         first_payload, repeat_payload = ({key: value for key, value in send.items() if key != 'timeout'} for send in llm.sent)
         assert first_payload == repeat_payload
@@ -1131,7 +1131,7 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
     call = {'index': 0, 'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
     vendor_type, vendor_words, upstream = 'fixture_vendor_type', 'Fixture vendor sentence', 'fixture_upstream_label'
     if case == 'trailing':
-        vendor_words = 'Fixture echoed text: quota exceeded'  # The original ladder files this 408 as non-retryable quota.
+        vendor_words = 'Fixture echoed text: quota exceeded'  # A 408 is a timeout whatever text it echoes.
     overflow = case.endswith('overflow')
     status = 400 if overflow else 408
     if overflow:
@@ -1150,8 +1150,7 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
     failure = caught.value
     ordinary = loop_llm_call.classify_llm_exception(ProviderStreamError(failure.body))
     classified = loop_llm_call.classify_llm_exception(failure)
-    expected = (('context_overflow', False) if overflow else
-                ('quota_exhausted', False) if case == 'trailing' else ('provider_transient', True))
+    expected = ('context_overflow', False) if overflow else ('provider_transient', True)
     assert (ordinary.kind, ordinary.retry_same_request) == expected
     assert (classified.kind, classified.retry_same_request) == expected
     row, = rows(isolated)

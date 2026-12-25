@@ -38,9 +38,10 @@ this executor's custody (``work_domain``); ``staging_root`` is the administrator
 service prepares for the domain (``<staging_root>/copies``, ``scratch``, ``tmp``, and ``skills`` for an
 installed script skill's verified payload copy, ``work_skill_payloads``).
 
-``dedicated_containers`` belong to this domain alone. Panic stops them by the identity this server generation
-measured (``panic_request``), never by name, and never waits; its settlement reads whether each stopped
-(``panic_settle``); a container recreated after the measurement stays unconfirmed. Nothing restarts them.
+``dedicated_containers`` belong to this domain alone: the administrator's name is what makes a container its own, as
+the work reaches it by that name too. Panic stops whatever bears those names at that moment (``panic_request``), one
+started late or recreated during the work included, and never waits; its settlement reads whether each stopped
+(``panic_settle``). Nothing restarts them.
 
 The same binding carries a named remote engine (``remote_engines``): a route that names one starts its native run
 there, records ``{"kind": "remote", "connection", "store", ...}`` before the POST, and every later operation reopens
@@ -83,8 +84,6 @@ WORK_ENGINE = "work"
 PEER_ENGINE = "peer"  # my human's linked Ouroboros (gateways/peer.py): a letter, not a Claudexor run
 REMOTE_ENGINE = "remote"  # a named computer's engine over SSH (``remote_engines``); read here without importing it
 _DOCKER_TIMEOUT_SEC = 10.0  # one Docker CLI call: the transport's bound, never a judgment
-_LOCK = threading.Lock()
-_MEASURED: Dict[str, str] = {}  # container name -> id this server generation measured (Panic runs in this process)
 
 
 @dataclass(frozen=True)
@@ -97,6 +96,13 @@ class ExecutionDomain:
     # Each mapping as the administrator spelled it and as it resolved, with its container spelling: which domain a
     # path belongs to is read from its spelling against both (``work_domain.work_spelling``), never a later resolve.
     work_roots: Tuple[Tuple[str, str], ...] = ()
+
+    @property
+    def left_by_panic(self) -> str:
+        """The container the work runs in, where the policy does not list it as this installation's alone: Panic does not
+        ask it to stop, and the start (``say_what_panic_leaves``) and Panic's own record say so."""
+        name = self.executor.container_name.lstrip("/")
+        return "" if name in self.dedicated_containers else name
 
 
 # --- the policy section --------------------------------------------------------------------------------
@@ -179,8 +185,9 @@ def parse_execution(value: Any) -> ExecutionDomain:
     state_root, staging_root = (_work_folder(section, field, executor, protected)
                                 for field in ("skill_state_root", "staging_root"))
     containers = section.get("dedicated_containers", [])
-    if (not isinstance(containers, list) or len(set(containers)) < len(containers)
-            or any(not isinstance(item, str) or not item.strip() or item != item.strip() for item in containers)):
+    if (not isinstance(containers, list) or any(not isinstance(item, str) or item != item.strip() for item in containers)
+            or not all(containers := [item.lstrip("/") for item in containers])  # Docker prints a name with its slash
+            or len(set(containers)) < len(containers)):
         raise ValueError("execution.dedicated_containers must list distinct container names")
     if descriptor and not containers:
         raise ValueError("execution.dedicated_containers must name the work engine's container: Panic stops "
@@ -880,93 +887,73 @@ def request_paths_refusal(request: Dict[str, Any]) -> str:
 
 # --- Panic ---------------------------------------------------------------------------------------------
 
-def _docker(*args: str) -> subprocess.CompletedProcess:
+def _docker(*args: str, panic: bool = False) -> subprocess.CompletedProcess:
+    """One Docker CLI call. ``panic``: Panic's own. It carries no scope marker of this installation: Panic ends every
+    process that does, and would end its own request to Docker before Docker read it. Nor does a kill hold a pipe of
+    this server, which closes with it and would end the call at its first word."""
     from ouroboros.platform_layer import bootstrap_process_path
+    from ouroboros.process_census import shed_scopes
 
     bootstrap_process_path()
-    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=_DOCKER_TIMEOUT_SEC)
+    stream = subprocess.DEVNULL if args[0] == "kill" else subprocess.PIPE
+    return subprocess.run(["docker", *args], stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, text=True,
+                          timeout=_DOCKER_TIMEOUT_SEC, env=shed_scopes(os.environ, keep_prefixes=()) if panic else None)
 
 
-def measure_containers() -> Dict[str, str]:
-    """Measure each dedicated container's identity now and keep it for this server generation's Panic. Kept in
-    memory only: an identity another generation measured could stand for a container since recreated."""
-    domain = current()
-    measured: Dict[str, str] = {}
-    for name in domain.dedicated_containers if domain is not None else ():
-        try:
-            answer = _docker("inspect", "-f", "{{.Id}}", name)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        identity = answer.stdout.strip()
-        if answer.returncode == 0 and identity and not any(ch.isspace() for ch in identity):
-            measured[name] = identity
-    with _LOCK:
-        _MEASURED.update(measured)
-    return measured
-
-
-def measure_generation_identity() -> bool:
-    """A server start measures its dedicated containers off the startup path; ``False``: none to measure."""
-    if not panic_scope():
-        return False
-    threading.Thread(target=measure_containers, name="execution-domain-identity", daemon=True).start()
-    return True
-
-
-def panic_scope() -> bool:
-    """Whether Panic has a domain of its own to stop: a usable policy naming dedicated containers."""
+def panic_scope() -> Tuple[Tuple[str, ...], str]:
+    """By a usable policy: the containers Panic stops, and the work's own one that the policy leaves out ("" when none)."""
     try:
         domain = current()
     except Exception:
-        return False
-    return bool(domain is not None and domain.dedicated_containers)
+        return (), ""
+    return (domain.dedicated_containers, domain.left_by_panic) if domain is not None else ((), "")
 
 
-def _recorded() -> Dict[str, str]:
-    domain = current()
-    names = set(domain.dedicated_containers) if domain is not None else set()
-    with _LOCK:
-        return {name: identity for name, identity in _MEASURED.items() if name in names}
+def say_what_panic_leaves() -> None:
+    """Said at every start, before any Panic: the container the work runs in is not on the policy's list."""
+    if left := panic_scope()[1]:
+        log.warning("Panic will not stop the work container by its name %s: execution.dedicated_containers does not list "
+                    "that name", left)
 
 
-def panic_request() -> Dict[str, Any]:
-    """Panic's request for this domain: one ``docker kill`` of the containers measured as its own (measured now
-    when nothing was). The caller never waits for it; what each container settled into is ``panic_settle``'s."""
-    targets = _recorded() or measure_containers()
-    if not targets:
-        return {"requested": False, "error": "no measured identity of this deployment's dedicated containers"}
-    answer = _docker("kill", *targets.values())
-    return {"requested": True, "containers": {name: identity[:12] for name, identity in targets.items()},
-            "returncode": answer.returncode}
+def _named(name: str) -> Tuple[str, bool]:
+    """The id of the container the administrator wrote as ``name``, and whether it runs; ``("", False)`` when there is
+    none. Docker also reads a word as the start of an id: one as long as the short id it prints is that container's,
+    a shorter one can be a stranger's, so it proves nothing."""
+    answer = _docker("container", "inspect", "-f", "{{.Id}} {{.State.Running}} {{.Name}}", name, panic=True)
+    if answer.returncode != 0:
+        if "no such container" in answer.stderr.lower():
+            return "", False
+        raise RuntimeError(answer.stderr.strip()[:200] or f"docker ended with {answer.returncode}")
+    identity, running, bears = answer.stdout.split()
+    if bears.lstrip("/") != name and not (len(name) >= 12 and identity.startswith(name)):
+        raise RuntimeError(f"no container is named {name}: Docker reads it as the start of the id of {bears.lstrip('/')}")
+    return identity, running != "false"
 
 
-def panic_settle(data_dir: Any) -> Dict[str, Any]:
-    """Whether each measured container stopped: ``stopped`` only on Docker's answer that it is not running or no
-    longer exists; anything else, a name now naming another running container included, stays unconfirmed and is
-    disclosed for the next start."""
-    targets = _recorded()
-    stopped, unconfirmed = [], {}
-    for name, identity in targets.items():
-        try:
-            answer = _docker("inspect", "-f", "{{.State.Running}}", identity)
-            gone = answer.returncode != 0 and "no such" in answer.stderr.lower()
-            now = _docker("inspect", "-f", "{{.Id}} {{.State.Running}}", name)
-            parts = now.stdout.split()
-            if now.returncode == 0 and len(parts) == 2 and parts[0] != identity and parts[1] == "true":
-                unconfirmed[name] = f"recreated as {parts[0][:12]} after measurement and still running"
-            elif gone or (answer.returncode == 0 and answer.stdout.strip() == "false"):
-                stopped.append(name)
-            else:
-                unconfirmed[name] = answer.stdout.strip() or answer.stderr.strip()[:200] or "unknown"
-        except (OSError, subprocess.SubprocessError) as exc:
-            unconfirmed[name] = type(exc).__name__
-    domain = current()
-    unconfirmed.update({name: "never measured" for name in (domain.dedicated_containers if domain else ())
-                        if name not in targets})
-    if unconfirmed:
+def panic_request(name: str) -> Dict[str, Any]:
+    """Panic's request for one of its containers: ``docker kill`` of whatever bears the name the administrator wrote.
+    Each has a call of its own, sent at once: the hard exit follows within a fraction of a second, and Docker answers a
+    kill only when its container has ended. Only a name of up to eleven hexadecimal digits, which can be the start of a
+    stranger's id, is looked up first. The caller never waits; what the container settled into is ``panic_settle``'s."""
+    target = name if len(name) >= 12 or name.strip("0123456789abcdef") else _named(name)[0]
+    if not target:
+        return {"requested": False, "error": "no container bears this name"}
+    return {"requested": True, "returncode": _docker("kill", target, panic=True).returncode}
+
+
+def panic_settle(data_dir: Any, name: str) -> Dict[str, Any]:
+    """Whether one named container stopped: only Docker's answer that nothing by that name runs says so. Anything else
+    is written down as unconfirmed."""
+    try:
+        identity, running = _named(name)
+        unsure = f"still running as {identity[:12]}" if running else ""
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        unsure = f"{type(exc).__name__}: {exc}"
+    if unsure:
         from ouroboros.utils import append_jsonl, utc_now_iso
 
         append_jsonl(pathlib.Path(data_dir) / "logs" / "supervisor.jsonl", {
-            "ts": utc_now_iso(), "type": "process_stop_unconfirmed", "purpose": "execution_domain",
-            "unconfirmed": unconfirmed})
-    return {"stopped": stopped, "unconfirmed": unconfirmed}
+            "ts": utc_now_iso(), "type": "process_stop_unconfirmed", "purpose": "execution_domain", "container": name,
+            "reason": unsure})
+    return {"stopped": not unsure, **({"unconfirmed": unsure} if unsure else {})}
