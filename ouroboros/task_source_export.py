@@ -58,10 +58,12 @@ def validate_container_namespace(
 
 def _iter_task_containers(
     roots: Iterable[Any], *, deadline: Optional[float] = None, strict: bool = False,
+    unread: Optional[set] = None,
 ) -> Iterator[Tuple[pathlib.Path, str, pathlib.Path]]:
     """Every task container under ``roots``, directory links followed. ``strict`` (the rollback export) raises on an
     unreadable artifacts folder and yields every container entry, a readable file or not (or one whose task folder
-    cannot be entered), so the caller skips and records the one it cannot open (``_skip_record``)."""
+    cannot be entered), so the caller skips and records the one it cannot open (``_skip_record``). Search keeps
+    a failed listing in ``unread`` and continues with the remaining drives."""
     for root in roots:
         if deadline is not None and time.monotonic() > deadline:
             return
@@ -73,6 +75,8 @@ def _iter_task_containers(
         except OSError:
             if strict:
                 raise
+            if unread is not None:
+                unread.add(art_dir)
             continue
         with listing:
             for entry in listing:

@@ -102,8 +102,8 @@ ouroboros/tools/scope_required_sources.py — lists the files a reviewer must re
 ouroboros/tools/scope_review_contract.py — checks the answers to part 2 of a brief (`normalize_scope_items`, shared with `scripts/validate_scope_receipt.py`)
 ouroboros/tools/scope_window.py — gives the window that sizes a two-part brief; if unknown, 1,000,000 tokens for the default reviewer, 200,000 for others
 ouroboros/tools/review_context_atlas.py — builds the map of the repository in a brief: every tracked path, but no file bodies (`repository_index`)
-ouroboros/tools/review_file_pack.py — packs changed files whole for reviewers without tools; names what it leaves out, such as files over 1 MB
-ouroboros/tools/review_binary_context.py — captures the staged diff exactly and describes a binary file by hash, mode and size
+ouroboros/tools/review_file_pack.py — packs changed files whole for reviewers without tools; names what it leaves out, such as files over 1 MB (§6.10 "The coupling question")
+ouroboros/tools/review_binary_context.py — captures the staged diff exactly (§6.4 "Subject operation") and describes a binary file by hash, mode and size (§6.10 "The coupling question")
 ouroboros/review_words.py — lists the texts a change adds, alters or removes in Python, JavaScript and HTML
 ouroboros/tools/review_synthesis.py — computes each reviewer's input limit and the largest prompt a quorum can take; writes part 2 of a brief
 ouroboros/tools/review_response.py — turns one reviewer's raw reply into the row the round counts: verdict, error or pending, cost, run ids
@@ -138,7 +138,7 @@ ouroboros/review_live_join.py — lets a repeated review call wait for reviewers
 ouroboros/review_waiting.py — keeps what may wake me from waiting for a review (`wake_on`) and which answers I have been shown (§10 invariant 22)
 ouroboros/review_pause.py — lets me leave a running paid review; its answer waits for me and is not bought again
 ouroboros/review_slot_cancel.py — says whether a stopped delegated reviewer ended, may still run or is unreadable (`ReviewSessionSucceededResultUnavailable`)
-ouroboros/review_continuation.py — continues a stopped delegated reviewer that I name in `continue_seats`
+ouroboros/review_continuation.py — continues a stopped delegated reviewer that I name in `continue_seats` (§6.10 "Reading, leaving and resuming a review")
 ouroboros/review_source_closure.py — copies every source a review request names into the task's store before a reviewer is paid
 ouroboros/triad_review.py — sets the form of each review's answer (`review_output_shape`: array, two parts, report, plan reply); reads an array (`REVIEW_JSON_ARRAY_CONTRACT`), `[]` if clean, or two parts
 ouroboros/review_verdict_extraction.py — brings the answer of a reviewer that reads files itself into form; the Light model may copy it out, never judge
@@ -360,11 +360,11 @@ ouroboros/skill_loader.py — finds the skills in `data/skills` and connected fo
 ouroboros/skill_discovery_reuse.py — lets one process reuse its list of skills while none of the files behind it has changed (§13 "Skill gates")
 ouroboros/skill_identity.py — computes the release digest of a skill, one hash over its files and declared packages (§13 "Skill review authority")
 ouroboros/skill_catalogue.py — writes the answer of `list_skills` and the full text of skills that stand in my context (§13)
-ouroboros/skill_readiness.py — tells whether a skill can run now and names each blocker with the step that removes it (§6.5 "Skills and extensions")
+ouroboros/skill_readiness.py — tells whether a skill can run now and names each blocker with the step that removes it (§13 "Skill gates")
 ouroboros/skill_conflicts.py — decides which skills that are switched on exclude each other (§13 "Skill gates")
 ouroboros/skill_peer_inventory.py — reads for the check of conflicts what the other skills declare and their switch (`SkillPeer`, §13 "Skill gates")
 ouroboros/skill_dependencies.py — reads which packages a skill declares; has them installed once its files are accepted (§13 "Sources, installs and dependencies")
-ouroboros/skill_payload_binding.py — finds the folder a file tool means by a skill's name; closes a `.seed-origin` copy to edits (§6.5 "Skills and extensions")
+ouroboros/skill_payload_binding.py — finds the folder a file tool means by a skill's name; closes a `.seed-origin` copy to edits (§13 "Extension import and isolation")
 ouroboros/skill_context_snapshot.py — adds to a root's request the facts a granted extension keeps in a local file (§6.5 "Skills and extensions")
 ouroboros/skill_schedule_suggestions.py — shortens the schedules a skill's manifest suggests for the list of skills
 ouroboros/skill_mcp.py — writes the MCP servers a skill declares into `MCP_SERVERS` after a preview (§6.5 "MCP and browser-facing external tools")
@@ -381,7 +381,7 @@ ouroboros/skill_review_output.py — writes the text of a skill's review that I 
 ouroboros/skill_review_history.py — finds earlier reviews of a skill for the Skills page and the chat card, also in the old `review_history.jsonl`
 ouroboros/skill_candidate.py — copies a local replacement for a skill and ties its review to exactly these files (§13 "Skill review authority")
 ouroboros/skill_candidate_activation.py — puts a reviewed replacement in the place of a skill and undoes a failed change (§13 "Skill review authority")
-ouroboros/skill_repair_admission.py — refuses a skill repair's next write if the files have changed otherwise (`base_content_hash`, §6.5 "Skills and extensions")
+ouroboros/skill_repair_admission.py — refuses a skill repair's next write if the files have changed otherwise (`base_content_hash`, §13 "Extension import and isolation")
 ouroboros/skill_lifecycle_queue.py — lets one change of an installed skill run at a time in all processes (`state/skill_lifecycle.lock`, §13 "Skill gates")
 ouroboros/skill_lifecycle_actions.py — carries out a switch, a grant, a Skip or a deletion for the Skills page and for me (§6.5 "Skills and extensions")
 ouroboros/skill_grant_follow.py — keeps which keys and permissions were granted for which files; lets keys follow a reviewed repair (§13 "Skill review authority")
@@ -464,7 +464,8 @@ ouroboros/dialogue_positions.py — turns a row's place in the chat store into t
 ouroboros/dialogue_import.py — moves chats from the old JSONL logs into `state/dialog.sqlite` and writes them back for an older version (PERSISTENCE)
 ouroboros/dialogue_history_evidence.py — looks for signs of Projects in saved chats when `projects.json` is missing, to tell a first start from a loss
 ouroboros/dialogue_unpack.py — unpacks compressed progress rows in a stopped copy of the data folder for an older version; runs only by hand (PERSISTENCE)
-ouroboros/dialogue_word_index.py — keeps an index of the words in chats for `chat_history(words=…)`; only proposes rows (PERSISTENCE)
+ouroboros/dialogue_word_index.py — proposes chat rows by word for `chat_history(words=…)` (PERSISTENCE)
+ouroboros/dialogue_conversation_index.py — proposes chat rows by conversation ID, including unindexed rows (PERSISTENCE)
 ouroboros/room_membership.py — decides which rooms show a chat row, by its work, where it was written and what it answers (§3.1 "Main rows and host-stamped card rows")
 ouroboros/room_appearances.py — indexes the rows a Project shows though they were written elsewhere (PERSISTENCE)
 ouroboros/room_messages.py — keeps the time of each room's newest message, by which the sidebar orders Projects (§3.1 "Main rows and host-stamped card rows")

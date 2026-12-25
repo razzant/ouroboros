@@ -82,7 +82,7 @@ def test_an_unreadable_dispatch_document_refuses_typed(tmp_path, monkeypatch, ca
     with pytest.raises(ua.UsageAccountingError, match="root budget fence authority unavailable"):
         _reserve(tmp_path, CHILD)
     assert len(reads) == 1 and waits == []
-    assert len([record for record in caplog.records if record.exc_info]) == int(damage in {"malformed", "unreadable"})
+    assert len([record for record in caplog.records if record.exc_info]) == int(damage in {"malformed", "non_object", "unreadable"})
 
 
 @pytest.fixture(params=[1, 2], ids=["reserve", "dispatch"])

@@ -526,11 +526,14 @@ def accept_chat(chat_id: int, user_id: int, text: str, *, dispatch: Optional[Dic
                 **fields: Any) -> "dialogue_store.Receipt":
     """A named acceptance's canonical write: the inbound row, its dedup, the room and the dispatch
     obligation in ONE transaction, answered with the store's receipt (``duplicate`` when an
-    earlier delivery's row answered). A store failure is ``RuntimeError`` (nothing landed)."""
+    earlier delivery's row answered). A busy store that proves nothing landed is ``NotAccepted``:
+    the same delivery can come again. Any other store failure is a plain ``RuntimeError``."""
     root, record = _chat_record("in", chat_id, user_id, text, require_write=True, **fields)
     try:
         receipt = dialogue_store.append(root, "chat", record, dispatch=dispatch, **_shown_elsewhere(root, record, False))
     except (StoreError, OSError, ValueError) as exc:
+        if isinstance(exc, (StoreBusy, StoreMigrating)) and getattr(exc, "rollback_confirmed", False) is True:
+            raise NotAccepted("the store was busy before this attempt was accepted") from exc
         raise RuntimeError("canonical message acceptance could not be persisted") from exc
     if not receipt.duplicate:
         from ouroboros.notice_receipts import record as record_notice_receipt
@@ -678,8 +681,11 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
                                   **({"declared_author": author, **(note or {})} if author else {}),
                                   **({"late_report_sha256": report_digest, "late_report_id": letter_id} if report_digest else {})},
                     dispatch=obligation(name, "" if author else text, message))  # canonical receipt holds program data
+            except NotAccepted:
+                retain_inputs = None  # proven unwritten: the copies stay the request's, and the next delivery brings its own
+                raise
             finally:
-                # Once the write is attempted, failure may have left the canonical row: transfer input
+                # Once the write is attempted, any other failure may have left the canonical row: transfer input
                 # custody without claiming acceptance or queue success.
                 if retain_inputs is not None:
                     retain_inputs()

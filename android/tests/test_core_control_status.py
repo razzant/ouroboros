@@ -270,6 +270,32 @@ def test_a_saved_stop_is_the_readers_own_input_whatever_else_is_broken(phone, po
     assert status("panic").returncode == 0 and panic_input(state.parent) != first, "a second press is an input of its own"
 
 
+@pytest.mark.parametrize("standing,newer,said", [(True, False, "starting\n"), (True, True, "running\n"), (False, False, "running\n")])
+def test_a_start_waits_out_a_core_that_a_stop_is_ending(phone, standing, newer, said):
+    """That core still answers for the seconds its launcher takes to end it: a Start that attached to it would be told it
+    runs and be left with nothing. A core is attached to at once without a standing Stop, and when its launcher took the
+    lock after that Stop: it has yet to receive the one its own Start answered."""
+    state, status = phone
+    _entry(state, success=True)
+    base = state.parents[4]
+    asked = base / "asked"
+    (base / "bin/enter-linux").write_text(f'#!/bin/sh\necho >> "{asked}"\n[ "$(wc -l < "{asked}")" -le 2 ]\n', encoding="utf-8")
+    for tool in ("setsid", "sleep"):
+        (base / "fake-bin" / tool).write_text("#!/bin/sh\n", encoding="utf-8")
+        (base / "fake-bin" / tool).chmod(0o755)
+    payload = base / "rootfs/opt/ouroboros/launcher/current/launcher.py"
+    payload.parent.mkdir(parents=True)
+    payload.touch()
+    if standing:
+        assert status("panic").stdout.startswith("saved")
+    lock = base / "rootfs/opt/ouroboros/ouroboros.pid"
+    lock.write_text("17", encoding="utf-8")
+    beside = time.time() + (60 if newer else -60)
+    os.utime(lock, (beside, beside))
+    assert status("start", "owner").stdout == said
+    assert len(asked.read_text(encoding="utf-8").splitlines()) == (3 if said == "starting\n" else 1)
+
+
 @pytest.mark.parametrize("asked", [True, False])
 @pytest.mark.parametrize("standing", [True, False])
 def test_a_start_hands_its_launcher_the_stop_it_answers(phone, standing, asked):

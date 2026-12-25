@@ -682,7 +682,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
     # root than the recipient. Each forwarded row retains its source; the
     # envelope root is the fallback for older rows, not a new source for all of them.
     fallback_root = entry.get("relay_canonical_root") or root
-    place_accounts = partial(owner_place_accounts, snapshots={})
+    place_accounts = partial(owner_place_accounts, snapshots=entry.get("_place_accounts") or {})  # ``leave_unread``'s read
     delivered = set()
     for index, (row, quote) in enumerate(_quotes_by_row(entry)):
         source_root = row.get("_owner_source_root") or fallback_root
@@ -888,7 +888,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
     elif not recovering:
         stamps = first_request_stamps(messages)
     addressed, addressed_here = [], owner_held_state.is_addressed(fact_of)
-    accounts = partial(owner_place_accounts, snapshots={})
+    accounts = partial(owner_place_accounts, snapshots=entry.get("_place_accounts") or {})
     for row, quote in _quotes_by_row(entry):
         source_root = row.get("_owner_source_root") or entry.get("relay_canonical_root") or attachment_root or drive
         if row_provenance(row) == "place" and not owner_row(row, source_root, accounts=accounts):

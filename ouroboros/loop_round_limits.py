@@ -242,7 +242,7 @@ def _drain_incoming_messages(
     arrivals: List[int] = []  # positions of my human's rows this drain delivered (typed, never merged)
     from ouroboros.answer_facts import OWNER_CARD_INPUT, accepted_answer_stamp, card_input, mark_press_arrival, submission_evidence_lines
     from ouroboros.loop_messages import owner_input_revision, void_unread_answers
-    from ouroboros.owner_held_state import input_standings, read_restored_rows, settle_carried_files, stamp_input
+    from ouroboros.owner_held_state import UNREADABLE, input_standings, leave_unread, read_restored_rows, settle_carried_files, stamp_input
 
     recovering = bool(getattr(owner_ctx, "_restore_accepted_owner_mail", False))
     revision = owner_input_revision(owner_ctx) if recovering else None
@@ -293,19 +293,19 @@ def _drain_incoming_messages(
             owner_ctx._loop_mailbox_seen_ids = _owner_msg_seen
         attempt = getattr(owner_ctx, "task_attempt", None) or (1 if owner_ctx is not None else None)
         status = {}
+        _owner_msg_seen -= {mark[len(UNREADABLE):] for mark in _owner_msg_seen if mark.startswith(UNREADABLE)}
         entries = (read_before_close if closing else drain_owner_entries)(
             drive_root, task_id, _owner_msg_seen, attempt, _read_status=status)
         if status.get("read_failed"):
             controls["mailbox_read_failed"] = True
         for entry in entries:
             kind = entry.get("kind") or KIND_OWNER_TEXT
+            if kind == "relay_entry" and leave_unread(owner_ctx, entry, controls, _owner_msg_seen):
+                continue
             if asks_this_work(entry):
                 controls["asks_this_work"] = True  # the typed ask that ends a retry's own pause (``interrupted_retry_after``)
             if kind == "relay_entry":
                 from ouroboros.owner_relay import inject_relay
-                if entry.get("host_carried") and getattr(owner_ctx, "_task_acceptance_sealed_fence_token", None):
-                    _owner_msg_seen.discard(entry.get("msg_id"))  # a sealed close leaves a carried row as unread mail
-                    continue
                 start = len(messages)
                 if shown := inject_relay(owner_ctx, entry, messages):  # rows addressed to this work, read by no round
                     controls["owner_carried_addressed"] = controls.get("owner_carried_addressed", []) + shown

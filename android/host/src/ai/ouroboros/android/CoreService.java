@@ -107,7 +107,8 @@ public final class CoreService extends Service {
         ("panic".equals(action) ? urgent : work).execute(() -> {
             try {
                 if (request != operation.get()) return;
-                boolean starting = false;
+                boolean starting = false, pressed = "start".equals(action) || "panic".equals(action);
+                if (pressed) getSystemService(NotificationManager.class).cancel(2);  // the last Stop's own notice is outdated
                 if ("panic".equals(action)) {
                     // Saved first: a core that is starting, or hangs, is ended by its launcher at that file. Then the
                     // core is asked, whatever became of that: it stops at once and says so.
@@ -117,12 +118,17 @@ public final class CoreService extends Service {
                     try { RuntimeClient.panic(); confirmed = true; }
                     catch (Exception unanswered) {
                         android.util.Log.e("OuroborosHost", "Panic was not confirmed by the core", unanswered);
-                    } finally { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId); }
+                    }
+                    // A Start pressed while the core was asked holds the foreground by now, and tells its own outcome.
+                    boolean newest = request == operation.get();  // read before this service may end, which changes it too
+                    if (newest) stopForeground(STOP_FOREGROUND_REMOVE);
+                    stopSelf(startId);
                     // Never an ongoing "Action failed" with the agent's own controls (#5015).
-                    if (!confirmed) getSystemService(NotificationManager.class).notify(2, new Notification.Builder(this, CHANNEL)
+                    if (newest && !confirmed)
+                        getSystemService(NotificationManager.class).notify(2, new Notification.Builder(this, CHANNEL)
                             .setSmallIcon(android.R.drawable.ic_menu_manage).setContentTitle("Ouroboros")
-                            .setContentText(saved ? "Stop saved. The core has not confirmed it; open status to check."
-                                    : "Stop was not confirmed. Open status and press Stop again.")
+                            .setContentText(saved ? "Stop saved. The core has not confirmed it; tap to check."
+                                    : "Stop was not confirmed. Tap to press Stop again.")
                             .setContentIntent(PendingIntent.getActivity(this, 2,
                                     new Intent(this, MainActivity.class).putExtra("status", true),
                                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)).build());

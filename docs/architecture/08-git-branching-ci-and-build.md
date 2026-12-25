@@ -1,6 +1,6 @@
 # 8. Git Branching, CI, and Build
 
-I look here for my branch and its copies, the feeds of my updates, what each check on GitHub may be trusted with, and how a release is built and proved for the desktop and for Android's pair of files. Before I change CI, packaging or a version I read this and [DEVELOPMENT §14](../development/14-build-and-ci.md).
+I look here for my branch and its copies, the feeds of my updates, the locked versions of my libraries, what each check on GitHub may be trusted with, and how a release is built and proved for desktop and Android. Before I change any of these I read this and [DEVELOPMENT §14](../development/14-build-and-ci.md).
 
 To run tests of my change on other systems before its merge I dispatch `change-check.yml` on its branch and never write a workflow for it ([DEVELOPMENT §14](../development/14-build-and-ci.md#checking-a-change-before-its-merge)).
 
@@ -81,7 +81,7 @@ After a check that passed, the recovery point moves to the clean commit that was
 | `test-verdict` | lists the failed, repeated and never run tests of the four jobs under **Red tests** and does not turn red for them, but the release refuses when a failed or never run one stands there | `tests` | yes |
 | `quick-test` | the ordinary tests on Linux with SQLite's journal mode PERSIST, as an older installation runs them; 3 parts, and part 1 runs all Node tests | `release` | yes |
 | `system-e2e-mock` | the scenarios of **System E2E suite** below | `release` | yes |
-| `ui-smoke` (`ui-browser.yml`) | all browser tests; the parts and the list of tests must come from one plan made for this run (DEVELOPMENT §14) | `release`; also `ui-browser-push.yml`, there also a part for diagnosis | yes |
+| `ui-smoke` (`ui-browser.yml`) | the tests marked `ui_browser` and two modules marked `browser`; one more such module runs on Windows, the others in no job (DEVELOPMENT §14). The parts and the list of tests must come from one plan made for this run | `release`; also `ui-browser-push.yml`, there also a part for diagnosis | yes |
 | `docker-ui-smoke`, `docker-portable-test` | the Docker image (**Docker** below) | `release` | yes |
 | `skill-smoke`, `marker-guards` | real skills, with `OPENROUTER_API_KEY`; that no group of tests chosen by a marker has become empty | `release` | yes |
 | `integration-test`, `integration-optional` (`provider-canary.yml`) | calls to real providers, each test marked `required_provider` or `optional_provider`, each key handed over by name. Models of Google, Anthropic and OpenAI reached through OpenRouter use a key of their own, `OPENROUTER_PROVIDER_ROUTES_API_KEY`, because they refuse the shared one | `release` | only for `integration-test`, the required ones; on a `v*` tag of the official repository a skipped one counts as failed, elsewhere it is only reported |

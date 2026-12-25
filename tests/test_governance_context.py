@@ -216,12 +216,23 @@ def test_a_surface_with_no_checklist_section_says_so_instead_of_claiming_one(rep
             "section are inlined above.") in supplied.navigation
 
 
-def test_an_unreadable_tier_one_document_is_named_not_silently_skipped(repo):
-    (repo / "BIBLE.md").unlink()
+@pytest.mark.parametrize("state", ["missing", "blank", "not text"])
+def test_an_unreadable_tier_one_document_is_named_and_not_counted_as_carried(repo, monkeypatch, state):
+    from ouroboros.tools import review
+    from ouroboros.tools.review_multi_model import TRIAD_USER_TURN, triad_api_messages
+
+    monkeypatch.setattr(review, "_REPO_ROOT", repo)
+    assert "P1 Continuity." in triad_api_messages("the packet", 0, TRIAD_USER_TURN)[1]
+    bible = repo / "BIBLE.md"
+    bible.unlink() if state == "missing" else bible.write_bytes(b" \n" if state == "blank" else b"\xff\xfe")
     context = _context(repo)
 
-    assert "[⚠️ OMISSION:" in context.stable_inline
-    assert "BIBLE.md" in _paths(context, "inline", tier=1)
+    assert "[⚠️ OMISSION: BIBLE.md" in context.stable_inline
+    row = next(row for row in context.manifest if row["path"] == "BIBLE.md")
+    assert (row["disposition"], row["chars"]) == ("navigation", 0) and "could not be loaded" in row["reason"]
+    assert "docs/CHECKLISTS_ARCHIVE.md" in _paths(context, "inline", tier=1)  # its neighbour is carried as before
+    [system, _user], carried = triad_api_messages("the packet", 0, TRIAD_USER_TURN)
+    assert carried == "" and "(BIBLE.md could not be loaded)" in "".join(block["text"] for block in system["content"])
 
 
 # --- tier 2 -------------------------------------------------------------------

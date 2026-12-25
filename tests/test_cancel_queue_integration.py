@@ -34,32 +34,48 @@ from tests.worker_pool_support import affirm_ready
 qenv = _qenv
 
 
-def test_drop_cancelled_pending_consults_the_intent_projection(qenv, monkeypatch):
-    from supervisor import workers
+def test_a_stopped_queued_task_never_starts_and_its_own_stop_ends_it_off_the_queue_lock(qenv, monkeypatch):
+    """The assignment pass used to end such a row itself, under the queue's lock: a cost read and store writes, up to
+    45 seconds each on a busy disk, while no message, launch or other Stop moved. It only keeps the row from starting."""
+    from supervisor import worker_assignment, workers
 
     emitted: list = []
-    monkeypatch.setattr(workers, "_emit_task_done_terminal",
-                        lambda task, tid, status, **kw: emitted.append((tid, status, kw)) or True)
+    monkeypatch.setattr(qenv.q, "_emit_cancel_task_done",
+                        lambda _task, tid, *, cost_fields=None, status="cancelled", **_kw: emitted.append((tid, status, cost_fields)))
     monkeypatch.setattr(workers, "PENDING", qenv.q.PENDING, raising=False)
     monkeypatch.setattr(workers, "DRIVE_ROOT", qenv.drive, raising=False)
+    from supervisor import task_lifecycle
 
-    qenv.q.PENDING[:] = [
-        {"id": "keepme", "chat_id": 1},
-        {"id": "dropme", "chat_id": 1, "_attempt": 1, "admitted_dispatch": "none"},
-    ]
-    write_task_result(qenv.drive, "dropme", "scheduled")
-    ci.request_cancel(qenv.drive, "dropme", reason="parent stopped the plan")
+    real_cost = task_lifecycle._reconstructed_cost_fields
+    held = []
+    monkeypatch.setattr(task_lifecycle, "_reconstructed_cost_fields", lambda *a, **kw: (
+        held.append(qenv.q._queue_lock._is_owned()) or real_cost(*a, **kw)))
 
-    workers._drop_cancelled_pending()
+    rows = [{"id": "keepme", "chat_id": 1, "admitted_dispatch": "none"}, *(
+        {"id": tid, "chat_id": 1, "_attempt": 1, "admitted_dispatch": "none"} for tid in ("dropme", "finished"))]
+    qenv.q.PENDING[:] = rows
+    for tid in ("dropme", "finished"):
+        write_task_result(qenv.drive, tid, "scheduled")
+        ci.request_cancel(qenv.drive, tid, reason="parent stopped the plan", requested_by="parent7")
+    write_task_result(qenv.drive, "finished", STATUS_COMPLETED, result="won the race")
 
-    assert [t["id"] for t in qenv.q.PENDING] == ["keepme"]
+    with qenv.q._queue_lock:
+        assert workers._drop_cancelled_pending() is True
+    assert qenv.q.PENDING == rows and workers.STOP_OWED == {"dropme", "finished"} and emitted == []
+    assert load_task_result(qenv.drive, "dropme")["status"] == "scheduled"
+    assert [worker_assignment._candidate_ineligible(qenv.q, row, 5.0, set()) is True for row in rows] == [False, True, True]
+
+    assert qenv.tl.cancel_task_custody("dropme") == qenv.tl.CANCEL_CANCELLED
+    assert qenv.tl.cancel_task_custody("finished") == qenv.tl.CANCEL_ALREADY_SETTLED
+    assert [task["id"] for task in qenv.q.PENDING] == ["keepme"] and held and not any(held)
     stored = load_task_result(qenv.drive, "dropme")
-    assert stored["status"] == STATUS_CANCELLED
-    assert stored["result"] == "Cancelled before start."
+    assert (stored["status"], stored["parent_decision"]) == (STATUS_CANCELLED, "cancelled")
+    assert stored["result"] == "Task cancelled by user/agent request. It had not started."
     assert "cost_accounting_status" in stored  # reconstructed, not omitted
     assert terminal_time_fact(stored)["source"] == "supervisor_cancel"  # the supervisor dropped it and saw the end
-    assert ci.active_intent(qenv.drive, "dropme") is None
-    assert emitted and emitted[0][0] == "dropme" and emitted[0][1] == "cancelled"
+    assert load_task_result(qenv.drive, "finished")["result"] == "won the race"  # completion wins
+    assert not ci.active_intents(qenv.drive)
+    assert emitted and emitted[0][:2] == ("dropme", "cancelled")
 
 def test_assignment_blocks_when_cancel_intent_projection_is_unreadable(
     tmp_path, monkeypatch,
@@ -113,47 +129,6 @@ def test_assignment_blocks_when_cancel_intent_projection_is_unreadable(
     assert worker.busy_task_id is None
     assert projection.read_bytes() == corrupt_bytes
     assert snapshots == ["cancellation_authority_indeterminate"]
-
-def test_assignment_retains_pending_when_claim_authority_raises(qenv, monkeypatch):
-    """Only an explicit claim refusal may yield custody to another owner."""
-    from supervisor import state, workers
-
-    task_id = "claim-authority-failure"
-    pending = [{"id": task_id, "type": "task", "chat_id": 1, "depth": 0, "admitted_dispatch": "none"}]
-    delivered: list[dict] = []
-    worker = affirm_ready(types.SimpleNamespace(
-        wid=1,
-        busy_task_id=None,
-        reaping=False,
-        in_q=types.SimpleNamespace(put=lambda task: delivered.append(dict(task))),
-    ))
-    monkeypatch.setattr(workers, "DRIVE_ROOT", qenv.drive)
-    monkeypatch.setattr(workers, "PENDING", pending)
-    monkeypatch.setattr(workers, "RUNNING", {})
-    monkeypatch.setattr(workers, "WORKERS", {1: worker})
-    monkeypatch.setattr(workers, "load_state", lambda: {})
-    monkeypatch.setattr(
-        state,
-        "budget_remaining",
-        lambda *_args, **_kwargs: pytest.fail("budget must not run after claim failure"),
-    )
-    monkeypatch.setattr(
-        ci,
-        "claim_intent",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            ci.CancelIntentProjectionCorrupt("projection changed during claim")
-        ),
-    )
-    write_task_result(qenv.drive, task_id, "scheduled")
-    ci.request_cancel(qenv.drive, task_id, reason="stop")
-
-    workers.assign_tasks()
-
-    assert [row["id"] for row in pending] == [task_id]
-    assert delivered == []
-    assert worker.busy_task_id is None
-    assert load_task_result(qenv.drive, task_id)["status"] == "scheduled"
-    assert ci.active_intent(qenv.drive, task_id)["state"] == ci.INTENT_REQUESTED
 
 def test_timeout_reaper_does_not_clone_over_unreadable_cancel_authority(
     tmp_path, monkeypatch,
@@ -470,261 +445,6 @@ def test_steering_is_refused_while_a_cancel_intent_is_active(tmp_path, monkeypat
     })]
 
 
-def test_drop_cancelled_pending_stamps_the_decision_and_honors_the_stored_status(
-    qenv, monkeypatch,
-):
-    """A-F4: the pre-assignment drop follows custody's rules."""
-    from supervisor import workers
-
-    emitted: list = []
-    monkeypatch.setattr(workers, "_emit_task_done_terminal",
-                        lambda task, tid, status, **kw: emitted.append((tid, status)) or True)
-    monkeypatch.setattr(workers, "PENDING", qenv.q.PENDING, raising=False)
-    monkeypatch.setattr(workers, "DRIVE_ROOT", qenv.drive, raising=False)
-
-    qenv.q.PENDING[:] = [
-        {"id": "drop-decided", "chat_id": 1, "admitted_dispatch": "none"},
-        {"id": "drop-completed", "chat_id": 1, "admitted_dispatch": "none"},
-    ]
-    write_task_result(qenv.drive, "drop-decided", "scheduled")
-    ci.request_cancel(qenv.drive, "drop-decided", reason="parent stopped the plan",
-                      requested_by="parent7")
-    # This one finished on its own between the intent and the drop.
-    write_task_result(qenv.drive, "drop-completed", "scheduled")
-    ci.request_cancel(qenv.drive, "drop-completed")
-    write_task_result(qenv.drive, "drop-completed", STATUS_COMPLETED, result="won the race")
-
-    workers._drop_cancelled_pending()
-
-    decided = load_task_result(qenv.drive, "drop-decided")
-    assert decided["status"] == STATUS_CANCELLED
-    assert decided["parent_decision"] == "cancelled"
-    assert decided["parent_decision_reason"] == "parent stopped the plan"
-    # Completion wins: the stored status is what the card resolves to.
-    assert load_task_result(qenv.drive, "drop-completed")["status"] == STATUS_COMPLETED
-    assert ("drop-completed", STATUS_COMPLETED) in emitted
-    assert ("drop-decided", STATUS_CANCELLED) in emitted
-
-def test_drop_cancelled_pending_retains_custody_until_task_done_is_published(
-    qenv, monkeypatch,
-):
-    """A durable cancellation without task_done remains non-dispatchable."""
-    from supervisor import workers
-
-    emitted: list = []
-    publish_results = iter([False, True])
-    snapshots: list[str] = []
-
-    def publish(_task, task_id, status, **_kwargs):
-        emitted.append((task_id, status))
-        return next(publish_results)
-
-    monkeypatch.setattr(workers, "_emit_task_done_terminal", publish)
-    monkeypatch.setattr(workers, "PENDING", qenv.q.PENDING, raising=False)
-    monkeypatch.setattr(workers, "DRIVE_ROOT", qenv.drive, raising=False)
-    monkeypatch.setattr(
-        qenv.q,
-        "persist_queue_snapshot",
-        lambda reason="": snapshots.append(reason) or True,
-    )
-    qenv.q.PENDING[:] = [{"id": "drop-event-gap", "chat_id": 1, "depth": 0, "admitted_dispatch": "none"}]
-    write_task_result(qenv.drive, "drop-event-gap", "scheduled")
-    ci.request_cancel(
-        qenv.drive,
-        "drop-event-gap",
-        reason="parent stopped the plan",
-        requested_by="parent7",
-    )
-
-    workers._drop_cancelled_pending()
-
-    assert [row["id"] for row in qenv.q.PENDING] == ["drop-event-gap"]
-    retry = qenv.q.PENDING[0]["_terminalization_retry"]
-    assert retry["status"] == STATUS_CANCELLED
-    assert retry["trigger"] == "pending_cancel_event"
-    assert retry["reconcile_delegate_custody"] is False
-    assert snapshots == ["pending_terminal_event_retry"]
-    stored = load_task_result(qenv.drive, "drop-event-gap")
-    assert stored["status"] == STATUS_CANCELLED
-    assert stored["parent_decision"] == "cancelled"
-    assert ci.active_intent(qenv.drive, "drop-event-gap") is None
-
-    assert workers._retry_terminalization_pending() == (["drop-event-gap"], [])
-    assert qenv.q.PENDING == []
-    assert emitted == [
-        ("drop-event-gap", STATUS_CANCELLED),
-        ("drop-event-gap", STATUS_CANCELLED),
-    ]
-
-def _repeat_pending_stop(drive, task_id):
-    first = ci.active_intent(drive, task_id)
-    second = ci.request_cancel(drive, task_id, source="http_single", stop_action_id="press-2")
-    assert first["state"] == ci.INTENT_CLAIMED
-    assert (second["request_id"], second["generation"]) == (first["request_id"], first["generation"])
-    assert second["followup_stop"]["control_id"] != first["followup_stop"]["control_id"]
-    return first, second
-
-
-def _assert_pending_release_press(drive, task_id, presses, error):
-    original, latest = presses
-    rows = [json.loads(line) for line in (drive / "logs/supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
-    [released] = [row for row in rows if row.get("type") == "cancel_intent" and row.get("task_id") == task_id
-                  and row.get("event") == "claim_released" and row.get("error") == error]
-    assert (released["request_id"], released["control_id"]) == (
-        original["request_id"], original["followup_stop"]["control_id"])
-    assert ci.active_intent(drive, task_id)["followup_stop"] == latest["followup_stop"]
-
-
-@pytest.mark.parametrize("settle_failure", ["returns_none", "raises"])
-def test_drop_cancelled_pending_releases_a_failed_intent_claim(
-    qenv, monkeypatch, settle_failure,
-):
-    """A failed intent settle cannot strand a claim while event custody retries."""
-    from supervisor import workers
-
-    emitted: list[tuple[str, str]] = []
-    publish_results = iter([False, True])
-
-    def publish(_task, task_id, status, **_kwargs):
-        emitted.append((task_id, status))
-        return next(publish_results)
-
-    monkeypatch.setattr(workers, "_emit_task_done_terminal", publish)
-    monkeypatch.setattr(workers, "PENDING", qenv.q.PENDING, raising=False)
-    monkeypatch.setattr(workers, "DRIVE_ROOT", qenv.drive, raising=False)
-    monkeypatch.setattr(
-        qenv.q,
-        "persist_queue_snapshot",
-        lambda reason="": True,
-    )
-
-    task_id = "drop-settle-gap"
-    presses = []
-
-    def failed_settle(*_args, **_kwargs):
-        presses.append(_repeat_pending_stop(qenv.drive, task_id))
-        if settle_failure == "raises":
-            raise OSError("intent projection temporarily unavailable")
-        return None
-
-    released: list[dict] = []
-    real_release = ci.release_claim
-
-    def release_claim(root, task_id, **kwargs):
-        released.append({"task_id": task_id, **kwargs})
-        return real_release(root, task_id, **kwargs)
-
-    monkeypatch.setattr(ci, "settle_intent", failed_settle)
-    monkeypatch.setattr(ci, "release_claim", release_claim)
-
-    qenv.q.PENDING[:] = [{"id": task_id, "chat_id": 1, "depth": 0, "admitted_dispatch": "none"}]
-    write_task_result(qenv.drive, task_id, "scheduled")
-    ci.request_cancel(qenv.drive, task_id, source="http_single", stop_action_id="press-1")
-
-    workers._drop_cancelled_pending()
-
-    assert released and released[0]["task_id"] == task_id
-    intent = ci.active_intent(qenv.drive, task_id)
-    assert intent is not None
-    assert intent["state"] == ci.INTENT_REQUESTED
-    assert "claim_owner" not in intent
-    assert intent["last_error"] == "pending-drop intent settlement failed"
-    [overlap] = presses
-    _assert_pending_release_press(qenv.drive, task_id, overlap, intent["last_error"])
-    retry = qenv.q.PENDING[0]["_terminalization_retry"]
-    assert retry["status"] == STATUS_CANCELLED
-    assert retry["trigger"] == "pending_cancel_event"
-    assert retry["reconcile_delegate_custody"] is False
-
-    # The durable result/event retry is independent of the re-opened intent;
-    # the watchdog can settle that intent on its next custody pass.
-    assert workers._retry_terminalization_pending() == ([task_id], [])
-    assert qenv.q.PENDING == []
-    assert emitted == [(task_id, STATUS_CANCELLED), (task_id, STATUS_CANCELLED)]
-    intent = ci.active_intent(qenv.drive, task_id)
-    assert intent is not None and intent["state"] == ci.INTENT_REQUESTED
-
-def test_drop_cancelled_pending_does_not_assume_settled_when_settle_helper_missing(
-    qenv, monkeypatch,
-):
-    """A missing settle helper must retain the active claim for a later retry."""
-    from supervisor import workers
-
-    task_id = "drop-missing-settle"
-    emitted: list[tuple[str, str]] = []
-    monkeypatch.setattr(workers, "PENDING", qenv.q.PENDING, raising=False)
-    monkeypatch.setattr(workers, "DRIVE_ROOT", qenv.drive, raising=False)
-    monkeypatch.setattr(
-        workers,
-        "_emit_task_done_terminal",
-        lambda _task, tid, status, **_kwargs: emitted.append((tid, status)) or True,
-    )
-    monkeypatch.setattr(qenv.q, "persist_queue_snapshot", lambda reason="": True)
-
-    qenv.q.PENDING[:] = [{"id": task_id, "chat_id": 1, "depth": 0, "admitted_dispatch": "none"}]
-    write_task_result(qenv.drive, task_id, "scheduled")
-    ci.request_cancel(qenv.drive, task_id, source="http_single", stop_action_id="press-1")
-
-    real_settle = ci.settle_intent
-    real_release = ci.release_claim
-    monkeypatch.setattr(ci, "settle_intent", None)
-    monkeypatch.setattr(ci, "release_claim", lambda *_args, **_kwargs: False)
-
-    workers._drop_cancelled_pending()
-
-    assert [row["id"] for row in qenv.q.PENDING] == [task_id]
-    retry = qenv.q.PENDING[0]["_terminalization_retry"]
-    assert retry["trigger"] == "pending_cancel_intent"
-    assert retry["event_published"] is True
-    intent = ci.active_intent(qenv.drive, task_id)
-    assert intent is not None and intent["state"] == ci.INTENT_CLAIMED
-    assert emitted == [(task_id, STATUS_CANCELLED)]
-
-    # Restore the real helpers: the retained claim and marker can now finish
-    # without emitting a second terminal event.
-    monkeypatch.setattr(ci, "settle_intent", real_settle)
-    monkeypatch.setattr(ci, "release_claim", real_release)
-    real_terminalize = workers._settle_terminalization_task
-    presses = []
-
-    def terminalize_after_second_press(*args, **kwargs):
-        presses.append(_repeat_pending_stop(qenv.drive, task_id))
-        return real_terminalize(*args, **kwargs)
-
-    monkeypatch.setattr(workers, "_settle_terminalization_task", terminalize_after_second_press)
-    assert workers._retry_terminalization_pending() == ([task_id], [])
-    assert qenv.q.PENDING == []
-    intent = ci.active_intent(qenv.drive, task_id)
-    assert intent is not None and intent["state"] == ci.INTENT_REQUESTED
-    assert emitted == [(task_id, STATUS_CANCELLED)]
-    [overlap] = presses
-    _assert_pending_release_press(qenv.drive, task_id, overlap, "terminalization retry completed")
-
-def test_drop_cancelled_pending_leaves_the_intent_open_when_the_write_fails(
-    qenv, monkeypatch,
-):
-    """A-F4: never publish a cancellation that is not on disk."""
-    from supervisor import workers
-
-    emitted: list = []
-    monkeypatch.setattr(workers, "_emit_task_done_terminal",
-                        lambda task, tid, status, **kw: emitted.append((tid, status)) or True)
-    monkeypatch.setattr(workers, "PENDING", qenv.q.PENDING, raising=False)
-    monkeypatch.setattr(workers, "DRIVE_ROOT", qenv.drive, raising=False)
-    monkeypatch.setattr(
-        "ouroboros.task_results.write_task_result",
-        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
-    )
-    qenv.q.PENDING[:] = [{"id": "drop-nowrite", "chat_id": 1, "admitted_dispatch": "none"}]
-    write_task_result(qenv.drive, "drop-nowrite", "scheduled")
-    ci.request_cancel(qenv.drive, "drop-nowrite")
-
-    workers._drop_cancelled_pending()
-
-    assert qenv.q.PENDING == [], "it must not be assigned to a worker"
-    assert emitted == [], "no task_done for a cancellation that never persisted"
-    assert ci.active_intent(qenv.drive, "drop-nowrite") is not None
-
 def test_steering_refusal_covers_the_legacy_latch_too(tmp_path, monkeypatch):
     """A-F19: a pre-migration wedged task must not accept new owner messages."""
     import supervisor.events as events_mod
@@ -751,15 +471,13 @@ def test_steering_refusal_covers_the_legacy_latch_too(tmp_path, monkeypatch):
     assert drain_owner_entries(tmp_path, "legacy-steer") == []
 
 
-def test_drop_cancelled_pending_yields_to_a_live_claim_owner(qenv, monkeypatch):
-    """AR2-2: the pre-assignment drop CLAIMS before it settles. A live custody's
-    claim wins — assignment retains the authoritative pending row and aborts,
-    then the claim owner captures/removes that same row."""
+def test_a_stop_in_progress_holds_only_its_own_row_and_a_failed_write_leaves_it_open(qenv, monkeypatch):
+    """A live custody's claim used to abort the whole assignment pass. And a cancellation that is not on disk is never
+    published: the row goes back to the queue, no candidate, and the Stop stays open for the watchdog."""
     from supervisor import workers
 
     emitted: list = []
-    monkeypatch.setattr(workers, "_emit_task_done_terminal",
-                        lambda task, tid, status, **kw: emitted.append((tid, status)) or True)
+    monkeypatch.setattr(qenv.q, "_emit_cancel_task_done", lambda _task, tid, **_kw: emitted.append(tid))
     monkeypatch.setattr(workers, "PENDING", qenv.q.PENDING, raising=False)
     monkeypatch.setattr(workers, "DRIVE_ROOT", qenv.drive, raising=False)
     qenv.q.PENDING[:] = [{"id": "drop-owned", "chat_id": 1, "admitted_dispatch": "none"}]
@@ -767,78 +485,21 @@ def test_drop_cancelled_pending_yields_to_a_live_claim_owner(qenv, monkeypatch):
     ci.request_cancel(qenv.drive, "drop-owned")
     ci.claim_intent(qenv.drive, "drop-owned", owner="cancel_task_custody")  # live owner
 
-    assert workers._drop_cancelled_pending() is False
-
-    assert [row["id"] for row in qenv.q.PENDING] == ["drop-owned"]
-    assert emitted == [], "the claim owner emits, not the drop"
-    assert load_task_result(qenv.drive, "drop-owned")["status"] == "scheduled"
-    intent = ci.active_intent(qenv.drive, "drop-owned")
-    assert intent["state"] == ci.INTENT_CLAIMED
-    assert intent["claim_owner"] == "cancel_task_custody"
-
+    assert workers._drop_cancelled_pending() is True and workers.STOP_OWED == {"drop-owned"}
+    assert ci.active_intent(qenv.drive, "drop-owned")["claim_owner"] == "cancel_task_custody"
     assert ci.release_claim(qenv.drive, "drop-owned", error="test owner resumes")
+
+    with monkeypatch.context() as disk:
+        disk.setattr("ouroboros.task_results.write_task_result",
+                     lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+        assert qenv.tl.cancel_task_custody("drop-owned") == qenv.tl.CANCEL_FAILED
+    assert [row["id"] for row in qenv.q.PENDING] == ["drop-owned"] and emitted == []
+    assert ci.active_intent(qenv.drive, "drop-owned")["state"] == ci.INTENT_REQUESTED
+    assert workers._drop_cancelled_pending() is True and workers.STOP_OWED == {"drop-owned"}
+
     assert qenv.tl.cancel_task_custody("drop-owned") == qenv.tl.CANCEL_CANCELLED
-    assert qenv.q.PENDING == []
+    assert qenv.q.PENDING == [] and emitted == ["drop-owned"]
 
-def test_drop_cancelled_pending_defers_when_intent_vanishes_before_settle(
-    qenv, monkeypatch,
-):
-    """A changed claim aborts the whole assignment pass, not just the drop."""
-    from supervisor import queue, state, workers
-
-    task_id = "drop-intent-race"
-    pending = [{"id": task_id, "type": "task", "chat_id": 1, "depth": 0, "admitted_dispatch": "none"}]
-    delivered: list[dict] = []
-    worker = affirm_ready(types.SimpleNamespace(
-        wid=1,
-        busy_task_id=None,
-        reaping=False,
-        in_q=types.SimpleNamespace(put=lambda task: delivered.append(dict(task))),
-    ))
-    monkeypatch.setattr(workers, "PENDING", pending, raising=False)
-    monkeypatch.setattr(workers, "RUNNING", {}, raising=False)
-    monkeypatch.setattr(workers, "WORKERS", {1: worker}, raising=False)
-    monkeypatch.setattr(workers, "DRIVE_ROOT", qenv.drive, raising=False)
-    monkeypatch.setattr(workers, "load_state", lambda: {})
-    monkeypatch.setattr(
-        state,
-        "budget_remaining",
-        lambda *_args, **_kwargs: pytest.fail(
-            "budget must not run after cancellation custody changes"
-        ),
-    )
-    snapshots: list[str] = []
-    monkeypatch.setattr(
-        queue,
-        "persist_queue_snapshot",
-        lambda reason="": snapshots.append(reason) or True,
-    )
-    queue.BUDGET_ROOT_FENCES.clear()
-    write_task_result(qenv.drive, task_id, "scheduled")
-    first = ci.request_cancel(qenv.drive, task_id, reason="old request")
-    real_settle = ci.settle_intent
-
-    def vanished_claim(root, tid, *, owner):
-        assert owner == "pending_drop"
-        real_settle(
-            root, tid, outcome="cancelled",
-            expected_generation=first["generation"], request_id=first["request_id"],
-        )
-        ci.request_cancel(root, tid, reason="new request", source="race")
-        return None
-
-    monkeypatch.setattr(ci, "claim_intent", vanished_claim)
-    workers.assign_tasks()
-
-    assert [row["id"] for row in pending] == [task_id]
-    assert delivered == []
-    assert worker.busy_task_id is None
-    assert load_task_result(qenv.drive, task_id)["status"] == "scheduled"
-    replacement = ci.active_intent(qenv.drive, task_id)
-    assert replacement is not None
-    assert replacement["state"] == ci.INTENT_REQUESTED
-    assert replacement["reason"] == "new request"
-    assert snapshots == ["cancellation_authority_indeterminate"]
 
 def test_snapshot_restore_consults_the_intent_projection_under_the_queue_lock(
     qenv, monkeypatch,
@@ -1367,7 +1028,7 @@ def test_watchdog_settles_never_started_cascade_only_after_owing_summary(qenv, m
     deliveries = []
     deliver = terminal_delivery.deliver_cascade_summary
 
-    def owe(root, tid, row, outcomes, *, intent, require_chatless_handoff=False):
+    def owe(root, tid, row, outcomes, *, intent, require_chatless_handoff=False, queued=False):
         assert ci.active_intent(root, tid, strict=True)["request_id"] == intent["request_id"]
         assert outcomes[tid] == qenv.q.CANCEL_NOT_FOUND
         deliveries.append(intent["request_id"])

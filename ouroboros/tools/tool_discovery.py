@@ -895,7 +895,7 @@ def get_tools() -> List[ToolEntry]:
                     "properties": {
                         "namespace": {
                             "type": "string",
-                            "description": "Optional namespace to list completely, e.g. builtin, mcp_<server> or an extension's skill name.",
+                            "description": "E.g. builtin, mcp_<server> or an extension's skill name.",
                         },
                     },
                     "required": [],
@@ -911,8 +911,8 @@ def get_tools() -> List[ToolEntry]:
                     'Inspect or load call schemas for named tools this task may already call; '
                     '"mcp_<server>" selects the whole server, a skill\'s name every tool of that skill. In text '
                     "tasks with call_tool, returns complete parameter schemas in text without changing the "
-                    "request's tools array (standing tools included). Reports policy-hidden and unknown names; "
-                    "grants no permission. In a live voice call the new schemas reach the voice session (an engine that "
+                    "request's tools array (standing tools included). Reports policy-hidden and unknown names. "
+                    "In a live voice call the new schemas reach the voice session (an engine that "
                     "cannot take them in place reconnects once)."
                 ),
                 "parameters": {
@@ -920,8 +920,7 @@ def get_tools() -> List[ToolEntry]:
                     "properties": {
                         "tools": {
                             "type": "string",
-                            "description": ("Comma-separated tool names, mcp_<server> for a whole server, "
-                                            "or a skill's name for all its tools"),
+                            "description": "Comma-separated names",
                         },
                         "schema_only": {"type": "boolean", "description": "Read one registry tool's parameter schema without loading it."},
                     },
@@ -936,8 +935,7 @@ def get_tools() -> List[ToolEntry]:
                 "name": "call_tool",
                 "description": (
                     "Call any tool of your catalog (built-in, skill or MCP) by its exact callable name without loading its "
-                    'schema; enable_tools("<name>") shows the parameters. The call runs as that tool\'s own: permissions, '
-                    "safety check, timeout and result."
+                    "schema. The call runs as that tool's own: permissions, safety check, timeout and result."
                 ),
                 "parameters": {
                     "type": "object",
