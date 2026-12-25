@@ -135,7 +135,7 @@ _START_TASK_DESCRIPTION = (
         "existing room keeps its own: switch_model(scope='room') changes it. From a Presence conversation or "
         'work acting for a place, name where each new work belongs with destination; without one nothing '
         'starts. Elsewhere omit it. Set context_requires_development=true only when the task itself needs '
-        'the whole development handbook in every mode, never for its subject; a route too small for it '
+        'the whole development handbook, about 120,000 tokens, in every mode, never for its subject; a route too small for it '
         'refuses the task. The start is saved and queued at once; a refusal comes back to you, so there is nothing to '
         'check or repeat.'
     )
@@ -485,8 +485,8 @@ def get_tools() -> List[ToolEntry]:
                         "topic": {"type": "string"}, "expected_revision": {"type": "string", "description": "From knowledge_read."}}},
                     "workspace_root": {"type": "string", "description": "Absolute ordinary folder or Git worktree root outside Ouroboros repo/data, validated at admission; Git operations need a worktree. Omit for the Project's working_dir or, in Main, Ouroboros's own repo.", "default": ""},
                     "workspace": {"type": "string", "description": "'none' or empty.", "default": ""},
-                    "context_requires_self_body_docs": {"type": "boolean", "description": "True for work on Ouroboros code, UI design, mockups, or host-styled widgets, including copies elsewhere or projects in another folder: this task gets the design bible of docs/DESIGN.md from any folder, in every mode while it fits. It preloads no manual: read the chapters the body map names for what you touch, or set context_requires_development.", "default": False},
-                    "context_requires_development": {"type": "boolean", "description": "true: all of docs/DEVELOPMENT.md in every mode; false: read on demand from the body map's addresses."},
+                    "context_requires_self_body_docs": {"type": "boolean", "description": "True for work on Ouroboros code, UI design, mockups, or host-styled widgets, including copies elsewhere or projects in another folder: this task gets the design bible of docs/DESIGN.md from any folder, in every mode while it fits. It preloads no manual: read the chapters the body map names for what you touch.", "default": False},
+                    "context_requires_development": {"type": "boolean", "description": "true: all of docs/DEVELOPMENT.md in every mode; false: read it from the body map's addresses."},
                     "review_answer": {"type": "boolean", "default": False, "description": "true when your human asks that this work's answer itself be checked: under task review Required the host reviews its whole final answer before delivery even when no file was made."},
                     "source": {"type": "string", "description": (
                         "Attach a folder or clone a Git URL under projects. A folder must be inside OUROBOROS_USER_FILES_ROOT if configured. "

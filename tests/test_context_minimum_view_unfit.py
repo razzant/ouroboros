@@ -431,8 +431,10 @@ def test_the_owners_line_is_one_template_per_form_and_only_its_numbers_vary():
     bound, book = row(260_000, 0, memory_measured=False), row(260_000, required_book_tokens=30_000)
     assert small["notice"]["template"] == large["notice"]["template"] and small["notice"]["values"] != large["notice"]["values"]
     assert "was estimated at {estimate}" in small["notice"]["template"] and "at least {need}" in bound["notice"]["template"]
-    assert "with the development handbook it requires" in book["notice"]["template"]
-    assert "was estimated at {estimate}" in book["notice"]["template"] and "need" not in book["notice"]["values"]
+    # A required handbook's line says what the book takes and calls its number the least, never enough (25.12.2026).
+    assert "handbook it requires (about {book} tokens), needs at least {need} tokens" in book["notice"]["template"]
+    assert book["notice"]["values"] == {"book": "30,000", "need": "324,576", "limit": "272,000"}
+    assert "can need more" in book["notice"]["details"] and "reads only the chapters it needs" in STEPS["required_book"]
     assert [said["notice"]["step"] for said in (small, bound, book)] == ["larger_window", "larger_window", "required_book"]
     for said in (small, large, bound, book):
         notice = said["notice"]
