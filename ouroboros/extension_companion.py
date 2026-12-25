@@ -83,7 +83,6 @@ class CompanionDescriptor:
 class CompanionRuntime:
     descriptor: CompanionDescriptor
     process: subprocess.Popen
-    started_at: float
     # Non-empty once a failed start, or a stop or refresh while it still runs, retires this exact runtime:
     # it is never restarted or replaced, and stays owned until its death is observed.
     retiring: str = ""
@@ -212,15 +211,16 @@ class CompanionSupervisor:
             return False
         if self.earlier is not None:  # its port is free again, whatever skill that helper served
             self.earlier.join()
-        try:
-            if descriptor.launch_scope is not None:
-                with descriptor.launch_scope() as env:
-                    return self._start(replace(descriptor, env=env), only_if)
-            return self._start(descriptor, only_if)
-        except CompanionRefused as refused:  # who holds a port is asked outside the lock: every other helper's too
-            [why] = refused.args
-            raise CompanionRefused(why if isinstance(why, str) else self._port_refusal(why)
-                                   or f"Port {why} was in use. Start this skill again.") from None
+        while True:  # again only once a port that refused it came free
+            try:
+                if descriptor.launch_scope is not None:
+                    with descriptor.launch_scope() as env:
+                        return self._start(replace(descriptor, env=env), only_if)
+                return self._start(descriptor, only_if)
+            except CompanionRefused as refused:  # who holds a port is asked outside the lock: every other helper's too
+                [why] = refused.args
+                if said := why if isinstance(why, str) else self._port_refusal(why):
+                    raise CompanionRefused(said) from None
 
     def _start(self, descriptor: CompanionDescriptor, only_if: Optional[Callable[[], bool]]) -> bool:
         key = self._key(descriptor.skill_name, descriptor.name)
@@ -256,7 +256,7 @@ class CompanionSupervisor:
             proc = contained_popen(subprocess.Popen, argv, kill_on_close=True, **merge_hidden_kwargs(popen_kwargs))
             # The existing runtime owner publishes the positive identity before
             # accounting, custody or snapshot writes can block this lock.
-            runtime = CompanionRuntime(replace(descriptor), proc, time.monotonic())  # its own copy names this start
+            runtime = CompanionRuntime(replace(descriptor), proc)  # its own copy names this start
             runtime.descriptor.started_utc = utc_now_iso()
             self._runtimes[key] = runtime
             if self._panic_requested:
@@ -297,11 +297,13 @@ class CompanionSupervisor:
         self._start_monitor(key, runtime)
         return True
 
-    def _port_refusal(self, port: int, *, died: bool = False) -> str:
-        """Why a companion cannot have ``port`` now, or "". Whoever holds it is named and never stopped: what this
-        installation could prove to be its own is gone by now (``_start``). ``died``: the companion that declared it is
-        gone, so whoever listens there is the likely cause; a Mac lets one start beside a listener on every address."""
-        error = _port_error(port)
+    def _port_refusal(self, port: int, *, died: bool = False, wait: float = 2.0) -> str:
+        """Why a companion cannot have ``port``, or "". Whoever holds it is named and never stopped: what this installation
+        proved its own has ended by now, and Windows frees its port a moment later (``wait``). ``died``: the companion that
+        declared it is gone: a listener there is the likely cause; a Mac lets one start beside one on every address."""
+        deadline = time.monotonic() + (0 if died else wait)
+        while (error := _port_error(port)) and time.monotonic() < deadline:
+            time.sleep(0.05)
         holders = port_listeners(port) if error or died else {}
         if not holders and (error is None or error.errno != errno.EADDRINUSE):
             return f"Port {port} can't be opened: {error.strerror or error}." if error else ""
@@ -854,8 +856,6 @@ class CompanionSupervisor:
             "ports": list(rt.descriptor.ports),
             # Non-empty: a retained failed start or unconfirmed stop, not a running companion.
             "retiring": rt.retiring,
-            "started_at_monotonic": rt.started_at,
-            "updated_at": utc_now_iso(),
         }
 
 
