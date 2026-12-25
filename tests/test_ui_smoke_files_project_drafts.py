@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import shutil
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse, urlsplit
@@ -42,6 +43,9 @@ def _capture(page, name):
         page.screenshot(path=str(destination / f"{name}.png"))
 
 
+ORIGINAL = "Original file contents\nSecond line\n"
+
+
 def _files_gateway(page, extra=()):
     page.on("pageerror", lambda error: print(f"Files browser error: {error}"))
     fixture = {
@@ -52,7 +56,7 @@ def _files_gateway(page, extra=()):
         "hold_operation": "", "pending_operations": [], "transfers": [], "list_paths": [], "upload_paths": [],
         "created": [],  # each upload's folder, name and text; a new file's Save is one
         "taken": set(),  # names an upload finds in its folder and is refused for
-        "content": {},  # a file's text as another client saved it meanwhile
+        "content": {},  # a file's text as it was saved last, by this page or by another client meanwhile
         "links": {},  # an entry that is a link, and the file it leads to: a read answers with that one
         "sizes": {},  # explicit byte counts for cases that exercise units
         "folders": {"docs": []},
@@ -92,7 +96,7 @@ def _files_gateway(page, extra=()):
                 return
             payload = {"path": path, "name": path, "size": fixture["sizes"].get(path, 31), "root_path": root,
                        "display_path": f"{root}/{path}", "is_text": True,
-                       "content": fixture["content"].get(path, "Original file contents\nSecond line\n")}
+                       "content": fixture["content"].get(path, ORIGINAL)}
             if path in {"picture.png", "paper.pdf", "archive.bin"}:
                 payload.update(is_text=False, content="")
             if path == "picture.png":
@@ -107,12 +111,17 @@ def _files_gateway(page, extra=()):
                 route.fulfill(json=payload)
         elif url.path.endswith("/write"):
             payload = route.request.post_data_json
+            stands = fixture["content"].get(payload["path"], ORIGINAL)
+            if payload.pop("expected", stands) != stands != payload["content"]:
+                route.fulfill(status=409, json={"error": "File was changed", "code": "file_changed", "name": payload["path"]})
+                return
             fixture["writes"].append(payload)
             if fixture["hold_write"]:
                 fixture["pending"].append(route)
             elif fixture["write_error"]:
                 route.fulfill(status=400, json={"error": fixture["write_error"]})
             else:
+                fixture["content"][payload["path"]] = payload["content"]
                 route.fulfill(json={"path": payload["path"], "name": payload["path"].split("/")[-1],
                                     "display_path": f'{root}/{payload["path"]}', "size": len(payload["content"])})
         elif url.path.endswith("/mkdir"):
@@ -319,12 +328,14 @@ def test_an_edit_saves_every_byte_it_did_not_touch(direct_server_with_data, engi
             page.keyboard.type("3")
             page.keyboard.press("Enter")
             # The cell with its own breaks deleted and brought back by the field's own undo, while the other edits stand.
-            whole = editor.input_value()
-            editor.evaluate("el => el.setSelectionRange(el.value.indexOf('two'), el.value.indexOf('lines') + 5)")
-            page.keyboard.press("Delete")
-            assert "two" not in editor.input_value()
-            editor.evaluate("() => document.execCommand('undo')")
-            expect(editor).to_have_value(whole)
+            # Playwright's WebKit on a Mac takes back everything typed as one step, over a bare field too: not tried there.
+            if (engine, sys.platform) != ("webkit", "darwin"):
+                whole = editor.input_value()
+                editor.evaluate("el => el.setSelectionRange(el.value.indexOf('two'), el.value.indexOf('lines') + 5)")
+                page.keyboard.press("Delete")
+                assert "two" not in editor.input_value()
+                editor.evaluate("() => document.execCommand('undo')")
+                expect(editor).to_have_value(whole)
             save.click()
             expect(page.locator("#files-preview-status")).to_have_text("Saved.")
             assert [(write["path"], write["content"]) for write in fixture["writes"]] == [
@@ -402,6 +413,7 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
                 window.pywebview = {api: {download_file_to_downloads: async (...args) => {
                     window.downloadCalls.push(args); return {ok:true, path:'/Downloads/sample.txt'};
                 }}};
+                document.querySelector('.files-editor').dispatchEvent(new Event('input'));  // the page looks at its shell again
             }""")
             page.locator("#files-download").click()
             expect(page.locator("#files-preview-status")).to_contain_text("saved to /Downloads/sample.txt")
@@ -472,6 +484,7 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             editor.fill("Newer text typed while saving")
             assert len(fixture["pending"]) == 1
             assert fixture["created"][-1] == {"path": ".", "name": "notes.txt", "content": text}
+            fixture["content"]["notes.txt"] = "New file draft"
             fixture["pending"].pop().fulfill(json={"path": "notes.txt", "name": "notes.txt", "size": 14})
             expect(page.locator("#files-preview-status")).to_contain_text("Newer edits are still unsaved")
             _same_draft(page, "Newer text typed while saving")
@@ -587,16 +600,19 @@ def test_files_late_mutations_keep_newer_work(direct_server_with_data, engine): 
                     page.locator("#files-preview-content").evaluate("el => {window.pendingPreview = el.firstChild;}")
                     expected_path = page.locator("#files-preview-path").inner_text()
                     list_count = len(fixture["list_paths"])
+                    fixture["folders"]["came meanwhile"] = []
                     pending, data = fixture["pending_operations"].pop()
                     pending.fulfill(json=data)
                     expected_status = {"upload": "Upload complete", "transfer": "Copied", "delete": "File deleted"}[operation]
                     expect(page.locator("#files-preview-status")).to_contain_text(expected_status)
+                    # The folder on screen learns what was done, and what was opened there stays; another folder is left alone.
+                    expect(page.locator(".files-entry").filter(has_text="came meanwhile")).to_have_count(0 if newer == "directory" else 1)
                     assert page.locator("#files-preview-path").inner_text() == expected_path
                     assert page.evaluate("window.pendingPreview === document.querySelector('#files-preview-content').firstChild")
                     if newer == "typing":
                         _same_draft(page, "Newer input while action is pending", [4, 9])
                         expect(page.locator("#files-save")).to_be_enabled()
-                    else:
+                    elif newer == "directory":
                         assert len(fixture["list_paths"]) == list_count, "Completion must not cancel/navigate the newer view"
                     if operation == "transfer":
                         assert fixture["transfers"] == [{"source_path": "other.txt", "destination_dir": ".", "mode": "copy"}]
@@ -630,7 +646,7 @@ def test_files_preview_modes_keep_write_capability_honest(direct_server_with_dat
                 expect(page.locator(selector)).to_be_visible()
                 expect(page.locator("#files-save")).to_be_hidden()
                 expect(page.locator("#files-download")).to_be_visible()
-                expect(page.locator("#files-open-external")).to_be_visible()
+                expect(page.locator("#files-open-external")).to_be_hidden()  # a browser has no program to open it in
                 assert page.locator(".files-editor").count() == 0
             assert fixture["writes"] == []
             assert "truncated" in page.locator("#files-preview-meta").inner_text()
@@ -811,12 +827,12 @@ def test_files_results_and_native_downloads_are_said_again_from_the_facts_they_h
 
     # The desktop shell's download bridge (a stub) answers the real handler: the file's name and the host's path are
     # two values, so a swapped or unfilled one cannot pass; a bridge that names no path says the fixed fallback.
-    rows.filter(has_text="sample.txt").click()
-    expect(page.locator("#files-download")).to_be_visible()
     page.evaluate("""(path) => {
         window.hostReply = {ok: true, path};
         window.pywebview = {api: {download_file_to_downloads: async () => window.hostReply}};
     }""", where)
+    rows.filter(has_text="sample.txt").click()
+    expect(page.locator("#files-download")).to_be_visible()
     _say_in(page, interface, "ru", finals)
     page.locator("#files-download").click()
     expect(status).to_have_text(saved)
@@ -828,6 +844,10 @@ def test_files_results_and_native_downloads_are_said_again_from_the_facts_they_h
     expect(status).to_have_text("sample.txt сохранён в Загрузки.")
     page.locator("#files-open-external").click()
     expect(status).to_have_text(COPY_OPENED.format(name="sample.txt", path="Загрузки"))
+    # An app that can opens the file itself, and saves no copy.
+    page.evaluate("() => { window.pywebview.api = {open_listed_file: async (path) => ({ok: path === 'sample.txt'})}; }")
+    page.locator("#files-open-external").click()
+    expect(status).to_have_text("Opened sample.txt externally.")
     asked = _asked_for(_reported(page, posted), leaks=LEAKS + ("Мои файлы", "sample copy"))
     assert asked[COPY_OPENED] == {"source": COPY_OPENED, "params": ["name", "path"]}
 
@@ -871,7 +891,8 @@ def test_files_refresh_says_the_mounted_note_and_mobile_back_preserves_the_folde
 def test_files_put_away_keeps_its_words_and_says_them_once_on_return_in_the_language_then_in_force(files_ui):
     """The status line, the preview's meta line and each row's size are said from facts the page holds. A pin the memory
     scopes to the status line answers at a real save and at a language change; with Files put away a language change
-    writes none of its words, and Files shown again says them once, as they stand now, asking the Files API for nothing."""
+    writes none of its words, and Files shown again says them once, as they stand now, asking the Files API only for the
+    open file, which another program may have saved meanwhile."""
     from playwright.sync_api import expect
 
     page = files_ui["new_page"](viewport={"width": 1280, "height": 800})
@@ -936,7 +957,7 @@ def test_files_put_away_keeps_its_words_and_says_them_once_on_return_in_the_lang
         assert page.evaluate(FILES_WORDS) == in_russian, f"put away, after the change to {tag}"
     assert files_asked == away
 
-    # Shown again, it says them once, in the language now in force, from what it holds: the draft was saved, so nothing is read.
+    # Shown again, it says them once, in the language now in force, from what it holds; the open file read again is the same.
     go("files")
     expect(status).to_have_text("Saved.")
     expect(meta).to_have_text(f"{len(second)} bytes · editable")
@@ -944,7 +965,7 @@ def test_files_put_away_keeps_its_words_and_says_them_once_on_return_in_the_lang
     page.evaluate(FRAMES)
     assert page.evaluate(SAMPLE_ROW_KEPT), "the row is the one drawn before: nothing was drawn again"
     _same_draft(page, second)
-    assert files_asked == away, "shown again, Files asked its API for nothing"
+    assert files_asked == [*away, "GET /api/files/read"], "shown again, Files looked at the open file and at nothing else"
     assert (len(fixture["list_paths"]), len(fixture["writes"])) == held
     # The old memory's number-aware fallback and the row's more specific exact pin both still answer.
     other = page.locator('.files-entry[data-path="other.txt"]')
@@ -1104,7 +1125,7 @@ def test_a_read_only_files_preview_is_a_keyboard_region_while_it_overflows_and_n
     # 1. The overflowing read-only text: Tab from the header's last action enters it, a key scrolls it, and it is named.
     choose("large.txt", "document.querySelector('#files-preview-content').textContent.startsWith('line 001')")
     assert facts("read-only")["overflows"], "the window is too short for the text"
-    page.locator("#files-open-external").focus()
+    page.locator("#files-download").focus()
     page.keyboard.press(tab)
     entered = facts("entered")
     assert entered["active"] == "preview", ("the keyboard enters the overflowing read-only text", entered)
@@ -1134,7 +1155,7 @@ def test_a_read_only_files_preview_is_a_keyboard_region_while_it_overflows_and_n
     page.locator(".files-editor").focus()
     page.keyboard.press("Alt+Shift+Tab" if engine == "webkit" else "Shift+Tab")
     assert facts("before-editor")["active"] != "preview", "the textarea's stop is not preceded by a second one"
-    page.locator("#files-open-external").focus()
+    page.locator("#files-download").focus()
     page.keyboard.press(tab)
     assert facts("into-editor")["active"] == "editor", "one Tab from the last header action reaches the textarea"
 
@@ -2747,6 +2768,7 @@ def test_files_project_actions_fit_available_viewport(direct_server_with_data, e
         browser = _browser(pw, engine)
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.add_init_script("window.pywebview = {api: {}}")  # the desktop app's window has the third button
             _files_gateway(page)
             page.goto(direct_server_with_data["url"] + "/#files", wait_until="domcontentloaded")
             page.locator(".files-entry").filter(has_text="sample.txt").click()
@@ -3166,7 +3188,7 @@ def test_a_narrow_files_page_shows_the_list_first_and_back_keeps_the_draft(direc
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_a_files_draft_kept_across_pages_says_when_its_file_changed_meanwhile(direct_server_with_data, engine):  # noqa: F811
     """Another page keeps the unsaved draft (owner 2026-11-03); its return reads the file again and says when it changed
-    meanwhile, before a Save would replace that change (Opus review, 6 Nov). Unchanged, the return says nothing."""
+    meanwhile. Unchanged, the return says nothing. Save looks at the file itself, and replaces that change only when told."""
     pytest.importorskip("playwright.sync_api")
     from playwright.sync_api import expect, sync_playwright
 
@@ -3179,6 +3201,10 @@ def test_a_files_draft_kept_across_pages_says_when_its_file_changed_meanwhile(di
             page.locator(".files-entry").filter(has_text="sample.txt").click()
             editor = page.get_by_role("textbox", name="File contents", exact=True)
             expect(editor).to_have_value("Original file contents\nSecond line\n")
+            # Nothing typed yet: back from another program that saved the file, the page shows what stands in it now.
+            fixture["content"]["sample.txt"] = "Corrected in another program\n"
+            page.evaluate("window.dispatchEvent(new Event('focus'))")
+            expect(editor).to_have_value("Corrected in another program\n")
             editor.fill("Draft kept across pages")
             status = page.locator("#files-preview-status")
 
@@ -3190,14 +3216,26 @@ def test_a_files_draft_kept_across_pages_says_when_its_file_changed_meanwhile(di
 
             away_and_back()
             page.wait_for_timeout(500)  # the return's read of the file has answered
-            expect(status).not_to_contain_text("changed after this draft began")
+            expect(status).not_to_contain_text("changed elsewhere")
             expect(editor).to_have_value("Draft kept across pages")
             fixture["content"]["sample.txt"] = "Saved meanwhile by another client\n"
             away_and_back()
-            expect(status).to_have_text("This file changed after this draft began; Save replaces those changes.")
+            expect(status).to_have_text("sample.txt was changed elsewhere; your draft does not have those changes.")
             expect(editor).to_have_value("Draft kept across pages")
-            assert fixture["writes"] == [], "said, nothing written"
             _capture(page, f"files-{engine}-changed-elsewhere")
+            save = page.locator("#files-save")
+            save.click()
+            expect(page.locator(".confirm-dialog")).to_contain_text(
+                "sample.txt was changed after it was read here. Your text will take the place of those changes.")
+            _capture(page, f"files-{engine}-replace-question")
+            page.keyboard.press("Space")  # whoever types on after Cmd+S presses Cancel, never Replace
+            expect(status).to_have_text("Not saved: sample.txt was changed elsewhere.")
+            expect(editor).to_have_value("Draft kept across pages")
+            assert fixture["writes"] == [], "asked, nothing written"
+            save.click()
+            page.get_by_role("button", name="Replace", exact=True).click()
+            expect(status).to_have_text("Saved.")
+            assert fixture["writes"] == [{"path": "sample.txt", "content": "Draft kept across pages"}]
         finally:
             browser.close()
 

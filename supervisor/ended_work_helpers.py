@@ -469,7 +469,7 @@ def _capture_workspace(q: Any, task: Dict[str, Any], task_id: str, *, running: b
     """The workspace patch of a task that ran, before its cancelled write; raises when the capture is unresolved.
 
     Where the end of a session in the task's own copy is not observed nothing is captured (``session_at_work``): the
-    capture would only record a debt, no cancelled task ever pays it, and it would hold that copy on disk for good. The
+    capture would only fail and record a debt, which no cancelled task ever pays (``_cancel_result_fields`` drops it). The
     copy's own pass saves its work and frees it. A body stopped at work (``running``) keeps its failed capture (A4)."""
     from ouroboros.delegate_directory import in_place_writers
     from ouroboros.headless import (
@@ -498,8 +498,9 @@ def save_before_stop(q: Any, task: Dict[str, Any], task_id: str, *, running: boo
     """What a stopped task left, saved before its cancelled write wherever the Stop finds it: ``(note, text, path,
     captured)``. Its last text (a helper's parent reads it only on that row), then its folder's changes
     (``_capture_workspace``). The Stop lands whatever the look came to: a failed one leaves the capture's own recorded
-    error, or ``attempted`` (files ``failed``, never ``missing``) without one. A row whose capture is ready ran nothing
-    since (``headless.reopen_capture_at_entry``) and owes no second look; a body stopped at work always does (``running``).
+    error, or ``attempted`` (files ``failed``, never ``missing``) without one. The body of a row whose capture is ready ran
+    nothing since (``headless.reopen_capture_at_entry``), so no second look is taken; a body stopped at work always owes
+    one (``running``).
     A Stop has told the task's own sessions to end first (``told``: one is ending); no folder is read while one of them
     still writes there."""
     from ouroboros.task_results import load_task_result
@@ -563,7 +564,8 @@ def _ended_by_itself(q: Any, root: pathlib.Path, task: Dict[str, Any], task_id: 
 
 
 def prepare_stop(q: Any, task_id: str, task: Dict[str, Any], intent: Optional[Dict[str, Any]],
-                 cost_fields: Dict[str, Any], *, settles: bool = True) -> Union[str, Dict[str, Any]]:
+                 cost_fields: Dict[str, Any], *, settles: bool = True,
+                 told: Optional[List[Dict[str, Any]]] = None) -> Union[str, Dict[str, Any]]:
     """What an ordinary Stop of a queued row owes before its one cancelled write, as a closure of the row does: its own
     ending stands (the verdict), else its saved text and its folder's changes are kept (``note``, ``captured``). A row
     that never ran (``ran``) owes nothing. ``settles`` False: a covering cascade settles its own claim."""
@@ -574,7 +576,7 @@ def prepare_stop(q: Any, task_id: str, task: Dict[str, Any], intent: Optional[Di
     from supervisor.task_lifecycle import SETTLED_ALREADY, _release_intent_claim, _restore_custody, _settle_intent
 
     if not _may_have_run(task):
-        return {"note": "", "captured": "never_started", "ran": False}
+        return {"note": " It had not started.", "captured": "never_started", "ran": False}
 
     def settle(status: str) -> bool:
         if settles:
@@ -585,9 +587,11 @@ def prepare_stop(q: Any, task_id: str, task: Dict[str, Any], intent: Optional[Di
     try:
         if verdict := _ended_by_itself(q, pathlib.Path(q.DRIVE_ROOT), task, task_id, cost_fields, settle):
             return verdict
-        # Its sessions end first, as a running task's do: one may be writing in this very folder.
-        answer = terminal_reconcile_task(pathlib.Path(q.DRIVE_ROOT), task_id, trigger="cancel_publication",
-                                         deliberate_terminal=STATUS_CANCELLED, audit=False)
+        # Its sessions end first, as a running task's do: one may be writing in this very folder. A Stop of the whole work
+        # has told them already (``told``, the engine's answer for the tree).
+        answer = {"outcomes": [row for row in told if row.get("task_id") == task_id]} if told is not None else (
+            terminal_reconcile_task(pathlib.Path(q.DRIVE_ROOT), task_id, trigger="cancel_publication",
+                                    deliberate_terminal=STATUS_CANCELLED, audit=False))
         note, _text, _path, captured = save_before_stop(q, task, task_id, told=sessions_ending(answer))
         error = "claim lost before terminal write"  # that look takes time
         if not (intent or {}).get("request_id") or claim_still_owned(pathlib.Path(q.DRIVE_ROOT), task_id, intent):
@@ -697,7 +701,8 @@ def prepare_closure(q: Any, task_id: str, task: Dict[str, Any], intent: Optional
 def stop_closed_runs(q: Any, task_id: str) -> None:
     """The closure's cancelled write committed: only now, behind that durable verdict, are the helper's delegated runs
     stopped (irreversible), and what stayed open is disclosed on the closed result. Neither step raises; the intent is
-    settled after this, so a restart before it replays through the settled lane, which reconciles again."""
+    settled after this, so a restart before it replays through the settled lane, which reconciles again. A Stop gave
+    this order before its look too: by now the engine has had time to end those runs, or to come back."""
     from ouroboros.delegate_terminal import record_terminal_reconciliation
     from ouroboros.task_results import STATUS_CANCELLED
     from supervisor.cancel_publication import _audit_delegated_runs_on_kill

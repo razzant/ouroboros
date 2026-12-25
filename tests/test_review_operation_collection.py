@@ -117,7 +117,7 @@ class ObservingGateway:
         pytest.fail(f"pure collection called gateway.{name}")
 
 
-def _started(root, *, operation_id="op-session", slot_id="s", run_id="", wire_schema=None, requested_access="", source=""):
+def _started(root, *, operation_id="op-session", slot_id="s", run_id="", wire_schema=None, requested_access="", source="", **facts):
     accounting = {"source": source, "route": "codex"} if source else {}
     custody.emit(root, custody.START_REQUESTED, {
         "invocation_id": f"inv-{operation_id}", "task_id": TASK, "operation_id": operation_id, "slot_id": slot_id,
@@ -126,7 +126,7 @@ def _started(root, *, operation_id="op-session", slot_id="s", run_id="", wire_sc
             **({"outputSchema": wire_schema} if wire_schema is not None else {})}})
     if run_id:
         custody.emit(root, custody.STARTED, {"run_id": run_id, "invocation_id": f"inv-{operation_id}",
-                                             "task_id": TASK, "surface": SURFACE, **accounting})
+                                             "task_id": TASK, "surface": SURFACE, **accounting, **facts})
 
 
 def _observe(monkeypatch, detail, bounds=None):
@@ -203,6 +203,31 @@ def test_proven_existing_run_is_read_attach_only_and_parsed_locally(tmp_path, fo
     else:
         assert actor["parse_status"] == "malformed" and not actor.get("semantic_verdict")
     assert actor["operation_state"] not in {"pending_dispatch", "in_flight"}
+
+
+@pytest.mark.parametrize("heard,said", [
+    ("run", ("author_wrote_to_it", 1)), ("stopped run", ("author_wrote_to_it", 1)), ("human", None), ("unreadable", ("messages_unread", None))])
+def test_the_pass_that_collects_a_run_says_its_author_wrote_to_the_reviewer(tmp_path, forbid_effects, monkeypatch, heard, said):
+    """An answer read after its author's process died still names the words sent into the run (here prepared, so they may
+    have landed) or into the stopped run it continues. My human's own words, which the host carries into a /review, are
+    not the author's; a journal that cannot be read is said to be unknown and costs the answer nothing."""
+    from ouroboros import delegate_message_store as frames
+    from ouroboros.store import StoreBusy
+
+    _observe(monkeypatch, {"summary": {"state": "succeeded"}, "primaryOutput": {"text": PASS, "truncated": False}})
+    _started(tmp_path, operation_id="op-stopped", run_id="run-stopped")
+    _started(tmp_path, run_id="run-live", continuation_of="run-stopped")
+    hears = custody.lookup(tmp_path, TASK, "run-stopped" if heard == "stopped run" else "run-live")[1]
+    frames.prepare(_ctx(tmp_path), hears, "starter", "Start with the lock.", "", None,
+                   {"address": "row:1@now"} if heard == "human" else None)
+    if heard == "unreadable":
+        def unreadable(*_args, **_kwargs):
+            raise StoreBusy("held", reason="contention")
+        monkeypatch.setattr(frames, "store", SimpleNamespace(open_store=unreadable))
+    actor, fact = _collect(_session_run(), tmp_path, _ctx(tmp_path))
+    assert _verdict(actor) == "PASS" and fact == "collected"
+    rows = [(row["reason"], row["author_wrote_to_it"]) for row in actor["usage"]["capability_delta"] if "author_wrote_to_it" in row]
+    assert rows == ([said] if said else [])
 
 
 def test_a_stopped_run_with_unreadable_output_keeps_that_named_gap_through_its_cold_receipt_and_recollection(

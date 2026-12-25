@@ -13,6 +13,7 @@ from ouroboros import dialogue_retry as retry, dialogue_store as ds, store, task
 from ouroboros.chat_references import projection_fields
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import message_bus as bus
+from supervisor.message_ingress import NotAccepted
 from tests._dialogue import chat_rows, progress_rows
 from tests._dialogue import isolated_retry as isolated_retry
 from tests._dialogue import pin_retry_store as pinned, retry_bridge as bridge, seed_retry_store as seed
@@ -125,7 +126,7 @@ def test_ordinary_outbound_retries_but_required_and_inbound_fail_loudly(tmp_path
             bus.send_with_budget(1, "required", ts="required", require_write=True)
         assert .2 <= time.monotonic() - started < 2.0  # the producer's short wait, not the store's own (CI runners are slow)
         assert len(frames) == 1 and retry.snapshot()["rows"] == 1
-        with store.acquisition_budget(0), pytest.raises(RuntimeError, match="could not be persisted"):
+        with store.acquisition_budget(0), pytest.raises(NotAccepted):  # proven unwritten: its sender may send it again
             bus.accept_chat(1, 1, "inbound", client_message_id="inbound")
     assert retry.drain() == 1
     assert len(chat_rows(tmp_path)) == 2

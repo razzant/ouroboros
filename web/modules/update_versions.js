@@ -4,6 +4,7 @@
 // latest few stay in view and "Show all (N)" opens the rest in place. What a Restore press does, its confirmation
 // included, is the caller's (updates.js rollback).
 import { apiFetch } from './api_client.js';
+import { fmt } from './i18n.js';
 import { attemptTime, failureWords } from './update_status.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
@@ -20,9 +21,9 @@ export function mountVersionList({ commits, more, releases, branch, onRestore,
         node.className = 'updates-restore-row';
         const when = attemptTime(isoDate(date));
         node.innerHTML = `
-            <span class="updates-restore-label">${escapeHtml(label)}</span>
+            <span class="updates-restore-label" data-i18n-authored>${escapeHtml(label)}</span>
             <span class="updates-restore-date">${escapeHtml(when)}</span>
-            <span class="updates-restore-msg" title="${escapeHtml(message || '')}">${escapeHtml(message || '')}</span>
+            <span class="updates-restore-msg" data-i18n-authored title="${escapeHtml(message || '')}">${escapeHtml(message || '')}</span>
             ${restorable ? `<button type="button" class="btn btn-ghost btn-sm" data-target="${escapeHtml(target)}">Restore</button>` : ''}`;
         if (restorable) node.querySelector('button').addEventListener('click', () => onRestore({ target, label, when }));
         return node;
@@ -49,7 +50,7 @@ export function mountVersionList({ commits, more, releases, branch, onRestore,
             const resp = await read();
             if (!resp.ok) throw Object.assign(new Error(`Git log API error ${resp.status}`), { status: resp.status });
             const data = await resp.json();
-            branch.textContent = `Branch: ${data.branch || '?'} @ ${data.sha || '?'}`;
+            branch.textContent = fmt('Branch: {branch} @ {commit}', { branch: data.branch || '?', commit: data.sha || '?' });
             // One restore list (owner decision 2026-08-31): tags that point at a listed commit become labels on that
             // commit's row; tags whose target is older than the listed window keep their own row.
             const tagsBySha = new Map();
@@ -72,7 +73,7 @@ export function mountVersionList({ commits, more, releases, branch, onRestore,
             });
             if (!commits.children.length) commits.innerHTML = '<div class="updates-empty">No earlier version found.</div>';
         } catch (err) {
-            commits.innerHTML = `<div class="updates-empty updates-empty-error">The earlier versions could not be read. ${escapeHtml(failureWords(err))}</div>`;
+            commits.innerHTML = `<div class="updates-empty updates-empty-error">${escapeHtml(fmt('The earlier versions could not be read. {reason}', { reason: failureWords(err) }))}</div>`;
             branch.textContent = 'Branch: unknown';
         }
         showLatest();

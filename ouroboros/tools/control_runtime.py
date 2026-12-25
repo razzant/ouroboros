@@ -353,7 +353,7 @@ def _request_deep_self_review(ctx: ToolContext, reason: str, reviewer: str = "")
     else:
         unavailable, identity = deep_review_route()
     if unavailable:
-        return deep_review_unavailable_text(unavailable)
+        return publish_no_effect(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=deep_review_unavailable_text(unavailable)))
     # A consciousness turn names itself: the review root then goes through the ONE
     # admission door and its spend stays inside the consciousness allowance.
     ctx.pending_events.append({"type": "deep_self_review_request", "reason": reason, "reviewer": reviewer,
@@ -366,11 +366,11 @@ def _request_deep_self_review(ctx: ToolContext, reason: str, reviewer: str = "")
 # The schema beside its handler: _chat_history reads exactly these argument names, so one place owns them.
 CHAT_HISTORY_SCHEMA = {
     "name": "chat_history",
-    "description": "Retrieve live and archived chat messages. Supports exact provenance/date filters, substring search or words, and pagination.",
+    "description": "Live and archived chat messages: exact provenance/date filters, substring search or words, pagination.",
     "parameters": {"type": "object", "properties": {
         "count": {"type": "integer", "default": 100, "description": "How many rows to return. With words, the first of the requested order; otherwise the latest."},
         "offset": {"type": "integer", "default": 0, "description": "How many rows to skip in that order. Without words, skip that many from the latest."},
-        "search": {"type": "string", "default": "", "description": "Ignores case; not with words, room_id, voice or order. Without dates it reads every row."},
+        "search": {"type": "string", "default": "", "description": "Ignores case; not with words, room_id, voice or order. Reads every row unless dated, or conversation_id is sparse and indexed."},
         "provider": {"type": "string", "default": "", "description": "Transport provider"},
         "account_id": {"type": "string", "default": "", "description": "Transport account ID"},
         "conversation_id": {"type": "string", "default": "", "description": "Transport conversation ID"},
@@ -378,10 +378,10 @@ CHAT_HISTORY_SCHEMA = {
         "actor_id": {"type": "string", "default": "", "description": "Platform actor ID"},
         "date_from": {"type": "string", "default": "", "description": "Inclusive ISO-8601 start"},
         "date_to": {"type": "string", "default": "", "description": "Inclusive ISO-8601 end"},
-        "snapshot": {"type": "string", "default": "", "description": "Opaque token of the first page; reuse with offset to refuse shifted/mixed pages"},
+        "snapshot": {"type": "string", "default": "", "description": "Opaque first-page token; reuse with offset to refuse shifted/mixed pages"},
         "words": {"type": "array", "items": {"type": "string"}, "description": WORDS_DESCRIPTION},
         "room_id": {"type": "string", "description": "With words: one room's chat id (1 is Main)."},
-        "voice": {"type": "string", "enum": ["owner"], "description": "With words: only rows of my human's own words, a card they answered included."},
+        "voice": {"type": "string", "enum": ["owner"], "description": "With words: only my human's rows, an answered card's question too."},
         "order": {"type": "string", "enum": ["newest", "oldest"], "description": "With words: newest (default) or oldest first by recorded time; oldest puts an original before its later restatements."},
     }, "required": [], "additionalProperties": False},
 }
@@ -1037,7 +1037,7 @@ def _toggle_evolution(ctx: ToolContext, enabled: bool, objective: str = "") -> s
         except Exception:
             block = ""
         if block:
-            return block
+            return publish_no_effect(ctx, ToolResult(status="blocked", code="LIGHT_MODE_BLOCKED", text=block))
     from ouroboros.consciousness_authority import consciousness_origin_metadata
 
     ctx.pending_events.append({
@@ -1312,9 +1312,9 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         ctx.route_choice = route_choice.explicit("switch_model")  # the mind's own route: Settings no longer move it
         # On a server engine its sends carry the role this switch was judged in (``tactical_switch_refusal``: the
         # primary's), never a held fallback's: the next rebind takes it (``loop_routes``); no return is requested.
-        from ouroboros.provider_models import claudexor_engine
+        from ouroboros.provider_models import provider_for_model
         judged = str(route_rec.get("role") or "") if isinstance(route_rec, dict) else ""
-        ctx._switch_role = judged if judged and claudexor_engine(model, use_local=use_local) else None
+        ctx._switch_role = judged if judged and provider_for_model(model, use_local=use_local) == "claudexor" else None
         changes.append(f"model={local_lane_label(model, use_local)}")
     elif route_options is not None:
         ro_note, ro_err = commit_route_options(ctx, **ro_kw)

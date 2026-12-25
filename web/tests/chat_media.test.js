@@ -5,6 +5,7 @@ import test from 'node:test';
 import { documentMessageKey } from '../modules/chat_activity.js';
 import { bindComposerFileTargets, decorateContactSource, fileNames, linksMessageHtml, safeHttpUrl, signInPlace } from '../modules/chat_media.js';
 import { createComposerAttachments } from '../modules/chat_attachments.js';
+import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { SHELL_ICONS, fluentIcon } from '../modules/page_icons.js';
 import { uploadView } from './helpers/attachment_views.js';
 import { NodeStub, fixture } from './helpers/media_dom.js';
@@ -737,14 +738,22 @@ test('live gallery items adopt separate history identities and older photos do n
     }
 });
 
-test('media host-bridge calls prefer the compat URL while the browser keeps the canonical one', async () => {
+// The page's notices of one media fixture: a stack its document finds.
+function noticesOf(fx) {
+    const stack = new NodeStub('div', fx.tracker);
+    globalThis.document.getElementById = (id) => (id === 'toast-stack' ? stack : null);
+    return () => stack.children.map((toast) => toast.querySelector('.toast-words').textContent);
+}
+
+test('media host-bridge calls prefer the compat URL while the browser keeps the canonical one; the app says what it saved', async () => {
     const fx = fixture();
+    const notices = noticesOf(fx);
     const bridged = [];
     globalThis.window.pywebview = {
         api: {
             download_file_to_downloads: async (url, name, external) => {
                 bridged.push([url, name, external]);
-                return { ok: true };
+                return { ok: true, path: '/home/o/Downloads/image-1.png' };
             },
         },
     };
@@ -763,6 +772,24 @@ test('media host-bridge calls prefer the compat URL while the browser keeps the 
         assert.ok(photo.innerHTML.includes(`src="${canonical}"`), photo.innerHTML);
         await photo.querySelector('[data-photo-action="download"]').click();
         assert.deepEqual(bridged, [[compat, 'image.png', false]]);
+        assert.deepEqual(notices(), ['Saved to Downloads: image-1.png'], 'by the name the file took');
+    } finally {
+        fx.controller.destroy();
+        fx.restore();
+    }
+});
+
+test('the file dialog hands over the notice of earlier changes whole, with the way to the copy', async () => {
+    const fx = fixture();
+    const stack = new NodeStub('div', fx.tracker);
+    globalThis.document.getElementById = (id) => (id === 'toast-stack' ? stack : null);
+    globalThis.window.pywebview = { api: { show_file() {}, open_file_with_default_app: async () => ({ ok: true, edited: true, path: '/data/r/r.pdf' }) } };
+    try {
+        const card = fx.controller.buildDocumentBubble({ type: 'document', role: 'assistant', task_id: 't', filename: 'r.pdf', mime: 'application/pdf', download_url: '/api/tasks/t/artifacts/r.pdf' });
+        await card.querySelector('.chat-file-card').click();
+        await globalThis.document.body.querySelector('.chat-file-dialog').querySelector('[data-file-action="open"]').click();
+        await new Promise((next) => setTimeout(next, 0));
+        assert.deepEqual(stack.children.map((toast) => toast.querySelector('.toast-action')?.textContent), ['Show file']);
     } finally {
         fx.controller.destroy();
         fx.restore();
@@ -771,6 +798,7 @@ test('media host-bridge calls prefer the compat URL while the browser keeps the 
 
 test('a media frame without a compat URL still reaches the bridge on the canonical route', async () => {
     const fx = fixture();
+    noticesOf(fx);
     const bridged = [];
     globalThis.window.pywebview = {
         api: {
@@ -792,6 +820,7 @@ test('a media frame without a compat URL still reaches the bridge on the canonic
 
 test('a compat URL that is not the files-download form is rejected, not trusted', async () => {
     const fx = fixture();
+    noticesOf(fx);
     const bridged = [];
     globalThis.window.pywebview = {
         api: {
@@ -1058,6 +1087,9 @@ test('a late HEAD answer for a retired message wires nothing: the fallback ends 
     }
 });
 
+// A language is applied while no page is mounted: this fixture's document is no page the overlay could walk.
+const withoutPage = (apply) => { const page = globalThis.document; globalThis.document = undefined; try { apply(); } finally { globalThis.document = page; } };
+
 // A staged file's remove control as the markup draws it: the shared round button (ui.css .ui-icon-button) holding the
 // shared × glyph, with the accessible name it has always had for its file.
 const removeControls = (html) => [...html.matchAll(/<button\b([^>]*\bdata-attachment-remove="[^"]*"[^>]*)>([\s\S]*?)<\/button>/g)]
@@ -1081,8 +1113,15 @@ test('a staged file is removed by the shared × in the shared round button, name
             { round: true, glyph: true, name: 'Remove attachment plan &quot;draft&quot;.md' },
             { round: true, glyph: true, name: 'Remove attachment b.pdf' }]);
         assert.doesNotMatch(parts.preview.innerHTML, />\s*×\s*</, 'no typed × beside a staged file');
+        // On another interface language the control's words are asked for, never the file's name in them.
+        setMissTransport(() => Promise.resolve(null));
+        withoutPage(() => applyPayload({ language: 'ru', english: false, revision: 1, entries: {} }));
+        composer.stage([new File(['x'], 'Quill 3.md', { type: 'text/markdown' })]);
+        assert.equal(tx(removeControls(parts.preview.innerHTML).at(-1).name), 'Remove attachment Quill 3.md');
+        assert.deepEqual(pendingMisses(), ['Remove attachment {name}']);
         composer.destroy();
     } finally {
+        withoutPage(() => applyPayload({ language: '', english: true, entries: {} }));
         fx.controller.destroy();
         fx.restore();
     }

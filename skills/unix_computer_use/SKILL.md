@@ -1,7 +1,7 @@
 ---
 name: unix_computer_use
 description: Local and remote desktop observation and input, with macOS semantic actions, explicit foreground control, screenshot-bound coordinates and honest outcome receipts.
-version: 0.9.5
+version: 0.10.0
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -20,11 +20,11 @@ tools:
     effect: read
   - name: list_connections
     effect: read
-optional_mcp_servers: [{"id": "mac_window_session", "title": "Local Mac window capture (requires begin)", "runtime": "agent_python", "entry": "window_session_server.py", "task_session": true}]
+optional_mcp_servers: [{"id": "mac_window_session", "title": "Local Mac window capture and Accessibility actions (requires begin)", "runtime": "agent_python", "entry": "window_session_server.py", "task_session": true}]
 when_to_use: The user asks Ouroboros to inspect a desktop, take a screenshot, act in a named application (click/type/press keys there), drag, or operate a local/explicitly configured remote GUI under human or benchmark supervision.
 model_experience:
-  what_model_sees: Desktop tools include bounded AX reads (hierarchy, separate title/description/value/url with a chosen text_limit), local macOS element_act press/set_value without activation or pointer input (optionally followed by a read of the same window in the same call), explicit foreground input, screenshot observation IDs, capture-only images of one exact local macOS window, capabilities and connections. Screenshots auto-attach as images; receipts separate action dispatch, readback, the read after the action and front observations. After the owner connects the window server, `mcp_mac_window_session__begin(app, window)` starts a capture-only stream of that window on the local Mac for this task. `frame` returns the latest MCP image with its sequence and ages. `release` stops the stream.
-  token_effect: When loaded, all 25 tool schemas total about 16K characters; Nano can load tools on demand. Results are compact JSON without dropped fields. Input receipts grow with commands and output; screenshots add an image and capture metadata. Window lists and AX reads grow with returned entries and text (limit, app, max_nodes, text_limit); an element_act observation adds its own tree (default max_nodes 600; ax_tree 150). A receipt marked observed_effect also carries that tree and its window text into result review, increasing the material sent to the selected reviewers. The connected window session adds three MCP tool schemas (about 1.4K characters) and its server instructions; each delivered frame is one image of at most 1280x800 with a small JSON object, and `frame(after_seq=...)` sends no image when nothing newer exists.
+  what_model_sees: Desktop tools include bounded AX reads, local macOS element_act actions with optional same-window observation, explicit foreground input, mapped display screenshots, capture-only window screenshots, capabilities and connections. Receipts separate dispatch, readback and foreground observations. After the owner connects the window server, `mcp_mac_window_session__begin(app, window)` binds one local Mac window per session. `frame` and `window_tree` observe it. With input=true, `act`, `click` and `computer_execute` can act through Accessibility. `release` ends one session.
+  token_effect: 25 desktop tool schemas, loaded on demand in Nano. Input receipts grow with commands and output; screenshots add an image and capture metadata. Window lists and AX reads grow with entries and text (limit, app, max_nodes, text_limit); an element_act observation adds its own tree (default max_nodes 600; ax_tree 150). A receipt marked observed_effect also carries that tree and its window text into result review. The connected window server adds seven MCP schemas and its instructions. Each delivered frame adds one image of at most 1280x800 and JSON facts. `frame(after_seq=...)` sends no image when nothing newer exists. A watch can add one contact sheet; tree changes and program receipts vary with the window and steps.
 ---
 
 # Unix Computer Use
@@ -114,34 +114,77 @@ Tools:
   case-sensitive substring in a returned title, description, value or URL.
   It rereads the selected window under the same `timeout_ms` and returns the
   last tree with `until_text.status` (`matched`, `not_observed`, or `unknown`).
-- `element_act` performs local macOS `press` or text `set_value` through the
-  control's own Accessibility interface. It never activates, focuses, injects
-  global input, writes the clipboard or falls back to pointer/keyboard input.
-  The application itself may still raise a window: foreground observations
-  are evidence, not a universal non-interference guarantee.
+- `element_act` performs one local macOS Accessibility action on one element:
+  `press`, `confirm`, `increment`, `decrement`, `show_menu` or
+  `scroll_to_visible` when the element advertises it, text `set_value`,
+  or `select_item` (writes `AXSelected` on a writable row, cell or list item
+  and reads it back; an already selected item is left alone). It never activates,
+  focuses, injects global input, writes the clipboard or falls back to
+  pointer/keyboard input. The application itself may still raise a window.
+  Standalone `press` keeps its usual behavior when `modal_tracking` is
+  omitted. A native menu can take the keys a person types in any application.
+  Use `modal_tracking="never"` to refuse a press that may open a menu; an
+  explicit `show_menu` needs `modal_tracking="allow"`. A custom control
+  can behave differently from its reported role.
 - `remote_exec` runs a shell command on the active remote backend only; it
   refuses on local backend. Use ordinary Ouroboros shell/file tools for local
   work.
 
-## Window session (opt-in MCP tools)
+## Window sessions (opt-in MCP tools)
 
 Use `screenshot(app=..., window=...)` for one image; it needs no MCP connection.
-For repeated observations, the owner can connect `mac_window_session` with **Connect tools**
-on the Skills card. It watches a window on the **local Mac**, even if the other desktop tools
-currently target a remote computer. Connecting or listing tools may start an idle server;
-only `begin` starts capture. The host owns one server per task loop. Ending the loop closes
-the server and its capture. The session is not restored after a Stop or restart.
+A window session can watch, read and act on one window of a running application
+on the **local Mac**, even while the other desktop tools target a remote
+computer. Other windows may cover it. The session does not bring the application
+forward or post mouse or keyboard events. The application may still raise itself.
 
-- `mcp_mac_window_session__begin(app, window)` resolves `app` launch-free and selects
-  exactly one of its windows as `screenshot(window=)` does (a `window_id` or an exact
-  title; none or several is refused). Before starting, WindowServer must also confirm that
-  window belongs to the selected PID. A missing window or failed lookup starts no stream;
-  a later `begin` can try again. The stream binds the selected window once and does not
-  resolve its title again. It starts one ScreenCaptureKit stream of that
-  window alone (no cursor, no shadow, no audio; at most 1280x800, 5 frames per second,
-  four queued surfaces) and returns facts, no image. One session per task: another
-  `begin` is `session_exists` until `release`.
-- `mcp_mac_window_session__frame(after_seq, wait_ms)` returns the latest complete image
+**Enable it.** In Extensions → Skills, open Unix Computer Use, press **Connect
+tools** and confirm the preview. Ouroboros adds or enables `mac_window_session`
+and turns MCP on if necessary. The preview names any other servers that would
+start with it. An existing enabled connection follows the installed, accepted
+skill version; its saved name may still say "window capture".
+
+In System Settings → Privacy & Security, the owner grants **Screen & System
+Audio Recording** for pictures and **Accessibility** for reading controls and
+acting. The session checks without requesting consent. A missing grant is
+reported as `screen_recording_denied` or `accessibility_untrusted`.
+
+Once connected, a task chooses whether to request input at `begin`. To restrict
+this server to observation outside Cyber Pro, use Extensions → MCP servers →
+the server → More: tools, schemas → Allowed tools, enter
+`begin, frame, window_tree, release` and save. An empty list allows all tools;
+Cyber Pro does not enforce this list.
+
+Listing tools starts no capture. One server process serves a task loop;
+ending the loop closes it and its sessions. Restart or cold Resume starts
+without the old sessions.
+
+**Choose a window.** Tell Ouroboros which application and window you mean.
+On the local connection, `window_list` shows available titles and IDs.
+`mcp_mac_window_session__begin(app, window, capture, input)` resolves the
+running application by name, bundle ID or `pid:<n>`, without launching it.
+It requires exactly one matching window and binds it once. A later title
+change does not redirect the session.
+
+- `capture="image"` (default; macOS 14+, Screen Recording): give a positive
+  integer `window_id` or an exact title string. WindowServer must confirm the
+  window belongs to that process. ScreenCaptureKit streams just that window
+  (no cursor, shadow or audio; at most 1280x800, 5 frames per second, four
+  queued surfaces).
+- `capture="none"`: give the exact title. Accessibility holds the window
+  without pictures or a Screen Recording grant.
+- `input=false` (default) allows observation. `input=true` also requests
+  actions. Inspect `capabilities` in the answer for each tool's availability;
+  a working image stream alone does not establish Accessibility access.
+
+`begin` returns facts and a `session_id`, no image. Name that ID on later
+calls. Sessions on different windows can coexist; a second session on the
+same window in the same capture mode is `session_exists`. Only `frame` and
+`release` may omit the ID while exactly one session is held.
+
+**Observe.** The following names share the `mcp_mac_window_session__` prefix.
+
+- `frame(session_id, after_seq, wait_ms)` returns the latest complete image
   as an MCP image beside one JSON object. `seq` numbers the session's images and
   `frame_age_ms` is that image's own age (`frame_time_basis`: the stream's display
   time, else when it was received). `stream.last_report` with its age is separate
@@ -150,9 +193,74 @@ the server and its capture. The session is not restored after a Stop or restart.
   exists (`wait_ms`, at most 10000, waits for it); otherwise the answer is
   `image: false`, `no_newer_frame`, and the same picture is not sent again. Reset this
   cursor after a new `begin`: sequence numbers belong to that session, not the task's history.
-- `mcp_mac_window_session__release()` ends the stream; without a session it is a
-  no-op. `stop_unconfirmed` means the stream did not confirm its stop: call it again,
-  since no other session begins until it is confirmed.
+- `window_tree(session_id, base)` reads the window's Accessibility tree,
+  including web content. Pass the last complete `revision` as `base` to ask for
+  changes. A partial, incomparable or larger delta returns the full read with
+  `full_because`; a partial read never becomes a base. Node numbers are not
+  handles.
+- `watch={x, y, width, height, wait_ms}` on `act` or one action step of
+  `computer_execute` (`watch_step`, the zero-based index in `steps`) requests
+  a contact sheet around the action. Choose a region inside a current frame,
+  at most 320x200 pixels, with up to 2 s of extra wait. Check `watch` and
+  `image` in the reply. At 5 fps or less a change can fall between samples.
+
+**Act.** An action needs `input=true`, Accessibility and the host's Stop
+check. Use the application's own commands where they express the work.
+
+- `act(session_id, do, select, text, modal_tracking)` performs one of the
+  `element_act` operations above. Name the control from a fresh `window_tree`
+  by `role`, exact `label` and/or `identifier`, optionally `nth` (one-based).
+  Web content is searched unless `select.include_web=false`. `text` belongs
+  to `set_value` only; an empty string clears a writable field.
+- `click(session_id, click_frame, x, y, modal_tracking)` requests one
+  Accessibility press on the control shown at a pixel of the served PNG
+  (origin top left). Use the latest image marked `click: ready` and its own
+  `click_frame` token. The server rechecks the control, window geometry and
+  target pixels; `anchor_scope` says whether it compared the element or a
+  neighbourhood of the point. An ambiguous point, missing press action or
+  unproved match refuses the press. On `ax_frame_unproven`, request `frame`
+  without `after_seq` or use a fresh selector. If the window has moved or
+  resized, a frame can say `stale_geometry`; release and begin again at the
+  new geometry.
+- `computer_execute(session_id, steps, timeout_ms)` runs 1–24 dependent
+  steps with one budget (default 8 s, maximum 15 s). A read-only program
+  works without input. `match` can branch forward; `wait` polls; `read`
+  returns a selected panel. Each selector needs an exact label or identifier.
+  An action needs `expect`, the change to observe after dispatch. `select_item`
+  requires `state="selected"` on the same selector and skips an already
+  selected item. An ambiguous match, incomplete search, unexpected dialog,
+  unmet condition or uncertain action halts the program. Inspect the receipts
+  in execution order; earlier actions are not undone.
+
+Window `act`, `click` and each program step refuse known menu-opening actions
+by default. `modal_tracking="allow"` applies to **one** press or `show_menu`,
+when nobody is typing. Naming an open dialog with `modal`
+does not grant this opt-in. A known menu-opening step without it can refuse
+the program before it starts (`modal_menu_tracking_refused`).
+
+**Check the outcome.** For one action, `dispatched: false` or
+`dispatch: not_sent` means that action was not sent. `action_outcome:
+completed` or `dispatch: performed` means Accessibility accepted it. Verify
+the result in the application. An AX error after dispatch, a lost reply or
+an interrupted call can follow an effect: observe again, never replay it
+blindly. After any action that was or may have been sent, get a fresh frame
+before clicking in any session of that application.
+
+In an image session, a crimson `Ouroboros` arrow can indicate the target on
+the Mac's screen. It is a click-through overlay. It hides when it detects an
+intervening window or a target that no longer contains its tip, and fades
+after 5 s idle. Its `pointer` facts describe placement separately from the
+action; a hidden arrow does not prevent the action.
+
+**Stop.** The owner can use **Stop now** on the task. The host checks
+immediate Stop while waiting and the server checks before each independent
+effect. A Stop can arrive after that check. Closing the session cannot undo
+an action already handed to macOS. Wrap up and Pause are separate controls.
+Without the host's Stop check the server can read but refuses actions
+(`stop_check_unsupported`); an unanswered check also refuses the effect.
+`release(session_id)` ends one session. With none held, release is a no-op.
+On `stop_unconfirmed` call release again: another image session on that
+window must wait for confirmation.
 
 Besides `no_frame_yet` and `no_newer_frame`, `frame` can withhold an image for these reasons:
 
@@ -172,21 +280,24 @@ that capture is over. A missing window or image is not confirmation. `release` f
 session slot, retrying an unconfirmed stop. `window.on_screen: false` by itself means neither
 closure nor destruction. A Close button may only hide a window that macOS can still capture.
 
-The images are capture-only, like `screenshot(window=)`: one window's pixels, no
-`observation_id`, no display mapping (`mapped_input_available: false`), and no input
-tool may use their coordinates; act through `element_act` or a mapped `screenshot`.
-The observer does not retarget input tools. It requires macOS 14+ and the ordinary Screen
-Recording grant. `begin` checks without prompting; without the grant it returns
-`screen_recording_denied`. Other platforms or older macOS return `unsupported_platform` or
-`unsupported_os`. macOS normally marks a running capture
-with its own indicator; an owner who ends the capture there is reported as
-`user_stopped`. The server holds only the latest frame; each image a task asked for
-is kept by the host with that call's result.
+Session images carry no `observation_id` or display mapping
+(`mapped_input_available: false`). Only the session's own `click` accepts
+its image coordinates with `click_frame`. The session never retargets the
+desktop input tools. A restarted application is no longer the bound one
+(`process_changed_or_unknown`). An Accessibility-only session checks its
+held element; `window_unlisted` leaves its existence uncertain,
+`window_gone` ends the session's use of it. Other platforms return
+`unsupported_platform`; pictures need macOS 14+ (`unsupported_os`).
+macOS normally marks a running capture with its own indicator. A native
+`user_stopped` report ends that stream and the session can no longer act.
+The server holds the latest frame and, for an input image session, evidence
+for checking the last served image. The host retains requested images
+with their call results.
 
 ## Choosing a control path
 
 Prefer an application's own scripting commands when they express the task. For
-background UI work, use `element_act(app=..., do="press"|"set_value",
+background UI work, use `element_act(app=..., do=...,
 select={identifier, role, label, nth}, window=..., text=...)`: name only the
 selector fields needed, from a fresh `ax_tree`/`window_list`. `window` is a
 window ID or exact title; `identifier` is AXIdentifier, `label` the full exact
@@ -464,10 +575,11 @@ Input receipts (the same contract on every backend):
   permission the call proved it holds, `permissions_available`: `post_events`
   for input the program reports it posted (its count, or the chord program's
   key line; an exit 0 without either proves nothing), local or on the SSH Mac,
-  a key sequence included, `screen_recording` for a live window session and a macOS
+  a key sequence included, `screen_recording` for a live window stream and a macOS
   screenshot whose preflight read `granted` (an unread preflight still captures
-  but proves nothing) and for a window capture, `accessibility` for `ax_tree`
-  and `element_act`. A window session the system ends for a withdrawn Screen
+  but proves nothing) and for a window capture, `accessibility` for `ax_tree`,
+  `element_act` and a window `begin` that read it as trusted. A window session
+  the system ends for a withdrawn Screen
   Recording grant (-3801) answers its next frame with the same `refusal`. A local
   display `screenshot` without the Screen Recording grant (read with the display
   list) is refused the same way, `note: "nothing was captured"`, instead of
@@ -518,7 +630,8 @@ Observation without images (`ax_tree`, `window_list`):
   `label` (the title, else the description; at most 200 characters and no
   length of its own: the whole texts are `title` and `description`), `title` and
   `description` separately, `value`, `url` (a link's AXURL as an absolute
-  string), bounds, `enabled: false` and `focused: true` (only those values), all
+  string), bounds, `enabled: false` and `focused: true` (only those values), a
+  boolean `selected` where reported and `unread` naming failed attributes, all
   from the same one read per node. `text_limit` (default 200, ceiling 100000)
   is the characters kept per title, description, value and url; a cut one of
   those four gives its whole length in `<field>_len`, so a larger `text_limit` (or
@@ -789,8 +902,14 @@ Layout: `plugin.py` (registration, coordinate contract, local input),
 transport, window rows, element reads), `remote.py` (OSWorld and SSH
 transports), `macos_native.py` (the helper process), `input_events.js` and
 `mac_input.py` (macOS pointer, wheel, keys and text as CoreGraphics events, and
-the structured grant refusal), `paste_chord.js` (the macOS paste chord, local and over SSH), `macos_stream.py` and
-`window_session_server.py` (the window session and its MCP server). The skill intentionally
+the structured grant refusal), `paste_chord.js` (the macOS paste chord, local and over SSH),
+`ax_semantics.py` (verbs, menu rule, selectors), `window_session_server.py` (the MCP server),
+`macos_stream.py` (sessions), `ax_window.py` (a window held without capture),
+`window_actions.py`, `window_program.py` and `window_changes.py` (actions, programs, tree
+differences), `window_samples.py` (stream samples and watches), `window_frame_evidence.py`
+and `macos_window_input.py` (image-bound presses), `window_lifetime.py`, `window_stop.py`
+and `macos_process.py` (stream end proof, Stop check, application identity) and
+`macos_cursor.py` (the pointer). The skill intentionally
 does not hide OS permission requirements, and missing backends produce explicit
 errors with the capability report instead of guessing. The agent should prefer
 semantic application APIs when available and should ask the human before

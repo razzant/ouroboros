@@ -128,9 +128,9 @@ def test_architecture_subject_map_row_resolves_its_owner_section():
     from ouroboros.reference_books import load_reference_book, read_book_section
 
     arch = _read("docs/ARCHITECTURE.md")
-    rows = [line for line in arch.splitlines() if line.strip().startswith("review_subject.py ")]
+    rows = [line for line in arch.splitlines() if line.startswith("ouroboros/tools/review_subject.py — ")]
     assert len(rows) == 1, rows
-    assert "§6 Subject operation" in rows[0]
+    assert '§6.4 "Subject operation"' in rows[0]
     section = read_book_section(load_reference_book(REPO, "architecture"), "Subject operation")
     assert section.sources[0].path == "docs/architecture/06-4-self-change-and-review.md"  # chapter 6's split
 
@@ -450,9 +450,13 @@ SETTINGS_TABLE_ENV_ONLY_ROWS = frozenset({
     "OUROBOROS_CHROMIUM_SANDBOX",
     "OUROBOROS_OBSERVABILITY_RETENTION_DAYS", "OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC",
     "OUROBOROS_REVIEW_MAX_TOKENS", "OUROBOROS_PREFLIGHT_TIMEOUT_SEC", "OUROBOROS_PREFLIGHT_SERIAL",
-    "OUROBOROS_PREFLIGHT_TEST_WORKERS", "OUROBOROS_BUNDLE_DIR", "OUROBOROS_GIT",
+    "OUROBOROS_PREFLIGHT_TEST_WORKERS", "OUROBOROS_PREFLIGHT_KEEP", "OUROBOROS_PRE_PUSH_TESTS",
+    "OUROBOROS_BUNDLE_DIR", "OUROBOROS_GIT",
     "OUROBOROS_EXTERNAL_HOST_UPDATE", "OUROBOROS_EXTERNAL_HOST_RESULT", "OUROBOROS_HELPER_INPUT_RESERVE_BYTES",
     "OUROBOROS_MCP_PUBLIC_BASE",
+    "GIGACHAT_ACCESS_TOKEN", "OUROBOROS_CLI_START_TIMEOUT", "OUROBOROS_EVOLUTION_AUTO_RESTART",
+    "OUROBOROS_EVOLUTION_CYCLE_CLEANUP", "OUROBOROS_LOCAL_CACHE_MAX_MIB", "OUROBOROS_SKILL_LIFECYCLE_STALE_SEC",
+    "OUROBOROS_SKILL_REVIEW_JOB_STALE_SEC", "OUROBOROS_SKILL_REVIEW_TOOL_TIMEOUT_SEC",
 })
 SETTINGS_TABLE_RETIRED_ROWS = frozenset({
     "OUROBOROS_ACCEPTANCE_MAX_IMPROVEMENT_PASSES",

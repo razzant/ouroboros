@@ -53,7 +53,7 @@ def test_model_catalog_tags_provider_values(monkeypatch):
         }[provider_id]
         return [model_catalog_api._build_model_catalog_entry(provider_id, provider_label, model_id, model_id)]
 
-    async def fake_gigachat(_credentials, _scope, _base_url, _verify, _user="", _password=""):
+    async def fake_gigachat(_target):
         return [model_catalog_api._build_model_catalog_entry("gigachat", "GigaChat", "giga-pro", "giga-pro")]
 
     monkeypatch.setattr(model_catalog_api, "_fetch_openrouter_model_catalog", fake_openrouter)
@@ -948,6 +948,27 @@ def test_a_draft_read_binds_a_kept_key_to_its_own_saved_row_or_pair(monkeypatch,
     # goes only where it was saved for.
     response, moved = _draft_catalog(monkeypatch, tmp_path, saved, {**cleared, "OPENAI_BASE_URL": "https://elsewhere.example/v1"})
     assert moved == asked and "https://elsewhere.example/v1" not in [call[2] for call in moved]
+
+
+def test_a_setup_draft_can_list_models_for_a_disabled_hopscotch_key_with_padded_identity(monkeypatch, tmp_path):
+    from ouroboros.gateway.secret_rows import mask_connections
+    from ouroboros.hopscotch import BASE_URL
+
+    key, provider = "sk-kept-hopscotch-fixture-1234567890", "openai-compatible@own"
+    row = {"kind": " openai-compatible ", "name": " own ", "profile": "hopscotch",
+           "api_key": key, "base_url": BASE_URL, "enabled": False}
+    saved = {"OUROBOROS_CONNECTIONS": [row]}
+    [masked] = mask_connections([row])
+    draft_row = {**masked, "kind": "openai-compatible", "name": "own", "enabled": True}
+    response, asked = _draft_catalog(monkeypatch, tmp_path, saved, {"OUROBOROS_CONNECTIONS": [draft_row]}, provider=provider)
+    assert response.status_code == 200 and response.json()["errors"] == []
+    assert [item["value"] for item in response.json()["items"]] == [f"{provider}::served"]
+    assert asked == [("openai-compatible", key, BASE_URL, False)]
+
+    moved = {**draft_row, "base_url": "https://elsewhere.example/v1"}
+    response, asked = _draft_catalog(monkeypatch, tmp_path, saved, {"OUROBOROS_CONNECTIONS": [moved]}, provider=provider)
+    assert response.status_code == 400 and asked == []
+    assert not row["enabled"] and not (tmp_path / "settings.json").exists()
 
 
 def test_the_shown_price_is_the_catalog_row_fetch_openrouter_pricing_reads():

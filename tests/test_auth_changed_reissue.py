@@ -9,7 +9,6 @@ other code keep the caller's previous path: the classifier and the configured ro
 
 from __future__ import annotations
 
-import asyncio
 import json
 
 import pytest
@@ -31,10 +30,8 @@ def auth_refusal():
     return result(outcome="failed", problem=AUTH)
 
 
-def send(client, asynchronous, **kwargs):
+def send(client, **kwargs):
     messages = [{"role": "user", "content": "hi"}]
-    if asynchronous:
-        return asyncio.run(client.chat_async(messages, MODEL, **kwargs))
     return client.chat(messages, MODEL, **kwargs)
 
 
@@ -44,11 +41,11 @@ def events(root, kind):
     return [row for row in rows if row.get("type") == kind]
 
 
-@pytest.mark.parametrize(("pin", "asynchronous"), [("", False), ("account-a", True)])
-def test_released_auth_change_answers_from_one_new_operation_on_the_same_route(setup, asynchronous, pin):
+@pytest.mark.parametrize("pin", ["", "account-a"])
+def test_released_auth_change_answers_from_one_new_operation_on_the_same_route(setup, pin):
     root, gateway, client = setup
     gateway.results, gateway.dispatch = [auth_refusal(), result()], ["not_started", "response_received"]
-    message, usage = send(client, asynchronous, reasoning_effort="high", model_account_override=pin)
+    message, usage = send(client, reasoning_effort="high", model_account_override=pin)
     assert message["content"] == "Ответ 🐍"
     first, second = (payload for payload, _key in gateway.uploads)
     assert first == second and "retryOfOperationId" not in second
@@ -61,9 +58,8 @@ def test_released_auth_change_answers_from_one_new_operation_on_the_same_route(s
     assert (event["cause"], event["operation_id"], event["task_id"]) == ("auth_changed", "op-0", "task-one")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("with_waiter", [False, True])
-def test_a_reissue_without_a_fresh_fit_preserves_the_original_refusal(setup, request, asynchronous, with_waiter):
+def test_a_reissue_without_a_fresh_fit_preserves_the_original_refusal(setup, request, with_waiter):
     """A physical request can outlive its maker or have a waiter without a callback for this role."""
     root, gateway, client = request.getfixturevalue("live_wait")[:3] if with_waiter else setup
     gateway.results, gateway.dispatch = [auth_refusal(), result()], ["not_started", "response_received"]
@@ -71,19 +67,18 @@ def test_a_reissue_without_a_fresh_fit_preserves_the_original_refusal(setup, req
                                   False, False)
     with ua.bind_physical_attempt_context(fit):
         with pytest.raises(transport.ClaudexorModelNotDispatched) as raised:
-            send(client, asynchronous, model_role="main")
+            send(client, model_role="main")
     assert raised.value.code == "auth_changed" and raised.value.operation_id == "op-0"
     assert raised.value.presence_all_operations_not_started is True
     assert [row["state"] for row in ledger(root)] == ["released"]
     assert len(gateway.accepted_operations) == 1 and not events(root, "model_operation_reissued")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_second_auth_change_keeps_the_previous_refusal(setup, asynchronous):
+def test_a_second_auth_change_keeps_the_previous_refusal(setup):
     root, gateway, client = setup
     gateway.results, gateway.dispatch = [auth_refusal()] * 3, ["not_started"] * 3
     with pytest.raises(transport.ClaudexorModelNotDispatched) as raised:
-        send(client, asynchronous)
+        send(client)
     assert raised.value.code == "auth_changed" and raised.value.operation_id == "op-1"
     assert raised.value.presence_all_operations_not_started is True
     assert len(gateway.accepted_operations) == 2
@@ -92,13 +87,8 @@ def test_a_second_auth_change_keeps_the_previous_refusal(setup, asynchronous):
     assert (classified.kind, classified.retry_same_request) == ("bad_request", False)
 
 
-@pytest.mark.parametrize(("case", "asynchronous"), [
-    ("unknown_outcome", False),
-    ("unknown_dispatch", True),
-    ("unreleased", False),
-    ("other_code", True),
-])
-def test_only_a_released_typed_auth_change_is_asked_again(setup, monkeypatch, asynchronous, case):
+@pytest.mark.parametrize("case", ["unknown_outcome", "unknown_dispatch", "unreleased", "other_code"])
+def test_only_a_released_typed_auth_change_is_asked_again(setup, monkeypatch, case):
     root, gateway, client = setup
     value, dispatch = auth_refusal(), "not_started"
     if case == "unknown_outcome":
@@ -106,12 +96,12 @@ def test_only_a_released_typed_auth_change_is_asked_again(setup, monkeypatch, as
     if case == "unknown_dispatch":
         dispatch = "unknown"
     if case == "unreleased":
-        monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_: False)
+        monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_, **_kw: False)
     if case == "other_code":
         value["problem"] = {**AUTH, "code": "auth_unavailable"}
     gateway.results, gateway.dispatch = [value, result()], [dispatch, "response_received"]
     with pytest.raises(transport.ClaudexorModelError) as raised:
-        send(client, asynchronous)
+        send(client)
     assert len(gateway.accepted_operations) == 1 and not events(root, "model_operation_reissued")
     if case.startswith("unknown"):
         assert raised.value.code == "model_outcome_unknown"
@@ -123,7 +113,7 @@ def test_a_pause_after_the_refusal_sends_nothing_more(setup):
     _root, gateway, client = setup
     gateway.results, gateway.dispatch = [auth_refusal(), result()], ["not_started", "response_received"]
     with pytest.raises(transport.ClaudexorModelNotDispatched) as raised:
-        send(client, False, model_poll_control=lambda: "owner_paused" if gateway.accepted_operations else None)
+        send(client, model_poll_control=lambda: "owner_paused" if gateway.accepted_operations else None)
     assert raised.value.control_reason == "owner_paused" and len(gateway.accepted_operations) == 1
 
 
@@ -151,18 +141,16 @@ def test_a_discarded_answer_ends_presence_no_start_but_not_the_repair(setup, mon
     gateway.results = [substituted(), auth_refusal(), auth_refusal()]
     gateway.dispatch = ["response_received", "not_started", "not_started"]
     with pytest.raises(transport.ClaudexorModelNotDispatched) as raised:
-        send(client, False)
+        send(client)
     assert len(gateway.accepted_operations) == 3
     assert raised.value.presence_all_operations_not_started is False
 
 
-@pytest.mark.parametrize(("asynchronous", "case"), [
-    (False, "released"), (True, "released"), (True, "received"), (False, "unknown"),
-    (True, "unreleased"), (False, "contradictory"), (True, "different_attempt"),
-    (False, "other_strict"), (True, "overlapping_strict"), (False, "other_code"),
-    (True, "same_error_twice"), (False, "text_only"),
+@pytest.mark.parametrize("case", [
+    "released", "received", "unknown", "unreleased", "contradictory", "different_attempt", "other_strict",
+    "overlapping_strict", "other_code", "same_error_twice", "text_only"
 ])
-def test_legacy_resume_reissues_only_its_unstarted_auth_operation(setup, monkeypatch, asynchronous, case):
+def test_legacy_resume_reissues_only_its_unstarted_auth_operation(setup, monkeypatch, case):
     from dataclasses import replace
 
     from ouroboros import budget_pause, working_checkpoint
@@ -197,7 +185,7 @@ def test_legacy_resume_reissues_only_its_unstarted_auth_operation(setup, monkeyp
     elif case == "text_only":
         value = {**unsent, "problem": {"message": "auth_changed"}}
     elif case == "unreleased":
-        monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_: False)
+        monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_, **_kw: False)
     elif case == "different_attempt":
         record_capture = ua._record_attempt_capture
 
@@ -224,11 +212,11 @@ def test_legacy_resume_reissues_only_its_unstarted_auth_operation(setup, monkeyp
     monkeypatch.setattr(gateway, "create_model_operation", observe_create)
     with working_checkpoint.model_call_scope(limit), single_physical_send(claim):
         if case == "released":
-            message, facts = send(client, asynchronous, model_account_override="account-a")
+            message, facts = send(client, model_account_override="account-a")
             assert message["content"] == "Ответ 🐍" and facts["claudexor"]["operation_id"] == "op-1"
         else:
             with pytest.raises(transport.ClaudexorModelError):
-                send(client, asynchronous, model_account_override="account-a")
+                send(client, model_account_override="account-a")
     rows = ledger(root)
     assert rows[0] == prior and usage["_transport_deaths"] == history
     assert len(gateway.accepted_operations) == (2 if case in {"released", "same_error_twice"} else 1)

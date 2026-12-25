@@ -444,8 +444,15 @@ def test_local_only_install_keeps_light_and_fallback_on_the_local_main_route():
     saved_shipped = dict(local_only, OUROBOROS_MODEL_LIGHT=SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"])
     assert _loaded(saved_shipped)["OUROBOROS_MODEL_LIGHT"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"]
 
-    remote = dict(local_only, OPENROUTER_API_KEY="sk-or-test")
-    assert provider_slot_proposals(remote)["OUROBOROS_MODEL_LIGHT"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"]
+    # A person on a subscription, without a key, ticks Local on Main: its text still names the subscription, which is no
+    # access for Light. Names of works and memory drafts went to OpenRouter without a key and were silently not done.
+    subscribed = dict(local_only, OUROBOROS_MODEL="claudexor::codex=gpt-5.6-sol")
+    out = _loaded(subscribed)
+    assert (out["OUROBOROS_MODEL_LIGHT"], out["OUROBOROS_MODEL_FALLBACKS"]) == ("", "")
+
+    for row in (local_only, subscribed):
+        remote = dict(row, OPENROUTER_API_KEY="sk-or-test")
+        assert provider_slot_proposals(remote)["OUROBOROS_MODEL_LIGHT"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"]
 
     local_heavy = dict(
         local_only,
@@ -575,11 +582,13 @@ def test_unselected_named_openai_ignores_stale_builtin_surface():
 
 
 def test_a_start_goes_by_the_one_read_that_judged_it(tmp_path, monkeypatch):
-    """One refused open (a scanner, a full table of open files) and the next try answers with the person's own limits.
-    A file no try reads is said, and the defaults answered then are not called theirs. No file is a new install."""
+    """An open refused for some seconds (a scanner, a volume that wakes) and a later try answers with the person's own
+    limits. A file no try reads is said, and the defaults answered then are not called theirs. No file is a new install."""
     from functools import partial
+    from types import SimpleNamespace
 
-    from ouroboros import config
+    from ouroboros import config, server_runtime
+    from ouroboros.server_liveness import HELD_WORDS
     from ouroboros.server_runtime import start_settings
 
     path, left = tmp_path / "settings.json", [0]
@@ -599,9 +608,16 @@ def test_a_start_goes_by_the_one_read_that_judged_it(tmp_path, monkeypatch):
         return opened(self, *args, **kwargs)
 
     monkeypatch.setattr(type(path), "open", refused)
-    left[0] = 1
+    clock = [1000.0]
+    monkeypatch.setattr(server_runtime, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda sec: clock.__setitem__(0, clock[0] + sec)))
+    left[0] = 30
     settings, said = start_settings(reader)
-    assert (limits(settings), said, left) == ((5, "light"), "", [0])
-    left[0] = 99
+    assert (limits(settings), said, left) == ((5, "light"), "", [0]) and 5 < clock[0] - 1000 < 10
+    left[0], began = 999, clock[0]
     settings, said = start_settings(reader)
-    assert limits(settings) == limits(defaults) and "settings.json (in use)" in said
+    assert limits(settings) == limits(defaults) and said == f"{HELD_WORDS['settings_unreadable']}\nin use"
+    assert 10 <= clock[0] - began < 11
+    left[0], began = 0, clock[0]
+    path.write_text('{"TOTAL_BUDGET": 5,', encoding="utf-8")  # damage does not pass: asked once more, no waiting
+    assert start_settings(reader)[1].startswith(HELD_WORDS["settings_damaged"]) and clock[0] - began < 1

@@ -37,16 +37,34 @@ test('a retained companion warns on a loaded skill alongside any independent fai
     assert.ok(!traysOf(renderInstalledSkillCard(live)).includes(warning));
 });
 
+test('a port another program holds leaves the switch for the next try; any other failed start asks for a repair first', () => {
+    const off = (load_error) => onExtension({ enabled: false, load_error });
+    const taken = 'Port 4321 is in use by node (process 812). Ouroboros can\'t tell whether it started that program, '
+        + 'so it left it running. Close it or ask Ouroboros in chat, then start this skill again.';
+    assert.equal(installedSkillModel(off(taken)).lockReason, '');
+    const card = traysOf(renderInstalledSkillCard(off(taken)));
+    assert.ok(card.includes('process 812') && card.includes('then start this skill again.') && !card.includes('data-skill-action="repair"'));
+    assert.equal(installedSkillModel(off('skill \'demo\' load failure: ImportError: boom')).lockReason, 'Ask Ouroboros to fix it first.');
+});
+
+test('what a skill had started apart from itself is named on its card while it runs, and only then', () => {
+    const off = onExtension({ enabled: false });
+    const card = traysOf(renderInstalledSkillCard({ ...off, left_running: { 812: 'Google <Chrome>' } }));
+    assert.ok(card.includes('Left running: Google &lt;Chrome&gt; (process 812).') && card.includes('Close it yourself if you don’t need it.'));
+    assert.ok(!traysOf(renderInstalledSkillCard(off)).includes('Left running'));
+    assert.equal(installedSkillModel({ ...off, left_running: { 812: 'node' } }).lockReason, installedSkillModel(off).lockReason);
+});
+
 test('every currently failed companion is named and escaped in Details, and recovery removes only its own name', () => {
     const failed = onExtension({ desired_live: true, live_loaded: true, dispatch_live: true, process: 'server',
         live_reason: 'companion_restart_exhausted:alpha,beta,gamma,delta,<epsilon>',
         load_error: 'Only the first diagnostic is visible before the names are needed' });
     const before = factsOf(renderInstalledSkillCard(failed));
-    assert.match(before, /background process stopped: alpha, beta, gamma, delta, &lt;epsilon&gt;/);
+    assert.match(before, /background process stopped: <span data-i18n-authored>alpha, beta, gamma, delta, &lt;epsilon&gt;<\/span>/);
     assert.doesNotMatch(before, /<epsilon>/);
     const recovered = factsOf(renderInstalledSkillCard({ ...failed,
         live_reason: 'companion_failed:beta,<epsilon>', load_error: 'beta; <epsilon>' }));
-    assert.match(recovered, /background process stopped: beta, &lt;epsilon&gt;/);
+    assert.match(recovered, /background process stopped: <span data-i18n-authored>beta, &lt;epsilon&gt;</);
     assert.doesNotMatch(recovered, /alpha|gamma|delta/);
     const ready = factsOf(renderInstalledSkillCard({ ...failed, live_reason: 'ready', load_error: null }));
     assert.doesNotMatch(ready, /background process stopped|alpha|beta|gamma|delta|epsilon/);
@@ -66,7 +84,7 @@ test('only a typed companion failure on an already loaded skill is a stopped bac
     const loaded = onExtension({ desired_live: true, live_loaded: true, dispatch_live: true, process: 'server', load_error: 'Daemon unavailable' });
     for (const live_reason of ['companion_failed:daemon', 'companion_restart_exhausted:daemon']) {
         assert.match(installedSkillModel({ ...loaded, live_reason }).chip, /Background process stopped/);
-        assert.match(renderInstalledSkillCard({ ...loaded, live_reason }), />Loaded · server · background process stopped: daemon</);
+        assert.match(renderInstalledSkillCard({ ...loaded, live_reason }), />Loaded · server · background process stopped: <span data-i18n-authored>daemon</);
     }
     assert.match(renderInstalledSkillCard({ ...loaded, live_reason: 'ready', load_error: null }), />Loaded · server</);
     assert.match(installedSkillModel({ ...loaded, live_reason: 'load_error' }).chip, /Couldn’t start/);

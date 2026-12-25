@@ -11,7 +11,7 @@ from ouroboros.consciousness_authority import effective_runtime_mode
 from ouroboros.deadline_utils import deadline_clamped_timeout_sec
 from ouroboros.gateways import video_api
 from ouroboros.llm_attempt import ConnectionUnavailable
-from ouroboros.llm_route_options import _resolve_or_provider, current_work_route_binding
+from ouroboros.llm_route_options import _resolve_or_provider, current_work_route_binding, unusable_owner_rule
 from ouroboros.llm_routing import resolve_target, target_connection_identity
 from ouroboros.openrouter_routing import compose_openrouter_routing, merge_owner_words_layers
 from ouroboros.pricing import PartialEndpointCatalog, read_openrouter_endpoint_catalog
@@ -88,6 +88,8 @@ def _openrouter_owner_policy(model: str, target: dict, drive_root, *, ctx=None) 
 
     if openrouter_pool_sort(model):
         raise video_api.VideoAPIError("VIDEO_POLICY_UNSUPPORTED", "Video generation cannot honor this sort suffix.")
+    if unusable := unusable_owner_rule(target.get("provider_routing")):
+        raise video_api.VideoAPIError("VIDEO_POLICY_UNSUPPORTED", unusable)
     floor = _resolve_or_provider(target.get("provider_routing"))
     if ctx is None:
         work, author, mode = current_work_route_binding(model)

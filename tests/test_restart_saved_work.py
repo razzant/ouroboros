@@ -414,7 +414,7 @@ def test_named_running_result_read_gap_never_becomes_cancellation(tmp_path, monk
         if behavior != "once" or not failed_reads:
             assert not queue._queue_lock._is_owned()
             failed_reads.append(site)
-            raise failure_class("fixture: the named running result cannot be read")
+            raise failure_class(*((13, "Permission denied", str(tmp_path / "the-work")) if failure == "os-error" else ("fixture: unread",)))
 
     def read(root, task_id, **kwargs):
         if task_id == "named-running" and site.startswith("result-"):
@@ -461,8 +461,11 @@ def test_named_running_result_read_gap_never_becomes_cancellation(tmp_path, monk
 
     monkeypatch.setattr(rr, "recover_saved_running", recover_with_gap)
     if behavior == "persistent":
-        with pytest.raises(RuntimeError, match="saved task queue could not be restored"):
+        # The start stops, by #5136; its words name the one work and send nobody to put a backup in the whole queue's place.
+        with pytest.raises(RuntimeError, match="saved about one work .named-running. could not be read .*queue is whole") as ended:
             queue.restore_pending_from_snapshot(waiting=waiting, terminalized=terminalized)
+        cause = "Permission denied" if failure == "os-error" else failure_class.__name__  # and no path: /api/health shows these words to anybody
+        assert f"({cause})" in str(ended.value) and str(tmp_path) not in str(ended.value) and "backup" not in str(ended.value)
     else:
         assert queue.restore_pending_from_snapshot(waiting=waiting, terminalized=terminalized,
                                                   stop_requested=stopped) == (1 if behavior == "once" else None)
@@ -540,7 +543,7 @@ def test_named_running_survives_late_result_read_gap(tmp_path, monkeypatch, mode
 
     monkeypatch.setattr(qs, "_restore_retained", late_restore)
     if persistent:
-        with pytest.raises(RuntimeError, match="saved task queue could not be restored"):
+        with pytest.raises(RuntimeError, match=f"saved about one work .{tid}. could not be read"):
             queue.restore_pending_from_snapshot(waiting=lambda *_: True)
         assert faulted == [tid, tid] and path.read_bytes() == before and not workers.PENDING
         assert dr._read_restart_transaction(tmp_path, tx) == receipt and qs.saved_queue_undecided()
@@ -731,6 +734,62 @@ def test_a_panic_after_an_acknowledged_restart_returns_nothing_by_itself(tmp_pat
     assert set(rows) == {"saved-root", "queued"}
     assert budget_hold_fact(rows["saved-root"])["door"] == "panic"
     assert budget_hold_fact(rows["queued"]) is not None, "the queue waits for Resume too"
+
+
+@pytest.mark.parametrize("behavior", ["once", "away", "persistent", "damaged", "stop"])
+def test_a_start_asks_again_before_it_gives_up_the_work_a_crash_interrupted(tmp_path, monkeypatch, behavior):
+    """One refused look at the record of answers cancelled hours of saved work. A start asks again, for half a minute
+    in all; a damaged record is no passing failure, and a stop meanwhile decides nothing."""
+    from types import SimpleNamespace
+
+    from ouroboros import terminal_outbox
+    from ouroboros.cancel_intents import has_active_intent
+    from ouroboros.utils import JsonDamaged
+    from supervisor import queue_snapshot, restart_retention, restart_returns, terminal_delivery
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    _working_run(tmp_path, workers, "saved-root")
+    queue.persist_queue_snapshot(reason="main_loop")
+    before = queue.QUEUE_SNAPSHOT_PATH.read_bytes()
+    workers.RUNNING.clear()
+    clock, waits, refused, real = [1000.0], [], [], terminal_delivery._read_registry
+    monkeypatch.setattr(restart_returns, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def read_registry(root):
+        if behavior not in ("once", "away") or not refused:
+            refused.append(behavior)
+            raise JsonDamaged("cut") if behavior == "damaged" else FileNotFoundError(2, "its volume is away") if (
+                behavior == "away") else PermissionError(13, "refused just now")
+        return real(root)
+
+    def stopped():
+        return behavior == "stop" and "saved_work" in waits
+
+    def waiting(code, _detail):
+        waits.append(code)
+        clock[0] += 8 if code == "saved_work" else 0
+        return not stopped()
+
+    for owner in (terminal_outbox, terminal_delivery):
+        monkeypatch.setattr(owner, "_read_registry", read_registry)
+    if behavior == "persistent":  # an update that gives up asks under the queue lock: one look there
+        rows, looks = json.loads(before)["running"], []
+        with monkeypatch.context() as patch:
+            patch.setattr("ouroboros.task_results.load_task_result", lambda *_a, **_k: looks.append(1) or read_registry(tmp_path))
+            assert restart_retention.recover_saved_running(rows, tmp_path, transaction={}, cause="update_aborted") == []
+        assert looks == [1]
+    restored = queue.restore_pending_from_snapshot(waiting=waiting, terminalized=(terminalized := []), stop_requested=stopped)
+    assert waits == ["read"] + ["saved_work"] * {"once": 1, "away": 1, "persistent": 4, "damaged": 0, "stop": 1}[behavior]
+    given_up = behavior in ("persistent", "damaged")
+    assert terminalized == (["saved-root"] if given_up else [])
+    assert has_active_intent(tmp_path, "saved-root", strict=True) is given_up
+    if behavior in ("once", "away"):
+        [saved] = workers.PENDING
+        assert saved["_working_recovery"]["source_task_id"] == "saved-root"
+        assert budget_hold_fact(saved)["reason"] == HOLD_SAVED_WORK
+    elif behavior == "stop":
+        assert restored is None and queue.QUEUE_SNAPSHOT_PATH.read_bytes() == before
+        assert queue_snapshot.saved_queue_undecided()
 
 
 def test_a_crash_with_no_teardown_still_recovers_from_the_last_snapshot(tmp_path, monkeypatch):
@@ -1171,7 +1230,7 @@ def test_a_named_schedule_born_continuation_returns_by_itself(tmp_path, monkeypa
             gap.setattr(schedule_occurrence, "_restore_reading", read_with_gap)
             if failures == 1:
                 return restore(waiting=waiting)
-            with pytest.raises(RuntimeError, match="saved task queue could not be restored"):
+            with pytest.raises(RuntimeError, match="saved about one work .digest. could not be read"):
                 restore(waiting=waiting)
         assert not workers.PENDING and not workers.RUNNING
         assert queue_snapshot.saved_queue_undecided() and queue.QUEUE_SNAPSHOT_PATH.read_bytes() == before
@@ -1271,3 +1330,66 @@ def test_work_that_arrived_after_the_returns_were_named_returns_with_them(tmp_pa
     for task_id in late:
         hold = budget_hold_fact(rows[task_id])
         assert (hold is None) if door_named else hold["reason"] == HOLD_SAVED_WORK, (task_id, hold)
+
+
+@pytest.mark.parametrize("before", ["restart", "quit_and_resume", "a_crash_and_a_restart"])
+def test_a_work_that_came_back_still_has_its_one_crash_retry(tmp_path, monkeypatch, before):
+    """A return raises the attempt, and no process has died: the first crash after it goes on from the saved state. The
+    second crash ends the work, also when a Restart stood between the two and the retry was still waiting in the queue."""
+    import queue as stdqueue
+
+    from supervisor import task_reaper, worker_health
+    from supervisor.restart_retention import prepare_restart_returns
+    from tests._worker_recovery_helpers import _make_worker
+    from tests.test_owner_wait_restart import InertProcess
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    _pool_events(workers, monkeypatch)
+    jobs = stdqueue.Queue()
+    for owner, name, value in (
+            (task_reaper, "reap_queue", jobs), (queue, "_reap_queue", jobs), (queue, "_ensure_reaper_started", lambda: None),
+            (workers, "respawn_worker", lambda *_a, **_k: None), (workers, "send_with_budget", lambda *_a, **_k: None),
+            (workers, "_LAST_SPAWN_TIME", 0), (workers, "QUEUE_MAX_RETRIES", 1),
+            (workers, "_reconcile_confirmed_dead_review_owner", lambda *_a: None),
+            (workers, "reconstruct_task_cost", lambda *_a, **_k: {}), (workers, "repo_writer_task_allowed", lambda _task: True),
+            (state, "budget_remaining", lambda *_a, **_k: 5.0)):
+        monkeypatch.setattr(owner, name, value)
+
+    def crashes():
+        wid = int(workers.RUNNING["long"]["worker_id"])
+        workers.WORKERS[wid] = _make_worker(wid=wid, busy_task_id="long", exitcode=-9)
+        workers.ensure_workers_healthy()
+        worker_health.recover_confirmed_dead_worker(jobs.get_nowait())
+
+    def comes_back(by):
+        if by == "restart":
+            prepare_restart_returns(tmp_path, workers.RUNNING, workers.PENDING, transaction_id="tx-1")
+            _ack(tmp_path, "tx-1")
+        _stop_and_boot(queue, workers)
+        if by == "quit":
+            assert queue.resume_budget_paused_task("long")["ok"]
+
+    def goes_on():
+        workers.WORKERS.clear()
+        workers.WORKERS[0] = affirm_ready(workers.Worker(0, InertProcess(), stdqueue.Queue()))
+        workers.assign_tasks()
+        launched = workers.RUNNING["long"]["task"]
+        ctx, limit = _loop_ctx(tmp_path, "long", attempt=launched["_attempt"])
+        assert wc.load_recovery(ctx, launched["_working_recovery"])
+        wc.consume_recovery(ctx, launched["_working_recovery"])
+        wc.save_round(limit, "pre_effect")
+
+    _working_run(tmp_path, workers, "long")
+    if before == "a_crash_and_a_restart":
+        crashes()
+        comes_back("restart")
+    else:
+        comes_back("restart" if before == "restart" else "quit")
+        goes_on()
+        crashes()
+    assert [row["id"] for row in workers.PENDING] == ["long"], load_task_result(tmp_path, "long")
+    goes_on()
+    crashes()
+    ended = load_task_result(tmp_path, "long")
+    assert (ended["status"], ended["reason_code"]) == ("failed", "worker_crash_retry_exhausted") and not workers.PENDING
+    assert "after 2 crash(es)" in ended["result"]

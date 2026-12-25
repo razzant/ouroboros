@@ -100,7 +100,6 @@ def _quiet_other_panic_owners(monkeypatch) -> None:
     monkeypatch.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **kw: SimpleNamespace(
         panic_stop=lambda *, request_only: [], stop_outcome=lambda: None))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda _port: None)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     monkeypatch.setattr(server_control, "_persist_panic_controls", lambda _root: None)
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)

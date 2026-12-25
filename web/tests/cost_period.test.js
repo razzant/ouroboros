@@ -4,6 +4,7 @@ import test from 'node:test';
 import { COST_PERIODS, compactTokens, costPeriodPresentation, mountCostPeriod } from '../modules/cost_period.js';
 import { routePreferencesPresentation } from '../modules/costs.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 // The period view as `GET /api/cost-breakdown?period=7d` answers it (ouroboros/gateway/cost_period.py).
 const VIEW = {
@@ -393,4 +394,22 @@ test('past twenty models one kept button shows the rest and fewer again', async 
     await host.fire('click', { target: more });
     assert.deepEqual([list.querySelectorAll('.costs-period-model').length, host.querySelector('[data-cost-period-more]') === more, more.textContent],
         [21, true, 'Show fewer']);
+});
+
+test('a model\'s and a provider\'s names stay as written and are never asked for; the words around them are', async (t) => {
+    const page = overlayPage(t);
+    const upstream = (provider) => ({ provider, calls: 1, cost: 1 });
+    const host = page.doc.createElement('div');
+    await mountCostPeriod(host, { load: async () => ({ available: true, models: [
+        { model: 'Settings', calls: 2, cost: 2, tokens: { output: 9 }, by_upstream: [upstream('Settings'), upstream('quill-host'), upstream('')] }],
+    cache_writes: [{ class: 'entered_model', detail: 'quill/private-1', calls: 1, write_tokens: 10, write_cost: 1, unshared_calls: 0 },
+        { class: 'system_changed', detail: 'my_story', calls: 1, write_tokens: 10, write_cost: 1, unshared_calls: 0 }],
+    uncached_input: [{ class: 'moved_upstream', detail: 'quill-host -> Settings', calls: 1, uncached_tokens: 5 }] }) }).reload();
+    page.read(host);
+    assert.equal(host.querySelector('.costs-period-name').textContent, 'Settings', 'a model may be called Settings');
+    assert.equal(host.querySelector('.costs-period-upstream-table').querySelector('tbody').children[0].children[0].textContent, 'Settings');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const words of ['A running task switched to this model after {name}', 'Another provider served it ({name})',
+        'A part of the request start changed (my story)', 'By provider ({n})', 'unknown', 'By period']) assert.ok(asked.includes(words), words);
 });

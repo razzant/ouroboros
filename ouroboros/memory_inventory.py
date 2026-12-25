@@ -263,7 +263,8 @@ def terminal_status(row: Mapping[str, Any]) -> Optional[str]:
     """A task's typed terminal row (a host summary or its final report): its status, ``""`` unrecorded; else None."""
     host = row.get("type") in ("task_summary", "project_completion_summary")
     final = row.get("direction") == "out" and not row.get("is_progress") and (
-        row.get("terminal_origin") or row.get("task_terminal_status") or row.get("task_phase") == "finalizing")
+        row.get("terminal_origin") and row.get("delegation_role") != "subagent"  # a helper's names only its words' author
+        or row.get("task_terminal_status") or row.get("task_phase") == "finalizing")
     return str(row.get("status") or row.get("task_terminal_status") or "") if host or final else None
 
 

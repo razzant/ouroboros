@@ -329,7 +329,8 @@ class Memory:
         write_text(path, default)
         return default
 
-    def load_scratchpad_blocks(self) -> List[Dict[str, Any]]:
+    def load_scratchpad_blocks(self, *, strict: bool = False) -> List[Dict[str, Any]]:
+        """The active blocks; [] where there are none and, unless ``strict``, where they could not be read."""
         # Lock the STABLE sidecar (not the data fd): writers atomically replace
         # the data file via rename, so an fd-lock on the data inode would
         # synchronize against an orphaned inode after a swap.
@@ -340,8 +341,10 @@ class Memory:
         try:
             fd = os.open(str(bp) + ".lock", os.O_RDONLY | os.O_CREAT, 0o644)
             _lock_sh(fd)
-            return self._read_scratchpad_blocks_unlocked(bp)
+            return self._read_scratchpad_blocks_unlocked(bp, strict=strict)
         except Exception:
+            if strict:
+                raise
             log.debug("Failed to load scratchpad blocks", exc_info=True)
             return []
         finally:
@@ -353,12 +356,10 @@ class Memory:
                     pass
 
     def _refuse_retired_flat_scratchpad(self) -> None:
-        """A flat pre-block ``scratchpad.md`` without ``scratchpad_blocks.json`` is never written over."""
+        """A flat pre-block ``scratchpad.md`` without ``scratchpad_blocks.json`` is never written over, nor is one that
+        could not be read: that failure is raised."""
         sp, bp = self.scratchpad_path(), self.scratchpad_blocks_path()
-        try:
-            text = "" if bp.exists() or not sp.exists() else read_text(sp).strip()
-        except Exception:
-            text = ""
+        text = "" if bp.exists() or not sp.exists() else read_text(sp).strip()
         if not text or (text.startswith("# Scratchpad\n\nUpdatedAt:") and "(empty" in text):
             return
         append_jsonl(self.journal_path(), {
@@ -373,12 +374,12 @@ class Memory:
         """Append one block. Nothing leaves the active list here: no count, size or age rotation
         (#918); a block leaves only through ``fold_scratchpad_blocks``."""
         self.scratchpad_blocks_path().parent.mkdir(parents=True, exist_ok=True)
-        self._refuse_retired_flat_scratchpad()
         new_block = {"ts": utc_now_iso(), "source": source, "content": content}
         if metadata:
             new_block["metadata"] = dict(metadata)
         stale: Optional[ScratchpadProjectionStale] = None
         try:
+            self._refuse_retired_flat_scratchpad()
             self.mutate_scratchpad_blocks(lambda blocks: [*blocks, new_block])
         except ScratchpadProjectionStale as error:
             stale = error  # the block is in the canonical list; only its projection is behind
@@ -475,9 +476,10 @@ class Memory:
         except Exception as error:
             # The atomic canonical write leaves the complete old file when it raises.
             failure = f"{type(error).__name__}: {error}"
-            if state.get("preserved"):
-                append_jsonl(self.journal_path(), {"ts": utc_now_iso(), "type": "block_fold_failed",
-                                                   "entry_id": state["entry_id"], "error": failure})
+            if state.get("preserved") or not state:  # else the journal itself failed just now
+                append_jsonl(self.journal_path(), {
+                    "ts": utc_now_iso(), "type": "block_fold_failed", "error": failure,
+                    **({"entry_id": state["entry_id"]} if state else {"fold_block": fold})})
             raise ScratchpadFoldFailed("write_failed", failure) from error
         result = {"block": fold, **state}
         try:
@@ -503,7 +505,7 @@ class Memory:
         try:
             fd = os.open(str(bp) + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
             _lock_ex(fd)
-            blocks = self._read_scratchpad_blocks_unlocked(bp)
+            blocks = self._read_scratchpad_blocks_unlocked(bp, strict=True)  # another shape is not written over
             updated = mutator(blocks)
             if not isinstance(updated, list):
                 raise ValueError("scratchpad block mutator must return a list")
@@ -527,10 +529,18 @@ class Memory:
             data = bp.read_text(encoding="utf-8")
         except FileNotFoundError:
             return []
-        blocks = json.loads(data) if data.strip() else []
-        if strict and (not isinstance(blocks, list) or any(not isinstance(block, dict) for block in blocks)):
-            raise ValueError("Scratchpad block source is not a list of blocks")
-        return blocks if isinstance(blocks, list) else []
+        if not strict:
+            blocks = json.loads(data) if data.strip() else []
+            return blocks if isinstance(blocks, list) else []
+        try:  # a file emptied by a crash is no empty list: that one says []
+            blocks = json.loads(data)
+            if isinstance(blocks, list) and all(isinstance(block, dict) for block in blocks):
+                return blocks
+            why = "another value"
+        except ValueError as exc:
+            why = str(exc)
+        raise ValueError(f"memory/scratchpad_blocks.json holds no list of blocks ({why}) and is left as it is. Repair it, or "
+                         "write [] into it to begin with none; memory/scratchpad_journal.jsonl keeps each note")
 
     def _write_scratchpad_markdown(self, blocks: List[Dict[str, Any]]) -> None:
         if not blocks:
@@ -679,7 +689,7 @@ class Memory:
                 predicate=None if newest else matches,
                 newest=newest, skip=max(0, offset) if newest else 0,
                 stamp_matches=chat_history_period(filters),  # a date bound fetches only the bodies it can keep
-                coordinates=seqs,
+                conversation=str(filters.get("conversation_id") or "").strip(), coordinates=seqs,
             )
             # "From latest" is by time: an imported earlier message, stored after newer rows, pages at its send time,
             # and its room's live rows read as the room does whichever of them the filters kept.
@@ -763,7 +773,7 @@ class Memory:
         predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
         room_id: Optional[int] = None, newest: int = 0, skip: int = 0,
         stamp_matches: Optional[Callable[[str], bool]] = None, coordinates: Optional[Dict[int, int]] = None,
-        include_consolidation: bool = True, upper: Optional[int] = None,
+        include_consolidation: bool = True, upper: Optional[int] = None, conversation: str = "",
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """A frozen SQL horizon with honest import/invalid-interval coverage.
 
@@ -772,13 +782,15 @@ class Memory:
         ``newest`` (a whole-stream read without A2A and without a predicate): only that many rows, the newest in
         reading order (``chat_chain.reading_tail``) less the newest ``skip``, with the whole order's count in
         ``matched_rows`` and ``coverage["reading_tail"]["total"]``; a timed room without its reading index reads
-        every row instead (and ``skip`` is the caller's to apply). ``stamp_matches``, ``predicate``'s own date check
-        (``chat_history_period``), scans indexed stamps on a complete import (``chat_chain.dated_rows``).
-        A pending import reads rows in coordinate order. The predicate decides each candidate in that order.
+        every row instead (and ``skip`` is the caller's to apply). On a complete import, A2A aside, ``stamp_matches``,
+        ``predicate``'s own date check (``chat_history_period``), scans indexed stamps (``chat_chain.dated_rows``); else
+        ``conversation``, the exact id it asks for, reads what ``dialogue_conversation_index`` proposes, and a
+        ``predicate`` alone reads every row in windows (``chat_chain.whole_stream``); any other whole-stream
+        read has one reader. The predicate decides each candidate in coordinate order.
         ``coordinates`` receives each kept row's stored coordinate by ``id`` of the returned row.
         Question recovery supplies its own ``upper`` and proves consolidation coverage separately on a miss.
         """
-        from ouroboros import chat_chain, dialogue_store as ds
+        from ouroboros import chat_chain, dialogue_conversation_index, dialogue_store as ds
 
         if upper is None:
             upper = ds.stream_end(self.drive_root, "chat")
@@ -788,10 +800,16 @@ class Memory:
                 if newest > 0 and exclude_a2a and predicate is None and room_id is None else None)
         if tail is None:
             # An unfinished import can still insert below the frozen end while index pages are being read.
-            dated = room_id is None and exclude_a2a and stamp_matches is not None and imported["imported"]
-            source = (chat_chain.dated_rows(self.drive_root, upper=upper, matches=stamp_matches) if dated else
-                      ds.iter_rows(self.drive_root, "chat", upper=upper) if room_id is None else
-                      chat_chain.room_rows(self.drive_root, room_id, upper=upper, gaps=shown))
+            settled = room_id is None and exclude_a2a and imported["imported"]
+            if settled and stamp_matches is not None:
+                source = chat_chain.dated_rows(self.drive_root, upper=upper, matches=stamp_matches)
+            elif settled and predicate is not None:  # an undated filter or search (``chat_history``)
+                source = (dialogue_conversation_index.rows(self.drive_root, conversation, upper=upper) if conversation
+                          else chat_chain.whole_stream(self.drive_root, upper=upper))
+            elif room_id is None:
+                source = ds.iter_rows(self.drive_root, "chat", upper=upper)
+            else:
+                source = chat_chain.room_rows(self.drive_root, room_id, upper=upper, gaps=shown)
             entries = []
             for entry in source:
                 if (not (exclude_a2a and is_a2a_chat_id(entry.row.get("chat_id")))

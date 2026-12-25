@@ -162,7 +162,7 @@ def test_finalizer_promotes_prefix_ttl_on_direct_anthropic(monkeypatch):
     monkeypatch.setattr(
         requests,
         "post",
-        lambda _url, headers=None, json=None, timeout=None: (
+        lambda _url, headers=None, json=None, timeout=None, stream=False: (
             captured.update({"payload": json})
             or SimpleNamespace(status_code=200, reason="OK", json=lambda: {
                 "content": [{"type": "text", "text": "ok"}], "usage": {},
@@ -211,7 +211,7 @@ def _send_direct_anthropic(monkeypatch, messages, tools):
     monkeypatch.setattr(
         requests,
         "post",
-        lambda _url, headers=None, json=None, timeout=None: (
+        lambda _url, headers=None, json=None, timeout=None, stream=False: (
             captured.update({"payload": json})
             or SimpleNamespace(status_code=200, reason="OK", json=lambda: {
                 "content": [{"type": "text", "text": "ok"}], "usage": {},
@@ -522,6 +522,7 @@ def test_global_ttl_docstrings_name_every_consumer():
     # admission fallback; ``usage_accounting._reservation_cost`` reaches it through that helper.
     assert consumers == [
         "ouroboros/_usage_cache_splits.py",
+        "ouroboros/claudexor_model_source.py",
         "ouroboros/effort_evidence.py",
         "ouroboros/llm_attempt.py",
         "ouroboros/tools/review_helpers.py",
@@ -539,6 +540,7 @@ def test_global_ttl_docstrings_name_every_consumer():
         "_normalize_payload_cache_ttl",
         "cached_prompt_blocks",
         "session_prompt_cache_ttl_request",
+        "cache_choices",
         "_reservation_cost",
     ):
         assert name in resolver_doc, f"config's docstring omits the {name} consumer"
@@ -557,7 +559,7 @@ def test_cache_write_split_harvested_and_priced_per_tier(monkeypatch):
     monkeypatch.setattr(
         requests,
         "post",
-        lambda _url, headers=None, json=None, timeout=None: SimpleNamespace(
+        lambda _url, headers=None, json=None, timeout=None, stream=False: SimpleNamespace(
             status_code=200, reason="OK", json=lambda: {
                 "content": [{"type": "text", "text": "ok"}],
                 "usage": {
@@ -712,7 +714,7 @@ def test_finalizer_reduces_over_cap_breakpoints_and_discloses_the_reduction(monk
     monkeypatch.setattr(
         requests,
         "post",
-        lambda _url, headers=None, json=None, timeout=None: (
+        lambda _url, headers=None, json=None, timeout=None, stream=False: (
             captured.update({"payload": json})
             or SimpleNamespace(status_code=200, reason="OK", json=lambda: {
                 "content": [{"type": "text", "text": "ok"}], "usage": {},
@@ -786,7 +788,7 @@ def test_finalizer_never_mutates_caller_owned_messages_or_tools(monkeypatch):
     assert tools == frozen_tools
 
 
-def test_finalizer_reports_the_same_ttl_on_all_four_transport_branches(monkeypatch):
+def test_finalizer_reports_the_same_ttl_on_both_transport_branches(monkeypatch):
     from types import SimpleNamespace
 
     class _Resp:
@@ -797,35 +799,21 @@ def test_finalizer_reports_the_same_ttl_on_all_four_transport_branches(monkeypat
         def close(self):
             pass
 
-        async def aclose(self):
-            pass
-
     client = LLMClient(api_key="unused")
     fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=None)))
     monkeypatch.setattr(client, "_get_remote_client", lambda _target: fake_client)
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda _target: fake_client)
     monkeypatch.setattr(client, "_make_no_proxy_client", lambda _target, timeout=None: (fake_client, _HttpClient()))
-    monkeypatch.setattr(client, "_make_no_proxy_async_client", lambda _target, timeout=None: (fake_client, _HttpClient()))
     monkeypatch.setattr(
         client, "_create_chat_completion_with_retries",
         lambda _create, _kwargs, _target: _Resp(),
     )
 
-    async def _fake_async(_create, _kwargs, _target):
-        return _Resp()
-
-    monkeypatch.setattr(client, "_create_chat_completion_with_retries_async", _fake_async)
-
     ttls = [
         client.chat(_review_pack(), "anthropic/claude-fable-5")[1].get("prompt_cache_ttl"),
         client.chat(_review_pack(), "anthropic/claude-fable-5", no_proxy=True)[1].get("prompt_cache_ttl"),
-        asyncio.run(client.chat_async(_review_pack(), "anthropic/claude-fable-5"))[1].get("prompt_cache_ttl"),
-        asyncio.run(
-            client.chat_async(_review_pack(), "anthropic/claude-fable-5", no_proxy=True)
-        )[1].get("prompt_cache_ttl"),
     ]
 
-    assert ttls == ["1h", "1h", "1h", "1h"]
+    assert ttls == ["1h", "1h"]
 
 
 # ---------------------------------------------------------------------------
@@ -1522,8 +1510,6 @@ def test_review_seat_usage_flows_through_substrate_once(tmp_path):
     """Behavioral pin for the v6.69.0 dedup: one seat call → exactly one
     llm_usage event, emitted by the review substrate per-slot path (the former
     job-level re-emit of the scope role is gone with the role)."""
-    import asyncio
-
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.tools.review_multi_model import _query_model
 

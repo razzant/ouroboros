@@ -17,7 +17,7 @@ may load an env file; Ouroboros does not. A direct server uses its checkout (Res
 refuses before the stop if dependencies or the import fail) and
 `<APP_ROOT>/data`; while DATA_DIR is unset and `~/Ouroboros/data` holds memory (or cannot
 be examined), it exits 2 naming both choices: that data with the old
-`<APP_ROOT>/data/settings.json`, or `<APP_ROOT>/data` (ARCHITECTURE §7).
+`<APP_ROOT>/data/settings.json`, or `<APP_ROOT>/data` (ARCHITECTURE §7.1).
 
 `OUROBOROS_SERVER_PORT` defaults to 8765; fallback skips Host Service/local-model
 ports. An `OUROBOROS_SERVER_HOST` that does not open here moves to no other port or
@@ -312,12 +312,10 @@ data stay; packages that lived only in the old venv do not.
 a missing password only warns and the gate then admits every request, so a
 published port without it exposes the whole owner surface. The recipes publish on
 `127.0.0.1`; set the password before publishing further, or keep the port
-unpublished. Packaging adds no stronger boundary of its own. A start that cannot
-read `settings.json` keeps the last answer the gate knew: the same password, or
-the same open door. The very first start of this version knows no answer yet. If it meets
-an unreadable file and finds a session key of an earlier version (somebody used the sign-in
-form), nobody signs in from the network until the file is repaired or the server is started
-with `OUROBOROS_NETWORK_PASSWORD`; without such a key the door stays open. To publish on another
+unpublished. Packaging adds no stronger boundary of its own. After a start that cannot
+read `settings.json` nobody signs in from the network, with a password saved there or
+without one, until the file is repaired or the server is started with
+`OUROBOROS_NETWORK_PASSWORD`; the sign-in page says so. To publish on another
 address, pass a password of your own and replace `192.168.1.20` with the server's own
 address: the shell refuses this command while the variable is unset or empty, and
 without `--service-ports` only its own `-p` applies. Like every one-off below, it

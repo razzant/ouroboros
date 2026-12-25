@@ -86,7 +86,7 @@ from ouroboros.skill_starter import (
     reset_selection_for_completion,
 )
 from ouroboros.settings_setup_contract import (
-    ONBOARDING_COMPLETED_KEY, TIERS_READ_FIELD, completion_facts, local_routing_flags,
+    CONNECTIONS_READ_FIELD, ONBOARDING_COMPLETED_KEY, TIERS_READ_FIELD, completion_facts, local_routing_flags,
     parse_completion_attempt, parse_subscription_intent, setup_tier_read_token, validate_setup_choices,
 )
 from ouroboros.subscription_install_presets import (
@@ -755,7 +755,7 @@ def _held_roles(body: Mapping[str, Any], settings: Mapping[str, Any],
     operator = operator_variables(skill_environ(), set(_role_keys()) - stored.keys() - {_SAFETY_KEY})
     held = {**operator, **{key: stored[key] for key in _role_keys() if key in stored and (stored[key] or key != _MAIN_KEY)}}
     lanes = local_routing_flags(str(body.get("LOCAL_ROUTING_MODE") or "").strip(),
-                                bool(str(body.get("LOCAL_MODEL_SOURCE") or "").strip()))
+                                bool(str(body.get("LOCAL_MODEL_SOURCE") or "").strip()), settings)
     for role, local in zip(("main", "light", "consciousness", "fallback"), lanes):
         if not local and box_checked(settings.get(f"USE_LOCAL_{role.upper()}")):
             held.pop(MODEL_ROLE_SETTINGS[role], None)
@@ -787,6 +787,18 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     # Like bootstrap and the starter list, ``read`` is the current document with operator env, not our old mirrors.
     # It wrote nothing; only completion persists the compatibility upgrades first (``migrate=True``).
     old_settings = dict(read)
+    if CONNECTIONS_KEY in body and CONNECTIONS_READ_FIELD in body:
+        # A full list can echo a blank from another window. Bind the read before restoring keys;
+        # _write_precondition already protects this deciding read through the write.
+        from ouroboros.gateway.owner_settings import check_setting_tokens
+
+        token = body[CONNECTIONS_READ_FIELD]
+        if not isinstance(token, str):
+            return old_settings, {}, set(), {}, f"{CONNECTIONS_READ_FIELD} must be the setup read token."
+        try:
+            check_setting_tokens(dict(stored), {CONNECTIONS_KEY: token}, effective=old_settings)
+        except SettingsChangedElsewhere as exc:
+            raise LaunchRowsChanged("API connections changed. Reload setup before saving your changes.") from exc
     # The read shows the local-only choice as Main's local label, never a chain. A body that names Fallbacks untouched
     # (``propose_models``, ``initialState.localFallbackOnly``) or leaves it out authors none: the label is judged and
     # saved as the blank it reads, which stays the install's own with the box ticked or cleared.

@@ -1,7 +1,6 @@
 """Targeted tests for Commit C3: wire differential mind layer shedding, observed_refusal, and honest preflight receipt."""
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from pathlib import Path
@@ -340,36 +339,38 @@ def test_shedding_guards_owner_words_single_send_inflight_402_output_and_pinned_
     assert sp.mind_layer_shed_kwargs(target_ss, {}, failure=_HttpError("prohibited due to a violation of provider terms of service", status_code=403)) is None
     assert sp.mind_layer_shed_kwargs(target_ss, {}, failure=_HttpError("midstream", status_code=400, model_output_received=True)) is None
 
-    # 4. Under real OUROBOROS_SETTINGS_SHA256 pin, async shedding rescues cleanly without crashing!
+
+def test_shedding_rescues_a_call_under_pinned_settings(isolated_root, monkeypatch):
+    """Under a real OUROBOROS_SETTINGS_SHA256 pin the refused layer is left out of the same call and of the next one."""
     import hashlib
     from ouroboros import config as _cfg
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    route_key = "openrouter@or-anth::anthropic/claude-opus-5.5"
+    client = LLMClient(api_key="sk-or-test")
+    sp.save_serving_preference(route_key, {"ignore": ["Anthropic"]}, by="mind", drive_root=isolated_root)
     settings_file = isolated_root / "settings.json"
     settings_bytes = b"{}\n"
     settings_file.write_bytes(settings_bytes)
     monkeypatch.setattr(_cfg, "SETTINGS_PATH", settings_file)
     monkeypatch.setenv("OUROBOROS_SETTINGS_SHA256", hashlib.sha256(settings_bytes).hexdigest())
-    target_async = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
-    routing_async = llm_routing.openrouter_chat_routing(target_async, [], drive_root=isolated_root)
+    target = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    routing = llm_routing.openrouter_chat_routing(target, [], drive_root=isolated_root)
+    assert routing.get("ignore")
+    kwargs = {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}],
+              "extra_body": {"provider": routing}}
 
-    async def create_async(**kwargs):
+    def create(**kwargs):
         prov = (kwargs.get("extra_body") or {}).get("provider") or {}
         if prov.get("ignore"):
             raise _HttpError("No endpoints available", status_code=404)
-        return _OkResponse("async-rescued")
+        return _OkResponse("rescued")
 
-    resp_async = asyncio.run(
-        client._create_chat_completion_with_retries_async(
-            create_async,
-            {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"provider": routing_async}},
-            target_async,
-        )
-    )
-    assert resp_async.model_dump()["choices"][0]["message"]["content"] == "async-rescued"
+    resp = client._create_chat_completion_with_retries(create, kwargs, target)
+    assert resp.model_dump()["choices"][0]["message"]["content"] == "rescued"
     # Pinned fallback cache now yields on next dispatch too!
-    target_async2 = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
-    routing_async2 = llm_routing.openrouter_chat_routing(target_async2, [], drive_root=isolated_root)
-    assert "ignore" not in routing_async2
-    assert target_async2["_routing_provenance"]["_drop_code"] == "serving_layer_refused"
+    following = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    assert "ignore" not in llm_routing.openrouter_chat_routing(following, [], drive_root=isolated_root)
+    assert following["_routing_provenance"]["_drop_code"] == "serving_layer_refused"
 
 
 def test_preflight_receipt_discloses_catalog_scope_and_recent_empirical_stats(isolated_root, monkeypatch):
@@ -521,6 +522,34 @@ def test_a_request_whose_saved_preferences_were_not_read_does_not_leave(unread, 
     assert refused.value.presend_guidance == f"vendor/model was not asked. {sp.UNREADABLE_WORDS}"
     assert classify_llm_exception(refused.value).kind != HOST_DISPATCH_WITHHELD, "a fallback elsewhere may answer"
     unread.repair()
+    _chat("openrouter::vendor/model", "sync")
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("rule", ['{"data_collection": "deny"', "{'data_collection': 'deny'}", "resiliance"])
+def test_nothing_leaves_for_openrouter_under_an_owner_rule_nobody_can_use(isolated_root, monkeypatch, rule):
+    """A brace lost in a launch variable was no rule at all, and the words went to any host. This route alone waits."""
+    from ouroboros.llm_attempt import ROUTING_REFUSED, RoutingRefusal
+    from ouroboros.llm_openai_compatible import openrouter_web_search_server_tool
+    from tests._openrouter_wire import _chat, _keepalive_wire, _peer
+
+    sent = []
+    _keepalive_wire(monkeypatch, _peer(sent))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+    monkeypatch.setattr(LLMClient, "_get_supported_parameters", lambda *a, **k: None)
+    monkeypatch.setenv("OUROBOROS_OR_PROVIDER", rule)
+    for send in (lambda: _chat("openrouter::vendor/model", "sync"),
+                 lambda: openrouter_web_search_server_tool(api_key="fixture", model="vendor/model", query="words",
+                                                           search_context_size="low", _recovery=lambda *a, **k: sent.append(a))):
+        with pytest.raises(RoutingRefusal) as refused:
+            send()
+        assert not sent and refused.value.code == ROUTING_REFUSED and "OUROBOROS_OR_PROVIDER" in refused.value.presend_guidance
+    monkeypatch.setenv("OUROBOROS_OR_PROVIDER", '{"data_collection": "deny"}')
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps(  # a row edited by hand holds its own requests alone
+        [{"kind": "openrouter", "name": "byok", "api_key": "fixture", "provider_routing": rule}]))
+    with pytest.raises(RoutingRefusal, match="provider_routing of this connection"):
+        _chat("openrouter@byok::vendor/model", "sync")
+    assert not sent
     _chat("openrouter::vendor/model", "sync")
     assert len(sent) == 1
 

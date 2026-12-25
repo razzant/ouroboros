@@ -21,6 +21,7 @@ import pytest
 from ouroboros.contracts import record_contract as rc
 from ouroboros.event_usage import event_token_counts
 from ouroboros.tools.tool_result import ToolResult
+from ouroboros.utils import error_fields
 from tests._tool_call_log_shared import _Registry, _call, _rows
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -123,6 +124,8 @@ def _literal_keys(source: str, type_value: str, **arguments: ast.Dict) -> list[s
                 # The shared normalizer guarantees all four keys even with no
                 # evidence. Its nullable behavior is exercised below/at runtime.
                 return set(event_token_counts({}))
+            if isinstance(node.func, ast.Name) and node.func.id == "error_fields":
+                return set(error_fields(ValueError("x")))  # the masked error always, a traceback where one is given
             return set()
         if not isinstance(node, ast.Dict):
             return set()

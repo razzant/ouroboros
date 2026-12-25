@@ -241,7 +241,8 @@ def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any],
     ``source`` says where its credential is read from now: the saved document, the environment (a key the
     document leaves unset, GigaChat's launch token), or nowhere yet. A compatible
     endpoint that refused prompt-cache hints and was learned without them carries
-    ``cache_hints: {refused, learned_at}`` (``request_wire_contract.endpoint_cache_hint_refusal``);
+    ``cache_hints: {refused, learned_at}`` for the connection's repair namespace
+    (``request_wire_contract.endpoint_cache_hint_refusal``);
     a private one carries ``unidentified``: its ``/v1`` admission at the endpoint it has (``consent``, ``prior``
     or none), the Ollama read at its address and what its own last check identified there
     (``llm_ollama_guard.connection_facts``). A named row whose id is in ``launched`` (``launch_connection_ids``)
@@ -397,7 +398,7 @@ def _compatible_facts(route: RouteParts, read: Reader, row: Mapping[str, Any]) -
 
     get = row.get if route.connection else lambda field: read(PROVIDER_KINDS[route.kind].flat_key(field), "")
     base_url = _compatible_address(route, read, row)
-    learned = endpoint_cache_hint_refusal(route.kind, base_url)
+    learned = endpoint_cache_hint_refusal(route.kind, base_url, profile=profile_of(row))
     return {**({"cache_hints": {"refused": True, "learned_at": learned}} if learned else {}),
             **connection_facts(connection_id(route.kind, route.connection), base_url, get(CONSENT_FIELD))}
 
@@ -464,11 +465,17 @@ def connection_references(settings: Mapping[str, Any]) -> list[dict]:
     return out
 
 
+def routing_rule_error(what: str, value: Any) -> str:
+    """Why this value of ``what`` is not saved as an OpenRouter provider rule: it would be none, and nobody would say so."""
+    from ouroboros.llm_route_options import ROUTING_RULE_SHAPE, routing_rule
+
+    return f"{what} {ROUTING_RULE_SHAPE}" if routing_rule(value) is None else ""
+
+
 def normalize_connections(raw: Any) -> tuple[list[dict], str]:
     """``(rows, error)`` for a saved ``OUROBOROS_CONNECTIONS``: the shape every reader
     relies on, or the first problem as one owner-facing sentence (nothing saved)."""
     from ouroboros.llm_ollama_guard import CONSENT_FIELD, consent_token
-    from ouroboros.llm_routing import _OR_PROVIDER_PRESETS
 
     if isinstance(raw, str):
         try:
@@ -506,24 +513,14 @@ def normalize_connections(raw: Any) -> tuple[list[dict], str]:
                 return [], f"{where}: {field} must be text."
             if error := choice_error(kind, field, row.get(field)):
                 return [], f"{where}: {field} {error}."
-        routing = row.get("provider_routing")
-        if routing not in (None, "") and not isinstance(routing, dict) and not (
-                isinstance(routing, str) and (routing.strip().lower() in _OR_PROVIDER_PRESETS
-                                              or isinstance(_json_object(routing), dict))):
-            return [], f"{where}: provider_routing must be a preset ({', '.join(_OR_PROVIDER_PRESETS)}) or a JSON object."
+        if error := routing_rule_error(f"{where}: provider_routing", row.get("provider_routing")):
+            return [], error
         if "profile" in row and (error := row_error({**row, "kind": kind})):
             return [], f"{where}: {error}."
         # A consent is saved as the id of the endpoint it names, never that URL.
         consent = {CONSENT_FIELD: consent_token(row[CONSENT_FIELD])} if _text(row.get(CONSENT_FIELD)) else {}
         rows.append(canonical_row({**row, **consent, "kind": kind, "name": name}))
     return rows, ""
-
-
-def _json_object(text: str) -> Any:
-    try:
-        return json.loads(text)
-    except ValueError:
-        return None
 
 
 # --- the saved connection an attempt dispatched on -----------------------------------------------------------------

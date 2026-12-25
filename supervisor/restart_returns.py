@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import time
 from contextlib import contextmanager
 from functools import partial
 from typing import Any
@@ -39,26 +40,56 @@ def require_return_read_answer(exc: Exception) -> bool:
     return False
 
 
-def _retry_return_read(waiting, task_id, operation, /, *args, **kwargs):
-    """Retry one selected boot return's unanswered observation, never a freeze or a queue effect."""
-    try:
-        return operation(*args, **kwargs)
-    except Exception as exc:
-        if not return_read_gap(exc) or (waiting is not None and not waiting(
-                "unreadable", f"saved work task:{task_id}: {exc}")):
-            raise
-    return operation(*args, **kwargs)
+RESTORE_PATIENCE_SEC = 25.0  # how long one start asks again about interrupted work before it gives any up; a last pause may add to it
 
 
-def return_reader(waiting, task_id):
+class RestoreStopped(Exception):
+    """The start was stopped while it asked again: nothing is decided about that work."""
+
+
+def patience_until() -> float:
+    return time.monotonic() + RESTORE_PATIENCE_SEC
+
+
+def _retry_return_read(waiting, task_id, until, operation, /, *args, **kwargs):
+    """Ask an unanswered observation again, never a freeze or a queue effect: once for a selected boot return
+    (``until`` 0), whose second failure keeps the queue; for a start's other work, all of it together, until then.
+    A damaged file is no passing failure there."""
+    from ouroboros.utils import JsonDamaged
+
+    looks = 0
+    while True:
+        try:
+            return operation(*args, **kwargs)
+        except Exception as exc:
+            looks += 1
+            exc.saved_work = task_id  # for the words of a start that ends over it (``unread_work_words``)
+            over = time.monotonic() >= until if until and waiting is not None else looks > 1
+            if over or not return_read_gap(exc) or until and isinstance(exc, JsonDamaged):
+                raise
+            if waiting is not None and not waiting("saved_work" if until else "unreadable", f"saved work task:{task_id}: {exc}"):
+                if until:
+                    raise RestoreStopped(task_id) from exc
+                raise
+
+
+def unread_work_words(exc: Exception) -> str:
+    """What a start that one named work's unread record ended says; ``""`` for any other failure. The queue is whole
+    then: whoever put a backup in its place would lose the newer work in it. No path: ``/api/health`` tells it to anybody."""
+    work, cause = getattr(exc, "saved_work", ""), getattr(exc, "strerror", "") or type(exc).__name__
+    return work and (f"What Ouroboros saved about one work ({work}) could not be read ({cause}). The saved task queue is whole, "
+                     "so do not replace it. Make sure Ouroboros can read its data folder (the log names the file), then restart Ouroboros.")
+
+
+def return_reader(waiting, task_id, until=0.0):
     """A per-row reader for boot assessment off Q; the callback owns wait and stop policy."""
-    return partial(_retry_return_read, waiting, task_id)
+    return partial(_retry_return_read, waiting, task_id, until)
 
 
 def read_selected_return_result(read, root, task_id):
     from ouroboros.store import acquisition_budget
     with acquisition_budget(0):  # Late admission under Q: one immediate retry, no wait callback.
-        return _retry_return_read(None, task_id, read, root, task_id, strict=True)
+        return _retry_return_read(None, task_id, 0.0, read, root, task_id, strict=True)
 
 
 def update_list_taken() -> bool:

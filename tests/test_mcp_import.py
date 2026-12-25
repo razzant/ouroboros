@@ -22,8 +22,8 @@ from starlette.testclient import TestClient
 
 from ouroboros import mcp_client
 from ouroboros.mcp_import import preview_import
+from tests._mcp_task_harness import SERVER, rows
 from tests.test_mcp_headers_loopback import start_asgi
-from tests.test_mcp_task_session import SERVER, rows
 from tests.test_mcp_ui_static import _node_bin
 from tests.test_settings_secret_mask import settings_client  # noqa: F401
 
@@ -92,6 +92,20 @@ def test_malformed_entries_are_problems_not_partial_imports(raw, problem):
     assert not entry["action"] and entry["patch"] == {}
     assert any(problem in text for text in entry["problems"]), entry["problems"]
     assert CUSTOM not in displayed(entry)
+
+
+@pytest.mark.parametrize("name", [
+    "OUROBOROS_BROWSER_GUARD", "OUROBOROS_BROWSER_GUARD_TOKEN", "OUROBOROS_MCP_STEP_STOP",
+    "Ouroboros_Mcp_Step_Stop_Token",
+])
+def test_the_preview_refuses_the_hosts_reserved_env_names_as_the_loader_does(name):
+    raw = {"command": "npx", "env": {"PLAIN": "1", name: ENV_SECRET}}
+    refusals = []
+    assert mcp_client.normalize_server_config({"id": "a", "transport": "stdio", **raw}, errors=refusals) is None
+    entry = entries({"mcpServers": {"a": raw}})["a"]
+    assert refusals == [f"MCP_CONFIG_ERROR: {problem}" for problem in entry["problems"]]
+    assert name.upper() in entry["problems"][0].upper() and "reserved for the host's" in entry["problems"][0]
+    assert not entry["action"] and entry["patch"] == {} and ENV_SECRET not in displayed(entry)
 
 
 @pytest.mark.parametrize("text, error", [
@@ -581,7 +595,7 @@ def test_setup_document_becomes_a_listed_held_server_through_import_enable_and_s
         assert facts["preview_request"] == {"text": document, "servers": []}  # the empty editor's own request
         assert facts["status"] == "1 of 1 server can be applied." and facts["apply_label"] == "Apply 1"
         shown = facts["entries"][0]
-        for fact in ("chrome_browser", "Add (off)", "Server ID chrome_browser", "Local process (stdio)", "2 arguments",
+        for fact in ("chrome_browser", "Add (off)", "Server ID", "Local process (stdio)", "2 arguments",
                      "task_session: a task’s calls share one running server process",
                      "browser_policy: that process gets a private local address and token"):
             assert fact in shown, (fact, shown)

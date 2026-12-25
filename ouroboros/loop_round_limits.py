@@ -224,9 +224,10 @@ def _drain_incoming_messages(
     _owner_msg_seen: set,
     owner_ctx: Any = None,
     defer_content_ack: bool = False,
-    place_live_runs: bool = False,
+    place_live_runs: bool = False, closing: bool = False,
 ) -> Dict[str, Any]:
-    """Injects dialogue; returns typed keys: controls to act on and facts of this delivery.
+    """Injects dialogue; returns typed keys: controls to act on and facts of this delivery. ``closing``: the read before
+    an answer leaves (``owner_mailbox.read_before_close``).
 
     ``defer_content_ack``: transcript content (including closure reasons) is ACKed once
     a saved state holds it (``working_checkpoint``: the next ``ready`` save, a
@@ -241,7 +242,7 @@ def _drain_incoming_messages(
     arrivals: List[int] = []  # positions of my human's rows this drain delivered (typed, never merged)
     from ouroboros.answer_facts import OWNER_CARD_INPUT, accepted_answer_stamp, card_input, mark_press_arrival, submission_evidence_lines
     from ouroboros.loop_messages import owner_input_revision, void_unread_answers
-    from ouroboros.owner_held_state import input_standings, read_restored_rows, settle_carried_files, stamp_input
+    from ouroboros.owner_held_state import UNREADABLE, input_standings, leave_unread, read_restored_rows, settle_carried_files, stamp_input
 
     recovering = bool(getattr(owner_ctx, "_restore_accepted_owner_mail", False))
     revision = owner_input_revision(owner_ctx) if recovering else None
@@ -284,7 +285,7 @@ def _drain_incoming_messages(
         from ouroboros.owner_mailbox import (
             KIND_CARD_INPUT, KIND_FINALIZE_NOW, KIND_HURRY, KIND_OWNER_MODEL, KIND_OWNER_PAUSE, KIND_OWNER_TEXT,
             KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED, KIND_TASK_MESSAGE, PROVENANCE_AGENT_NOTE, acknowledge_transcript_entry,
-            asks_this_work, deliver_quiz_answer, drain_owner_entries,
+            asks_this_work, deliver_quiz_answer, drain_owner_entries, read_before_close,
         )
         from ouroboros.loop_messages import append_addressed_task_message
 
@@ -292,18 +293,19 @@ def _drain_incoming_messages(
             owner_ctx._loop_mailbox_seen_ids = _owner_msg_seen
         attempt = getattr(owner_ctx, "task_attempt", None) or (1 if owner_ctx is not None else None)
         status = {}
-        entries = drain_owner_entries(drive_root, task_id, _owner_msg_seen, attempt, _read_status=status)
-        if place_live_runs and status.get("read_failed"):
+        _owner_msg_seen -= {mark[len(UNREADABLE):] for mark in _owner_msg_seen if mark.startswith(UNREADABLE)}
+        entries = (read_before_close if closing else drain_owner_entries)(
+            drive_root, task_id, _owner_msg_seen, attempt, _read_status=status)
+        if status.get("read_failed"):
             controls["mailbox_read_failed"] = True
         for entry in entries:
             kind = entry.get("kind") or KIND_OWNER_TEXT
+            if kind == "relay_entry" and leave_unread(owner_ctx, entry, controls, _owner_msg_seen):
+                continue
             if asks_this_work(entry):
                 controls["asks_this_work"] = True  # the typed ask that ends a retry's own pause (``interrupted_retry_after``)
             if kind == "relay_entry":
                 from ouroboros.owner_relay import inject_relay
-                if entry.get("host_carried") and getattr(owner_ctx, "_task_acceptance_sealed_fence_token", None):
-                    _owner_msg_seen.discard(entry.get("msg_id"))  # a sealed close leaves a carried row as unread mail
-                    continue
                 start = len(messages)
                 if shown := inject_relay(owner_ctx, entry, messages):  # rows addressed to this work, read by no round
                     controls["owner_carried_addressed"] = controls.get("owner_carried_addressed", []) + shown
@@ -950,7 +952,7 @@ def _handle_owner_stop_finalization(
         _loop()._finalize_forced_services(ctx, llm_trace)
         ctx.accumulated_usage.update(execution_status="failed", reason_code=REASON_OWNER_REQUESTED_FINALIZATION)
         return _loop()._forced_fallback_result(
-            ctx, llm_trace, candidate.full_text if candidate is not None else _loop().with_kept_answer(ctx, fallback),
+            ctx, llm_trace, candidate.full_text if candidate is not None else fallback,
             REASON_OWNER_REQUESTED_FINALIZATION,
             **({"retained_source": "owner_stop_retained_candidate"} if candidate is not None
                else {"source": "owner_stop_window_elapsed"}),
@@ -1185,9 +1187,8 @@ def _handle_model_wait_control(
     _loop()._finalize_forced_services(ctx, trace)
     ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
     line = "⚠️ The model wait ended on the task's stop or deadline; no further model call was made."
-    fallback = (_loop().with_kept_answer(ctx, line) if _loop()._live_delivery_candidate(ctx) is not None else
-                _loop()._last_assistant_text(ctx.messages) or line)
-    result = no_call_answer(ctx, trace, fallback, reason_code, source="model_wait_control",
+    fallback = "" if _loop()._live_delivery_candidate(ctx) is not None else _loop()._last_assistant_text(ctx.messages)
+    result = no_call_answer(ctx, trace, fallback or line, reason_code, source="model_wait_control",
                             retained_source="model_wait_retained_candidate")
     result[2].setdefault("forced_finalization", {}).update(
         control_reason=reason, operation_id=str(getattr(error, "operation_id", "") or ""),
@@ -1366,6 +1367,7 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
     from ouroboros.context_budget import ContextReclaimRequest
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.context_source_view import emergency_address_view
+    from ouroboros.window_learning import read_room
 
     measurement = disposition.measurement
     tool_ctx = ctx.tools._ctx
@@ -1394,15 +1396,14 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
         measure_candidate=measure_candidate,
         trace_refs_by_tool_call_id=reclaim_trace_refs(tool_ctx),
         drive_root=pathlib.Path(ctx.drive_root or ctx.drive_logs.parent), task_id=ctx.task_id,
-        usable_input=(measurement.capacity_total_tokens - measurement.response_reserve_tokens
-                      if measurement.capacity_total_tokens is not None else None),
+        usable_input=read_room(ctx, disposition),
         **({"release_shown_chosen": bool(policy.get("provider_refused"))}
            if policy and rung == "bodies" else {}),
     )
     if receipt.status == "applied":
         from ouroboros.context_renewal import publish_reclaimed_transcript
 
-        publish_reclaimed_transcript(ctx, rebuilt, by=f"{'refusal_pass' if cause == 'context_size' else cause}:{rung}")
+        publish_reclaimed_transcript(ctx, rebuilt, by=f"{(policy or {}).get('by', 'refusal_pass') if cause == 'context_size' else cause}:{rung}")
         if policy is not None:
             policy["facts_priced"] = True
     elif first:
@@ -1430,7 +1431,7 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
     mode = str(ctx.active_context_mode or "max")
     before = plan.projection(mode)
     capacity = measurement.capacity_total_tokens
-    from ouroboros.window_learning import route_schema_trials
+    from ouroboros.window_learning import in_walk, route_schema_trials
     trials = (route_schema_trials(ctx.tools, ctx.messages, ctx.tool_schemas, mode, plan.model, plan.provider == "local")
               if capacity is not None else None)
     unread = start_unread(ctx.tools._ctx, getattr(ctx, "accumulated_usage", None))
@@ -1446,7 +1447,7 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
                             else max(1, int(measurement.capacity_deficit_tokens or 0))),
             **({"slack_tokens": int(room)} if room else {}),
             unsent_start=unread, **{name: True for name, asked in (
-                ("telling_floor", telling_floor), ("tellings_only", tellings_only), ("last_forms", last_forms)) if asked},
+                ("telling_floor", telling_floor), ("tellings_only", tellings_only), ("last_forms", last_forms), ("long_to_nano", in_walk(ctx))) if asked},
         )
     def carried(view):  # what a request holds of memory: its system text and the program data row beside the transcript
         return view.system_content_json, getattr(view, "room_data", "")

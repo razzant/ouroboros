@@ -174,7 +174,8 @@ def test_control_between_receipt_and_put_wins_and_settles_the_receipt_typed(env,
     notice = meta["notice"]
     assert notice["template"] == meta["error"] and not notice["values"]
     if control == "sealed":  # a dynamic cause stays out of the template, too
-        assert "sealed" not in text and "(sealed)" in notice["details"] and notice["details"].endswith(code)
+        cause = "the task tree is closing after its author stopped it"
+        assert cause not in text and cause in notice["details"] and notice["details"].endswith(code)
     else:
         assert ("cancellation" if control == "stop" else "paused") in text and notice["details"] == code
     # Once the saved queue is owned and the store writes again, recovery settles it once.

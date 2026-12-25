@@ -236,9 +236,10 @@ A lost send closes on a matching `absent` read or on a repeated bound release re
 addressed answer, and never authorize a second START.
 Missing proof or routes opens no release intent. A later engine upgrade does not give the host ownership of an old entry: registrations left without creation evidence stay for manual resolution.
 
-Each start holds its registration through binding or refusal without monopolizing it during imports.
-Bound reviewers, adopters too, still use it to read the terminal answer: release can archive every run
-on that registration. A live reader can retire it after the last read; a deferred read keeps its collector (§6.3).
+Each start holds its registration until its run binds or is refused, without keeping it from other starts while it imports.
+A reviewer's bound run, whether it created the registration or adopted it, goes on holding it until its terminal answer
+is saved, because a release can archive every run under that registration. A live review may release right after its
+save; an answer still to be read keeps the registration for whoever collects it later (ARCHITECTURE §6.9).
 Another project's `execution.workspaceRoot` can hold it without owning it (`delegate_workspace_hold`). Only a bound
 `candidateMatch` of `different` for the path as sent, or `absent`, frees that use. Missing or inconclusive evidence
 holds. No comparison rides a START. Older requests use the execution folder or fall back to the scope or thread root.
@@ -539,7 +540,7 @@ before the posting mark. If it cannot confirm them, no run request or linked wor
 leave (`linked_inputs_withdrawn`), though the folder may have transferred. Unsent
 cleanup retires the copy and closes the permission; without confirmed closure the
 start stays pending. The sweep never resends linked words. Each prompt-bearing
-claim request rechecks its sources and recipient; [settlement](architecture/06-3-delegation-and-subagents.md#nanny-transport-and-custody)
+claim request rechecks its sources and recipient; [settlement](architecture/06-9-delegated-runs.md#claimed-starts)
 sends only the recorded claim identity, never creates work and never rereads the selection.
 
 `prepared_input_files` crosses admission, snapshot and worker payload; native

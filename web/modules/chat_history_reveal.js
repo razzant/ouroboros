@@ -5,7 +5,7 @@
  * of its own; a navigation the reader moved on from (a gesture, another navigation, the room hidden) is
  * dropped before it changes anything.
  */
-import { historyNodeIsProtected, historyNodeOnScreen, historyStamps } from './chat_history_replay.js';
+import { historyNodeIsProtected, historyNodeOnScreen, historyStamps, owesFullRead, shownLine } from './chat_history_replay.js';
 import { reconcileDelegatedItems } from './delegated_activity.js';
 
 function cardPosition(card) {
@@ -366,7 +366,8 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             const place = { anchor: target, cursor: saved || cursor, present, held: saved ? () => pager.heldReturn(saved) : held };
             if (review) place.review = { ...review, fromHistory: Boolean(reviewed.length) };
             if (item?.delegatedView) place.notes = delegatedDetails(anchor.node).map(node => [node.className, node.open]);
-            if (anchor?.lineExpanded && item?.fetchedFull) place.full = item.fetchedFull;
+            const full = anchor?.lineExpanded && item && shownLine(item, record).fetchedFull;
+            if (full) place.full = full;
             if (words || selected || reviewed.length) place.exact = () => {
                 const current = records.get(owner);
                 if (words) {
@@ -424,8 +425,9 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
                 if (pending) await pending;
                 if (!wanted()) return null;
                 if (records.get(owner) !== record || timelineItemForAnchor(record, anchor) !== line) return false;
-                if (full && !line.fetchedFull) return 'retry';
-                if (full && full !== line.fetchedFull) return false;
+                // The projection may change when a paired answer leaves the page. A return that neither
+                // started nor joined a read falls back to the retained card instead of asking to retry it.
+                if (full && full !== shownLine(line, record).fetchedFull) return pending && owesFullRead(line, record) ? 'retry' : false;
             }
             const mounted = [...body.children].find(node => node.dataset.liveLineKey === line.lineKey);
             if (!mounted || (anchor.lineExpanded && mounted.dataset.expanded !== '1')) return false;

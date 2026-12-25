@@ -49,7 +49,7 @@ from ouroboros.tools.tool_result import (
     LegacyTextResultAdapter,
     ToolResult,
 )
-from ouroboros.usage_accounting import UsageAccountingError
+from ouroboros.usage_accounting import BudgetExceeded, UsageAccountingError
 from ouroboros.model_wait import pause_control_kind, typed_model_control
 from ouroboros.utils import (
     append_jsonl,
@@ -406,10 +406,10 @@ def _typed_result_metadata(
     outcome classifier and the web client already read, so the
     cutover replaces the PRODUCER of the field, not its consumers.
 
-    Use producer facts for artifact registration, plan review, process results and
-    skill publication. Only legacy artifact producers need the full result body.
+    Artifact registration, plan review and process results are the producer's typed
+    facts: a tool whose text quotes their words has not done what they say. A skill
+    publication is read from the producer's own JSON.
     """
-    text = str(result or "")
     if isinstance(tool_result, ToolResult):
         status = TOOL_CODE_SPECS[tool_result.code].outcome_bucket
     else:
@@ -426,15 +426,6 @@ def _typed_result_metadata(
             meta["verification"] = dict(tool_result.meta["verification"])
         if isinstance(tool_result.meta.get("image_attachment"), dict):
             meta["image_attachment"] = dict(tool_result.meta["image_attachment"])
-    # Only fall back to legacy text where no producer effect facts apply.
-    facts = meta.get("tool_result_meta", {})
-    if (
-        fn_name not in _PROCESS_RESULT_TOOLS
-        and not {"artifact_registered", "target_files_changed"}.intersection(facts)
-        and not is_error
-        and "ARTIFACT_OUTPUTS" in text
-    ):
-        meta["artifact_registered"] = True
     if fn_name == "plan_task" and not is_error and isinstance(tool_result, ToolResult):
         # The planning organ's typed facts: which effect the call had and the record's
         # open objections / pending asks after it (never read from the text).
@@ -1132,8 +1123,9 @@ def handle_tool_calls(
                         if ended_by is None else  # nothing was entered: each call's own settlement
                         ([_left_by_control(tools, tc, ended_by, started=False, skipped=True) for tc in tool_calls], ended_by))
     if (ended_by is None and (control := typed_model_control(control)) is not None and not pause_control_kind(control)
+            and not isinstance(control, BudgetExceeded)
             and (isinstance(control, ModelWaitInterrupted) or not getattr(control, "effect_not_started", False))):
-        raise control  # a raw one leaves typed; a refusal before its call's effect leaves below, after its results
+        raise control  # a raw one leaves typed; a spent limit, or a refusal before its call's effect, leaves below, after the results
     errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
                                   fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
     from ouroboros.loop_nudges import observe_handover_work

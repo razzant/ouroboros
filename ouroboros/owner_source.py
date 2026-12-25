@@ -13,7 +13,8 @@ from typing import Any, Mapping, Optional
 
 
 DELIVERED_KEYS = ("chat_id", "client_message_id", "row_sha256", "ts")
-WORD_CLOCK_FIELDS = ("received", "delivered")  # optional evidence beside the row, never its identity
+# Optional evidence beside the row, never its identity; the last two as a chat told them (``owner_held_state.place_clock``).
+WORD_CLOCK_FIELDS = ("received", "delivered", "sent_at", "edited_at")
 # My human's speech in a live call is a program's recognition of it, never words they wrote (their decision, 7 Nov 2026).
 # Its stamp says so in the place where a typed message says ``owner`` (``owner_words.words_stamp``).
 SPEECH = {"live_call": "owner's speech in a live call as a program recognized it, not verbatim",
@@ -56,15 +57,17 @@ def verified_delivery(row: Any) -> dict[str, str]:
 
 
 def word_clock_facts(item: Mapping[str, Any], *, corpus: bool = False) -> dict[str, Any]:
-    """The receipt and the source clock a verified delivery supplied, without that delivery's identity."""
+    """The receipt, when a chat's message was written and edited, and the source clock a verified delivery supplied,
+    without that delivery's identity."""
     from ouroboros.deadline_utils import parse_deadline_ts
 
-    received, delivered = item.get("received"), item.get("delivered")
+    delivered = item.get("delivered")
     if not isinstance(delivered, Mapping):
         delivered = {}
     elif corpus:
         delivered = verified_delivery(item)
-    facts = {"received": received} if isinstance(received, str) and parse_deadline_ts(received) else {}
+    facts = {key: item[key] for key in ("received", "sent_at", "edited_at")
+             if isinstance(item.get(key), str) and parse_deadline_ts(item[key])}
     room, when = delivered.get("chat_id"), delivered.get("ts")
     if (not item.get("row_sha256") and isinstance(room, str) and room
             and isinstance(when, str) and parse_deadline_ts(when)):

@@ -2,8 +2,8 @@
 
 Covers:
 - the Anthropic lane takes the installation's proxy whoever asks, and a child forked on macOS never asks the system
-- the lane gets the caller's timeout from ``chat`` and ``chat_async``
-- ``chat_async``'s client of one call for another provider follows the same process fact
+- the lane gets the caller's timeout
+- the client of one call for another provider follows the same process fact
 - plan_review, review.py, review_multi_model.py ask for a client of one call
 """
 
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -179,12 +179,11 @@ def test_chat_anthropic_honors_explicit_timeout():
 
 
 # ---------------------------------------------------------------------------
-# Test: chat and chat_async hand the Anthropic lane the caller's timeout
+# Test: chat hands the Anthropic lane the caller's timeout
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_the_anthropic_lane_gets_the_callers_timeout(asynchronous):
-    """The lane takes no word about the way to the provider, so the timeout follows the temperature in both callers."""
+def test_the_anthropic_lane_gets_the_callers_timeout():
+    """The lane takes no word about the way to the provider, so the timeout follows the temperature."""
     from ouroboros.llm import LLMClient
 
     client = LLMClient()
@@ -197,18 +196,18 @@ def test_the_anthropic_lane_gets_the_callers_timeout(asynchronous):
     call = dict(messages=[{"role": "user", "content": "hello"}], model="anthropic::claude-opus-4-5",
                 temperature=0.2, no_proxy=True, timeout=88.0)
     with patch.object(client, "_chat_anthropic", side_effect=lane):
-        asyncio.run(client.chat_async(**call)) if asynchronous else client.chat(**call)
+        client.chat(**call)
 
     assert captured == [(0.2, 88.0)]
 
 
 # ---------------------------------------------------------------------------
-# Test: chat_async's client of one call for a non-Anthropic provider
+# Test: the client of one call for a non-Anthropic provider
 # ---------------------------------------------------------------------------
 
 @PROCESSES
-def test_chat_async_client_of_one_call_follows_the_process(monkeypatch, forked, system):
-    """chat_async(no_proxy=True) for a non-Anthropic model sends by its own httpx.AsyncClient, closed after the call:
+def test_the_client_of_one_call_follows_the_process(monkeypatch, forked, system):
+    """A call with no_proxy=True for a non-Anthropic model sends by an httpx client of its own, closed after the call:
     through the installation's proxy, and directly where only the system has one and the child may not ask it."""
     from ouroboros.llm import LLMClient
 
@@ -216,29 +215,32 @@ def test_chat_async_client_of_one_call_follows_the_process(monkeypatch, forked, 
     client = LLMClient(api_key="test-or-key")
     built = []
 
-    class FakeAsyncClient:
+    class FakeHttpClient:
         def __init__(self, **kwargs):
             self.kwargs, self.closed = kwargs, False
             built.append(self)
 
-        async def aclose(self):
+        def close(self):
             self.closed = True
 
+        async def aclose(self):
+            self.close()
+
     fake_oa_client = MagicMock()
-    fake_create = AsyncMock(return_value=MagicMock(
+    fake_create = MagicMock(return_value=MagicMock(
         model_dump=lambda: {
             "choices": [{"message": {"role": "assistant", "content": "Hi", "tool_calls": None}}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
         }
     ))
     fake_oa_client.chat.completions.create = fake_create
+    call = dict(messages=[{"role": "user", "content": "hello"}], model="openai/gpt-5.5", no_proxy=True)
 
     # Resolve SDK inheritance before substituting its HTTP base class.
-    with patch("openai.AsyncOpenAI", return_value=fake_oa_client), \
-         patch("httpx.AsyncClient", FakeAsyncClient), \
+    with patch("openai.OpenAI", return_value=fake_oa_client), \
+         patch("httpx.Client", FakeHttpClient), \
          patch("requests.get", side_effect=AssertionError("no_proxy must not use requests.get")):
-        asyncio.run(client.chat_async(messages=[{"role": "user", "content": "hello"}], model="openai/gpt-5.5",
-                                      no_proxy=True))
+        client.chat(**call)
 
     [http] = built
     direct = forked and system
@@ -403,18 +405,17 @@ def test_plan_review_slots_use_no_proxy(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_review_query_model_uses_no_proxy():
-    """_query_model in review.py must call chat_async with no_proxy=True.
+    """_query_model in review.py must call chat with no_proxy=True.
 
     _query_model signature: (llm_client, model, messages, semaphore)
     where messages is already a list of {role, content} dicts.
     """
-    import asyncio
     from ouroboros.tools import review as review_mod
 
     captured_kwargs = []
 
     class FakeLLMClient:
-        async def chat_async(self, **kwargs):
+        def chat(self, **kwargs):
             captured_kwargs.append(kwargs)
             return {"content": "PASS"}, {
                 "prompt_tokens": 50,
@@ -436,7 +437,7 @@ def test_review_query_model_uses_no_proxy():
         )
     )
 
-    assert len(captured_kwargs) == 1, "chat_async should be called once"
+    assert len(captured_kwargs) == 1, "chat should be called once"
     assert captured_kwargs[0].get("no_proxy") is True, (
         f"Expected no_proxy=True in review._query_model, got {captured_kwargs[0].get('no_proxy')}"
     )
@@ -454,7 +455,6 @@ def test_retrieving_review_seat_uses_no_proxy(tmp_path):
     call; the flag rides the shared request the same way it does on every
     other review transport.
     """
-    import asyncio
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.tools.review_multi_model import _query_model
 

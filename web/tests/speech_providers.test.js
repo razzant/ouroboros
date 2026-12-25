@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSpeechProviders, destinationLabel, voiceDestination, transcribeAudio } from '../modules/speech_providers.js';
+import { overlaid } from './helpers/overlay_page.js';
 import { Recorder, environment } from './helpers/voice_env.js';
 
 const server = { key: 'local:speech', provides: 'stt', runtime: 'server', label: 'Local',
@@ -74,6 +75,16 @@ test('destination follows this client origin and actual voice localService, neve
     assert.equal(voiceDestination({ local: true }), 'On this device');
     assert.equal(voiceDestination({ local: false }), 'Online voice');
     assert.equal(voiceDestination({}), 'Online voice');
+});
+
+test('the address of the server and a module\'s own error stand in the page\'s sentences and are never asked for', () => {
+    const env = Object.assign(environment(), { MediaRecorder: Recorder, location: { hostname: 'macbook-of-alice.lan', host: 'macbook-of-alice.lan:8765' } });
+    const registry = createSpeechProviders({ env, source: () => [server, { ...client, fault: 'TypeError: /Users/alice/x.js' }] });
+    const { page, asked } = overlaid(() => registry.list('stt')
+        .map((row) => `<p>${row.destinationLabel} · ~500 MB</p><p title="${row.reason}">${row.reason}</p>`).join(''));
+    assert.match(page.textContent, /On your Ouroboros server \(macbook-of-alice\.lan:8765\).*The engine's page module stopped in this window: TypeError: \/Users\/alice\/x\.js\./);
+    assert.deepEqual(asked.filter((key) => !['Goes to Browser', '~{n} MB'].includes(key)).sort(),
+        ['On your Ouroboros server ({host})', 'The engine\'s page module stopped in this window: {error}.']);
 });
 
 test('raw speech upload preserves MIME/signal, no_speech leaves text absent and structured errors stay legible', async () => {

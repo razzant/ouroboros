@@ -4934,6 +4934,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     gap: 6px;
 }
 
+.chat-live-line > [data-live-line-read] { align-self: flex-start; }
+
 .chat-live-line:first-child {
     border-top: none;
     padding-top: 0;
@@ -8208,6 +8210,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
    ring follows the tray. The disclosure brings the caret, the focus ring and, under a finger, its height (the folder's
    own minimum is the weaker rule); the cells keep their own type. The two halves part as the folders do when stacked. */
 .storage-folders { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-1) var(--space-5); margin-top:var(--space-2); }
+.storage-folders > ul:only-child { grid-column:1 / -1; }
 .storage-folders > ul { display:grid; align-content:start; gap:var(--space-1); padding:0; margin:0; list-style:none; }
 .storage-folder { border:1px solid transparent; border-radius:var(--radius-inner); background:var(--surface-tray); }
 .storage-folder-fold > summary { min-height:32px; }
@@ -8218,6 +8221,7 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
 .storage-folder-fold > summary > .storage-place-delta { grid-column:5; }
 .storage-folder-open { display:grid; gap:2px; padding-block-end:var(--space-2); padding-inline:calc(var(--space-3) + 8px + 3 * var(--space-2)) var(--space-2); }
 .storage-folder-open > * { grid-column:1 / -1; }
+.storage-folder-open > .btn { justify-self:start; margin-top:var(--space-1); }
 .storage-disk { margin-top:var(--space-3); }
 .storage-cleanup .storage-tray { margin-top:var(--space-3); padding-top:0; border:0; }
 .storage-cleanup-figures { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) auto; align-items:center; gap:var(--space-2) var(--space-5); }

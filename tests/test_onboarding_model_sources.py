@@ -228,7 +228,7 @@ def test_codex_only_preview_and_finish_share_models_agents_and_atomic_settings(o
     assert completed.status_code == 200, completed.text
     saved = onboarding.saved()
     assert saved["OUROBOROS_MODEL"] == saved["OUROBOROS_MODEL_LIGHT"] == model
-    assert not saved["OPENAI_API_KEY"] and not saved["OPENROUTER_API_KEY"]
+    assert not saved.get("OPENAI_API_KEY") and not saved.get("OPENROUTER_API_KEY")
     assert json.loads(saved["OUROBOROS_MODEL_ACCOUNTS"])["main"] == "shared"
     assert json.loads(saved["OUROBOROS_MODEL_CONTEXT_WINDOWS"])["main"] == 1000000
     assert saved[ONBOARDING_COMPLETED_KEY]
@@ -807,8 +807,8 @@ LOCAL_LABEL = LOCAL_ONLY["OUROBOROS_MODEL"] + " (local)"
 
 def _repeat_setup(onboarding, document, mode, **edits):
     """The wizard re-entered over ``document``: its form as the bootstrap builds it, then Preview and Start with every
-    field as shown and a new budget beside it, unless ``edits`` changes one (``None`` leaves it out, as a partial body
-    does). Fallbacks is named in ``propose_models`` as the wizard names it: still its proposal, or the local-only choice
+    field as shown (``mode`` empty: the local routing too) and a new budget beside it, unless ``edits`` changes one
+    (``None`` leaves it out, as a partial body does). Fallbacks is named in ``propose_models`` as the wizard names it: still its proposal, or the local-only choice
     (``localFallbackOnly``) while no edit of its route was made, which an edit of it in ``edits`` stands for.
     ``(form, preview, start, saved)``."""
     from ouroboros.gateway.onboarding import _setup_read
@@ -819,7 +819,7 @@ def _repeat_setup(onboarding, document, mode, **edits):
     form = build_initial_setup_state(read, "web", stored)
     named = FALLBACKS not in edits and ("fallbackModel" in form["automaticModels"] or form["localFallbackOnly"])
     body = {**WIZARD_PAYLOAD, "TOTAL_BUDGET": 50, "OUROBOROS_MODEL": document["OUROBOROS_MODEL"],
-            "LOCAL_MODEL_SOURCE": document["LOCAL_MODEL_SOURCE"], "LOCAL_ROUTING_MODE": mode,
+            "LOCAL_MODEL_SOURCE": document["LOCAL_MODEL_SOURCE"], "LOCAL_ROUTING_MODE": mode or form["localRoutingMode"],
             FALLBACKS: form["fallbackModel"], "skipSubscriptionPresets": True,
             "propose_models": [FALLBACKS] if named else [], **edits}
     body = {key: value for key, value in body.items() if value is not None}
@@ -858,6 +858,26 @@ def test_a_repeat_start_keeps_the_local_only_fallback_as_settings_does(onboardin
     assert (form["localRoutingMode"], form["fallbackModel"], form["localFallbackOnly"]) == (mode, label, local)
     assert start.status_code == 200, start.text
     assert (again[FALLBACKS], bool(again.get(ONLY))) == ("", local)
+
+
+@pytest.mark.parametrize("on", [("LIGHT",), ("MAIN",), ("LIGHT", "FALLBACK")], ids="+".join)
+def test_a_repeat_start_keeps_the_local_roles_mixed_in_settings(onboarding, on):
+    """Setup offers three ways to run on the local model, Settings › Models any mixture of roles. Over such a mixture the
+    wizard shows it as it is, and a Start that changes only the budget leaves each role where it ran; it read as
+    "Cloud only", which moved the role to the network and its bill. A routing the person presses still replaces it."""
+    from ouroboros.settings_setup_contract import build_setup_bootstrap
+
+    flags = {f"USE_LOCAL_{role}": role in on for role in ("MAIN", "LIGHT", "CONSCIOUSNESS", "FALLBACK")}
+    document = {"OPENROUTER_API_KEY": WIZARD_PAYLOAD["OPENROUTER_API_KEY"], "OUROBOROS_MODEL": "openai/gpt-5.6-luna",
+                "OUROBOROS_MODEL_LIGHT": "google/gemini-3.8-flash", FALLBACKS: "openai/gpt-5.6-terra",
+                "LOCAL_MODEL_SOURCE": "/fixture/test.gguf", **flags}
+    form, preview, start, saved = _repeat_setup(onboarding, document, "")
+    assert (preview.status_code, start.status_code) == (200, 200), start.text
+    assert saved["TOTAL_BUDGET"] == 50 and {key: bool(saved.get(key)) for key in flags} == flags
+    offered = build_setup_bootstrap(document)["contract"]["localRoutingModes"]
+    assert [list(row["flags"]) for row in offered if row["value"] == form["localRoutingMode"]] == [list(flags.values())]
+    *_, cleared = _repeat_setup(onboarding, document, "cloud")
+    assert not any(cleared.get(key) for key in flags)
 
 
 @pytest.mark.parametrize("case", ["typed", "retyped-label", "retyped-label-cloud", "removed", "saved-text", "saved-blank",

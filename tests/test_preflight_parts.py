@@ -39,6 +39,10 @@ def test_the_suite_goes_in_as_few_parts_as_its_memory_asks_for(monkeypatch, room
     # and 1.6 while its largest test holds every source.
     thousands = max(sizes) / 1000
     assert not room or workers * (.48 + .31 * thousands) + .8 + 1.34 * thousands + 1.6 <= room
+    # Machines that share the pass (run_tests.py --part) name the same modules by the same label, whatever memory each has.
+    assert inventory.parts(SUITE, admitted, 5) == {
+        label: SUITE[number::5] for number, label in enumerate(["parallel", "parallel-2", "parallel-3", "parallel-4", "parallel-5"])}
+    assert inventory.parts(SUITE[:2], admitted, 5) == {"parallel": SUITE[:1], "parallel-2": SUITE[1:2]}  # none is left without a module
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_SERIAL", "1")  # the one-process rollback has no workers to fill
     assert inventory.parts(SUITE, admitted) == {"parallel": SUITE}
 

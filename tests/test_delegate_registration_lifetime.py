@@ -831,6 +831,22 @@ def test_shared_project_kept_by_a_settled_sharer_reads_the_full_chain_once(tmp_p
     assert gateway.removed == ['project']
 
 
+def test_a_registrations_gates_hold_out_a_continue_of_every_work_they_name(tmp_path):
+    from ouroboros.delegate_registration_policy import registration_gates
+    from ouroboros.owner_keep import claim_lock
+
+    def free():
+        out = []
+        for task in ('user', 'line'):
+            with claim_lock(tmp_path, task) as taken:
+                out.append(taken)
+        return out
+
+    with registration_gates(tmp_path, {'user'}, {'line'}) as (reason, blocked, _close):
+        assert (reason, blocked) == ('', '') and free() == [False, False]
+    assert free() == [True, True]
+
+
 @pytest.mark.parametrize('path', ['direct-before-observe', 'direct-before-gate',
                                   'custody-alias-before-gate', 'historical-alias-before-gate',
                                   'historical-direct-before-gate', 'historical-child-root-before-gate'])

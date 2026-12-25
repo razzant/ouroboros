@@ -727,9 +727,10 @@ def test_verify_timeout_publishes_typed_kill_facts(tmp_path, monkeypatch):
     assert "exit_code" not in facts
 
 
-def _skill_child_facts(monkeypatch, *, returncode=0, timed_out=False, overflow=False):
+def _skill_child_facts(monkeypatch, *, returncode=0, timed_out=False, overflow=False, stopped=False):
     """Drive ``_run_skill_subprocess`` over a fake child and return the facts."""
     import ouroboros.tools.skill_exec as skill_exec
+    from ouroboros.tools.shell_process import CommandStopped
 
     class _FakeProc:
         pid = 5150
@@ -737,10 +738,10 @@ def _skill_child_facts(monkeypatch, *, returncode=0, timed_out=False, overflow=F
         def __init__(self):
             self.stdout = None
             self.stderr = None
-            self.returncode = None if (timed_out or overflow) else returncode
+            self.returncode = None if (timed_out or overflow or stopped) else returncode
 
         def poll(self):
-            return None if (timed_out or overflow) else returncode
+            return None if (timed_out or overflow or stopped) else returncode
 
         def wait(self, timeout=None):
             return self.returncode
@@ -756,9 +757,9 @@ def _skill_child_facts(monkeypatch, *, returncode=0, timed_out=False, overflow=F
     try:
         skill_exec._run_skill_subprocess(
             ["python", "s.py"], cwd=".", env={}, timeout_sec=(0 if timed_out else 5),
-            stdout_cap=10, stderr_cap=10,
+            stdout_cap=10, stderr_cap=10, stop=lambda: stopped,
         )
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, CommandStopped):
         pass
     return consume_last_process_facts()
 
@@ -781,6 +782,11 @@ def test_skill_exec_timeout_publishes_host_kill_without_exit_code(monkeypatch):
     facts = _skill_child_facts(monkeypatch, timed_out=True)
     assert facts["timed_out"] is True and facts["killed_by_host"] is True
     assert "exit_code" not in facts
+
+
+def test_skill_exec_stop_now_is_a_host_kill_without_exit_code_or_timeout(monkeypatch):
+    facts = _skill_child_facts(monkeypatch, stopped=True)
+    assert facts["killed_by_host"] is True and "timed_out" not in facts and "exit_code" not in facts
 
 
 def test_skill_exec_output_cap_kill_is_a_host_kill_not_a_timeout(monkeypatch):

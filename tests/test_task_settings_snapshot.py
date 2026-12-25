@@ -215,6 +215,7 @@ def test_copy_context_and_review_context_keep_settings_but_not_main_capture():
 
 
 def test_snapshot_preserves_document_empty_absence_and_live_effects(monkeypatch):
+    from ouroboros.route_choice import ROUTE_SETTING_KEYS
     from ouroboros.settings_scales import IMMEDIATE_SETTINGS, RESTART_REQUIRED_SETTINGS
 
     saved = {"OPENAI_API_KEY": "old", "CUSTOM": {"rows": [1]}, "EMPTY": ""}
@@ -238,7 +239,7 @@ def test_snapshot_preserves_document_empty_absence_and_live_effects(monkeypatch)
         assert "NEW_CUSTOM" not in current
         current["CUSTOM"]["rows"].append(3)
         assert config.runtime_settings()["CUSTOM"] == {"rows": [1]}
-        for key in IMMEDIATE_SETTINGS | RESTART_REQUIRED_SETTINGS:
+        for key in (IMMEDIATE_SETTINGS | RESTART_REQUIRED_SETTINGS) - ROUTE_SETTING_KEYS:  # those read the document
             monkeypatch.setenv(key, "live")
             assert config.runtime_setting(key) == "live"
             assert config.runtime_environ()[key] == "live"
@@ -464,6 +465,21 @@ def test_real_immediate_consumers_remain_live():
         assert config.get_mcp_tool_timeout_sec() == 73
         assert config.runtime_setting("OUROBOROS_MODEL") == "openai::new"  # route keys are live too (route_choice)
         assert config.runtime_setting("OUROBOROS_EFFORT_TASK") == "high"  # the snapshot's own keys are not
+
+
+@pytest.mark.parametrize("saved", ["test-github-new", ""])
+def test_a_token_replaced_or_removed_while_a_task_runs_is_gone_from_its_next_act_on_github(saved):
+    """Settings said "Saved", and the task went on with the token its own process had started with."""
+    from ouroboros.tools.github import _acting_credential, _gh_env, github_token_from_env_or_settings
+
+    save_owner(dict(document("old"), GITHUB_TOKEN="test-github-old"))
+    with config.task_settings_scope(subagent_runtime.apply_task_start_settings()):
+        save_owner(dict(document("old"), GITHUB_TOKEN=saved))  # the server's save: this process keeps its environment
+        assert os.environ["GITHUB_TOKEN"] == "test-github-old"
+        assert github_token_from_env_or_settings() == saved
+        assert _acting_credential("github.com") == (saved, "settings GITHUB_TOKEN" if saved else "gh CLI host configuration")
+        for child in (_gh_env(None), config.runtime_environ()):  # gh, and the shell's own gh or git
+            assert child.get("GITHUB_TOKEN", "") == saved
 
 
 def test_private_projection_uses_incoming_roster_and_keeps_empty_env(monkeypatch):

@@ -61,6 +61,20 @@ test('engine recovery refreshes shared subscription facts without listing any AP
     assert.ok(notices.some(data => data.items.includes(fresh)));
     changed();
     assert.equal(calls.length, 4, 'the same status is quiet');
+    // A new start that still recovers retires the former list and is asked nothing; its end reads its own sources, once.
+    const started = (servingMode, reads = {}) => { status.snapshot = { daemon: { state: 'running', servingMode }, ...reads }; changed(); changed(); };
+    status.restarts++;
+    started('recovery_only');
+    started(null, { reads: { accounts: 'failed' }, facets: { accounts: { error: 'daemon_recovery_only' } } });  // its mode was not read
+    await new Promise(setImmediate);
+    assert.equal(calls.length, 4, 'an engine that takes no work yet has nothing to list');
+    assert.equal(catalog.index().row({ model: fresh.value, use_local: false }).available, null);
+    started('normal');
+    await new Promise(setImmediate);
+    assert.deepEqual(calls.slice(4), ['/api/model-catalog?view=sources', '/api/model-catalog?source_id=codex']);
+    release({ ...list, items: [fresh] });
+    await new Promise(setImmediate);
+    assert.deepEqual(catalog.catalog().items, [api, fresh]);
 });
 
 test('an invalidated manual catalog read offers retry without launching another full read', async (t) => {

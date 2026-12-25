@@ -50,7 +50,7 @@ from ouroboros.tools.process_facts import (
     receipt_line_safe, redact_process_data, record_runtime_selection, selected_process_environment,
 )
 from ouroboros.tools.shell_process import CommandAdmissionClosed, CommandStopped, _oom_note, command_start_refusal, command_timeout_for_call, start_refused_result, turn_stop_reader
-from ouroboros.utils import path_for_prose, utc_now_iso
+from ouroboros.utils import path_for_prose, sha256_text, utc_now_iso
 
 # The typed process facts a run-kind receipt DISCLOSES (D6/R4). `duration_ms` —
 # always, for every run-kind check: a 9ms SIGKILL and a 5-minute honest red are
@@ -213,9 +213,28 @@ def _readonly_verification_refusal(ctx: ToolContext, kind: str) -> str:
     )
 
 
-def _explicit_metric_expected_error(kind: str, match_mode: str, expected: Any) -> str:
-    """Refuse explicit_metric with empty expected (unless bytes_equal) before execution (BIBLE P6/P13)."""
-    if kind != "explicit_metric" or match_mode == "bytes_equal" or str(expected or "").strip():
+def _kept_claim_id(claim: str) -> str:
+    """The claim a receipt is keyed by: a long one keeps a digest of the whole, so two that begin alike stay two."""
+    return claim if len(claim) <= 120 else f"{claim[:103]}…{sha256_text(claim)[:16]}"
+
+
+def _expected_operand_error(kind: str, match_mode: str, expected: Any) -> str:
+    """Refuse before the run an expectation nothing can be compared with (BIBLE P6/P13): json_equals without a JSON
+    value, exact_line without a line, explicit_metric without a metric. ``exact`` with an empty text is a claim (the
+    check prints nothing) and ``substring`` with one is the exit-code-only check: both run."""
+    if kind not in _RUN_KINDS:
+        return ""
+    text = str(expected or "").strip()
+    if match_mode == "json_equals":
+        try:
+            json.loads(text)
+        except ValueError:
+            return ("⚠️ TOOL_ARG_ERROR (verify_and_record): expected_match=json_equals compares the output with the JSON "
+                    "value in `expected`, and `expected` holds no JSON value. Nothing ran; no receipt was written.")
+    if match_mode == "exact_line" and not text:
+        return ("⚠️ TOOL_ARG_ERROR (verify_and_record): expected_match=exact_line needs the line to look for in "
+                "`expected`. For an exit-code-only check leave expected_match out. Nothing ran; no receipt was written.")
+    if kind != "explicit_metric" or match_mode == "bytes_equal" or text:
         return ""
     return (
         "⚠️ TOOL_ARG_ERROR (verify_and_record): contract_kind=explicit_metric requires a non-empty `expected` "
@@ -237,7 +256,7 @@ def verify_command_argument_error(ctx: ToolContext, args: dict[str, Any]) -> str
     if error := _verification_command(kind, args.get("check"), echo_check=echo)[1]:
         return error
     match_mode = str(args.get("expected_match") or "substring").strip().lower() or "substring"
-    return _explicit_metric_expected_error(kind, match_mode, args.get("expected"))
+    return _expected_operand_error(kind, match_mode, args.get("expected"))
 
 
 def _json_strict_equal(left: Any, right: Any) -> bool:
@@ -726,7 +745,7 @@ def _record_delegation_zero_run(
         "ts": utc_now_iso(),
     }
     if crit := str(criterion_id or "").strip():
-        receipt["criterion_id"] = crit[:120]
+        receipt["criterion_id"] = _kept_claim_id(crit)
     try:
         from ouroboros import delegate_custody as custody
         from ouroboros.delegate_recovery import unsettled_start_ids
@@ -813,7 +832,7 @@ def _format_run_reply(
     if passed:
         cmp_fact = (
             "files_equal=true" if match_mode == "bytes_equal"
-            else f"matched={expected_s!r} ({match_mode})" if expected_s
+            else f"matched={expected_s!r} ({match_mode})" if expected_s or match_mode == "exact"
             else "no output comparison"
         )
         header = (
@@ -821,7 +840,8 @@ def _format_run_reply(
             f"root={binding.root}, cwd={binding.target_path}{src_note}{missing_note}. Receipt recorded."
         )
     else:
-        exp_note = f" expected={expected_s!r}" if expected_s else ""
+        exp_note = (f" expected={expected_s!r} ({match_mode})" if expected_s else "" if match_mode != "exact" else
+                    " expected no output (exact; for an exit-code-only check leave expected_match out)")
         header = (
             f"verify_and_record [{kind}] FAIL: exit={rc}{exp_note}; "
             f"root={binding.root}, cwd={binding.target_path}{src_note}{missing_note}. Receipt recorded."
@@ -889,7 +909,7 @@ def _verify_and_record(
     task_id = str(getattr(ctx, "task_id", "") or "")
     drive_root = getattr(ctx, "drive_root", None)
     expected_s = str(expected or "").strip()
-    if metric_error := _explicit_metric_expected_error(kind, match_mode, expected_s):
+    if metric_error := _expected_operand_error(kind, match_mode, expected_s):
         return metric_error
     if kind == "delegation_zero_run":
         # This is a typed actor-first disclosure, not a general-purpose way to
@@ -914,7 +934,7 @@ def _verify_and_record(
     receipt: dict[str, Any] = {"tool": "verify_and_record", "contract_kind": kind, "expected": expected_s, "expected_match": match_mode, "ts": utc_now_iso()}
     crit = str(criterion_id or "").strip()
     if crit:
-        receipt["criterion_id"] = crit[:120]
+        receipt["criterion_id"] = _kept_claim_id(crit)
     # v6.54.4 criterion provenance (FLAG-ONLY, status never changes): where did
     # this success criterion come from — stated by the task, or synthesized by
     # the agent? agent_defined receipts surface to the acceptance reviewer and
@@ -936,6 +956,8 @@ def _verify_and_record(
                 "artifact_paths=[<file_a>, <file_b>] — exactly two files to compare byte-for-byte "
                 "after the check runs."
             )
+        if match_mode == "bytes_equal":  # stated before the run: a check cut short keeps what it was going to compare
+            receipt["compared_paths"] = sorted(artifact_paths)
         from ouroboros.tools.shell import (
             _executor_can_run_cwd,
             _shell_env_for_cwd,
@@ -1050,13 +1072,13 @@ def _verify_and_record(
                 receipt["comparison_cause"] = _cmp_cause
             _cmp_detail = masked_process_or_withheld(_cmp_detail, stream=False)  # one masked text for the metadata detail and the shown note
         else:
-            matched = (not expected_s) or _expected_matches(out, expected_s, match_mode)
+            matched = _expected_matches(out, expected_s, match_mode)
         passed = (rc == 0) and matched
         shown_summary, shown, retention = check_output_views(ctx, (res.stdout or "", res.stderr or ""))  # process output only
         if match_mode == "bytes_equal":  # the comparison message is shown and recorded beside it, in neither the summary nor the source
             receipt["comparison_detail"] = _cmp_note = _bounded(receipt_line_safe(_cmp_detail), 1000)
             shown = "\n\n".join(part for part in (shown, "[bytes_equal] " + _cmp_note) if part)
-        compared = matched is not None if match_mode == "bytes_equal" else bool(expected_s)
+        compared = matched is not None if match_mode == "bytes_equal" else bool(expected_s) or match_mode == "exact"
         # `shlex.join`, never `" ".join` (v6.78.0): this text is the verification's
         # IDENTITY downstream (`_outcome_receipts.receipt_canonical_identity`), and a
         # space-join is not injective — argv `["echo","a b"]` and `["echo","a","b"]`
@@ -1151,7 +1173,7 @@ def get_tools() -> List[ToolEntry]:
                 "zero_run_decision": {"type": "string", "enum": list(_ZERO_RUN_DECISIONS), "description": "delegation_zero_run only: actor's typed decision when no selected physical leaf started."},
                 "zero_run_basis": {"type": "string", "description": "Required for delegation_zero_run: concise host-visible evidence/blocker, never inferred from final prose."},
                 "check": {"description": "Command as argv (['pytest','-q']) or shell one-liner (required for run kinds).", "type": ["array", "string"], "items": {"type": "string"}},
-                "expected": {"type": "string", "default": "", "description": "Expected output string/metric for run kinds (required for explicit_metric unless bytes_equal)."},
+                "expected": {"type": "string", "default": "", "description": "Expected output of run kinds (explicit_metric needs it unless bytes_equal); empty exact: none."},
                 "expected_match": {"type": "string", "enum": list(_EXPECTED_MATCH_KINDS), "default": "substring", "description": "Compare expected as substring (default), exact stripped output, exact_line (any trimmed line equals expected), or json_equals (strict parsed JSON: bool != int, key-order agnostic). bytes_equal compares artifact_paths=[a,b] after check, records a bounded first-divergence hexdump for golden/migration parity, and takes no expected. Prefer strict matching for exact outputs and worked examples."},
                 "artifact_paths": {"type": "array", "items": {"type": "string"}, "description": "artifact_observation checks existence/size only in active_workspace and this profile's readable roots (orchestrating parents can confirm subagent_projects/deliverables; child/readonly profiles lack these roots; outside returns non-fatal refused_out_of_scope). On run kinds, also checks cwd-relative paths still exist (advisory artifact_lifecycle identifies checks that deleted deliverables)."},
                 "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Run kinds: env var → saved setting key; existing Settings-selection authority and secret masking apply."},
@@ -1168,11 +1190,11 @@ def get_tools() -> List[ToolEntry]:
                 "bucket": {
                     "type": "string",
                     "enum": ["external", "clawhub", "ouroboroshub", "user_repo"],
-                    "description": "Physical skill location for cwd=skill_payload[/subdir].",
+                    "description": "With cwd=skill_payload.",
                 },
                 "skill_name": {
                     "type": "string",
-                    "description": "Exact skill identity for cwd=skill_payload[/subdir].",
+                    "description": "With cwd=skill_payload.",
                 },
                 "timeout_sec": {"type": "integer", "description": "Optional check timeout override; one this platform cannot wait on is refused."},
             }, "required": ["contract_kind"]},

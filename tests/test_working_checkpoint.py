@@ -414,7 +414,7 @@ def test_the_real_loop_continues_the_frozen_state_and_never_reruns_the_unknown_c
     assert "pre_effect" in notice and f"because {why}" in notice
     # The list is of the execution that held the runs; with none in it nothing is said of continuing them.
     assert f"\nDelegated runs of {'task t-wait' if new_id else 'this task'}:\n- none" in notice
-    assert "The host continues none of them" not in notice and "Files may have changed since." in notice
+    assert "The host continues none of them" not in notice and "Files may have changed since: what was read above tells what they held then." in notice
     assert ("new execution of task t-wait: rounds and working time go on, its own spend counts from here" in notice) is new_id
     assert ("Cumulative spend, rounds and elapsed execution time were NOT reset." in notice) is not new_id
     assert registry._ctx.working_recovery is None
@@ -440,7 +440,7 @@ def test_a_new_attempt_names_no_last_call_its_predecessors_provider_answered(tmp
     monkeypatch.setattr("ouroboros.owner_mailbox.write_task_message", lambda *a, **k: True)
     monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
     usage: dict = {}
-    wc.resume_from_working(registry, wc.load_recovery(registry._ctx), [], {}, usage, set())
+    wc.resume_from_working(registry, wc.load_recovery(registry._ctx, handoff), [], {}, usage, set())
     assert usage["cost"] == 3.0 and usage[STANDARD_RETRY_KEY] == 1 and usage["_task_attempt"] == attempt
     execution = model_execution_projection(usage)
     assert execution["requested_model"] == "same-model"
@@ -804,7 +804,7 @@ def test_a_cold_helper_s_late_held_map_keeps_its_restored_return_addresses(tmp_p
 def test_an_elapsed_deadline_names_the_recovered_clarification_only_for_an_older_answer(tmp_path, monkeypatch, answer):
     """No request follows an elapsed deadline either way. An answer prepared after recovered owner input, stale since
     for other evidence, is not reported as unrevised, nor is a recovery that found no prepared answer at all: the
-    ordinary deadline notice ends those runs, over the prepared answer where there is one."""
+    ordinary deadline notice ends those runs. Either notice stands over the prepared answer where there is one."""
     from datetime import datetime, timedelta, timezone
 
     from ouroboros.loop_completion_schema import drain_before_completion
@@ -831,12 +831,10 @@ def test_an_elapsed_deadline_names_the_recovered_clarification_only_for_an_older
     monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_a, **_k: pytest.fail("no request after the deadline"))
     text, usage, _trace = _maybe_deadline_local_finalize(limit_ctx, registry)
     assert usage["reason_code"] == "deadline_local"
-    if answer == "older":
-        assert text == "⚠️ The task stopped before it could revise its answer using your recovered clarification."
-        assert usage["terminal_origin"] == "host_notice"
-    else:
-        saved = "\n\nThe last complete answer, written before the latest work was done:\n\n> The chart title is blue."
-        assert text == "⚠️ Task reached its deadline; local finalization produced no answer." + saved * (answer == "revised")
+    line = ("⚠️ The task stopped before it could revise its answer using your recovered clarification." if answer == "older"
+            else "⚠️ Task reached its deadline; local finalization produced no answer.")
+    saved = "\n\nThe last complete answer, written before the work last changed:\n\n> The chart title is blue."
+    assert text == line + saved * (answer != "none") and usage["terminal_origin"] == "host_notice"
 
 
 @pytest.mark.parametrize("recovered", [False, True])
@@ -904,7 +902,6 @@ def test_restored_answer_observes_new_owner_clarification(tmp_path, monkeypatch,
     messages = _plan().messages_for("max") + [{"role": "user", "content": "Prepare a compact chart."}]
     trace = {"tool_calls": []}
     if tail == "candidate":
-        messages.append({"role": "assistant", "content": original})
         first._ctx._delivery_candidate = DeliveryCandidate(original, sha256(original.encode()).hexdigest(), 1, 0, "", {})
     else:
         arguments = {"action": "finish", "answer": original}
@@ -1073,15 +1070,17 @@ def test_restored_answer_observes_new_owner_clarification(tmp_path, monkeypatch,
         task_id=ident, drive_root=tmp_path, task_type="task", event_queue=events)
     assert resumed._ctx._held_owner_messages[address] == held
     if mode in {"elapsed", "healthy_then_elapsed"}:
-        assert len(sent) == (mode != "elapsed") and original not in result and "recovered clarification" in result
+        assert len(sent) == (mode != "elapsed") and "using your recovered clarification.\n\nThe last complete" in result
+        assert result.endswith(":\n\n> " + original.replace("\n", "\n> "))  # quoted: no answer to the clarification
         assert usage["reason_code"] == "deadline_local" and usage["terminal_origin"] == "host_notice"
         assert not any(record.get("type") == "send_message" for record in events.queue)
         return
     if followup:
         assert reasoning not in result
         replies = {row["tool_call_id"]: row["content"] for row in resumed._ctx.messages if row.get("role") == "tool"}
-        assert words in replies["more"]
-        assert ("NOT STARTED" if cut else words) in replies["last-read"]
+        on_page = words.replace("\n", "\n  ")  # a history page indents every line of a row's text
+        assert on_page in replies["more"]
+        assert ("NOT STARTED" if cut else on_page) in replies["last-read"]
         if cut:
             from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 
@@ -1095,7 +1094,7 @@ def test_restored_answer_observes_new_owner_clarification(tmp_path, monkeypatch,
         if mode == "ordinary_then_new_owner":
             assert any(row.get("role") == "user" and later_words in str(row.get("content")) for row in resumed._ctx.messages)
             assert usage["terminal_origin"] == "host_notice" and "recovered clarification" in result
-            assert draft not in result and original not in result
+            assert draft not in result and result.endswith(":\n\n> " + original.replace("\n", "\n> "))
         else:
             expected_draft = cut_draft if mode == "ordinary_then_visible_cut" else draft
             assert result == expected_draft and usage["terminal_origin"] == "host_salvage"
@@ -1120,6 +1119,8 @@ def test_restored_answer_observes_new_owner_clarification(tmp_path, monkeypatch,
         assert all(owner_held_state.OWNER_INPUT_STAMP_KEY not in row for row in send_copy)
     rendered = "\n".join(_extract_plain_text_from_content(message.get("content")) for message in projected)
     assert rendered.count(words) == 1
+    assert rendered.count("Completion held: new words for this work arrived after this answer was prepared (shown above). "
+                          "The answer was not sent.") == 1
     if mode == "mixed_presence":
         assert rendered.count("The legend is ready.") == rendered.count("[PRESENCE_FINISH_NOT_ACCEPTED]") == 1
         assert 'Sends confirmed for this task so far: "The draft chart was sent."' in rendered

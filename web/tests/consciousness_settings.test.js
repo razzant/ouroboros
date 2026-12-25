@@ -36,11 +36,12 @@ test('the owner names stand with their notes; stored values never change', () =>
     assert.deepEqual(AUTONOMY_LEVELS.map((level) => [level.value, level.label]), [['observe', 'Advises'], ['act', 'Acts'], ['full', 'Changes itself']]);
     assert.equal(AUTONOMY_LEVELS[0].note, 'On its own it studies, keeps its memory and tells you; it changes nothing outside.');
     assert.equal(AUTONOMY_LEVELS[1].note, 'Also acts on its own: starts work, runs commands, speaks and acts in places. Its tools do not change its own code or settings; a command it runs still can.');
-    assert.equal(AUTONOMY_LEVELS[2].note, 'Also its own code, its settings and connecting new places.');
+    assert.equal(AUTONOMY_LEVELS[2].note, 'Also its own code, its settings and connecting new places, as far as the Access setting allows.');
     assert.deepEqual(PLACE_STATES.map((state) => [state.value, state.label]), [['active', 'Active'], ['silent', 'Silent'], ['paused', 'Paused']]);
     assert.equal(SILENT_CARD, "Writes through this connector's declared tools and delivery queue are blocked. Scripts, browser actions and unintegrated code may still write.");
     // The Safety scale is named by what is read before it runs (owner, 11 Nov 2026); stored off / light / full.
     assert.deepEqual(SAFETY_LEVELS.map((level) => [level.value, level.label]), [['off', 'Off'], ['light', 'Outgoing'], ['full', '+ Commands']]);
+    assert.equal(SAFETY_LEVELS[0].note, 'No model checks. What Ouroboros may edit is set by Access.', 'Pro and Cyber Pro may edit protected files');
     assert.equal(SAFETY_LEVELS[1].note, 'Messages, posts, skills, connectors and starting work are read first.');
     assert.equal(SAFETY_LEVELS[2].note, 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.');
 });

@@ -128,7 +128,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "enum": ["read_only", "self_worktree", "external_workspace", "genesis"],
             "description": "read_only (default) keeps native child/nanny read-only. Which acting surfaces are allowed now for my own folder stands in Runtime context (mutative_subagent_surfaces); for another folder self_worktree can differ.",
         },
-        "write_root": {"type": "string", "description": "Folder whose files an external_workspace child writes directly, shared: an ordinary folder, or inside Git the worktree root (a subfolder is refused: name it in objective). Omitted: workspace_root, else my own folder; work without a folder gets one new Git tree its helpers share. Never runtime data, including installed skills. Other surfaces ignore it."},
+        "write_root": {"type": "string", "description": "Folder whose files an external_workspace child writes directly, shared: an ordinary folder, or inside Git the worktree root (a subfolder is refused: name it in objective). Omitted: workspace_root, else my own folder, else the work's one Git tree, made once. Never runtime data, including installed skills. Other surfaces ignore it."},
         "directory_strategy": {
             "type": "string", "enum": ["direct", "copy"],
             "description": "Acting Agent sessions on ordinary folders: direct (default) edits the source; copy stages scope_paths and returns changes for apply. Omit both for read-only, Ask or Plan (direct without scope equals omission).",
@@ -198,7 +198,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "Checkable done claims as strings; omit unless you can name real checks. "
+                "Checkable done claims as strings; omit unless I can name real checks. "
                 "Contract acceptance_claims assigns IDs claim_1..N in order. "
                 "verify_and_record links receipts by criterion_id for per-claim support at absorption. Parent claims are NEVER inherited. "
                 "Omitted, empty or blank means no claims."
@@ -284,7 +284,7 @@ def _shape_problems(params: Dict[str, Any], unsupported: Any) -> tuple[list[str]
         problems.append(effort_error.removeprefix(SCHEDULE_REFUSAL))
     view = params.get("memory_view")
     if isinstance(view, dict) and (view.get("owner_words") is False or view.get("marks") == "none"):
-        problems.append("memory_view only widens a child's view; it keeps my human's words and the marks in force.")
+        problems.append("memory_view cannot take away your human's words or the marks in force.")
     if isinstance(view, dict) and not set(view) <= set(MEMORY_VIEW_FIELDS):
         problems.append(f"memory_view fields are {', '.join(MEMORY_VIEW_FIELDS)} "
                         f"(got: {', '.join(sorted(map(str, set(view) - set(MEMORY_VIEW_FIELDS))))}).")

@@ -1237,35 +1237,44 @@ def test_api_review_does_not_dispatch_inside_finalization_reserve(
     assert caught.value.code == "deadline_exhausted"
     assert llm.calls == []
 
-def test_async_only_api_transport_fires_at_the_same_physical_boundary(tmp_path, fake_route):
+def test_api_transport_fires_at_the_same_physical_boundary(tmp_path, fake_route):
+    """The panel is stamped as paid once, where the call's send crosses."""
     from ouroboros import usage_accounting as ua
 
-    stamps = []
+    stamps, calls = [], []
+    request = ua.AttemptRequest(model="local-review-test", provider="local", reservation_usd=0.0,
+                                drive_root=tmp_path, task_id="review", root_task_id="review")
 
-    class AsyncLLM:
-        def __init__(self):
-            self.calls = []
+    def send():
+        return {"content": "[]"}, {"prompt_tokens": 0, "completion_tokens": 0}
 
-        async def chat_async(self, **kwargs):
-            self.calls.append(kwargs)
-            request = ua.AttemptRequest(
-                model="local-review-test", provider="local", reservation_usd=0.0,
-                drive_root=tmp_path, task_id="review", root_task_id="review",
-            )
+    def chat(**kwargs):
+        calls.append(kwargs)
+        return ua.execute_physical_attempt(request, send)
 
-            async def send():
-                return {"content": "[]"}, {"prompt_tokens": 0, "completion_tokens": 0}
-
-            return await ua.execute_physical_attempt_async(request, send)
-
-    llm = AsyncLLM()
     ctx = SimpleNamespace(_review_paid_stamp=lambda: stamps.append("paid"))
     result = run_review_request(
-        _agent_request(), slots=[_agent_slot(route=ReviewRouteKind.API_CHAT)],
-        drive_root=tmp_path, llm=llm, usage_ctx=ctx,
+        _agent_request(), slots=[_agent_slot(route=ReviewRouteKind.API_CHAT)], drive_root=tmp_path,
+        llm=SimpleNamespace(chat=chat), usage_ctx=ctx,
     )
     assert result.actors[0]["status"] == "ok"
-    assert stamps == ["paid"] and len(llm.calls) == 1
+    assert stamps == ["paid"] and len(calls) == 1
+
+@pytest.mark.parametrize("client", [SimpleNamespace(), SimpleNamespace(chat="not a call")], ids=["none", "not-callable"])
+def test_a_client_that_cannot_chat_is_refused_before_anything_is_prepared_or_paid(
+    tmp_path, fake_route, monkeypatch, client,
+):
+    from ouroboros.review_execution import ApiChatReviewExecutor
+
+    stamps = []
+    monkeypatch.setattr(ApiChatReviewExecutor, "_kwargs", lambda self: pytest.fail("prepared for a client that cannot send"))
+    result = run_review_request(
+        _agent_request(), slots=[_agent_slot(route=ReviewRouteKind.API_CHAT)], drive_root=tmp_path,
+        llm=client, usage_ctx=SimpleNamespace(_review_paid_stamp=lambda: stamps.append("paid")),
+    )
+    [actor] = result.actors
+    assert actor["status"] == "error" and "api_chat client exposes no callable transport" in actor["error"]
+    assert stamps == []
 
 def test_session_stamp_precedes_durable_start_request(
     tmp_path, fake_route, monkeypatch,

@@ -210,12 +210,9 @@ def _admit_project_scope(
     Shared origin is provenance only; this new work never adopts another root."""
     if not pid:
         return None
-    from ouroboros.workspace_admission import WORKSPACE_NONE
+    from ouroboros.promotion_source import folder_is_explicit
 
-    # Explicit folder/no-folder choices never depend on the room's default,
-    # including the create/bind window before workspace validation below.
-    frozen = (bool(str(evt.get("workspace_root") or "").strip())
-              or str(evt.get("workspace") or "").strip().lower() == WORKSPACE_NONE)
+    frozen = folder_is_explicit(evt)  # through the create/bind window too, before workspace validation below
     # Deletion closes admission before cancellation/quiescence begins. Check
     # the durable lifecycle before creating projects or child drives;
     # enqueue_task repeats this check atomically under the queue lock.
@@ -356,6 +353,27 @@ def _promotion_origin_error(evt: dict) -> str:
     return ""
 
 
+def _start_files(evt: dict, tid: str, inherited: Any) -> tuple[list[dict], Optional[dict], bool]:
+    """A start's staged files, the refusal they bring, and whether all of them are inherited: staged once, here or
+    before its preparation (``stage_ahead``)."""
+    if ahead := evt.get("_staged_files"):
+        return ahead["manifest"], ahead["refusal"] and dict(ahead["refusal"]), ahead["historical"]
+    facts: dict = {}
+    manifest, refusal = _pool()._stage_promoted_initial_attachments(evt, facts, tid, inherited_manifest=inherited)
+    return manifest, refusal, bool(facts.get("_historical_attachments"))
+
+
+def stage_ahead(evt: dict) -> dict:
+    """The event of a start whose source or chosen note is prepared off the loop, its files staged before the first of
+    those effects: a start its files refuse clones nothing, registers no room and writes no claim. The staged list
+    crosses the event queue as it is, with the ownership its cleanup needs; a start without files keeps its event."""
+    inherited = _pool()._apply_presence_promotion_authority(evt, {}, objective="", expected_output="")
+    manifest, refusal, historical = _start_files(evt, str(evt.get("task_id") or ""), inherited)
+    if not manifest and refusal is None:
+        return evt
+    return {**evt, "_staged_files": {"manifest": manifest, "refusal": refusal, "historical": historical}}
+
+
 def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
     """Enqueue a first-class pooled owner task from a conversation-lane promote.
     The task carries the originating ``chat_id`` (its live card and replies
@@ -453,10 +471,7 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
     inherited_attachment_manifest = _pool()._apply_presence_promotion_authority(
         evt, task, objective=objective, expected_output=expected_output,
     )
-    attachment_manifest, attachment_rejection = _pool()._stage_promoted_initial_attachments(
-        evt, task, tid, inherited_manifest=inherited_attachment_manifest,
-    )
-    historical_files = bool(task.pop("_historical_attachments", False))  # the staging owner's fact, never on the row
+    attachment_manifest, attachment_rejection, historical_files = _start_files(evt, tid, inherited_attachment_manifest)
     if attachment_rejection is not None:
         return _pool()._reject_promoted_after_attachment_stage(attachment_rejection, attachment_manifest)
     if repair_constraint is not None:
@@ -523,7 +538,8 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
         return rejection
     # Bound now: every later answer names that room. A folder's scope, on the task row alone, is no room of the work.
     room = {"project_id": pid} if pid else {}
-    if pid and not _presence_promotion(evt) and origin.get("work_kind") == "owner":
+    owner_order = origin.get("work_kind") == "owner" and not _presence_promotion(evt)
+    if pid and owner_order:
         from ouroboros.chat_references import TURN_ADDRESS, reply_transport_from_metadata
 
         if evt.get(TURN_ADDRESS) and (surface := reply_transport_from_metadata(_pool().DRIVE_ROOT, evt)):
@@ -572,6 +588,10 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
             task["task_contract"].update(authority)
     # Popped BEFORE the row is built/queued so the announce fact never rides it.
     announce_project = task.pop("_announce_project", None)
+    if owner_order and (announce_project or {}).get("created") is True:  # my human had it opened (``held_notes.room_opening``)
+        task["_room_made"] = {key: announce_project.get(key) for key in ("chat_id", "routing_incarnation")}
+    if evt.get("_opening_claim"):  # its preparation confirmed it for this very room (``held_notes.chosen_note_unheld``)
+        task["_opening_claim"] = dict(evt["_opening_claim"])
     # The direct handbook answer is this start's own, on its contract, after any Presence authority: a copied one,
     # true or false, stays with the work that started this. The row's top-level copy preloads nothing.
     if isinstance(task.get("task_contract"), dict):

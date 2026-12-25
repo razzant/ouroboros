@@ -11,7 +11,8 @@ Lanes belong to trees (``lane_holders``): a writing subagent waits for its in-pl
 (``wait_folders``). A live in-place writer keeps its actual folder for its running or sleeping tree even if the root moves.
 A read-only subagent waits for none and keeps none. A conversation-lane turn (an
 owner's room turn, a wake, a Presence body) holds none: it answers beside the room's work, so a Resume or Continue
-it grants starts at once.
+it grants starts at once. Taken to the background it keeps the next works out of its room's folder while it is at
+work there (``_moved_turn_folder``).
 
 A held lane uses the folder a row's tools bind to. A pending move's ``_placement_folder`` is what it waits for
 at readmission, not what the sleeping tree holds. Without an external folder, an explicit ``system_repo`` intent
@@ -321,6 +322,24 @@ def _live_lane_roots(running: Iterable[Any], sleepers: dict) -> set[str]:
             | {_tree(task) for task, _, _ in sleepers.values()})
 
 
+def _moved_turn_folder(item: Any) -> str:
+    """The folder a chat turn the mind took to the background (``continue_in_background``) writes in while it is at work
+    there: its room's (``workspace_admission.room_lens_applies``), which only its admission names. It keeps out the works
+    that start after it, and only them: it was at work beside those already there in its chat. It waits for none and
+    holds nothing asleep, warm or cold, for one of them may be waiting for it, or it for one of them."""
+    from ouroboros.project_admission import admitted_folder
+    from ouroboros.workspace_admission import room_lens_applies
+    from supervisor.pool_admission import waits_on_its_process
+
+    task = _as_task(item)
+    if not _is_lane_occupant(task) or not _pooled(item) or waits_on_its_process(item):
+        return ""
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    if not (task.get("detached_at") or metadata.get("detached_at")) or not room_lens_applies(task):
+        return ""
+    return admitted_folder(task.get("_project_admission"), _task_project_id(task)) or ""
+
+
 def _running_folder(item: Any, roots: set[str]) -> str:
     """The root's running/claimed/selected lane, or the actual shared path a live child can write."""
     if not _pooled(item):
@@ -351,6 +370,8 @@ def lane_holders(running: Iterable[Any], pending: Iterable[Any], *, reacquire: b
         for lane in _lanes(item, _running_folder(item, roots)):
             holders.setdefault(lane, set()).add(_tree(item))
             holders.setdefault(lane + ("acting",), set()).add(_tree(item))
+        for lane in _lanes(item, _moved_turn_folder(item)):  # never ``"acting"``: the trees already there go on
+            holders.setdefault(lane, set()).add(_tree(item))
     acting = {_tree(item) for item in running if not _reads_only(item)}
     queued, returning = {}, []  # returning: queued-only trees, in order
     for task in pending if sleepers and reacquire else ():
@@ -397,7 +418,7 @@ def folder_projects(rows: Iterable[Any]) -> Dict[tuple, str]:
     projects: Dict[tuple, str] = {}
     for item in rows or ():
         row = _as_task(item)
-        folders = ((lane_folder(row), sleeping_folder(row)) if _is_lane_occupant(row)
+        folders = ((lane_folder(row), sleeping_folder(row), _moved_turn_folder(item)) if _is_lane_occupant(row)
                    else (recorded_folder(row),) if isinstance(row, dict) and not _reads_only(row) else ())
         for folder in folders:
             for _kind, identity in _lanes(row, folder):

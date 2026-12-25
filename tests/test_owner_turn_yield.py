@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from ouroboros import llm_attempt, model_concurrency as mc, net_transport, usage_accounting as ua
+from ouroboros import llm_attempt, model_concurrency as mc, model_wait, net_transport, usage_accounting as ua
 from ouroboros.transport_custody import (
     YieldedToOwnerTurn, attempt_end_known, outcome_unknown_on_chain, single_physical_send)
 from tests._ollama import TARGET, OllamaHTTP, chat, completed
@@ -68,24 +68,16 @@ def test_a_yielded_attempt_settles_as_a_known_end_returns_its_claim_and_logs_one
         yielded["attempt_id"], provider, "yielded_to_owner_turn", "ReadError", "root")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 def test_the_same_prepared_request_goes_again_after_each_yield_but_never_under_one_strict_send(tmp_path, monkeypatch,
-                                                                                                scope, asynchronous):
+                                                                                                scope):
     """Ten turns of the owner in a row over one background call: it goes again after each, a new attempt each time,
     with no retry, backoff, cooldown or fallback to spend, and its answer arrives. Under one strict send it is never
     repeated."""
-    executor = functools.partial(ua.execute_physical_attempt_async if asynchronous else ua.execute_physical_attempt,
-                                 extractor=_extract)
-    monkeypatch.setattr(llm_attempt, "execute_physical_attempt_async" if asynchronous else "execute_physical_attempt",
-                        executor)
+    monkeypatch.setattr(llm_attempt, "execute_physical_attempt",
+                        functools.partial(ua.execute_physical_attempt, extractor=_extract))
     request = ua.AttemptRequest(model="m", provider="local", reservation_usd=.2)
 
     def run(send):
-        if asynchronous:
-            async def sender():
-                return send()
-
-            return asyncio.run(llm_attempt._execute_candidate_async(request, sender, None))
         return llm_attempt._execute_candidate(request, send, None)
 
     send, sent = _yields(10)
@@ -102,13 +94,12 @@ def test_the_same_prepared_request_goes_again_after_each_yield_but_never_under_o
     assert len(sent) == 1
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_yield_whose_settlement_was_not_recorded_is_not_sent_again(tmp_path, monkeypatch, scope, asynchronous):
+def test_a_yield_whose_settlement_was_not_recorded_is_not_sent_again(tmp_path, monkeypatch, scope):
     """Review r6 (Astra): the same request goes again only once its yielded attempt is recorded settled. When that
     ledger write fails, the attempt stays dispatched, the yield goes on as an unsettled outcome (the existing
     unknown-outcome path), and nothing is sent a second time over an attempt left open."""
-    name = "execute_physical_attempt_async" if asynchronous else "execute_physical_attempt"
-    monkeypatch.setattr(llm_attempt, name, functools.partial(getattr(ua, name), extractor=_extract))
+    monkeypatch.setattr(llm_attempt, "execute_physical_attempt",
+                        functools.partial(ua.execute_physical_attempt, extractor=_extract))
     transition = ua._transition
 
     def failing(reservation, state, **fields):
@@ -120,14 +111,8 @@ def test_a_yield_whose_settlement_was_not_recorded_is_not_sent_again(tmp_path, m
     send, sent = _yields(1)
     request = ua.AttemptRequest(model="m", provider="local", reservation_usd=.2)
 
-    async def sender():
-        return send()
-
     with ua.usage_scope(scope), pytest.raises(YieldedToOwnerTurn) as raised:
-        if asynchronous:
-            asyncio.run(llm_attempt._execute_candidate_async(request, sender, None))
-        else:
-            llm_attempt._execute_candidate(request, send, None)
+        llm_attempt._execute_candidate(request, send, None)
     assert len(sent) == 1 and [row["state"] for row in attempt_rows_in_start_order(tmp_path)] == ["dispatched"]
     assert outcome_unknown_on_chain(raised.value) is True
 
@@ -208,9 +193,8 @@ def _engine():
     return server, held, holding
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 def test_on_a_loopback_engine_the_owners_call_cuts_a_background_send_that_goes_again_after_it(tmp_path, monkeypatch,
-                                                                                               scope, asynchronous):
+                                                                                               scope):
     """The whole path with no number chosen: a background call holds the built-in model's one slot and computes; a call
     of a turn the owner awaits arrives, the background send's connection is shut (``local_http_client``), the engine
     sees its client leave, the owner's call is answered, and the background call goes again behind it and is
@@ -231,23 +215,11 @@ def test_on_a_loopback_engine_the_owners_call_cuts_a_background_send_that_goes_a
         create = dict(model="local-model", messages=[{"role": "user", "content": text}], max_tokens=5)
         try:
             with ua.usage_scope(scope):
-                if asynchronous:
-                    async def run():
-                        async with openai.AsyncOpenAI(base_url=route["base_url"], api_key="local", max_retries=0,
-                                                      http_client=net_transport.local_http_client(True)) as client:
-                            async def send():
-                                return await client.chat.completions.create(**create)
-
-                            return await llm_attempt._execute_candidate_async(
-                                request, mc.limit_physical_send(route, send), None)
-
-                    reply = asyncio.run(run())
-                else:
-                    with openai.OpenAI(base_url=route["base_url"], api_key="local", max_retries=0,
-                                       http_client=net_transport.local_http_client()) as client:
-                        reply = llm_attempt._execute_candidate(
-                            request, mc.limit_physical_send(route, lambda: client.chat.completions.create(**create)),
-                            None)
+                with openai.OpenAI(base_url=route["base_url"], api_key="local", max_retries=0,
+                                   http_client=net_transport.local_http_client()) as client:
+                    reply = llm_attempt._execute_candidate(
+                        request, mc.limit_physical_send(route, lambda: client.chat.completions.create(**create)),
+                        None)
             outcome[name] = reply.choices[0].message.content
         except BaseException as error:  # pragma: no cover - reported to the test
             outcome[name] = error
@@ -424,17 +396,17 @@ def test_a_call_of_the_owners_goes_first_on_the_built_in_model_too(host_world, m
         ("background", "settled", None)], rows  # the call's own request, answered between the background's two
 
 
-@pytest.mark.parametrize("cancelled", [False, True])
-def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_left(tmp_path, monkeypatch, scope,
-                                                                                    cancelled):
-    """Review r6 (Astra), through the public ``LLMClient.chat_async(use_local=True)``, whose sync send runs in a worker
-    thread (``asyncio.to_thread``): a background call's first send is cut by its real ``SendCut`` for a call the owner
-    awaits (its socket shut, the attempt settled as a yield) and its repeat waits in line behind that call. Cancelled
-    there, the caller gets ``CancelledError`` and its worker sends nothing more: once the owner's call lets go there is
-    no second POST, and the repeat's row is released, never settled or left unresolved. Not cancelled, the repeat goes
-    and is answered."""
+@pytest.mark.parametrize("ended", ["", "repeat in line", "first send in line", "sending", "sending, reply lost"])
+def test_a_built_in_send_that_gave_way_is_not_sent_again_once_stopped(tmp_path, monkeypatch, scope, ended):
+    """Through the public call of the built-in model: a background call's first send is cut by its real ``SendCut`` for
+    a call the owner awaits (its socket shut, the attempt settled as a yield) and its repeat waits in line behind that
+    call. Stopped there, or while its first send waits there, it sends nothing more: once the owner's call lets go there
+    is no further POST, its row is released, never settled or left unresolved, its claim comes back and no ticket stays.
+    Not stopped, the repeat goes and is answered; Stop does not cut a send that began, and if its reply is lost then,
+    the attempt stays unresolved with its claim spent: the send may have reached the engine."""
     from ouroboros import local_model
     from ouroboros.llm import LLMClient
+    from ouroboros.transport_custody import _capture_on_chain
     from tests._ollama import MESSAGES, _chat_completion
 
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # the built-in model: one request at a time
@@ -443,7 +415,7 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
     monkeypatch.setattr(local_model, "get_manager", lambda **_: SimpleNamespace(
         serving_context_evidence=lambda **_: {}, measure_prepared_input=lambda *a, **k: None, serving_artifact=dict))
     monkeypatch.setattr(local_model, "local_dispatch_port", lambda: 31337)
-    client, posts = LLMClient(api_key="test-only"), []
+    client, posts, stop = LLMClient(api_key="test-only"), [], []
     first_started, worker_ended, chat_local = threading.Event(), threading.Event(), client._chat_local
 
     def worker(*args, **kwargs):  # the worker thread's whole call
@@ -455,6 +427,9 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
     def wire(_transport, request):
         posts.append(request.url.path)
         if len(posts) > 1:
+            stop.extend([True] if ended.startswith("sending") else [])
+            if ended == "sending, reply lost":
+                raise httpx.ReadError("the reply was lost", request=request)
             return _chat_completion("served after the owner")
         host, peer = socket.socketpair()  # the first send computes until its own connection is shut
         try:
@@ -478,111 +453,57 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
             await asyncio.sleep(0.01)
         raise AssertionError("timed out")
 
+    in_line = ended.endswith("in line")
+
     async def run():
-        work = asyncio.create_task(client.chat_async(MESSAGES, "local-model", max_tokens=32,
-                                                     reasoning_effort="high", use_local=True, no_proxy=True))
-        await until(lambda: first_started.is_set() or work.done())
         with mc.owner_action_calls():
-            owner = mc._Waiter("local-model", True, None, route, None, None)
+            owner = mc._Waiter("local-model", True, None, route, None)
+        if ended == "first send in line":
+            assert owner.step()  # the owner's call holds the model before the background one's first send
+        work = asyncio.create_task(asyncio.to_thread(client.chat, MESSAGES, "local-model", max_tokens=32,
+                                                     reasoning_effort="high", use_local=True, no_proxy=True))
         try:
-            assert not owner.step()  # the owner's call waits behind the background one, which is cut
-            await until(owner.step)
-            await until(lambda: any(owner.directory.glob("*.ticket")))  # the repeat waits in line behind it
-            if cancelled:
-                work.cancel()
-                with pytest.raises(asyncio.CancelledError):
+            if ended != "first send in line":
+                await until(lambda: first_started.is_set() or work.done())
+                assert not owner.step()  # the owner's call waits behind the background one, which is cut
+                await until(owner.step)
+            await until(lambda: any(owner.directory.glob("*.ticket")))  # the send waits in line behind it
+            if in_line:
+                stop.append(True)
+                with pytest.raises(model_wait.ModelWaitInterrupted):
                     await work
         finally:
             owner.close()
-        reply = None if cancelled else await work
+        if ended == "sending, reply lost":
+            with pytest.raises(Exception) as lost:
+                await work
+            assert _capture_on_chain(lost.value).state == "unresolved"
+        reply = await work if ended in ("", "sending") else None
         await until(worker_ended.is_set)
+        assert [path.name for path in owner.directory.iterdir() if path.suffix in (".ticket", ".slot", ".held")] == []
         return reply
 
-    with ua.usage_scope(scope):
+    with ua.usage_scope(scope), ua.physical_attempt_limit(1), model_wait.task_model_wait_scope(
+            task={"id": "root", "_attempt": 1}, drive_root=tmp_path, event_queue=None, worker_slot_held=False,
+            owner_control=lambda: "cancelled" if stop else None):
         reply = asyncio.run(run())
+        assert ua._PHYSICAL_LIMIT.get().used == (0 if in_line else 1)
     rows = attempt_rows_in_start_order(tmp_path)
+    if in_line:  # it ended in line, nothing sent
+        earlier = 1 if ended == "repeat in line" else 0
+        assert posts == ["/v1/chat/completions"] * earlier, "the worker sent again after the Stop"
+        assert [(row["state"], row["reason"]) for row in rows[earlier:]] == [
+            ("released", "before_dispatch_failed:_PhysicalSendNotStarted")]
+        if not earlier:
+            return
     assert (rows[0]["state"], rows[0]["settle_reason"]) == ("settled", "yielded_to_owner_turn")
     [cut] = [event for event in _events(tmp_path) if event["type"] == "llm_call_yielded"]
     assert cut["physical_attempt_id"] == rows[0]["attempt_id"]  # #5181 item 5: the cut send's own time, as its row's
     assert cut["duration_ms"] >= 0 and rows[0]["duration_ms"] == cut["duration_ms"]
-    if not cancelled:
-        assert reply[0]["content"] == "served after the owner" and len(posts) == 2
-        assert [row["state"] for row in rows] == ["settled", "settled"]
-        return
-    assert posts == ["/v1/chat/completions"], "the worker sent again after its caller left"
-    assert [(row["state"], row["reason"]) for row in rows[1:]] == [  # it ended in line, nothing sent
-        ("released", "before_dispatch_failed:ModelSlotCancelled")]
-
-
-@pytest.mark.parametrize("where", ["in line", "first send in line", "sending"])
-def test_an_async_repeat_cancelled_in_line_ends_unsent_and_gives_its_claim_back(monkeypatch, scope, where):
-    """#5181 item 3 (review r6b, Astra): an async background request gave the built-in model to a call the owner awaits
-    and its repeat waits in line behind that call, the repeat's attempt already dispatched. A cancellation there, before
-    its send begins, ends that attempt as not sent (``_usage_wait.PresendReadCancelled``): released, its claim given
-    back, no ticket left, and the caller sees a cancellation; so does a first send cancelled while it waits in line
-    behind the owner's call. Cancelled once its send began, the attempt keeps the record it had (unresolved: the send
-    may have reached the engine)."""
-    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # the built-in model: one request at a time
-    route = mc.built_in_route(30303)
-    request = ua.AttemptRequest(model="local-model", provider="local", reservation_usd=0)
-
-    async def until(predicate):
-        for _ in range(2000):
-            if predicate():
-                return
-            await asyncio.sleep(0.01)
-        raise AssertionError("timed out")
-
-    async def run():
-        first, yielded, second, calls = asyncio.Event(), asyncio.Event(), asyncio.Event(), []
-
-        async def send():
-            calls.append(len(calls) + 1)
-            if len(calls) == 1:  # the background send computes until a call the owner awaits arrives
-                first.set()
-                await yielded.wait()
-                raise YieldedToOwnerTurn("gave way", cut_error="ReadError")
-            second.set()
-            await asyncio.Event().wait()  # the repeat's send, never answered
-
-        with ua.usage_scope(scope), ua.physical_attempt_limit(1):
-            with mc.owner_action_calls():
-                owner = mc._Waiter("local-model", True, None, route, None, None)
-            if where == "first send in line":
-                assert owner.step()  # the owner's call holds the model before the background request's first send
-            work = asyncio.create_task(
-                llm_attempt._execute_candidate_async(request, mc.limit_physical_send(route, send), None))
-            try:
-                if where != "first send in line":
-                    await until(first.is_set)
-                    assert not owner.step()  # the owner's call waits behind the background send, which gives way
-                    yielded.set()
-                    await until(owner.step)
-                if where == "sending":
-                    owner.close()
-                    await until(second.is_set)  # the repeat's send began
-                else:
-                    await until(lambda: any(owner.directory.glob("*.ticket")))  # the send waits behind the call
-                work.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await work
-            finally:
-                owner.close()
-            live = [path.suffix for path in owner.directory.iterdir() if path.suffix in (".ticket", ".slot", ".held")]
-            return calls, work.cancelled(), ua._PHYSICAL_LIMIT.get().used, live
-
-    calls, cancelled, used, live = asyncio.run(run())
-    *earlier, last = attempt_rows_in_start_order(scope.drive_root)  # the cancelled attempt is the last
-    assert [(row["state"], row["settle_reason"]) for row in earlier] == (
-        [] if where == "first send in line" else [("settled", "yielded_to_owner_turn")])
-    assert cancelled and not live
-    if where == "sending":
-        assert calls == [1, 2] and (last["state"], used) == ("unresolved", 1)
-    else:
-        assert calls == ([] if where == "first send in line" else [1]), "the request was sent after its caller left"
-        assert (last["state"], last.get("reason"), used) == (
-            "released", "before_dispatch_failed:PresendReadCancelled", 0)
-
+    if not in_line:
+        lost = ended == "sending, reply lost"
+        assert posts == ["/v1/chat/completions"] * 2 and (lost or reply[0]["content"] == "served after the owner")
+        assert [row["state"] for row in rows] == ["settled", "unresolved" if lost else "settled"]
 
 
 class _LocalOllama(OllamaHTTP):
@@ -688,10 +609,8 @@ def test_ollama_auto_sizing_does_not_reuse_a_replaced_loaded_digest(install_http
     assert sizing(fetch=False).density_scope == selected and len(paths) == count
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("closing", ["unloaded", "different-digest", "digest-without-window", "unknown", "unavailable"])
-def test_ollama_closing_ps_can_withdraw_density_independently_of_window(install_http, monkeypatch, scope,
-                                                                      asynchronous, closing):
+def test_ollama_closing_ps_can_withdraw_density_independently_of_window(install_http, monkeypatch, scope, closing):
     from ouroboros import capability_evidence as ce, config
     from ouroboros.llm_ollama import is_ollama
     from ouroboros.llm_routing import resolve_target
@@ -727,7 +646,7 @@ def test_ollama_closing_ps_can_withdraw_density_independently_of_window(install_
     target = resolve_target(model, settings)
     assert is_ollama(target, before_send=True)  # use the same previously observed tag
     with ua.usage_scope(scope):
-        message, usage = chat(asynchronous=asynchronous, target=target, window=0)
+        message, usage = chat(target=target, window=0)
     assert message["content"] == "391" and usage["prompt_tokens"] == 25
     assert paths[-2:] == ["/api/chat", "/api/ps"] and len(server.posts) == 1 and paths.count("/api/show") == 1
     count = len(paths)
@@ -740,7 +659,6 @@ def test_ollama_closing_ps_can_withdraw_density_independently_of_window(install_
         "measured" if retained else "cold_conservative")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("change,store_unavailable", [
     pytest.param("same-model", False, id="same-model"),
     pytest.param("selected-manifest", False, id="selected-manifest"),
@@ -749,9 +667,8 @@ def test_ollama_closing_ps_can_withdraw_density_independently_of_window(install_
     pytest.param("loaded-digest", False, id="loaded-digest"),
     pytest.param("loaded-digest", True, id="loaded-digest-both-writes-fail"),
 ])
-def test_ollama_settlement_does_not_teach_a_pre_wait_manifest(install_http, monkeypatch, scope, asynchronous, change,
+def test_ollama_settlement_does_not_teach_a_pre_wait_manifest(install_http, monkeypatch, scope, change,
                                                              store_unavailable):
-    import inspect
     from ouroboros import capability_evidence as ce, llm_ollama
     from ouroboros.context_measurement import bounded_prompt_tokens_for_payload
     from ouroboros.density_identity import target_scope
@@ -783,10 +700,7 @@ def test_ollama_settlement_does_not_teach_a_pre_wait_manifest(install_http, monk
             after_wait()
             return send()
 
-        async def dispatch_async():
-            return await dispatch()
-
-        return dispatch_async if inspect.iscoroutinefunction(send) else dispatch
+        return dispatch
 
     monkeypatch.setattr(mc, "limit_physical_send", queued)
     if change == "show-write-lost":
@@ -805,16 +719,9 @@ def test_ollama_settlement_does_not_teach_a_pre_wait_manifest(install_http, monk
     options = dict(target=target, window=0, messages=[{"role": "user", "content": "ordinary question " * 1_200}],
                    tools=None, reasoning_effort="high", max_tokens=2048, tool_choice="auto")
 
-    async def send_async():
-        result = await llm_ollama.chat_ollama_async(**options)
-        return result, ua.last_physical_attempt_capture()
-
     with ua.usage_scope(scope):
-        if asynchronous:
-            (message, usage), capture = asyncio.run(send_async())
-        else:
-            message, usage = llm_ollama.chat_ollama(**options)
-            capture = ua.last_physical_attempt_capture()
+        message, usage = llm_ollama.chat_ollama(**options)
+        capture = ua.last_physical_attempt_capture()
     assert message["content"] == "391" and len(server.posts) == 1
     estimate = bounded_prompt_tokens_for_payload(server.posts[0], 0)
     assert ce._density_of(4 * estimate, evaluated_tokens) > 0
@@ -978,10 +885,9 @@ def test_after_a_wait_a_cold_request_goes_only_under_the_load_its_own_attempt_ma
     assert len(server.posts) == (0 if unsent else 1)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("case", ["a load it does not fit", "another manifest", "the owner's turn published a load"])
 def test_a_request_that_gave_way_is_read_again_even_when_its_slot_is_free_at_once(install_http, monkeypatch, scope,
-                                                                                case, asynchronous):
+                                                                                case):
     """Review r6 (Б1), through the real queue (``model_concurrency.limit_physical_send``), Auto, prepared cold: the
     first attempt loads the model and gives way, and the owner's turn is over before it comes back, so its slot is free
     at once. Its preparation still predates that turn, so it is read again as after a wait in line
@@ -1016,24 +922,23 @@ def test_a_request_that_gave_way_is_read_again_even_when_its_slot_is_free_at_onc
     with ua.usage_scope(scope):
         assert llm_ollama.is_ollama(target, before_send=True)
         if case == "the owner's turn published a load":
-            message, usage = chat(target=target, window=0, asynchronous=asynchronous)
+            message, usage = chat(target=target, window=0)
             assert message["content"] == "391" and len(server.posts) == 2 and loads == [0, 80_000]
             assert usage["ollama_context"]["loaded"] == 80_000 and usage["ollama_load_statement"][1] is not None
             return
         with pytest.raises(OllamaRouteUnsettledError, match="changed while waiting"):
-            chat(target=target, window=0, asynchronous=asynchronous)
+            chat(target=target, window=0)
     assert len(server.posts) == 1 and loads == [0]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_compatible_send_that_gave_way_reads_its_route_again_before_its_cut(monkeypatch, scope, asynchronous):
+def test_a_compatible_send_that_gave_way_reads_its_route_again_before_its_cut(monkeypatch, scope):
     """Review r6 (Б1) on the OpenAI-compatible route: the send after a yield, its slot free at once, reads its route
     again (``llm_ollama.limit_compatible_send``'s ``after_wait``) before its cut is bound, as a send that waited in
     line does: that read occupies no engine, and a cut reaching it would rewrite its own refusal as the yield."""
     from ouroboros import llm_ollama, llm_ollama_guard
 
-    for name in ("execute_physical_attempt_async", "execute_physical_attempt"):
-        monkeypatch.setattr(llm_attempt, name, functools.partial(getattr(ua, name), extractor=_extract))
+    monkeypatch.setattr(llm_attempt, "execute_physical_attempt",
+                        functools.partial(ua.execute_physical_attempt, extractor=_extract))
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
     reads, sent = [], []
     monkeypatch.setattr(llm_ollama, "_read_verdict", lambda target, resolve: (
@@ -1057,22 +962,14 @@ def test_a_compatible_send_that_gave_way_reads_its_route_again_before_its_cut(mo
                 far.close()
         return {"answer": "ok"}
 
-    async def send_async():
-        return send()
-
     with ua.usage_scope(scope):
-        if asynchronous:
-            answer = asyncio.run(llm_attempt._execute_candidate_async(
-                request, llm_ollama.limit_compatible_send(target, send_async, None), None))
-        else:
-            answer = llm_attempt._execute_candidate(request, llm_ollama.limit_compatible_send(target, send, None), None)
+        answer = llm_attempt._execute_candidate(request, llm_ollama.limit_compatible_send(target, send, None), None)
     assert answer == {"answer": "ok"} and len(sent) == len(reads) == 2
     assert reads[1] is None, "the read after the yield ran inside the send's cut"
     assert reads[0] is None, "the read before the first send ran inside its cut"  # review r6 (Б2)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_the_reads_around_a_native_chat_take_no_part_in_its_cut(install_http, asynchronous):
+def test_the_reads_around_a_native_chat_take_no_part_in_its_cut(install_http):
     """Review r6 (Б2): ``/api/ps`` read around a refusal or after an answer (``llm_ollama._read_window``) occupies no
     engine, so the cut bound to the send that makes it records none of its connections."""
     from ouroboros import llm_ollama
@@ -1080,15 +977,8 @@ def test_the_reads_around_a_native_chat_take_no_part_in_its_cut(install_http, as
     fake, seen = OllamaHTTP(), []
     install_http(lambda request: seen.append(net_transport._SEND_CUT.get()) or fake(request))
     with net_transport.send_cut_scope(net_transport.SendCut()):
-        if asynchronous:
-            async def read():
-                async with httpx.AsyncClient() as client:
-                    return await llm_ollama._read_window_async(client, dict(TARGET))
-
-            loaded = asyncio.run(read())
-        else:
-            with httpx.Client() as client:
-                loaded = llm_ollama._read_window(client, dict(TARGET))
+        with httpx.Client() as client:
+            loaded = llm_ollama._read_window(client, dict(TARGET))
     assert loaded == 80_000 and seen == [None]
 
 
@@ -1302,9 +1192,7 @@ def _native_ollama():
     return server, fake, held, holding
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_cold_native_ollama_background_send_that_gave_way_goes_again_and_is_answered(tmp_path, monkeypatch, scope,
-                                                                                       asynchronous):
+def test_a_cold_native_ollama_background_send_that_gave_way_goes_again_and_is_answered(tmp_path, monkeypatch, scope):
     """Auto on native Ollama with the model not loaded: a background call's own send loads it and computes; a call of
     a turn the owner awaits arrives, the background send gives way and the owner's call is answered. The model going
     from cold to the load that send itself made is no change of the route: re-read after the wait (the same manifest,
@@ -1327,8 +1215,7 @@ def test_a_cold_native_ollama_background_send_that_gave_way_goes_again_and_is_an
         try:
             with ua.usage_scope(scope):
                 assert llm_ollama.is_ollama(target, before_send=True)
-                message, _usage = (asyncio.run(llm_ollama.chat_ollama_async(**kwargs)) if asynchronous
-                                   else llm_ollama.chat_ollama(**kwargs))
+                message, _usage = llm_ollama.chat_ollama(**kwargs)
             outcome[name] = message["content"]
         except BaseException as error:  # pragma: no cover - reported to the test
             outcome[name] = error

@@ -372,7 +372,7 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/ui/i18n/missing": Shape("200:UiI18nMissingResponse 400,409:ErrorResponse", "UiI18nMissingRequest"),
     "POST /api/ui/i18n/import": Shape("200:UiI18nImportResponse 400,503:ErrorResponse", "UiI18nMemoryDocument",
                                       note="replaces the imported layer; broadcasts ui_i18n_updated for the current language"),
-    "GET /api/ui/i18n/export": Shape("200:UiI18nMemoryDocument 404,409:ErrorResponse", query="language",
+    "GET /api/ui/i18n/export": Shape("200:UiI18nMemoryDocument 404,409,503:ErrorResponse", query="language",
                                      note="the memory file as an attachment; English has none (404)"),
     "POST /api/ui/i18n/regenerate": Shape(
         "200:UiI18nRegenerateResponse 400,409,503:ErrorResponse", "UiI18nRegenerateRequest",
@@ -625,7 +625,7 @@ HTTP_SHAPES: dict[str, Shape] = {
                                     note="form fields file, path (target directory) and optionally name, the name to give it: a browser "
                                          "writes a quote in the file part's own as %22; an existing name answers 409"),
     "POST /api/files/mkdir": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS}", "FileMkdirRequest"),
-    "POST /api/files/write": Shape(f"200:FileChangeResponse {_FILE_ERRORS}", "FileWriteRequest"),
+    "POST /api/files/write": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS}", "FileWriteRequest"),
     "POST /api/files/delete": Shape(f"200:FileChangeResponse {_FILE_ERRORS}", "FilePathRequest"),
     "POST /api/files/transfer": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS}", "FileTransferRequest"),
     "GET /api/logs/{name}": Shape("200:LogTailResponse|CompactLogTailResponse 400,404,503:ErrorResponse", query="limit task_id view",

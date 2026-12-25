@@ -6,6 +6,8 @@ import { awayEngine, localSeat } from './agent_computer_field.js';
 import { agentContextRead } from './agent_model_catalog.js';
 import { computerLabel } from './computers.js';
 import { effortLabel } from './effort_levels.js';
+import { saidMetaParts } from './harness_presentation.js';
+import { fmt } from './i18n.js';
 import { kimiEffort, kimiPinLabel } from './kimi_code_preset.js';
 import { writeHtml, writeText } from './kept_rows.js';
 import {
@@ -63,8 +65,10 @@ export const contextDraftError = (row) => (row?._uiContextWindow
 const byLevel = (a, b) => EFFORT_CHOICES.indexOf(a) - EFFORT_CHOICES.indexOf(b);
 
 function contextNote(state, { saved, value, draft, split, canPin, hasOffers, discover, modelsUnread, level, windowLabel, work }) {
-    // A marked reviewer whose other work runs elsewhere: its windows are this computer's, for its reviews.
-    const seat = split && state !== 'away' ? ` Reviews here; ${split} checks its other runs.` : '';
+    // A marked reviewer whose other work runs elsewhere: its windows are this computer's, for its reviews. That computer's
+    // name is a value, so the sentences before it say themselves.
+    const seat = split && state !== 'away' ? fmt('Reviews here; {computer} checks its other runs.', { computer: split }) : '';
+    const said = (text) => (seat ? saidMetaParts([text, seat], ' ') : text);
     const upgrade = work ? 'For Cursor context windows, update the work engine to Claudexor 6.8.0 or later.'
         : 'Cursor context windows need Claudexor 6.8.0 or later. For the built-in engine, use an Ouroboros update that includes it.';
     const modelReadGap = 'Cursor’s model list could not be read now.';
@@ -88,10 +92,10 @@ function contextNote(state, { saved, value, draft, split, canPin, hasOffers, dis
             : value ? 'A larger window can cost more. Cursor checks the window when a run starts.'
                 : 'Default: the window Cursor gives this model.',
     }[state] || '');
-    if (draft && !['offered', 'pair_unavailable'].includes(state)) return `${draft.label} still needs a level. ${note} You can choose Default.` + seat;
-    return note + (state === 'stale' ? ' You can choose Default.' : '') + (canPin && hasOffers && ['none', 'incomplete', 'stale'].includes(state)
+    if (draft && !['offered', 'pair_unavailable'].includes(state)) return said(`${draft.label} still needs a level. ${note} You can choose Default.`);
+    return said(note + (state === 'stale' ? ' You can choose Default.' : '') + (canPin && hasOffers && ['none', 'incomplete', 'stale'].includes(state)
         ? ' Choose a Cursor account to see its own windows.' : '') + (discover
-        ? ' To see more accounts on the work engine, choose Automatic rotation. Nothing changes until you save.' : '') + seat;
+        ? ' To see more accounts on the work engine, choose Automatic rotation. Nothing changes until you save.' : ''));
 }
 
 /**

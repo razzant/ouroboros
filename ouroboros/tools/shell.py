@@ -414,7 +414,7 @@ def _run_one_command(
             # reach the spawn-error handler and overwrite its measured facts.
             undeclared_user_outputs, audit_error = [], type(exc).__name__
         undeclared_note = undeclared_outputs_note(undeclared_user_outputs)
-        registration: Dict[str, bool] = {}  # ``captured_as_found``, read by the finish door (Q10)
+        registration: dict = {}  # ``captured_as_found``, read by the finish door (Q10), and ``outputs_saved``
         artifact_note, artifact_failed, artifact_registered = _register_process_outputs(
             ctx,
             outputs,
@@ -427,7 +427,8 @@ def _run_one_command(
             facts=registration,
         )
         if after_changed != before_changed:  # its repository lists other paths as changed: not a registration only
-            registration.clear()
+            registration.pop("captured_as_found", None)
+        process_meta = {**process_meta, **registration}  # a call that failed to save one output tells which it saved
         artifact_note += f"\n- output baseline unavailable before the run ({baseline_problem}): a registered output may predate it" if baseline_problem and artifact_note else ""
         audit_note = ""
         if cwd_root == "user_files" and not outputs and not undeclared_note:  # one note about one fact
@@ -463,6 +464,7 @@ def _run_one_command(
                 + f"{_describe_returncode(0, cwd=work_dir, binding=binding)}\n"
                 + f"{_format_process_output(res.stdout or '', res.stderr or '')}"
                 + artifact_note
+                + scratch_note
                 + executor_note
             )
             result = _masked_green_disclosure(ctx, _publish_process_result(ctx, "ARTIFACT_OUTPUT_ERROR", text, exit_code=0, artifact_registered=artifact_registered, meta=process_meta), cmd)
@@ -711,8 +713,8 @@ def get_tools() -> List[ToolEntry]:
 	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. task_drive, artifact_store, user_files and authorized absolute cwd forms are accepted, including Docker backend aliases inside active_workspace."},
 	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Requires Settings access. Env var → key; diagnostics mask secrets."},
 	                SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
-	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Physical skill location for cwd=skill_payload[/subdir]."},
-	                "skill_name": {"type": "string", "description": "Exact skill identity for cwd=skill_payload[/subdir]."},
+	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "With cwd=skill_payload."},
+	                "skill_name": {"type": "string", "description": "With cwd=skill_payload."},
 	                "outputs": {
 	                    "type": "array",
 	                    "items": {"type": "string"},
@@ -727,15 +729,14 @@ def get_tools() -> List[ToolEntry]:
 	                        (
     'Throwaway verification files only, confined to cwd: new untracked files or untracked files this '
     'task created earlier (adopted by sha, safe to redeclare). Tracked files and directories refuse. '
-    'Exempt from deliverable-output guards, never artifacts, excluded from the workspace patch. Use '
-    'outputs for deliverables.'
+    'Exempt from deliverable-output guards, never artifacts, excluded from the workspace patch.'
 )
 	                    ),
 	                },
 	                "timeout_sec": {
 	                    "type": "integer",
 	                    "description": (
-	                        "Optional per-call timeout in seconds for long builds/tests (alias: timeout). Narrowed only by "
+	                        "Per-call timeout in seconds for long builds/tests (alias: timeout). Narrowed only by "
 	                        "the task's deadline or budget; one this platform cannot wait on is refused. Omit for the default."
 	                    ),
 	                },

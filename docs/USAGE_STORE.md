@@ -93,7 +93,8 @@ types match its encoding. No network work runs in the transaction.
   import): `reserved → dispatched | released`; `dispatched → settled |
   unresolved`, or `released` only with a `before_dispatch_failed:` reason;
   `unresolved` and an abandoned settlement accept ONE late receipt
-  (`settle_reason="late_receipt"`) or a typed never-started release. Ordinary
+  (`settle_reason="late_receipt"`) or a typed never-started release (a living
+  sender applies its own proof only to the row it dispatched). Ordinary
   terminal rows are immutable; an identical repeat returns the stored row, a
   conflicting one is refused. A bound exact-attempt provider-price receipt can
   finalize a nonfinal `settled` price, including after an error reply with a
@@ -739,13 +740,13 @@ claim before dispatch. Only a proven release of that row leaves a new send
 available; a claim, a missing row or a zero price never proves non-dispatch.
 Diagnostic events carry `stream_incomplete`
 beside monetary custody state; typed terminal local rejection keeps its existing
-provider-error policy. Async first-generation binding runs in a joined worker;
-failed binding can recover from the stream receipt using the explicit attempt
-reservation after ambient accounting context is cleared.
-Generation binding is a post-dispatch evidence write: synchronous binding and
-its joined async worker use the existing bounded money-lock acquisition (up to
-45 seconds), not the sliced pre-send wait. Stop/cancellation may wait for that
-bound at this point; no new timeout or retry policy is introduced.
+provider-error policy. A failed first-generation binding can recover from the
+stream receipt using the explicit attempt reservation after ambient accounting
+context is cleared.
+Generation binding is a post-dispatch evidence write: it uses the existing
+bounded money-lock acquisition (up to 45 seconds), not the sliced pre-send wait.
+Stop/cancellation may wait for that bound at this point; no new timeout or retry
+policy is introduced.
 
 Only the operator's explicit, separately authorized action on live history
 fetches a generation or applies a price. Fetch-only previews make no changes.

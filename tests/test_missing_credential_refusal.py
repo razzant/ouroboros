@@ -8,7 +8,6 @@ usable auth refuse the same way, before an SDK client exists. Keys here are fixt
 """
 from __future__ import annotations
 
-import asyncio
 
 import pytest
 import requests
@@ -63,9 +62,8 @@ def sends(tmp_path, monkeypatch):
 
 
 NATIVE_ANTHROPIC = {
-    "sync": lambda: LLMClient().chat(messages=MESSAGES, model=ANTHROPIC, max_tokens=16, timeout=5),
+    "chat": lambda: LLMClient().chat(messages=MESSAGES, model=ANTHROPIC, max_tokens=16, timeout=5),
     "no-proxy": lambda: LLMClient().chat(messages=MESSAGES, model=ANTHROPIC, max_tokens=16, timeout=5, no_proxy=True),
-    "async": lambda: asyncio.run(LLMClient().chat_async(messages=MESSAGES, model=ANTHROPIC, max_tokens=16, timeout=5)),
 }
 
 
@@ -87,7 +85,7 @@ def test_a_blank_key_is_no_key_and_a_real_one_is_sent(sends, monkeypatch):
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "   ")
     with pytest.raises(ConnectionUnavailable) as refused:
-        NATIVE_ANTHROPIC["sync"]()
+        NATIVE_ANTHROPIC["chat"]()
     _refused_at_once(refused.value, "Anthropic", "claude-opus-5-5")
     target = {"provider": "openrouter", "connection": "", "resolved_model": "vendor/model", "api_key": "  \t"}
     with pytest.raises(ConnectionUnavailable) as refused:
@@ -99,7 +97,7 @@ def test_a_blank_key_is_no_key_and_a_real_one_is_sent(sends, monkeypatch):
     assert sends == []
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-fixture")
     with pytest.raises(Exception):
-        NATIVE_ANTHROPIC["sync"]()
+        NATIVE_ANTHROPIC["chat"]()
     assert [sent["x-api-key"] for sent in sends] == ["sk-ant-fixture"] and sends[0]["url"].endswith("/v1/messages")
 
 
@@ -158,7 +156,6 @@ def no_client(monkeypatch):
         raise AssertionError("a refused route built an SDK client")
 
     monkeypatch.setattr(openai, "OpenAI", forbid)
-    monkeypatch.setattr(openai, "AsyncOpenAI", forbid)
     monkeypatch.setitem(sys.modules, "gigachat", types.SimpleNamespace(GigaChat=forbid))
     for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL",
                 "GIGACHAT_CREDENTIALS", "GIGACHAT_USER", "GIGACHAT_PASSWORD"):
@@ -167,9 +164,8 @@ def no_client(monkeypatch):
 
 
 COMPATIBLE_SENDS = {
-    "sync": lambda model: LLMClient().chat(messages=MESSAGES, model=model, max_tokens=16, timeout=5),
+    "chat": lambda model: LLMClient().chat(messages=MESSAGES, model=model, max_tokens=16, timeout=5),
     "no-proxy": lambda model: LLMClient().chat(messages=MESSAGES, model=model, max_tokens=16, timeout=5, no_proxy=True),
-    "async": lambda model: asyncio.run(LLMClient().chat_async(messages=MESSAGES, model=model, max_tokens=16, timeout=5)),
 }
 
 
@@ -265,6 +261,39 @@ def test_the_built_in_gigachat_is_configured_exactly_when_its_client_would_have_
     assert model_has_credentials(model) is ready
     monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", model)
     assert credentialed_slot("deepseek::keyless") == ((model, "light") if ready else ("deepseek::keyless", ""))
+
+
+def test_the_model_list_of_a_named_gigachat_connection_is_asked_as_itself(monkeypatch):
+    """Each time the choice of a model opened, a work key's own server was given a token of the person's built-in
+    account: the list left the empty fields out, and the library filled them from the environment. The library's own
+    client is built here, and only the question itself is not sent."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import gigachat
+
+    from ouroboros.gateway import models
+
+    monkeypatch.setenv("GIGACHAT_CREDENTIALS", "builtin-account-credentials")
+    monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "builtin-account-token")
+    asked = {}
+
+    class Asked(gigachat.GigaChatAsyncClient):
+        async def aget_models(self):
+            asked[self._settings.base_url] = {field: getattr(self._settings, field) for field in (
+                "credentials", "access_token", "user", "password")}
+            return SimpleNamespace(data=[SimpleNamespace(id_="GigaChat-2")])
+
+    monkeypatch.setattr(gigachat, "GigaChatAsyncClient", Asked)
+    own, work = "https://own.giga.invalid/v1", "https://work.giga.invalid/v1"
+    settings = {CONNECTIONS_KEY: [{"kind": "gigachat", "name": "corp", "user": "row-user", "password": "row-password",
+                                   "base_url": work}],
+                "GIGACHAT_CREDENTIALS": "builtin-account-credentials", "GIGACHAT_BASE_URL": own}
+    for source, loader in models._provider_specs(settings):
+        if source["id"].startswith("gigachat"):
+            assert [item["name"] for item in asyncio.run(loader(None))] == ["GigaChat-2"], source
+    assert asked[work] == {"credentials": "", "access_token": "", "user": "row-user", "password": "row-password"}
+    assert asked[own]["credentials"] == "builtin-account-credentials"
 
 
 def test_a_named_gigachat_connection_authenticates_as_itself_beside_the_built_in_account(monkeypatch):

@@ -38,7 +38,6 @@ in the turn's reply.
 
 from __future__ import annotations
 
-import asyncio
 import contextvars
 import logging
 import time
@@ -393,21 +392,6 @@ def alternating_sent(target: Dict[str, Any], refusal: BaseException, execute: An
     return response
 
 
-async def alternating_sent_async(target: Dict[str, Any], refusal: BaseException, execute: Any,
-                                 sent: Any = None) -> Any:
-    """``alternating_sent`` for a coroutine ``execute``; the store's file work runs off the event loop."""
-    from ouroboros.usage_accounting import UsageAccountingError
-
-    try:
-        response = await execute()
-    except UsageAccountingError:
-        raise
-    except Exception as second:
-        await asyncio.to_thread(role_order_unlearned, target, refusal, second, sent)
-    await asyncio.to_thread(remember_alternating, target, "ollama/chat", refusal)
-    return response
-
-
 def tool_rows(messages: List[Any]) -> bool:
     """Whether a copy carries an earlier tool call or its result."""
     return any(isinstance(row, dict) and (row.get("role") == "tool" or row.get("tool_calls")) for row in messages)
@@ -614,11 +598,3 @@ def note_accepted(target: Dict[str, Any], sent: Any, response: Any) -> None:
         _keep_fact(target, "turns")
     if (held.get("tools") or {}).get("source") == REFUSAL and sent.get("tools") and tool_rows(messages):
         _keep_fact(target, "tools", over=REFUSAL)
-
-
-async def note_accepted_async(target: Dict[str, Any], sent: Any, response: Any) -> None:
-    """``note_accepted`` on an event loop: a local route's store work runs in a thread; any other route suspends nothing."""
-    from ouroboros.llm_openai_compatible import local_server_route
-
-    if local_server_route(target):
-        await asyncio.to_thread(note_accepted, target, sent, response)

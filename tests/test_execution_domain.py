@@ -689,6 +689,27 @@ def test_panic_asks_for_every_dedicated_container_at_once_and_never_waits(env, t
 
 
 @posix_host
+def test_a_panic_that_has_to_load_the_domain_first_still_writes_down_what_runs(env, tmp_path, monkeypatch):
+    """Panic waits a bounded while for an owner whose module it loads itself. Asking what still runs was left out of that
+    wait: the exit overtook Docker's answer, and nothing said that the container had stayed."""
+    from ouroboros import server_control
+
+    env.manage(section(env))
+
+    def docker(*args, **_kw):
+        if args[0] != "kill":
+            time.sleep(.3)
+        return subprocess.CompletedProcess(args, 0, stdout=f"{'a' * 64} true /{args[-1]}\n", stderr="")
+
+    monkeypatch.setattr(domain, "_docker", docker)
+    unloaded = {name: module for name, module in sys.modules.items() if name != "ouroboros.execution_domain"}
+    monkeypatch.setattr(server_control, "sys", SimpleNamespace(**{**vars(sys), "modules": unloaded}))
+    assert _panic(tmp_path, monkeypatch)[0] == 99
+    rows = [json.loads(line) for line in (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert sorted(row["container"] for row in rows if row.get("purpose") == "execution_domain") == ["ouro-engine", "ouro-work"]
+
+
+@posix_host
 def test_panics_own_sweep_never_ends_its_request_to_docker(env, tmp_path, monkeypatch):
     """The sweep ends every process that carries this installation's marker, and the server's children inherit it; a
     pipe of the server closes with it. The request to Docker has neither: a real slow ``docker`` here is still there to
@@ -1895,12 +1916,12 @@ def test_a_work_tree_status_and_diff_run_their_filters_in_the_work_container(env
     diff = git_vcs_ops._git_diff(registry._ctx, _resolved_binding=binding)
     assert "two" in diff  # the worktree change is seen
     assert witness.exists() and set(witness.read_text(encoding="utf-8").split()) == {"1"}  # the filter ran, and only in the container
-    ran = attached(docker, "git diff")
+    ran = attached(docker, " diff --no-ext-diff")
     assert ran and all(str(repo) in call[-1] for call in ran)  # entered by the container, in the repository
     # status reports M from the stat cache without cleaning, but it too runs in the container, so any filter it
     # does invoke runs there and never on the service.
     status = git_vcs_ops._git_status(registry._ctx, _resolved_binding=binding)
-    assert "note.txt" in status and attached(docker, "git status")
+    assert "note.txt" in status and attached(docker, " status --porcelain")
     assert not docker.records()  # every launch's group confirmed ended and its record retired
 
 

@@ -141,6 +141,36 @@ def test_builtin_switch_preserves_launch_api_row_and_the_live_reader_rotates(doc
     assert json.loads(si.runtime_setting(API)) == [builtin]
 
 
+def test_adding_hopscotch_keeps_a_whitespace_key_launch_row_inherited(document, monkeypatch):
+    from ouroboros import config, hopscotch, settings_integrity as si
+
+    monkeypatch.setenv(si.PROJECTED_SETTINGS_ENV, "{}")
+    launch = _api_binding(" ")
+    monkeypatch.setenv(API, json.dumps([launch]))
+    config.apply_settings_to_env(config.load_settings())
+    client = _client(monkeypatch, document, project=True)
+    view = _read(client)
+    assert view[API][0]["api_key"] == "***"
+    added = {**_api("fixture-hopscotch-key", name="hopscotch"), "kind": "openai-compatible",
+             "profile": hopscotch.PROFILE, "base_url": hopscotch.BASE_URL}
+    _saved(client, _posted(API, view, [*view[API], added]))
+    assert _stored(document)[API] == [added]
+
+    rotated = {**launch, "api_key": KEY_B}
+    monkeypatch.setenv(API, json.dumps([rotated]))
+    assert json.loads(si.runtime_setting(API)) == [rotated, added]
+    monkeypatch.delenv(API)
+    assert json.loads(si.runtime_setting(API)) == [added]
+
+    monkeypatch.setenv(API, json.dumps([rotated]))
+    view = _read(client)
+    cleared = {**rotated, "api_key": ""}
+    _saved(client, _posted(API, view, [dict(view[API][0], api_key=""), view[API][1]]))
+    assert _stored(document)[API] == [cleared, added]
+    monkeypatch.setenv(API, json.dumps([{**rotated, "api_key": KEY_A}]))
+    assert json.loads(si.runtime_setting(API)) == [cleared, added]
+
+
 @pytest.mark.parametrize("key,entry", [(API, _api), (MCP, _mcp)])
 def test_a_launch_row_can_be_switched_both_ways_without_a_ghost_or_copy(key, entry, document, monkeypatch):
     from ouroboros import config

@@ -349,6 +349,12 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
     assert by_token["GET /api/storage/free/items"]["query"] == ["plan", "view", "cursor", "limit", "version"]
     assert by_token["GET /api/model-catalog"]["query"] == [
         "view", "provider_id", "source_id", "harness_id", "credential_profile_id", "processing_model", "contexts"]
+    provider_test = by_token["POST /api/providers/test"]
+    assert provider_test["request"]["schemas"] == ["ProviderTestRequest"]
+    assert provider_test["responses"]["409"]["schemas"] == ["ErrorResponse"]
+    provider_test_request = document["schemas"]["ProviderTestRequest"]
+    assert provider_test_request["required"] == ["provider_id"]
+    assert provider_test_request["properties"]["connections_if_unchanged"] == {"type": "string"}
     assert by_token["GET /auth/login"]["responses"] == {"200": {"content_type": "text/html", "schemas": []}}
     auth_login = by_token["POST /auth/login"]
     assert auth_login["request"] == {
@@ -550,11 +556,12 @@ def test_the_setup_bootstrap_types_mirror_the_producer_rows():
         assert set(preset) == set(typing.get_type_hints(client_contracts.SetupLocalPreset))
     fixed = set(typing.get_type_hints(client_contracts.SetupInitialState))
     keyed = {row["stateKey"] for name in ("providerFields", "budgetFields", "modelSlots") for row in contract[name]}
-    # A wizard with no saved document has no tier read token. A kept global tier has both facts.
+    # A wizard built without a document has no read tokens.
     initial = set(bootstrap["initialState"])
-    assert initial == (fixed - {"retainedTier", "role_tiers_if_unchanged"}) | keyed
+    tokens = {"role_tiers_if_unchanged", "connections_if_unchanged"}
+    assert initial == (fixed - {"retainedTier"} - tokens) | keyed
     saved = producer.build_setup_bootstrap({}, "web", document={})
-    assert set(saved["initialState"]) == initial | {"role_tiers_if_unchanged"}
+    assert set(saved["initialState"]) == initial | tokens
     kept = producer.build_setup_bootstrap({}, "web", document={"OUROBOROS_PROCESSING_PREFERENCE": "fast"})
     assert set(kept["initialState"]) == fixed | keyed
     assert set(kept["initialState"]["retainedTier"]) == {"tier", "launch"}

@@ -217,6 +217,27 @@ def test_runtime_section_workspace_rule_preserves_system_review_commit_authority
     assert "self-review/commit tools are unavailable" not in rule
 
 
+@pytest.mark.parametrize("constraint, rights, offered", [
+    ({"mode": "local_readonly_subagent"}, {"depth_remaining": 2}, False),
+    ({"mode": "acting_subagent", "surface": "genesis"}, {"depth_remaining": 0}, False),
+    ({"mode": "acting_subagent", "surface": "genesis"}, {"may_delegate": False}, False),
+    ({"mode": "acting_subagent", "surface": "genesis"}, {"depth_remaining": 2}, True)])
+def test_a_helper_is_offered_a_writer_only_where_its_call_for_one_can_start(tmp_path, monkeypatch, constraint, rights, offered):
+    """The list names what this work may schedule; a read-only helper read all three surfaces there and was refused each."""
+    from ouroboros.tools.control_delegation import check_delegation_admission
+    from ouroboros.tools.control_scheduling import _select_subagent_constraint
+
+    env = _make_health_env(tmp_path)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.delenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", raising=False)
+    helper = {"id": "helper", "type": "task", "delegation_role": "subagent", "task_constraint": constraint,
+              "task_contract": {"delegation_budget": rights}}
+    listed = json.loads(build_runtime_section(env, helper).split("\n\n", 1)[1])["capabilities"]["mutative_subagent_surfaces"]
+    refused = _select_subagent_constraint("genesis", "", False, None, "", caller_readonly="readonly" in constraint["mode"])
+    startable = check_delegation_admission(rights).ok and isinstance(refused, dict)
+    assert bool(listed) is startable is offered, (listed, refused)
+
+
 def test_runtime_section_omits_light_rule_for_advanced(tmp_path, monkeypatch):
     env = _make_health_env(tmp_path)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
@@ -623,7 +644,7 @@ def test_delegation_fact_failure_never_drops_capability_digest(tmp_path, monkeyp
     assert "delegation" not in capabilities
     # The surrounding digest survives intact.
     assert "allow_mutative_subagents" in capabilities
-    assert "write_surfaces" in capabilities
+    assert "mutative_subagent_surfaces" in capabilities
 
 
 def test_runtime_names_its_capture_instant_and_how_this_run_learns_the_time(tmp_path):

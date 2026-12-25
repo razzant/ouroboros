@@ -37,7 +37,6 @@ import contextlib
 import contextvars
 import copy
 import functools
-import inspect
 import re
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple
@@ -180,26 +179,15 @@ def request_wire_call_scope(schema_reader: Optional[SchemaReader] = None) -> Ite
         _WIRE_CALL_STATE.reset(token)
 
 
-def request_wire_scoped(function: Any = None, *, independent: bool = False) -> Any:
-    """An entry may own a fresh call; otherwise transport wrappers share the caller's scope."""
-    if function is None:
-        return functools.partial(request_wire_scoped, independent=independent)
-    if inspect.iscoroutinefunction(function):
-        @functools.wraps(function)
-        async def _async(*args: Any, **kwargs: Any) -> Any:
-            if not independent and _WIRE_CALL_STATE.get().active:
-                return await function(*args, **kwargs)
-            with request_wire_call_scope():
-                return await function(*args, **kwargs)
-        return _async
-
+def request_wire_scoped(function: Any) -> Any:
+    """A transport entry shares its caller's scope; called outside one, it owns a fresh call."""
     @functools.wraps(function)
-    def _sync(*args: Any, **kwargs: Any) -> Any:
-        if not independent and _WIRE_CALL_STATE.get().active:
+    def scoped(*args: Any, **kwargs: Any) -> Any:
+        if _WIRE_CALL_STATE.get().active:
             return function(*args, **kwargs)
         with request_wire_call_scope():
             return function(*args, **kwargs)
-    return _sync
+    return scoped
 
 
 def current_wire_schema_reader() -> Optional[SchemaReader]:
