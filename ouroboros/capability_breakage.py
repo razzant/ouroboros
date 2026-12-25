@@ -194,7 +194,9 @@ def _skill_text(record: Dict[str, Any]) -> str:
         starts = sorted(_utc(moment) for moment in [observed.get("broken_since"), *(
             fact.get("ts") for fact in failures.values() if isinstance(fact, dict))] if moment)
         known_good = (record.get("last_known_good") or {}).get("ts") if isinstance(record.get("last_known_good"), dict) else ""
-        problems.append(f"not live on the server ({reason or 'unknown'}) {_since(starts[0] if starts else '')}"
+        said = str(observed.get("load_error") or "")
+        said = f": {_words(said)}" if said.startswith("Port ") else ""  # who holds it: the card sends the person to chat
+        problems.append(f"not live on the server ({reason or 'unknown'}{said}) {_since(starts[0] if starts else '')}"
                         + (f"; last live {_utc(known_good)}" if known_good else ""))
     elif status == health.INACTIVE:  # an observation's own time moves on every server reconcile: not a start
         problems.append(f"enabled but not live on the server ({reason or 'unknown'}) since: unknown")

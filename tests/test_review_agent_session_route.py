@@ -1237,35 +1237,36 @@ def test_api_review_does_not_dispatch_inside_finalization_reserve(
     assert caught.value.code == "deadline_exhausted"
     assert llm.calls == []
 
-def test_async_only_api_transport_fires_at_the_same_physical_boundary(tmp_path, fake_route):
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_async_only_api_transport_fires_at_the_same_physical_boundary(tmp_path, fake_route, asynchronous):
+    """A client with one of the two calls: the panel is stamped as paid once, where that call's send crosses."""
     from ouroboros import usage_accounting as ua
 
-    stamps = []
+    stamps, calls = [], []
+    request = ua.AttemptRequest(model="local-review-test", provider="local", reservation_usd=0.0,
+                                drive_root=tmp_path, task_id="review", root_task_id="review")
 
-    class AsyncLLM:
-        def __init__(self):
-            self.calls = []
+    def send():
+        return {"content": "[]"}, {"prompt_tokens": 0, "completion_tokens": 0}
 
-        async def chat_async(self, **kwargs):
-            self.calls.append(kwargs)
-            request = ua.AttemptRequest(
-                model="local-review-test", provider="local", reservation_usd=0.0,
-                drive_root=tmp_path, task_id="review", root_task_id="review",
-            )
+    async def send_async():
+        return send()
 
-            async def send():
-                return {"content": "[]"}, {"prompt_tokens": 0, "completion_tokens": 0}
+    def chat(**kwargs):
+        calls.append(kwargs)
+        return ua.execute_physical_attempt(request, send)
 
-            return await ua.execute_physical_attempt_async(request, send)
+    async def chat_async(**kwargs):
+        calls.append(kwargs)
+        return await ua.execute_physical_attempt_async(request, send_async)
 
-    llm = AsyncLLM()
     ctx = SimpleNamespace(_review_paid_stamp=lambda: stamps.append("paid"))
     result = run_review_request(
-        _agent_request(), slots=[_agent_slot(route=ReviewRouteKind.API_CHAT)],
-        drive_root=tmp_path, llm=llm, usage_ctx=ctx,
+        _agent_request(), slots=[_agent_slot(route=ReviewRouteKind.API_CHAT)], drive_root=tmp_path,
+        llm=SimpleNamespace(chat_async=chat_async) if asynchronous else SimpleNamespace(chat=chat), usage_ctx=ctx,
     )
     assert result.actors[0]["status"] == "ok"
-    assert stamps == ["paid"] and len(llm.calls) == 1
+    assert stamps == ["paid"] and len(calls) == 1
 
 def test_session_stamp_precedes_durable_start_request(
     tmp_path, fake_route, monkeypatch,
