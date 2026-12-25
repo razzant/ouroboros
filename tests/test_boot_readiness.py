@@ -863,14 +863,26 @@ def test_the_dialogue_cutover_runs_before_the_dialogue_opens_and_a_failure_stays
     BOOT.reset()
 
 
-@pytest.mark.parametrize("busy", [True, False])
-def test_a_busy_dialogue_store_is_named_instead_of_initialization(busy):
-    """A refused acceptance caused by a busy dialogue store says so; any other failure keeps the generic notice."""
+@pytest.mark.parametrize("failure", ["busy", "full disk", "full store", "upgrade", "broken change"])
+def test_a_message_that_was_not_confirmed_says_why(failure, caplog):
+    """A server that has run for days never answers that it is still starting: the sender reads the cause, without a
+    path or a value of it, and the log keeps the failure."""
     import asyncio
+    import errno
     import json as _json
+    import os
+    import sqlite3
 
-    from ouroboros.gateway.ws import _accept_chat_after
-    from ouroboros.store import StoreBusy
+    from ouroboros.gateway import ws
+    from ouroboros.store import StoreBusy, StoreMigrating
+
+    cause, said = {
+        "busy": (StoreBusy("dialogue store busy", reason="contention"), "the dialogue store is busy"),
+        "full disk": (OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), "/private/owner/dialog.sqlite"), os.strerror(errno.ENOSPC)),
+        "full store": (sqlite3.OperationalError("database or disk is full"), "database or disk is full"),
+        "upgrade": (StoreMigrating("not published: /private/owner"), "the upgrade of the chat history has not finished"),
+        "broken change": (KeyError("a private value"), "KeyError"),
+    }[failure]
 
     sent = []
 
@@ -879,14 +891,21 @@ def test_a_busy_dialogue_store_is_named_instead_of_initialization(busy):
             sent.append(_json.loads(text))
 
     def accept():
-        cause = StoreBusy("dialogue store busy", reason="contention") if busy else OSError("disk")
         raise RuntimeError("canonical message acceptance could not be persisted") from cause
 
-    asyncio.run(_accept_chat_after(Socket(), None, accept, client_message_id="cm-1", chat_id=3))
-    assert sent and sent[0]["client_message_id"] == "cm-1" and sent[0]["system_type"] == "initialization_notice"
-    assert sent[0]["notice"]["code"] == ("ws_store_busy" if busy else "ws_initializing")
-    assert ("dialogue store is busy" in sent[0]["content"]) is busy
-    assert ("still initializing" in sent[0]["content"]) is (not busy)
+    asyncio.run(ws._accept_chat_after(Socket(), None, accept, client_message_id="cm-1", chat_id=3))
+    asyncio.run(ws._accept_chat_after(Socket(), None, accept))  # a control's command: it has no id a repeat could join
+    frame, command = sent
+    if failure != "busy":
+        assert ("will not double" in frame["content"], "double" in command["content"]) == (True, False)
+        assert command["notice"]["code"] == "ws_unconfirmed_send" and said in command["content"]
+    assert frame["client_message_id"] == "cm-1" and frame["system_type"] == "initialization_notice"
+    assert frame["notice"]["code"] == ("ws_store_busy" if failure == "busy" else "ws_unconfirmed")
+    assert said in frame["content"] and "initializing" not in frame["content"] and "private" not in _json.dumps(frame)
+    if (writer := ws._LIFECYCLE_LOG.thread) is not None:
+        writer.join(10)
+    logged = [row for row in caplog.records if "was not confirmed" in row.getMessage()]
+    assert [bool(row.exc_text or row.exc_info) for row in logged] == ([] if failure == "busy" else [True, True])
 
 
 # --- the event bus's head start overlaps registration, never recovery ----------------------------

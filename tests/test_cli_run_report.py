@@ -1,6 +1,11 @@
 """What `ouroboros run` tells a person about the task it sent: its number when the command stops first, the files that did
 not go with it, and the answer as soon as there is one. The requests, their JSON and the refusals are the real client's."""
 import json
+import os
+import pathlib
+import signal
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -60,6 +65,26 @@ def test_ctrl_c_names_the_task_that_goes_on(run, capsys, monkeypatch, words):
     monkeypatch.setattr(cli, "_client", pressed)  # before anything was sent there is no task to name
     assert cli.main(["run", "hello"]) == 130
     assert capsys.readouterr().err == "\n"
+
+
+@pytest.mark.parametrize("command", [
+    "from ouroboros import cli\n"
+    "cli.build_parser = lambda: SimpleNamespace(parse_args=lambda argv: SimpleNamespace(func=pressed))",
+    "from ouroboros import packaged_cli as cli\ncli.resolve_packaged_runtime = pressed",
+], ids=["cli", "packaged"])
+def test_a_command_that_ctrl_c_stopped_dies_of_it(command):
+    """A shell ends ``for f in tasks/*; do ouroboros run …; done`` at Ctrl+C only when the command died of the signal. An
+    ordinary exit with 130 made it send the next task while the first one went on. No traceback stands under the words."""
+    script = f"""import sys
+from types import SimpleNamespace
+def pressed(*_):
+    raise KeyboardInterrupt
+{command}
+sys.exit(cli.main())"""
+    ended = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, encoding="utf-8", timeout=120,
+                           cwd=pathlib.Path(__file__).parents[1])
+    assert ended.returncode == (0xC000013A if os.name == "nt" else -signal.SIGINT), ended.stderr
+    assert "Traceback" not in ended.stderr
 
 
 @pytest.mark.parametrize("words", [["--no-stream"], ["--quiet"], ["--no-stream", "--jsonl"]])
