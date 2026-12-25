@@ -215,7 +215,7 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for escalate alone: its first paragraph names the whole call, since it is called from the map of tools, and each
     # field says its own fact once, in the first person; 0 structure drift (188089e1... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "b5127f3ea0f05e98abd958e799b3f601f2e534f75668384c3df1875058a1dd51"
+        "41f213d1c04e8c6367f4a4819dcd22fde025c9bfc0b4d856f1fd6aa6e122c89a"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

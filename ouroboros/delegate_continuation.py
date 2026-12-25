@@ -1042,9 +1042,10 @@ def _indexed_request_binding(record: Dict[str, Any], req: Dict[str, Any]) -> Dic
             "inline_request": inline if isinstance(inline, dict) and inline else None}
 
 
-def _open_pending_request(
+def open_pending_request(
     txn: Any, iid: str, *, check_free: bool = False,
 ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """``(record, request event)`` of a still pending start nobody decided on; ``check_free``: nor bound or refused."""
     from ouroboros import delegate_invocation as inv
 
     open_row = txn.get_row("custody_open", f"invocation:{iid}")
@@ -1072,7 +1073,7 @@ def prepare_pre_admission_rejection_binding(
         return None
     iid, _tid, pred, _head, _store_id, digest, _wire_key, canonical = key
     with store.open_store(drive_root, write=False) as txn:
-        if (pair := _open_pending_request(txn, iid)) is None:
+        if (pair := open_pending_request(txn, iid)) is None:
             return None
     body = request_body(drive_root, pair[1])
     if (not isinstance(body, dict) or body.get("_thread_id") or body.get("_use_thread")
@@ -1096,7 +1097,7 @@ def can_settle_pre_admission_rejection(
     if (verified.get("invocation_id") != iid or verified.get("continuation_of") != pred
             or verified.get("predecessor_canonical_run_id", "") != canonical
             or verified.get("request_digest") != digest or not isinstance(verified.get("binding"), dict)
-            or (pair := _open_pending_request(txn, iid, check_free=True)) is None):
+            or (pair := open_pending_request(txn, iid, check_free=True)) is None):
         return False
     record, req = pair
     binding, req_ref, evt_ref = _indexed_request_binding(record, req), recorded_ref(req), recorded_ref(event)
