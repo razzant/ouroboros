@@ -112,6 +112,8 @@ A returning author updates its own entry in `open_turns` (`first_lent_at` tells 
 
 A connector may report its waiting messages, each with its whole text, with an event or a later POST about a work, never with a GET (`transport_queue`). `presence_observations.py` keeps that as a dated observation. It is not an inbox, admits nothing and proves no delivery. If the report is missing, the number of waiting messages is unknown.
 
+**What waits when two chats wake me at once.** Two arrivals from outside chats can hold both permits for wakes (§6.2 "Where prices come from"). Neither holds a permit for intake or for checking who is asking, nor a shared worker. A third waking message waits with its words saved, and a third opening of a call waits unsaved. A waking message from a linked Ouroboros takes no such permit and does occupy a shared worker.
+
 ### What I am shown and how I answer
 
 `presence_context.py` puts the event at the end of my request, in a frame of facts (`prompts/FOCUS.md`):

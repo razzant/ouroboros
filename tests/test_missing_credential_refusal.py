@@ -263,6 +263,39 @@ def test_the_built_in_gigachat_is_configured_exactly_when_its_client_would_have_
     assert credentialed_slot("deepseek::keyless") == ((model, "light") if ready else ("deepseek::keyless", ""))
 
 
+def test_the_model_list_of_a_named_gigachat_connection_is_asked_as_itself(monkeypatch):
+    """Each time the choice of a model opened, a work key's own server was given a token of the person's built-in
+    account: the list left the empty fields out, and the library filled them from the environment. The library's own
+    client is built here, and only the question itself is not sent."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import gigachat
+
+    from ouroboros.gateway import models
+
+    monkeypatch.setenv("GIGACHAT_CREDENTIALS", "builtin-account-credentials")
+    monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "builtin-account-token")
+    asked = {}
+
+    class Asked(gigachat.GigaChatAsyncClient):
+        async def aget_models(self):
+            asked[self._settings.base_url] = {field: getattr(self._settings, field) for field in (
+                "credentials", "access_token", "user", "password")}
+            return SimpleNamespace(data=[SimpleNamespace(id_="GigaChat-2")])
+
+    monkeypatch.setattr(gigachat, "GigaChatAsyncClient", Asked)
+    own, work = "https://own.giga.invalid/v1", "https://work.giga.invalid/v1"
+    settings = {CONNECTIONS_KEY: [{"kind": "gigachat", "name": "corp", "user": "row-user", "password": "row-password",
+                                   "base_url": work}],
+                "GIGACHAT_CREDENTIALS": "builtin-account-credentials", "GIGACHAT_BASE_URL": own}
+    for source, loader in models._provider_specs(settings):
+        if source["id"].startswith("gigachat"):
+            assert [item["name"] for item in asyncio.run(loader(None))] == ["GigaChat-2"], source
+    assert asked[work] == {"credentials": "", "access_token": "", "user": "row-user", "password": "row-password"}
+    assert asked[own]["credentials"] == "builtin-account-credentials"
+
+
 def test_a_named_gigachat_connection_authenticates_as_itself_beside_the_built_in_account(monkeypatch):
     """The library loads an auth field the caller omits from ``GIGACHAT_*`` and tries an authorization key before a
     user and password, so a named password connection would have signed in as the built-in account. Every auth field
