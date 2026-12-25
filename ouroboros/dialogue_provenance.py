@@ -912,9 +912,10 @@ def program_reply_text(target: Mapping[str, Any], *, root: Any = None,
 
 
 def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
-    """Show Reply targets and relayed inputs at their original addresses; keep form fields and card
-    frames separate from entered words."""
+    """Show Reply targets and relayed inputs at their original addresses; keep form fields and card frames separate
+    from entered words. Beside a quiz answer's kept frame, written to the task that asked, say whom it calls "you"."""
     from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, entry_unrecorded, shown_words, submitted_fields_line
+    from ouroboros.owner_quiz import answer_row_reader, relayed_answer_reader
 
     def reference(ref: Mapping[str, Any]) -> str:
         from ouroboros.chat_uploads import attachment_ref_delivery_block
@@ -936,30 +937,30 @@ def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
         return (" ".join(line.splitlines()) if is_key(ref.get("address")) else line) + suffix
 
     lines = [reference(ref)] if (ref := _mapping(entry.get("reply_to"))) else []
-    for quote in relay_quotes(entry):
+    quotes = relay["quotes"] if isinstance((relay := _mapping(entry.get("relay"))).get("quotes"), list) else [relay]
+    for quote in (q for q in map(_mapping, quotes) if _text(q.get("text")) or q.get("question_frame") and not q.get("card_id")):
         place = _mapping(quote.get("source"))
         location = f"{_text(place.get('label')) or 'a chat'} {_text(place.get('address'))}"
         text, frame = str(quote.get("text") or ""), str(quote.get("question_frame") or "")
-        source = quote.get("input_source")
+        source = _text(text) and quote.get("input_source")
         if entry_unrecorded(source, quote):
             text = shown_words(source, quote, text)
             if frame and (source == OWNER_PRESS or not source):
                 frame = "[Retained card frame; which fields were typed is not recorded]\n" + frame
             source = OWNER_CARD_INPUT
-        # Older quiz envelopes kept the host question frame without a separate act/words type.
+        label = "card input" if source == OWNER_CARD_INPUT else "words quoted"
+        # Files sent alone hold no words, and older quiz envelopes kept the frame without a separate act/words type.
         if source == OWNER_PRESS or (frame and not source):
+            location += relayed_answer_reader(quote, place.get("client_message_id"))
             label, text, frame = "card answer", frame or text, ""  # the frame is the act; show it only once
-        else:
-            label = "card input" if source == OWNER_CARD_INPUT else "words quoted"
         lines.append(f"[Owner {label} from {location}]\n{text}")
-        # Keep named values (even empty fields) and the question separate from the quoted words.
-        if fields := submitted_fields_line(quote):
+        if fields := submitted_fields_line(quote):  # named values, even empty ones, stay apart from the quoted words
             lines.append(fields)
         if frame and quote.get("card_id"):
             lines.append(f"[Host question frame]\n{frame}")
         if ref := _mapping(quote.get("reply_to")):
             lines.append(reference(ref))
-    return "".join("\n" + line for line in lines)
+    return answer_row_reader(entry) + "".join("\n" + line for line in lines)
 
 
 # Source attribution of one canonical chat row: who wrote it is read from the row's
@@ -1283,7 +1284,7 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
 
         if delivery_failures(row.get("attachments")) or reply.get("attachment_failures"):
             return () if row.get("text_placeholder") else (str(row.get("text") or ""),)
-    if (reply or relay_quotes(row)
+    if (reply or _mapping(row.get("relay"))
             or row.get("direction") == "in" and row_provenance(row) == "place"
             or reaction_fact(_mapping(row.get("transport")).get("message"))):
         return (str(row.get("text") or ""),)

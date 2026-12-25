@@ -167,6 +167,170 @@ def test_steered_delivery_joins_exact_source_id_and_keeps_changed_text(tmp_path)
     assert distinct['text'].count('Use B') == 2
 
 
+_ANSWERED = {"quiz_id": "q", "question": "Which approach?", "options": ["Fast", "Flexible"], "state": "answered",
+             "assumption": "Fast for now", "asked_at": "2026-09-01T00:00:00Z", "request_id": "r1",
+             "answered_at": "2026-09-01T00:01:00Z", "answered_index": 1, "comment": "not before Friday"}
+_CLOSED = {"quiz_id": "q", "question": "Which approach?", "options": ["Fast", "Flexible"], "state": "closed",
+           "closed_at": "2026-09-01T00:01:00Z", "closed_reason": "No longer needed", "closed_actor": "owner"}
+_CANCELLED = {**_CLOSED, "secret_outcome": {"event": "secret_cancelled"},
+              "secret_request": {"plugin_name": "mail", "fields": [{"id": "token", "setting_key": "MAIL_TOKEN"}]}}
+
+
+def _decision_row(block, asker="asker"):
+    """The typed row a room keeps of my human's answer to a card of ``asker``, or of their closure of it."""
+    kind, source, at = (("quiz_answer", "owner_quiz_answer", "answered_at") if block["state"] == "answered" else
+                        ("quiz_closed", "owner_question_close", "closed_at"))
+    return {"direction": "system", "chat_id": 1, "type": kind, "task_id": asker, "quiz": block, "text": "STORED FRAME",
+            "source": source, "client_message_id": f"{kind}:{asker}:q", "ts": block[at]}
+
+
+def _typed_delivery(root, block):
+    return {"task_id": "asker", "quiz_id": "q", "canonical_root": str(root), "answer_snapshot": block}
+
+
+def _write_letter(root, reader, msg_id, block, typed=None):
+    """A card's letter as its writer leaves it, and its text. An answer's frame says "you" to its one reader; since
+    16 October 2026 its id names the asking task, and its text may go on with this delivery's route and file paths."""
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.owner_quiz import recorded_answer_frame
+    from ouroboros.question_answers import MAILBOX_ROUTE_FACT
+    from ouroboros.secret_requests import cancelled_frame
+
+    kind, files = "quiz_closed", None
+    if block["state"] == "answered":
+        kind, words = "quiz_answer", recorded_answer_frame(block, asker="asker", reader=reader)
+        if msg_id != "quiz_answer:q":
+            words += f"\n{MAILBOX_ROUTE_FACT}\nnotes.pdf: /store/notes.pdf"
+            files = [{"label": "notes.pdf", "abs_path": "/store/notes.pdf"}]
+    elif "secret_outcome" in block:
+        words = cancelled_frame(block)
+    else:
+        words = (f"[Owner question closed without answer] quiz q — closed {block['closed_at']}. "
+                 f"Reason: {block['closed_reason']}\nThis closes the question; no option was chosen and no approval was given.")
+    assert write_owner_message(root, words, reader, msg_id=msg_id, kind=kind, quiz_delivery=typed, attachment_manifest=files)
+    return words
+
+
+@pytest.mark.parametrize("block, reader, msg_id, typed", [
+    (_ANSWERED, "asker", "quiz_answer:q", False),  # as written before 16 October 2026
+    (_ANSWERED, "asker", "quiz_answer:asker:q", True),
+    (_ANSWERED, "successor", "quiz_answer:asker:q", True),
+    (_CLOSED, "asker", "quiz_closed:q", False),
+    (_CANCELLED, "asker", "quiz_closed:q", True),
+    (_CLOSED, "successor", "quiz_closure:asker:q", False),
+])
+def test_a_cards_letter_is_one_more_delivery_of_the_decision_its_room_keeps(tmp_path, block, reader, msg_id, typed):
+    """Every letter written of an answer or a closure, to the asking task or to that task's Continue, rides under the
+    room's own typed row with its reader and its files' names: never a second answer under my human's name, nor the
+    frame that tells its one addressee "You continued…". A row that differs from that record in one fact takes no
+    letter: beside four such rows it still stands apart, the host's word about the card and the task that asked."""
+    from ouroboros.dialogue_evidence import read_room_source
+
+    row = _decision_row(block)
+    for changed in ({"direction": "out"}, {"source": "model_question_close"}, {"client_message_id": f"{row['type']}:q"},
+                    {"quiz": {**block, "state": "open"}}):
+        dialogue_store.append(tmp_path, "chat", {**row, **changed})
+    # The letter's copy was taken at another moment of its delivery.
+    copied = {**block, "delivery": {"state": "owed", "attempts": 1}}
+    _write_letter(tmp_path, reader, msg_id, block, _typed_delivery(tmp_path, copied) if typed else None)
+    *others, letter = read_room_source(tmp_path, 1, task_id=reader)["rows"]
+    assert len(others) == 4 and not [other for other in others if "mailbox_deliveries" in other]
+    assert (letter["stream"], letter["author"]) == ("mailbox", "host")
+    assert letter["text"].startswith(f"[Host letter to task {reader} about quiz q of task asker]\n")
+
+    dialogue_store.append(tmp_path, "chat", row)
+    source = read_room_source(tmp_path, 1, task_id=reader)
+    assert len(source["rows"]) == 5
+    [decision] = [kept for kept in source["rows"] if "mailbox_deliveries" in kept]
+    assert {key: decision[key] for key in row} == row
+    [letter] = decision["mailbox_deliveries"]
+    assert (letter["task_id"], letter["msg_id"], letter["author"]) == (reader, msg_id, "host") and "text" not in letter
+    assert [file["label"] for file in letter.get("attachments", [])] == ["notes.pdf"] * (typed and block is _ANSWERED)
+    assert "You continued" not in source["text"] and "/store/" not in source["text"]
+
+
+@pytest.mark.parametrize("msg_id, typed", [
+    ("quiz_answer:other:q", {}),  # the letter's id names another task
+    ("quiz_answer:asker:q", {"task_id": ""}),  # its typed delivery names none
+    ("quiz_answer:asker:q", {"answer_snapshot": {**_ANSWERED, "quiz_id": "q2"}}),  # its copy is another card's
+    ("quiz_answer:asker:q", None),  # an id alone, in a form no writer left without a typed delivery
+])
+def test_a_letter_whose_parts_do_not_agree_proves_no_decision_and_no_asker(tmp_path, msg_id, typed):
+    """The room keeps the genuine answer of one such card, and most of the letter fits it. A guess would hide the
+    letter there: it stands apart instead, under its addressee alone, with the answer it recorded, if it did, and
+    without what only that addressee reads."""
+    from ouroboros.dialogue_evidence import read_room_source
+    from ouroboros.question_answers import MAILBOX_ROUTE_FACT
+
+    dialogue_store.append(tmp_path, "chat", _decision_row(_ANSWERED))
+    _write_letter(tmp_path, "successor", msg_id, _ANSWERED,
+                  None if typed is None else {**_typed_delivery(tmp_path, _ANSWERED), **typed})
+    decision, letter = read_room_source(tmp_path, 1, task_id="successor")["rows"]
+    assert decision["text"] == "STORED FRAME" and "mailbox_deliveries" not in decision
+    assert letter["author"] == "host" and letter["text"].startswith("[Host letter to task successor]\n")
+    assert ("not before Friday" in letter["text"]) is (typed is not None)
+    assert [file["label"] for file in letter["attachments"]] == ["notes.pdf"]
+    private = ("task asker", "task other", "You continued", MAILBOX_ROUTE_FACT, "/store/")
+    assert not [words for words in private if words in letter["text"]]
+
+
+def test_an_answer_recovered_from_the_tasks_record_takes_only_the_letter_that_proves_it(tmp_path):
+    """The room lost the answer's row and keeps the card, so the answer returns from the asking task's own record,
+    under the id a letter of it carries. The proven letter is its delivery; one that proves nothing shares that id
+    with it in the asker's own mailbox, and is still shown."""
+    from ouroboros.dialogue_evidence import read_room_source
+
+    dialogue_store.append(tmp_path, "chat", {"direction": "out", "chat_id": 1, "type": "quiz", "task_id": "asker",
+                          "quiz": {"quiz_id": "q", "question": "Which approach?", "state": "open"}, "ts": _ANSWERED["asked_at"]})
+    seed_result(tmp_path, "asker", {"status": "completed", "owner_quiz": {"q": _ANSWERED}})
+    recovered = ["chat", "retained_quiz_projection"]
+    for reader, named, streams in (("successor", "asker", recovered), ("asker", "", [*recovered, "mailbox"])):
+        _write_letter(tmp_path, reader, "quiz_answer:asker:q", _ANSWERED,
+                      {**_typed_delivery(tmp_path, _ANSWERED), "task_id": named})
+        rows = read_room_source(tmp_path, 1, task_id=reader)["rows"]
+        assert [row["stream"] for row in rows] == streams
+        assert ("mailbox_deliveries" in rows[1]) is bool(named)
+
+
+def test_a_letter_whose_answer_the_room_does_not_keep_is_the_hosts_word_about_the_asking_task(tmp_path):
+    """Its card stood in another room, or nobody knows where. The answer stays whole under the names of the letter's
+    addressee and of the task that asked and went on; what only that addressee acts on, this one letter's route and
+    where its files lie stay out. The rows of another task's card and of another answer recorded for this one are not
+    the letter's: all three are shown."""
+    from ouroboros.dialogue_evidence import read_room_source
+    from ouroboros.question_answers import MAILBOX_ROUTE_FACT
+
+    others = [_decision_row(_ANSWERED, "other"), _decision_row({**_ANSWERED, "request_id": "r2", "comment": "by Monday"})]
+    for row in others:
+        dialogue_store.append(tmp_path, "chat", row)
+    block = {**_ANSWERED, "attachments": [{"name": "notes.pdf", "upload": "stored-id", "mime": "application/pdf", "size": 12}],
+             "reply_to": {"starter_task_id": "asker", "run_id": "run-1", "interaction_id": "i-1", "question_ids": ["one"]},
+             "presence_contact": {"task_id": "visit", "label": "Harbour desk"}}
+    kept = _write_letter(tmp_path, "successor", "quiz_answer:asker:q", block, _typed_delivery(tmp_path, block))
+    private = ("You continued", "run-1", "Harbour desk", MAILBOX_ROUTE_FACT, "/store/")
+    assert all(words in kept for words in private)
+    source = read_room_source(tmp_path, 1, task_id="successor")
+    assert [row["quiz"] for row in source["rows"] if row["stream"] == "chat"] == [row["quiz"] for row in others]
+    [letter] = [row for row in source["rows"] if row["stream"] == "mailbox"]
+    assert letter["author"] == "host" and letter["text"].startswith(
+        "[Host letter to task successor about quiz q of task asker]\n[Owner quiz answer] quiz q of task asker — asked ")
+    assert "not before Friday" in letter["text"] and "notes.pdf" in letter["text"]
+    assert "Task asker did not wait for this answer: it went on under the assumption: Fast for now" in letter["text"]
+    assert not [words for words in (*private, "stored-id", "mailbox_deliveries") if words in source["text"]]
+
+
+@pytest.mark.parametrize("block, reader, msg_id", [(_ANSWERED, "asker", "quiz_answer:q"),
+                                                  (_CLOSED, "successor", "quiz_closure:asker:q")])
+def test_a_letter_that_kept_no_answer_stands_under_its_addressee_and_the_asking_task(tmp_path, block, reader, msg_id):
+    """An older answer's letter and a closure's hold no typed copy, and here the room has no row either: the words stay
+    as written, and the host says to whom they say "you" and whose card they are about."""
+    from ouroboros.dialogue_evidence import read_room_source
+
+    words = _write_letter(tmp_path, reader, msg_id, block)
+    [letter] = read_room_source(tmp_path, 1, task_id=reader)["rows"]
+    assert (letter["author"], letter["text"]) == ("host", f"[Host letter to task {reader} about quiz q of task asker]\n{words}")
+
+
 @pytest.mark.parametrize("message_id", ["owner-upload", 4242, 0])
 def test_incoming_attachment_names_follow_the_existing_history_annotation(tmp_path, message_id):
     import asyncio

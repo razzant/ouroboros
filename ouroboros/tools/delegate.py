@@ -587,7 +587,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             if continuation.facts:
                 # One-shot continueFrom may add packet framing outside the catalog's ordinary ASK budget, and
                 # a carrier preference is not proof of retained rows. Plan continuations aren't ASK turns.
-                continuation = bind_continuation_memory(ctx, drive, continuation, authority, run_binding,
+                continuation, instructions = bind_continuation_memory(ctx, drive, continuation, authority, run_binding, instructions,
                     execution_root or scope_root, inputs.selection_note, _named_notes[0], memory, linked_sources)
                 start_prompt = continuation.prompt
             request_body = _start_request(ctx, route, authority, scope_root, start_prompt,

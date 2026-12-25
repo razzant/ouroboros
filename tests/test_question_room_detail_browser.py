@@ -64,7 +64,7 @@ def test_actual_detail_recovers_native_main_context_and_hidden_publication(direc
                 card.locator('.chat-quiz-comment').fill('Keep ' + tid)
                 card.evaluate('(node, tid) => { (window.__originalForms ||= {})[tid] = node; }', tid)
             stages.append('three native Main forms with real canonical records')
-            page.route(re.compile(r'/api/tasks/(context-main|hidden-main|plain-main)$'), hold)
+            page.route(re.compile(r'/api/tasks/(context-main|hidden-main|plain-main)\?quiz_id=q$'), hold)
 
             def close_and_open():
                 page.evaluate('window.__refuseSockets = true; window.__ouroWs.ws.close()')
@@ -97,7 +97,7 @@ def test_actual_detail_recovers_native_main_context_and_hidden_publication(direc
             while held:
                 route, response = held.pop(0)
                 route.fulfill(response=response)
-            page.unroute(re.compile(r'/api/tasks/(context-main|hidden-main|plain-main)$'), hold)
+            page.unroute(re.compile(r'/api/tasks/(context-main|hidden-main|plain-main)\?quiz_id=q$'), hold)
             for card, tid in zip(cards, tids):
                 expect(card.locator('.chat-quiz-comment')).to_be_enabled(timeout=10_000)
                 expect(card.locator('.chat-quiz-comment')).to_have_value('Keep ' + tid)
@@ -109,7 +109,7 @@ def test_actual_detail_recovers_native_main_context_and_hidden_publication(direc
                 const { createChatDecision } = await import('/static/modules/chat_decision.js');
                 const make = isMain => createChatDecision({ isMain, apiFetch: () => { throw Error('unexpected POST'); },
                     frameNode: (_, node) => node, showToast: () => {},
-                    fetchDetail: async id => (await fetch('/api/tasks/' + id)).json() });
+                    fetchDetail: async (id, { quizId }) => (await fetch(`/api/tasks/${id}?quiz_id=${quizId}`)).json() });
                 const main = make(true), project = make(false), outcomes = {};
                 try {
                     for (const [id, room] of [['converted', 'near-b'], ['project-local', 'context-a']]) {

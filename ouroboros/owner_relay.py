@@ -482,11 +482,10 @@ def carried_quote_line(quote: dict, *, address: str, fact=None, input_source="")
     ``went to <task>`` | ``delivery to <task> unconfirmed`` | ``in the project room; routed by a head``, for
     ``ROUTED_BY_HEAD``) and the row's handle."""
     source = quote.get("source") if isinstance(quote, dict) and isinstance(quote.get("source"), dict) else {}
-    from ouroboros.answer_facts import row_source
-    from ouroboros.owner_words import OWNER_CARD_INPUT, OWNER_PRESS
+    from ouroboros.answer_facts import QUOTE_HEADINGS, row_source
 
     kind = input_source or quote.get("input_source") or row_source(quote.get("owner_row") or {}, "")
-    heading = {OWNER_PRESS: "Owner card press", OWNER_CARD_INPUT: "Owner card input"}.get(kind, "Owner words quoted verbatim")
+    heading, _under = QUOTE_HEADINGS.get(kind, QUOTE_HEADINGS[""])
     parts = [heading, str(source.get("ts") or ""), str(source.get("label") or ""),
              QUOTED_SPEECH if input_source in SPEECH or recognized_speech(quote.get("owner_row")) else ""]
     if isinstance(fact, dict):
@@ -982,15 +981,15 @@ def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", ind
                     stage: bool = False, marks: Any = None, source_metadata: dict | None = None,
                     rendered: list | None = None) -> str:
     """A task's set rendered from its record at its start (a helper's birth), ``owner_words``'s set in its rendering:
-    the field it was scheduled with and the rows its record holds, then the live rows of its room, read once here;
-    without ``drive_root`` the record alone. ``stage`` (a birth): eligible files are staged on the task's
-    own drive and named by path, subject to the scheduled attachment copy choice.
+    the field it was scheduled with and the rows its record holds, then the live rows of its room, read once here, and
+    the lines of what the room's read or the tree (``tree_gaps``) could not tell; without ``drive_root`` the record alone.
+    ``stage`` (a birth): eligible files are staged on the task's own drive, named by path, as its copy choice allows.
     ``marks``: the acting marks the caller's capture holds, so the marked rows are cut from them (``_live_words``).
     ``rendered`` receives the rows this rendering printed, as ``project_rows`` takes them: a brief of the same request
     points at a body one of them prints (``main_context_authority.project_main_task_authority``); never stored."""
-    from ouroboros.owner_words import (_deduped, _held_words, _live_words, _mapping, _room_of, owner_place_accounts,
-                                       render_owner_words, render_schedule_text, task_governing_words,
-                                       task_schedule_items, unconfirmed_place_rows)
+    from ouroboros.owner_words import (_deduped, _held_place_status, _held_words, _live_words, _mapping, _room_of,
+                                       owner_place_accounts, render_owner_words, render_schedule_text,
+                                       task_governing_words, task_schedule_items, tree_gaps)
     from ouroboros.delegated_owner_projection import WORK_ORDER_PROJECTION, project_rows, with_card_facts
 
     record = _mapping(task)
@@ -1000,10 +999,8 @@ def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", ind
     addressed = source_metadata is not None
     held = _mapping(record.get("held_owner_messages") or meta.get("held_owner_messages"))
     accounts = partial(owner_place_accounts, snapshots={})
-    unconfirmed = unconfirmed_place_rows(held, drive_root, accounts=accounts, metadata=meta,
-                                         origin=record.get("origin_message_ref")) if drive_root is not None else ()
-    rows, absent = task_governing_words(record, addressed=addressed, unconfirmed=unconfirmed)
-    gaps: list[str] = []
+    gaps, judged = [], [] if drive_root is None else [*_held_place_status(held, drive_root, accounts, meta, record.get("origin_message_ref"))]
+    rows, absent = task_governing_words(record, addressed=addressed, unconfirmed={found[0] for found in judged if not found[2]})
     if drive_root is not None:
         room = _room_of(drive_root, task_id, record.get("parent_task_id") or meta.get("parent_task_id"), root_id)
         live, gaps = _live_words(drive_root, room, accounts, marks, addressed=addressed)
@@ -1048,8 +1045,8 @@ def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", ind
     shown = project_rows(rows) if compressed else rows
     if rendered is not None:
         rendered[:] = rows
-    words = render_owner_words(shown, absent, audience=audience,
-                               root_task_id=root_id, indent=indent, gaps=gaps)
+    gaps = [*gaps, *tree_gaps(record, rows, judged).values()]
+    words = render_owner_words(shown, absent, audience=audience, root_task_id=root_id, indent=indent, gaps=gaps)
     items = task_schedule_items(record)
     if source_metadata is not None:
         # Observe the very rows being rendered, never re-read their current stores
@@ -1329,18 +1326,19 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
     return owner_row_address(pristine), pristine
 
 
-def _rows_to_carry(ctx, root) -> list:
+def _rows_to_carry(ctx, root, refused=None) -> list:
     """``(identities, address, quote, went_to, earlier ref, passive fact)`` of tree and held context rows, excluding
-    targets alone and context kept by the root alone. Carriage comes from ``member_carriage``; quotes use the held
-    row without carriage or its recorded form. Identities are physical digests, else current and earlier addresses/refs.
-    Copy events name shared words (``started_words``); rebuilt whole-Reply proofs stay outside the raw owner row."""
+    targets alone and context kept by the root alone. Carriage comes from ``member_carriage``; quotes use the held row
+    (or a Place opening confirmed only now) without carriage or its recorded form. Identities are physical digests, else
+    current and earlier addresses/refs. Copy events name shared words (``started_words``); rebuilt whole-Reply proofs
+    stay outside the raw row. ``refused`` takes why a Place row could not be judged."""
     from ouroboros.delegated_owner_projection import AUTHORED_SOURCE, _reply_bodies, _reply_body_key, copy_facts
     from ouroboros.owner_mailbox import member_carriage
-    from ouroboros.owner_words import REPLY_TARGET, _carrier_ref, _deduped, _earlier_refs, _held_words, _tree_words
+    from ouroboros.owner_words import REPLY_TARGET, _carrier_ref, _deduped, _earlier_refs, _held_place_status, _held_words, _tree_words
 
-    held = held_owner_messages(ctx)
-    by_ref, by_hash, passive = {}, {}, set()
-    for key, value in held.items():
+    held, opening = held_owner_messages(ctx), getattr(ctx, "_unheld_place_opening", None)
+    by_ref, by_hash, passive, known = {}, {}, set(), {**({owner_row_address(opening): opening} if opening else {}), **held}
+    for key, value in known.items():
         if isinstance(value, dict):
             fact = value.get("carried") if isinstance(value.get("carried"), dict) else {}
             canonical = _carrier_ref(value, canonical=key)
@@ -1354,6 +1352,8 @@ def _rows_to_carry(ctx, root) -> list:
             if birth_ref:
                 by_ref[birth_ref] = None if birth_ref in by_ref else (*source, canonical, quiet)
     rows, _root, accounts = _tree_words(ctx)
+    if refused is not None:
+        refused += [why for *_, why in _held_place_status(known, root, accounts, None, None) if why]
     rows = _deduped(rows + _held_words(held, root, str(ctx.task_id), context=True, accounts=accounts))
     targets = _reply_bodies(rows)
     earlier, carried = _earlier_refs(ctx), []
@@ -1428,9 +1428,9 @@ def carry_to_members(ctx, *, delivered: bool) -> None:
     helper; a member whose record and mailbox hold a row under none of its references gets it once
     (``_carry_to_member``), teller the tree's root, so two drains, and the host before them, write identical bytes.
     No delivery state: the only memory is a skip memo. A helper's quiet drain (nothing delivered, no helper
-    scheduled since its last pass, no failed write, not the attempt's first) reads no member; a root's drain
-    reads its census and skips the members' reads when the live set is unchanged and the drain was quiet. A
-    write that fails for one member stops no other; the next drain writes what is missing, exactly once."""
+    scheduled since its last pass, nothing failed, not the attempt's first) reads no member; a root's drain reads
+    its census and skips the members' reads when the live set is unchanged and the drain was quiet. A write that fails
+    for one member stops no other; the next drain, also after a refused read, writes what is missing, exactly once."""
     if ctx is None or not getattr(ctx, "drive_root", None) or not getattr(ctx, "task_id", ""):
         return
     metadata = getattr(ctx, "task_metadata", None) or {}
@@ -1446,7 +1446,7 @@ def carry_to_members(ctx, *, delivered: bool) -> None:
     from ouroboros.tool_access import canonical_data_root
     from supervisor.queue_timeouts import _task_drive_for_task
 
-    root = canonical_data_root(ctx)
+    root, failed = canonical_data_root(ctx), []  # why the next drain must repeat this pass
     memo.update(attempt=attempt, scheduled=scheduled)
     try:
         census = (find_child_tasks(root, parent_task_id=task_id, scope="direct", materialize_artifacts=False) if helper
@@ -1454,23 +1454,22 @@ def carry_to_members(ctx, *, delivered: bool) -> None:
                                         exclude_task_id=task_id, materialize_artifacts=False))
         live = {str(row.get("task_id") or ""): row for row in census
                 if str(row.get("task_id") or "") and str(row.get("status") or "") not in FINAL_STATUSES}
-        rows = _rows_to_carry(ctx, root) if live and (due or set(live) != memo["members"]) else []
+        rows = _rows_to_carry(ctx, root, failed) if live and (due or set(live) != memo["members"]) else []
         if not rows:
-            memo.update(members=set(live), failed=False)
+            memo.update(members=set(live), failed=bool(failed))
             return
     except Exception:
         log.warning("Carriage: the members of %s could not be read; the next drain reads them", task_id, exc_info=True)
         memo["failed"] = True
         return
-    failed = False
     for tid, member in live.items():
         try:
             _carry_to_member(root, _task_drive_for_task(member, tid, canonical=root), tid, member, rows,
                              str(metadata.get("root_task_id") or task_id))
         except Exception:
             log.warning("Carriage to member %s of %s failed; the next drain writes it", tid, task_id, exc_info=True)
-            failed = True
-    memo.update(members=set(live), failed=failed)
+            failed.append(tid)
+    memo.update(members=set(live), failed=bool(failed))
 
 
 def carry_at_receipt(drive_root, work_id: str, quotes: list, *, went_to: str = "", tree: str = "", quiet=None) -> Any:

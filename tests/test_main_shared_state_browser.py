@@ -86,7 +86,7 @@ def test_shared_app_read_failure_reaches_main_without_overwriting_newer_question
         # A Main copy that lost its authority re-reads its canonical task before it takes
         # answers again; serve that existing read too, rather than treating an unknown
         # synthetic task as a confirmed question.
-        page.route("**/api/tasks/question-task", lambda route: route.fulfill(json={
+        page.route("**/api/tasks/question-task*", lambda route: route.fulfill(json={
             "task_id": "question-task", "project_id": "build", "question_rooms": {
                 row["quiz_id"]: {"state": "known", "chat_id": 12, "project_id": "build"} for row in [question, newer]}, "owner_quiz": {
                 row["quiz_id"]: {**row, "state": "open", "asked_at": row["ts"]}
@@ -237,7 +237,7 @@ def test_project_panel_read_failure_reaches_main_without_overwriting_newer_quest
             };
         })();""")
         page.route(state_reads, lambda route: held.append(route) if holding else admit(route))
-        page.route("**/api/tasks/question-task", lambda route: route.fulfill(json={
+        page.route("**/api/tasks/question-task*", lambda route: route.fulfill(json={
             "task_id": "question-task", "project_id": "build", "question_rooms": {
                 row["quiz_id"]: {"state": "known", "chat_id": 12, "project_id": "build"} for row in [question, newer]}, "owner_quiz": {
                 row["quiz_id"]: {**row, "state": "open", "asked_at": row["ts"]} for row in [question, newer]},
@@ -390,12 +390,12 @@ def test_genuine_socket_close_withdraws_main_authority_until_a_fresh_census(dire
         page.add_init_script("window.__windowErrors = []; addEventListener('error', e => window.__windowErrors.push(String(e.message)));")
         page.add_init_script(f"({_OBSERVE_STATE_READS})(); ({_REAL_SOCKET_DROP})({json.dumps(refused_url)});")
         page.route(state_reads, state_read)
-        page.route("**/api/tasks/question-task", lambda route: route.fulfill(json={
+        page.route("**/api/tasks/question-task*", lambda route: route.fulfill(json={
             "task_id": "question-task", "project_id": "build", "question_rooms": {
                 row["quiz_id"]: {"state": "known", "chat_id": 12, "project_id": "build"} for row in [question, newer]}, "owner_quiz": {
                 row["quiz_id"]: {**row, "state": "open", "asked_at": row["ts"]} for row in [question, newer]},
         }))
-        page.route("**/api/tasks/inflight-task", lambda route: details.append(route))  # answered after the reopen
+        page.route("**/api/tasks/inflight-task*", lambda route: details.append(route))  # answered after the reopen
         page.add_init_script("""(() => {
             const fetch = window.fetch;
             window.__inflightLanded = 0;  // the witness that the held read's late answer reached the app

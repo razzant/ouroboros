@@ -7,6 +7,7 @@ there lives through every door and is named to the person instead.
 from __future__ import annotations
 
 import errno
+import functools
 import json
 import os
 import pathlib
@@ -380,7 +381,7 @@ def test_the_work_a_clean_exit_left_is_not_cut_by_a_start_and_takes_new_settings
 def test_the_next_server_replaces_its_own_proven_leftover_and_names_an_unproven_one(helper, tmp_path, monkeypatch, caplog, record):
     """The server died and its helper lives on. The next one ends it only where its row proves it. A row the release
     before wrote on a Mac in another language proves nothing here: the program keeps running, and the log and the card
-    say so. That release's rows elsewhere already hold a birth."""
+    say so. That release's rows elsewhere already hold a birth, as this one's do everywhere."""
     if record == "older_release" and sys.platform == "win32":
         pytest.skip("that release's Windows rows hold the same creation time")
     dead = helper.supervisor()
@@ -394,7 +395,7 @@ def test_the_next_server_replaces_its_own_proven_leftover_and_names_an_unproven_
         row["fingerprint"] = json.loads(made.stdout)["row"]
         ledger.write_text(json.dumps(row) + "\n", encoding="utf-8")
     supervisor = helper.next_server()
-    if "start_time_boot" in row["fingerprint"]:
+    if record == "this_release" or "start_time_boot" in row["fingerprint"]:
         root, successor = helper.start(supervisor)
         assert root.pid != left.pid and successor != child and _gone(left.pid) and _gone(child)
         return
@@ -440,12 +441,12 @@ def card_says(refusal: str) -> bool:
     keeps the switch (``START_REFUSALS``, web/modules/skill_card_renderer.js)."""
     source = (pathlib.Path(__file__).parents[1] / "web/modules/skill_card_renderer.js").read_text(encoding="utf-8")
     phrases = re.findall(r"^    '(.+)',$", source.split("const START_REFUSALS = [")[1].split("].map(")[0], re.M)
-    assert len(phrases) == 5
+    assert len(phrases) == 4
     return any(re.fullmatch(re.sub(r"\\{\w+\\}", ".+", re.escape(phrase.replace("’", "'"))), refusal) for phrase in phrases)
 
 
 def test_the_port_sentence_is_whole_without_the_programs_name_and_is_one_its_card_knows(tmp_path, monkeypatch):
-    refusal = CompanionSupervisor(tmp_path)._port_refusal
+    refusal = functools.partial(CompanionSupervisor(tmp_path)._port_refusal, wait=0)
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
         busy.listen()
@@ -521,10 +522,25 @@ def test_a_port_another_skill_of_this_server_uses_is_said_to_be_that_skills(help
     other.skill_name = "other"
     with pytest.raises(CompanionRefused, match=f"^Port {helper.port} is in use by the skill skill. Turn one") as taken:
         supervisor.start(other)
-    monkeypatch.setattr(supervisor, "_port_refusal", lambda _port: "")  # free again by the time its holder is looked up
-    with pytest.raises(CompanionRefused, match="was in use") as freed:
-        supervisor.start(other)
-    assert card_says(str(taken.value)) and card_says(str(freed.value))
+    assert card_says(str(taken.value))
+
+
+@pytest.mark.parametrize("off_meanwhile", [False, True])
+def test_a_port_that_comes_free_a_moment_later_is_taken_and_nobody_is_asked(helper, off_meanwhile):
+    """Windows frees a port a moment after the process that listened there has ended. Off and On, a changed setting or a new
+    server's first start then met the port of the skill's own ended helper, and its card asked the person to close it. A
+    skill turned off in that moment stays off."""
+    supervisor = helper.supervisor()
+    leaving = socket.create_server(("127.0.0.1", helper.port))
+    try:
+        threading.Timer(0.5, leaving.close).start()
+        if off_meanwhile:
+            assert not supervisor.start(helper.descriptor(), only_if=lambda: leaving.fileno() != -1)
+            assert leaving.fileno() == -1 and supervisor.snapshot() == {}
+        else:
+            helper.start(supervisor)
+    finally:
+        leaving.close()
 
 
 def test_a_new_server_leaves_an_older_launcher_no_numbers_to_kill_by(helper, tmp_path, caplog):
@@ -549,7 +565,7 @@ def test_a_helper_no_job_could_hold_is_ended_with_the_tree_of_its_live_root(tmp_
     del asked[:]
     alone = SimpleNamespace(pid=12, _ouroboros_job=None, poll=lambda: 1 if asked else None)
     CompanionSupervisor(tmp_path)._terminate_runtime(extension_companion.CompanionRuntime(
-        CompanionDescriptor("skill", "bridge", ["fake"], tmp_path, {}), alone, 0.0), timeout_sec=5)
+        CompanionDescriptor("skill", "bridge", ["fake"], tmp_path, {}), alone), timeout_sec=5)
     assert asked == [("tree", 12), ("held", 12)], "an ordinary stop on Windows"
 
 

@@ -92,9 +92,10 @@ def question_display_rooms(drive_root: Any, task_id: str, quizzes: Any, *, rooms
 
 
 def addressed_question_rooms(drive_root: Any, task_id: str, quizzes: Any) -> dict:
-    """The task detail's ``question_rooms``: each known room also names its card's ``row_address``, the row a Reply
-    quotes (CLIENT_CONTRACT §5). This read, made by opening a copy or by the row menu's first gesture on one, is the
-    one that also seeks a current card published before cards were named (``published_question_addresses``)."""
+    """The ``question_rooms`` of a task's detail and of its one-question read (``task_decision.question_response``): each
+    known room also names its card's ``row_address``, the row a Reply quotes (CLIENT_CONTRACT §5). Opening a copy or the
+    row menu's first gesture on one asks here, the one read that also seeks a current card published before cards were
+    named (``published_question_addresses``)."""
     from ouroboros.chat_references import published_question_addresses
     from ouroboros.owner_quiz import proven_publication, quiz_needs_retention
 

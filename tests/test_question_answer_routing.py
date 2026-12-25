@@ -320,11 +320,10 @@ ANSWERS = {"press": {"option_index": 1}, "words": {"comment": "use duckdb"},
 def test_a_member_of_the_askers_tree_reads_an_answer_carried_at_receipt_as_its_session_does(
         tmp_path, monkeypatch, custody, shape):
     """The words a helper of the asking work reads of an answer carried at receipt (its mail, at its drain) are, byte
-    for byte, the frame its open session receives on the wire. Each shows the question; a press, with or without words,
-    names the asking task as its label's author; free words name no asking task; and the card's assumption line is the
-    frame's own "You continued…": a member's copy is rendered with no reader, so what an answer frame tells a reader
-    other than its asker stays as it was before this carriage (a question of its own). The helper's Safety check lists
-    the answer as carried owner input with the card it answers."""
+    for byte, the frame its open session receives on the wire. Each shows the question and the task that asked it; a
+    press, with or without words, names that task as its label's author too; and the card's assumption line says that
+    the asking task went on, never "You continued…": the reader is another task. The helper's Safety check lists the
+    answer as carried owner input with the card it answers."""
     import json
     import queue as queues
 
@@ -357,10 +356,13 @@ def test_a_member_of_the_askers_tree_reads_an_answer_carried_at_receipt_as_its_s
                             f"{press} («postgres», {wording}) and wrote words beside it. {ANSWER_WORDS_ABOVE}"),
     }[shape]
     head = f"[{heading}; {row['ts']}; Main; carried to this work by the host (reached this work); handle {owner_row_address(row)}]"
-    assert frame == "\n".join([
-        head, words, "[Host question frame]", f"[Owner quiz answer] quiz q — asked {asked}, answered {answered}.",
-        "Question was: Which database?", act,
-        "You continued under the assumption: sqlite — judge yourself whether work has moved past the answered fork."])
+    *told, went_on = frame.split("\n")
+    assert told == [
+        head, words, "[Host question frame]",
+        f"[Owner quiz answer] quiz q of task asker — asked {asked}, answered {answered}.",
+        "Question was: Which database?", act]
+    # The facts, in whatever words: which task went on and under what, with nothing said to "you".
+    assert went_on.startswith("Task asker ") and "sqlite" in went_on and "you" not in went_on.lower()
     assert "\n".join(str(message["content"]) for message in messages) == frame
     [source] = [item for item in safety_sources(helper) if item.get("msg_id") == owner_row_address(row)]
     assert source["carried"] is True and source["reply_to"]["address"] == "quiz q of task asker", "Safety: the card"

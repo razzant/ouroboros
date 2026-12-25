@@ -129,12 +129,14 @@ def test_task_list_and_queue_projection_drop_megabyte_carriers_while_keeping_ui_
         "promotion_intent": {"huge": "b" * 50000},
         "mutation_evidence": {"huge": "c" * 50000}, "plan_record": {"huge": "d" * 50000},
         "held_owner_messages": [{"text": "e" * 50000}], "work_order_room_words": "f" * 50000,
+        "work_order_room_gaps": ["f" * 50000], "governing_owner_words_gaps": {"0" * 64: "gap", "1" * 64: "gap"},
         "_update_quiz_post_answer": {"rows": [{"text": "limit" * 10000}]},
         "park_task": {"text": "g" * 50000},
         "budget_pause": {"state": "paused", "reason": "budget", "park_task": {"text": "h" * 50000}},
         "metadata": {
             "subagents_mode": "auto", "wake_cause": "own_clock", "wake_observation": {"projection_text": "i" * 50000},
             "task_contract": {"objective": "j" * 50000}, "input_manifest": {"files": ["z" * 50000]},
+            "work_order_room_gaps": ["f" * 50000], "governing_owner_words_gaps": {"0" * 64: "gap", "1" * 64: "gap"},
             "continuation": {"predecessor_task_id": "p0", "owner_sources": ["k" * 50000]},
         },
     }
@@ -151,9 +153,11 @@ def test_task_list_and_queue_projection_drop_megabyte_carriers_while_keeping_ui_
     assert compact["metadata"]["continuation"] == {"predecessor_task_id": "p0"}
     assert "park_task" not in compact["budget_pause"] and "input_manifest" not in compact["metadata"]
     for dropped in ("promotion_intent", "mutation_evidence", "plan_record",
-                    "held_owner_messages", "_update_quiz_post_answer", "work_order_room_words", "park_task"):
+                    "held_owner_messages", "_update_quiz_post_answer", "work_order_room_words", "work_order_room_gaps",
+                    "governing_owner_words_gaps", "park_task"):
         assert dropped not in compact
-    assert "wake_observation" not in compact["metadata"] and "task_contract" not in compact["metadata"]
+    assert not {"wake_observation", "task_contract", "work_order_room_gaps",
+                "governing_owner_words_gaps"} & set(compact["metadata"])
 
     q = compact_queue_snapshot({
         "ts": "2026-12-03T10:00:00Z", "running": [], "budget_root_fences": [
@@ -164,6 +168,7 @@ def test_task_list_and_queue_projection_drop_megabyte_carriers_while_keeping_ui_
                 "project_admission_hold": {"label": "Waiting", "reason": "project"},
                 "_budget_pause_hold": {"reason": "continuation_writer_unsettled", "blockers": ["b1"], "park_task": "x" * 10000},
                 "task_contract": {"objective": "huge" * 10000}, "work_order_room_words": "huge" * 10000,
+                "work_order_room_gaps": ["huge" * 10000],
                 "metadata": {"wake_observation": "huge" * 10000, "delegation_role": "subagent", "timeout_retry_from": "t0",
                              "continuation": {"predecessor_task_id": "p0", "work_id": "w0", "work_name": "Ship release",
                                               "owner_sources": ["z" * 10000]}},
@@ -176,7 +181,7 @@ def test_task_list_and_queue_projection_drop_megabyte_carriers_while_keeping_ui_
     assert t["_budget_pause_hold"] == {"reason": "continuation_writer_unsettled", "blockers": ["b1"]}
     assert t["metadata"] == {"delegation_role": "subagent", "timeout_retry_from": "t0",
                              "continuation": {"predecessor_task_id": "p0", "work_id": "w0", "work_name": "Ship release"}}
-    assert "task_contract" not in t and "work_order_room_words" not in t
+    assert not {"task_contract", "work_order_room_words", "work_order_room_gaps"} & set(t)
 
 
 def test_swarm_list_projection_distinguishes_unknown_and_omitted_evidence():

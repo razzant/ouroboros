@@ -241,8 +241,8 @@ def test_a_run_delivery_that_fails_is_named_and_hides_no_other(tmp_path, monkeyp
     assert saved.exists() is (failing != "result_folder") and patch.exists() is (failing == "result_folder")
     problems = [line for line in said.err.splitlines() if line.startswith("error: ")]
     assert len(problems) == 1 and "task done" in problems[0]
-    assert {"no_changes": "no changes", "download": "broke off", "patch_folder": str(patch),
-            "result_folder": str(saved)}[failing] in problems[0]
+    assert {"no_changes": "no changes", "download": "broke off", "patch_folder": repr(str(patch)),  # as OSError spells it
+            "result_folder": repr(str(saved))}[failing] in problems[0]
 
 
 @pytest.mark.parametrize("command", ["tail", "follow"])

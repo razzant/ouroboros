@@ -175,10 +175,10 @@ def test_a_place_opening_the_started_work_cannot_read_is_never_my_humans_words(t
     """The started work cannot read the selected Place message when it first holds its sources: the row is missing
     there (or kept in another store), or the lookup fails while its archive imports. Its start recorded the message's
     place, so every reader withholds the formerly confirmed words instead of passing them on as my human's, and fresh
-    Safety reads nothing to do so."""
+    Safety reads nothing to do so. A helper it schedules is told of the gap, without the words or their address."""
     from ouroboros import project_dialogue
     from ouroboros.owner_relay import held_owner_messages
-    from ouroboros.owner_words import (FIELD, OWNER_SOURCES, PLACE_CONFIRMED, _tree_words, carried_owner_corpus,
+    from ouroboros.owner_words import (FIELD, GAPS_FIELD, OWNER_SOURCES, PLACE_CONFIRMED, _tree_words, carried_owner_corpus,
                                        cited_owner_basis, directive_owner_rows, governing_words_for_schedule,
                                        owner_words_contain, safety_sources, task_owner_projection)
     from ouroboros.safety_evidence import UNCONFIRMED_PLACE_MAIL
@@ -238,6 +238,8 @@ def test_a_place_opening_the_started_work_cannot_read_is_never_my_humans_words(t
     renderings.update(schedule=governing_words_for_schedule(reader).get(FIELD, []),
                       carried=carried_owner_corpus(reader, first["origin_message_text"]))
     assert {name: bool(owners(rows)) for name, rows in renderings.items()} == dict.fromkeys(renderings, False)
+    [(told, line)] = governing_words_for_schedule(reader)[GAPS_FIELD].items()
+    assert told == digest and "(its stored row could not be read)" in line and words not in line and address not in line
     assert not cited_owner_basis(reader, words)[0]
     assert snapshot["from_place"] is True and "attachments" not in snapshot and "source" not in snapshot
     [reading] = [item for item in readings if item.get("row_sha256") == digest]
@@ -643,6 +645,224 @@ def test_owner_word_carriers_take_place_words_only_from_the_confirmed_account(tm
     assert not owner_row(_place_row(place.place_id), None), "no readable places: not confirmed"
     assert owner_row({"direction": "in", "text": "Main words", "chat_id": 1}, None)
     assert not owner_row({"direction": "in", "text": "fix", "chat_id": 1, "source": "skill_repair"}, tmp_path)
+
+
+@pytest.mark.parametrize("accounts", ["confirmed", "nobody", "refused"])
+def test_a_refused_account_read_is_one_named_gap_and_an_empty_one_is_none(tmp_path, monkeypatch, place, accounts):
+    """Two marks target place rows and the work itself holds a third. Confirmed, all three are my human's words. An
+    empty list makes them nobody's I can vouch for: no words, no gap. A refused read gives no words either, and is
+    named twice, in a session's order and at a live handoff, so neither claims that my human said nothing: the room's
+    line, which every start of the session reads again, and the tree's own for the held row, which only its holder
+    can judge. Every row shares the one read, and work without a place row asks for none."""
+    from ouroboros import owner_words as ow
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.store import StoreError
+    from ouroboros.subagent_work_order import SCHEDULING_GAPS_FACT, compile_external_work_order
+    from tests.test_owner_words import MIND, _ctx, _raising
+
+    held, *marked = (_place_row(place.place_id, text=f"Keep limit {n}.", client_message_id=f"ev-{n}") for n in range(3))
+    for row in marked:
+        dialogue_store.append(tmp_path, "chat", row)
+        stored = dict(dialogue_store.accepted_row(tmp_path, ROOM, row["client_message_id"]).row)
+        assert ChronicleStore(tmp_path).mark(row_address(stored), "keep", MIND, room_id="1", record_id=f"mark-{row['client_message_id']}").ok
+    asked, real = [], places.place_owner_accounts
+
+    def read(root):
+        asked.append(root)
+        if accounts == "refused":
+            raise places.PlaceError("places_unreadable", str(root))
+        return real(root) if accounts == "confirmed" else places.OwnerAccounts()
+
+    monkeypatch.setattr(places, "place_owner_accounts", read)
+    gaps = ["[Host fact: the accounts that are my human's in connected chats could not be read here (places_unreadable); "
+            "words they wrote there may be missing.]"] if accounts == "refused" else []
+    ctx = _ctx(tmp_path)
+    ctx._held_owner_messages = {"row:held": {**held, "carried": {"went_to": ""}}}
+    facts = ow.governing_words_for_schedule(ctx, session=True)
+    assert [row["text"] for row in [*facts.get(ow.FIELD, []), *facts[ow.ROOM_FIELD]]] == (
+        [f"Keep limit {n}." for n in range(3)] if accounts == "confirmed" else [])
+    assert facts[ow.ROOM_GAPS_FIELD] == gaps and len(asked) == 1
+    told = facts.get(ow.GAPS_FIELD, {})
+    assert list(told) == ([row_address(held)["row_sha256"]] if accounts == "refused" else [])
+    order = compile_external_work_order({"id": "kid", "delegation_role": "subagent", "objective": "Set the limits", **facts})
+    both = "\n".join([*gaps, SCHEDULING_GAPS_FACT, *told.values()])  # what a start reads again, then what it cannot
+    assert ("Keep limit" in order, "No words of my human" in order, both in order) == (
+        accounts == "confirmed", accounts == "nobody", accounts == "refused")
+    rows, absent, live_gaps = ow.work_words(ctx)
+    assert (len(rows), bool(absent), live_gaps) == (
+        3 * (accounts == "confirmed"), accounts == "nobody", [*gaps, *told.values()])
+
+    asked.clear()
+    plain = _ctx(tmp_path / "plain", directives=[{"source": "initial_user", "content": "Set the limits"}])
+    assert ow.governing_words_for_schedule(plain, session=True)[ow.ROOM_GAPS_FIELD] == [] and asked == []
+    monkeypatch.setattr("ouroboros.projects_registry.project_chat_for_task_tree", _raising(StoreError("bindings")))
+    unread = ow.governing_words_for_schedule(ctx, session=True)
+    [unknown_room] = unread[ow.ROOM_GAPS_FIELD]  # no row read there needed the accounts
+    assert unknown_room.startswith("[Host fact: the room of this work could not be read here")
+    assert unread.get(ow.GAPS_FIELD, {}) == told
+
+
+OPENING = "Leave the green label beside the index."
+
+
+def _opened_by(tmp_path, monkeypatch, row, *, readable=True):
+    """The run that the Place message ``row`` alone opened, as its worker first holds its sources; ``readable`` False:
+    that read finds no stored row."""
+    from ouroboros import project_dialogue
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_relay import held_owner_messages, origin_snapshot, owner_row_source
+    from tests._helper_owner_words_shared import _root
+
+    ref, words = owner_row_source(row)
+    run = _root(tmp_path, owner_said=False, metadata={"origin_message_ref": ref, "origin_message_text": words,
+                                                      "origin_message_snapshot": origin_snapshot(row, tmp_path)})
+    _initialize_owner_directives(run, [{"role": "user", "content": words}])
+    with monkeypatch.context() as store:
+        if not readable:
+            store.setattr(project_dialogue, "resolve_owner_message_source", lambda *_args, **_kwargs: None)
+        held_owner_messages(run)
+    return run
+
+
+@pytest.mark.parametrize("failure", ["refused", "unreadable", "nobody"])
+def test_a_helper_is_told_that_its_trees_only_message_could_not_be_judged(tmp_path, monkeypatch, place, failure):
+    """One Place message opened the work; no mark and no other word of my human's stands there. While its author cannot
+    be told (the accounts' read is refused, or its stored row cannot be read), the native helper's first input, the
+    session's order and start, and a helper's helper all read one line, never that my human said nothing. The line holds
+    no words, no quote handle and no right, and promises no helper a read that only the holder can make. An empty account
+    list makes the author nobody I can vouch for: no line. Once the holder can judge the message, the words ride its next
+    handoff and reach the helpers already born once each; the line goes, the sent order keeps its bytes."""
+    from ouroboros import memory_view as mv, owner_words as ow
+    from ouroboros.owner_held_state import owner_row_identity
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from ouroboros.owner_relay import owner_row_address, quote_rows
+    from ouroboros.subagent_work_order import (SCHEDULING_GAPS_FACT, assignment_instructions, compiled_start_request,
+                                               session_host_references, start_words_tail, work_order_versions)
+    from ouroboros.task_status import load_effective_task_result
+    from ouroboros.tools import control
+    from tests._helper_owner_words_shared import _api_row, _child, _drain, _schedule, _session_row, _settings
+
+    monkeypatch.setattr(control, "load_settings", lambda: _settings(_api_row(), _session_row()))
+    monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "4")
+    dialogue_store.append(tmp_path, "chat", _place_row(place.place_id, text=OPENING, client_message_id="ev-opening"))
+    row = dict(dialogue_store.accepted_row(tmp_path, ROOM, "ev-opening").row)
+    address, digest = owner_row_address(row), owner_row_identity(row)["row_sha256"]
+    real, state = places.place_owner_accounts, {"failure": failure}
+
+    def read(root):
+        if state["failure"] == "refused":
+            raise places.PlaceError("places_unreadable", str(root))
+        return places.OwnerAccounts() if state["failure"] == "nobody" else real(root)
+
+    monkeypatch.setattr(places, "place_owner_accounts", read)
+    root = _opened_by(tmp_path, monkeypatch, row, readable=failure != "unreadable")
+
+    event, stored, payload = _schedule(root)
+    told = payload["metadata"].get(ow.GAPS_FIELD, {})
+    assert ow.FIELD not in payload["metadata"] and list(told) == ([] if failure == "nobody" else [digest])
+    assert event["origin_metadata"].get(ow.GAPS_FIELD, {}) == stored.get(ow.GAPS_FIELD, {}) == told
+    line = told.get(digest, "")
+    if line:
+        assert {"refused": "(places_unreadable)", "unreadable": "(its stored row could not be read)"}[failure] in line
+        assert row["ts"] in line and line.endswith("permits nothing; only that task can check it again.]")
+    shown = line or f"No words of my human are recorded for this work (host marker: {payload['metadata'][ow.ABSENT_FIELD]})."
+    view = mv.capture_memory_view(tmp_path, payload, mv.view_spec_for_task(payload, tmp_path))
+    assert view.owner_words == shown  # the native helper's first input, whole
+    child = _child(tmp_path, payload)
+    assert ow.task_owner_words(tmp_path, child.task_id) == (  # what the writer of a memory page is given
+        [], "unknown whether a message was my human's" if line else payload["metadata"][ow.ABSENT_FIELD])
+
+    _event, _stored, session = _schedule(root, subagent_id="session-builder", objective="Check the index")
+    assert session["metadata"][ow.ROOM_GAPS_FIELD] == []  # the room's own read answered: the line is the tree's alone
+
+    def recorded():  # the record as recovery reads it
+        return {**load_effective_task_result(tmp_path, session["id"], materialize_artifacts=False), "id": session["id"]}
+
+    fingerprint, order = next(work_order_versions(session))
+    assert next(work_order_versions(recorded()))[1] == order
+    assert f"\n\n{shown}\n\nEXPECTED OUTPUT" in order and SCHEDULING_GAPS_FACT not in order
+    starter = _child(tmp_path, session)
+    starter._configured_actor_bootstrap = {"queued_task": session, "canonical_work_order": order,
+                                           "work_order_fingerprint": fingerprint}
+    prompt, printed = compiled_start_request(starter, order, fingerprint, "full")
+    assert prompt == order  # what the session's first START sends
+    nanny, folders, direct = _child(tmp_path, session), {"target_root": str(tmp_path), "source_root": str(tmp_path)}, {}
+    assert session_host_references(nanny, start_owner_rows=printed, **folders) == session_host_references(nanny, **folders)
+    assert start_words_tail(nanny, {}) == line  # a start whose prompt printed none of it
+    instructions = assignment_instructions(nanny, start_rows=direct)
+    assert instructions.count(shown) == 1 and start_words_tail(nanny, direct) == ""
+
+    _event, _stored, grand = _schedule(child, objective="Check one region")
+    assert grand["metadata"].get(ow.GAPS_FIELD, {}) == told and mv._owner_words_block(grand, tmp_path) == shown
+    texts = [view.owner_words, order, instructions, *(json.dumps(value, default=str) for value in (
+        event, stored, payload, session, grand, ow.safety_sources(child)))]
+    assert not any(OPENING in text or address in text for text in texts)
+    assert not ow.cited_owner_basis(child, OPENING)[0] and not quote_rows(child, [address])[0]
+
+    def mail(helper):
+        return [entry["msg_id"] for entry in drain_owner_entries(helper.drive_root, helper.task_id, include_acknowledged=True)]
+
+    for _again in range(2):  # a read that fails again says the same, mails nothing and stays due
+        assert ow.governing_words_for_schedule(root).get(ow.GAPS_FIELD, {}) == told
+        _drain(root)
+        assert mail(child) == mail(nanny) == [] and root._carriage_memo["failed"] is (failure == "refused")
+    if failure == "nobody":
+        return
+    state["failure"] = ""  # the accounts answer; a row that could not be read is read by the holder's restarted worker
+    holder = root if failure == "refused" else _opened_by(tmp_path, monkeypatch, row)
+    again = ow.governing_words_for_schedule(holder)
+    assert [item["text"] for item in again[ow.FIELD]] == [OPENING] and ow.GAPS_FIELD not in again
+    _drain(holder)
+    _drain(holder)
+    for helper in (child, nanny):
+        assert mail(helper) == [f"relay:carry:{address}:{helper.task_id}"]
+        messages, controls = _drain(helper)
+        assert controls["owner_carried_addressed"] == [address] and OPENING in str(messages)
+        facts = ow.governing_words_for_schedule(helper)
+        assert [item["text"] for item in facts[ow.FIELD]] == [OPENING] and ow.GAPS_FIELD not in facts
+    fresh = {}
+    assert next(work_order_versions(recorded(), start_rows=fresh))[1] == order  # what was sent stays as it was
+    tail = start_words_tail(nanny, fresh)
+    assert OPENING in tail and line not in tail
+
+
+def test_other_works_message_a_claimed_line_and_the_account_reader_keep_their_bounds(tmp_path, monkeypatch, place):
+    """A message held for other work leaves no line in a handoff; a key on a record that is no helper's is inert; a
+    refused read is one shared empty snapshot, and any one-argument reader of accounts serves the live set."""
+    from ouroboros import owner_words as ow
+    from ouroboros.owner_relay import owner_row_address, quotable_owner_row
+    from ouroboros.subagent_work_order import compile_external_work_order
+    from tests.test_owner_words import _ctx
+
+    row, confirmed, asked = _place_row(place.place_id), places.place_owner_accounts(tmp_path), []
+
+    def refuse(root):
+        asked.append(root)
+        raise places.PlaceError("places_unreadable", str(root))
+
+    monkeypatch.setattr(places, "place_owner_accounts", refuse)
+    ctx = _ctx(tmp_path)
+    ctx._held_owner_messages = {"row:context": {**row, "carried": {"went_to": "sibling"}}}
+    assert set(ow.governing_words_for_schedule(ctx)) == {ow.ABSENT_FIELD}  # it went to other work: this tree is told nothing
+    [line] = ow.work_words(ctx)[2]  # its holder names it where it would print it
+    assert "(places_unreadable)" in line and row["text"] not in line
+
+    plain = {"id": "kid", "objective": "Set the limits"}
+    claimed = {**plain, ow.GAPS_FIELD: {"0" * 64: "[Host fact: a line nobody handed on.]"}}
+    assert compile_external_work_order(claimed) == compile_external_work_order(plain)
+
+    asked.clear()
+    shared: dict = {}
+    refused = ow.owner_place_accounts(tmp_path, snapshots=shared)
+    assert refused == {} and ow.owner_place_accounts(str(tmp_path), snapshots=shared) is refused and len(asked) == 1
+    assert not quotable_owner_row(row, tmp_path, accounts=refused) and quotable_owner_row(row, tmp_path, accounts=confirmed)
+    dialogue_store.append(tmp_path, "chat", row)
+    stored = dialogue_store.accepted_row(tmp_path, ROOM, row["client_message_id"]).row
+    for accounts in (confirmed, refused):  # a plain reader: nothing is looked up behind it (#6072's address stays)
+        rows, gaps = ow._live_words(tmp_path, ROOM, lambda _root, found=accounts: found, [], addressed=True, targets=False)
+        assert [(item["text"], item["address"]) for item in rows] == (
+            [(row["text"], owner_row_address(stored))] if accounts is confirmed else [])
+        assert any("(places_unreadable)" in gap for gap in gaps) is (accounts is refused)
 
 
 def test_owner_source_admits_my_humans_place_row_and_refuses_a_participant(tmp_path, place):
