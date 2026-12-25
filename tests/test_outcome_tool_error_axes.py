@@ -519,6 +519,26 @@ _MAKE = {"cmd": ["make"], "cwd": "app"}
                  [_call("edit_text", path="b.py"), _call("write_file", path="c.py")], "recovered", id="partly-landed-then-the-rest"),
     pytest.param(_call("edit_batch", "error", meta=_WROTE_A, edits=_ABC), [_call("edit_text", path="b.py")],
                  "loud", id="partly-landed-one-still-missing"),
+    pytest.param(_call("write_file", "artifact_output_error", root="user_files", path="a.md"),
+                 [_call("write_file", registered=True, root="user_files", path="a.md", files=[{"path": "b.md"}])], "loud",
+                 id="the-path-beside-a-list-is-not-written"),
+    pytest.param(_call("write_file", "artifact_output_error", root="user_files", files=[{"path": "a.md"}, {"path": "b.md"}],
+                       meta={"changed_paths": ["Deliverables/a.md", "Deliverables/b.md"], "changed_versions": ["", "sha256:1"]}),
+                 [_call("write_file", registered=True, root="user_files", path="a.md")], "recovered",
+                 id="the-one-copy-that-failed-then-made"),
+    pytest.param(_call("write_file", "artifact_output_error", root="user_files", files=[{"path": "a.md"}, {"path": "b.md"}],
+                       meta={"changed_paths": ["a.md", "b.md"]}),
+                 [_call("write_file", registered=True, root="user_files", path="a.md")], "loud",
+                 id="no-copy-is-known-to-have-been-made"),
+    pytest.param(_call("write_file", "artifact_output_error", root="user_files",
+                       files=[{"path": "old/now/r.md"}, {"path": "now/r.md"}, {"path": "c.md"}],
+                       meta={"changed_paths": ["old/now/r.md", "v2/r.md", "c.md"], "changed_versions": ["sha256:1", "", ""]}),
+                 [_call("write_file", registered=True, root="user_files", path="c.md")], "loud",
+                 id="the-copy-of-a-file-with-the-same-ending"),
+    pytest.param(_call("write_file", "artifact_output_error", root="user_files", files=[{"path": "a.md"}, {"path": "b.md"}],
+                       meta={"changed_paths": ["b.md"], "changed_versions": ["sha256:1"]}),
+                 [_call("write_file", registered=True, root="user_files", path="b.md")], "loud",
+                 id="one-of-them-was-not-written-at-all"),
     # Commands: a shared folder is no shared file.
     pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], **_MAKE),
                  [_call("run_command", registered=True, cmd=["x"], cwd="app", outputs=["z.pdf"])], "loud", id="another-output"),
@@ -581,6 +601,42 @@ def test_only_success_with_the_same_file_or_address_clears_an_error(failed, late
     assert len(found["recovered"]) + len(left) == 1
     if reading == "recovered":
         assert found["recovered"][0]["recovered_by_call_index"] == 1 + len(later)
+
+
+@pytest.mark.parametrize("retried,left", [("a.txt", False), ("b.txt", True)])
+def test_a_batch_owes_only_the_copy_that_failed(tmp_path, monkeypatch, retried, left):
+    """Two files written for my human, one copy into the result failed: writing that one again settles the call."""
+    from ouroboros import artifacts, safety
+    from ouroboros.loop_tool_execution import _typed_execution_failure, _typed_result_metadata
+    from ouroboros.outcomes import _classify_tool_errors, warns_without_review
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+
+    for name in ("repo", "data", "home"):
+        (tmp_path / name).mkdir()
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path / "home"))
+    monkeypatch.setenv("OUROBOROS_DELIVERABLES_ROOT", "")
+    monkeypatch.setattr(safety, "check_safety", lambda *_a, **_k: (True, ""))
+    registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
+    registry.set_context(ToolContext(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data", task_id="writing"))
+    copy = artifacts.copy_file_to_task_artifacts
+
+    def write(**args):
+        result = registry.execute_result("write_file", {"root": "user_files", **args})
+        failed = _typed_execution_failure(True, result)
+        return {"tool": "write_file", "args": {"root": "user_files", **args}, "is_error": failed,
+                **_typed_result_metadata("write_file", result.text, failed, result)}
+
+    def one_fails(ctx, source, **kwargs):
+        if source.name == "a.txt":
+            raise PermissionError("fixture: locked for a moment")
+        return copy(ctx, source, **kwargs)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(artifacts, "copy_file_to_task_artifacts", one_fails)
+        batch = write(files=[{"path": "a.txt", "content": "A"}, {"path": "b.txt", "content": "B"}])
+    assert batch["status"] == "artifact_output_error" and batch["tool_result_meta"]["changed_versions"][0] == "", batch
+    found = _classify_tool_errors({"tool_calls": [batch, write(path=retried, content="again")]})
+    assert (bool(found["unresolved"]), warns_without_review(found["unresolved"])) == (left, left), found
 
 
 def test_what_a_failed_command_left_repairs_nothing():

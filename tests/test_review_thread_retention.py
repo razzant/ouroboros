@@ -857,6 +857,27 @@ def test_real_an_unfinished_descendant_review_holds_the_owner(real):
     assert real.run()["accepted"] == 1
 
 
+def test_real_a_pending_plan_seat_holds_the_thread_and_a_ledger_debt_alone_does_not(real):
+    """The ledger holds no record of either ask, so neither settled seat can ever pay it. The debts stay selected for
+    the free repair and hold nothing; the one seat whose reply may still arrive, the child's, holds the root's thread."""
+    from ouroboros import plan_record, task_store
+
+    _own_thread(real.root, R, R, real.record_id)
+    review_ledger.record_path(real.root, real.record_id).unlink()
+    plan_record.update_participant(real.root, R, ask_id="a1", seat_id=SEAT, facts={"ledger_owed": True})
+    _row(real.root, C, "running", parent=R)
+    plan_record.append_ask(real.root, C, {"ask_id": "a1", "revision": None, "record_id": review_ledger.new_record_id(),
+                                          "participants": [{"seat_id": SEAT, "status": "pending", "owner_marked": True,
+                                                            "dispatched": True}]})
+    _row(real.root, C, "completed", parent=R)
+    _row(real.root, R, "completed")
+    report = real.run()
+    assert report["holds"] == {"review_open": 1} and real.engine.calls == [] and not real.release(), report
+    plan_record.update_participant(real.root, C, ask_id="a1", seat_id=SEAT, facts={"status": "answered", "ledger_owed": True})
+    assert real.run()["accepted"] == 1 and real.release()["state"] == "accepted"
+    assert set(task_store.plan_collection_candidates(real.root)) == {R, C}
+
+
 def test_real_an_unsettled_descendant_review_run_holds_the_owner(real):
     _own_thread(real.root, R, R, real.record_id)
     _row(real.root, C, "running", parent=R)

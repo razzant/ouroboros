@@ -932,7 +932,7 @@ def _perform_supervisor_restart(server,
                 from supervisor.evolution_lifecycle import disable_evolution_projection, pause_evolution_campaign
 
                 disable_evolution_projection()
-                pause_evolution_campaign(f"its restart was refused: {(str(msg).splitlines() or [''])[0]}")
+                pause_evolution_campaign("restart_refused", msg)
             except Exception:
                 server.log.debug("Failed to pause evolution after its blocked restart", exc_info=True)
         if st.get("owner_chat_id"):

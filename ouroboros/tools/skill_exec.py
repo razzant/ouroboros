@@ -14,6 +14,7 @@ from subprocess import Popen
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.config import get_skills_repo_path, load_settings
+from ouroboros.settings_scales import saved_number
 from ouroboros.settings_integrity import skill_settings
 from ouroboros.contracts.plugin_api import FORBIDDEN_SKILL_SETTINGS
 from ouroboros.platform_layer import merge_hidden_kwargs, subprocess_new_group_kwargs
@@ -64,7 +65,7 @@ from ouroboros.utils import append_jsonl, utc_now_iso
 log = logging.getLogger(__name__)
 
 _HARD_TIMEOUT_CEILING_SEC = 300
-_SKILL_REVIEW_TOOL_TIMEOUT_SEC = int(os.environ.get("OUROBOROS_SKILL_REVIEW_TOOL_TIMEOUT_SEC", "1800"))
+_SKILL_REVIEW_TOOL_TIMEOUT_SEC = saved_number(os.environ.get("OUROBOROS_SKILL_REVIEW_TOOL_TIMEOUT_SEC")) or 1800
 _DEFAULT_TIMEOUT_SEC = 60
 _MAX_STDOUT_BYTES = 256 * 1024
 _MAX_STDERR_BYTES = 128 * 1024
@@ -657,9 +658,8 @@ def _skill_tool_preflight(
     if discover_skills(canonical_data_root(ctx), repo_path=""):
         return None
     return (
-        "⚠️ SKILLS_UNAVAILABLE: No skills are discoverable. Point "
-        "OUROBOROS_SKILLS_REPO_PATH at a local checkout in Extensions → "
-        "Sources, or install skills into the data plane."
+        "⚠️ SKILLS_UNAVAILABLE: No skills are installed. skill_search finds one in the connected sources and "
+        "skill_install installs it by its id; a local folder is connected in Extensions → Sources."
     )
 
 
@@ -1150,10 +1150,7 @@ def _execute_skill_script(ctx: ToolContext, drive_root: pathlib.Path, skill_name
         return f"⚠️ SKILL_EXEC_BLOCKED: {ACTIVATION_UNSETTLED}"
     loaded = find_skill(drive_root, skill_name)
     if loaded is None:
-        return (
-            f"⚠️ SKILL_EXEC_ERROR: skill {skill_name!r} not found in "
-            "OUROBOROS_SKILLS_REPO_PATH."
-        )
+        return f"⚠️ SKILL_EXEC_ERROR: no installed skill is named {skill_name!r}; list_skills shows them."
     if loaded.load_error:
         return (
             f"⚠️ SKILL_EXEC_ERROR: skill {skill_name!r} manifest is broken "
@@ -1164,8 +1161,7 @@ def _execute_skill_script(ctx: ToolContext, drive_root: pathlib.Path, skill_name
     if not loaded.manifest.is_script():
         return (
             f"⚠️ SKILL_EXEC_ERROR: skill {skill_name!r} has type "
-            f"{loaded.manifest.type!r}. Only 'script' skills can execute "
-            "via skill_exec in Phase 3."
+            f"{loaded.manifest.type!r}. Only 'script' skills run through skill_exec."
         )
     if not loaded.enabled:
         return (
@@ -1506,7 +1502,7 @@ _EXEC_SCHEMA = {
         "properties": {
             "skill": {
                 "type": "string",
-                "description": "Skill name (directory name in OUROBOROS_SKILLS_REPO_PATH).",
+                "description": "The name of an installed skill (list_skills).",
             },
             "script": {
                 "type": "string",

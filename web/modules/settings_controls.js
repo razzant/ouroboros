@@ -420,7 +420,7 @@ function ownerResult(result, fallback) {
 
 /** The owner's Access write: every surface writes through the one owner endpoint (it asks in CONFIRMS.raiseAccess). */
 export async function saveRuntimeMode(mode) {
-    return ownerResult(await apiClient.ownerRuntimeMode(mode), 'Runtime mode change failed.');
+    return ownerResult(await apiClient.ownerRuntimeMode(mode), 'Access could not be changed.');
 }
 
 /** Reviewed-skill auto-grant: the desktop's own bridge asks and writes where it exists, else the owner endpoint. */

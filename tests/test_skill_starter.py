@@ -812,7 +812,7 @@ def test_shared_test_seam_keeps_the_starter_off_unless_a_test_opts_in(tmp_path, 
 
 
 _HUB_ROW = {"id": "ouroboros", "name": "Official", "kind": "hub", "trust": "trusted", "part": "official",
-            "confirmed": True}
+            "url": "https://example.invalid/official", "confirmed": True}
 
 
 def _voice_entry(name, keys):

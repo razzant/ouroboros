@@ -303,7 +303,7 @@ def failure_tag(participant: Mapping[str, Any]) -> str:
 
 def render_cross_talk(asks: Sequence[Mapping[str, Any]], *, seat_id: str) -> str:
     """Everything said in the council in ``asks`` (the ones since this participant last
-    answered, preceded by earlier asks' replies that settled after its last delivery,
+    answered, preceded by earlier asks' replies that the materials of that ask lacked,
     marked ``late_replies``), attributed by seat and model; the participant's own replies
     are not repeated to it."""
     if not asks:
@@ -314,7 +314,7 @@ def render_cross_talk(asks: Sequence[Mapping[str, Any]], *, seat_id: str) -> str
     for ask in asks:
         head = f"### Ask {ask.get('ask_id')} (about {ask_subject(ask.get('revision'))}, {ask.get('ts') or '?'})"
         if ask.get("late_replies"):
-            head += " — answers that arrived after your last delivery"
+            head += " — answers missing from the materials of the ask you last answered"
         message = str(ask.get("message") or "").strip()
         lines = [head, f"Ouroboros asked: {message}" if message else "Ouroboros asked for a review."]
         for participant in ask.get("participants") or []:

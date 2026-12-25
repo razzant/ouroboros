@@ -14,8 +14,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests._run_wait_shared import _NANNY, _asks, _body, _ended, _nanny, _notices, _run, reads as reads
+from tests._run_wait_shared import _NANNY, _asks, _body, _ended, _nanny, _notices, _run, disk_full
+from tests._run_wait_shared import reads as reads
 from tests._stub_delegate_engines import stub_delegate_engines as stub_delegate_engines  # noqa: F401
+
 
 def _armed(result):
     from ouroboros.delegate_shared import delegate_payload
@@ -310,10 +312,11 @@ def test_a_run_only_this_process_holds_is_read_at_once_unless_a_selected_durable
             custody._CUSTODY.pop(rid, None)
 
 
-def test_an_unacknowledged_wake_is_replayed_marked_before_any_sleep_is_armed(tmp_path, reads):
+def test_an_unacknowledged_wake_is_replayed_marked_before_any_sleep_is_armed(tmp_path, reads, monkeypatch):
     """S2: a wake published but never acknowledged (a refused ACK, a lost process) is the next wait's answer, marked as
     the same wake and not a new observation; only after it is acknowledged does the next wait sleep again."""
     from ouroboros import delegate_supervision as ds
+    from ouroboros import delegate_supervision_state as checkpoints
 
     ctx, _limit = _nanny(tmp_path)
     _run(tmp_path, "run-1")
@@ -334,7 +337,14 @@ def test_an_unacknowledged_wake_is_replayed_marked_before_any_sleep_is_armed(tmp
                                                                  "payload": stored, "created_at": "2026-11-09T00:00:00"}})
     quiet = _armed(ds.run_wait(ctx, "run-quiet"))
     assert quiet["supervision_wake_id"] == "stored" and quiet["replay_of"]["published_at"] == "2026-11-09T00:00:00"
+    with monkeypatch.context() as full:  # an acknowledgement that is not saved consumes not even a quiet wake
+        full.setattr(checkpoints, "atomic_write_json", disk_full)
+        with pytest.raises(OSError):
+            ds.acknowledge_pending_wake(ctx, quiet)
+    assert _armed(ds.run_wait(ctx, "run-quiet")) == quiet and len(reads) == 2
     assert not getattr(ctx, "_model_sleep", None) and not getattr(ctx, "_pending_task_wait", None)
+    assert ds.acknowledge_pending_wake(ctx, quiet)
+    assert _armed(ds.run_wait(ctx, "run-quiet"))["reason"] == "sleep_armed", "a saved one frees the next wait to sleep"
 
 
 def test_an_old_tick_wake_with_mail_is_delivered_once(tmp_path, reads):
