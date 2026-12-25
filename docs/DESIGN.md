@@ -1787,7 +1787,7 @@ work. A landing closes the list; it stays open during the lookup and describes a
 absence, move to another room or failed read in Details. `View question`,
 at its row's end or under its words in a narrow list, goes to the exact question and answers nothing; every question of the room's turn is reachable: a confirmed work's
 row links one, and each further one, one whose work is unconfirmed, or one no listed work holds, has its own row,
-named by the question's first words (`Question` when its row carries none, as Main's own does) under its card's status word; that row's name goes to the question too. A row offers exactly the
+named by the question's first words (`Question` when its row carries none) under its card's status word; that row's name goes to the question too. A row offers exactly the
 controls the server lists for its work, each at its exact task, on the shared
 task controls: Stop ends the whole work (every episode still running, the newest
 first), `Stop earlier attempt` only what earlier attempts left running, and

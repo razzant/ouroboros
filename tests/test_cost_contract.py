@@ -288,8 +288,9 @@ def _assert_state_questions(measured, tag):
     from tests._scale_root import CURRENT
 
     expected = {"current_questions": sorted([
-        {"task_id": CURRENT[key][0], "quiz_id": CURRENT[key][1], "chat_id": 1, "native": True,
-         "quiz_state": state} for key, state in (("question", "open"), ("retained_question", "expired_terminal"))
+        {"task_id": CURRENT[key][0], "quiz_id": CURRENT[key][1], "chat_id": 1, "native": True, "question": words,
+         "quiz_state": state} for key, state, words in (("question", "open", "Which layout do you prefer?"),
+                                                        ("retained_question", "expired_terminal", "Which follow-up format?"))
     ], key=lambda row: (row["task_id"], row["quiz_id"])),
         "current_questions_complete": True, "current_questions_gaps": []}
     for k in (K_SMALL, measured["large"]):

@@ -215,8 +215,9 @@ def test_question_read_is_readonly(tmp_path):
 def test_mains_own_unanswered_questions_are_named_by_identity_and_other_rooms_stay_out(
         tmp_path, monkeypatch, room, chat_id, second, order):
     """Main's waiting count reaches Main's own unanswered questions, whose cards are already its native
-    history: the census names each by identity and never builds a copy. Another known room that is
-    neither Main nor a Project stays out of Main, without a gap."""
+    history: the census names each by identity and text, for the pill's list, and never builds a copy (no
+    options, stake or assumption). Another known room that is neither Main nor a Project stays out of Main,
+    without a gap."""
     from ouroboros.owner_quiz import mark_discharged, record_answered
     from ouroboros.owner_wait import set_owner_wait
 
@@ -238,9 +239,9 @@ def test_mains_own_unanswered_questions_are_named_by_identity_and_other_rooms_st
     waited, calm = asked
     expected = {
         "waited": {"task_id": "author", "quiz_id": "waited", "chat_id": 1, "native": True, "quiz_state": "open",
-         "ts": waited["asked_at"], "owner_wait_state": "waiting", "wait_for_answer": True},
+         "ts": waited["asked_at"], "question": "waited?", "owner_wait_state": "waiting", "wait_for_answer": True},
         "calm": {"task_id": "author", "quiz_id": "calm", "chat_id": 1, "native": True, "quiz_state": "open",
-         "ts": calm["asked_at"]}}
+         "ts": calm["asked_at"], "question": "calm?"}}
     assert snapshot["current_questions"] == [expected[quiz_id] for quiz_id in order]
     # A bound that closed is said on the row too, as a Project's pointer says it: never a wait nobody holds.
     from ouroboros.owner_quiz import mark_wait_ended

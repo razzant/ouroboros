@@ -587,8 +587,9 @@ async def secret(session: Any) -> None:
     view, ws = session.view, session.ws
     state = await session.read_state() if session.ready and view is not None else {}
     current = questions(view, state, secret=True) if state and session.same(view, ws) else {}
+    # The census names Main's own question by its words alone; without its options its form has not been read here.
     requests = [(key, quiz) for key, quiz in current.items() if quiz.get("secret_request")
-                or (quiz.get("native") is True and not quiz.get("question"))]
+                or (quiz.get("native") is True and not isinstance(quiz.get("options"), list))]
     if not requests:
         session.term.say("No open secret request is confirmed in this room. Check its card in the app.")
         return

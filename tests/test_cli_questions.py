@@ -324,6 +324,7 @@ def test_older_displayed_question_cannot_retarget_a_draft_after_it_closes(initia
     fixture.quiz("newest", "a", "Newest question")
     current = {**fixture.state, "current_questions_complete": True, "current_questions": [{
         "task_id": "newest", "quiz_id": "a", "chat_id": 1, "native": True, "quiz_state": "open",
+        "question": "Newest question",  # the census's words are the card's own, so a typed answer still binds to it
     }]}
     session = _ready_session()
     view = session.view
@@ -881,6 +882,7 @@ def test_secret_can_find_a_native_form_outside_the_newest_history_page(older):
                                          "question_rooms": {"q-secret": {"state": "known", "chat_id": 1}}}
         gateway.state.update(current_questions_complete=True, current_questions=[{
             "task_id": "example-work", "quiz_id": "q-secret", "chat_id": 1, "native": True, "quiz_state": "open",
+            "question": block["question"],  # the census says the words of Main's own question, never its form
         }])
 
         async def run():
@@ -914,6 +916,7 @@ def test_secret_lookup_does_not_bind_an_unshown_ordinary_form():
                                          "question_rooms": {"q": {"state": "known", "chat_id": 1}}}
         gateway.state.update(current_questions_complete=True, current_questions=[{
             "task_id": "unknown-kind", "quiz_id": "q", "chat_id": 1, "native": True, "quiz_state": "open",
+            "question": block["question"],
         }])
         gateway.replies["POST", "/api/decisions"] = (200, {"ok": True, "state": "answered", "answered_index": 0})
 
