@@ -222,6 +222,8 @@ def test_two_commands_at_once_do_not_meet_at_gits_settings(tmp_path):
     assert bootstrap.ensure_managed_repo(ctx) == "unchanged"
     lock.unlink()
 
+    with (repo_dir / ".git" / "config").open("ab") as config:  # a line of the person's own, in another encoding
+        config.write('[remote "mine"]\n\turl = D:/\u041f\u0430\u043f\u043a\u0430/fork\n'.encode("cp1251"))
     for key in keys:
         _run(["git", "config", key, "somebody else's"], cwd=repo_dir)
     assert bootstrap.ensure_managed_repo(ctx) == "unchanged"

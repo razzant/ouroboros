@@ -1087,7 +1087,7 @@ def _recover_assisted_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dic
             {"type": "managed_update_assisted_abandoned_diverged"},
         )
     if state == "in_progress":
-        attempts = assisted_start_count(_g.DRIVE_ROOT, tx, worktree_snapshot_tree("HEAD")[0])
+        attempts = assisted_start_count(tx, worktree_snapshot_tree("HEAD")[0])
         if owner != "pause" and attempts > _ASSISTED_BOOT_ATTEMPT_CAP:
             ok, msg = rollback_managed_update_on_boot("assisted_resolution_expired")
             _log_supervisor({"type": "managed_update_assisted_expired", "ok": ok, "msg": msg})

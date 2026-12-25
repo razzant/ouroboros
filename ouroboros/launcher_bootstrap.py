@@ -586,7 +586,7 @@ def _ensure_managed_remote(context: BootstrapContext, repo_dir: pathlib.Path, ma
     remote_url = manifest["managed_remote_url"]
 
     # Read first and write only what differs: two commands at once would otherwise meet at Git's lock on its settings.
-    listed = _run_git(context, ["git", "config", "--local", "--list"], cwd=repo_dir, check=False, machine_stdout=True)
+    listed = _run_git(context, ["git", "config", "--local", "--list"], cwd=repo_dir, check=False)
     saved = set(str(listed.stdout or "").splitlines())
     if remote_url and f"remote.{remote_name}.url={remote_url}" not in saved:
         verb = "set-url" if remote_name in _remote_names(context, repo_dir) else "add"
