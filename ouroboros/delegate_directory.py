@@ -83,6 +83,27 @@ def live_direct_writers(root, task_id, target) -> list:
               if writes_target(request, request.get("target_root") or request.get("execution_root")))]
 
 
+def in_place_writers(root, task) -> dict:
+    """Every session that has written in this task's own copy, those already ended included, as its capture records them."""
+    from ouroboros.delegate_custody_current import task_snapshot
+    from ouroboros.headless import _workspace_root_from_task, native_capture_owner
+
+    task_id = str(task.get("id") or task.get("task_id") or "")
+    pending = dict(task.get("native_capture_pending") or {})
+    if not task_id or not native_capture_owner(root, task_id, _workspace_root_from_task(task)):
+        return pending
+    snapshot = task_snapshot(root, task_id)
+    for entry in snapshot["runs"].values():
+        if is_in_place_run(entry) and native_capture_owner(root, task_id, entry.target_root):
+            pending[entry.run_id] = {"run_id": entry.run_id, "invocation_id": entry.invocation_id,
+                                     "target_root": entry.target_root, "effect": IN_PLACE}
+    for request in snapshot["pending"]:
+        if is_in_place_run(request) and native_capture_owner(root, task_id, request.get("target_root")):
+            pending["invocation:" + request["invocation_id"]] = {
+                "invocation_id": request["invocation_id"], "target_root": request["target_root"], "effect": IN_PLACE}
+    return pending
+
+
 def in_place_refusal(authority, selector_root, workspace, mode, strategy, scope_paths):
     """The shape rule for ``workspace``: only a Git writer may work in place."""
     from ouroboros.delegate_shared import _fail

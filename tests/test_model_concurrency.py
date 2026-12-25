@@ -2486,34 +2486,30 @@ def _two_sends(route, root):
                 thread.join(30)
 
 
-@pytest.mark.parametrize("base_url, proxied, recorded, worker, engine", [
-    ("http://192.168.1.50:8080/v1", True, None, False, False),
-    ("http://192.168.1.50:8080/v1", False, None, False, True),
-    ("http://127.0.0.1:8080/v1", True, None, False, True),
-    ("http://192.168.1.50:11434", True, True, False, True),
-    ("http://192.168.1.50:11434", True, False, False, False),
-    ("http://192.168.1.50:8080/v1", True, None, True, True),
-], ids=["lan-proxied", "lan-direct", "loopback-proxied", "ollama-no-proxy", "ollama-proxied", "no-proxy-worker"])
+@pytest.mark.parametrize("base_url, proxy_for, forked, engine", [
+    ("http://192.168.1.50:8080/v1", "http", False, False),
+    ("http://192.168.1.50:8080/v1", "https", False, True),
+    ("http://192.168.1.50:8080/v1", "", False, True),
+    ("http://127.0.0.1:8080/v1", "http", False, True),
+    ("http://192.168.1.50:8080/v1", "http", True, True),
+], ids=["lan-proxied", "proxy-of-another-scheme", "no-proxy", "loopback-proxied", "forked-child"])
 def test_a_stated_engine_queues_and_is_cut_only_where_this_process_reaches_it_directly(
-        monkeypatch, isolated_queue, base_url, proxied, recorded, worker, engine):
+        monkeypatch, isolated_queue, base_url, proxy_for, forked, engine):
     """Fable Н1: an own server that stated itself a local engine but that this process reaches only through a
     configured proxy gets the plain client, whose sends record no connection and cannot be cut; there a blank limit
     keeps no queue, as before the queue (a second send is not held, no cut is bound), and a chosen number queues it
-    per model, uncut, as before. Reached directly (no proxy, a loopback address, or the send's own no-proxy setting:
-    the one its check recorded on the target, else this process's) it is queued and cut. The queue and both client
-    choices read one fact (``net_transport.reaches_directly``); the built-in model stays an engine."""
-    from ouroboros import llm_attempt, llm_ollama, net_transport, utils
+    per model, uncut, as before. Reached directly (no proxy for its address, a loopback address, or a child that may
+    not ask the system, which alone has one) it is queued and cut. The queue and every client choice read one fact
+    (``net_transport.reaches_directly``); the built-in model stays an engine."""
+    from ouroboros import llm_attempt, llm_ollama, net_transport
+    from tests._proxies import behind_a_proxy
 
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")
-    monkeypatch.setattr(net_transport, "env_proxies_configured", lambda: proxied)
-    monkeypatch.setattr(utils, "transport_no_proxy", lambda: worker)
+    behind_a_proxy(monkeypatch, forked=forked, system=forked, schemes=(proxy_for,) if proxy_for else ())
     monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
     route = {"provider": "openai-compatible", "base_url": base_url, "api_key": "k",
              "usage_model": "openai-compatible::m",
              "ollama_record": {"protocol": "ollama", "local_model": True}}  # stated itself a local engine
-    if recorded is not None:
-        route["ollama_probe_no_proxy"] = recorded  # as its check before the send records it (``llm_ollama._gate``)
-    no_proxy = worker if recorded is None else recorded  # the send's own, as ``llm.chat`` passes it on
 
     def recording(transport):
         return isinstance(getattr(getattr(transport, "_pool", None), "_network_backend", None),
@@ -2521,9 +2517,9 @@ def test_a_stated_engine_queues_and_is_cut_only_where_this_process_reaches_it_di
 
     assert mc.stated_local_engine(route) and mc._local_engine(False, route) is engine
     assert mc._local_engine(False, {"provider": "local"}) and mc._local_engine(True, None)
-    assert recording(llm_ollama._client_options(route, no_proxy, 2.0).get("transport")) is engine
-    client = net_transport.make_no_proxy_client(route, 2.0)[1] if no_proxy else net_transport.sdk_http_client(route)
-    assert recording(getattr(client, "_transport", None)) is engine
+    assert recording(llm_ollama._client_options(route, 2.0).get("transport")) is engine
+    for client in (net_transport.make_no_proxy_client(route, 2.0)[1], net_transport.sdk_http_client(route)):
+        assert recording(getattr(client, "_transport", None)) is engine
     held, cuts = _two_sends(route, isolated_queue)
     assert held is engine and all(isinstance(cut, net_transport.SendCut) is engine for cut in cuts.values()), cuts
     if not engine:

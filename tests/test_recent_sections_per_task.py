@@ -2,7 +2,7 @@
 
 Two-sided pins: the interleaved case that the global-tail-then-filter reader
 lost, the quiet single-task case that must render exactly as before, the
-review-marker window the tools quota must keep, and the coverage line the
+refusals the tools quota must keep, and the coverage line the
 header must carry (BIBLE P1: a bounded window is disclosed, never silent).
 """
 
@@ -69,16 +69,63 @@ def test_no_task_id_keeps_the_global_tail(tmp_path):
     assert "all tasks: all 30 matching rows" in progress.splitlines()[0]
 
 
-def test_review_marker_inside_rows_eleven_to_twenty_survives(tmp_path):
-    rows = [{"ts": "t", "task_id": "task-a", "tool": "commit_reviewed", "args": {},
-             "result_preview": "REVIEW_BLOCKED: tests red"}]
-    rows += [{"ts": "t", "task_id": "task-a", "tool": "read_file", "args": {"path": f"f{i}"},
-              "result_preview": "ok"} for i in range(15)]
-    rows += [{"ts": "t", "task_id": "task-b", "tool": "x", "args": {}, "result_preview": "ok"}
-             for _ in range(300)]
+def _settled(tool, preview, *, status="ok", code="OK", is_error=False, **args):
+    """A settlement row as ``loop_tool_execution`` records it: the outcome is typed beside the preview."""
+    return {"ts": "t", "type": "tool_call", "task_id": "task-a", "tool": tool, "args": args, "result_preview": preview,
+            "is_error": is_error, "status": status, "tool_result_code": code}
+
+
+def test_an_outcome_is_the_calls_own_record_never_a_word_in_what_it_read(tmp_path):
+    """Reading, searching or printing a text that names a refusal is a good read. A commit that was not made, whichever
+    check stopped it, and a refused review keep their outcome and their words from positions eleven to twenty; earlier
+    good calls, ordinary failures and a failed look into Git stay out."""
+    quoted = "docs: `REVIEW_BLOCKED`, TESTS_FAILED, REVIEW_MAX_ITERATIONS and COMMIT_BLOCKED are refusals"
+    refusal, told = "⚠️ REVIEW_BLOCKED: Only 1 of 3\n  reviewers answered.", "⚠️ REVIEW_BLOCKED: Only 1 of 3 reviewers answered."
+    rows = [_settled("commit_reviewed", refusal, status="review_blocked", code="REVIEW_BLOCKED", commit_message="First\n\nWhy."),
+            _settled("read_file", quoted, path="early.md"),
+            _settled("run_command", "exit 1", status="non_zero_exit", code="NON_ZERO_EXIT", is_error=True, cmd="make"),
+            _settled("vcs_read", "⚠️ GIT_ERROR: unknown revision", status="git_error", code="GIT_ERROR"),
+            _settled("commit_reviewed", "⚠️ TESTS_PREFLIGHT_BLOCKED: two tests fail", status="blocked", code="LEGACY_BLOCKED",
+                     is_error=True, commit_message="Red"),
+            _settled("review_change", refusal, status="review_blocked", code="REVIEW_BLOCKED"),
+            _settled("commit_reviewed", refusal, status="review_blocked", code="REVIEW_BLOCKED", commit_message="Again")]
+    rows += [_settled("read_file", quoted, path=f"f{i}.md") for i in range(5)]
+    rows += [_settled("search_code", quoted, query=f"q{i}") for i in range(6)]
     _write(tmp_path / "logs" / "tools.jsonl", rows)
     tools = _section(build_recent_sections(Memory(drive_root=tmp_path), env=None, task_id="task-a"), "## Recent tools")
-    assert "REVIEW_FAIL commit_reviewed" in tools
+    header, lines = tools.splitlines()[0], tools.split("\n\n", 1)[1].splitlines()
+    assert "(10 rendered; of the 8 before them only: a commit call that did not end well, a refused review, a commit kept with failed tests)" in header
+    assert lines == ["review_blocked commit_reviewed commit_message=First Why.",  # one line a call, whatever it said
+                     "· commit_reviewed commit_message=Red: ⚠️ TESTS_PREFLIGHT_BLOCKED: two tests fail",
+                     "review_blocked review_change",  # the same words once, on the newest call that has them
+                     f"review_blocked commit_reviewed commit_message=Again: {told}",
+                     *(f"✓ read_file path=f{i}.md" for i in range(1, 5)), *(f"✓ search_code query=q{i}" for i in range(6))]
+
+
+def test_a_kept_commit_whose_tests_failed_says_so_wherever_it_stands(tmp_path):
+    """The commit answered well and its producer recorded the failed check beside it (``post_commit_tests``): the line
+    says both, with the words that name the failed tests once, among the newest ten and before them."""
+    kept = {**_settled("commit_reviewed", "OK: committed\n\n⚠️ TESTS_FAILED (commit preserved): test_bar", commit_message="Kept"),
+            "tool_result_meta": {"post_commit_tests": "failed"}}
+    rows = [kept, *(_settled("read_file", "ok", path=f"f{i}") for i in range(9)), kept, _settled("read_file", "ok", path="last")]
+    _write(tmp_path / "logs" / "tools.jsonl", rows)
+    tools = _section(build_recent_sections(Memory(drive_root=tmp_path), env=None, task_id="task-a"), "## Recent tools")
+    lines = tools.split("\n\n", 1)[1].splitlines()
+    said = "✓ commit_reviewed commit_message=Kept (commit kept, its tests failed)"
+    assert lines == [said, *(f"✓ read_file path=f{i}" for i in range(1, 9)),
+                     said + ": OK: committed ⚠️ TESTS_FAILED (commit preserved): test_bar", "✓ read_file path=last"]
+
+
+def test_an_untyped_row_of_an_older_log_keeps_its_own_reading(tmp_path):
+    """A row written before outcomes were typed has only its text: the ⚠️ it opens with says it failed, and a refusal
+    word further in says nothing."""
+    legacy = {"ts": "t", "task_id": "task-a", "args": {}}
+    rows = [{**legacy, "tool": "commit_reviewed", "result_preview": "⚠️ REVIEW_BLOCKED: tests red"}]
+    rows += [{**legacy, "tool": "read_file", "result_preview": "see REVIEW_BLOCKED"} for _ in range(9)]
+    _write(tmp_path / "logs" / "tools.jsonl", rows)
+    tools = _section(build_recent_sections(Memory(drive_root=tmp_path), env=None, task_id="task-a"), "## Recent tools")
+    assert tools.split("\n\n", 1)[1].splitlines() == [
+        "· commit_reviewed: ⚠️ REVIEW_BLOCKED: tests red", *["✓ read_file"] * 9]
 
 
 def test_coverage_line_discloses_bounded_archives_and_gaps(tmp_path):
@@ -226,7 +273,7 @@ def test_tools_header_says_how_many_rows_are_rendered(tmp_path):
             for i in range(30)]
     _write(tmp_path / "logs" / "tools.jsonl", rows)
     tools = _section(build_recent_sections(Memory(drive_root=tmp_path), env=None, task_id="task-a"), "## Recent tools")
-    assert "newest 20 of 30 matching calls in the window (10 rendered, 20 scanned for review markers)" in tools.splitlines()[0]
+    assert "newest 20 of 30 matching calls in the window (10 rendered; of the 10 before them only: a commit call that did not end well, a refused review, a commit kept with failed tests)" in tools.splitlines()[0]
     assert tools.count("shell cmd=") == 10
 
 
@@ -255,15 +302,15 @@ def test_unreadable_live_file_is_disclosed_as_unread(tmp_path, monkeypatch):
 
 def test_no_task_headers_do_not_overclaim_what_was_scanned(tmp_path):
     """Without a task id the global 200-row tail is kept; progress renders 50 of it and
-    tools scans only its newest 20 for review markers, and the headers say exactly that."""
+    tools renders 10 and looks at only the 10 before them, and the headers say exactly that."""
     _write(tmp_path / "logs" / "progress.jsonl", [{"ts": "t", "task_id": "t", "text": f"p{i}"} for i in range(260)])
     _write(tmp_path / "logs" / "tools.jsonl",
            [{"ts": "t", "task_id": "t", "tool": "shell", "args": {"cmd": f"c{i}"}, "result_preview": "ok"} for i in range(260)])
     sections = build_recent_sections(Memory(drive_root=tmp_path), env=None)
     progress = _section(sections, "## Recent progress").splitlines()[0]
-    assert "(newest 50 rendered of 200 loaded)" in progress and "review markers" not in progress
+    assert "(newest 50 rendered of 200 loaded)" in progress and "before them" not in progress
     tools = _section(sections, "## Recent tools").splitlines()[0]
-    assert "(10 rendered, 20 scanned for review markers)" in tools and "200 scanned" not in tools
+    assert "(10 rendered; of the 10 before them only: a commit call that did not end well, a refused review, a commit kept with failed tests)" in tools and "190 before" not in tools
 
 
 def _repo_and_drive(tmp_path):

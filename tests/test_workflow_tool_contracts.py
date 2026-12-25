@@ -122,7 +122,7 @@ def test_external_edit_footer_does_not_forbid_authorized_git(tmp_path, monkeypat
         assert result.status == "ok", result.text
         assert "Do not commit" not in result.text
         assert "headless runner captures a workspace patch" in result.text
-    from ouroboros.tools.edit_ops import workspace_edit_note
+    from ouroboros.tools.git_repo_edit import workspace_edit_note
     from ouroboros.contracts.task_constraint import TaskConstraint
     ctx.task_constraint = TaskConstraint(mode="acting_subagent", surface="self_worktree", write_root=str(workspace))
     assert "Do not commit this self-worktree" in workspace_edit_note(ctx)

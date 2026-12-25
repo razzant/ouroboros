@@ -139,7 +139,7 @@ def test_native_ollama_without_its_key_is_the_same_refusal():
 
     with pytest.raises(ConnectionUnavailable) as refused:
         _client_options({"provider": "openai", "connection": "lab", "resolved_model": "qwen3.5:9b", "api_key": " ",
-                         "keyless": False}, False, 5)
+                         "keyless": False}, 5)
     _refused_at_once(refused.value, "the openai@lab connection", "qwen3.5:9b")
 
 
@@ -245,6 +245,26 @@ def test_a_builtin_gigachat_operator_token_serves_and_a_named_connection_does_no
     assert not gigachat_auth_ready({**named, "user": "", "password": ""}), "a named connection never borrows the env token"
     named_client = _GigaChatLaneMixin._new_gigachat_client(named)
     assert not named_client._settings.access_token and named_client.token is None
+
+
+@pytest.mark.parametrize("environ, ready", [
+    ({}, False), ({"GIGACHAT_ACCESS_TOKEN": "  "}, False), ({"GIGACHAT_USER": "only-a-user"}, False),
+    ({"GIGACHAT_ACCESS_TOKEN": "operator-headless-token"}, True), ({"GIGACHAT_CREDENTIALS": "auth-key"}, True),
+], ids=["nothing", "blank-token", "half-a-pair", "launch-token", "authorization-key"])
+def test_the_built_in_gigachat_is_configured_exactly_when_its_client_would_have_an_auth(monkeypatch, environ, ready):
+    """One rule: what starts the install, picks a slot with access and answers a readiness question is what the send asks."""
+    from ouroboros.credential_refusal import gigachat_auth_ready
+    from ouroboros.provider_models import credentialed_slot, model_has_credentials
+
+    for key in ("GIGACHAT_ACCESS_TOKEN", "GIGACHAT_CREDENTIALS", "GIGACHAT_USER", "GIGACHAT_PASSWORD"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in environ.items():
+        monkeypatch.setenv(key, value)
+    model = "gigachat::GigaChat-2"
+    assert gigachat_auth_ready(LLMClient()._resolve_remote_target(model)) is ready
+    assert model_has_credentials(model) is ready
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", model)
+    assert credentialed_slot("deepseek::keyless") == ((model, "light") if ready else ("deepseek::keyless", ""))
 
 
 def test_a_named_gigachat_connection_authenticates_as_itself_beside_the_built_in_account(monkeypatch):

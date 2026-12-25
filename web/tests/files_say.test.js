@@ -42,12 +42,12 @@ test('a collision answer says its own template around the name, whatever the nam
         const err = await failure(409, body);
         assert.equal(err.message, body.error, 'the legacy sentence is still the error\'s message');
         applyPayload(EN);
-        assert.equal(factText(requestFailed(err, 'Path already exists: {name}')), `Request failed: ${body.error}`, 'English reads as it always did');
+        assert.equal(factText(requestFailed(err, 'Path already exists: {name}')), body.error, 'the refusal is the whole answer');
         applyPayload(RU);
-        assert.equal(factText(requestFailed(err, 'Path already exists: {name}')), `Запрос не выполнен: Путь уже существует: ${name}`);
+        assert.equal(factText(requestFailed(err, 'Path already exists: {name}')), `Путь уже существует: ${name}`);
         // The upload keeps its own, earlier wording.
         const upload = await failure(409, { error: `File already exists: ${name}`, code: PATH_ALREADY_EXISTS, name });
-        assert.equal(factText(requestFailed(upload, 'File already exists: {name}')), `Запрос не выполнен: Файл уже существует: ${name}`);
+        assert.equal(factText(requestFailed(upload, 'File already exists: {name}')), `Файл уже существует: ${name}`);
     }
     assert.deepEqual(pendingMisses(), [], 'no template missed, and no name was ever asked for');
     applyPayload(EN);

@@ -80,7 +80,7 @@ import uuid
 from dataclasses import asdict
 from typing import Any, Callable, Dict, List, Optional
 
-from ouroboros.pause_notices import pause_hold_facts as _hold_row
+from ouroboros.pause_notices import COUNTERS_STAND, EFFECTS_STAND, FILES_MAY_DIFFER, TOOLS_ENDED, pause_hold_facts as _hold_row
 
 log = logging.getLogger(__name__)
 
@@ -329,8 +329,7 @@ def pending_tool_call_ids(messages: List[Dict[str, Any]]) -> List[str]:
     A missing result row is NOT proof the call never ran (a timeout or an
     exception after the effect, a parallel batch cut mid-way). These ids are
     therefore recorded as EXECUTION-UNKNOWN: a resume restores cognition only,
-    never re-executes them, and tells the model to verify from authoritative
-    state before repeating any of them.
+    never re-executes them, and says that of each.
     """
     last_assistant = None
     for index in range(len(messages) - 1, -1, -1):
@@ -355,9 +354,9 @@ def pending_tool_call_ids(messages: List[Dict[str, Any]]) -> List[str]:
 # --- external custody (owner Q8): ``external_runs`` owns the one observer ------------
 
 from ouroboros.external_runs import (  # noqa: E402,F401 -- the pause's historical import surface
-    EXTERNAL_RUNNING, EXTERNAL_STOP_CONFIRMED, EXTERNAL_STOP_REQUESTED, EXTERNAL_STOP_UNKNOWN,
+    ANY_MAY_STILL_RUN, EXTERNAL_RUNNING, EXTERNAL_STOP_CONFIRMED, EXTERNAL_STOP_REQUESTED, EXTERNAL_STOP_UNKNOWN,
     STOP_POLICIES, STOP_POLICY_ALL, STOP_POLICY_OBSERVE, STOP_POLICY_TASK_OWNED,
-    episode_fields, held_run_line, observe_task_runs, owner_pause_runs, passed_reviews_notice, task_owned_runs_open,
+    episode_fields, held_run_lines, observe_task_runs, owner_pause_runs, passed_reviews_notice, task_owned_runs_open,
 )
 from ouroboros.review_operation import drain_local_review_attempts  # noqa: E402
 
@@ -965,7 +964,7 @@ def enter_owner_pause(limit_ctx: Any, *, delivery_candidate: bool = False, allow
         if outcome != "control:owner_resume":
             raise ModelWaitInterrupted(outcome.split(":", 1)[-1] or "owner_pause")
         _hold_until(ctx, limit_ctx.accumulated_usage, "owner_pause_resume_unconsumed",
-                    lambda: consume_warm_resume(ctx))
+                    lambda: consume_warm_resume(ctx, limit_ctx.messages))
         waited = True
     # No root argument: ``request_pause`` names the tree the fence above was read from.
     request_pause(limit_ctx, rail=RAIL_OWNER_PAUSE, scope="root", delivery_candidate=delivery_candidate,
@@ -1330,13 +1329,13 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
     external_basis = ("re-observed at this Resume" if fresh_observation is not None
                       else "as recorded at the pause, NOT re-observed")
     external = external_observation.get("runs") or []
-    if grant.get("accepted_start_risks"):
-        from ouroboros.delegate_resume import risk_words
-        messages.append({"role": "user", "content": "[SYSTEM NOTICE]\n" +
-                         "\n".join(risk_words(decision) for decision in grant["accepted_start_risks"])})
-    external_lines = "".join(held_run_line(run) for run in external if isinstance(run, dict)) or "\n- none"
+    external_lines = held_run_lines(external_observation)
     if owner_runs := owner_pause_runs(ctx, row, external_observation):  # an owner Pause's participants (#1562)
         external_basis, external_lines = "its participants, read now", "\n" + owner_runs
+    if grant.get("accepted_start_risks"):
+        from ouroboros.delegate_resume import risk_words
+        if risks := [words for decision in grant["accepted_start_risks"] if (words := risk_words(decision)) not in external_lines]:
+            messages.append({"role": "user", "content": "[SYSTEM NOTICE]\n" + "\n".join(risks)})  # the list says the others
     pending = pending_tool_call_ids(messages)
     abandoned = [str(item) for item in ((row.get("resume_point") or {}).get("abandoned_model_attempts") or [])]
     from ouroboros import model_sleep  # its wake notice, and who granted any Resume
@@ -1349,7 +1348,7 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
         if row.get("external_custody"):
             messages.append({"role": "user", "content": (
                 "[SYSTEM NOTICE]\nThe body retained your exact external runs while you slept. "
-                "You remain their author and may inspect, answer, message or cancel them. "
+                f"You remain their author and may inspect, answer, message or cancel them; {ANY_MAY_STILL_RUN}. "
                 "Retained output is not consumed or accepted. Current observations: "
                 + json.dumps(external, ensure_ascii=False))})
         model_sleep.append_question_notice(ctx, str(ready.get("reason") or ""), messages,
@@ -1360,7 +1359,7 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
         elif not row.get("external_custody") and (passed := passed_reviews_notice(external_observation)):
             messages.append({"role": "user", "content": passed})
         return
-    kind = "Pause" if row.get("reason") == REASON_OWNER else "budget pause"
+    kind = {REASON_OWNER: "Pause", REASON_SLEEP: "sleep"}.get(row.get("reason"), "budget pause")
     if row.get("reason") == REASON_AUTHORITY:
         from ouroboros.pause_notices import authority_subject
         subject = authority_subject(row.get("cause"))
@@ -1376,20 +1375,16 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
     # Only an automatic return has its own words; a grant saved before grants named their authority was a Resume.
     resumed_by = {"authority_readable": "the saved check succeeded", "sleep_readiness": "its wake condition was met"}.get(
         grant.get("authority"), model_sleep.resumer_words(grant.get("by")) or "an explicit Resume")
+    # A return that was not about money names a limit only where this Resume moved one.
+    money = "" if row.get("reason") in {REASON_OWNER, REASON_AUTHORITY, REASON_SLEEP} and not refresh.get("refreshed") else (
+        f"; rail: {row.get('rail')}; planning threshold "
+        + ("refreshed to $%.2f" % refresh["ceiling_usd"] if refresh.get("refreshed") else f"not refreshed: {refresh.get('reason')}")
+        + (f" ({refresh['ceiling_basis']})" if refresh.get("ceiling_basis") else ""))
     messages.append({"role": "user", "content": (
-        f"[SYSTEM NOTICE]\nThis task continued from its {kind} after {resumed_by} "
-        f"(paused {ctx._budget_paused_sec:.0f}s; rail: {row.get('rail')}; planning threshold "
-        f"{'refreshed to $%.2f' % refresh['ceiling_usd'] if refresh.get('refreshed') else 'not refreshed: ' + str(refresh.get('reason'))}"
-        f"{' (' + str(refresh['ceiling_basis']) + ')' if refresh.get('ceiling_basis') else ''}{held}). "
-        "Cumulative spend, rounds and elapsed execution time were NOT reset. Prior tool results remain "
-        "recorded; do not repeat completed effects. The pause ended the previous browser process and "
-        "task-local services; their recorded results remain evidence, not proof they are still running. "
-        "The workspace may have drifted while paused: re-read any file before building on it. "
+        f"[SYSTEM NOTICE]\nThis task continued from its {kind} after {resumed_by} (paused {ctx._budget_paused_sec:.0f}s{money}{held}). "
+        f"{COUNTERS_STAND} {EFFECTS_STAND} {TOOLS_ENDED} {FILES_MAY_DIFFER} "
         f"Delegated runs this task holds ({external_basis}):{external_lines}\n"
-        "An unknown or merely requested stop is NOT proof of termination: never start a second writer "
-        "over such a run; inspect its custody first. "
-        + (f"The last tool batch was interrupted: {len(pending)} call(s) have no recorded result and were "
-           "NOT re-executed (see the host rows above); their execution state is unknown. "
+        + (f"The last tool batch was interrupted: {len(pending)} call(s) have no recorded result (host rows above). "
            if pending else "")
         + (f"The Pause interrupted {len(abandoned)} model request(s) already sent ({', '.join(abandoned)}): "
            "the provider may still have finished and charged them; any late answer was recorded but NOT "
@@ -1404,7 +1399,7 @@ def resume_paused_loop(tools: Any, state: Dict[str, Any], messages: list, trace:
     Returns ``(model, effort, use_local, mode, round_idx, plan)``. Cognition
     only: a tool call of the interrupted batch that has no recorded result is
     closed with a host row stating its execution is UNKNOWN — nothing is
-    re-executed by the host, and the model is told to verify before repeating.
+    re-executed by the host.
 
     The pause retired this attempt's rolling checkpoint, and consumption ends the
     pause's own recovery ownership (``LIVE_PAUSE_STATES``). So every consumption

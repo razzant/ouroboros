@@ -455,7 +455,7 @@ def low_start_episode(root, plan, mode, task_id, send):
         return {**opened, key: {"since": utc_now_iso(), "task": task_id, "levels": levels or _work_room_levels(plan),
                                 "room": place}}
     if line or held:
-        update_json_locked(pathlib.Path(root) / "state" / LOW_START_EPISODE, periods)
+        update_json_locked(pathlib.Path(root) / "state" / LOW_START_EPISODE, periods, strict_existing_dict=False)
 
 
 def size_refusal_cause(usage):

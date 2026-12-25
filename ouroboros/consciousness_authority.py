@@ -431,6 +431,16 @@ def effective_runtime_mode(install_mode: str, task_metadata: Any) -> str:
     return str(install_mode)
 
 
+def task_runtime_mode(ctx: Any) -> str:
+    """The mode the running work acts under: the install's, narrowed by the work's own cap.
+
+    What this work may CHANGE of Ouroboros asks here. How far the install's file tools reach, what they read and the
+    guards against a slip of the hand follow the install and ask ``get_runtime_mode()``."""
+    from ouroboros.config import get_runtime_mode
+
+    return effective_runtime_mode(get_runtime_mode(), getattr(ctx, "task_metadata", None))
+
+
 def is_observe_origin(task_metadata: Any) -> bool:
     """Whether this task runs under a consciousness wake at the Observe level.
 
@@ -517,11 +527,13 @@ def observe_argument_refusal(task_metadata: Any, name: str, args: Mapping[str, A
             )
     elif tool == "delegate_start":
         # An omitted access is the READ-ONLY shape here (``_derive_authority``
-        # pins it), so only an explicit write request is refused.
-        if str(values.get("root") or "").strip() or str(values.get("access") or "").strip().lower() == "workspace_write":
+        # pins it), so only an explicit write request is refused; the default
+        # root spelled out is the omitted one.
+        if (str(values.get("root") or "").strip() not in {"", "active_workspace"}
+                or str(values.get("access") or "").strip().lower() == "workspace_write"):
             return (
                 "⚠️ RESOURCE_CONSTRAINT_BLOCKED: Observe may start a delegated read-only "
-                "research session only; omit root and leave access readonly."
+                "research session only; leave root active_workspace and access readonly."
             )
     elif tool == "manage_schedules":
         if str(values.get("action") or "list").strip().lower() == "update":

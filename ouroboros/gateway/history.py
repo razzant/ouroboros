@@ -53,7 +53,7 @@ from ouroboros.project_completion_facts import (
 )
 from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES, SUBJECT_ROW_TYPES
 from ouroboros.room_appearances import frame_project, room_project
-from ouroboros.store import StoreError, StoreMigrating
+from ouroboros.store import StoreBusy, StoreError, StoreMigrating
 from ouroboros.subagent_messages import DELIVERY_KINDS, SUBAGENT_MESSAGE_FIELDS, delegated_activity_meta, executor_observation_meta, show_requested_executor_route, subagent_message_meta, terminal_subagent_execution_evidence
 from ouroboros.task_results import TASK_COST_META_FIELDS as _TASK_COST_META_FIELDS
 from ouroboros.utils import json_dumps_utf8, strip_markdown, utc_now_iso
@@ -207,7 +207,7 @@ def _project_history_context(
             if strict:
                 raise StoreError("Project origins unavailable") from None
             log.debug("Failed to load canonical Project source refs", exc_info=True)
-    return project_chat_ids, source_refs, all_task_bindings(data_dir), rooms, classified
+    return project_chat_ids, source_refs, all_task_bindings(data_dir, rooms.bindings), rooms, classified
 
 
 def _origin_fallback_rows(data_dir, thread_id: int, human_tail: list, receipts=None, quotes=None) -> list:
@@ -909,8 +909,8 @@ def _collect_chat_rows(
                         "card_row", "card_row_id", "card_row_revision", "about_work_task_id", "late_evidence", "narration", "spoken", "version_of") if field in entry})
             rec.update(notice_view(entry, chat_path.parent.parent, stop_notices=stop_receipts))
             combined.append(rec)
-    except StoreMigrating:
-        raise  # the endpoint's own typed 503 (the store is importing), never a disclosed gap
+    except (StoreBusy, StoreMigrating):
+        raise  # a store that will answer later: the endpoint's own typed 503, never a page that ends at the fault
     except Exception as exc:
         log.warning("Failed to read chat history: %s", exc)
         stream_gaps = {*stream_gaps, PROJECTION_FAILED}  # rows after the fault are missing: never a clean window
@@ -1213,12 +1213,13 @@ def _apply_window_quotas(
     if thread_id in project_chat_ids and n_human > 0:
         try:
             synthesized = _origin_fallback_rows(data_dir, thread_id, human_tail, receipts, quotes)
-            if synthesized:
-                human_tail = sorted(
-                    human_tail + synthesized, key=order
-                )
-        except Exception:
+            human_tail = sorted(human_tail + synthesized, key=order) if synthesized else human_tail
+        except (StoreBusy, StoreMigrating):
+            raise
+        except Exception:  # the opening request is missing: a gap, never a complete page
             log.debug("Project origin fallback synthesis failed", exc_info=True)
+            if _READS in (result_cache or {}):
+                result_cache[_READS].projection_failed = True
     # Plan references are durable invalidations on the existing progress rail.
     # They do not consume visible telemetry quota. Task detail remains
     # authority, so keep only the latest ref per owner, then independently cap

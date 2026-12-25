@@ -2,11 +2,11 @@
 
 I collect browser/CLI routes in `gateway/router.py`; `server.py` adds `/` and static mounts. Host Service: §12. Update this two-way tested table with routes; review unchanged paths too. Shapes: `GET /api/contract`.
 
-`NetworkAuthGate` applies `browser_boundary.py` first (foreign/opaque: 403, WS 4403; passive files pass). `OUROBOROS_NETWORK_PASSWORD` gates non-loopback by HMAC cookie (WS 4401); unset is open. `X-Ouroboros-Link` reaches only letters. Peer-only door: `/api/letters*`, `POST /api/peer-links/introduce` (§12). Widget leases cover their reads (CLIENT_CONTRACT §3).
+`NetworkAuthGate` applies `browser_boundary.py` first (foreign/opaque: 403, WS 4403; passive files pass). `OUROBOROS_NETWORK_PASSWORD` gates non-loopback by HMAC cookie (WS 4401); unset is open. Settings that cannot be read are no answer: the last one, kept in `state/network_password.digest`, stays in force. `X-Ouroboros-Link` reaches only letters. Peer-only door: `/api/letters*`, `POST /api/peer-links/introduce` (§12). Widget leases cover their reads (CLIENT_CONTRACT §3).
 
 `server_web.ServedUI` (`server_web.py`) applies `OUROBOROS_UI_DIR` (§7) per generation to `/`, `/static/*`, `onboarding.html` and `auth/index.html`; one record feeds the auth gate, builtin index's response-only owner marker and `StateResponse.served_ui` (source and builtin commit, not digest). Builtin `/onboarding/static/*` and the author kit stay independent; builtin files revalidate `private` (ETag); Telegram phones keep only `GET /static/*`. Each mount serves a requested `.js`/`.mjs` as `text/javascript` whatever the host maps; its version and ETag fold that type in, so only the current tag earns a 304, never a date. The builtin index names each program file by content version (`ProgramVersions`: 12 hex of SHA-256; an import map with the exact address of every `.js`, `?v=` on its own tags), so a `/static` GET whose `v` names the bytes it carries (read once and checked: a write mid-request is never kept) may be kept without asking again (`private, max-age=31536000, immutable`), any other revalidated; the Telegram bridge says it keeps that value (`X-Ouroboros-Telegram-Static-Versions`), and without it a Mini App index carries no versions (still compressed: every bridge relays bodies raw). Bytes kept past a session are the builtin program only: the index and every API call still need the session. `GzipText` gzips GET 200 text from 1 KiB (by declared length, else the first chunk; weak ETag) and the builtin index, the one HTML page that opts in (`gzip_page`; the sign-in page reflects `next`), excluding event streams, downloads and outside stored files (selection, `?builtin=1`, `/auth/*`, fallback: CLIENT_CONTRACT §2–4).
 
-Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity: §11) resolve inside the configured root: in-root symlinks work, while outside links may list (`is_symlink: true`) but are never read, written, downloaded, deleted or traversed. Chat downloads (`?upload=<id>`) use `chat_uploads.open_upload` in `data/uploads`, independent of the Files root.
+Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity: §11) resolve inside the configured root: in-root symlinks work, while outside links may list (`is_symlink: true`) but are never read, written, downloaded, deleted or traversed. A path names the entry `list` showed, letter for letter, and a configured root that is missing is an error for every client: a neighbour or the home folder would otherwise answer to the same path. Chat downloads (`?upload=<id>`) use `chat_uploads.open_upload` in `data/uploads`, independent of the Files root.
 
 | Method | Path | Note |
 |---|---|---|
@@ -56,7 +56,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/skill-sources/{source_id}/refresh` | |
 | GET | `/api/skill-catalog` | |
 | GET | `/api/skill-catalog/search` | |
-| GET | `/api/skill-catalog/item/{source_id}/{name}` | |
+| GET | `/api/skill-catalog/item/{source_id}/{name:path}` | |
 | POST | `/api/skill-catalog/install` | |
 | POST | `/api/skills/{skill}/update` | |
 | POST | `/api/skills/{skill}/uninstall` | |

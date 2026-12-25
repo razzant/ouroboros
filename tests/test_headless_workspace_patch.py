@@ -13,6 +13,7 @@ import pathlib
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime
 
@@ -497,13 +498,13 @@ def test_workspace_patch_excludes_binary_junk_and_oversize(tmp_path, monkeypatch
 
     artifacts, manifest = write_workspace_patch_artifacts(repo, tmp_path / "artifacts", task={})
 
-    assert manifest["exclude_rules_version"] == 4
+    assert manifest["exclude_rules_version"] == 5
     excluded = {item["path"]: item["reason"] for item in manifest["untracked_excluded"]}
     assert "binary file" in excluded.get("app", "")
     assert "binary file" in excluded.get("dump.rdb", "") or "junk artifact" in excluded.get("dump.rdb", "")
     assert "run.log" in manifest["untracked_included"]
     assert "run.log" not in excluded
-    assert "junk artifact" in excluded.get("htmlcov/index.html", "")  # top-level htmlcov excluded
+    assert "directory segment: htmlcov" in excluded.get("htmlcov/index.html", "")  # coverage's own report folder
     assert "size cap" in excluded.get("big.txt", "")
     assert "fix.py" in manifest["untracked_included"]
     patch = (tmp_path / "artifacts" / "workspace.patch").read_text(encoding="utf-8")
@@ -550,11 +551,11 @@ def test_workspace_patch_supports_unborn_sha256_git_worktree(tmp_path):
 
 
 def test_workspace_patch_allows_external_workspace_first_commit(tmp_path):
-    from ouroboros.workspace_preflight import _git_snapshot, summarize_workspace_preflight
+    from ouroboros.workspace_preflight import collect_workspace_preflight, summarize_workspace_preflight
 
     repo = tmp_path / "repo"
     repository(repo, unborn=True)
-    admission = summarize_workspace_preflight({"git": _git_snapshot(repo)})
+    admission = summarize_workspace_preflight(collect_workspace_preflight(repo))
     assert admission["git"]["head_state"] == "unborn"
     (repo / "created.txt").write_text("hello\n", encoding="utf-8")
     subprocess.run(["git", "add", "created.txt"], cwd=repo, check=True, capture_output=True)
@@ -571,6 +572,49 @@ def test_workspace_patch_allows_external_workspace_first_commit(tmp_path):
     assert manifest["status"] == ARTIFACT_STATUS_READY_WITH_CHANGES
     assert manifest["errors"] == []
     assert any(item["kind"] == "workspace_patch" for item in artifacts)
+
+
+@pytest.mark.parametrize("trouble", ["late", "refused", "the commit itself was not read"])
+def test_a_report_that_is_late_or_fails_costs_neither_the_patch_nor_the_truth(tmp_path, monkeypatch, trouble):
+    """The status outlasted the cap and took the starting commit with it: a finished work had no patch. And Ouroboros was
+    told that a folder nobody looked at is clean. A commit that was not read is still never guessed."""
+    from ouroboros import workspace_preflight as report
+    from ouroboros.workspace_admission import bounded_workspace_preflight
+
+    repo = tmp_path / "repo"
+    _init_repo_with_file(repo)
+    seen = lambda: report.render_workspace_preflight_summary(  # noqa: E731
+        report.summarize_workspace_preflight(report.collect_workspace_preflight(repo)))
+    assert "- git_dirty: False (0 status entries)\n" in seen()
+    (repo / "theirs.txt").write_text("not committed\n", encoding="utf-8")
+    assert "- git_dirty: True (1 status entries)\n" in seen()
+    asked, joined, reached, release = report._git_stdout, threading.Thread.join, threading.Event(), threading.Event()
+
+    def ask(root, cmd, *, timeout):
+        if "status" not in cmd:
+            return asked(root, cmd, timeout=timeout)
+        reached.set()
+        return None if trouble == "refused" else release.wait(60) and None
+
+    def join(thread, timeout=None):  # the wait ends while the status is being read, however busy the computer is
+        if thread.name == "room-workspace-preflight":
+            return joined(thread, 60) if trouble == "refused" else reached.wait(60)
+        return joined(thread, timeout)
+
+    monkeypatch.setattr(report, "_git_stdout", ask)
+    monkeypatch.setattr(threading.Thread, "join", join)
+    if trouble == "the commit itself was not read":
+        monkeypatch.setattr(report, "git_head_basis", lambda *_a, **_k: ("", "unknown"))
+    summary = bounded_workspace_preflight(repo)
+    release.set()
+    text = report.render_workspace_preflight_summary(summary)
+    assert "- git_dirty: <unknown>\n" in text and ("exceeded 8s cap" in text) is (trouble != "refused")
+    assert "- manifests: <none detected>\n" in text and "- tools_on_path: <" not in text, "what was measured is said"
+    (repo / "created.txt").write_text("the work's own\n", encoding="utf-8")
+    manifest = write_workspace_patch_artifacts(repo, tmp_path / "artifacts", task={"metadata": {"workspace_preflight": summary}})[1]
+    assert [error["type"] for error in manifest["errors"]] == (
+        ["workspace_base_unknown"] if trouble == "the commit itself was not read" else [])
+    assert "<none detected>" not in report.render_workspace_preflight_summary({"error": "nothing was measured"})
 
 
 def test_workspace_patch_fails_on_invalid_head_not_unborn(tmp_path):

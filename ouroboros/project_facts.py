@@ -348,8 +348,8 @@ def project_store_access_block(rel_path: Any) -> "str | None":
     normalized = _os.path.normpath(raw).replace("\\", "/").lstrip("/")
     first = normalized.split("/", 1)[0].casefold() if normalized else ""
     if first == "projects":
-        return ("⚠️ ACCESS_DENIED: the per-project facts store (projects/<id>/) is not "
-                "reachable via generic data tools. " + _project_store_reader_hint(normalized.split("/")[1:]))
+        return ("⚠️ ACCESS_DENIED: the per-project facts store (projects/<id>/) is read and written by tools of its "
+                "own. " + _project_store_reader_hint(normalized.split("/")[1:]))
     return None
 
 

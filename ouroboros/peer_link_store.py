@@ -187,7 +187,7 @@ _PEER_FOLDERS = ("peer_links", "peer_tls", "peer", "win_hosting_stage")
 _PEER_FILES = ("peer_links.json", "server_port.bindings.json", "win_hosting.json", "win_hosting_passkeys.json",
                "token.json", "door.pem")
 _IDENTIFIED = 4  # the first files of _PEER_FILES, also known by (device, inode) when reached under another name
-_STAGED = re.compile(r"\.?(.*?)(?:\.tmp\..+|\.lock|\.editing|\.uploading|\.unreadable-\d+)?")
+_STAGED = re.compile(r"\.?(.*?)(?:\.tmp\..+|\.lock|\.editing|\.uploading|\.unreadable-\d+)?", re.DOTALL)  # a name may hold a line break
 
 
 def _peer_state_named(name: str) -> bool:

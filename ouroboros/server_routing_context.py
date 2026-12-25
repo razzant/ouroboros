@@ -366,7 +366,7 @@ def _task_result_ground_truth(row: Dict[str, Any]) -> Dict[str, Any]:
         out["workspace_git_at_start"] = {
             "head": str(git.get("head") or ""),
             "branch": str(git.get("branch") or ""),
-            "dirty": bool(git.get("dirty")),
+            "dirty": git.get("dirty"),
         }
     origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
     if origin:

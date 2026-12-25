@@ -667,7 +667,7 @@ def read_view(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = N
                                                                "owner_marked", "status", "dispatched", "executions",
                                                                "not_dispatched_reason", "error", "parse_error",
                                                                "failure_code", "reported_cause", "reset_at", "unresolved",
-                                                               "room_delivery", "room_read_coverage")},
+                                                               "room_delivery", "room_read_coverage", "books_left_out")},
                                     "request_model": plan_request_model(p),
                                     "awaits_dispatch": awaits_dispatch(p),
                                     **({HELD_BEFORE_SEND: True, "repeats_choice": (p.get("superseded_operation_ids") or [None])[-1]}

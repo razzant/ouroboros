@@ -295,10 +295,10 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
         group["rooms"].sort(key=lambda room: (room["first"] if room["first"] >= 0 else 1 << 62, room["room_id"]))
     shown = _once(shown, [room for key in sorted(groups) for room in groups[key]["rooms"]])
     event_rooms = [room for group in groups.values() for room in group["rooms"] if room.get("events")]
-    texts = timed("memory_view.conversations.read_rows", mv._row_texts, root,
-                  [entry for _item, entry, _author, earlier in shown if earlier is None]
-                  + [entry for room in event_rooms for entry in events.text_entries(room["events"])])
-    _write_lines(shown, event_rooms, texts, root)
+    rows = timed("memory_view.conversations.read_rows", mv._row_texts, root,
+                 [entry for _item, entry, _author, earlier in shown if earlier is None]
+                 + [entry for room in event_rooms for entry in events.text_entries(room["events"])])
+    _write_lines(shown, event_rooms, rows, root)
     ordered = [groups[key] for key in sorted(groups)]
     if event_rooms or any(room["overheard"] or len(group["rooms"]) > 1 for group in ordered for room in group["rooms"]):
         events.locate_catalogue(ordered)  # event, unread and several-room headers read their place in it
@@ -312,32 +312,52 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
 
 
 @timed_section("memory_view.conversations.render_rows")
-def _write_lines(shown, event_rooms, texts, root):
-    """Render words and their exact reader references after selecting and reading their source rows."""
+def _write_lines(shown, event_rooms, rows, root):
+    """Render words and their exact reader references after selecting and reading their source rows.
+
+    ``rows`` parses a body when it is asked for: each place that shows it gets its words, then the body goes, as all of
+    them together weigh more than the words of every room. Kept to the end are the rows an event room samples and the
+    host's notices, which are compared whole across a room."""
     from ouroboros import memory_view as mv
     from ouroboros.host_notice import coalesce_room_host_items
+    from ouroboros.unanswered_owner_mail import annotate_unanswered_words
 
+    sampled = {entry[0]["row_sha256"] for room in event_rooms for entry in events.text_entries(room["events"])}
+    places: Dict[str, List[int]] = {}
+    for n, (_item, entry, _author, _earlier) in enumerate(shown):
+        places.setdefault(entry[0]["row_sha256"], []).append(n)
+    words: List[Optional[Dict[str, Any]]] = [None] * len(shown)
+    texts: Dict[str, Dict[str, Any]] = {}
+    for sha, row in rows:
+        for n in places.get(sha, ()):
+            words[n] = _word(mv, shown[n], {sha: row}, root)
+        if sha in sampled or any(words[n]["kind"] == "host" for n in places.get(sha, ())):
+            texts[sha] = row
     for room in event_rooms:
         events.finish_capture(room["events"], texts)
     by_room: Dict[int, tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any]]]]] = {}
-    for item, entry, author, earlier in shown:
-        # A wordless reaction leaves its target's words to its own reader (``dialogue_provenance.reaction_note``).
-        heading = {**author, "label": author["in_room"]} if "in_room" in author else None
-        word = mv._spoken(entry, author, texts, root, heading=heading, reaction_excerpt=False)
-        if earlier is not None:  # the earlier copy's words: one line naming it, this row's text never read
-            first, where = chat_chain.format_address(earlier[0]), earlier[1] or item["room_id"]
-            same = "the same words as" if earlier[1] is None else f"the same row as in room {where}:"
-            word.update(again=first, again_room=where, line=f"{word['head']} delivered again: {same} {first}; "
-                        f"memory_read(room_id='{where}', rows=true, from='{first}', to='{first}')")
-        built = {**word, "id": f"{item['room_id']}:{word['address']}", "rank": author["rank"],
-                 "counted": author.get("counted", False)}
-        by_room.setdefault(id(item), (item, []))[1].append((entry[0]["row_sha256"], built))
-    from ouroboros.unanswered_owner_mail import annotate_unanswered_words
-
+    for n, (item, entry, _author, _earlier) in enumerate(shown):
+        word = words[n] if words[n] is not None else _word(mv, shown[n], {}, root)  # no row answered its address
+        by_room.setdefault(id(item), (item, []))[1].append((entry[0]["row_sha256"], word))
     # One batch over every room's whole owner rows (a copy naming another room's row carries no second fact).
     annotate_unanswered_words(root, [word for _item, pairs in by_room.values() for _sha, word in pairs])
     for item, pairs in by_room.values():
         item["words"].extend(coalesce_room_host_items(pairs, texts))
+
+
+def _word(mv, place, texts, root) -> Dict[str, Any]:
+    """One shown row's words in its room, from its body in ``texts``."""
+    item, entry, author, earlier = place
+    # A wordless reaction leaves its target's words to its own reader (``dialogue_provenance.reaction_note``).
+    heading = {**author, "label": author["in_room"]} if "in_room" in author else None
+    word = mv._spoken(entry, author, texts, root, heading=heading, reaction_excerpt=False)
+    if earlier is not None:  # the earlier copy's words: one line naming it, this row's text never read
+        first, where = chat_chain.format_address(earlier[0]), earlier[1] or item["room_id"]
+        same = "the same words as" if earlier[1] is None else f"the same row as in room {where}:"
+        word.update(again=first, again_room=where, line=f"{word['head']} delivered again: {same} {first}; "
+                    f"memory_read(room_id='{where}', rows=true, from='{first}', to='{first}')")
+    return {**word, "id": f"{item['room_id']}:{word['address']}", "rank": author["rank"],
+            "counted": author.get("counted", False)}
 
 
 def _once(shown: List[Tuple[Dict[str, Any], Entry, Dict[str, Any], Any]],
