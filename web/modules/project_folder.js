@@ -200,7 +200,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, grant }) {
         } catch (e) {
             if (disposed || mine !== request) return;
             if (!loaded) listEl.textContent = '';
-            setResult(browseError, errorWords(e, { authored: true }));
+            setResult(browseError, errorWords(e, { authored: 'server' }));
         } finally {
             if (!disposed && mine === request) {
                 loading = false;
@@ -401,7 +401,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             } catch (e) {
                 if (settled) return;
                 setInlineStatus(q('[data-pf-state]'), '', 'muted');
-                setError(errorWords(e, { authored: true }));
+                setError(errorWords(e, { authored: 'server' }));
             }
         }
 
@@ -452,7 +452,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
                         : 'Save was not confirmed and the folder could not be read. Close and reopen to check it.',
                     tone: 'warn', details: errorWords(e).details });
                 } else {
-                    setError(errorWords(e, { authored: true }));
+                    setError(errorWords(e, { authored: 'server' }));
                     if (unsettled) revealPastFade(q('.ui-modal-body'), resultNode);
                 }
             } finally {

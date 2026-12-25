@@ -2551,7 +2551,7 @@ test('an unsupported subscription Main is named by its record, never by its raw 
     }, { fetch });
 });
 
-test('the server\'s sentence about a failed preview is marked as written in the error line; the page\'s own is not', async () => {
+test('the server\'s sentence about a failed preview is marked as its own in the error line; the page\'s is not', async () => {
     const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
     const setup = keptSetup((draft) => offeredFor(draft, TEST_MODEL));
     const refused = { ok: false, error: 'quill is not prepared', code: 'preview_failed', detail: 'quill is not prepared' };
@@ -2563,10 +2563,10 @@ test('the server\'s sentence about a failed preview is marked as written in the 
         await settle();
         doc.getElementById('quick-start-btn').fire('click');
         await settle();
-        assert.deepEqual([line.textContent, marks.at(-1)], ['quill is not prepared', ['data-i18n-authored', true]]);
+        assert.deepEqual([line.textContent, marks.at(-1)], ['quill is not prepared', ['data-i18n-server', true]]);
         doc.getElementById('next-btn').fire('click');
         await settle();
-        assert.deepEqual(marks.at(-1), ['data-i18n-authored', false]);
+        assert.deepEqual(marks.at(-1), ['data-i18n-server', false]);
     }, { fetch, location: setup.location });
 });
 

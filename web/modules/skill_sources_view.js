@@ -293,7 +293,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
             else if (action === 'skill_sources') host.openSettings('skill-sources', { opener: target });
             else if (source) await run(action, source);
         } catch (err) {
-            host.toast(err?.message || String(err), 'danger', { translate: false });  // the host's own words
+            host.toast(err?.message || String(err), 'danger', { translate: 'server' });
         }
     };
     pane.addEventListener('click', onClick);

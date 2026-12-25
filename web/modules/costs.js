@@ -774,7 +774,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             if (Array.isArray(body?.route_preferences)) renderRoutePreferences(body.route_preferences, body.route_preferences_error);
             else loadCosts();
         } catch (error) {
-            errEl?.toggleAttribute('data-i18n-authored', Boolean(error?.authored));  // the server's own words
+            errEl?.toggleAttribute('data-i18n-server', Boolean(error?.authored));
             if (errEl) { errEl.textContent = String(error?.message || error || 'Could not clear preference.'); errEl.hidden = false; }
         } finally { clearBtn.disabled = false; }
     });

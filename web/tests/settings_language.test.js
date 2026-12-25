@@ -287,7 +287,7 @@ test('import reads the chosen file into the import endpoint and reloads; export 
     await settle();
     assert.equal(toasts.at(-1)[1], 'error');
     assert.match(toasts.at(-1)[0], /not json/);
-    assert.deepEqual(toasts.at(-1)[2], { translate: false }, 'a refusal may quote the file: it is never asked for');
+    assert.deepEqual(toasts.at(-1)[2], { translate: 'server' }, 'a refusal may quote the file: only a sentence the program spells is bought');
 
     p.exportButton.fire('click');
     assert.deepEqual(opened, ['/api/ui/i18n/export?language=ru']);
