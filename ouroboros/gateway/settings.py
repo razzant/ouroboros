@@ -1161,8 +1161,8 @@ def _network_settings_error(request: Request, current: dict, old_settings: dict,
                 return unsaved_error(
                     "Server Bind Host in Settings supports localhost or wildcard "
                     "binds only (127.0.0.1 or 0.0.0.0). Specific LAN IP binds "
-                    "are manual/env-only so the desktop launcher can keep using "
-                    "a reliable loopback health check.",
+                    "are manual/env-only: the desktop window opens Ouroboros at "
+                    "127.0.0.1, so it can only show such an address to copy.",
                     400,
                 )
             if (not trust_unauth and host and not is_loopback_host(host) and not has_password(after)
