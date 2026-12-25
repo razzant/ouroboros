@@ -94,15 +94,17 @@ def check_arguments(words: Any, *, search: str = "", room_id: Any = "", voice: s
     if words is None or words == []:
         if words == []:
             parse(words)  # the empty query's own message
-        given = [name for name, value in (("room_id", room_id), ("voice", voice), ("order", order))
+        given = [f"{name}={value!r}" for name, value in (("room_id", room_id), ("voice", voice), ("order", order))
                  if str(value if value is not None else "").strip()]
         if given:
-            raise ValueError(f"{', '.join(given)} {'go' if len(given) > 1 else 'goes'} with words=[…]; "
-                             "the substring search takes none of them")
+            raise ValueError(f"{', '.join(given)} {'apply' if len(given) > 1 else 'applies'} only with words=[…] "
+                             "(beginnings of words, given in place of search); without words the latest rows of every "
+                             "room and speaker are read (offset goes further back), narrowed by search, dates, transport "
+                             "and actor")
         return None, None
     if str(search or ""):
         raise ValueError("words and search exclude each other: words=[…] matches word prefixes within one field, "
-                         "search=\"…\" keeps the old substring filter; give one")
+                         "search=\"…\" keeps the old substring filter; one call takes one of them")
     if str(voice or "") not in ("", *VOICES):
         raise ValueError(f"voice is {' or '.join(VOICES)} (omit it for every speaker); got {voice!r}")
     if str(order or "") not in ("", *ORDERS):
@@ -112,6 +114,22 @@ def check_arguments(words: Any, *, search: str = "", room_id: Any = "", voice: s
 
     chat_history_filter(filters or {}, "")
     return query, room
+
+
+def refusal_problems(ctx: Any, refused: ValueError, words: Any, room_id: Any) -> List[str]:
+    """``check_arguments``'s refusal for this caller, with the call that reads one room's rows without ``words``."""
+    from ouroboros.tools.arg_feedback import repair_call_available
+
+    problems = [str(refused)]
+    if not words and repair_call_available(ctx, "memory_read"):
+        try:
+            room = _room(room_id)
+        except ValueError as address:
+            return [*problems, str(address)]
+        if room is not None:
+            problems.append(f"one room's rows without words: memory_read(room_id='{room}', rows=true), from the first "
+                            "stored row on, with period={'from': …, 'to': …} for the dates")
+    return problems
 
 
 def capture_coverage(memory: Any, *, upper: int, imported: Mapping[str, Any], matched: int,

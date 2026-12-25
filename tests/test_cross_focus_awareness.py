@@ -50,6 +50,9 @@ def test_root_focus_persists_and_terminal_race_refuses(tmp_path, monkeypatch):
     stored = read_result(tmp_path, "root")["focus"]
     assert stored == {"text": "Investigating the migration seam", "author_task_id": "root", "authored_at": stored["authored_at"]}
     assert compact_focus(stored) == stored and events == [{"type": "task_focus_updated", "task_id": "root", "focus": stored}]
+    refused = _update_focus(ctx, "x" * 300)
+    assert "text has 300 characters, 20 more than the 280 of a focus. Nothing was published" in refused, refused
+    assert read_result(tmp_path, "root")["focus"] == stored and len(events) == 1
     _queue_snapshot(tmp_path, [{"id": "root", "task": {"id": "root", "focus": stored}}])
     [line] = [line for line in render_roster_note(independent_roots(tmp_path)).splitlines() if "model-authored focus" in line]
     assert line.endswith(f'"Investigating the migration seam" · authored_at={stored["authored_at"]}')
