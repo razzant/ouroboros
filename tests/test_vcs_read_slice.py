@@ -253,8 +253,8 @@ def test_status_keeps_both_columns_of_its_first_row(world, change, row):
 
 
 def test_a_name_is_read_as_it_is_written(world):
-    """Git gave each letter beyond ASCII as three digits, "\\320\\276\\321\\202" for a Russian name, and a summary cut
-    such a name in the middle of them: whoever read it could not open the file."""
+    """Git gave a Russian name as digits, "\\320\\276\\321\\202", and a summary cut it in the middle of them: whoever read
+    it could not open the file."""
     registry, _ctx, _system, project = world
     git(project, "config", "core.quotePath", "true")  # as Git does unasked
     (project / "папка").mkdir()

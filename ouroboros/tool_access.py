@@ -65,7 +65,7 @@ from ouroboros.tool_access_user_files import (  # noqa: F401 — re-exported mov
     UserFilesPathBlockedError,
     _delegated_capture_read_hint,
     _subagent_projects_read_hint, expand_user_home, foreign_path_reason,
-    opened_files_dir, resolve_user_file_path,
+    opened_files_dir, opened_from_chat, resolve_user_file_path,
     user_files_path_block_reason,
 )
 
@@ -446,7 +446,8 @@ def profile_readable_root_paths(ctx: Any, *, operation: Operation = "read") -> l
             continue
         try:
             out.append((root, pathlib.Path(resource_root_path(ctx, root)).resolve(strict=False)))
-            if root == "user_files" and (opened := opened_files_dir(ctx)) and path_is_relative_to(opened, out[-1][1]):
+            opened = opened_files_dir(ctx) if root == "user_files" else None
+            if opened and path_is_relative_to(opened, out[-1][1]) and opened_from_chat(ctx, opened):
                 out.append((root, opened))
         except Exception:
             continue

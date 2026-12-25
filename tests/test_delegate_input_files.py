@@ -1823,9 +1823,9 @@ def _range_fixture(repo, *, large=False, unchanged=(), padded=False):
 def _expected_range(repo, commits, path=""):
     import subprocess
 
-    return subprocess.check_output([
-        "git", "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-        "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "--submodule=short",
+    return subprocess.check_output([  # a name as it is written, for the helper who reads the patch
+        "git", "-c", "core.quotePath=false", "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "--submodule=short",
         commits["base"], commits["head"], "--", *([f":(literal){path}"] if path else [])], cwd=repo)
 
 

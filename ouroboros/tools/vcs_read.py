@@ -38,8 +38,8 @@ _CAPTURE_BYTES = 1024 * 1024
 _CAPTURE_STDERR_BYTES = 64 * 1024
 _CONFIG_LOCATIONS = frozenset({"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"})
 # Every read of a repository starts so: no monitor, pager or hook that its settings name, and a name as it is written,
-# not each letter beyond ASCII as three digits. A diff adds --no-ext-diff and --no-textconv; the clean filters of a
-# worktree read stay, because they decide what counts as changed.
+# not as digits where it leaves ASCII. A diff adds --no-ext-diff and --no-textconv; the clean filters of a worktree read
+# stay, because they decide what counts as changed.
 READ_GIT = (
     "git", "--no-pager", "--no-optional-locks",
     "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-c", "color.ui=false",

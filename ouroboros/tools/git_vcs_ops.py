@@ -50,36 +50,35 @@ _NOT_UTF8_NOTE = (
 )
 
 
-def _git_display_text(cmd: List[str], repo_dir: pathlib.Path) -> tuple[str, str]:
-    """Run ``cmd`` as ``run_cmd`` does, but decode its bytes here; return (text, note).
+def _shown(raw: bytes) -> tuple[str, str]:
+    """Git's bytes as ``(text, note)``. They are not one file's text: the combined diff of an unmerged path cuts its
+    hunk-header context at a byte count, even through a character of a valid UTF-8 file. Strict UTF-8 comes first, with
+    text-mode newlines. Otherwise the bytes that are not UTF-8 become backslash escapes and the note discloses them, the
+    policy of ``capture_staged_diff``; the caller appends the note after any ``max_chars`` cut."""
+    try:
+        text, note = raw.decode("utf-8"), ""
+    except UnicodeDecodeError:
+        text, note = raw.decode("utf-8", "backslashreplace"), _NOT_UTF8_NOTE
+    return text.replace("\r\n", "\n").replace("\r", "\n"), note
 
-    Git writes bytes, not one file's text: the combined diff of an unmerged path
-    cuts its hunk-header context at a byte count, even through a character of a
-    valid UTF-8 file. Strict UTF-8 comes first, with text-mode newlines.
-    Otherwise the bytes that are not UTF-8 become backslash escapes and the note
-    discloses them, the policy of ``capture_staged_diff``; the caller appends the
-    note after any ``max_chars`` cut. Only the final newlines go: a porcelain row's
-    first column can be a space, which says the change is not staged. Like
-    ``run_cmd``, it uses the shared Git environment and failure text, with no
-    timeout; filters run in the work's own domain.
-    """
 
-    def decode(raw: bytes) -> tuple[str, bool]:
-        try:
-            text, escaped = raw.decode("utf-8"), False
-        except UnicodeDecodeError:
-            text, escaped = raw.decode("utf-8", "backslashreplace"), True
-        return text.replace("\r\n", "\n").replace("\r", "\n"), escaped
-
+def _git_bytes(cmd: List[str], repo_dir: pathlib.Path) -> bytes:
+    """Run ``cmd`` as ``run_cmd`` does, with the shared Git environment and failure text and no timeout, but return
+    its bytes: Python's own decoding follows the computer's encoding. Filters run in the work's own domain."""
     res = work_domain.run([*READ_GIT, *cmd[1:]], cwd=str(repo_dir), capture_output=True, env=host_git_env())
-    stdout, escaped = decode(res.stdout)
     if res.returncode != 0:
-        stderr, stderr_escaped = decode(res.stderr)
-        note = _NOT_UTF8_NOTE if escaped or stderr_escaped else ""
+        (stdout, note), (stderr, stderr_note) = _shown(res.stdout), _shown(res.stderr)
         raise RuntimeError(
-            f"Command failed: {' '.join(cmd)}\n\nSTDOUT:\n{stdout}\n\nSTDERR:\n{stderr}{note}"
+            f"Command failed: {' '.join(cmd)}\n\nSTDOUT:\n{stdout}\n\nSTDERR:\n{stderr}{note or stderr_note}"
         )
-    return stdout.rstrip("\n"), _NOT_UTF8_NOTE if escaped else ""
+    return res.stdout
+
+
+def _git_display_text(cmd: List[str], repo_dir: pathlib.Path) -> tuple[str, str]:
+    """``cmd``'s answer as ``(text, note)``. Only the final newlines go: a porcelain row's first column can be a space,
+    which says the change is not staged."""
+    text, note = _shown(_git_bytes(cmd, repo_dir))
+    return text.rstrip("\n"), note
 
 
 def _vcs_binding(
@@ -199,13 +198,13 @@ def _git_diff(
         )
         if protected_block:
             return _vcs_result(protected_block, binding)
-        # name_only paths are parsed, not displayed: only displayed output takes escapes.
-        read = lambda args: _git().run_cmd([*READ_GIT, *args[1:]], cwd=repo_dir)  # noqa: E731
-        output, note = (read(cmd), "") if name_only else _git_display_text(cmd, repo_dir)
-        if name_only:
-            paths = numstat_paths(output, cmd, read)
-            output = "\n".join(json.dumps(path, ensure_ascii=False)
-                               if any(ord(c) < 32 or c in '\\"' for c in path) else path for path in paths)
+        if name_only:  # parsed as exact names, then displayed
+            paths = numstat_paths(_git_bytes(cmd, repo_dir), cmd, lambda args: _git_bytes(args, repo_dir))
+            names = (json.dumps(path, ensure_ascii=False) if any(ord(c) < 32 or c in '\\"' for c in path) else path
+                     for path in paths)
+            output, note = _shown("\n".join(names).encode("utf-8", "surrogateescape"))
+        else:
+            output, note = _git_display_text(cmd, repo_dir)
         text = _vcs_result(_limit_git_output(output, max_chars) + note, binding)
         if comparison:
             comparison["kind"] = "tree_to_tree" if head else "tree_to_index" if staged else "tree_to_worktree"
@@ -959,7 +958,7 @@ def _revert_commit(
         commit_msg = "(unknown)"
     if not confirm:
         try:
-            diff_stat, _note = _git_display_text(["git", "diff", f"{full_sha}^..{full_sha}", "--stat"], repo_dir)
+            diff_stat = "".join(_git_display_text(["git", "diff", f"{full_sha}^..{full_sha}", "--stat"], repo_dir))
         except Exception:
             diff_stat = "(could not generate diff)"
         return _vcs_result(
