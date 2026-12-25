@@ -452,10 +452,10 @@ def live_park(root: Any, task_id: str, attempt: Optional[int] = None, *, verify_
     return kind
 
 
-def registered_answer(root: Any, task_id: str, *, attempt: int | None = None) -> dict:
+def registered_answer(root: Any, task_id: str, *, attempt: int | None = None, registry: Any = None) -> dict:
     from ouroboros.terminal_outbox import registered_answer as read_registered_answer
 
-    return read_registered_answer(root, task_id, attempt=attempt)
+    return read_registered_answer(root, task_id, attempt=attempt, registry=registry)
 
 
 def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) -> bool:
@@ -473,21 +473,6 @@ def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) ->
             or bool(receipts.get("unverified_delivery_ids")) or receipts.get("registry") == "unreadable")
 
 
-def outbox_not_read(root: Any) -> Optional[OSError]:
-    """The failure where the delivery registry could not be read just now, None where it answered. A damaged one
-    answers too: waiting mends nothing there, and ``adopt_registered_answer`` ends the work once and says so."""
-    from ouroboros.terminal_outbox import _read_registry
-    from ouroboros.utils import JsonDamaged
-
-    try:
-        _read_registry(root)
-    except JsonDamaged:
-        return None
-    except OSError as exc:
-        return exc
-    return None
-
-
 REASON_FINALIZATION_INCOMPLETE = "finalization_incomplete"
 
 
@@ -501,7 +486,7 @@ def delivered_answer_cause(record: Dict[str, Any], reason: str = REASON_FINALIZA
 
 
 def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, attempt: int, cause: str,
-                            registry_root: Any = None) -> Optional[Dict[str, Any]]:
+                            registry_root: Any = None, registry: Any = None) -> Optional[Dict[str, Any]]:
     """Finalize a dead attempt whose answer the host already holds, instead of running its prompt again.
 
     Reap and dead-worker recovery check this before retry, cancellation custody before a direct boot fence.
@@ -511,8 +496,10 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
     Returns the stored ending (possibly already settled by the monotonic writer), or None only for no registered
     answer. A failed store write propagates; once stored, binding its delivery is settlement's to retry, never a
     reason for a caller to write another ending. A registered answer cannot authorize a new model run.
+    ``registry``: the caller's own read of the outbox, which then is the only one the ending rests on.
     """
-    answer = registered_answer(registry_root if registry_root is not None else root, task_id, attempt=attempt)
+    answer = registered_answer(registry_root if registry_root is not None else root, task_id, attempt=attempt,
+                               registry=registry)
     if not answer:
         return None
     from ouroboros.outcomes import EXECUTION_INFRA_FAILED, terminal_outcome_axes

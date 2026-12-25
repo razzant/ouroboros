@@ -144,9 +144,9 @@ def start_settings(reader) -> tuple[dict, str]:
     elif not str(getattr(cause, "doc", "?")).strip("\0 \r\n\t"):  # what a power loss leaves
         why, help_with = "it is empty", "Restore a copy of it in the data folder"
         # the only way on for whoever has none; what goes with the file is said where they decide
-        without_a_copy = (" Without a copy, delete the file and restart: your chats stay, the limits return to their "
-                          "defaults, and if this server is open to the network, anybody can enter until you save a "
-                          "password again.")
+        without_a_copy = (" Without a copy, delete the file and restart: your chats stay, your keys, limits and model are "
+                          "to be set again, and if this server is open to the network, anybody can enter until a "
+                          "password is set.")
     else:
         why, help_with = str(cause), "Repair it or restore a copy of it in the data folder"
     said = (f"Ouroboros could not read settings.json ({why}), so it did not start to work: your limits, model and rules belong "

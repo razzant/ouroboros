@@ -183,10 +183,11 @@ def test_dead_worker_recovery_keeps_a_first_direct_launchs_answer_on_its_own_att
     assert current_answer_delivery(qenv.drive, {**stored, "task_id": tid}) == {"state": state}
 
 
-@pytest.mark.parametrize("refused", ["write", "read"])
+@pytest.mark.parametrize("refused", ["write", "read", "every read"])
 def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qenv, monkeypatch, refused):
     """A registered answer with a store that refuses the write, or a registry that does not open just then: no retry, no
-    silent drop, and no ending written for a work whose answer nobody could look up. The next look decides."""
+    silent drop, and no ending for a work whose answer nobody could look up. The next look decides, by one read of the
+    registry. One that stays shut past the wait ends the work as an unreadable one: its slot and its person are free."""
     from pathlib import Path
 
     from supervisor import task_reaper, worker_health as health, workers
@@ -211,16 +212,32 @@ def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qen
     worker = SimpleNamespace(proc=SimpleNamespace(pid=4321, is_alive=lambda: False), active_capacity=True)
     job = {"worker": worker, "task_id": tid, "task": task, "meta": {"task": task, "attempt": 1},
            "worker_id": 0, "exitcode": 1, "drive_root": str(qenv.drive)}
+    opens = []  # how many more reads of the registry the system allows
+
+    def read_text(self, *args, **kwargs):
+        if self == registry:
+            opens.pop() if opens else refuse()
+        return real(self, *args, **kwargs)
+
     with monkeypatch.context() as patch:
         if refused == "write":
             patch.setattr("ouroboros.task_results.write_task_result", refuse)
         else:
-            patch.setattr(Path, "read_text", lambda self, *a, **k: refuse() if self == registry else real(self, *a, **k))
+            patch.setattr(Path, "read_text", read_text)
         with pytest.raises(task_reaper.TerminalFileRecoveryPending):
             health._recover_crashed_task_without_terminal(job, qenv.q)
-    assert load_task_result(qenv.drive, tid)["status"] == "running"
-    health._recover_crashed_task_without_terminal(job, qenv.q)
-    assert load_task_result(qenv.drive, tid)["finalization_recovery"]["answer"] == "owed"
+        assert load_task_result(qenv.drive, tid)["status"] == "running"
+        if refused == "read":
+            opens.append("once")
+            health._recover_crashed_task_without_terminal(job, qenv.q)
+        elif refused == "every read":
+            job["_outbox_retry_until"] = 0.0  # the wait has passed
+            health._recover_crashed_task_without_terminal(job, qenv.q)
+    if refused == "write":
+        health._recover_crashed_task_without_terminal(job, qenv.q)
+    stored = load_task_result(qenv.drive, tid)
+    assert (stored["status"], stored["finalization_recovery"]["answer"]) == (
+        "failed", "unreadable" if refused == "every read" else "owed")
 
 
 def test_a_crashed_works_saved_rounds_wait_for_an_outbox_that_was_not_read(tmp_path, monkeypatch):

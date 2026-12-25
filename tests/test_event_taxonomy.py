@@ -254,3 +254,12 @@ def test_a_crashing_handler_row_names_the_event_it_failed_on_without_its_content
     assert (row["type"], row["event_type"], row["task_id"], row["root_task_id"]) == ("worker_event_handler_error", "probe_crash", "t1", "r1")
     assert "handler exploded" in row["error"] and "the owner's words" not in json.dumps(row) and key not in json.dumps(row)
     assert set(row["event_keys"]) == {"type", "task_id", "root_task_id", "text"}
+
+
+def test_a_failed_delivery_row_masks_what_the_transport_answered(tmp_path):
+    from supervisor import events_chat_delivery
+
+    written, key = [], "sk-or-v1-" + "a" * 64
+    ctx = types.SimpleNamespace(DRIVE_ROOT=tmp_path, append_jsonl=lambda _path, row: written.append(row))
+    events_chat_delivery._log_error(ctx, "send_card_error", chat_id=1, error=f"401 with {key}")
+    assert written[0]["error"].startswith("401 with ") and key not in written[0]["error"]
