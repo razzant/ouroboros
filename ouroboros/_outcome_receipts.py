@@ -1,7 +1,8 @@
 """Private receipt parsing and reconciliation helpers for typed outcomes.
 
 Verification receipts are written only by ``tools/verify.py``; shell/process tools write
-none. Receipts reconcile by one typed identity key (kind + value), never across kinds.
+none. Receipts reconcile by one typed identity key (kind + value), never across kinds; only a
+red that names nothing at all is cleared by any later pass (``_reconciles``).
 """
 
 from __future__ import annotations
@@ -289,6 +290,7 @@ class ReceiptIdentity:
     check: str
     paths: tuple[str, ...]
     check_rendering: str = CHECK_RENDERING_UNVERSIONED
+    check_scope: tuple[str, ...] = ()
 
     @property
     def key(self) -> tuple[str, str]:
@@ -343,9 +345,12 @@ class ReceiptIdentity:
         check. Same shape and same reason as ``paths_identity_source``: the thing being
         identified is not the text alone. Two receipts written by different renderers can
         spell the same text while having run different argvs, so the pair is the identity
-        and the text by itself is not (round 8)."""
+        and the text by itself is not (round 8). Nor is the command alone the verification: the same command in
+        another folder or over another pair of files checks something else, so what the receipt states of those
+        (``receipt_check_scope``) is part of the one key. The expected text is not: a corrected expectation is the
+        same check, and both rows show theirs."""
         return (
-            json.dumps([self.check_rendering, self.check], ensure_ascii=False)
+            json.dumps([self.check_rendering, self.check, *self.check_scope], ensure_ascii=False)
             if self.check else ""
         )
 
@@ -406,7 +411,23 @@ def receipt_canonical_identity(receipt: Dict[str, Any]) -> ReceiptIdentity:
         check=canonical_command_text(receipt.get("check")),
         paths=canonical_path_set(receipt.get("paths")),
         check_rendering=receipt_check_rendering(receipt),
+        check_scope=receipt_check_scope(receipt),
     )
+
+
+def receipt_check_scope(receipt: Dict[str, Any]) -> tuple[str, ...]:
+    """What one run of a command verified beside its text, as its receipt states it: the folder it ran in (root, skill
+    and the path under the root) and the two files a byte comparison read. Two receipts written before the pair was
+    recorded agree as they did, and neither agrees with a receipt that names its pair."""
+    binding = receipt.get("resource_binding") if isinstance(receipt.get("resource_binding"), dict) else {}
+    root = str(binding.get("root") or "")
+    base, folder = (str(binding.get(key) or "").replace("\\", "/") for key in ("base_path", "target_path"))
+    # A copy of the work moved elsewhere keeps its checks. A folder outside the home is its own base: it keeps its path.
+    if base and (folder.startswith(f"{base}/") or folder == base and root != "user_files"):
+        folder = folder[len(base):].strip("/")
+    pair = receipt.get("compared_paths") if isinstance(receipt.get("compared_paths"), list) else []
+    scope = (root, str(binding.get("skill_name") or ""), folder, *(str(path) for path in pair))
+    return scope if any(scope) else ()
 
 
 def receipt_check_rendering(receipt: Dict[str, Any]) -> str:
@@ -686,6 +707,10 @@ def receipt_identity_projection(
         # renderings differ — without this the reviewer would see an unreconciled red beside
         # a byte-identical green and read the host as broken (round 8).
         "check_rendering": receipt_check_rendering(receipt),
+        # Where it ran and which two files it compared: everything the ``check`` key holds beside the command, so a
+        # green that did not clear a red shows why.
+        "check_folder": bound("/".join(part for part in identity.check_scope[:3] if part), path_cap),
+        "compared_paths": [bound(path, path_cap) for path in identity.check_scope[3:]],
         # WHICH identity clears this receipt (`criterion_id` | `check` |
         # `artifact_paths` | `none`), and whether it is canonical TEXT, not an id. Read
         # off the SHARED mode-aware key `_reconciles`/`_reconciles_masked` compare, so a
@@ -888,7 +913,8 @@ def unreconciled_failed(
     key differs — a different criterion, a different command, a different observed path
     set, or no key where the red had one — clears neither its own peers nor an unrelated
     red; two failures of the SAME key with no green between them are one red, not two.
-    Advisory only — never a gate."""
+    A red without any key is cleared by any later grounding (``_reconciles``). Advisory
+    only — never a gate."""
     statuses = frozenset(reconciling_statuses)
     return _outstanding(
         receipts,

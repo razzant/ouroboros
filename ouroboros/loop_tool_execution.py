@@ -406,10 +406,10 @@ def _typed_result_metadata(
     outcome classifier and the web client already read, so the
     cutover replaces the PRODUCER of the field, not its consumers.
 
-    Use producer facts for artifact registration, plan review, process results and
-    skill publication. Only legacy artifact producers need the full result body.
+    Artifact registration, plan review and process results are the producer's typed
+    facts: a tool whose text quotes their words has not done what they say. A skill
+    publication is read from the producer's own JSON.
     """
-    text = str(result or "")
     if isinstance(tool_result, ToolResult):
         status = TOOL_CODE_SPECS[tool_result.code].outcome_bucket
     else:
@@ -426,15 +426,6 @@ def _typed_result_metadata(
             meta["verification"] = dict(tool_result.meta["verification"])
         if isinstance(tool_result.meta.get("image_attachment"), dict):
             meta["image_attachment"] = dict(tool_result.meta["image_attachment"])
-    # Only fall back to legacy text where no producer effect facts apply.
-    facts = meta.get("tool_result_meta", {})
-    if (
-        fn_name not in _PROCESS_RESULT_TOOLS
-        and not {"artifact_registered", "target_files_changed"}.intersection(facts)
-        and not is_error
-        and "ARTIFACT_OUTPUTS" in text
-    ):
-        meta["artifact_registered"] = True
     if fn_name == "plan_task" and not is_error and isinstance(tool_result, ToolResult):
         # The planning organ's typed facts: which effect the call had and the record's
         # open objections / pending asks after it (never read from the text).

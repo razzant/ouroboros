@@ -38,10 +38,11 @@ class Transport:
         self.history = history or {1: []}
         self.details = dict(details or {})
         self.projects = list(projects)
-        # What the projection reads besides the census rows: queue facts, stored results and owner fences.
+        # What the projection reads besides the census rows: queue facts, results, owner fences and Resume attempts.
         self.raw: dict = {}
         self.results: dict = {}
         self.fences: dict = {}
+        self.attempts: dict = {}
         self.hold = set()
         self.held: list = []
         # Consciousness's next wake (an ISO instant); None projects one an hour ahead of each read. Its switch and an
@@ -93,7 +94,8 @@ class Transport:
                 "active_chat_activities_complete": self.complete, "projects": self.projects,
                 "current_questions_complete": self.questions_complete,
                 "project_chat_ids": [p["chat_id"] for p in self.projects],
-                **work_fields(rows, raw, results=self.results, fences=fences, complete=self.complete)}
+                **work_fields(rows, raw, results=self.results, fences=fences, attempts=self.attempts,
+                              complete=self.complete)}
 
     def _state(self, route):
         self.state_reads += 1

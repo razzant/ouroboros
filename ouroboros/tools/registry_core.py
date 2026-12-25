@@ -554,9 +554,9 @@ class ToolRegistry:
     def _schema_for_entry(self, entry: ToolEntry) -> Dict[str, Any]:
         schema = entry.schema
         if entry.name == "finish_task" and (self._is_local_readonly_subagent() or self._is_acting_subagent()):
-            schema = copy.deepcopy(schema)
-            for field in ("pending_review", "about_work"):
-                schema["parameters"]["properties"].pop(field, None)
+            from ouroboros.tools.control import helper_finish_schema
+
+            schema = helper_finish_schema(schema)
         if self._is_local_readonly_subagent():
             if entry.name == "verify_and_record" and self._readonly_tool_allowed(entry.name):
                 # The read-only actor is allowed to mint exactly one kind of
