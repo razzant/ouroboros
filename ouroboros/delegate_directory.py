@@ -58,13 +58,19 @@ def is_in_place_run(record) -> bool:
     return isinstance(ref, dict) and ref.get("workspace_kind") == "git" and ref.get("strategy") == IN_PLACE
 
 
+def direct_writer_ended(entry) -> bool:
+    """Whether custody proves this direct writer's end: a terminal state the engine reported, from its sourced observation
+    or SETTLED, or CLOSED_ABSENT, the owning store's proven absence (settled, never in the ledger). A SETTLED row that
+    names no terminal state proves nothing."""
+    reported = entry.terminal_state in custody.TERMINAL_STATES and (entry.settled or entry.terminal_source)
+    return bool(reported or entry.settled and not entry.ledger_recorded)
+
+
 def live_direct_writers(root, task_id, target) -> list:
     """Why TASK_ID may still be writing TARGET, read once from current custody: each of its own runs that writes a
     folder directly (an ``in_place`` Git writer or a ``direct`` folder run) at TARGET or at no recorded target and
-    whose end custody does not prove, and each such start still pending. Only ``settled`` (SETTLED, written after the
-    engine reported a terminal state, or CLOSED_ABSENT, the owning store's proven absence) or a sourced observation of
-    a terminal state proves it. An unreadable read is itself the answer; a run an earlier kill left unreconciled
-    counts only while custody still shows it so."""
+    whose end is not proven (``direct_writer_ended``), and each such start still pending. An unreadable read is itself
+    the answer; a run an earlier kill left unreconciled counts only while custody still shows it so."""
     from ouroboros.delegate_custody_current import task_snapshot
     from ouroboros.workspace_copies import same_directory
 
@@ -78,8 +84,7 @@ def live_direct_writers(root, task_id, target) -> list:
     except Exception as exc:  # a store that cannot answer leaves every such writer unknown
         return [f"its delegated custody is unreadable ({type(exc).__name__})"]
     return [*(f"run {rid}" for rid, entry in snapshot["runs"].items()
-              if writes_target(entry, entry.target_root or entry.execution_root)
-              and not (entry.settled or entry.terminal_source and entry.terminal_state in custody.TERMINAL_STATES)),
+              if writes_target(entry, entry.target_root or entry.execution_root) and not direct_writer_ended(entry)),
             *(f"start {request.get('invocation_id') or 'unknown'}" for request in snapshot["pending"]
               if writes_target(request, request.get("target_root") or request.get("execution_root")))]
 

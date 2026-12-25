@@ -173,8 +173,9 @@ SOURCED = {"observation_seq": 1, "source_ref": {"sha256": "a" * 64}}
     ((custody.TERMINAL_OBSERVED, {"observation_seq": 1, "source_ref": {}, "state": "cancelled"}), True),  # unsourced
     ((custody.TERMINAL_OBSERVED, {**SOURCED, "state": "cancelled"}), False),
     ((custody.SETTLED, {"state": "succeeded"}), False),  # written only after the engine reported a terminal state
+    ((custody.SETTLED, {}), True),  # it names no terminal state
     ((custody.CLOSED_ABSENT, {"reason": "absent from its owning store"}), False),
-], ids=["started", "unknown_state", "unsourced", "terminal", "settled", "closed_absent"])
+], ids=["started", "unknown_state", "unsourced", "terminal", "settled", "settled_without_state", "closed_absent"])
 def test_a_direct_writer_stays_live_until_custody_proves_its_end(tmp_path, ending, live):
     """The real custody rows a cancelled child's shared folder waits on: an unproven end keeps the writer live, a proven
     absence ends it. A pending start, a copy run and a writer of another folder or task answer as such."""

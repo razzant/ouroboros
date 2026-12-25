@@ -1543,6 +1543,40 @@ def test_ordinary_decision_then_late_capture_is_undecided_for_continue(case, mon
     assert marks(case[2], "parent")["patch_verdicts"][-1]["child_result_sha256"] == consumed
 
 
+@pytest.mark.parametrize("helper_ended_first", [False, True])
+def test_a_run_its_engine_proves_absent_does_not_hold_the_helper_capture(case, helper_ended_first):
+    """The engine's own store does not know the run, so no terminal observation of it will ever come: its proven absence
+    is its end, as ``live_direct_writers`` reads it. A later look at the closed run makes no second capture."""
+    from ouroboros import delegate_custody as custody, headless
+    from ouroboros.delegate_directory import live_direct_writers
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.tools.delegate_integration import capture_terminal_patch_for_drive
+
+    folder, task = admit(case, "native", "parent")
+    data = case[2]
+    write_task_result(data, "native", "running", **{k: v for k, v in task.items() if k != "id"})
+    assert custody.record_started(data, custody.RunCustody(
+        run_id="gone", task_id="native", route_id="fake", invocation_id="gone-start", execution_root=str(folder),
+        target_root=str(folder), resource_ref={"workspace_kind": "git", "strategy": "in_place"}))
+    (folder / "run.txt").write_text("the run's edit\n")
+    write_task_result(data, "native", "completed")
+    if helper_ended_first:
+        headless.finalize_task_artifacts(data, task)
+        assert load_task_result(data, "native")["native_capture_pending"] and live_direct_writers(data, "native", folder)
+    assert custody.emit(data, custody.CLOSED_ABSENT, {"run_id": "gone", "task_id": "native", "reason": "absent"})
+    assert live_direct_writers(data, "native", folder) == []
+    if helper_ended_first:
+        assert "refreshed" in capture_terminal_patch_for_drive(data, custody.replay(data)["gone"])["native_capture"]
+    else:
+        headless.finalize_task_artifacts(data, task)
+    row = load_task_result(data, "native")
+    assert row["artifact_status"] == "ready_with_changes" and not row["native_capture_pending"], row
+    capture_terminal_patch_for_drive(data, custody.replay(data)["gone"])
+    assert load_task_result(data, "native")["artifacts"] == row["artifacts"]
+    assert "✅ Integrated" in _integrate_subagent_patch(parent_context(case), task_id="native")
+    assert (case[1] / "run.txt").is_file()
+
+
 @pytest.mark.parametrize("writer", ["live", "unknown", "other_invocation"])
 def test_covered_in_place_writer_does_not_hide_new_or_unknown_work(case, writer):
     import json
