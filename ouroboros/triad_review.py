@@ -282,6 +282,13 @@ def two_part_payload(payload: Any) -> Optional[Dict[str, Any]]:
 _FENCE_LINE_END = re.compile(r"\r\n|\r|\n")
 
 
+def _unique_object(pairs: list) -> dict:
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return value
+
+
 def _whole_json(raw_text: str, *, parse_float: Any = None) -> Any:
     """The response as ONE JSON value — bare, or inside one code fence that opens
     on the first line and closes on the last; prose around the value is a
@@ -293,15 +300,9 @@ def _whole_json(raw_text: str, *, parse_float: Any = None) -> Any:
     content too. A key said twice in one object makes no value: the decoder would keep the last and silently
     replace a finding or a whole block. ``parse_float`` is ``json.loads``'s own (a reader that must write the value
     back exactly may refuse a number; its ValueError makes no JSON value)."""
-    def unique_object(pairs: list) -> dict:
-        value = dict(pairs)
-        if len(value) != len(pairs):
-            raise ValueError("duplicate JSON key")
-        return value
-
     text = str(raw_text or "").strip()
     try:
-        return json.loads(text, object_pairs_hook=unique_object, parse_float=parse_float)
+        return json.loads(text, object_pairs_hook=_unique_object, parse_float=parse_float)
     except (json.JSONDecodeError, ValueError, TypeError):
         pass
     lines = _FENCE_LINE_END.split(text)
@@ -311,7 +312,7 @@ def _whole_json(raw_text: str, *, parse_float: Any = None) -> Any:
     if tag and not tag.isalnum():
         return None
     try:
-        return json.loads(text[len(lines[0]):len(text) - len(lines[-1])].strip(), object_pairs_hook=unique_object,
+        return json.loads(text[len(lines[0]):len(text) - len(lines[-1])].strip(), object_pairs_hook=_unique_object,
                           parse_float=parse_float)
     except (json.JSONDecodeError, ValueError, TypeError):
         return None
@@ -403,6 +404,39 @@ def _list_answer(part: str, entries: Sequence[Any], *, model_label: str, slot_id
             "items": rows, **({"findings_incomplete": True, "error": lost, "discarded": [*unweighed, *unread]} if lost else {})}
 
 
+_ROW_OPENING = re.compile(r'\{\s*"')
+_ROW_DECODER = json.JSONDecoder(object_pairs_hook=_unique_object, strict=False)
+
+
+def _rows_that_read(text: str) -> List[Dict[str, Any]]:
+    """The contract's rows that read, each alone, in an answer that does not: words stand around its list, one row
+    broke it (a bare quote in a reason) or it was cut short."""
+    rows, read_to = [], 0
+    for opening in _ROW_OPENING.finditer(text):
+        if opening.start() < read_to:
+            continue  # inside a row already read; an object around rows is looked into
+        try:
+            value, end = _ROW_DECODER.raw_decode(text, opening.start())
+        except (ValueError, RecursionError):
+            continue
+        if "item" in value and "verdict" in value:
+            rows.append(value)
+            read_to = end
+    return rows
+
+
+def _answer_without_vote(text: str, parts: Sequence[str], **reading: Any) -> Dict[str, Dict[str, Any]]:
+    """What stays of an answer that is not, whole, the asked form. It is no vote, for or against: a quoted example or
+    a dropped draft reads like a finding. But a critical row that reads in it is no silence either: it is kept beside
+    the missing answer, and the panel forms no PASS over it (``review_ledger.reduce_verdict``) until its reviewers are
+    asked again or the author has decided."""
+    read = _list_answer(parts[0], _rows_that_read(text), **reading)
+    if read["verdict"] != "FAIL":
+        return {}
+    said = f"the answer is not the asked form alone; it states {read['critical']} critical finding" + "s" * (read["critical"] > 1)
+    return {parts[0]: {**_unanswered(parts[0], said), "discarded": read["findings"]}}
+
+
 def uncounted_row(part: str, answer: Dict[str, Any], row: Dict[str, Any]) -> str:
     """One row the gate could not count, as its author reads it: the gate writes this line into the record, and the
     history reader recognizes it there (``review_history.review_decision_aliases``)."""
@@ -410,6 +444,11 @@ def uncounted_row(part: str, answer: Dict[str, Any], row: Dict[str, Any]) -> str
     why = error if answer.get("status") == "responded" else f"{part} answer unanswered: {error}"
     return (f"not counted ({why}); the seat's {row.get('severity') or 'unweighted'} {row.get('verdict') or 'row'} "
             f"said: {row.get('reason', '')}")
+
+
+def uncounted_finding(part: str, answer: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
+    """The same row among a record's findings (``review_ledger.seat_findings``): advice that says it was not counted."""
+    return {**row, "severity": "advisory", "reason": uncounted_row(part, answer, row)}
 
 
 def _unanswered(part: str, error: str = "") -> Dict[str, Any]:
@@ -516,14 +555,13 @@ def parse_seat_answer(actor: Dict[str, Any], parts: Sequence[str], *, idx: int =
         else:
             answers = parse_two_part_answer(raw_text, parts, model_label=model_label, slot_id=slot_id)
         if answers is None:
-            record = _actor_record(actor, idx=idx, model_label=model_label, status="parse_failure", raw_text=raw_text)
-        else:
-            usable = [p for p in parts if answers[p]["status"] == "responded"]
-            items = [f for p in usable for f in answers[p].pop("items", answers[p]["findings"])]
-            record = _actor_record(actor, idx=idx, model_label=model_label,
-                                   status="responded" if usable else "parse_failure", raw_text=raw_text,
-                                   parsed_items=items)
-            record.answers = answers
+            answers = _answer_without_vote(raw_text, parts, model_label=model_label, slot_id=slot_id, severity_policy=severity_policy)
+        usable = [p for p in answers if answers[p]["status"] == "responded"]
+        items = [f for p in usable for f in answers[p].pop("items", answers[p]["findings"])]
+        record = _actor_record(actor, idx=idx, model_label=model_label,
+                               status="responded" if usable else "parse_failure", raw_text=raw_text,
+                               parsed_items=items)
+        record.answers = answers
 
     record.parts = parts
     if "coupling" in parts:

@@ -146,6 +146,20 @@ test('with a hovering pointer: opens after ~160 ms; closes ~300 ms after the mou
     assert.equal(m.control.isOpen(), false);
 });
 
+test('the list of what waits is open instead of a capsule: no hover opens one under it, a press on one closes it', async () => {
+    let open = true;
+    const waiting = { el: { contains: () => false }, peers: [], isOpen: () => open, snapClosed: () => { open = false; } };
+    const m = mountPair({ hover: true, waiting });
+    const opened = () => ['context', 'effort'].map((name) => m.controls[name].capsule.isOpen());
+    for (const fn of m.contextEl.listeners.get('pointerenter')) fn({ pointerType: 'mouse' });
+    await sleep(200);
+    assert.deepEqual(opened(), [false, false]);
+    m.press(m.contextHead);
+    assert.deepEqual([opened(), open], [[true, false], false]);
+    for (const peer of waiting.peers) peer.snapClosed();
+    assert.deepEqual(opened(), [false, false], 'its own press closes the capsule');
+});
+
 test('a drag that ends inside the hover zone does not close the strip after the grace', async () => {
     const m = mount({ hover: true });
     m.control.syncState({ effort_range: { min: 'low', recommended: 'medium', max: 'high' } });

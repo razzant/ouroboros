@@ -300,7 +300,7 @@ test('what GitHub or the browser said about a code copy stands as it came; the p
         form.querySelector('[name="target"]').value = 'personal';
         await form.fire('submit', { target: form, preventDefault() {}, submitter: form.querySelector('[value="connect"]') });
         await settle();
-        marked.push([result.textContent, result.children[0]?.dataset.i18nAuthored === '']);
+        marked.push([result.textContent, result.children[0]?.dataset.i18nServer === '']);
     }
     assert.deepEqual(marked, [['quill has no such repository', true], ['HTTP 502 from quill', true], ['GitHub did not confirm the destination.', false]]);
     page.unmount();
