@@ -1021,6 +1021,40 @@ def test_a_local_template_that_refused_the_tool_exchange_ends_the_turn_in_its_wo
     assert TOOL_EXCHANGE_WORDS.strip() not in other and "rejected as invalid for this route" in other
 
 
+def test_a_refused_tool_exchange_beside_a_skipped_spare_model_is_diagnosed_once():
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
+    from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS
+
+    def notice(code):
+        return _terminal_views({"execution_id": "exec", "llm_call_refs": [{**_FIELD, "provider_code": code}],
+                                FALLBACK_PRESEND_SIZE_KEY: {"skipped": [{"route": "fb/one", "words": "no key."}]}})[0]
+
+    refused = notice("tool_exchange_refused")
+    assert TOOL_EXCHANGE_WORDS.strip() in refused and refused.count("a rejected request") == 1
+    assert "A model request ended with a rejected request." in notice("unsupported_parameter")
+
+
+def test_an_unavailable_pool_keeps_what_was_tried_and_promises_no_cure():
+    refusal = {"reason": "unavailable", "reset_at": "2026-12-26T08:00:00Z",
+               "account_rotation": {"stop": "no_alternative"}, "fallbacks_tried": ["a/one", "b/two"]}
+    hint = loop_transport.provider_recovery_hint(
+        {"resource_refusal": refusal, "_last_llm_reset_at": "another attempt's"}, kind="subscription_window_exhausted")
+    assert "quota exhaustion was not established" in hint and "waiting cures" not in hint
+    assert "a reset time of 2026-12-26T08:00:00Z; availability remains unconfirmed" in hint and "another" not in hint
+    assert "Account rotation stopped (no_alternative)" in hint and "without an answer: a/one, b/two." in hint
+    # A bare reason says no more, and the record of another refusal lends it nothing.
+    for other in ({}, {"resource_refusal": {**refusal, "reason": "quota"}}):
+        usage = {"_last_llm_resource_refusal": "unavailable", **other}
+        assert loop_transport.provider_recovery_hint(usage).endswith("quota exhaustion was not established.")
+
+
+@pytest.mark.parametrize("error", ["not enough memory for prefill", "provider returned incomplete response (finish_reason=null)"])
+def test_a_word_inside_an_error_is_no_diagnosis(error):
+    assert loop_transport.provider_recovery_hint({"_last_llm_error_kind": "provider_transient", "_last_llm_error": error}) == ""
+    typed = {"_last_llm_error_kind": "bad_request", "_last_llm_error": "conversation must end with a user message"}
+    assert "rejected as invalid for this route" in loop_transport.provider_recovery_hint(typed)
+
+
 def test_a_later_refusal_without_a_code_keeps_no_earlier_code(monkeypatch):
     """Neon (S5 r1): a typed tool-exchange refusal followed in the same task by an unrelated HTTP 400 that names no
     code: the later failure's own class decides the words, never the earlier code."""
