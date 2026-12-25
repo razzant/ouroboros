@@ -355,6 +355,33 @@ def test_native_directory_capture_fails_when_it_cannot_hold_an_output(tmp_path, 
     assert not load_effective_task_result(drive, "child").get("child_result_disposition")
 
 
+@pytest.mark.parametrize("first", ["there", "locked_for_a_moment", "freed"])
+def test_a_registered_output_one_look_could_not_open_is_still_the_tasks(tmp_path, monkeypatch, first):
+    """A file locked for a moment was left out of the snapshot, and the other one looked like all the task had made. One
+    that is no longer in the store is no output to hold."""
+    from ouroboros.confined_files import ConfinedDirectory
+
+    workspace, drive, task, _parent, output_ctx = _setup(tmp_path, monkeypatch)
+    for name in ("first.txt", "second.txt"):
+        (workspace / name).write_text(name, encoding="utf-8")
+        stored = copy_file_to_task_artifacts(output_ctx, workspace / name)
+        if first == "freed" and name == "first.txt":
+            (task_artifacts_dir(drive, "child") / stored["name"]).unlink()
+    opened, locks = ConfinedDirectory.open_for_read, ["first.txt"] if first == "locked_for_a_moment" else []
+
+    def locked_once(self, name):
+        if name in locks:
+            locks.remove(name)
+            raise PermissionError("fixture: locked for a moment")
+        return opened(self, name)
+
+    monkeypatch.setattr(ConfinedDirectory, "open_for_read", locked_once)
+    finalize_task_artifacts(drive, task)
+    manifest = json.loads((task_artifacts_dir(drive, "child") / "workspace_patch.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "ready"
+    assert [row["name"] for row in manifest["registered_outputs"]] == ["first.txt", "second.txt"][first == "freed":]
+
+
 @pytest.mark.parametrize("fault", ["unreadable", "damaged"])
 def test_native_directory_capture_fails_when_the_list_of_its_outputs_does_not_read(tmp_path, monkeypatch, fault):
     """A list that did not read says nothing of what was made: no ``ready`` result without the files, and why."""

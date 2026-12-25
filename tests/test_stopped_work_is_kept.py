@@ -80,6 +80,49 @@ def test_a_parked_tasks_stop_saves_its_edits_first(env, tmp_path_factory, monkey
     assert ended["artifact_attribution"] == "shared_unproven"  # whose edits they are stays unproven, and said so
 
 
+@pytest.mark.parametrize("stop", ["over_the_tree", "unread_a_second_time", "over_the_parent_alone"])
+def test_a_spent_limit_writes_no_end_over_a_stop_that_is_on_its_way(env, tmp_path_factory, monkeypatch, stop):
+    """A helper that ran waits in the queue with no saved state, the money is gone, and its parent's whole work was
+    stopped a moment ago: the pass that asks for money met the helper before the Stop did, and its edits were in no
+    result. A Stop whose second reading fails is still a Stop. One of the parent alone leaves the helper to the money."""
+    from ouroboros import usage_admission
+    from supervisor import state
+    from supervisor.worker_assignment import _assign_before_capacity
+
+    fields, family = _folder(tmp_path_factory), {"root_task_id": "lead", "parent_task_id": "lead", "delegation_role": "subagent"}
+    row, _pause = _parked(env.root, env.monkeypatch, task_id=TASK,
+                          extra={**fields, **family, "chat_id": 7, "admitted_dispatch": "possible"})
+    row.pop("_budget_pause")
+    write_task_result(env.root, "lead", "running", root_task_id="lead", chat_id=7)
+    write_task_result(env.root, TASK, "scheduled", chat_id=7, **family, **fields)
+    target = TASK if stop == "unread_a_second_time" else "lead"
+    ci.request_cancel(env.root, target, source="http_cascade", requested_by="owner",
+                      **({"scope": ci.SCOPE_CASCADE} if stop == "over_the_tree" else {}))
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr(usage_admission, "global_limit_refusals", lambda rows, **_k: dict.fromkeys(rows, True))
+    with monkeypatch.context() as failing:
+        path, read, seen = ci._intents_path_read(env.root), type(env.root).read_text, []
+
+        def second_look_fails(self, *args, **kwargs):
+            if self == path:
+                seen.append(self)
+                if stop == "unread_a_second_time" and len(seen) == 2:
+                    raise PermissionError("fixture: locked for a moment")
+            return read(self, *args, **kwargs)
+
+        failing.setattr(type(env.root), "read_text", second_look_fails)
+        _assign_before_capacity()
+    waiting = load_task_result(env.root, TASK)
+    if stop == "over_the_parent_alone":
+        assert (waiting["status"], waiting["reason_code"], env.workers.PENDING) == ("failed", "budget_exhausted", [])
+        return
+    assert waiting["status"] == "scheduled" and env.workers.PENDING == [row], waiting
+    env.q.drive_cancel_intent_scope(target)
+    ended = load_task_result(env.root, TASK)
+    assert (ended["status"], ended["artifact_status"]) == ("cancelled", "ready_with_changes"), ended
+    assert "saved by the task" in _patch(env) and not env.workers.PENDING
+
+
 def test_a_task_that_never_ran_stops_at_once_and_shows_nobodys_edits_as_its_own(env, tmp_path_factory, monkeypatch):
     import ouroboros.headless as headless
     from ouroboros.task_store import delete_document

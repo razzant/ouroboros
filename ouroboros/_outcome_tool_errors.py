@@ -375,11 +375,12 @@ def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
     return {} if any(isinstance(part, list) and _listed(part) is None for part in address.values()) else address
 
 
-def _call_files(call: Dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+def _call_files(call: Dict[str, Any], *, copied: bool = False) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
     """``(named, written)``: the files one call names for its effect and those its own receipt says stand as it left
-    them, each beside the root it was named under. An editor names them in ``path``, ``files[]``, ``edits[]`` or its
-    patch; a command, in its declared outputs, which stand in its own folder. A list the log cut names nothing, and so
-    does an argument of any other tool, whatever it is called."""
+    them (``copied``: those whose copy also reached the result), each beside the root it was named under. An editor
+    names them in ``files[]`` (then its ``path`` is not read), else in ``path``, ``edits[]`` or its patch; a command, in
+    its declared outputs, which stand in its own folder. A list the log cut names nothing, and so does an argument of
+    any other tool, whatever it is called."""
     from ouroboros.tool_access_types import _ALL_ROOTS
     from ouroboros.tools.edit_ops import patch_target_paths
 
@@ -393,9 +394,11 @@ def _call_files(call: Dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[s
         root = meta.get("logical_root") or args.get("root") or "active_workspace"
         lists = [_listed(args[key]) for key in ("files", "edits") if args.get(key) is not None]
         paths = [] if None in lists else [
-            args.get("path"), *(row.get("path") for rows in lists for row in rows or () if isinstance(row, dict)),
+            None if args.get("files") else args.get("path"),
+            *(row.get("path") for rows in lists for row in rows or () if isinstance(row, dict)),
             *patch_target_paths(str(args.get("patch") or ""))]
-        left = [str(rel) for key in ("changed_paths", "unchanged_paths") for rel in meta.get(key) or ()]
+        left = [str(rel) for key in ("changed_paths", "unchanged_paths") for rel in meta.get(key) or ()] if not copied else [
+            str(rel) for rel, copy in zip(meta.get("changed_paths") or (), meta.get("changed_versions") or ()) if copy]
         if left and meta.get("resolved_root"):  # however the other call spelled the file
             left += [f"{meta['resolved_root']}/{rel}" for rel in left]
     else:
@@ -657,11 +660,13 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
         refusal_proven = video_error and _video_create_refusal_proven(item)
         pending_creates: set[str] = set()
         ended_create_waits: set[str] = set()
-        # What this call still owes: the files it named, less those its own receipt says landed; where an editor's file
-        # landed and only its registration failed, all of them.
+        # What this call still owes: the files it named, less those its own receipt says landed; where an editor's files
+        # landed and a registration failed, less those whose copy reached the result.
         registration = status in ("artifact_output_error", "artifact_output_undeclared")
         named, written = files[idx]
-        owed, address = named if registration and tool in _ROOT_WRITE_TOOLS else named - written, addresses[idx]
+        if registration and tool in _ROOT_WRITE_TOOLS:
+            written = _call_files(item, copied=True)[1]
+        owed, address = named - written, addresses[idx]
         names_files, indistinct = bool(owed), False
         for later_idx, later in enumerate(calls[idx + 1:], start=idx + 2):
             later_tool = str(later.get("tool") or "")

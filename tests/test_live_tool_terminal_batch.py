@@ -12,7 +12,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import pytest
 
 from ouroboros.model_wait import ModelWaitInterrupted
-from ouroboros.usage_accounting import BudgetExceeded, UsageAccountingError
+from ouroboros.usage_accounting import (BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable,
+                                        UsageAccountingError)
 from tests._extension_loader_shared import _clear_loader_state  # noqa: F401
 from tests._live_world import host_world as host_world
 from tests.test_live_tool_continuity import invocation, is_request, saved, unit_at
@@ -705,24 +706,35 @@ def test_a_control_in_a_group_lets_started_members_finish_and_starts_nothing_aft
     assert kept == (rows if isinstance(control, BudgetExceeded) else {})
 
 
-def test_a_spent_limit_saves_the_finished_batch_before_its_pause_waits(monkeypatch):
-    """The pause waits for whatever still runs before it writes its own source. The worker can die in that wait, and what
-    it saved last must already hold the results that were paid for."""
+@pytest.mark.parametrize('error,kept', [
+    (BudgetExceeded('Synthetic spend limit reached'), True), (BillingAuthorityUnavailable('Synthetic busy ledger'), True),
+    (ControlAuthorityUnavailable('Synthetic unread fence'), True),
+    (ModelWaitInterrupted('owner_launch_authority_unavailable'), True),
+    (BillingAuthorityUnavailable('Synthetic foreign lineage', kind='refused'), False)],
+    ids=['money', 'unread-ledger', 'unread-fence', 'unread-launch-lock', 'refused-for-good'])
+def test_a_pause_of_the_host_saves_the_finished_batch_before_it_waits(monkeypatch, error, kept):
+    """Such a pause waits for whatever still runs before it writes its own source. The worker can die in that wait, and
+    what it saved last must already hold the results that were paid for. An authority refused for good parks nothing:
+    its batch leaves before its results are closed."""
     from types import SimpleNamespace
 
     from ouroboros import loop
-    spent, saved = BudgetExceeded('Synthetic spend limit reached'), []
+    saved = []
     limit = SimpleNamespace(messages=[], tool_schemas=[], drive_logs=None, task_id='t', llm_trace={}, emit_progress=None,
                             accumulated_usage={}, round_idx=1)
 
     def batch(*_args, **_kwargs):
         limit.messages.append({'role': 'tool', 'tool_call_id': 'done', 'content': 'Paid answer.'})
-        raise spent
+        raise error
+
+    def parks(_limit, control, **_kwargs):
+        raise control
     monkeypatch.setattr(loop, 'handle_tool_calls', batch)
+    monkeypatch.setattr(loop, '_handle_model_wait_control', parks)
     monkeypatch.setattr(loop.working_checkpoint, 'save_or_log', lambda ctx, boundary: saved.append((boundary, len(ctx.messages))))
-    with pytest.raises(BudgetExceeded) as raised:
+    with pytest.raises(type(error)) as raised:
         loop._dispatch_tool_batch(limit, SimpleNamespace(_ctx=SimpleNamespace()), [], None, None)
-    assert raised.value is spent and saved == [('post_batch', 1)]
+    assert raised.value is error and saved == [('post_batch', 1)] * kept
 
 
 @pytest.mark.parametrize('shape', ['mixed', 'older-reads', 'old-new', 'new-new'])

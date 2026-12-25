@@ -189,6 +189,8 @@ const LEFT_OUT_REASONS = new Map([
     ['incidental lockfile: no matching changed manifest found', 'a lock file, and no change of its project file was found'],
     ['a folder with a Git repository of its own: no patch carries it', 'a folder with a Git repository of its own'],
     ['a link to a folder: this patch does not carry it', 'a link to a folder'],
+    ['gone or unreadable when the patch was made', 'gone or unreadable when the result was saved'],
+    ['same workspace entry as a recovery-only path', 'another name of a file that is not in the result'],
 ]);
 
 // Files of this task that the host left out of its result by its rules; a tap opens the reasons, on a phone too.

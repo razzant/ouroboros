@@ -1090,9 +1090,26 @@ def assign_tasks() -> None:
         _WORKER_LIFECYCLE_LOCK.release()
 
 
+def _a_stop_ends_it(task: Dict[str, Any], intents: Dict[str, Any], unseen: Optional[list]) -> bool:
+    """Whether a Stop owns a queued row's end: its own, or an immediate one over the tree above it whose sweep has not
+    reached the row yet. Its custody saves what the work left, so the money writes no end there. A Stop nobody can
+    read now counts as one: the row waits for the next pass."""
+    from ouroboros.cancel_intents import ancestor_stop_pending, strict_parent_reader
+
+    task_id, parent = str(task.get("id") or ""), str(task.get("parent_task_id") or "").strip()
+    stored = strict_parent_reader(_pool().DRIVE_ROOT)
+    try:
+        return task_id in intents or ancestor_stop_pending(
+            task_id, str(task.get("root_task_id") or task_id), intents, unseen,
+            lambda above: parent if above == task_id else stored(above))
+    except Exception:
+        log.debug("Whether a Stop covers queued task %s cannot be read now", task_id, exc_info=True)
+        return True
+
+
 def _assign_before_capacity():
     """Return None to stop the tick, _CONVERSATION_ONLY for the project fence, else the project pass."""
-    from ouroboros.cancel_intents import active_intents
+    from ouroboros.cancel_intents import read_active_intents
     from ouroboros.store_hot_facts import statuses_ahead
     from ouroboros.task_results import (STATUS_CANCELLED, STATUS_FAILED, STATUS_SCHEDULED,
                                         observed_cancel_axes, write_task_result)
@@ -1139,15 +1156,15 @@ def _assign_before_capacity():
         return None
     with _queue_lock:
         if any(answer is True for answer in _PAID_AT_LIMIT.values()):  # a payer's reached limit refuses a row
-            planned, stopping = [], active_intents(_pool().DRIVE_ROOT)  # a Stop may have come while the money was asked
+            planned, stops = [], read_active_intents(_pool().DRIVE_ROOT)  # one may have come while the money was asked
             for task in _pool().PENDING:
                 if fenced and not resumes_on_lane(task) or _pool()._invalid_depth_deferred(task, unresolved_invalid_id_set):
                     continue  # (a fenced pool's own rows wait for Restart)
                 task_id = str(task.get("id") or "")
                 if not _asked(task, remaining) or _PAID_AT_LIMIT.get(task_id) is not True:
                     continue  # owner 2A: $0 work is neither paused nor stripped of its grant; undecided waits a tick
-                if task_id in stopping:
-                    continue  # its Stop writes the end, with the last draft
+                if _a_stop_ends_it(task, *stops):
+                    continue
                 if isinstance(task.get("_budget_pause_resume"), dict):
                     # Money vanished between the grant and this dispatch: the
                     # single-use grant returns to its exact pause, never to a
