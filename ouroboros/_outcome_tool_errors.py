@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import pathlib
 import posixpath
+from itertools import zip_longest
 from typing import Any, Dict, List
 
 SAFETY_HELD_STATUSES = frozenset({"safety_returned", "safety_unavailable"})  # a call Safety returned or could not read
@@ -397,10 +398,11 @@ def _call_files(call: Dict[str, Any], *, copied: bool = False) -> tuple[set[tupl
             None if args.get("files") else args.get("path"),
             *(row.get("path") for rows in lists for row in rows or () if isinstance(row, dict)),
             *patch_target_paths(str(args.get("patch") or ""))]
-        left = [str(rel) for key in ("changed_paths", "unchanged_paths") for rel in meta.get(key) or ()] if not copied else [
-            str(rel) for rel, copy in zip(meta.get("changed_paths") or (), meta.get("changed_versions") or ()) if copy]
+        left = [str(rel) for key in ("changed_paths", "unchanged_paths") for rel in meta.get(key) or ()]
         if left and meta.get("resolved_root"):  # however the other call spelled the file
             left += [f"{meta['resolved_root']}/{rel}" for rel in left]
+        if copied:  # by the names it was called with: a bare one landed in a folder its receipt names
+            left = [path for path in paths if isinstance(path, str) and _copy_made(path, meta)]
     else:
         folder = str(args.get("cwd") or "").replace("\\", "/").rstrip("/")
         root, _, inside = folder.partition("/")
@@ -420,6 +422,14 @@ def _call_files(call: Dict[str, Any], *, copied: bool = False) -> tuple[set[tupl
 
     named, written = ({key(path) for path in listed if isinstance(path, str) and path.strip()} for listed in (paths, left))
     return named, written
+
+
+def _copy_made(path: str, meta: Dict[str, Any]) -> bool:
+    """Whether every row of the write's receipt that can be this file holds the digest of its copy in the result."""
+    name = "/" + posixpath.normpath(path.strip().replace("\\", "/")).lstrip("/")
+    copies = [copy for rel, copy in zip_longest(meta.get("changed_paths") or (), meta.get("changed_versions") or ())
+              if name.endswith(f"/{rel}") or f"/{rel}".endswith(name)]
+    return bool(copies) and all(copies)
 
 
 def _landed_files(call: Dict[str, Any], named: set, written: set, *, registered: bool) -> set[tuple[str, str]]:
