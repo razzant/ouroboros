@@ -1068,3 +1068,46 @@ def test_every_send_trusts_the_certificate_the_environment_names(monkeypatch, tm
                     assert any(isinstance(error, (httpx.ConnectError, requests.exceptions.SSLError))
                                for error in (refused.value, refused.value.__cause__)), (name, refused.value)
     assert len(seen) == len(sends)
+
+
+def test_the_test_of_the_built_in_model_asks_no_proxy_for_this_computer(monkeypatch):
+    """Behind a proxy the Test button called a healthy built-in model failed, with the proxy's page for a reason, while
+    conversations with it worked."""
+    import openai
+
+    from ouroboros.local_model_probe import run_tool_calling_test
+
+    behind_a_proxy(monkeypatch)
+    built = {}
+
+    def client(**options):
+        built.update(options)
+        raise RuntimeError("built, nothing sent")
+
+    monkeypatch.setattr(openai, "OpenAI", client)
+    with pytest.raises(RuntimeError, match="nothing sent"):
+        run_tool_calling_test(8766)
+    assert _way(built["http_client"], built["base_url"])[0] == ""
+
+
+def test_the_model_list_of_one_server_goes_the_way_its_sends_go(monkeypatch):
+    """A model server in the home network, excepted by its network or in the system's list, answered conversations while
+    its list in Settings was asked through the proxy and did not open."""
+    import asyncio
+
+    from ouroboros.gateway import models
+
+    ways = {}
+
+    async def listed(client, _provider, _label, _key, url, **_record):
+        ways[url] = _way(client, url)[0]
+        return []
+
+    monkeypatch.setattr(models, "_fetch_openai_compatible_model_catalog", listed)
+    monkeypatch.setattr(models, "load_settings", dict)
+    behind_a_proxy(monkeypatch, exceptions="10.0.0.0/8")
+    for url in ("http://10.1.2.3:8000/v1", "http://127.0.0.1:1234/v1", "https://llm.example.com/v1"):
+        async def body(url=url):
+            return {"baseUrl": url, "apiKey": "test-only"}
+        assert asyncio.run(models.api_openai_compatible_models(types.SimpleNamespace(json=body))).status_code == 200
+    assert ways == {"http://10.1.2.3:8000/v1": "", "http://127.0.0.1:1234/v1": "", "https://llm.example.com/v1": "proxy.invalid"}
