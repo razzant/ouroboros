@@ -594,8 +594,52 @@ def test_a_room_decision_refused_before_acceptance_answers_not_accepted_and_the_
     assert len(chat_rows(tmp_path)) == 1 and bridge._inbox.qsize() == 1 and len(tries) == 2
 
 
+@pytest.mark.parametrize("phase", ["acquire", "commit"])
+def test_a_write_the_busy_store_proves_undone_comes_again_with_its_file(tmp_path, monkeypatch, phase):
+    """Both reads pass, then another connection holds the store when the row is written, or refuses its COMMIT: the
+    rollback proves that nothing landed. The bridge sends again only what says ``not_accepted``; anything else ends the
+    owner's words there. The refused attempt keeps no copy of the file, and the next one lands once with its own."""
+    import sqlite3
+    from ouroboros import dialogue_store, store
+
+    bridge = message_bus.LocalChatBridge()
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    client = _client(tmp_path, bridge)
+    source = tmp_path / "state/skills/a2a/input.pdf"
+    source.write_bytes(b"complete attachment")
+    body = {"chat_id": CHAT, "client_message_id": MSG, "text": "one message", "attachments": [{"path": str(source)}]}
+    dialogue_store.ensure(tmp_path)
+    append, commit = dialogue_store.append, store.commit
+
+    def beside_another_writer(*args, **kwargs):
+        other = sqlite3.connect(dialogue_store.path(tmp_path), isolation_level=None)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            with store.acquisition_budget(0):
+                return append(*args, **kwargs)
+        finally:
+            other.close()
+
+    def refused_commit(conn, *args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as scoped:
+        if phase == "acquire":
+            scoped.setattr(dialogue_store, "append", beside_another_writer)
+        else:
+            scoped.setattr(dialogue_store, "append", lambda *a, **kw: (scoped.setattr(store, "commit", refused_commit), append(*a, **kw))[1])
+        refused = client.post("/chat/inject", headers=_headers(), json=body)
+    assert store.commit is commit
+    assert (refused.status_code, refused.json().get("code")) == (503, "not_accepted"), refused.text
+    assert chat_rows(tmp_path) == [] and bridge._inbox.empty() and not list((tmp_path / "uploads").glob("*"))
+    accepted = client.post("/chat/inject", headers=_headers(), json=body)
+    assert accepted.status_code == 202 and not accepted.json().get("rejoined")
+    assert client.post("/chat/inject", headers=_headers(), json=body).json()["rejoined"] is True
+    assert len(chat_rows(tmp_path)) == 1 and bridge._inbox.qsize() == 1 and len(list((tmp_path / "uploads").iterdir())) == 1
+
+
 def test_a_failure_after_the_decision_is_no_not_accepted_answer(tmp_path, monkeypatch):
-    """A busy store met while accepting (the write attempted) is an unknown outcome: never ``not_accepted``."""
+    """A busy store met while accepting, without its proof that nothing landed: never ``not_accepted``."""
     from ouroboros.store import StoreBusy
 
     bridge = message_bus.LocalChatBridge()

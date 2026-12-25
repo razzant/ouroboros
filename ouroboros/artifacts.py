@@ -1323,13 +1323,12 @@ def _archive_previous_artifact_version(drive_root: pathlib.Path, task_id: str, d
     kept = sorted((p for p in version_dir.iterdir() if p.is_file()), key=lambda p: p.name)
     # A replacement that failed after its backup is tried again: these very bytes are the newest version already, and
     # a second copy would push a different one out. An older equal version is history (A, B, A) and proves nothing.
-    if kept and kept[-1].name.split(".")[2:3] == [previous["sha256"][:12]] and stream_artifact_file(kept[-1]) == previous:
-        return
-    suffix = dest.suffix
-    stem = dest.name[: -len(suffix)] if suffix else dest.name
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    version_path = version_dir / f"{stamp}.{previous['sha256'][:12]}.{stem}{suffix}"
-    copy_artifact_file(dest, version_path, expected=previous)
+    if not (kept and kept[-1].name.split(".")[2:3] == [previous["sha256"][:12]] and stream_artifact_file(kept[-1]) == previous):
+        suffix = dest.suffix
+        stem = dest.name[: -len(suffix)] if suffix else dest.name
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        version_path = version_dir / f"{stamp}.{previous['sha256'][:12]}.{stem}{suffix}"
+        copy_artifact_file(dest, version_path, expected=previous)
     versions = sorted((p for p in version_dir.iterdir() if p.is_file()), key=lambda p: p.name)
     for stale in versions[:-_ARTIFACT_VERSION_RETENTION]:
         fence_publication()  # a closed generation deletes no retained version, even after its backup landed
