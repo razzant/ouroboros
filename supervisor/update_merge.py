@@ -58,6 +58,7 @@ from supervisor.update_recovery import (
     ASSISTED_AWAITS_DISPATCH, AssistedAdmission, assisted_boot, resolver_slot_ready,
     assisted_writer_gate_reason_from_metadata as assisted_writer_gate_reason_from_metadata,
     recorded_stash_note, reestablish_merge_head as reestablish_merge_head, stash_recovery_details, stash_restore_disclosure,
+    boot_rollback_disclosure, saved_rollback_disclosure, with_rollback_disclosure,
 )
 _assisted_head_state = assisted_head_state  # checkout observation calls back through this facade
 
@@ -587,9 +588,11 @@ def _finish_rollback(
 ) -> Tuple[bool, str]:
     """Finish the effect, retaining boot custody until the restored process starts.
     ``in_place``: the checkout was verified already at ``pre``; no rollback command rewrote it."""
-    stash_note = stash_recovery_details(tx, result.note)
+    disclosure = stash_restore_disclosure(tx, result)
+    stash_note = disclosure.pop("stash_note", "")
+    held = recorded_stash_note(str(tx.get("stash_sha") or ""), stash_note)  # every failed exit: facts, no command
     if not result.complete:
-        return False, stash_note
+        return False, held
     from supervisor.git_ops_reset import _record_checkout_facts
 
     # The next bootstrap preserves the handoff instead of checking out again.
@@ -607,7 +610,7 @@ def _finish_rollback(
                  "managed_update:replace_recovery" if tx.get("strategy") == "replace" else "managed_update:smart")
         handoff_repo_writer_admission(gate_reason, replacing=prior if reopen_writer_admission else "")
     except Exception:
-        return False, "rollback restored the repository but could not close writer admission; " + stash_note
+        return False, "rollback restored the repository but could not close writer admission; " + held
     rescue = tx.get("rollback_rescue") if isinstance(tx.get("rollback_rescue"), dict) else {}
     tx["rollback_outcome"] = "not_applied" if in_place and (tx.get("git_failure") or {}).get("before_tree_effects") else "rolled_back"
     if not _log_supervisor(
@@ -621,7 +624,7 @@ def _finish_rollback(
          **{f"rescue_{key}": rescue[key] for key in ("path", "ref", "ts") if rescue.get(key)},
          **({"rescue_error": tx["rollback_rescue_error"]} if tx.get("rollback_rescue_error") else {})},
     ):
-        return False, "rollback completed but its recovery event could not be saved; " + stash_note
+        return False, "rollback completed but its recovery event could not be saved; " + held
     if not reopen_writer_admission:
         # The effect and its evidence are complete. Old readers know this phase
         # means ONLY unlink, and their bootstrap refuses to reset over it. Keep
@@ -629,25 +632,26 @@ def _finish_rollback(
         handoff = {key: value for key, value in tx.items() if key != "stash_restore"}
         handoff.update(phase=MARKER_CLEANUP_RETRY_PHASE,
                        gate_blocked_reason="rollback_restart_pending",
-                       gate_blocked_detail=recorded_stash_note(str(tx.get("stash_sha") or ""), stash_note))
+                       gate_blocked_detail=held,
+                       stash_restore_status=disclosure.get("stash_restore_status", ""))
         try:
             write_update_tx(handoff)
         except Exception:
             _g.log.warning("rollback restart handoff could not be saved", exc_info=True)
-            return False, "rollback completed but its restart handoff could not be saved; " + stash_note
+            return False, "rollback completed but its restart handoff could not be saved; " + held
     elif (cleared := clear_update_tx()) is not True:
         return False, ("rollback restored the repository but another bootstrap transition is active; "
-                       "update marker remains; " + stash_note) if cleared is None else (
-                           "rollback restored the repository but could not clear update transaction; " + stash_note)
+                       "update marker remains; " + held) if cleared is None else (
+                           "rollback restored the repository but could not clear update transaction; " + held)
     if reopen_writer_admission:
         try:
             from supervisor.workers import open_repo_writer_admission_after_update_abort
 
             if not open_repo_writer_admission_after_update_abort(expected_reason=gate_reason):
-                return False, "rollback restored the repository; saved-work handoff remains held; " + stash_note
+                return False, "rollback restored the repository; saved-work handoff remains held; " + held
         except Exception:
             _g.log.warning("rollback restored the repository but could not reopen writer admission", exc_info=True)
-            return False, "rollback restored the repository but could not reopen writer admission; " + stash_note
+            return False, "rollback restored the repository but could not reopen writer admission; " + held
     message = (f"update not applied; checkout remains at {pre[:12]}" if in_place and
                (tx.get("git_failure") or {}).get("before_tree_effects") else f"rolled back to {pre[:12]}") + (
         "; the checkout already matched it and needed no reset/checkout" if in_place else "")
@@ -655,6 +659,7 @@ def _finish_rollback(
         message += f"; the attempt is preserved on branch {tx['failed_update_ref']}"
     if stash_note:
         message += f"; {stash_note}"
+    boot_rollback_disclosure.get({}).update(disclosure)  # read only by the boot finalizer
     return True, message
 
 
@@ -890,18 +895,18 @@ def _log_supervisor(payload: Dict[str, Any]) -> bool:
 def _complete_stash_recovery(
     tx: Dict[str, Any], context: str, result: Dict[str, Any], event: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """The three boot completion paths share effect-checked transaction cleanup."""
+    """The three boot completion paths share effect-checked cleanup; only its cleared exit offers a command."""
     restored = restore_stash_with_marker(tx, context)
-    disclosure = stash_restore_disclosure(tx, restored)
+    held = stash_restore_disclosure(tx, restored.as_recorded(str(tx.get("stash_sha") or "")))
     if not restored.complete:
-        return {"finalized": False, "reason": "stash_recovery_incomplete", **disclosure}
+        return {"finalized": False, "reason": "stash_recovery_incomplete", **held}
     cleared = clear_update_tx()
     if cleared is None:
-        return {"finalized": False, "reason": "bootstrap transition busy; update marker retained", **disclosure}
+        return {"finalized": False, "reason": "bootstrap transition busy; update marker retained", **held}
     if not cleared:
         mark_update_tx_gate_blocked("stash_marker_cleanup_failed", cleanup_only=True)
-        return {"finalized": False, "reason": "could not clear update marker", **disclosure}
-    _log_supervisor({**event, **disclosure})
+        return {"finalized": False, "reason": "could not clear update marker", **held}
+    _log_supervisor({**event, **(disclosure := stash_restore_disclosure(tx, restored))})
     return {**result, **disclosure}
 
 
@@ -1471,7 +1476,7 @@ def finalize_managed_update_on_boot(supervisor_ready: bool = True, *, boot_sourc
         if boot_source is not None and not _checkout.colab_boot_source_matches(*boot_source):
             _hold_assisted_boot({}, "The current Colab source did not match its launch witness", record=False)
             return {"finalized": False, "reason": "colab_boot_source_mismatch"}
-        result = _finalize_managed_update_locked(supervisor_ready)
+        result = with_rollback_disclosure(lambda: _finalize_managed_update_locked(supervisor_ready))
         if result.get("finalized") or result.get("reason") == "no pending update":
             _clear_assisted_hold({})
         if boot_source is not None and supervisor_ready:
@@ -1578,20 +1583,16 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
         # This includes completed rollback crossing a process restart and a replace abandoned before
         # its tree (gate_blocked when 7.7 recorded it): bootstrap kept the files, so ONLY unlink
         # (that replace's intent first), never reset/reapply.
-        stash_note = (recorded_stash_note(str(tx.get("stash_sha") or ""), str(tx.get("gate_blocked_detail") or ""))
-                      if tx.get("gate_blocked_reason") == "rollback_restart_pending" else "")
+        saved = saved_rollback_disclosure(tx)
         cleared = clear_update_tx() if not abandoned_replace or _g._clear_update_intent() else False
         if cleared is True:
             _log_supervisor({"type": "managed_update_cleanup_retry_succeeded",
-                             "reason": str(tx.get("gate_blocked_reason") or ""), "stash_note": stash_note})
+                             "reason": str(tx.get("gate_blocked_reason") or ""), "stash_note": "", **saved})
             # Only a completed rollback's handoff means this restored process is the previous version.
-            return {"finalized": True, "reason": "marker cleanup retried",
-                    **({"stash_note": stash_note} if stash_note else {}),
-                    **_cleanup_observed(tx)}
+            return {"finalized": True, "reason": "marker cleanup retried", **saved, **_cleanup_observed(tx)}
         return {"finalized": False,
                 "reason": "bootstrap transition busy; marker cleanup deferred" if cleared is None
-                else "marker cleanup still failing",
-                **({"stash_note": stash_note} if stash_note else {})}
+                else "marker cleanup still failing", **saved}
     if phase == GATE_BLOCKED_PHASE:
         ok, msg = rollback_managed_update_on_boot(str(tx.get("gate_blocked_reason") or "boot_gate_recovery"))
         return _rollback_incomplete(tx, {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg})
