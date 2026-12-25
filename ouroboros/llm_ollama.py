@@ -41,7 +41,8 @@ from ouroboros.local_role_order import (
 )
 from ouroboros.net_transport import send_cut_scope
 from ouroboros.physical_attempt_context import waited_admission
-from ouroboros.server_window import ollama_load, ollama_model_maximum, ollama_proxy_evidence, private_host, server_root
+from ouroboros.server_window import (
+    ollama_load, ollama_model_maximum, ollama_proxy_evidence, private_host, server_root, tailnet_host)
 from ouroboros.transport_custody import ProviderNotDispatched
 
 
@@ -391,9 +392,10 @@ def _admit(target):
     program = "ollama" if found else (yield from _other_program(target))
     _note_check(target, program, version=(target.get("ollama_record") or {}).get("version", "") if found else "")
     if not found:
-        # Another program named itself: no caution. Else the connection's admission, with its caution and route,
-        # or what withholds the send (``llm_ollama_guard.unidentified`` raises it).
-        _set_verdict(target, ("", "") if program else guard.unidentified(target, _address(target)))
+        # Another program named itself, or the server stands in the person's tailnet: no caution. Else the connection's
+        # admission, with its caution and route, or what withholds the send (``llm_ollama_guard.unidentified`` raises it).
+        _set_verdict(target, ("", "") if program or tailnet_host(target["base_url"]) else guard.unidentified(
+            target, _address(target)))
     return bool(found)
 
 

@@ -503,8 +503,8 @@ def test_the_built_in_model_counts_the_copy_it_sends(tmp_path, monkeypatch, data
     ({"provider": "openrouter", "base_url": "http://127.0.0.1:8080/v1"}, False),
 ])
 def test_a_local_server_is_the_built_in_model_or_the_persons_own_address(target, local):
-    """``local_server_route`` also counts the built-in model and a tailnet node, for the layout alone: discovery
-    and the root readers keep ``server_window.private_host``, which a tailnet address does not pass. The person's
+    """``local_server_route`` counts the built-in model and the person's own addresses, a tailnet node's among them
+    (``server_window.private_host``, by which its program is asked and its window read). The person's
     own server alone is sent the system message as one string here; the built-in model's sender folds its copy
     itself, and every other route keeps its canonical system message, its blocks and cache hints included."""
     from ouroboros.llm_openai_compatible import local_server_route, project_route_system
@@ -521,7 +521,7 @@ def test_a_local_server_is_the_built_in_model_or_the_persons_own_address(target,
     assert projected[0] == ({"role": "system", "content": "governance"} if own
                             else {"role": "system", "content": [stable]} if local else rows[0])
     assert (routed.get("wire_layout") or {}).get("system_spans") == ([[0, 10]] if own else None)
-    assert not private_host("http://100.100.10.20:8080/v1") and not private_host("https://gpu-box.tail1234.ts.net/v1")
+    assert private_host(target.get("base_url")) is own or target["provider"] != "openai-compatible"
 
 
 def test_the_persons_own_server_is_sent_one_string_when_nothing_moves():

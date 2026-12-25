@@ -799,7 +799,7 @@ def test_a_fallback_rows_start_is_counted_with_its_sends_work_role_and_a_restore
     answered on such a row is still counted as its send goes."""
     from ouroboros.context_fit import RouteQuestion
     from ouroboros.held_notes import restored_capture
-    from ouroboros.llm_local import MAIN_WORK_ROLES, carry_template_effort
+    from ouroboros.llm_local import carry_template_effort, work_of_the_mind
     from ouroboros.local_model_server import template_arguments
     from ouroboros.model_slots import send_processing_options
 
@@ -826,7 +826,7 @@ def test_a_fallback_rows_start_is_counted_with_its_sends_work_role_and_a_restore
                                   route_resolver=question)
     work = send_processing_options(sent_metadata, MODEL, True, "fallback:0")["work_role"]
     payload = {}
-    carry_template_effort(payload, "medium", keeps_reasoning=work in MAIN_WORK_ROLES)
+    carry_template_effort(payload, "medium", keeps_reasoning=work_of_the_mind(work))
     assert work == "consciousness"
     assert asked == ([] if restored else [template_arguments(payload)] * 2)  # the cold sample and the view, or none
     assert (plan.cold_sample is None) == restored

@@ -253,6 +253,29 @@ def test_an_identified_program_needs_no_consent_and_carries_no_caution(install_h
     assert builtin["unidentified"]["checked"]["type"] == "llama.cpp" and builtin["unidentified"]["admission"] == ""
 
 
+@pytest.mark.parametrize("address", ["http://100.101.2.3:11434/v1", "http://gpu-box.tail1234.ts.net:11434/v1"])
+def test_ollama_in_the_persons_tailnet_is_recognised_and_an_unnamed_server_there_is_served_as_before(
+        install_http, world, address):
+    """The model runs at home, the person talks to it from a laptop through Tailscale: nobody asked that server whether
+    it is Ollama, so the talk went by ``/v1``, where Ollama cuts the start of a long one without a word. It is asked now
+    and takes its native chat, which refuses to cut. A server there that names no program needs no consent and hears no
+    caution, as before; at a home-network address it does."""
+    from ouroboros.provider_connections import connections_meta
+
+    def facts():
+        [builtin] = [row for row in connections_meta(world.settings, world.settings) if row["id"] == "openai-compatible"]
+        return builtin.get("unidentified")
+
+    world.settings["OPENAI_COMPATIBLE_BASE_URL"] = address
+    unnamed = install_http(GatewayHTTP(NO_INFORMATION["404"]))
+    message, usage = world()
+    assert message["content"] == "from the gateway" and unnamed.chats == ["/v1/chat/completions"]
+    assert "route_caution" not in usage and facts() is None
+    ollama = install_http(OllamaHTTP())
+    world()
+    assert [post["truncate"] for post in ollama.posts] == [False] and facts()["checked"]["type"] == "ollama"
+
+
 def test_a_route_from_before_the_update_keeps_v1_with_a_caution_until_it_changes(install_http, world, tmp_path):
     from ouroboros import capability_evidence as ce
     from ouroboros.llm_ollama_guard import PRIOR_ROUTES, UnidentifiedRouteWithheld, record_prior_routes

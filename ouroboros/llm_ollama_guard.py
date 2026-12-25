@@ -405,7 +405,7 @@ def connection_facts(connection: str, base_url: Any, consent: Any) -> dict:
     transport's own threshold). Nothing here reads the network. A store that cannot be read blocks no page:
     the consent the settings themselves prove still shows, and the stored facts are named unreadable rather
     than imagined empty."""
-    from ouroboros.server_window import private_host
+    from ouroboros.server_window import private_host, tailnet_host
 
     scope = scope_id(base_url)
     if not scope or not private_host(base_url):
@@ -422,4 +422,6 @@ def connection_facts(connection: str, base_url: Any, consent: Any) -> dict:
             facts[name] = {key: row[key] for key in ("type", "version", "observed_at") if row.get(key)}
             if row.get("type") == "ollama" and (needed := update_to(str(row.get("version") or ""))):
                 facts[name]["update_to"] = needed
+    if tailnet_host(base_url) and (facts.get("checked") or {}).get("type") in (None, UNIDENTIFIED):
+        return {}  # a server there that names no program is asked no consent (``llm_ollama._admit``)
     return {"unidentified": facts}
