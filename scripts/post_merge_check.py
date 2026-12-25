@@ -34,7 +34,7 @@ if str(REPO_ROOT) not in sys.path:  # run as a script, only scripts/ is on sys.p
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.post_merge_routing import (  # noqa: E402
-    BRANCH, LINT_PREFIX, NODE_LANE, SIZE_PREFIX, SYSTEMS, GitHub, _reason, route,
+    BRANCH, LINT_PREFIX, NODE_LANE, SIZE_PREFIX, SYSTEMS, GitHub, _reason, growth_allowed, route,
 )
 from scripts.post_merge_bisect import (  # noqa: E402
     MAX_PROBES, PROTECTED, bisect, comparable, confirmed_node_exit, fresh_pytest_export, grep_names, node_blocker, probe_files, protected_projection,
@@ -536,32 +536,22 @@ def command_base(args, environ=os.environ) -> int:
 
 # --- growth ----------------------------------------------------------------------------------
 
-def approved_merges(shas, environ, decide) -> list[str]:
-    """The merges whose pull request carries the owner's `book-growth` label.
-
-    `decide(environ)` is scripts/book_growth_mode.py's decision for one push to `ouroboros`, so each
-    merge of the window is judged exactly as its own push would have been; unreadable evidence
-    approves nothing there either.
-    """
-    keep = {key: environ[key] for key in ("REPO", "OWNER", "GH_TOKEN") if environ.get(key)}
-    return [sha for sha in shas if decide({**keep, "EVENT": "push", "REF": f"refs/heads/{BRANCH}", "SHA": sha}) == "approved"]
-
-
-def _book_growth_mode(environ) -> str:
-    from scripts import book_growth_mode
-
-    return book_growth_mode.main(environ)
-
-
-def command_growth(args, environ=os.environ, decide=_book_growth_mode) -> int:
-    """The book-growth mode the size check measures this window with: approved when the owner approved
-    one of its merges (a growth by another merge of the same window then passes too), else block."""
+def command_growth(args, environ=os.environ, github=None) -> int:
+    """The mode the size check measures this window with: approved when the owner's `book-growth` label stands on one of
+    its merges (a growth by another merge of the same window then passes too), else block."""
+    github = github or GitHub(environ.get("REPO", ""), environ.get("GH_TOKEN", ""))
     shas = [sha for sha, _subject in merges(args.base, args.head)]
-    approved = approved_merges(shas, environ, decide)
+    approved = []
+    for sha in shas:
+        try:
+            if growth_allowed(github, sha, environ.get("OWNER", "")):
+                approved.append(sha)
+        except Exception as exc:  # noqa: BLE001 -- unknown pull requests allow nothing
+            print(f"::warning::the pull requests of {sha[:12]} could not be read ({_reason(exc)}); they allow no growth")
     mode = "approved" if approved else "block"
     _write_json(Path(args.evidence_dir) / "growth.json", {"format": 1, "base": args.base, "head": args.head,
                                                           "mode": mode, "merges": shas, "approved": approved})
-    print(f"post-merge book growth: {mode} ({len(approved)} of {len(shas)} merge(s) approved by the owner)")
+    print(f"post-merge growth: {mode} ({len(approved)} of {len(shas)} merge(s) carry the owner's label)")
     return 0
 
 
@@ -1347,7 +1337,7 @@ def _gates(classification: dict, web: str = "") -> str:
         mode = (f"approved by the owner at {', '.join(_commit(sha, web) for sha in sized['approved'])}"
                 if sized.get("approved") else sized.get("mode") if sized.get("decided")
                 else f"{sized.get('mode')}, as the merges' labels were not read")
-        named.append(f"the size check against {_commit(sized.get('base'), web)} (book growth: {mode}){unchecked['size']}")
+        named.append(f"the size check against {_commit(sized.get('base'), web)} (growth: {mode}){unchecked['size']}")
     return f"Gates: {', '.join(named)}."
 
 
@@ -1425,7 +1415,7 @@ def main(argv: list[str] | None = None) -> int:
     step = commands.add_parser("base", help="choose this check's base")
     step.add_argument("--evidence-dir", type=Path)
     step.add_argument("--head")
-    step = commands.add_parser("growth", help="decide the book-growth mode of the merges since the base")
+    step = commands.add_parser("growth", help="read the owner's book-growth label on the merges since the base")
     step.add_argument("--evidence-dir", type=Path, required=True)
     step.add_argument("--base", required=True)
     step.add_argument("--head", required=True)

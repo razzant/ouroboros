@@ -161,8 +161,8 @@ def test_structured_log_round_trips_posix_name_bytes_without_reencoding_normal_u
 
 
 def test_append_jsonl_reports_a_write_that_dies_mid_record_and_never_replays_it(tmp_path, monkeypatch):
-    """A write that dies mid-record reports False and is not retried whole: a replay would duplicate the prefix
-    already on disk. Only the open is retried."""
+    """A write that dies mid-record reports False and is not retried whole: whether to write again is the caller's
+    word. Only the open is retried, and what landed of the record is blanked."""
     target = tmp_path / "logs" / "events.jsonl"
     real_write = os.write
     calls = {"n": 0}
@@ -179,7 +179,7 @@ def test_append_jsonl_reports_a_write_that_dies_mid_record_and_never_replays_it(
         patch.setattr(utils.os, "write", half_then_die)
         assert utils.append_jsonl(target, {"type": "task_done"}) is False
     assert calls["n"] == 2  # one short write, one failure: no whole-record replay
-    assert target.read_bytes() == b'{"ty'
+    assert target.read_bytes() == b"   \n"
 
 
 @pytest.mark.parametrize("fault", [None, "close", "release"])
@@ -232,8 +232,8 @@ def test_append_jsonl_fallback_retries_only_opens_and_finishes_short_writes(tmp_
     target.parent.mkdir()
     before, data = b'{"event":"older"}\n', b'{"event":"probe"}\n'
     target.write_bytes(before)
-    opens, writes, closes, live = [], [], [], []
-    os_open, path_open = os.open, Path.open
+    opens, writes, closes, live, streams = [], [], [], [], []
+    os_open, os_write, path_open = os.open, os.write, Path.open
     outcome = {"write_attempted": True}  # a reused output must reset on a pre-write refusal
 
     def refuse_descriptor(path, flags, *args, **kwargs):
@@ -244,7 +244,7 @@ def test_append_jsonl_fallback_retries_only_opens_and_finishes_short_writes(tmp_
         return os_open(path, flags, *args, **kwargs)
 
     def open_stream(path, mode="r", *args, **kwargs):
-        if path == target:
+        if path == target and mode == "ab":
             assert outcome["write_attempted"] is False
         if path == target and fault == "boundary" and mode == "rb":
             raise OSError(errno.EIO, "boundary unreadable")
@@ -257,15 +257,7 @@ def test_append_jsonl_fallback_retries_only_opens_and_finishes_short_writes(tmp_
         actual = path_open(path, mode, *args, **kwargs)
 
         class Stream:
-            def write(self, chunk):
-                assert outcome["write_attempted"] is True
-                writes.append(bytes(chunk))
-                if len(writes) > 1 and fault in {"zero", "would_block"}:
-                    return 0 if fault == "zero" else None
-                count = actual.write(chunk[:5])
-                if fault == "partial_error":
-                    raise OSError(errno.ENOSPC, "write failed after its prefix landed")
-                return count
+            fileno = staticmethod(actual.fileno)
 
             def close(self):
                 actual.close()
@@ -273,10 +265,26 @@ def test_append_jsonl_fallback_retries_only_opens_and_finishes_short_writes(tmp_
                 if fault == "close_error":
                     raise OSError(errno.EIO, "stream close confirmation lost")
 
+        streams.append(actual.fileno())
         return Stream()
+
+    def write_five(fd, chunk):
+        if fd not in streams:
+            return os_write(fd, chunk)
+        assert outcome["write_attempted"] is True
+        writes.append(bytes(chunk))
+        if len(writes) > 1 and fault == "zero":
+            return 0
+        if len(writes) > 1 and fault == "would_block":
+            raise BlockingIOError(errno.EAGAIN, "write would block")
+        count = os_write(fd, chunk[:5])
+        if fault == "partial_error":
+            raise OSError(errno.ENOSPC, "write failed after its prefix landed")
+        return count
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "open", refuse_descriptor)
+        patch.setattr(os, "write", write_five)
         patch.setattr(Path, "open", open_stream)
         patch.setattr(utils, "_log_sink", live.append)
         patch.setattr(utils.time, "sleep", lambda _seconds: None)
@@ -295,15 +303,54 @@ def test_append_jsonl_fallback_retries_only_opens_and_finishes_short_writes(tmp_
     assert len(warnings) == (fault != "short")
 
     complete_line = fault in {"short", "close_error"}
-    landed = data if complete_line else (data[:5] if started else b"")
+    landed = data if complete_line else (b"    \n" if started else b"")  # the five bytes that landed are a blank line now
     assert target.read_bytes() == before + landed
     with monkeypatch.context() as patch:
         patch.setattr(utils, "_log_sink", None)
         assert utils.append_jsonl(target, {"event": "next"}, require_lock=True, ensure_record_boundary=True)
-    tail = b"\n" if started and not complete_line else b""
-    assert target.read_bytes() == before + landed + tail + b'{"event":"next"}\n'
+    assert target.read_bytes() == before + landed + b'{"event":"next"}\n'
     assert list(utils.iter_jsonl_objects(target)) == [
         {"event": "older"}, *([row] if complete_line else []), {"event": "next"}]
+
+
+@pytest.mark.parametrize("lane", ["locked", "unlocked", "torn_before", "foreign_behind", "foreign_before", "no_line_end",
+                                  pytest.param("replaced", marks=pytest.mark.skipif(
+                                      os.name == "nt", reason="an open file cannot be replaced there"))])
+def test_a_failed_append_blanks_its_own_half_row_and_nothing_else(tmp_path, monkeypatch, lane):
+    """A full disk in the middle of a row used to leave half of it, and one such half in the process ledger refused every
+    later update and rollback until somebody edited the file. The writer knows where its own bytes ended and makes a blank
+    line of them. The file keeps its length, so a row another writer appends meanwhile without the lock survives whole, and
+    a reader's saved offset still stands. A file put in this one's place meanwhile holds none of its bytes. A row that
+    lacks only its line end can be read, and stays."""
+    target = tmp_path / "logs" / "events.jsonl"
+    target.parent.mkdir()
+    before = _FOREIGN_PART if lane == "torn_before" else _OLDER
+    target.write_bytes(before)
+    write, half = utils._write_fd_fully, b'{"even'
+
+    def full_disk(fd, data, path):
+        if lane == "foreign_before":
+            _foreign_append(target, _FOREIGN_ROW)
+        write(fd, data[:-1] if lane == "no_line_end" else data[:len(half)], path)
+        if lane == "foreign_behind":
+            _foreign_append(target, _FOREIGN_ROW)
+        if lane == "replaced":  # as a rotation or a compaction does, with a row that begins like this one
+            target.with_suffix(".new").write_bytes(_OLDER + _FOREIGN_ROW)
+            os.replace(target.with_suffix(".new"), target)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as disk:
+        disk.setattr(utils, "_write_fd_fully", full_disk)
+        if lane == "unlocked":
+            disk.setattr("ouroboros.platform_layer.acquire_exclusive_file_lock", lambda *_a, **_kw: None)
+        assert utils.append_jsonl(target, {"event": "receipt"}, ensure_record_boundary=lane == "torn_before") is False
+    blank = b" " * (len(half) - 1) + b"\n"
+    assert target.read_bytes() == before + {
+        "torn_before": b"\n" + blank[1:], "foreign_behind": blank + _FOREIGN_ROW, "replaced": _FOREIGN_ROW,
+        "foreign_before": _FOREIGN_ROW + half,  # its place is not where it was measured: left as it is
+        "no_line_end": _RECEIPT[:-1]}.get(lane, blank)
+    if lane == "foreign_behind":  # glued to half a row this one was lost to every reader
+        assert list(utils.iter_jsonl_objects(target)) == [{"event": "older"}, {"event": "foreign"}]
 
 
 _REAL_OPEN = os.open

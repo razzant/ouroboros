@@ -14,7 +14,7 @@ CAS parts shared with request views, and the task-qualified ``working_parts`` ma
 Its ``{"$shared": <sha256>}`` tokens name exact JSON bytes; other elements stay inline, and a state carrying
 a token-shaped dict is written whole. A matching legacy manifest only seeds the union.
 Parts are listed before the checkpoint names them; a crash before listing leaves an orphan observability blob.
-The older reader refuses this wrapper on identity mismatch and keeps its original-prompt path.
+A frozen copy can be this file itself, as a later body is to write it (#4507): the queue checks its facts, the start its parts.
 ``read_working`` expands verified parts in bounded groups. ``SharedValueMissing`` means no copy holds the part;
 a contended read is not loss. Frozen recovery and pauses completed from it hold the expanded whole.
 One live file per attempt retires after a durable result, owed final or exact pause, or after the successor loads its frozen copy.
@@ -762,8 +762,9 @@ def complete_pause_from_working(root: Any, task_id: str, row: Dict[str, Any], at
     return completed
 
 
-def load_recovery(ctx: Any, handoff: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """The loop side: the frozen source named by this start's ``_working_recovery``, made for this very attempt."""
+def load_recovery(ctx: Any, handoff: Optional[Dict[str, Any]] = None, *, whole: bool = True) -> Dict[str, Any]:
+    """The loop side: the frozen source named by this start's ``_working_recovery``, made for this very attempt. ``whole``
+    False leaves the parts of a copy that is the rolling file itself unread: the queue decides by the facts in it."""
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.runtime_limits import explicit_execution_timeout_sec
 
@@ -775,6 +776,8 @@ def load_recovery(ctx: Any, handoff: Optional[Dict[str, Any]] = None) -> Dict[st
     source_task = str(handoff.get("source_task_id") or ctx.task_id)
     kind = str(handoff.get("source_kind") or SOURCE_WORKING)
     state = json.loads(read_actor_source_bytes(_root(ctx), source_task, handoff["source_ref"]))
+    if kind == SOURCE_WORKING and state.get("format") == WORKING_SHARED_FORMAT:  # the file itself, not its expansion
+        state = expand_working(_root(ctx), state, source_task) if whole else state["state"]
     if (kind not in {SOURCE_WORKING, SOURCE_OWNER_WAIT} or state.get("task_id") != source_task
             or int(state.get("task_attempt") or 0) != int(handoff.get("from_attempt") or -1)):
         raise ValueError("working recovery identity mismatch")
@@ -832,7 +835,7 @@ def recovery_source_for_task(root: Any, task: Dict[str, Any]) -> Dict[str, Any]:
                                        and task.get("timeout_retry_from") == predecessor):
         return {}
     return load_recovery(SimpleNamespace(task_id=task_id, drive_root=root,
-                                         budget_drive_root=task.get("budget_drive_root") or root), handoff)
+                                         budget_drive_root=task.get("budget_drive_root") or root), handoff, whole=False)
 
 
 def consume_recovery(ctx: Any, handoff: Dict[str, Any]) -> None:

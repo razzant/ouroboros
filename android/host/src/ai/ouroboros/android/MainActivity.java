@@ -52,7 +52,8 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
-        startWhenMissing = saved == null;
+        boolean toStatus = saved == null && getIntent().getBooleanExtra("status", false);  // from a Stop's own notice
+        startWhenMissing = saved == null && !toStatus;
         if (saved != null) pendingDownload = saved.getString("pending_download");
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -196,6 +197,7 @@ public final class MainActivity extends Activity {
         root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
         startForegroundService(new Intent(this, CoreService.class).setAction("status"));
+        if (toStatus) showStatus();
         if (Build.VERSION.SDK_INT >= 33)
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::goBack);
