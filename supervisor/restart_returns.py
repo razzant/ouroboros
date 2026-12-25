@@ -63,6 +63,7 @@ def _retry_return_read(waiting, task_id, until, operation, /, *args, **kwargs):
             return operation(*args, **kwargs)
         except Exception as exc:
             looks += 1
+            exc.saved_work = task_id  # for the words of a start that ends over it (``unread_work_words``)
             over = time.monotonic() >= until if until and waiting is not None else looks > 1
             if over or not return_read_gap(exc) or until and isinstance(exc, JsonDamaged):
                 raise
@@ -70,6 +71,14 @@ def _retry_return_read(waiting, task_id, until, operation, /, *args, **kwargs):
                 if until:
                     raise RestoreStopped(task_id) from exc
                 raise
+
+
+def unread_work_words(exc: Exception) -> str:
+    """What a start that one named work's unread record ended says; ``""`` for any other failure. The queue is whole
+    then: whoever put a backup in its place would lose the newer work in it."""
+    work = getattr(exc, "saved_work", "")
+    return work and (f"What Ouroboros saved about one work ({work}) could not be read ({exc}). The saved task queue is whole, "
+                     "so do not replace it. Make sure Ouroboros can read its data folder, then restart Ouroboros.")
 
 
 def return_reader(waiting, task_id, until=0.0):
