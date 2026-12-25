@@ -1,6 +1,6 @@
 # Helpers, delegated runs, Stop, Settings
 
-Read this part before you change how a helper or a delegated run is started, watched, recorded and taken over, or how a task is stopped and its status read. It also covers what setup and Settings save. Tools, skills, the body, cleanup and Android are in chapter 06, and model calls, lost and late answers, waits and the nanny's sleep, the loop and result review in chapter 06.2. The words of both books are explained in ARCHITECTURE §10 "Words used here".
+Read this before you change how a helper or a delegated run is started, watched, recorded and taken over, how a task is stopped and its status read, or what setup and Settings save.
 
 ### Live subagents
 

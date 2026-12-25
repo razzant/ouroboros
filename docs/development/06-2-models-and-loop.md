@@ -1,6 +1,6 @@
 # Model calls, lost answers, waits, the loop, result review
 
-Read this part before you add or change a model call, its price or its repeats, what happens to an answer that is cut off, lost or late, a wait, a time limit or the pool of workers, the loop that ends a task, the review of a result, or the code that records reviews and reads their answers. Tools, skills, the body, cleanup and Android are in chapter 06, and helpers, delegated runs, Stop and Settings in chapter 06.1. The words of both books are explained in ARCHITECTURE §10 "Words used here".
+Read this before you add or change a model call, its price or its repeats, what happens to an answer that is cut off, lost or late, a wait, a time limit or the pool of workers, the loop that ends a task, the review of a result, or the code that records reviews and reads their answers.
 
 ### LLM call rules
 
