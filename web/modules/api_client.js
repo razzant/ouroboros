@@ -675,7 +675,7 @@ export const apiClient = {
     uiContributions: (init = {}) => fetchJson('/api/ui/contributions', { cache: 'no-store', ...init }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nResponse`. */
     // `last`: the tag this window last showed, for a start that cannot read the settings which hold the choice.
-    uiI18n: (last = '') => fetchJson('/api/ui/i18n', { cache: 'no-store', ...(last ? { headers: { 'X-Ouroboros-Language': last } } : {}) }),
+    uiI18n: (last = '') => fetchJson('/api/ui/i18n', { cache: 'no-store', ...(last ? { headers: { 'X-Ouroboros-Language': last } } : {}) }, { requireBody: true }),
     /** @param {string|Object} payload — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nLanguageRequest`. */
     saveUiLanguage: (payload) => jsonPost('/api/ui/i18n/language', typeof payload === 'string' ? { language: payload } : payload),
     /** @param {Object} payload — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nMissingRequest`. */
