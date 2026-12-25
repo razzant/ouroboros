@@ -135,6 +135,7 @@ ouroboros/quiz_input_facts.py — reads the facts a late answer carries, without
 ouroboros/answer_facts.py — words an answered card for every reader; a press without text is an act (`owner_press`, §6.7 "Owner routing verbs")
 ouroboros/owner_source.py — finds the exact message, answer or press of my human that a task refers to (§6.7 "Owner routing verbs")
 ouroboros/model_wait.py — lets a live task wait for quota or a login and keeps the one clock of its running time (§6.8 "Quota and auth waits")
+ouroboros/reply_wait.py — tells the chat that asked what its reply waits for, and once that the model answers (§6.8 "Quota and auth waits")
 ouroboros/owned_shutdown.py — stops what `state/owned_processes.json` lists when the server ends and says why in `state/shutdown_entry.json` (§9 "Process custody")
 ouroboros/process_custody.py — starts long-lived processes (`spawn_supervised`, `state/process_ledger.jsonl`), ends orphans except `retained_purposes` (§9 "Process custody")
 ouroboros/launch_custody.py — joins the records of a service start into what still runs, stops a kept service by its id (§9 "Process custody")

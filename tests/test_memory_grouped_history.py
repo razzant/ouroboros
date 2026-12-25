@@ -386,7 +386,7 @@ def test_legacy_telegram_mirror_credits_only_whole_words_and_an_exact_read(root,
     assert not view.room["lane1"][1]["immune"]
     assert mirrored["text"] in whole and mirrored["text"] in other and mirrored["text"] not in pointer
     address = view.room["lane1"][1]["address"]
-    assert address in pointer
+    assert shared.short(root, mirrored) in pointer
 
     ctx = _reader(root)
     ctx.active_context_mode = "max"
@@ -525,5 +525,6 @@ def test_first_room_appearance_breaks_a_gist_tie_at_one_physical_position(root, 
     assert opened["1"][-1] == opened[str(other)][-1]
     gist = view.room["lane1"][0]["gist"]
     assert (gist["room_id"], gist["address"], gist["established"]) == (str(other), address, True)
-    assert f"memory_read(room_id='{other}', rows=true, from='{address}', to='{address}')" in folded
+    shown = shared.short(root, finish)
+    assert f"memory_read(room_id='{other}', rows=true, from='{shown}', to='{shown}')" in folded
     assert finish["text"] in readback
