@@ -293,7 +293,7 @@ def _context_capacity_terminal(unfit: Any) -> Tuple[str, Dict[str, Any], Dict[st
     else:
         subject = "This work's start" + (", with the development handbook it requires (about {book} tokens)," if book else
                                         " using a reference to the original input" if rescue else "")
-        # Beside the handbook the number is only the least: a wider window shows more of my memory with it (#4352).
+        # Beside the handbook the number is only the least: a wider window shows more of my view with it (#4352).
         key = "estimate" if measured and not book else "need"
         values.update({key: f"{need:,}", **({"book": f"{book:,}"} if book else {})})
         template = (subject + (" was estimated at {estimate}" if key == "estimate" else " needs at least {need}")
@@ -323,7 +323,7 @@ def _context_capacity_terminal(unfit: Any) -> Tuple[str, Dict[str, Any], Dict[st
         said = "This task directly requires the whole development handbook"
         said += ("; without it the start fits." if unfit.ordinary_view_fits else
                  ". The handbook alone exceeds the input available on this route.")
-        said += " A wider window shows more of my memory and can need more."
+        said += " A wider window shows more beside it and can need more."
     inside = [("core, request and tools", unfit.fixed_input_tokens - book), ("handbook", book),
               ("further memory", unfit.memory_view_tokens)]
     facts = (f"Measured, in tokens: input {'' if measured else 'at least '}{unfit.estimated_input_tokens:,} ("
