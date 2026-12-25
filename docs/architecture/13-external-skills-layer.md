@@ -2,7 +2,7 @@
 
 Skills give me new tools, scripts and screens. I find them with `skill_search`, add them with `skill_install` and have them checked with `skill_review`.
 
-Switching a skill on does not by itself let it run ("Skill gates"). Telegram, desktop actions, letters to other agents and live calls stand in §13.1.
+"Skill gates" below says what a skill needs before it runs. Telegram, desktop actions, letters to other agents and live calls stand in §13.1.
 
 ### Finding and using a skill
 
@@ -42,6 +42,7 @@ The ledger keeps the verdict, and the gate below decides from its copy, `review.
 | Failed preflight | not admitted | not admitted |
 
 - To accept files myself after an edit, I need an earlier verdict of reviewers on this skill; one without findings is enough. After a review that ended without a verdict I need that review's reference (`review_reference`). A review that is still running does not count.
+- For an installed skill it is not asked whether the reviewers had the files. A review without blockers admits them even if its only reviewer, without tools, got just an index because the files did not fit.
 - The **preflight** is the part of the check that needs no model. A preflight failure stays `PENDING`, never overridable `BLOCKERS`: my own acceptance runs this check again and does not help while it fails, because a failed check is a fact about the files, not an opinion (`preflight_failed`).
 - Two kinds of skill follow the right-hand column until a new release is installed, even if their source required a review: one whose install record was converted from an older format, and one that my human updated with "Update without review" (`owner_skip`), even after an edit has voided the acceptance that this update gave.
 - In Cyber Pro, the widest level of Access, the gate informs me and stops nothing, neither a skill whose preflight failed nor the publishing of one (§6). But this level by itself grants a skill no key and no permission, and my own judgment stays (BIBLE P0, P3).

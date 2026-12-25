@@ -411,6 +411,27 @@ def journal(ctx: Any, run_id: str) -> list:
             and row.get("frame", {}).get("source_task_id") != sender]
 
 
+def author_wrote_to(root: Any, run_id: str) -> list:
+    """What a review discloses of its own run: messages from the work it checks that landed, or may have, while the reviewer
+    worked, in the stopped runs it continues too (it still holds their words); my human's words are not among them. Read
+    once, when the seat settles, and never raises: the answer is paid for, and an unreadable journal is said to be unknown."""
+    sent, seen = 0, set()
+    try:
+        with store.open_store(root, write=False) as txn:
+            while run_id and run_id not in seen:
+                seen.add(run_id)
+                sent += sum(row.get("outcome") in {"delivered", "accepted", *PLACEMENT_REPLAYS}
+                            and not row["frame"].get("owner_words") for row in txn.set_rows(_set(run_id)).values())
+                run_id = str((txn.custody_row(run_id) or {}).get("continuation_of") or "")
+    except Exception:  # noqa: BLE001
+        log.warning("messages into review runs %s could not be read", seen, exc_info=True)
+        sent = None
+    return [] if sent == 0 else [{
+        "kind": "capability_delta", "requested": "a reviewer nobody writes to while it works", "author_wrote_to_it": sent,
+        "effective": f"messages from the work it checks: {sent}" if sent else "unknown: its messages could not be read",
+        "reason": "author_wrote_to_it" if sent else "messages_unread"}]
+
+
 def starter(root: Any, run: Any) -> Any:
     """The run's starter as a placer context (the host's, the body's): its frames name it."""
     from types import SimpleNamespace

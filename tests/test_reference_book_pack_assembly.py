@@ -105,13 +105,14 @@ def test_the_declared_files_choose_the_chapters_however_the_plan_spells_them():
 
 
 def test_a_section_that_names_a_module_only_by_its_function_is_found():
-    """``owner_hurry.plan_gate_decision``: the rule that a pending answer of the council never holds the final one stands
-    in the planning chapter, which does not own that module. A one-word module (``loop.py``) is a common word."""
+    """``worker_chat_lane.admit_owner_turn``: the rule that words written while the runtime stops are saved stands in the
+    shutdown chapter, which does not own that module. A one-word module (``loop.py``) is a common word."""
     from ouroboros.tools.book_matches import mentions, touched_names
 
-    text = _prompts("ouroboros/owner_hurry.py").packet()
-    assert "owner_hurry.plan_gate_decision" in text.split("## What the books say about the files this plan declares", 1)[1]
+    text = _prompts("supervisor/worker_chat_lane.py").packet()
+    assert "worker_chat_lane.admit_owner_turn" in text.split("## What the books say about the files this plan declares", 1)[1]
     names = touched_names(["ouroboros/owner_hurry.py", "ouroboros/loop.py"])
+    assert mentions("`owner_hurry.plan_gate_decision` alone", names) == (1, 1)
     assert mentions("`owner_hurry.plan_gate_decision` and `owner_hurry.py`", names) == (1, 1)
     assert mentions("the loop. It ends; `loop.run` too, `owner_hurry.json`, and my_owner_hurry.gate", names) == (0, 0)
 
