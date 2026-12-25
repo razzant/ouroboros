@@ -1090,18 +1090,19 @@ def assign_tasks() -> None:
         _WORKER_LIFECYCLE_LOCK.release()
 
 
-def _a_stop_ends_it(task: Dict[str, Any], intents: Dict[str, Any], unseen: Optional[list]) -> bool:
-    """Whether a Stop owns a queued row's end: its own, or an immediate one over the tree above it whose sweep has not
-    reached the row yet. Its custody saves what the work left, so the money writes no end there. A Stop nobody can
-    read now counts as one: the row waits for the next pass."""
-    from ouroboros.cancel_intents import ancestor_stop_pending, strict_parent_reader
+def _a_stop_ends_it(task: Dict[str, Any]) -> bool:
+    """Whether a Stop owns a queued row's end, asked under the Stops' own lock before the money writes one: the row's own,
+    or a cascade over the tree above it that has not reached the row yet (a Wrap up's too: it stops the helpers at once).
+    Its custody saves what the work left, which nobody does after an end. A Stop that cannot be read now counts as one:
+    the row waits for the next pass."""
+    from ouroboros.cancel_intents import ancestor_stop_pending, read_active_intents, strict_parent_reader
 
     task_id, parent = str(task.get("id") or ""), str(task.get("parent_task_id") or "").strip()
-    stored = strict_parent_reader(_pool().DRIVE_ROOT)
+    (intents, unseen), stored = read_active_intents(_pool().DRIVE_ROOT), strict_parent_reader(_pool().DRIVE_ROOT)
     try:
-        return task_id in intents or ancestor_stop_pending(
+        return task_id in intents or task_id in _pool().STOP_OWED or ancestor_stop_pending(
             task_id, str(task.get("root_task_id") or task_id), intents, unseen,
-            lambda above: parent if above == task_id else stored(above))
+            lambda above: parent if above == task_id else stored(above), wrap_up=True)
     except Exception:
         log.debug("Whether a Stop covers queued task %s cannot be read now", task_id, exc_info=True)
         return True
@@ -1109,7 +1110,8 @@ def _a_stop_ends_it(task: Dict[str, Any], intents: Dict[str, Any], unseen: Optio
 
 def _assign_before_capacity():
     """Return None to stop the tick, _CONVERSATION_ONLY for the project fence, else the project pass."""
-    from ouroboros.cancel_intents import read_active_intents
+    from ouroboros.cancel_intents import cancellation_projection_lock
+    from ouroboros.store import acquisition_budget
     from ouroboros.store_hot_facts import statuses_ahead
     from ouroboros.task_results import (STATUS_CANCELLED, STATUS_FAILED, STATUS_SCHEDULED,
                                         observed_cancel_axes, write_task_result)
@@ -1156,15 +1158,13 @@ def _assign_before_capacity():
         return None
     with _queue_lock:
         if any(answer is True for answer in _PAID_AT_LIMIT.values()):  # a payer's reached limit refuses a row
-            planned, stops = [], read_active_intents(_pool().DRIVE_ROOT)  # one may have come while the money was asked
+            planned = []
             for task in _pool().PENDING:
                 if fenced and not resumes_on_lane(task) or _pool()._invalid_depth_deferred(task, unresolved_invalid_id_set):
                     continue  # (a fenced pool's own rows wait for Restart)
                 task_id = str(task.get("id") or "")
                 if not _asked(task, remaining) or _PAID_AT_LIMIT.get(task_id) is not True:
                     continue  # owner 2A: $0 work is neither paused nor stripped of its grant; undecided waits a tick
-                if _a_stop_ends_it(task, *stops):
-                    continue
                 if isinstance(task.get("_budget_pause_resume"), dict):
                     # Money vanished between the grant and this dispatch: the
                     # single-use grant returns to its exact pause, never to a
@@ -1234,13 +1234,16 @@ def _assign_before_capacity():
                                     "explicit Resume continues the same task."),
                             **cost_fields,
                         )
-                    else:
-                        write_task_result(
-                            result_root, task_id, STATUS_FAILED,
-                            reason_code="budget_exhausted", resource_limit=pause,
-                            result="Budget exhausted after prior dispatch; cancel or start a new run.",
-                            **cost_fields,
-                        )
+                    else:  # no Stop is accepted between this look and the end; a lock that is busy leaves both to the next pass
+                        with cancellation_projection_lock(_pool().DRIVE_ROOT, wait=False), acquisition_budget(0):
+                            if _a_stop_ends_it(task):
+                                continue
+                            write_task_result(
+                                result_root, task_id, STATUS_FAILED,
+                                reason_code="budget_exhausted", resource_limit=pause,
+                                result="Budget exhausted after prior dispatch; cancel or start a new run.",
+                                **cost_fields,
+                            )
                         _pool()._emit_task_done_terminal(
                             task, task_id, "failed", reason_code="budget_exhausted",
                             cost_fields=cost_fields,

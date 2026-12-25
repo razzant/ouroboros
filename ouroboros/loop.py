@@ -866,9 +866,9 @@ def _load_working_recovery(ctx: Any, messages: List[Dict[str, Any]]) -> Dict[str
             raise ValueError("working recovery locator is unusable")
         return state
     except Exception as exc:
+        log.warning("Working recovery source unusable for %s", getattr(ctx, "task_id", ""), exc_info=True)
         if kept.get("_working_handoff") and kept["_working_handoff"] == getattr(ctx, "working_recovery", None):
             return kept  # verified then, from the same source: a read that fails now takes nothing from it
-        log.warning("Working recovery source unusable for %s", getattr(ctx, "task_id", ""), exc_info=True)
         ctx.working_recovery = None  # a lost source still precedes this start
         from ouroboros.external_runs import ANY_MAY_STILL_RUN  # this door can name no run of the lost work
         messages.append({"role": "user", "content": (

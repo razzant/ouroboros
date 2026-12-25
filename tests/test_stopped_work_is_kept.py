@@ -80,11 +80,13 @@ def test_a_parked_tasks_stop_saves_its_edits_first(env, tmp_path_factory, monkey
     assert ended["artifact_attribution"] == "shared_unproven"  # whose edits they are stays unproven, and said so
 
 
-@pytest.mark.parametrize("stop", ["over_the_tree", "unread_a_second_time", "over_the_parent_alone"])
+@pytest.mark.parametrize("stop", ["over_the_tree", "wrap_up_over_the_tree", "while_its_history_is_read",
+                                  "unread_a_second_time", "over_the_parent_alone"])
 def test_a_spent_limit_writes_no_end_over_a_stop_that_is_on_its_way(env, tmp_path_factory, monkeypatch, stop):
     """A helper that ran waits in the queue with no saved state, the money is gone, and its parent's whole work was
     stopped a moment ago: the pass that asks for money met the helper before the Stop did, and its edits were in no
-    result. A Stop whose second reading fails is still a Stop. One of the parent alone leaves the helper to the money."""
+    result. A Wrap up of the whole work stops its helpers too, a Stop may come while the pass still counts, and one whose
+    second reading fails is still a Stop. One of the parent alone leaves the helper to the money."""
     from ouroboros import usage_admission
     from supervisor import state
     from supervisor.worker_assignment import _assign_before_capacity
@@ -96,8 +98,17 @@ def test_a_spent_limit_writes_no_end_over_a_stop_that_is_on_its_way(env, tmp_pat
     write_task_result(env.root, "lead", "running", root_task_id="lead", chat_id=7)
     write_task_result(env.root, TASK, "scheduled", chat_id=7, **family, **fields)
     target = TASK if stop == "unread_a_second_time" else "lead"
-    ci.request_cancel(env.root, target, source="http_cascade", requested_by="owner",
-                      **({"scope": ci.SCOPE_CASCADE} if stop == "over_the_tree" else {}))
+
+    def press():
+        ci.request_cancel(env.root, target, source="http_cascade", requested_by="owner",
+                          **({"scope": ci.SCOPE_CASCADE} if "tree" in stop or "history" in stop else {}),
+                          **({"requested_stop_policy": ci.STOP_POLICY_FINALIZE} if "wrap_up" in stop else {}))
+
+    if stop == "while_its_history_is_read":
+        counted = env.workers.reconstruct_task_cost
+        monkeypatch.setattr(env.workers, "reconstruct_task_cost", lambda *a, **k: (press(), counted(*a, **k))[1])
+    else:
+        press()
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
     monkeypatch.setattr(usage_admission, "global_limit_refusals", lambda rows, **_k: dict.fromkeys(rows, True))
     with monkeypatch.context() as failing:
@@ -117,6 +128,8 @@ def test_a_spent_limit_writes_no_end_over_a_stop_that_is_on_its_way(env, tmp_pat
         assert (waiting["status"], waiting["reason_code"], env.workers.PENDING) == ("failed", "budget_exhausted", [])
         return
     assert waiting["status"] == "scheduled" and env.workers.PENDING == [row], waiting
+    if "wrap_up" in stop:
+        return  # its own rail stops the helpers and lets the parent finish
     env.q.drive_cancel_intent_scope(target)
     ended = load_task_result(env.root, TASK)
     assert (ended["status"], ended["artifact_status"]) == ("cancelled", "ready_with_changes"), ended

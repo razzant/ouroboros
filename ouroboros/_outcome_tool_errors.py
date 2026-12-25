@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 import pathlib
 import posixpath
-from itertools import zip_longest
 from typing import Any, Dict, List
 
 SAFETY_HELD_STATUSES = frozenset({"safety_returned", "safety_unavailable"})  # a call Safety returned or could not read
@@ -322,8 +321,8 @@ def _listed(value: Any) -> list | None:
 
 
 def _user_file_basenames(args: Dict[str, Any]) -> set[str]:
-    """Lowercased file basenames declared in a write call's ``path`` and ``files[]``."""
-    candidates = [args.get("path")]
+    """Lowercased file basenames a write call writes: its ``files[]``, else its ``path``."""
+    candidates = [] if args.get("files") else [args.get("path")]
     candidates.extend(entry.get("path") for entry in _listed(args.get("files")) or [] if isinstance(entry, dict))
     return {
         pathlib.PurePath(str(candidate or "")).name.lower()
@@ -401,8 +400,10 @@ def _call_files(call: Dict[str, Any], *, copied: bool = False) -> tuple[set[tupl
         left = [str(rel) for key in ("changed_paths", "unchanged_paths") for rel in meta.get(key) or ()]
         if left and meta.get("resolved_root"):  # however the other call spelled the file
             left += [f"{meta['resolved_root']}/{rel}" for rel in left]
-        if copied:  # by the names it was called with: a bare one landed in a folder its receipt names
-            left = [path for path in paths if isinstance(path, str) and _copy_made(path, meta)]
+        if copied:  # by their order, when each file it was asked for has its row; else nobody knows whose copy is whose
+            asked = [path for path in paths if isinstance(path, str)]
+            left = [path for path, copy in zip(asked, meta.get("changed_versions") or ()) if copy
+                    ] if len(asked) == len(meta.get("changed_paths") or ()) else []
     else:
         folder = str(args.get("cwd") or "").replace("\\", "/").rstrip("/")
         root, _, inside = folder.partition("/")
@@ -422,14 +423,6 @@ def _call_files(call: Dict[str, Any], *, copied: bool = False) -> tuple[set[tupl
 
     named, written = ({key(path) for path in listed if isinstance(path, str) and path.strip()} for listed in (paths, left))
     return named, written
-
-
-def _copy_made(path: str, meta: Dict[str, Any]) -> bool:
-    """Whether every row of the write's receipt that can be this file holds the digest of its copy in the result."""
-    name = "/" + posixpath.normpath(path.strip().replace("\\", "/")).lstrip("/")
-    copies = [copy for rel, copy in zip_longest(meta.get("changed_paths") or (), meta.get("changed_versions") or ())
-              if name.endswith(f"/{rel}") or f"/{rel}".endswith(name)]
-    return bool(copies) and all(copies)
 
 
 def _landed_files(call: Dict[str, Any], named: set, written: set, *, registered: bool) -> set[tuple[str, str]]:

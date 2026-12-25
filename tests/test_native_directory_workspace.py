@@ -355,18 +355,31 @@ def test_native_directory_capture_fails_when_it_cannot_hold_an_output(tmp_path, 
     assert not load_effective_task_result(drive, "child").get("child_result_disposition")
 
 
-@pytest.mark.parametrize("first", ["there", "locked_for_a_moment", "freed"])
+@pytest.mark.parametrize("first", ["there", "locked_for_a_moment", "freed", "a_link_now", "an_index_now"])
 def test_a_registered_output_one_look_could_not_open_is_still_the_tasks(tmp_path, monkeypatch, first):
     """A file locked for a moment was left out of the snapshot, and the other one looked like all the task had made. One
-    that is no longer in the store is no output to hold."""
+    that is no longer in the store is no output to hold, and neither is a link in its place, or a file the store reads
+    as the index of a database that came later."""
+    import sqlite3
+
     from ouroboros.confined_files import ConfinedDirectory
 
     workspace, drive, task, _parent, output_ctx = _setup(tmp_path, monkeypatch)
-    for name in ("first.txt", "second.txt"):
-        (workspace / name).write_text(name, encoding="utf-8")
-        stored = copy_file_to_task_artifacts(output_ctx, workspace / name)
-        if first == "freed" and name == "first.txt":
-            (task_artifacts_dir(drive, "child") / stored["name"]).unlink()
+    names = ["first.db-shm", "first.db"] if first == "an_index_now" else ["first.txt", "second.txt"]
+    for folder, name in zip(("one", "two"), names):
+        (workspace / folder).mkdir()
+        (workspace / folder / name).write_text(name, encoding="utf-8")
+        if name == "first.db":
+            (workspace / folder / name).unlink()
+            with sqlite3.connect(workspace / folder / name) as made:
+                made.execute("create table t (x)")
+            made.close()
+        stored = task_artifacts_dir(drive, "child") / copy_file_to_task_artifacts(output_ctx, workspace / folder / name)["name"]
+        if name == names[0] and first in ("freed", "a_link_now"):
+            stored.unlink()
+            if first == "a_link_now":
+                stored.symlink_to(tmp_path / "elsewhere.txt")
+                (tmp_path / "elsewhere.txt").write_text("not the task's", encoding="utf-8")
     opened, locks = ConfinedDirectory.open_for_read, ["first.txt"] if first == "locked_for_a_moment" else []
 
     def locked_once(self, name):
@@ -379,7 +392,8 @@ def test_a_registered_output_one_look_could_not_open_is_still_the_tasks(tmp_path
     finalize_task_artifacts(drive, task)
     manifest = json.loads((task_artifacts_dir(drive, "child") / "workspace_patch.json").read_text(encoding="utf-8"))
     assert manifest["status"] == "ready"
-    assert [row["name"] for row in manifest["registered_outputs"]] == ["first.txt", "second.txt"][first == "freed":]
+    kept = names[first in ("freed", "a_link_now", "an_index_now"):]
+    assert [row["name"] for row in manifest["registered_outputs"]] == kept
 
 
 @pytest.mark.parametrize("fault", ["unreadable", "damaged"])

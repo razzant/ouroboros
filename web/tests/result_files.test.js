@@ -297,7 +297,7 @@ test('a file left out of the result is named in the Files row', () => {
     const rare = { path: 'late.txt', reason: 'gone or unreadable when the patch was made' };
     const alias = { path: 'LATE.txt', reason: 'same workspace entry as a recovery-only path' };
     assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [{ ...manifest, left_out: [rare, alias], left_out_total: 2 }] }), true);
-    assert.match(render(record.items[0].resultArtifacts), /late\.txt: gone or unreadable when the result was saved<.*LATE\.txt: another name of a file/);
+    assert.match(render(record.items[0].resultArtifacts), /late\.txt: gone or unreadable when the result was saved<.*LATE\.txt: another name of a file that was kept separately/);
     // A result that left nothing out, or was written before the fact was kept, says nothing of it.
     assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [{ ...manifest, left_out: undefined }] }), true);
     assert.doesNotMatch(render(record.items[0].resultArtifacts), /Not included/);
