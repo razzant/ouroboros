@@ -250,8 +250,9 @@ def normalize_subagents_mode(value: Any) -> str:
 
 
 def normalize_task_review_mode(value: Any) -> str:
+    """A blank stays one: nobody chose it, so what the launch says still counts."""
     text = mode_word(value)
-    return text if text in VALID_TASK_REVIEW_MODES else str(SETTINGS_DEFAULTS["OUROBOROS_TASK_REVIEW_MODE"])
+    return text if not text or text in VALID_TASK_REVIEW_MODES else str(SETTINGS_DEFAULTS["OUROBOROS_TASK_REVIEW_MODE"])
 
 
 VALID_SAFETY_MODES = ("full", "light", "off")

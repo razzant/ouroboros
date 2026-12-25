@@ -375,7 +375,8 @@ def get_deliverables_root() -> str:
 
 
 def get_task_review_mode() -> str:
-    return normalize_task_review_mode(runtime_setting("OUROBOROS_TASK_REVIEW_MODE", ""))
+    default_val = str(SETTINGS_DEFAULTS["OUROBOROS_TASK_REVIEW_MODE"])
+    return normalize_task_review_mode(runtime_setting("OUROBOROS_TASK_REVIEW_MODE", "")) or default_val
 
 
 FLAG_SETTING_KEYS = ("OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS", "OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS",
