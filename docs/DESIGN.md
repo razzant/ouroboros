@@ -835,7 +835,7 @@ Acceptance proves neither task start nor model receipt.
 
 The Update indicator is a flat capsule (a shadow made it look lower than the adjacent version), trailing in the version row and centred on the Settings gear. Green means offered, amber local changes, error failed/refused/rolled back, neutral other states including restart. A short word names the control (`Update`, `Updating…`, `Restoring…`, `Restart`, `Unfinished`, `Failed`, `Unclear`); the tooltip explains it. A stopped resolution shows a bell with no close. Failed or unconfirmed attempts have a separate ×: dismissing hides only that attempt in this browser and reveals any waiting offer.
 
-Announce a new build, including Development, once per browser profile and address, when its toast and action are visible. It stays until dismissed or superseded. Without shared storage only the page remembers; a reload or another window can announce it again. Toast action and capsule open Dashboard › Updates; neither installs. The phone's drawer dot follows §10.
+Announce each build (Development too) once per browser profile and address: a visible toast with its action or an enabled Update in view on Updates. Opening Updates from either list dismisses the toast; so do × and supersession. Without shared storage only this page remembers. Toast and capsule open Dashboard › Updates; neither installs. Drawer dot: §10.
 
 What's new leads with the description or its state: missing and unread differ. A failed check gives its reason; saved words may still be shown as last known. Label earlier prose as partial in the panel; confirmation shows only its exact range. On both surfaces review history belongs only in Details, where it cannot be mistaken for the description: count and name the range's observed merges and locally recorded commits over FAIL or no verdict, even without prose. Don't count earlier PASS or absent receipts; name the number of unread older receipts, and never imply clean from silence.
 
@@ -4149,9 +4149,9 @@ Telegram, and nothing depends on a haptic (`web/modules/haptics.js`).
 
 A jump leaves a named page layer under overlays in `web/modules/layers.js`. Every move except a sidebar/drawer
 choice, section list row or tab is a jump. Jumps stack; sidebar/drawer choices clear returns; section choices keep
-them. Jumps land at their row or top, a key's on its Back; Back/sidebar restore place. Drawer, Project, section levels, Files'
-preview and a place's sheet (a question over it one layer more) share this stack. Escape, browser, system, mouse, Telegram and ⌘[ (Ctrl+[ elsewhere) use one Back: popup
-first, then top layer. Dialogs, menus and the work list keep their dismissal; Escape clears a filled search first.
+them. Jumps land at their row or top, a key's on its Back; Back/sidebar restore place. Drawer, Project, section levels,
+Files' preview and modal windows share this stack. Escape, browser, system, mouse, Telegram and ⌘[ (Ctrl+[ elsewhere)
+use one Back: top popup or layer only, a question before its sheet. Each keeps its own dismissal; Escape clears a filled search first.
 × and the scrim close their layer; a Project reached by a jump closes by ×, its scrim or Back to where the jump
 was pressed. A Project covering Main (phone card or finger's docked column) is modal, with
 the docked sidebar live and covered room inert once it arrives. Modal layers make the shell inert, never overlays;

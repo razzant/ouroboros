@@ -6,9 +6,11 @@ import {
     HEADER_PLACEHOLDER as MASK, bindHeaderFields, canonicalServerId, credentialPayload, headerDraftRows, headerImportFacts,
     headerKeepsSavedValues, headerSubmission, keptHeaderNames, renderHeaderFields, serverIdentity, settleHeaderRows, validateHeaderFields,
 } from '../modules/mcp_header_fields.js';
-import { endpointChange } from '../modules/mcp_import_dialog.js';
+import { endpointChange, openMcpImportDialog } from '../modules/mcp_import_dialog.js';
 import { applyPayload, pendingMisses, tx } from '../modules/i18n.js';
+import { setup } from './dashboard_dom_fixture.js';
 import { buttonsIn } from './helpers/button_html.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 class El {
     constructor(doc, value = '') {
@@ -298,6 +300,16 @@ test('address changes are disclosed as origins only', () => {
     assert.equal(endpointChange('https://a.example/v1', 'not an address'), null);
     assert.deepEqual(endpointChange('http://a.example/mcp', 'https://a.example/mcp'),
         { from: 'http://a.example', to: 'https://a.example', sameOrigin: false });
+});
+
+test('the mcp.json import is one layer over the page: Back cancels it and applies nothing', async (t) => {
+    const layers = shellStack(t);
+    const { document } = setup(t);
+    const answer = openMcpImportDialog({ draftServers: () => [], draftFreshness: () => '', draftUrl: () => '',
+        onApply: () => assert.fail('Back applies nothing') });
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === document.body.querySelector('[role="dialog"]')], [1, true]);
+    layers.back('host-back');
+    assert.deepEqual([await answer, document.body.children.length, layers.size()], [null, 0, 0]);
 });
 
 test('a header row added here and not saved yet is discarded; a saved header is removed', async () => {

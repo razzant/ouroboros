@@ -4,10 +4,11 @@
 // tone following the chosen card. Cancel, Close, the backdrop, Escape and a newer
 // dialog never confirm. Add source is the one two-step flow (address, then what
 // was found with the one-time trust choice).
-import { openConfirmDialog } from './confirm_dialog.js';
+import { captureQuestionPlace, mountQuestion, openConfirmDialog } from './confirm_dialog.js';
 import { apiClient, skillSourcesApi } from './api_client.js';
 import { openModalDialogs } from './ui_helpers.js';
 import { bindDialogFocus, bindMenu } from './ui_interactions.js';
+import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { saidMetaParts } from './harness_presentation.js';
 import { fmt, tx } from './i18n.js';
@@ -17,11 +18,8 @@ import {
     sourceWords, statusHtml, skillTitle, updateRejectionSentence, versionText,
 } from './skill_presentation.js';
 
-let activeClose = null;
-
-/** Mount one modal on the shared dialog chrome; `close(value)` settles it once. */
+/** Mount one modal on the shared dialog chrome, over the skill's sheet where one asked it; `close(value)` settles it once. */
 function mountDialog({ title, bodyHtml = '', wide = false, onSettle }) {
-    if (activeClose) activeClose();
     const backdrop = document.createElement('div');
     backdrop.className = 'ui-modal-backdrop confirm-dialog-backdrop';
     backdrop.innerHTML = `
@@ -36,35 +34,28 @@ function mountDialog({ title, bodyHtml = '', wide = false, onSettle }) {
     let settled = false;
     let disposeFocus = null;
     const dialog = backdrop.querySelector('[role="dialog"]');
-    // Over a sheet it lies in the sheet's top layer (confirm_dialog.js `host`): the system's Back ends it and leaves the
-    // sheet, and a sheet that closes takes it along.
-    const host = openModalDialogs(globalThis.document).at(-1);
-    const ends = (event) => {
-        if (event.target !== host) return;
-        if (event.type === 'cancel') { event.preventDefault(); event.stopImmediatePropagation(); }
-        cancel();
-    };
-    const close = (value) => {
+    const close = (value, focus) => {
         if (settled) return;
         settled = true;
-        for (const type of ['cancel', 'close']) host?.removeEventListener(type, ends, true);
-        if (activeClose === cancel) activeClose = null;
-        disposeFocus?.();
+        mounted.dispose();
+        disposeFocus?.(focus);
         backdrop.remove();
         onSettle(value);
     };
-    const cancel = () => close(null);
+    const cancel = (focus) => close(null, focus);
     backdrop.addEventListener('click', (event) => {
         if (event.target === backdrop || event.target.closest('[data-dialog-cancel]')) cancel();
     });
-    for (const type of ['cancel', 'close']) host?.addEventListener(type, ends, true);
-    (host || document.body).appendChild(backdrop);
-    activeClose = cancel;
+    const mounted = mountQuestion(backdrop, cancel, { form: true });  // one for all its steps; each step binds its own focus below
     return {
         backdrop, dialog, close, cancel,
         body: dialog.querySelector('.ui-modal-body'),
         actions: dialog.querySelector('.ui-modal-actions'),
-        focus(initial) { disposeFocus?.({ restoreFocus: false }); disposeFocus = bindDialogFocus(dialog, { initialFocus: initial, onEscape: cancel }); },
+        focus(initial) {
+            if (settled) return;
+            disposeFocus?.({ restoreFocus: false });
+            disposeFocus = bindDialogFocus(dialog, { initialFocus: initial, returnFocus: mounted.returnFocus, onEscape: cancel });
+        },
     };
 }
 
@@ -135,8 +126,14 @@ export function openChoiceDialog({ title, lead = '', choices = [], selected = ch
     });
 }
 
-/** Skip review: the owner's attestation of these exact files (B5). */
-export function openSkipReviewDialog({ name, sourceName = '', owner = '', permissions = [], label = 'Skip review' } = {}) {
+/** Capture where an action started, for either a shared confirmation or a Skills choice after a read. */
+export function captureSkillQuestion(readPage) {
+    const here = captureQuestionPlace(readPage);
+    return (options, open = openConfirmDialog) => here() ? open(options) : null;
+}
+
+/** Skip review (B5) asks about the exact files the action read. */
+export function openSkipReviewDialog({ name, sourceName = '', owner = '', permissions = [], label = 'Skip review' }) {
     const from = sourceName ? ` It comes from {source}${owner ? ', by {owner}' : ''}.` : '';
     const uses = permissionWords(permissions);
     const turnOn = label !== 'Skip review';
@@ -354,9 +351,10 @@ export function trustChoices(name = '') {
     ];
 }
 
+/** A form like the others here: an alert that comes late leaves the name being typed whole. */
 export function openRenameSourceDialog(source) {
     return openConfirmDialog({ title: fmt('Rename {source}', { source: sourceWords(source.name) }), body: 'The name is shown on its skills’ cards.',
-        input: true, initialValue: source.name, confirmLabel: 'Rename' });
+        input: true, initialValue: source.name, confirmLabel: 'Rename', form: true });
 }
 
 export function openRemoveSourceDialog(source, installedNames = []) {
@@ -573,19 +571,51 @@ export function openFirstStartDialog(rows = []) {
             }
             host.close(out);
         });
-        host.focus(host.actions.querySelector('[data-first-ok]'));
+        // It opens by itself or after a read, so on a choice, as its siblings do: a key meant for what was open confirms nothing.
+        host.focus(() => host.body.querySelector('[aria-checked="true"]'));
     });
 }
 
-/** The Official mark's promise, opened by touch or keyboard next to the mark (no hover). */
-export function openOfficialExplanation(anchor, source = null) {
+/**
+ * The Official mark's promise, opened by touch or keyboard next to the mark (no hover). `returnFocus` finds the mark
+ * again where a late read may draw it anew under the open promise.
+ */
+export function openOfficialExplanation(anchor, source = null, returnFocus = () => null) {
     const popup = document.createElement('div');
     popup.className = 'ui-popup skills-mark-popup';
     popup.setAttribute('role', 'dialog');
     popup.setAttribute('aria-label', 'Official');
     popup.innerHTML = `<p>${escapeHtml(officialPromise(source))}</p><button type="button" class="btn btn-default btn-sm" role="menuitem" data-popup-close>Close</button>`;
     document.body.appendChild(popup);
-    const binding = bindMenu(popup, { anchor, onClose: () => popup.remove() });
+    const binding = bindMenu(popup, { anchor, onClose: () => {
+        // A repaint took the mark this opened from: focus that went nowhere else returns to the one drawn in its place.
+        const { activeElement, body } = document;  // pressing Close in WebKit leaves it on the body
+        const orphaned = !anchor.isConnected && (popup.contains(activeElement) || activeElement === body);
+        popup.remove();
+        if (orphaned) restoreFocusWithoutReveal(returnFocus());
+    } });
     popup.querySelector('[data-popup-close]').addEventListener('click', () => binding.close({ restoreFocus: true }));
     return binding;
+}
+
+let officialPress = 0;
+/**
+ * Explain a mark bound to a source from that source's row as `read` answers it (null: the neutral promise). A read may
+ * draw the mark again, before the promise opens and under it, so the press holds its source, card and view, not the node:
+ * the promise opens beside the mark then drawn and gives focus back to the latest one. The newest press is the one explained.
+ */
+export async function explainOfficialMark(mark, readPage, read) {
+    const press = ++officialPress;
+    const here = captureQuestionPlace(readPage);
+    const view = mark.closest('.skills-tab-panel');
+    const { officialSource } = mark.dataset;
+    const { skill, skillRow } = mark.closest('.skills-card').dataset;  // an installed card's own; Sources is one card without them
+    const source = await read();
+    if (press !== officialPress || !here()) return;
+    const drawn = () => [...view.querySelectorAll('[data-official-mark]')].find((node) => {
+        const card = node.closest('.skills-card').dataset;
+        return node.dataset.officialSource === officialSource && card.skill === skill && card.skillRow === skillRow;
+    });
+    const anchor = drawn();
+    if (anchor) openOfficialExplanation(anchor, source, drawn);
 }

@@ -15,6 +15,7 @@
 import { fmt, fmtInto } from './i18n.js';
 import { errorWords, setInlineStatus, setResult } from './ui_primitives.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
 import { showToast } from './toast.js';
 
@@ -308,7 +309,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
         let action = '';      // '' until a change is chosen
         let settled = false;
         let saving = false;
-        let disposeFocus = () => {};
+        let disposeFocus = () => {}, disposeLayer = () => {};
         const resultNode = q('[data-pf-error]');
         const setError = (result) => setResult(resultNode, result || {});
         const browser = mountFolderBrowser(q('[data-pf-browser]'), {
@@ -413,6 +414,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             }
             settled = true;
             browser.dispose();
+            disposeLayer();
             disposeFocus();
             backdrop.remove();
             resolve(changed);
@@ -470,6 +472,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             initialFocus: q('[data-pf-cancel]'),
             onEscape: () => finish(false),
         });
+        disposeLayer = bindDialogLayer(q('[role="dialog"]'), () => finish(false));
         load();
     });
 }
