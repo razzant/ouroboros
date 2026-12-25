@@ -629,6 +629,7 @@ ouroboros/ — agent core and shared runtime (§6)
     review_checklist.py — layered `docs/CHECKLISTS.md` (`## Header`), `checklist_fingerprint` (§6 Change review on any root)
     review_context_atlas.py — `repository_index` (no file bodies) (§6 The coupling question)
     governance_context.py — tiered governance (omitted inline bodies have explicit disposition) (§6 Governance delivery)
+    book_matches.py — which sections of my two books speak about a set of files (§6 Governance delivery)
     review_helpers.py — governance loading, checklist slicing, prompt-size SSOT, density cap
     review_binary_context.py — staged/parent Git object metadata
     scope_window.py — scope sizing (fallbacks stay disclosed, never review authority)
