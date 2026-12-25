@@ -176,6 +176,7 @@ class RunCustody:
     authority_fingerprint: str = ""
     ledger_recorded: bool = False
     settled: bool = False
+    closed_absent_store_id: str = ""  # Exact CLOSED_ABSENT, distinct from a terminal bill.
     terminal_state: str = ""  # Engine terminal observation; independent of monetary settlement.
     terminal_source: Dict[str, Any] = field(default_factory=dict)
     named_evidence: Dict[str, Any] = field(default_factory=dict)
@@ -202,6 +203,7 @@ class RunCustody:
     capture_id: str = ""
     snapshot_task_id: str = ""
     superseded_by: str = ""  # replayed: the run that continued in this run's snapshot
+    review_successor: str = ""  # bound Continue ended this review offer, not its unread evidence
     containment_disclosed: bool = False  # written once; a re-poll must not re-find
     unread_disclosed: bool = False  # settled-never-read omission named durably
     # D7: store-relative ``output_artifact`` (empty inline; see ``output_source``).
@@ -380,10 +382,10 @@ def _absence_provable(run: RunCustody, absence: Any, gateway: Any = None) -> boo
         return (not run.terminal_source and same_engine(gateway, run)
                 and (getattr(absence, "refusal_code", "") or getattr(absence, "code", "")) == "letter_not_found")
     return not run.terminal_source and same_engine(gateway, run) and (
-        not run.daemon_store_id or run.daemon_store_id == _answering_store(absence))
+        not run.daemon_store_id or run.daemon_store_id == answering_store_id(absence))
 
 
-def _answering_store(exc: Any) -> str:
+def answering_store_id(exc: Any) -> str:
     problem = getattr(exc, "problem", None)
     context = problem.get("context") if isinstance(problem, dict) else None
     named = context.get("storeId") if isinstance(context, dict) else None
@@ -622,11 +624,7 @@ def _merge_started_into(entry: RunCustody, previous: RunCustody) -> None:
 
 
 def _supersede(state: Dict[str, RunCustody], entry: RunCustody) -> None:
-    """A run that continues IN its predecessor's undisposed snapshot takes that
-    snapshot's custody over: the predecessor replays ``SUPERSEDED`` (its work rides
-    the successor's cumulative capture, so it is never applied or rejected alone).
-    Derived from the successor's STARTED row, the one durable fact of the hand-over,
-    so a start that never bound a run leaves the predecessor's obligation intact."""
+    """A bound STARTED successor takes over its predecessor's shared, undisposed snapshot."""
     prior = state.get(entry.continuation_of) if entry.capture_id and entry.continuation_of else None
     if prior is not None and prior.mode == "plan" and prior.thread_id and prior.thread_id == entry.thread_id:
         prior.superseded_by = entry.run_id  # Thread heads advance even without a writable snapshot.
@@ -797,10 +795,11 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
         if str(row.get("task_id") or "") == custody.task_id:  # only the owner's own transcript
             custody.terminal_ack_attempt = str(row.get("attempt_key") or "")
     elif kind == CLOSED_ABSENT:
-        # Closed, not settled: custody is over, the run leaves ``open_runs``.
-        # The registration survives independently (wholesale clearing here was
-        # the leak shape); no ledger row exists and none ever will.
+        # The run leaves open custody without a bill; registration release is separate.
         custody.settled = True
+        if (row.get("task_id"), row.get("invocation_id"), row.get("daemon_store_id")) == (
+                custody.task_id, custody.invocation_id, custody.daemon_store_id):
+            custody.closed_absent_store_id = custody.daemon_store_id
         custody.containment_fault = {}
     elif kind == REMOTE_COPY_RETIRED:
         custody.remote_copy_retired = True
@@ -1143,13 +1142,13 @@ def is_terminal(detail: Dict[str, Any]) -> bool:
 
 
 def retire_project(drive_root: Any, gateway: Any, custody: RunCustody, *, live_task_ids=None,
-                   recoverable_handles=()) -> str:
+                   recoverable_handles=(), read_reviews=None) -> str:
     """Serialize the replay-to-retirement decision: ``removed``, ``kept``, or "" while the duty stays."""
-    from ouroboros.delegate_registration_policy import KEPT, PROJECT_HAS_THREADS, RETIRED
-
+    from ouroboros.delegate_registration_policy import KEPT, PROJECT_HAS_THREADS, RETIRED, observe_registration_reviews
+    observed = observe_registration_reviews(drive_root, custody, read_reviews) if read_reviews else None
     with project_retirement_lock(drive_root, custody.project_id, engine=custody):
         retired, reason = retire_registration_locked(drive_root, gateway, custody, live_task_ids=live_task_ids,
-                                                      recoverable_handles=recoverable_handles)
+                                                      recoverable_handles=recoverable_handles, observed=observed)
     if retired:
         return RETIRED
     return KEPT if reason in ("persistent_registration", "registration_unproven", PROJECT_HAS_THREADS) else ""
@@ -1174,7 +1173,7 @@ def _release_registration(drive_root: Any, custody: RunCustody, **facts: Any) ->
 
 
 def retire_registration_locked(drive_root: Any, gateway: Any, custody: RunCustody, *,
-                               live_task_ids=None, recoverable_handles=()) -> Tuple[bool, str]:
+                               live_task_ids=None, recoverable_handles=(), workspace_timeout_sec=None, observed=None) -> Tuple[bool, str]:
     """Decide once under the project lock, for a durable duty or the unsent start that just created it."""
     from ouroboros.delegate_custody_current import mark_removal, removal_status, run
     from ouroboros.delegate_registration_policy import PROJECT_HAS_THREADS, REGISTRATION_IN_USE, engine_facts, registration_use, remove_custody_registration, settled_thread_refusal
@@ -1185,7 +1184,7 @@ def retire_registration_locked(drive_root: Any, gateway: Any, custody: RunCustod
         return False, "registration_store_changed"
     try:
         use = registration_use(drive_root, custody, live_task_ids=live_task_ids,
-                               recoverable_handles=recoverable_handles)
+                               recoverable_handles=recoverable_handles, **({"observed": observed} if observed else {}))
     except Exception:
         log.warning("Retirement deferred: custody unread for project %s", custody.project_id, exc_info=True)
         use = None
@@ -1202,7 +1201,7 @@ def retire_registration_locked(drive_root: Any, gateway: Any, custody: RunCustod
     if not kept:
         try:
             outcome, detail = remove_custody_registration(drive_root, gateway, custody.project_id, engine, use,
-                live_task_ids=live_task_ids, recoverable_handles=recoverable_handles)
+                live_task_ids=live_task_ids, recoverable_handles=recoverable_handles, workspace_timeout_sec=workspace_timeout_sec)
             if outcome == "held":
                 return False, detail
             if outcome == "kept":
@@ -1254,7 +1253,8 @@ def close_absent_run(drive_root: Any, gateway: Any, custody: RunCustody, reason:
             raise ClaudexorUnavailable("daemon_store_identity_unproven", "Run absence is unproven in its owning store")
         custody.settled = emit(drive_root, CLOSED_ABSENT, {
             "run_id": custody.run_id, "task_id": custody.task_id, "route": custody.route_id,
-            "project_id": custody.project_id, "reason": reason, "daemon_store_id": _answering_store(absence),
+            "project_id": custody.project_id, "reason": reason, "daemon_store_id": answering_store_id(absence),
+            "invocation_id": current.invocation_id,
         })
     # Network retirement is independent of the closed fact, outside the actor lock.
     retire_project(drive_root, gateway, custody)
@@ -1269,8 +1269,6 @@ def settle_run(drive_root: Any, gateway: Any, custody: RunCustody, detail: Dict[
     """Compatibility settlement for the panel/control owners; collection separates cleanup."""
     from ouroboros.delegate_collection import observe_run, record_terminal_money
 
-    # Keep even a repeated cancel read-back before billing. Stop never fetches
-    # output or waits for capture. A bound reviewer releases after reading it.
     try:
         observe_run(drive_root, custody, detail)
     except Exception:
@@ -1500,7 +1498,7 @@ def owned_project_registrations(drive_root: Any, state: Optional[Dict[str, RunCu
 
 
 def retire_settled_registrations(drive_root: Any, gateway: Any, *, live_task_ids=None, recoverable_handles=(),
-                                 projects=None, look=None) -> None:
+                                 projects=None, look=None, read_reviews=None) -> None:
     """Retire settled projects of this engine (only ``projects``, (engine, id) keys, when named), then owed registrations once unused.
     ``look()``: the current live ids and handles before each, None ends the pass. Idempotent, fail-soft."""
     from ouroboros.delegate_registration_policy import engine_facts, retire_owed
@@ -1516,10 +1514,12 @@ def retire_settled_registrations(drive_root: Any, gateway: Any, *, live_task_ids
         if (now := look()) is None:
             return
         try:
-            retire_project(drive_root, gateway, owner, live_task_ids=now[0], recoverable_handles=now[1])
+            retire_project(drive_root, gateway, owner, live_task_ids=now[0], recoverable_handles=now[1],
+                           **({"read_reviews": read_reviews} if read_reviews else {}))
         except Exception:
             log.warning("Registration sweep failed for project %s", project_id, exc_info=True)
-    retire_owed(drive_root, gateway, look=look, examined=by_project, projects=projects)
+    retire_owed(drive_root, gateway, look=look, examined=by_project, projects=projects,
+                **({"read_reviews": read_reviews} if read_reviews else {}))
 
 
 __all__ = [

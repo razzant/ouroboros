@@ -36,6 +36,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterator, NamedTuple, Optional, Tuple
 
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
@@ -51,14 +52,25 @@ log = logging.getLogger(__name__)
 _CREATED_REPORTED: Dict[Tuple[str, str], bool] = {}
 
 
-def review_owned_source(source: Any) -> bool:
-    """Does this custody row's durable ``source`` name a REVIEW surface?
+_OPERATOR_REVIEW_ROOT = ContextVar("operator_review_root", default="")
 
-    True for every ``review_substrate*`` spelling. The reading lives beside the
-    STARTED-row tables because ``source`` is one of their first-wins binding
-    facts, and every delegation-domain consumer of a custody row shares this
-    ONE reading of it (issue #1006).
-    """
+
+def current_operator_review_root() -> str:
+    return _OPERATOR_REVIEW_ROOT.get()
+
+
+@contextlib.contextmanager
+def operator_review_scope(root):
+    """A fresh operator review on a shared real checkout needs its own engine namespace."""
+    token = _OPERATOR_REVIEW_ROOT.set(os.path.normcase(os.path.realpath(root)) if root else "")
+    try:
+        yield
+    finally:
+        _OPERATOR_REVIEW_ROOT.reset(token)
+
+
+def review_owned_source(source: Any) -> bool:
+    """A panel seat can keep running when its author's wait ends (#1006)."""
     return str(source or "").startswith("review_substrate")
 
 
@@ -445,6 +457,15 @@ def resolve_for_start(drive, gateway, root, execution_root, access, *, minted=Fa
     prepare_workspace_use(drive, gateway, folder, engine, invocation_id, preparation)
     if bound_project_id:  # a continued thread already owns its scope; never register a substitute
         project_id, owned_id, stable, ephemeral, resolution = bound_project_id, "", True, False, bound_resolution
+    elif (operator_root := current_operator_review_root()) and not thread and not getattr(gateway, "stages_workspace", False) \
+            and os.path.normcase(os.path.realpath(root)) == operator_root:
+        from ouroboros.gateways.claudexor import engine_at_least
+
+        if not engine_at_least(str(getattr(gateway, "engine_version", "") or ""), "6.7.0"):
+            refusal = ClaudexorUnavailable("operator_review_scope_unavailable", "Use an isolated checkout with this engine")
+            refusal.delegated_start_unrequested = True
+            raise refusal
+        return "", "", False, True, None
     elif _uses_ephemeral_scope(gateway, minted=minted, thread=thread):
         return "", "", persistent, True, None
     else:
@@ -782,58 +803,110 @@ def registration_gates(drive, tasks, *ownership):
         yield reason, blocked_task, line.close
 
 
-def review_read_pending(entry) -> bool:
-    """The bound reader of a temporary registration, creator or adopter. A proven absence has no terminal to read."""
-    return bool(entry.review_owned and entry.project_id and entry.invocation_id and not entry.project_persistent
-                and entry.registration_outcome in ("", "kept") and (not entry.settled or entry.terminal_state)
-                and entry.collection_attempt.get("review_read_finished") != entry.invocation_id)
+def _current_skills_continue(drive, entry, assignment):
+    """A Skills-page stop outlives dispatch publication and any successor that has not bound a run."""
+    from ouroboros.review_continuation import continuable_seats
+    from ouroboros.review_ledger import load_record, seat_open
 
-
-def record_review_read(drive, task_id, run_id, invocation_id) -> bool:
-    """Record only that this reader is done. No engine access or output ACK, even on a cold collection."""
-    from ouroboros import delegate_custody as custody
-    from ouroboros.delegate_custody_current import run
-
-    try:
-        # Settlement writes the terminal state on the durable row, not necessarily on the poller's copy.
-        current = run(drive, run_id)
-        if not (current and current.settled and current.review_owned and invocation_id
-                and (current.task_id, current.invocation_id) == (task_id, invocation_id)):
-            return False
-        return current.project_persistent or (review_read_pending(current) and custody.emit(
-            drive, custody.COLLECTION_ATTEMPTED, {"run_id": run_id, "task_id": task_id,
-                "outcome": {**current.collection_attempt, "review_read_finished": invocation_id}}))
-    except Exception:
-        log.warning("Registration read receipt not confirmed for review %s", run_id, exc_info=True)
+    start = entry.request_event
+    skill, wave = start.get("review_skill"), start.get("review_wave_id")
+    if not (skill and wave):
         return False
+    record = load_record(drive, wave)
+    if record is None:
+        from pathlib import Path
+        from ouroboros.skill_review_runner import read_review_job
+
+        return read_review_job(Path(drive), skill).get("wave_id") == wave  # the addressed job has not published yet
+    if ((record.get("task_id"), record.get("surface"), record.get("review_wave_id")) != (entry.task_id, "skill", wave)
+            or (record.get("subject") or {}).get("skill") != skill):
+        return False
+    seat_id, operation = assignment["slot_id"], assignment["operation_id"]
+    if any(offer["seat_id"] == seat_id and offer["continues_run"] == entry.run_id
+           for offer in continuable_seats(record)):
+        return True
+    return any(row.get("seat_id") == seat_id and seat_open(row) and (row.get("operation_id") == operation
+               or any(choice.get("operation_id") == row.get("operation_id") and choice.get("continues_run") == entry.run_id
+                      for choice in row.get("continuations") or ())) for row in record.get("rows") or ())
 
 
-def finish_review_read(drive, gateway, entry, settlement):
-    """The last live reader can retire the registration even if Stop settled its bill first.
-    Contention leaves cleanup to the registration duty or the one-shot command after its panel."""
-    from ouroboros import delegate_custody as custody
-    from ouroboros.delegate_custody_usage import project_retirement_lock
+def review_use(drive, entry) -> Optional[str]:
+    """What still needs a review run's temporary registration, its creator's or an adopter's: ``"owed"`` a read of the
+    engine that any later collector may make, ``"line"`` only its author's task (an answer no saved prompt binds, or a
+    stop it may still continue), ``""`` nothing, or None for the ordinary task policy. The seat's own saved receipts
+    answer, so no mark can run ahead of a save or be lost after one."""
+    from ouroboros.review_checking_prune import _PSEUDO_SEAT_OWNERS
+    from ouroboros.review_continuation import review_window_open
+    from ouroboros.review_seat_outcome import kept_session_outcome, saved_session_assignment
+    from ouroboros.tools.review_multi_model import review_request_task_id
 
-    if not (entry.project_id and entry.invocation_id and settlement.get("settled")
-            and record_review_read(drive, entry.task_id, entry.run_id, entry.invocation_id)):
-        return
+    direct = getattr(entry, "source", "") == "deep_self_review"
+    if not ((entry.review_owned or direct) and entry.project_id and entry.invocation_id and not entry.project_persistent
+            and entry.registration_outcome in ("", "kept")):
+        return "" if entry.review_owned else None
+    if not entry.settled:
+        return "owed"
+    if entry.closed_absent_store_id and entry.closed_absent_store_id == entry.daemon_store_id:
+        return ""  # The owning store's typed close already settled this exact run.
     try:
-        with project_retirement_lock(drive, entry.project_id, engine=entry, timeout_sec=0):
-            custody.retire_registration_locked(drive, gateway, entry)
-        settlement.update(entry.registration_settlement())
+        assignment = saved_session_assignment(drive, entry)
+        if direct and assignment is None:
+            from ouroboros.delegate_custody_current import collection_pending
+
+            return "owed" if collection_pending(entry, drive) else None  # the pre-upgrade ordinary reader
+        outcome = kept_session_outcome(drive, entry, assignment) if assignment else None
+        if outcome is None:
+            return "owed"
+        if (entry.review_successor or entry.superseded_by or not (outcome.get("failure_details") or {}).get("resumable")):
+            return ""
+        open_window, finite = review_window_open(drive, entry)
+        if not open_window:
+            return ""
+        if finite:
+            return "owed"  # A finite, still offerable Review Continue can outlive its author.
+        if entry.task_id and entry.task_id not in {*_PSEUDO_SEAT_OWNERS, review_request_task_id(None)}:
+            return "line"
+        return "owed" if entry.task_id == "api_skill_review" and _current_skills_continue(drive, entry, assignment) else ""
     except Exception:
-        log.warning("Registration cleanup deferred after reading review %s", entry.run_id, exc_info=True)
+        log.debug("The saved answer of review %s cannot be read now", entry.run_id, exc_info=True)
+        return "owed"
 
 
-def observe_continuable(drive, entry, live_task_ids, ownership, *, recoverable_handles=(), reprove=False, review_reads=None):
+def retire_after_review_producer(drive, run_id, settlement):
+    """Try immediate release after a live producer write. Recheck all uses under the project lock."""
+    from contextlib import closing
+
+    from ouroboros import delegate_custody as custody
+    from ouroboros.claudexor_daemon import read_owned_gateway
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_custody_usage import project_retirement_lock
+    from ouroboros.execution_domain import run_gateway
+
+    try:
+        entry = run(drive, run_id) if run_id else None
+        if not (entry and entry.settled and entry.project_id and not entry.project_persistent
+                and (entry.review_owned or entry.source == "deep_self_review") and entry.registration_outcome in ("", "kept")):
+            return
+        with project_retirement_lock(drive, entry.project_id, engine=entry, timeout_sec=0):
+            with closing(run_gateway(entry, read_owned_gateway)) as gateway:
+                custody.retire_registration_locked(drive, gateway, entry, workspace_timeout_sec=0)
+        if isinstance(settlement, dict):
+            settlement.update(entry.registration_settlement())
+    except Exception:
+        log.debug("Registration cleanup deferred after saving review %s", run_id, exc_info=True)
+
+
+def observe_continuable(drive, entry, live_task_ids, ownership, *, recoverable_handles=(), reprove=False,
+                        workspace_only=False):
     """Ask the existing continuation policy for one run, retaining just its proof addresses and signatures. With
     ``reprove``, a yes over rows rewritten since (a cost refresh) is no proof; the final gate checks it again."""
     from ouroboros.delegate_continuation import still_continuable
     from supervisor.task_ownership import TaskOwnershipRead
 
     read = TaskOwnershipRead(drive)
-    if still_continuable(drive, entry, live_task_ids, recoverable_handles=recoverable_handles,
-                         ownership=read, review_reads=review_reads) and not (reprove and any(moved_ownership(drive, read.stamps))):
+    if still_continuable(drive, entry, live_task_ids, recoverable_handles=recoverable_handles, ownership=read,
+                         **({"workspace_only": True} if workspace_only else {})) and not (
+            reprove and any(moved_ownership(drive, read.stamps))):
         return True
     for task, stamp in read.stamps.items():
         ownership.setdefault(task, stamp)  # keep the first proof; a second negative never makes it current
@@ -866,7 +939,8 @@ def registration_hold_after_movement(root, project_id, engine, prior):
     return "workspace_wait", "custody_recheck"
 
 
-def remove_custody_registration(drive, gateway, project_id, engine, use, *, live_task_ids=None, recoverable_handles=()):
+def remove_custody_registration(drive, gateway, project_id, engine, use, *, live_task_ids=None, recoverable_handles=(),
+                                workspace_timeout_sec=None):
     """The project lock spans the decision. Off the shared route lock: body reads, engine questions, matching and
     task authority. Under it: current uses, nonblocking signature checks and the release marks. The answer returns
     outside the route lock, with Keep still held."""
@@ -894,7 +968,7 @@ def remove_custody_registration(drive, gateway, project_id, engine, use, *, live
     for _ in range(ROUNDS + 1):
         view.observe()
         try:
-            with workspace_lock(drive, engine), store.acquisition_budget(0):
+            with workspace_lock(drive, engine, timeout_sec=workspace_timeout_sec), store.acquisition_budget(0):
                 if project_preparing(drive, project_id, engine):
                     return "held", REGISTRATION_IN_USE
                 uses = view.final()
@@ -960,14 +1034,30 @@ def remove_custody_registration(drive, gateway, project_id, engine, use, *, live
     return "held", REGISTRATION_IN_USE  # new uses kept arriving; ask again next pass
 
 
-def registration_use(drive_root, record, *, live_task_ids=None, recoverable_handles=(), continuable=True) -> Optional[RegistrationUse]:
+def observe_registration_reviews(drive, owner, read_review):
+    """Read settled adopters outside retirement locks; reuse this stamped observation for the decision."""
+    from ouroboros.delegate_custody_current import registration_observation
+    from ouroboros.execution_domain import registration_engine
+
+    key = registration_engine(owner)
+    observed = registration_observation(drive, owner.project_id, owner)
+    for row in observed[0].values():
+        if registration_engine(row) == key:
+            read_review(row)
+    return observed
+
+
+def registration_use(drive_root, record, *, live_task_ids=None, recoverable_handles=(), continuable=True,
+                     observed=None) -> Optional[RegistrationUse]:
     """Possible sharers hold a removal. Only the same route and store can own or discharge the duty."""
-    from ouroboros.delegate_custody_current import registration_observation, registration_owner_matches
+    from ouroboros.delegate_custody_current import registration_observation, registration_owner_matches, registration_unchanged
     from ouroboros.delegate_pending import request_body
     from ouroboros.execution_domain import may_share_registration, registration_engine
 
     own_run, project_id = (str(_fact(record, key) or "") for key in ("run_id", "project_id"))
-    runs, requests, owed, stamp = registration_observation(drive_root, project_id, record)
+    runs, requests, owed, stamp = observed or registration_observation(drive_root, project_id, record)
+    if observed is not None and not registration_unchanged(drive_root, project_id, record, stamp):
+        return None
     rows = [row for row in runs.values() if may_share_registration(row, record)]
     key = registration_engine(record)
     if own_run and (own_run not in runs or registration_engine(runs[own_run]) != key):
@@ -992,10 +1082,9 @@ def registration_use(drive_root, record, *, live_task_ids=None, recoverable_hand
                   (not (origin := _fact(row, "project_resolution")) or registration_engine(origin) == key)
                   for row in persistent)
     live = bool(pending) or any(not row.settled and row.run_id != own_run for row in rows)
-    ownership, review_reads = {}, {}
+    ownership = {}
     in_use = live or bool(persistent) or (continuable and any(observe_continuable(
-        drive_root, row, live_task_ids, ownership, recoverable_handles=recoverable_handles, review_reads=review_reads)
-        for row in rows))
+        drive_root, row, live_task_ids, ownership, recoverable_handles=recoverable_handles) for row in rows))
     tasks = {row.task_id for row in rows} | {_fact(record, "task_id"), _fact(owed, "task_id")}
     return RegistrationUse(bool(origins), durable, in_use, not pending and all(row.settled for row in rows), bound_root,
                            tuple(sorted(task for task in tasks if task)), stamp, ownership, creator,
@@ -1019,7 +1108,7 @@ def owe_registration(drive_root: Any, project_id: str, engine: Dict[str, Any], *
 
 
 def retire_owed(drive_root: Any, gateway: Any, *, live_task_ids=None, recoverable_handles=(),
-                examined=frozenset(), projects=None, look=None) -> None:
+                examined=frozenset(), projects=None, look=None, read_reviews=None) -> None:
     """The registration pass over the owed retirements of ``gateway``'s engine: each as the duty of a run that
     owns its registration (``delegate_custody.retire_project``: removed or kept once nothing uses it, else left
     owed for the next pass), minus the ids in ``examined`` — this sweep's settled-owner pass just checked them
@@ -1044,7 +1133,8 @@ def retire_owed(drive_root: Any, gateway: Any, *, live_task_ids=None, recoverabl
                                   daemon_store_id=str(owed.get("daemon_store_id") or ""),
                                   engine_ref=dict(owed.get("engine_ref") or {}))
         try:
-            custody.retire_project(drive_root, gateway, duty, live_task_ids=now[0], recoverable_handles=now[1])
+            custody.retire_project(drive_root, gateway, duty, live_task_ids=now[0], recoverable_handles=now[1],
+                                  **({"read_reviews": read_reviews} if read_reviews else {}))
         except Exception:
             log.warning("Registration sweep failed for owed project %s", duty.project_id, exc_info=True)
 
@@ -1301,7 +1391,7 @@ STARTED_PROGRESS_FLAGS: Tuple[str, ...] = (
 # its spend disclosure, the engine's model/profile/locators and an unresolved fault,
 # or the owner's recorded terminal-wake acknowledgement.
 STARTED_SETTLEMENT_FACTS: Tuple[str, ...] = (
-    "terminal_state", "terminal_reason", "engine_model", "access_profile",
+    "terminal_state", "terminal_reason", "engine_model", "access_profile", "closed_absent_store_id", "review_successor",
     "spend_disclosed", "spend_estimated", "cost_usd", "cost_partial",
     "settled_at", "engine_locator", "terminal_ack_attempt")
 # Binding/authority facts are FIRST-WINS (R1-2): a later idempotent STARTED row

@@ -137,6 +137,12 @@ def observe_run(root, entry, detail: dict) -> bool | None:
         source = _retain(root, fresh, detail, "terminal")
         if source.get("sha256") == fresh.terminal_source.get("sha256"):
             return False  # Retained revisions are immutable; changed source earns new bytes.
+        if fresh.review_owned and fresh.terminal_source and state == "succeeded":
+            # A final saved unstamped is proved only by the terminal it was read from: another completion never
+            # replaces that one (a source that does not read now raises), while a lost one still yields.
+            from ouroboros.delegate_output import kept_terminal_identity, terminal_answer_identity
+            if kept_terminal_identity(root, fresh.run_id, "") not in ("", terminal_answer_identity(detail, fresh.run_id)):
+                return False
         return c.emit(root, c.TERMINAL_OBSERVED, {
             "run_id": fresh.run_id, "task_id": fresh.task_id, "root_task_id": fresh.root_task_id,
             "parent_task_id": fresh.parent_task_id, "invocation_id": fresh.invocation_id,
@@ -229,14 +235,14 @@ def retry_retained_review_bills(root, runs, *, on_settlement):
 
 def _retry_retained_review_money(root, entry) -> dict | None:
     """Retry only a held review run's money, without collecting or acknowledging its answer."""
-    if not (entry.review_owned and not entry.settled and entry.terminal_source):
+    if not ((entry.review_owned or entry.source == "deep_self_review") and not entry.settled and entry.terminal_source):
         return None
     from ouroboros.remote_stops import owed
 
     if owed(entry):  # never take a persisted Stop's place in the orphan pass
         return None
     fresh = current.run(root, entry.run_id)
-    if (fresh is None or not fresh.review_owned or fresh.task_id != entry.task_id
+    if (fresh is None or fresh.source != entry.source or fresh.task_id != entry.task_id
             or fresh.invocation_id != entry.invocation_id or not fresh.terminal_source):
         return None
     if fresh.settled:

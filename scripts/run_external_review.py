@@ -1487,6 +1487,7 @@ def _operator_lane(args, host_ctx, commit_message: str, *, goal: str, scope: str
     cannot reach the reviewers, and the checkout is retained when review custody is still
     open after the cycle."""
     from ouroboros.tools.commit_gate import preflight_reviewer_error
+    from ouroboros.delegate_registration_policy import operator_review_scope
     from ouroboros.tools.git import _run_non_committing_review_cycle
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.tools.review_subject import ReviewSubjectSpec, isolated_checkout
@@ -1508,7 +1509,9 @@ def _operator_lane(args, host_ctx, commit_message: str, *, goal: str, scope: str
     ctx, checkout = host_ctx, None
     t0 = time.time()
     with contextlib.ExitStack() as stack:
-        if not args.no_isolated_checkout:
+        if args.no_isolated_checkout:
+            stack.enter_context(operator_review_scope(spec.root))
+        else:
             try:
                 frozen = stack.enter_context(isolated_checkout(host_ctx, spec, retain=lambda: retained))
             except Exception as exc:

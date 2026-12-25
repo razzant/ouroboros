@@ -20,6 +20,7 @@ from ouroboros.review_substrate import (
 )
 from ouroboros.triad_review import empty_array_is_verified_clean
 
+from tests._review_registration_shared import registered_review as __registered_review
 from tests._review_session_route_shared import _owned_gateway_uses_each_test_transport as __owned_gateway_uses_each_test_transport
 from tests._review_session_route_shared import fake_route as __fake_route
 
@@ -28,7 +29,9 @@ from tests._review_session_route_shared import fake_route as __fake_route
 # redefinition under the CI ruff gate.
 _owned_gateway_uses_each_test_transport = __owned_gateway_uses_each_test_transport
 fake_route = __fake_route
+registered_review = __registered_review
 
+from tests._review_registration_shared import _review_once
 from tests._review_session_route_shared import (
     FakeGateway,
     FakeLLM,
@@ -215,52 +218,6 @@ def test_truncated_primary_output_is_resolved_from_the_full_artifact(tmp_path, f
     assert empty_array_is_verified_clean(actor["raw_text"])
 
 
-@pytest.fixture
-def registered_review(fake_route, monkeypatch):
-    """A release archives this project's runs, including their detail and artifact routes."""
-    from tests._bound_registration import StartRegistry, enable_start_registry
-    from tests._terminal_answer_pair import ANNOUNCED, B_PATH, LABEL, meta, opted, permanent
-
-    enable_start_registry(monkeypatch, fake_route)
-    fake_route.project_unregistered = True
-    engine = fake_route()
-    monkeypatch.setattr("ouroboros.claudexor_daemon.ensure_owned_gateway", lambda: engine)
-    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **kw: engine)
-    engine.operations = lambda **kw: [*StartRegistry.operations(engine), *ANNOUNCED]
-    start = engine.start_run
-    engine.start_run = lambda *a, **kw: {**start(*a, **kw), "storeId": engine.store_identity}
-    engine.final = json.dumps([LABEL])
-    fake_route.detail = _terminal_detail(engine.final)
-    fake_route.detail["summary"]["id"] = "run-1"
-    fake_route.detail["primaryOutput"] = meta(B_PATH, engine.final)
-    engine.earlier, engine.reads, engine.errors = None, [], {}
-    ordinary = engine.get_run
-
-    def read(what, run_id):
-        engine.reads.append(what)
-        if engine.removals:
-            raise permanent("archived run")
-        if what in engine.errors:
-            raise engine.errors[what]
-        if what == "earlier":
-            return opted(ordinary(run_id), engine.earlier)
-        return ordinary(run_id) if what == "detail" else engine.files[what]
-
-    engine.get_run = lambda rid, **kw: read("detail", rid)
-    engine.get_run_with_earlier_output = lambda rid, **kw: read("earlier", rid)
-    engine.get_run_artifact = lambda rid, path, **kw: read(path, rid)
-    engine.files = {B_PATH: engine.final.encode()}
-    return engine
-
-
-def _review_once(root, task_id="t-agent"):
-    request, slot = _agent_request(surface="result_review", task_id=task_id, retry_key="one-review"), _agent_slot()
-    llm = FakeLLM()
-    [actor] = run_review_request(request, slots=[slot], drive_root=root, llm=llm).actors
-    assert not llm.calls
-    return request, slot, actor
-
-
 def test_registration_outlives_the_look_for_an_earlier_answer(tmp_path, registered_review):
     """A nonempty advisory verdict with no earlier report is not a pair with a missing half."""
     engine = registered_review
@@ -269,6 +226,81 @@ def test_registration_outlives_the_look_for_an_earlier_answer(tmp_path, register
     assert actor["usage"]["verdict_method"] == "strict" and actor["quorum_contribution"]
     assert actor["raw_text"] == engine.final
     assert actor["usage"]["settlement"]["project_retired"] and engine.removals == ["proj-new"]
+
+
+def test_registration_release_waits_for_the_producers_durable_answer(tmp_path, registered_review, monkeypatch):
+    from ouroboros.review_operation import _collect_pending_row
+    from ouroboros.review_substrate import ReviewCoordinator
+
+    engine = registered_review
+    persist = ReviewCoordinator._persist_producer_outcome
+
+    def boundary(coordinator, request, actor, *args):
+        assert actor.raw_text == engine.final and len(ledger_rows(tmp_path)) == 1
+        custody._CUSTODY.clear()
+        custody.retire_settled_registrations(tmp_path, engine, live_task_ids=set())
+        assert not engine.removals  # A process can die here, after reading the full answer but before CAS.
+        ref = persist(coordinator, request, actor, *args)
+        assert ref
+        custody._CUSTODY.clear()
+        custody.retire_settled_registrations(tmp_path, engine, live_task_ids=set())
+        assert engine.removals == ["proj-new"]  # No caller return or separate read-finished stamp is needed.
+        return ref
+
+    monkeypatch.setattr(ReviewCoordinator, "_persist_producer_outcome", boundary)
+    request, slot, actor = _review_once(tmp_path)
+    reads = list(engine.reads)
+    recovered, fact = _collect_pending_row(tmp_path, request, slot, actor, None, {})
+    assert fact == "collected" and recovered.quorum_contribution and recovered.raw_text == engine.final
+    assert engine.reads == reads and len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["producer", "stop-read"])
+def test_competing_review_readers_cannot_erase_saved_words_after_release(tmp_path, registered_review, stopped):
+    """Both cold readers see terminal detail; only the first artifact GET returns before release."""
+    from ouroboros.observability import read_call_payload
+    from ouroboros.review_operation import _collect_pending_row
+    from ouroboros.review_session_custody import reread_stopped_output
+    from ouroboros.tools.review_multi_model import review_request_task_id
+    from tests._terminal_answer_pair import B_PATH, meta, transient
+
+    engine = registered_review
+    if stopped:
+        engine.detail["summary"]["state"] = "failed"
+    engine.final = "Detailed words. " * 4096 + "\n" + engine.final
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.files[B_PATH] = engine.final.encode()
+    engine.errors[B_PATH] = transient()
+    request, slot, actor = _review_once(tmp_path, review_request_task_id(None))
+    assert not actor["quorum_contribution"] and not engine.removals
+    engine.errors.clear()
+    custody._CUSTODY.clear()
+
+    def collect():
+        if stopped:
+            partial = reread_stopped_output(tmp_path, actor)
+            assert not partial["votes"]
+            return partial.get("text")
+        recovered, fact = _collect_pending_row(tmp_path, request, slot, actor, None, {})
+        assert fact == "collected" and recovered.quorum_contribution
+        _, payload, _ = read_call_payload(tmp_path, task_id=request.task_id, call_id=recovered.response_ref["call_id"])
+        return payload["message"]["session_transcript"]
+
+    read = engine.get_run_artifact
+
+    def after_first_reader(run_id, path, **kwargs):
+        engine.get_run_artifact = read
+        assert collect() == engine.final
+        custody.retire_settled_registrations(tmp_path, engine, live_task_ids=set())
+        assert engine.removals == ["proj-new"]
+        return read(run_id, path, **kwargs)  # actual artifact GET on the stale detail, now 404
+
+    engine.get_run_artifact = after_first_reader
+    assert collect() == engine.final
+    engine_reads = engine.reads[:]
+    custody._CUSTODY.clear()
+    assert collect() == engine.final and engine.reads == engine_reads
+    assert len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
 
 
 @pytest.mark.parametrize("state", ["succeeded", "failed"])
@@ -294,15 +326,30 @@ def test_registered_review_reads_whole_artifacts_even_for_a_stopped_run(tmp_path
 
 
 @pytest.mark.parametrize("state", ["succeeded", "failed"])
-def test_permanent_artifact_gap_ends_registration_use_without_voting(tmp_path, registered_review, state):
+@pytest.mark.parametrize("store", ["same", "unattributed", "foreign"])
+def test_artifact_gap_ends_registration_use_only_on_the_attested_store(tmp_path, registered_review, state, store):
+    from ouroboros.review_session_custody import reread_stopped_output
     from tests._terminal_answer_pair import B_PATH, meta, permanent
 
     engine = registered_review
     engine.detail["summary"]["state"] = state
     engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
-    engine.errors[B_PATH] = permanent("reclaimed artifact")
+    error = permanent("reclaimed artifact")
+    if store != "unattributed":
+        error.problem = {"context": {"storeId": engine.store_identity if store == "same" else "foreign-store"}}
+    engine.errors[B_PATH] = error
     _, _, actor = _review_once(tmp_path)
     assert actor["status"] == "error" and not actor["quorum_contribution"]
+    if store == "foreign":
+        assert not engine.removals
+        if state == "failed":
+            assert actor["usage"]["partial_output"]["retry"] == "transient"
+            del engine.errors[B_PATH]
+            assert reread_stopped_output(tmp_path, actor)["text"] == engine.final
+        else:
+            assert actor["operation_state"] == "in_flight"
+        assert len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+        return
     assert actor["operation_state"] == "settled" and not actor["late_result_pending"]
     assert engine.removals == ["proj-new"] and len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
 
@@ -327,6 +374,7 @@ def test_permanent_gap_on_owed_final_closes_the_read_not_the_vote(tmp_path, regi
 def test_registration_outlives_the_author_for_an_owed_read(tmp_path, registered_review, missing):
     from ouroboros import late_review_marks, store
     from ouroboros.delegate_custody_reconcile import retire_registrations
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.review_operation import _collect_pending_row
     from ouroboros.review_session_custody import reread_stopped_output
     from tests._store_shared import seed_result
@@ -339,7 +387,8 @@ def test_registration_outlives_the_author_for_an_owed_read(tmp_path, registered_
         if missing == "stopped":
             engine.detail["summary"]["state"] = "failed"
         engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
-        engine.errors[B_PATH] = transient()
+        engine.errors[B_PATH] = (ClaudexorUnavailable("daemon_stopping", "The engine is draining", status_code=503)
+                                 if missing == "final" else transient())
     request, slot, actor = _review_once(tmp_path)
     assert not actor["quorum_contribution"] and custody.replay(tmp_path)["run-1"].settled
     if missing == "stopped":
@@ -366,53 +415,445 @@ def test_registration_outlives_the_author_for_an_owed_read(tmp_path, registered_
     assert engine.removals == ["proj-new"] and len(ledger_rows(tmp_path)) == 1
 
 
-@pytest.mark.parametrize("reply", ["own", "foreign", "unidentified", "cancelled"])
-def test_one_shot_releases_only_a_proven_absence_while_the_seat_is_pending(tmp_path, registered_review, reply):
-    from ouroboros import review_ledger
-    from ouroboros.gateways.claudexor import ClaudexorUnavailable
-    from ouroboros.review_operation import _collect_pending_row
-    from ouroboros.tools.review_multi_model import review_request_task_id
-    from scripts.contributor_session_evidence import retire_review_registrations
-    from tests._terminal_answer_pair import B_PATH, meta
+@pytest.mark.parametrize("has_earlier", [False, True], ids=["no-earlier-turn", "report-appears"])
+def test_result_review_cold_earlier_read_reuses_the_saved_final(tmp_path, registered_review, has_earlier, monkeypatch):
+    from ouroboros import execution_domain
+    from ouroboros.review_operation import collect_recorded_review_actor
+    from ouroboros.review_seat_outcome import read_review_producer_receipt
+    from tests._terminal_answer_pair import A_PATH, B_PATH, A, meta, permanent, transient
 
-    engine, terminal = registered_review, registered_review.get_run
-
-    def read(rid, **kw):
-        if not engine.cancels:
-            return {"lastSeq": 2, "summary": {"state": "running", "id": rid, "waitingOnUser": True}}
-        if reply == "cancelled":
-            return terminal(rid, **kw)
-        error = ClaudexorUnavailable("http_404", "no such run", status_code=404)
-        if reply != "unidentified":
-            error.problem = {"context": {"storeId": engine.store_identity if reply == "own" else "other"}}
-        raise error
-
-    engine.get_run = read
-    engine.detail["summary"]["state"] = "cancelled"
+    engine = registered_review
     engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
-    request, slot, actor = _review_once(tmp_path, review_request_task_id(None))
-    record = review_ledger.build_wave_record({"triad_raw": [actor]}, surface="change").to_dict()
-    [seat] = record["rows"]
-    assert record["state"] == "pending" and seat["operation_state"] == "in_flight"
-    assert not actor["quorum_contribution"] and engine.cancels and not engine.removals
-    retire_review_registrations(tmp_path, {**record, "rows": [{**seat, "operation_id": "other"}]})
-    assert not engine.removals
-    retire_review_registrations(tmp_path, record)
-    retire_review_registrations(tmp_path, record)
-    row = custody.replay(tmp_path)["run-1"]
-    assert engine.removals == (["proj-new"] if reply == "own" else [])
-    assert row.project_owned == (reply != "own") and not row.collection_attempt.get("review_read_finished")
-    assert row.settled == (reply in ("own", "cancelled")) and row.ledger_recorded == (reply == "cancelled")
-    if reply == "cancelled":
-        recovered, fact = _collect_pending_row(tmp_path, request, slot, actor, None, {})
-        assert fact == "collected" and not recovered.quorum_contribution
-        assert recovered.usage["partial_output"]["text"] == engine.final and not engine.removals
-    assert len(engine.start_requests) == 1
+    engine.errors["earlier"] = transient()
+    request, _, actor = _review_once(tmp_path)
+    assert actor["operation_state"] == "in_flight" and not actor["quorum_contribution"]
+    assert actor["usage"]["earlier_answer_read_pending"] and not engine.removals
+    _, (_, saved, _) = read_review_producer_receipt(tmp_path, request.task_id, actor["operation_id"])
+    assert saved["message"]["session_transcript"] == engine.final
+    token = actor["recovery_binding"]["pending_invocation_id"]
+    assert token and saved["usage"]["pending_invocation_id"] == token
+    assert engine.reads.count(B_PATH) == 1 and len(ledger_rows(tmp_path)) == 1
+    engine.errors = {B_PATH: permanent("no longer available after the first read")}
+    if has_earlier:
+        engine.earlier = meta(A_PATH, A, A[:5])
+        engine.files[A_PATH] = A.encode()
+    row = {key: actor[key] for key in ("slot_id", "model", "operation_id", "operation_state", "recovery_binding")}
+
+    def collect():
+        custody._CUSTODY.clear()
+        return collect_recorded_review_actor(tmp_path, task_id=request.task_id, surface=request.surface,
+                                             row=row, retry_key=request.retry_key, wait={})
+
+    recovered = collect()
+    assert recovered["operation_state"] == "late_settled"
+    assert recovered["quorum_contribution"] is not has_earlier
+    assert recovered["raw_text"] == ("" if has_earlier else engine.final)
+    assert not recovered["usage"].get("earlier_answer_read_pending")
+    assert recovered["usage"]["settlement"] == saved["usage"]["settlement"]
+    _, (_, complete, _) = read_review_producer_receipt(tmp_path, request.task_id, actor["operation_id"])
+    assert complete["message"]["session_transcript"] == engine.final
+    assert complete["message"]["earlier_assistant_output"] == ({"text": A} if has_earlier else {})
+    assert engine.reads.count(B_PATH) == 1 and engine.reads.count("earlier") == 2
+    assert not engine.removals  # collection does not release
+    custody.retire_settled_registrations(tmp_path, engine, live_task_ids=set())
+    assert engine.removals == ["proj-new"] and len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+    reads = engine.reads[:]
+
+    def need_engine(*args, **kwargs):
+        pytest.fail("The retained outcome must be readable without an engine after retirement")
+
+    monkeypatch.setattr(execution_domain, "run_gateway", need_engine)
+    archived = collect()  # Same pre-settlement row, now even a run-detail GET would return 404.
+    assert archived["operation_state"] == "late_settled" and not archived["late_result_pending"]
+    for key in ("status", "raw_text", "outcome", "quorum_contribution", "recovery_binding", "response_ref"):
+        assert archived[key] == recovered[key], key
+    assert complete["producer_outcome"]["recovery_binding"]["pending_invocation_id"] == token
+    assert complete["usage"]["invocation_id"] == token and "pending_invocation_id" not in complete["usage"]
+    assert engine.reads == reads and len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
 
 
-def test_one_shot_cannot_trade_an_owed_stopped_answer_for_cleanup(tmp_path, registered_review, caplog):
+@pytest.mark.parametrize("fault", ["no_primary", "different_completion", "masked_copy"])
+def test_owed_producer_replay_requires_the_same_terminal_and_original_final(tmp_path, registered_review, fault):
+    from ouroboros.review_operation import collect_recorded_review_actor
+    from ouroboros.review_seat_outcome import answer_identity, read_review_producer_receipt
+    from tests._terminal_answer_pair import B_PATH, LABEL, meta, transient
+
+    engine = registered_review
+    if fault == "masked_copy":
+        engine.final = json.dumps([{**LABEL, "reason": "See https://example.invalid/?api_key=synthetic-witness"}])
+        engine.files[B_PATH] = engine.final.encode()
+    primary = engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.errors["earlier"] = transient()
+    request, _, actor = _review_once(tmp_path)
+    operation = actor["operation_id"]
+    assert actor["usage"]["earlier_answer_read_pending"] and not actor["quorum_contribution"]
+    _, (_, producer, _) = read_review_producer_receipt(tmp_path, request.task_id, operation)
+    engine.errors.clear()  # the new terminal would report no earlier answer
+    if fault == "no_primary":
+        engine.detail.pop("primaryOutput")
+    elif fault == "different_completion":  # same lastSeq and B preview, but the completed physical attempt changed
+        engine.detail["summary"]["finishedAt"] = "2026-12-24T09:00:01Z"
+    else:
+        stored = producer["message"]["session_transcript"]
+        assert stored != engine.final and "synthetic-witness" not in stored
+        engine.files[B_PATH] = engine.final.replace("synthetic-witness", "different-file-x").encode()
+
+    def collect():
+        custody._CUSTODY.clear()
+        return collect_recorded_review_actor(tmp_path, task_id=request.task_id, surface=request.surface,
+                                             row=actor, retry_key=request.retry_key, wait={})
+
+    deferred = collect()
+    assert deferred["operation_state"] == "in_flight" and not deferred["quorum_contribution"]
+    engine.detail["primaryOutput"] = primary
+    engine.detail["summary"].pop("finishedAt", None)
+    engine.files[B_PATH] = engine.final.encode()
+    recovered = collect()
+    assert recovered["operation_state"] == "late_settled" and recovered["quorum_contribution"]
+    _, (_, saved, _) = read_review_producer_receipt(tmp_path, request.task_id, operation)
+    provenance = saved["usage"]["verdict_provenance"]
+    assert {k: provenance[f"raw_transcript_{k}"] for k in ("sha256", "chars")} == answer_identity(engine.final)
+    assert saved["message"]["session_transcript"] == producer["message"]["session_transcript"]
+    assert engine.reads.count(B_PATH) == (3 if fault == "masked_copy" else 1)
+    assert len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+
+
+_MASKED_REASON = "See https://example.invalid/?api_key=synthetic-witness"
+
+
+def _call_records(root, task_id):
+    """A task's saved calls as they stand: whatever was published or rewritten since reads differently."""
+    from ouroboros.observability import call_manifest_directory
+
+    return {path.name: path.read_bytes() for path in call_manifest_directory(root, task_id).glob("*.json")}
+
+
+@pytest.mark.parametrize("owed", ["final", "earlier"])
+def test_a_collected_runs_spend_is_offered_once_before_any_read_of_its_text(tmp_path, registered_review, monkeypatch, owed):
+    """A cold collector offers the spend as soon as the run's terminal is booked: a text that does not read for now, and an
+    author who ends before it does, lose no fact of it. Neither the next pass nor the answer offers it again."""
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_custody_usage
+    from ouroboros.review_operation import _collect_pending_row
+    from ouroboros.tools import review_helpers
+    from tests._terminal_answer_pair import B_PATH, meta, transient
+
+    engine, told = registered_review, []
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.errors[B_PATH if owed == "final" else "earlier"] = transient()
+    request, slot, actor = _review_once(tmp_path)
+    assert actor["operation_state"] == "in_flight" and len(ledger_rows(tmp_path)) == 1
+    monkeypatch.setattr(delegate_custody_usage, "_EMITTED_SESSION_USAGE", {})
+    monkeypatch.setattr(review_helpers, "emit_review_usage",
+                        lambda *_, usage, **kw: told.append((usage["delegated_run_id"], engine.reads[:])))
+
+    def collect():
+        engine.reads.clear()
+        custody._CUSTODY.clear()
+        return _collect_pending_row(tmp_path, request, slot, actor, SimpleNamespace(task_lifecycle_bound=False), {})
+
+    assert [collect()[1], collect()[1]] == ["deferred", "deferred"] and told == [("run-1", ["detail"])]
+    engine.errors.clear()
+    recovered, fact = collect()
+    assert fact == "collected" and recovered.quorum_contribution and recovered.raw_text == engine.final
+    assert len(told) == len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("interrupted", ["never", "late-pass", "explicit-collection"])
+def test_a_final_refused_for_good_still_lets_the_earlier_report_in(tmp_path, registered_review, interrupted):
+    """The final is over the cap (413). Keep an earlier report read on a later pass even without a wait.
+    Pair only the same completion. Save the report beside the proven gap, vote nothing, then release."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.observability import read_call_payload
+    from ouroboros.review_operation import _collect_pending_row
+    from tests._terminal_answer_pair import A_PATH, B_PATH, A, meta, transient
+
+    engine = registered_review
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.earlier, engine.files[A_PATH] = meta(A_PATH, A, A[:5]), A.encode()
+    refused = {"earlier": transient(),
+               B_PATH: ClaudexorUnavailable("artifact_too_large", "The final is over the cap", status_code=413)}
+    engine.errors = dict(refused)
+    request, slot, actor = _review_once(tmp_path)
+    assert actor["operation_state"] == "in_flight" and actor["usage"]["earlier_answer_read_pending"]
+
+    def collect(wait):
+        custody._CUSTODY.clear()
+        custody.retire_settled_registrations(tmp_path, engine, live_task_ids=set())
+        assert not engine.removals
+        return _collect_pending_row(tmp_path, request, slot, actor, None, {}, wait=wait)
+
+    assert collect({})[1] == "deferred"
+    del engine.errors["earlier"]
+    if interrupted != "never":
+        engine.errors[B_PATH] = transient()
+        assert collect(None if interrupted == "explicit-collection" else {})[1] == "deferred"
+        engine.errors = refused
+        engine.detail["summary"]["finishedAt"] = "2031-01-01T12:12:00Z"
+        assert collect(None)[1] == "deferred"
+        engine.detail["summary"].pop("finishedAt")
+    recovered, fact = collect({})
+    assert (fact, recovered.operation_state) == ("collected", "late_settled")
+    assert not recovered.quorum_contribution and not recovered.raw_text
+    assert recovered.usage["verdict_method"] == "paired_verdict_unavailable"
+    [_, saved, _] = read_call_payload(tmp_path, task_id=request.task_id, call_id=recovered.response_ref["call_id"])
+    earlier = saved["message"]["earlier_assistant_output"]
+    assert earlier["text"] == A and "artifact_too_large" in earlier["official_final_unavailable"]
+    assert not saved["message"]["session_transcript"]
+    custody.retire_settled_registrations(tmp_path, engine, live_task_ids=set())
+    assert engine.removals == ["proj-new"] and len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("reader", ["stopped", "blocker", "final", "unpaired", "kept-earlier", "masked"])
+def test_a_closing_generation_keeps_and_asks_nothing_after_the_read_in_hand(tmp_path, registered_review, monkeypatch, reader):
+    """Stop or Restart closes the generation while the registration sweep (``stopped``, ``blocker``) or the late collector
+    reads an ended run. The read in hand returns; the engine is asked for nothing more, no word of it is kept and no
+    registration goes. The next generation's one pass takes the whole answer."""
+    from contextlib import nullcontext
+
+    from ouroboros import delegate_collection, review_pause
+    from ouroboros.delegate_custody_reconcile import retire_registrations
+    from ouroboros.review_operation import _collect_pending_row
+    from tests._terminal_answer_pair import A_PATH, B_PATH, LABEL, LATCH, A, meta, transient
+
+    engine, sweep = registered_review, reader in {"stopped", "blocker"}
+    if reader == "stopped":
+        engine.detail["summary"]["state"] = "failed"
+    engine.final = json.dumps([LATCH if reader == "blocker" else {**LABEL, "reason": _MASKED_REASON}])
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.earlier, engine.files = meta(A_PATH, A, A[:5]), {A_PATH: A.encode(), B_PATH: engine.final.encode()}
+    owed = {"blocker": ["earlier"], "masked": ["earlier"], "stopped": [B_PATH], "kept-earlier": [B_PATH]}
+    engine.errors = {what: transient() for what in owed.get(reader, ["earlier", B_PATH])}
+    request, slot, actor = _review_once(tmp_path, surface="multi_model_review" if reader == "kept-earlier" else "result_review")
+    engine.errors, catalog = {"earlier": transient()} if reader == "unpaired" else {}, engine.operations
+    engine.operations = lambda **kw: engine.reads.append("catalog") or catalog(**kw)
+    monkeypatch.setattr(delegate_collection, "complete_terminal_facts",  # a remote run's facts are a read of their own
+                        lambda _gateway, _run_id, detail: engine.reads.append("facts") or detail)
+    look, run = ["catalog", "earlier", A_PATH], ["detail", "facts"]
+    order = {"blocker": look, "stopped": [*run, B_PATH], "kept-earlier": [*run, B_PATH],
+             "unpaired": [*run, *look[:2], B_PATH]}.get(reader, [*run, *look, B_PATH])
+
+    def one_pass(last=None):
+        engine.reads.clear()
+        custody._CUSTODY.clear()
+        if sweep:
+            return retire_registrations(tmp_path, lambda: None if last in engine.reads else (set(), ()),
+                                        gateway_factory=lambda: engine)
+        return _collect_pending_row(tmp_path, request, slot, actor, None, {}, wait={}, stop=lambda: last in engine.reads)
+
+    saved = _call_records(tmp_path, request.task_id)
+    for count, last in enumerate(order, 1):
+        with nullcontext() if sweep else pytest.raises(review_pause._StopAsked):
+            one_pass(last)
+        assert engine.reads == order[:count] and not engine.removals
+        assert _call_records(tmp_path, request.task_id) == saved
+    if reader == "unpaired":  # an open pass keeps this whole final beside the look still owed, and rejoins both later
+        assert one_pass()[1] == "deferred" and engine.reads == order and _call_records(tmp_path, request.task_id) != saved
+        engine.errors, order = {}, [*run, *look, B_PATH]
+    if not sweep:
+        assert one_pass()[1] == "collected" and engine.reads == order and not engine.removals
+        sweep = True
+    one_pass()
+    assert engine.removals == ["proj-new"] and _call_records(tmp_path, request.task_id) != saved
+    assert len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+
+
+def _saved_by_an_older_host(host):
+    """Until ``host`` is undone, saved finals name no terminal, as before ``terminal_answer_identity`` existed."""
+    from ouroboros import observability, review_substrate
+
+    persist = observability.persist_call
+
+    def unnamed(value):
+        return {key: unnamed(item) for key, item in value.items() if key != "terminal_answer_identity"} if (
+            isinstance(value, dict)) else value
+
+    def older(root, *, payload, manifest=None, **kw):
+        return persist(root, payload=unnamed(payload), manifest=unnamed(manifest or {}), **kw)
+
+    for module in (observability, review_substrate):
+        host.setattr(module, "persist_call", older)
+
+
+@pytest.mark.parametrize("kept", ["observed", "storeless", "damaged", "checkpoint", "unobserved", "plain"])
+def test_a_final_saved_before_finals_named_their_terminal_rejoins_its_run(tmp_path, registered_review, monkeypatch, kept):
+    """The installation is updated while an ended run's earlier answer is owed. The final its older host saved, masked or
+    ``plain``, names no terminal; the run's own retained observation does, so another completion is refused before the
+    artifact is read. Where no observation is usable the original bytes decide alone; other bytes are refused either way."""
+    import errno
+
+    from ouroboros import artifacts, observability
+    from ouroboros.evidence_packs import EvidenceCorrupt
+    from ouroboros.review_operation import _collect_pending_row
+    from ouroboros.review_seat_outcome import answer_identity
+    from tests._terminal_answer_pair import B_PATH, LABEL, meta, transient
+
+    engine, fault, observed = registered_review, [], kept not in {"unobserved", "plain"}
+    engine.final = json.dumps([{**LABEL, "reason": "The synthetic-witness" if kept == "plain" else _MASKED_REASON}])
+    engine.files[B_PATH] = engine.final.encode()
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.errors["earlier"] = transient()
+    emit, start, read = custody.emit, engine.start_run, artifacts.read_actor_source_bytes
+
+    def source(root, task_id, ref, **kw):
+        if fault and ref == entry.terminal_source:
+            raise fault[0]
+        return read(root, task_id, ref, **kw)
+
+    def collect():
+        engine.reads.clear()
+        custody._CUSTODY.clear()
+        return _collect_pending_row(tmp_path, request, slot, actor, None, {}, wait={})
+
+    with monkeypatch.context() as host:
+        _saved_by_an_older_host(host)
+        if not observed:
+            host.setattr(custody, "emit", lambda *a, **kw: a[1] != custody.TERMINAL_OBSERVED and emit(*a, **kw))
+        if kept == "storeless":
+            host.setattr(engine, "start_run", lambda *a, **kw: {k: v for k, v in start(*a, **kw).items() if k != "storeId"})
+        if kept == "checkpoint":
+            engine.errors[B_PATH] = transient()
+        request, slot, actor = _review_once(tmp_path)
+        if kept == "checkpoint":  # an unattended pass then kept the final it could read, beside the look still owed
+            del engine.errors[B_PATH]
+            assert collect()[1] == "deferred"
+    entry = custody.replay(tmp_path)["run-1"]
+    assert (bool(entry.terminal_source), bool(entry.daemon_store_id)) == (observed, kept != "storeless")
+    suffix = "_review_session_answer" if kept == "checkpoint" else "_response"
+    address = {"task_id": request.task_id, "call_id": actor["operation_id"] + suffix}
+    manifest, old, _ = observability.read_call_payload(tmp_path, **address)
+    assert "terminal_answer_identity" not in json.dumps([manifest, old])
+    assert ("synthetic-witness" in json.dumps(old)) is (kept == "plain")
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes", source)
+    engine.errors.clear()
+    look = engine.get_run_with_earlier_output
+    engine.get_run_with_earlier_output = lambda *a, **kw: {**look(*a, **kw), "lastSeq": 99}
+    assert collect()[1] == "deferred"  # a look that answered for another completion is still owed, never a lasting gap
+    engine.get_run_with_earlier_output = look
+    if kept == "damaged":
+        fault.append(OSError(errno.EIO, "the observation does not read now"))
+    if observed:
+        if not fault:
+            engine.detail["summary"]["finishedAt"] = "2026-12-24T09:00:01Z"
+        assert collect()[1] == "deferred" and B_PATH not in engine.reads
+        engine.detail["summary"].pop("finishedAt", None)
+        fault[:] = [EvidenceCorrupt("the observation is damaged")] if fault else []
+    engine.files[B_PATH] = engine.final.replace("synthetic-witness", "different-file-x").encode()
+    assert collect()[1] == "deferred" and engine.reads.count(B_PATH) == 1
+    engine.files[B_PATH] = engine.final.encode()
+    recovered, fact = collect()
+    assert fact == "collected" and recovered.quorum_contribution and engine.reads.count(B_PATH) == 1
+    provenance = recovered.usage["verdict_provenance"]
+    assert {k: provenance[f"raw_transcript_{k}"] for k in ("sha256", "chars")} == answer_identity(engine.final)
+    assert len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("witness", ["kept", "checkpoint", "unread", "lost"])
+def test_an_unsettled_review_keeps_the_terminal_its_old_final_was_read_from(tmp_path, registered_review, monkeypatch, witness):
+    """The older host observed the terminal, but its settlement was refused, so a cold collector observes the run again.
+    Another completion with the same last event and the same final bytes is booked and refused, on every pass: it never
+    replaces the observation the unstamped final is proved by. An observation that does not read now keeps its place
+    too; one that is lost proves no mismatch, so the final's exact bytes decide."""
+    import errno
+    from types import SimpleNamespace
+
+    from ouroboros import artifacts, delegate_custody_usage
+    from ouroboros.review_operation import _collect_pending_row
+    from ouroboros.review_seat_outcome import answer_identity
+    from ouroboros.tools import review_helpers
+    from tests._terminal_answer_pair import B_PATH, LABEL, meta, transient
+
+    engine, told, fault = registered_review, [], {"unread": OSError(errno.EIO, "not now"), "lost": FileNotFoundError("gone")}.get(witness)
+    engine.final = json.dumps([{**LABEL, "reason": _MASKED_REASON}])
+    engine.files[B_PATH] = engine.final.encode()
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.errors["earlier"] = transient()
+    emit, read = custody.emit, artifacts.read_actor_source_bytes
+
+    def source(root, task_id, ref, **kw):
+        if fault and ref["sha256"] == original["sha256"]:
+            raise fault
+        return read(root, task_id, ref, **kw)
+
+    def collect():
+        engine.reads.clear()
+        custody._CUSTODY.clear()
+        return _collect_pending_row(tmp_path, request, slot, actor, SimpleNamespace(task_lifecycle_bound=False), {}, wait={})
+
+    with monkeypatch.context() as host:
+        _saved_by_an_older_host(host)
+        host.setattr(custody, "emit", lambda *a, **kw: a[1] != custody.SETTLED and emit(*a, **kw))
+        if witness == "checkpoint":
+            engine.errors[B_PATH] = transient()
+        request, slot, actor = _review_once(tmp_path)
+        if witness == "checkpoint":
+            del engine.errors[B_PATH]
+            assert collect()[1] == "deferred"
+    entry = custody.replay(tmp_path)["run-1"]
+    original = entry.terminal_source
+    assert original and not entry.settled and len(ledger_rows(tmp_path)) == 1
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes", source)
+    monkeypatch.setattr(delegate_custody_usage, "_EMITTED_SESSION_USAGE", {})
+    monkeypatch.setattr(review_helpers, "emit_review_usage", lambda *_, **kw: told.append(engine.reads[:]))
+    engine.errors.clear()
+    engine.detail["summary"]["finishedAt"] = "2026-12-24T09:00:01Z"
+    if witness != "lost":
+        assert [collect()[1], collect()[1]] == ["deferred", "deferred"] and B_PATH not in engine.reads
+        assert told == [["detail"]]
+        entry, fault = custody.replay(tmp_path)["run-1"], None
+        assert entry.settled and entry.terminal_source == original
+        assert collect()[1] == "deferred" and B_PATH not in engine.reads
+        engine.detail["summary"].pop("finishedAt")
+    recovered, fact = collect()
+    assert fact == "collected" and recovered.quorum_contribution and engine.reads.count(B_PATH) == 1
+    provenance = recovered.usage["verdict_provenance"]
+    assert {k: provenance[f"raw_transcript_{k}"] for k in ("sha256", "chars")} == answer_identity(engine.final)
+    assert told == [["detail"]] and len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+
+
+def test_a_work_engines_owed_report_is_asked_of_that_engine_alone(tmp_path, registered_review, monkeypatch):
+    """A blocker's reviewer ran on the deployment's work engine, which only the run's own custody row names. The sweep asks
+    that engine for the report still owed and releases there; the owned engine is never asked, and a work engine that now
+    serves another store answers for nothing."""
+    from ouroboros import execution_domain
+    from ouroboros.delegate_custody_reconcile import retire_registrations
+    from ouroboros.review_seat_outcome import read_review_producer_receipt
+    from tests._terminal_answer_pair import A_PATH, B_PATH, LATCH, A, meta, transient
+
+    engine = registered_review
+    engine.engine_ref = {"kind": execution_domain.WORK_ENGINE, "descriptor": "/srv/work/control-api.json",
+                         "store": engine.store_identity}
+    engine.final = json.dumps([LATCH])
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final)
+    engine.earlier, engine.errors = meta(A_PATH, A), {"earlier": transient()}
+    request, _, actor = _review_once(tmp_path)
+    assert actor["usage"]["verdict_method"] == "paired_final_blocker" and actor["quorum_contribution"]
+    assert custody.replay(tmp_path)["run-1"].engine_ref == engine.engine_ref and not engine.removals
+    engine.errors, other = {}, type(engine)()
+    other.engine_ref, other.store_identity = {**engine.engine_ref, "store": "other-store"}, "other-store"
+    other.operations = engine.operations
+    other.get_run_with_earlier_output = lambda *a, **kw: pytest.fail("another store holds no answer of this run")
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway",
+                        lambda **kw: pytest.fail("the owned engine never ran this reviewer"))
+    for reached, words in ((other, None), (engine, A)):
+        custody._CUSTODY.clear()
+        monkeypatch.setattr(execution_domain, "work_gateway", lambda ref, **kw: reached)
+        retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: pytest.fail("no owned registration"))
+        _, (_, saved, _) = read_review_producer_receipt(tmp_path, request.task_id, actor["operation_id"])
+        assert saved["message"]["earlier_assistant_output"].get("text") == words
+        assert engine.removals == (["proj-new"] if words else []) and not other.removals
+    assert saved["producer_outcome"]["quorum_contribution"] and len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["temporary-project", "operator-ephemeral"])
+def test_one_shot_cannot_trade_an_owed_stopped_answer_for_cleanup(tmp_path, registered_review, caplog, registered):
+    from contextlib import nullcontext
+
+    from ouroboros.delegate_registration_policy import operator_review_scope
     from ouroboros.review_session_custody import reread_stopped_output
     from ouroboros.tools.review_multi_model import review_request_task_id
+    from scripts.contributor_review_evidence import _seat_records
     from scripts.contributor_session_evidence import retire_review_registrations
     from tests._terminal_answer_pair import B_PATH, meta, transient
 
@@ -420,14 +861,269 @@ def test_one_shot_cannot_trade_an_owed_stopped_answer_for_cleanup(tmp_path, regi
     engine.detail["summary"]["state"] = "failed"
     engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
     engine.errors[B_PATH] = transient()
-    _, slot, actor = _review_once(tmp_path, review_request_task_id(None))
+    checkout = str(tmp_path / "checkout")
+    engine.engine_version = "6.7.0"
+    request = _agent_request(surface="result_review", task_id=review_request_task_id(None), session_root=checkout)
+    slot = _agent_slot()
+    with nullcontext() if registered else operator_review_scope(checkout):
+        [actor] = run_review_request(request, slots=[slot], drive_root=tmp_path, llm=FakeLLM()).actors
+    assert bool(custody.replay(tmp_path)["run-1"].project_id) is registered
+    assert bool(engine.start_requests[0]["scope"].get("ephemeral")) is not registered
     assert actor["operation_state"] == "settled" and actor["usage"]["partial_output"]["retry"] == "transient"
     seat = {"operation_id": actor["operation_id"], "seat_id": slot.slot_id, "outcome": actor["outcome"],
             "operation_state": actor["operation_state"], "status": "error"}
-    retire_review_registrations(tmp_path, {"task_id": "", "state": "settled", "rows": [seat]})
-    assert not engine.removals and "no completed read; registration kept" in caplog.text
+    record = {"task_id": "", "state": "settled", "rows": [seat]}
+    retire_review_registrations(tmp_path, record)
+    assert not engine.removals and ("registration is still in use" in caplog.text) is registered
     engine.errors.clear()
-    assert reread_stopped_output(tmp_path, actor)["text"] == engine.final
+    retire_review_registrations(tmp_path, record)
+    assert engine.removals == (["proj-new"] if registered else [])
+    assert len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+    reads = engine.reads[:]
+    [packet] = _seat_records(record, tmp_path)
+    partial = reread_stopped_output(tmp_path, actor)
+    assert packet["status"] == "error" and packet["stopped_output"] == partial
+    assert partial["text"] == engine.final and not partial["votes"] and engine.reads == reads
+
+
+def test_commit_reference_projects_only_its_saved_stop_evidence(tmp_path, registered_review, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros import review_ledger, review_pause
+    from ouroboros.review_seat_outcome import read_commit_stop_checkpoints
+    from ouroboros.review_session_custody import reread_stopped_output
+    from ouroboros.tools.commit_gate import _recorded_review, settle_commit_review_ledger
+    from ouroboros.tools.git_review_cycle import _review_custody_pending
+    from ouroboros.tools.registry import ToolContext
+    from tests._terminal_answer_pair import B_PATH, meta, transient
+
+    engine = registered_review
+    engine.detail["summary"]["state"] = "failed"
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.errors[B_PATH] = transient()
+    request, slot = _agent_request(surface="multi_model_review", retry_key="commit-wave"), _agent_slot()
+    [actor] = run_review_request(request, slots=[slot], drive_root=tmp_path, llm=FakeLLM()).actors
+    ctx = ToolContext(drive_root=tmp_path, repo_dir=tmp_path, system_repo_dir=tmp_path, task_id=request.task_id)
+    ctx._last_triad_raw_results = [actor]
+    assert not _review_custody_pending(ctx) and not _review_custody_pending(ctx, counted_only=True)
+    record_id = settle_commit_review_ledger(ctx, "Synthetic commit feedback")
+    ledger_before = review_ledger.load_record(tmp_path, record_id)
+    assert ledger_before["state"] == "settled" and ledger_before["rows"][0]["operation_id"] == actor["operation_id"]
+    duties = []
+    monkeypatch.setattr(review_pause, "watch_left_review", lambda *a, **kw: None)
+    monkeypatch.setattr(review_pause, "owe_unwaited_review", lambda *a, **kw: duties.append(kw))
+    assert not review_pause.watch_commit_settlement(ctx, retry_key=request.retry_key, attempt=1, record_id="record")
+    assert duties == [{"surface": "commit", "attempt": 1, "retry_key": request.retry_key, "record_id": "record",
+                       "left": "stop_read", "attempt_root": tmp_path}]
+    seat = {"seat_id": slot.slot_id, "operation_id": actor["operation_id"], "status": "error"}
+    attempt = SimpleNamespace(task_id=request.task_id, triad_raw_results=[actor], scope_raw_result={}, review_record_id=record_id)
+    record, result = {"rows": [seat]}, {"rows": [seat.copy()]}
+    read_commit_stop_checkpoints(tmp_path, attempt, record, result)
+    assert "stopped_outputs" not in result
+    engine.errors.clear()
+    reread_stopped_output(tmp_path, actor)
+    reads = engine.reads[:]
+    read_commit_stop_checkpoints(tmp_path, attempt, {"rows": [{**seat, "operation_id": "elsewhere"}]}, result)
+    assert "stopped_outputs" not in result
+    read_commit_stop_checkpoints(tmp_path, attempt, record, result)
+    [evidence] = result["stopped_outputs"]
+    assert evidence["text"] == engine.final and not evidence["votes"] and result["rows"] == [seat]
+    bound_record, handback = _recorded_review(ctx, attempt)
+    assert bound_record == ledger_before and handback["stopped_outputs"] == [evidence]
+    assert engine.reads == reads and len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+
+
+@pytest.mark.parametrize(("adopted", "has_earlier"), [(False, True), (True, True), (False, False)],
+                         ids=["creator", "settled-adopter", "established-no-earlier-turn"])
+def test_registration_keeps_a_live_blockers_earlier_report_owed_after_its_vote(tmp_path, registered_review, adopted, has_earlier):
+    from ouroboros.delegate_custody_current import held_runs
+    from ouroboros.delegate_custody_reconcile import retire_registrations
+    from ouroboros.delegate_invocation import invocation_state
+    from ouroboros.review_operation import _collect_pending_row
+    from ouroboros.review_seat_outcome import owed_earlier_source, read_review_producer_receipt
+    from tests._bound_registration import owner_facts
+    from tests._store_shared import seed_result
+    from tests._terminal_answer_pair import A_PATH, B_PATH, LATCH, A, meta, permanent, transient
+
+    engine = registered_review
+    engine.final = json.dumps([LATCH])
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final)
+    engine.earlier = meta(A_PATH, A)
+    engine.errors["earlier"] = transient()
+    request, slot = _agent_request(surface="result_review", task_id="t-agent", session_root=str(tmp_path)), _agent_slot()
+    if adopted:
+        engine.canonical_root = str(tmp_path.resolve())
+        engine.registrations.append(engine.canonical_root)
+        creator = custody.RunCustody(task_id="other-owner", run_id="creator-run", project_id="proj-new",
+            route_id="codex", project_owned=True, ledger_root=str(tmp_path),
+            **owner_facts(store=engine.store_identity, root=engine.canonical_root))
+        assert custody.record_started(tmp_path, creator)
+        assert custody.settle_run(tmp_path, engine, creator, _terminal_detail("Already saved ordinary output"))["settled"]
+        seed_result(tmp_path, creator.task_id, {"task_id": creator.task_id, "status": "completed"})
+    [actor] = run_review_request(request, slots=[slot], drive_root=tmp_path, llm=FakeLLM()).actors
+    assert ("run-1" not in held_runs(tmp_path)) is adopted  # the indexed sibling read is necessary
+    assert actor["signal"] == "FAIL" and actor["quorum_contribution"] and not engine.removals
+    assert actor["operation_state"] == "settled" and actor["usage"]["verdict_method"] == "paired_final_blocker"
+    foreign = permanent("a replacement engine has no such run")
+    foreign.problem = {"context": {"storeId": "foreign-store"}}
+    engine.errors["earlier"] = foreign
+    retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: engine)
+    _, (_, saved, _) = read_review_producer_receipt(tmp_path, request.task_id, actor["operation_id"])
+    assert not engine.removals and saved["message"]["earlier_assistant_output"]["retry"] == "transient"
+    assert saved["message"]["session_transcript"] == engine.final and saved["producer_outcome"]["quorum_contribution"]
+    engine.errors.clear()
+    if not has_earlier:
+        engine.earlier = None
+    custody._CUSTODY.clear()
+    retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: engine)
+    assert engine.removals == ["proj-new"]
+    reads = engine.reads[:]
+    actor, fact = _collect_pending_row(tmp_path, request, slot, actor, None, {})
+    assert fact == "collected" and actor.signal == "FAIL" and actor.quorum_contribution
+    if has_earlier:
+        assert actor.usage["paired_output"]["earlier"]["text"] == A and not actor.usage["paired_output"]["votes"]
+    else:
+        run = custody.replay(tmp_path)["run-1"]
+        invocation = {**invocation_state(tmp_path, run.invocation_id), "invocation_id": run.invocation_id}
+        # The old answer checkpoint still carries its transient gap after archival; the later receipt says none.
+        assert owed_earlier_source(tmp_path, run, invocation, actor.recovery_binding,
+                                   saved["message"]["earlier_assistant_output"], gateway=engine) == {}
+    assert engine.reads == reads and len(engine.start_requests) == 1 and len(ledger_rows(tmp_path)) == (2 if adopted else 1)
+
+
+@pytest.mark.parametrize("delivery", ["report", "stopped", "late-report", "permanent-gap", "unposted-bill",
+                                      "late-observation", "unposted-observation"])
+def test_system_review_record_keeps_the_exact_report_or_ended_run_evidence(tmp_path, registered_review, monkeypatch, delivery):
+    from pathlib import Path
+
+    from ouroboros import deep_self_review, usage_accounting
+    from ouroboros.delegate_custody_reconcile import retire_registrations
+    from ouroboros.observability import persist_call, read_call_payload
+    from ouroboros.review_ledger import load_record
+    from ouroboros.reviewer_slot_config import ConfiguredReviewerSlot
+    from ouroboros.tools import review_change
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.review_collection import record_read
+    from tests._terminal_answer_pair import B_PATH, meta, permanent, transient
+
+    target = "fake-review=fake-small"
+    row = ConfiguredReviewerSlot("report-seat", "agent_session", target, session_target=target, access="readonly")
+    monkeypatch.setattr(review_change, "system_review_row", lambda *_: row)
+    monkeypatch.setattr(review_change, "_system_tree", lambda _: ("1" * 40, "2" * 40))
+    monkeypatch.setattr(deep_self_review, "deep_review_route", lambda _: ("", target))
+    monkeypatch.setattr(deep_self_review, "_retrieving_task", lambda *_, **kw: (_MASKABLE, {
+        "memory": {"inlined": 0, "total": 0, "dispositions": {}}, "required_sources": [],
+        "bible_chars": 0, "governance_manifest": {}}))
+    engine = registered_review
+    engine.final = "The whole report includes a verified source at the end."
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.files[B_PATH] = engine.final.encode()
+    if delivery in {"stopped", "unposted-bill"}:
+        engine.detail["summary"]["state"] = "failed"
+    if delivery in {"stopped", "late-report"}:
+        engine.errors[B_PATH] = transient()
+    elif delivery in {"permanent-gap", "unposted-observation"}:
+        engine.errors[B_PATH] = permanent()
+    elif delivery == "unposted-bill":
+        def money_unavailable(*args, **kwargs):
+            raise OSError("isolated test: usage store cannot write yet")
+
+        bill = usage_accounting.record_subscription_session
+        monkeypatch.setattr(usage_accounting, "record_subscription_session", money_unavailable)
+    elif delivery == "report":
+        first_prompt = True
+
+        def one_failed_prompt(*args, **kwargs):
+            nonlocal first_prompt
+            if kwargs.get("call_type") == "deep_self_review_prompt" and first_prompt:
+                first_prompt = False
+                raise OSError("test: prompt write failed once")
+            return persist_call(*args, **kwargs)
+
+        monkeypatch.setattr("ouroboros.observability.persist_call", one_failed_prompt)
+    if delivery in {"late-observation", "unposted-observation"}:
+        emit = custody.emit
+        monkeypatch.setattr(custody, "emit", lambda *a, **kw: False if a[1] == custody.TERMINAL_OBSERVED else emit(*a, **kw))
+    root = Path(__file__).resolve().parents[1]
+    ctx = ToolContext(repo_dir=root, system_repo_dir=root, drive_root=tmp_path, task_id="system-report")
+    result = review_change.run_system_review(ctx, reviewer="report-seat", llm=FakeLLM())
+    delivered = delivery in {"report", "late-observation"}
+    assert result["report_delivered"] is delivered
+    record = load_record(tmp_path, result["record_id"])
+    assert result["usage"].get("system_review_producer"), custody.run(tmp_path, "run-1")
+    assert record["rows"][0]["system_review_producer"] == result["usage"]["system_review_producer"]
+    op = result["usage"]["system_review_producer"]["operation_id"]
+    manifest, prompt, _ = read_call_payload(tmp_path, task_id=ctx.task_id, call_id=f"{op}_prompt")
+    assert manifest["full_payload_redacted"] is True and "compute_digest(payload)" not in prompt["session_prompt"]
+    assert "compute_digest(payload)" in engine.start_requests[0]["prompt"]  # do not hash the masked copy as the start
+    pure_reads = engine.reads[:]
+    source = record_read(ctx, record, {}, read_only=True)["system_review_source"]
+    assert engine.reads == pure_reads  # no transport even while stopped words are still owed
+    if delivery in {"late-observation", "unposted-observation"}:
+        from ouroboros.delegate_collection import observe_run
+
+        entry = custody.replay(tmp_path)["run-1"]
+        assert entry.settled and not entry.terminal_source and not engine.removals
+        before, body_before, _ = read_call_payload(tmp_path, task_id=ctx.task_id, call_id=f"{op}_response")
+        assert not before["producer_complete"]
+        monkeypatch.setattr(custody, "emit", emit)
+        engine.errors[B_PATH] = permanent("report artifact no longer exists")
+        if delivery == "late-observation":
+            assert observe_run(tmp_path, entry, engine.detail)
+        custody._CUSTODY.clear()
+        retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: engine)
+        source = record_read(ctx, record, {}, read_only=True)["system_review_source"]
+        assert source["message"] == body_before["message"]
+        assert custody.replay(tmp_path)["run-1"].terminal_source
+        after, body_after, _ = read_call_payload(tmp_path, task_id=ctx.task_id, call_id=f"{op}_response")
+        assert after["producer_complete"] and after["full_payload_ref"] == before["full_payload_ref"]
+        assert body_after == body_before
+        assert engine.reads == pure_reads + (["detail"] if delivery == "unposted-observation" else [])
+    if delivery in {"stopped", "late-report"}:
+        assert not engine.removals and source["message"]["session_transcript_retry"] == "transient"
+        engine.errors.clear()
+        saved = _call_records(tmp_path, ctx.task_id)
+        for last in ["earlier", B_PATH] if delivery == "late-report" else [B_PATH]:  # the generation closes in this read
+            engine.reads.clear()
+            retire_registrations(tmp_path, lambda: None if last in engine.reads else (set(), ()), gateway_factory=lambda: engine)
+            assert engine.reads[-1] == last and not engine.removals and _call_records(tmp_path, ctx.task_id) == saved
+        source = record_read(ctx, record, {}, read_only=False)["system_review_source"]
+    elif delivery == "unposted-bill":
+        assert source["evidence_only"] and source["message"]["session_transcript"] == engine.final
+        assert not ledger_rows(tmp_path) and not engine.removals and not custody.replay(tmp_path)["run-1"].settled
+        monkeypatch.setattr(usage_accounting, "record_subscription_session", bill)
+        custody.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=lambda: engine)
+        assert custody.replay(tmp_path)["run-1"].settled and engine.reads == pure_reads
+        retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: engine)
+        assert engine.reads == pure_reads
+    assert engine.removals == ["proj-new"] and len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
+    assert source["evidence_only"] is not delivered
+    if delivery in {"permanent-gap", "unposted-observation"}:
+        assert "http_404" in source["message"]["session_transcript_gap"]
+    else:
+        assert source["message"]["session_transcript"] == engine.final
+    if not delivered:
+        assert not (tmp_path / "memory" / "deep_review.md").exists()
+
+
+@pytest.mark.parametrize("old_engine", [False, True], ids=["supported", "old-refuses"])
+def test_new_operator_session_uses_its_own_namespace_without_moving_the_review_root(tmp_path, registered_review, old_engine):
+    from ouroboros.delegate_registration_policy import operator_review_scope
+
+    engine = registered_review
+    engine.engine_version = "6.6.0" if old_engine else "6.7.0"
+    path = str(tmp_path / "checkout")
+    request, slot = _agent_request(session_root=path, retry_key="operator"), _agent_slot()
+    with operator_review_scope(path):
+        [actor] = run_review_request(request, slots=[slot], drive_root=tmp_path, llm=FakeLLM()).actors
+    assert not engine.registrations and not engine.project_lookups
+    if old_engine:
+        assert not engine.start_requests
+        assert actor["failure_code"] == "operator_review_scope_unavailable"
+    else:
+        [body] = engine.start_requests
+        assert body["scope"] == {"kind": "project", "root": path, "ephemeral": True}
+        assert body["access"] == "readonly" and body["mode"] == "ask"
 
 
 @pytest.mark.parametrize("cold", [False, True])
@@ -512,6 +1208,7 @@ def test_another_settler_cannot_archive_a_review_before_its_reader(tmp_path, reg
 
 
 def test_busy_registration_on_manual_rejoin_does_not_cost_an_answer_or_a_send(tmp_path, registered_review):
+    from ouroboros.delegate_registration_policy import operator_review_scope
     from ouroboros.delegate_custody_usage import project_retirement_lock
     from ouroboros.usage_accounting import UsageScope, usage_scope
     from tests._terminal_answer_pair import B_PATH, meta, transient
@@ -525,12 +1222,13 @@ def test_busy_registration_on_manual_rejoin_does_not_cost_an_answer_or_a_send(tm
     entry = custody.replay(tmp_path)["run-1"]
     assert entry.review_owned and entry.settled and not engine.removals and state["pending_invocation_id"] == entry.invocation_id
     engine.errors.clear()
-    with usage_scope(scope), project_retirement_lock(tmp_path, entry.project_id, engine=entry):
+    assert not engine.start_requests[0]["scope"].get("ephemeral")
+    with usage_scope(scope), operator_review_scope(engine.registrations[0]), project_retirement_lock(tmp_path, entry.project_id, engine=entry):
         answer = _run_session_directly(tmp_path, retry_state=state, task_id=scope.task_id)
     assert answer["text"] == engine.final and not answer["settlement"]["project_retired"]
     assert not state and engine.start_keys == [entry.invocation_id] and not engine.removals
     custody.retire_settled_registrations(tmp_path, engine, live_task_ids=set())
-    assert engine.removals == ["proj-new"] and len(ledger_rows(tmp_path)) == 1
+    assert not engine.removals and len(ledger_rows(tmp_path)) == 1  # The raw call has no saved producer answer.
 
 
 def test_unresolvable_truncated_output_refuses_instead_of_judging_a_preview(tmp_path, fake_route):
@@ -1921,6 +2619,15 @@ def test_a_final_never_readable_whole_still_leaves_its_earlier_answer_to_the_rec
     assert ledger.load_record(root, record["record_id"])["verdict"] == record["verdict"]
 
 
+def _assert_owed_look(payload, diagnosis, served, actor):
+    """The gap's own diagnosis is unchanged; the stamp beside it is that of the exact terminal the engine served."""
+    from ouroboros.delegate_output import terminal_answer_identity
+
+    kept = dict(payload["message"]["earlier_assistant_output"])
+    assert kept.pop("terminal_answer_identity") == terminal_answer_identity(served, actor["usage"]["delegated_run_id"]) != ""
+    assert kept == diagnosis
+
+
 def test_a_live_pair_with_a_gap_defers_but_retains_its_final_and_gap(tmp_path, fake_route, monkeypatch):
     """No Light send is spent on half a pair, and the original invocation is still owed a read."""
     from ouroboros.observability import read_call_payload
@@ -1929,13 +2636,14 @@ def test_a_live_pair_with_a_gap_defers_but_retains_its_final_and_gap(tmp_path, f
     original = _terminal_detail(B)
     original["lastSeq"] = 42
     fake_route.detail = original
-    prior_get = FakeGateway.get_run
+    prior_get, served = FakeGateway.get_run, []
 
     def named_detail(self, run_id, **kwargs):
         returned = prior_get(self, run_id, **kwargs)
         if "primaryOutput" in returned:
             original["summary"]["id"] = run_id
-            return {**returned, "summary": {**returned["summary"], "id": run_id}}
+            served.append({**returned, "summary": {**returned["summary"], "id": run_id}})
+            return served[-1]
         return returned
 
     def catalog(_self, *, timeout_sec=None):
@@ -1954,7 +2662,7 @@ def test_a_live_pair_with_a_gap_defers_but_retains_its_final_and_gap(tmp_path, f
     assert actor["operation_state"] == "in_flight" and actor["usage"]["earlier_answer_read_pending"]
     payload = read_call_payload(tmp_path, task_id=request.task_id or "review", call_id=actor["response_ref"]["call_id"])[1]
     assert payload["message"]["session_transcript"] == B
-    assert payload["message"]["earlier_assistant_output"] == {"unknown": "catalog_unreadable", "retry": "transient"}
+    _assert_owed_look(payload, {"unknown": "catalog_unreadable", "retry": "transient"}, served[-1], actor)
 
 
 def test_a_live_whole_final_settles_while_its_earlier_answer_cannot_be_read_now(tmp_path, fake_route, monkeypatch):
@@ -1967,13 +2675,14 @@ def test_a_live_whole_final_settles_while_its_earlier_answer_cannot_be_read_now(
     original = _terminal_detail(final)
     original["lastSeq"] = 42
     fake_route.detail = original
-    prior_get = FakeGateway.get_run
+    prior_get, served = FakeGateway.get_run, []
 
     def named_detail(self, run_id, **kwargs):
         returned = prior_get(self, run_id, **kwargs)
         if "primaryOutput" in returned:
             original["summary"]["id"] = run_id
-            return {**returned, "summary": {**returned["summary"], "id": run_id}}
+            served.append({**returned, "summary": {**returned["summary"], "id": run_id}})
+            return served[-1]
         return returned
 
     def unreadable(_self, run_id, *, timeout_sec=None):
@@ -1989,7 +2698,7 @@ def test_a_live_whole_final_settles_while_its_earlier_answer_cannot_be_read_now(
     assert not llm.calls and actor["usage"]["verdict_method"] == "strict" and actor["status"] == "ok"
     assert actor["operation_state"] != "in_flight" and actor["quorum_contribution"]
     _, payload, _ = read_call_payload(tmp_path, task_id=request.task_id or "review", call_id=actor["response_ref"]["call_id"])
-    assert payload["message"]["earlier_assistant_output"] == {"unavailable": "terminal_read_unavailable", "retry": "transient"}
+    _assert_owed_look(payload, {"unavailable": "terminal_read_unavailable", "retry": "transient"}, served[-1], actor)
 
 
 def test_an_earlier_answer_read_before_its_final_is_kept_and_the_final_read_later(tmp_path, monkeypatch):

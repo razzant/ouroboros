@@ -310,7 +310,7 @@ def collect_change(ctx, reference, continue_seats=None, *, read=False, skill_lif
     if attempt is None:  # a record-only read heads its checkout and states a code wave's allowance as a collection does
         replay_look_head(ledger_root(ctx), record)
         checkout = str((record.get("subject") or {}).get("root") or "")  # the wave's saved root; unproven is unknown
-        return {**record_read(ctx, record, reference), **(allowance_field(
+        return {**record_read(ctx, record, reference, read_only=read or not own), **(allowance_field(
             ctx, resolve_root_task_id(ctx), "review_change", checkout=checkout if pathlib.Path(checkout).is_absolute() else "")
             if record.get("surface") in ("change", "preflight") else {})}
     result = (collect_wave(ctx, root, attempt, record, continue_seats, read_only=read, skill_lifecycle=skill_lifecycle,
@@ -322,13 +322,14 @@ def collect_change(ctx, reference, continue_seats=None, *, read=False, skill_lif
             **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
 
 
-def record_read(ctx, record, reference):
+def record_read(ctx, record, reference, *, read_only=True):
     """A named wave read without its attempt row (after eviction/compaction, or by the holder of an issued skill reuse
     receipt for another task's wave): its verified saved producer receipts are collected under the original assignment,
     for the original author as for anyone else. No attempt is restored and no seat can be continued or queried; gaps
     and unproven reference keys stay visible."""
     from ouroboros.review_history import read_original_run_answers
     from ouroboros.review_ledger import ledger_root, seat_open
+    from ouroboros.review_seat_outcome import system_review_record_source
     from ouroboros.tools.review_change import review_result
 
     unproven = unproven_keys(record, reference)
@@ -337,7 +338,7 @@ def record_read(ctx, record, reference):
     result = review_result(record, reused=True)
     read_original_run_answers(ctx, record["task_id"], result["rows"])
     held = record.get("state") != "settled" or any(seat_open(row) for row in result["rows"])
-    return {**result, "continuable_seats": [],
+    return {**result, **system_review_record_source(ledger_root(ctx), record, read_only=read_only), "continuable_seats": [],
             **({"collection_gap": "Some seats are still open; this read holds no attempt row of the wave. "
                                   + (gap + "; " if gap else "") + "this read sent nothing; whether the wave itself "
                                   "was sent is the record's to say."} if held else {}),

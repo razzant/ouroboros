@@ -776,7 +776,6 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                     unrequested = False
                     invoke_review_paid_stamp(invocation.dispatch_stamp)
                     raise
-                # Keep the process-held use through the read, including for manual seats without a task.
                 fresh_credit = bool(requested and unrequested and "creditApproval" in run_request)
                 unrequested = False  # an inconsistent write may still have left a pending record
                 if not fresh_credit:
@@ -784,6 +783,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 if not requested:  # no POST was sent, but a False write may still have landed
                     raise ReviewRouteUnavailable("the durable start-request row could not be written; the delegated "
                                                  "review session was NOT started", code="start_request_row_unwritable")
+                registry_preparation.close()  # START_REQUESTED takes over the preparation's hold.
                 state.update(pending_invocation_id=invocation_id, **service_gap_fact(delivery_facts))
                 if surface == "plan_review" and (delivery_facts.get("turn_sources") or {}).get("prompt"):
                     state["paged_invocation"] = invocation_id
@@ -858,7 +858,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             checking["evidence"] = checking.get("legacy_capture_gap") or terminal_seat_evidence(custody_drive, task_id,  # a gap: never an old receipt
                 str(invocation.operation_id or ""), detail, hold=run_state != "succeeded" and bool(summary.get("resumable") or detail.get("resumable")))
         settlement = custody.settle_run(custody_drive, gateway, entry, detail)
-        text, earlier, refusal = collect_session_output(custody_drive, gateway, entry, detail, settlement, registry_preparation,
+        text, earlier, refusal = collect_session_output(custody_drive, gateway, entry, detail,
             binding=invocation.answer_binding if custody_durable else None, timeout_sec=poll_deadline - time.monotonic())
         thread_receipt: Dict[str, Any] = {}
         if refusal is None and use_thread:
@@ -1410,13 +1410,11 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         usage = {**self._session_usage, **({"extraction": extraction_usage} if extraction_usage else {})}
         deltas = list(self._deltas) + landed
         usage["verdict_method"] = method
-        if self._earlier_assistant_output.get("retry") == "transient" and self._answer_read_invocation_id:
-            if not canonical and method == "paired_verdict_unavailable":
-                usage.update(pending_invocation_id=self._answer_read_invocation_id, earlier_answer_read_pending=True)
-            else:  # The final stands alone. No reader will return for the optional look.
-                from ouroboros.delegate_registration_policy import record_review_read
-
-                record_review_read(self._custody_drive(), request.task_id, self._run_id, self._answer_read_invocation_id)
+        if (not canonical and method == "paired_verdict_unavailable"
+                and self._earlier_assistant_output.get("retry") == "transient"
+                and self._answer_read_invocation_id):
+            # The physical run ended; only reading its already-paid answer is owed.
+            usage.update(pending_invocation_id=self._answer_read_invocation_id, earlier_answer_read_pending=True)
         # P1: the cognitive artifact is the SESSION's own output, and canonicalization
         # legitimately destroys it — a schema-conformant `{"findings": []}` becomes `[]`
         # and light extraction replaces the narrative wholesale. Keeping the transcript

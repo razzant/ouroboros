@@ -1186,7 +1186,8 @@ def judged(drive, uses, answers, *, live_task_ids=None, recoverable_handles=(), 
             continue
         if ended is None:
             return True, set()
-        if observe_continuable(drive, ended, live_task_ids, ownership, recoverable_handles=recoverable_handles):
+        if observe_continuable(drive, ended, live_task_ids, ownership, recoverable_handles=recoverable_handles,
+                               workspace_only=True):
             return True, {ended.task_id} if historical and ended.task_id else set()
         if ended.task_id:  # every related ended user: its gate decides Keep at the release, a late one included
             tasks.add(ended.task_id)

@@ -285,7 +285,7 @@ def _creator_root(recorded: Optional[Tuple[set, set]]) -> str:
     return next(iter(recorded[1])) if recorded is not None and len(recorded[1]) == 1 else ""
 
 
-def _hold(run, project, address, recorded, rows, engine, store_id, tasks, *, pending, census, ownership, kind):
+def _hold(run, project, address, recorded, rows, engine, store_id, tasks, *, pending, workspace_continuable, census, ownership, kind):
     """Outside the route lock: prove the addressed registration and the end of its task lines."""
     from ouroboros.delegate_registration_policy import observe_continuable, recorded_workspace_key
     from ouroboros.execution_domain import same_engine
@@ -296,8 +296,7 @@ def _hold(run, project, address, recorded, rows, engine, store_id, tasks, *, pen
         return "held", "store_unproven"
     if recorded is None:
         return "held", "custody_unreadable"
-    # The uses, the receipt and the list name one folder, compared as recorded keys (a case-variant spelling is the
-    # same folder); another root is another registration, kept unasked.
+    # Uses, receipt and listing must name the same recorded folder (case variants compare equal); another root is kept unasked.
     named = recorded[0] | ({recorded_workspace_key(address)} if address else set())
     if named and named != {recorded_workspace_key(str(project.get("root") or ""))}:
         return "held", "root_mismatch"
@@ -313,7 +312,7 @@ def _hold(run, project, address, recorded, rows, engine, store_id, tasks, *, pen
         return kind, "task_not_proven_over"
     if census is None:
         return "held", "census_unknown"
-    if any(observe_continuable(run.root, row, census, ownership, reprove=True) for row in rows):
+    if workspace_continuable or any(observe_continuable(run.root, row, census, ownership, reprove=True) for row in rows):
         return kind, "continuable"
     return None
 
@@ -498,11 +497,12 @@ def _attempt(run: Any, record: Dict[str, Any], engine: Any, facts: dict, project
                     if linked := tasks.intersection(record["waiting"]):
                         return "deferred", sorted(linked)
                     task_stamps = signatures(run.root, tasks)
-                    # A task line's hold ends the walk only at a folder no other project uses or used, read to the end.
+                    # End the walk on a task-line hold only after ruling out every other project's folder use.
                     kind = "workspace_wait" if (live or workspace_tasks or window.remembered or window.more
                                                 or window.order_gap) else "held"
                     if held := _hold(run, project, address, recorded, now, engine, store_id, tasks, census=census,
-                                     ownership=direct, pending=preparing or direct_pending or live, kind=kind):
+                                     ownership=direct, pending=preparing or direct_pending or (live and not workspace_tasks),
+                                     kind=kind, workspace_continuable=live and bool(workspace_tasks)):
                         if held[0] == "held" and not registration_unchanged(run.root, project_id, facts, stamp):
                             break  # a proof from the first read (a start closed since): reread direct users
                         if held[0] != "held" and uses is not None and (window.more or window.order_gap):

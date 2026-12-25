@@ -368,6 +368,19 @@ def _window_end(custody: Any, invocation: Dict[str, Any]) -> str:
     return min(end, parse_deadline_ts(str(invocation.get("generation_end_at") or "")) or end).isoformat()
 
 
+def review_window_open(custody: Any, run: Any) -> tuple[bool, bool]:
+    """Whether the original Continue window is open and finite, under the same clock as an offer."""
+    from ouroboros.deadline_utils import parse_deadline_ts, utc_now
+
+    try:
+        end = _window_end(custody, {**run.request_event, "run_id": run.run_id})
+    except ContinuationRefused as exc:
+        if exc.reason == "window_unknown":
+            return False, False
+        raise
+    return (not end or parse_deadline_ts(end) > utc_now()), bool(end)
+
+
 def _window_closes(ctx: Any, window_end: str, *, remote: bool = False) -> Optional[datetime]:
     """The instant the original window closes for this call: ``window_end`` narrowed by the current owner deadline
     (less the finalization reserve) and task execution window, read now; ``None`` = none. A remote START also takes
@@ -409,6 +422,7 @@ def _remaining_seconds(ctx: Any, window_end: str, remote: bool = False) -> Optio
 def _checked_stopped_prerequisites(ctx: Any, custody: Any, invocation: Dict[str, Any], decision: Dict[str, Any],
                                   task_id: str, operation: str, original: Dict[str, Any]) -> Tuple[str, Optional[int]]:
     """Read the original window and, for writable seats, the named operation's checking copy."""
+    from ouroboros.delegate_custody_current import run
     from ouroboros.execution_domain import is_remote_ref, recorded_ref
 
     window_end = (str(decision.get("window_end") or "") if decision or invocation.get("state") != "started"
@@ -416,6 +430,10 @@ def _checked_stopped_prerequisites(ctx: Any, custody: Any, invocation: Dict[str,
     seconds = _remaining_seconds(ctx, window_end, is_remote_ref(recorded_ref(original)))
     if seconds is not None and seconds <= 0:
         raise ContinuationRefused("window_spent", "no original review time remains within the current deadline; start a fresh review instead")
+    target = str(invocation.get("run_id") or decision.get("continues_run") or "")
+    if (target and (entry := run(custody, target)) and entry.task_id == task_id
+            and entry.registration_outcome in {"retired", "removed", "gone_after_unknown"}):
+        raise ContinuationRefused("registration_released", "the stopped review's registration was released; start a fresh review instead")
     writable = str(original["request"].get("access") or "readonly") in {"workspace_write", "full"}
     if writable:
         held, why = checking_copy_holder(custody, task_id, operation)

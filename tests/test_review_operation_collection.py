@@ -117,15 +117,16 @@ class ObservingGateway:
         pytest.fail(f"pure collection called gateway.{name}")
 
 
-def _started(root, *, operation_id="op-session", slot_id="s", run_id="", wire_schema=None, requested_access=""):
+def _started(root, *, operation_id="op-session", slot_id="s", run_id="", wire_schema=None, requested_access="", source=""):
+    accounting = {"source": source, "route": "codex"} if source else {}
     custody.emit(root, custody.START_REQUESTED, {
         "invocation_id": f"inv-{operation_id}", "task_id": TASK, "operation_id": operation_id, "slot_id": slot_id,
-        "surface": SURFACE, "root_task_id": TASK, "request": {"prompt": "review", "harnesses": ["codex"],
+        "surface": SURFACE, "root_task_id": TASK, **accounting, "request": {"prompt": "review", "harnesses": ["codex"],
             **({"access": requested_access} if requested_access else {}),
             **({"outputSchema": wire_schema} if wire_schema is not None else {})}})
     if run_id:
         custody.emit(root, custody.STARTED, {"run_id": run_id, "invocation_id": f"inv-{operation_id}",
-                                             "task_id": TASK, "surface": SURFACE})
+                                             "task_id": TASK, "surface": SURFACE, **accounting})
 
 
 def _observe(monkeypatch, detail, bounds=None):
@@ -698,8 +699,8 @@ def test_cold_b_only_blocker_still_fails_a_settled_wave(tmp_path, forbid_effects
 @pytest.mark.parametrize("live_producer", [False, True])
 def test_an_earlier_answer_that_cannot_be_read_now_defers_cold_collection_until_it_can(
         tmp_path, forbid_effects, monkeypatch, failure, live_producer):
-    """A paid verdict is not given up to a blip: the pass that cannot read the earlier answer defers and keeps nothing,
-    and the next pass takes that one read, beside the final, before the seat settles (without inferring a verdict)."""
+    """A failed earlier lookup defers judgment but keeps the whole final. The next pass retries the earlier lookup
+    before the seat settles, without inferring a verdict."""
     from ouroboros.observability import read_call_payload
     from tests._terminal_answer_pair import transient
 
@@ -829,6 +830,7 @@ def test_an_earlier_only_checkpoint_retries_only_its_final_then_settles_without_
     from ouroboros.review_dispatch import review_operation_binding
     from ouroboros.review_seat_outcome import SESSION_ANSWER_CHECKPOINT, delivered_answer, read_session_answer_checkpoint
     from tests._terminal_answer_pair import A_PATH, B_PATH, meta, permanent, transient
+    from tests._usage_store_testing import ledger_rows
 
     early = "The latch is missing (critical)."
     final = "Tests: 14 passed. The fixture keeps auth_token = compute_digest(payload) for later.\n" + "No other notes.\n" * 20
@@ -838,7 +840,7 @@ def test_an_earlier_only_checkpoint_retries_only_its_final_then_settles_without_
     gateway = _FinalArtifactGateway(detail, calls, [transient("the final's artifact"), transient("the final's artifact"),
                                                     final.encode() if heal == "served" else permanent("the final's artifact")])
     monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: gateway)
-    _started(tmp_path, run_id="run-live")
+    _started(tmp_path, run_id="run-live", source=f"review_substrate:{SURFACE}")
     run = _session_run()
     request = ReviewRequest(**copy.deepcopy(run["request"]))
     roster = run["slot_roster"][0]
@@ -869,6 +871,7 @@ def test_an_earlier_only_checkpoint_retries_only_its_final_then_settles_without_
 
     _actor, fact, opened_checkpoint, reads = collect()
     assert (fact, opened_checkpoint, reads) == ("deferred", 1, ["get_run", "artifact", "close"])
+    [booked] = [row for row in ledger_rows(tmp_path) if row["kind"] == "subscription_session"]
     assert wait["final_owed"] == [digest, "run-live", "inv-op-session"] and "earlier_owed" not in wait
     _actor, fact, opened_checkpoint, reads = collect()
     assert (fact, opened_checkpoint, reads) == ("deferred", 0, ["get_run", "artifact", "close"])
@@ -881,6 +884,7 @@ def test_an_earlier_only_checkpoint_retries_only_its_final_then_settles_without_
         assert kept["final"] == {"text": final.replace("compute_digest(payload)", "***REDACTED***")}
     else:
         assert set(kept["final"]) == {"gap"} and kept["final"]["gap"].startswith("http_404")
+    assert [row for row in ledger_rows(tmp_path) if row["kind"] == "subscription_session"] == [booked]
     assert "paired_output" not in read_call_payload(tmp_path, **actor["outcome"]["source_ref"])[1]["usage"]
 
 

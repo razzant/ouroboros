@@ -1090,7 +1090,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
             "slot_id": row.slot_id, "status": "error" if failed else "responded", "raw_text": "" if failed else report,
             "model_id": str(usage.get("resolved_model") or ""), "cost_usd": cost,
             "capability_delta": list(usage.get("capability_delta") or []),
-            "usage": {"review_source_delivery": _start_gap(usage)[0]},  # the start's gap code alone, as its report reads it
+            "usage": {"review_source_delivery": _start_gap(usage)[0]},
             # A failed /review keeps its reason on the row, before the report text can be pruned.
             **(review_failure_facts({"status": "error", "error": report,
                                      "failure_code": str(usage.get("reason_code") or "")}) if failed else {})}],
@@ -1099,6 +1099,8 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
         "composition": "composed", "composition_reason": ask.reason, "chosen_by": "ouroboros" if reviewer else "owner",
     }, surface="system", record_id=record_id)
     _as_report(record, drive, "" if failed else report)
+    if record.rows and (address := usage.get("system_review_producer")):
+        record.rows[0]["system_review_producer"] = address
     # One row by the author's choice (decision 3A) is not a narrowed pool: the reason is
     # recorded as given and its absence is no ``reason_missing`` fact.
     record.panel = {**dict(record.panel or {}), "composition": "composed", "chosen_by": "ouroboros" if reviewer else "owner",

@@ -245,6 +245,10 @@ then the same runtime operation Ouroboros uses to review a change,
 packet. It uses the review pool actually configured on the machine — the
 catalog rows marked Reviewer in Settings → Agents (`review_eligible` rows of
 `OUROBOROS_SUBAGENTS`): API routes, agent sessions, or a mixture.
+With operator-only `--no-isolated-checkout`, a fresh local session keeps the
+same checkout but uses a separate engine scope (Claudexor 6.7.0 or newer).
+Older engines require an isolated checkout. An addressed rejoin keeps the
+scope the engine already received.
 
 Treat this command as **maintainer tooling**, not the default contributor
 path. What a retrieving reviewer is owed in full is change-relative: the touched

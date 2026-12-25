@@ -413,6 +413,8 @@ def seat_verdicts(record: Dict[str, Any]) -> List[Dict[str, Any]]:
     per_row = (record.get("verdict") or {}).get("per_row") or {}
     rows = []
     for seat in record.get("rows") or []:
+        if not isinstance(seat, dict):
+            continue
         actor = _ledger_seat_actor(seat, record)
         rows.append({"seat_id": actor["slot_id"], "model": actor["observed_model"],
                      "requested_model": actor["requested_model"],
@@ -420,6 +422,18 @@ def seat_verdicts(record: Dict[str, Any]) -> List[Dict[str, Any]]:
                      "critical": sum(answer["critical"] for answer in actor["answers"].values()),
                      **({"additional": True} if seat.get("additional") else {}), **service_gap_fact(seat)})
     return rows
+
+
+def commit_stop_checkpoints(root, attempt, record, result):
+    """Optional saved-stop evidence cannot hide the verdict or the frozen test exhibit."""
+    from ouroboros.review_seat_outcome import read_commit_stop_checkpoints
+
+    seats = [row for row in record.get("rows") or () if isinstance(row, dict) and row.get("operation_id")]
+    if seats and (getattr(attempt, "triad_raw_results", None) or getattr(attempt, "scope_raw_result", None)):
+        try:
+            read_commit_stop_checkpoints(root, attempt, {**record, "rows": seats}, result)
+        except (AttributeError, OSError, TypeError, ValueError):
+            logging.getLogger(__name__).debug("Saved stop evidence could not be projected", exc_info=True)
 
 
 def _seat_name(item: Any) -> str:

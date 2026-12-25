@@ -385,9 +385,11 @@ class ReviewCoordinator:
         )
         root_task_id = review_usage_scope.root_task_id
 
+        from ouroboros.delegate_registration_policy import current_operator_review_root, operator_review_scope
         from ouroboros.review_custody import run_custodied_review_slots
         from ouroboros.review_dispatch import review_reconciliation_identity
 
+        operator_root = current_operator_review_root()
         request.reconciliation_identity = review_reconciliation_identity(
             request, slots, root_task_id=root_task_id,
             contract=getattr(self.usage_ctx, "_current_review_contract_fingerprint", ""))
@@ -408,7 +410,7 @@ class ReviewCoordinator:
                     # The physical worker holds the exact prepared start. Carry the page with the
                     # token into the same checkpoint, without a second, fallible custody read.
                     bind_pending_invocation(slot.slot_id, operation_id, token, retry_state.pop("paged_invocation", None) == token)
-            with usage_scope(replace(review_usage_scope, review_slot_id=slot.slot_id)):
+            with usage_scope(replace(review_usage_scope, review_slot_id=slot.slot_id)), operator_review_scope(operator_root):
                 return self._run_slot(
                     request,
                     slot,
@@ -743,6 +745,7 @@ class ReviewCoordinator:
             self._save_held_prompt(request, slot, actor, prompt_write)
             actor.response_ref = self._persist_producer_outcome(
                 request, actor, call_id, base_call_type, {"message": msg, "usage": usage})
+            self._try_release_session(actor)
             return self._unvoted(actor, msg)
         except Exception as exc:
             from ouroboros.review_session_usage import claim_failure_details
@@ -797,16 +800,25 @@ class ReviewCoordinator:
             )
             finalize_review_actor(actor, operation_id=call_id)
             self._finalize_outcome(request, slot, actor)
-            # A stopped session's whole output is retained evidence (``session_transcript``), never a verdict.
+            # A stopped session's whole output is retained evidence (``session_transcript``), never a verdict; so is
+            # a final read whole before its verdict failed (``unjudged_answer``: no other place keeps those words).
             # A gap a later read may still fill keeps that read owed (``retry``); the seat stays failed, voting nothing.
             partial = {key: value for key, value in (("session_transcript", getattr(exc, "review_partial_output", "")),
                        ("session_transcript_gap", getattr(exc, "review_partial_output_gap", "")),
-                       ("session_transcript_retry", getattr(exc, "review_partial_output_retry", ""))) if value}
+                       ("session_transcript_retry", getattr(exc, "review_partial_output_retry", "")),
+                       ("unjudged_answer", getattr(executor, "_raw_transcript", ""))) if value}
             self._save_held_prompt(request, slot, actor, prompt_write)
             actor.response_ref = self._persist_producer_outcome(
                 request, actor, call_id, base_call_type,
                 {"error_type": type(exc).__name__, "error": actor.error, **({"message": {"content": "", **partial}} if partial else {})})
+            self._try_release_session(actor)
             return self._unvoted(actor, {"content": "", **partial})
+
+    def _try_release_session(self, actor):
+        if actor.response_ref and (run_id := actor.usage.get("delegated_run_id")):
+            from ouroboros.delegate_registration_policy import retire_after_review_producer
+
+            retire_after_review_producer(self._custody_drive_root(), run_id, actor.usage.get("settlement"))
 
     @staticmethod
     def _unvoted(actor, message):
@@ -817,6 +829,7 @@ class ReviewCoordinator:
             return actor
         from ouroboros.review_seat_outcome import unvoted_output
 
+        message = getattr(actor, "_producer_payload", {}).get("message", message)
         return unvoted_output(actor, message if isinstance(message, dict) else {})
 
     def _finalize_outcome(self, request, slot, actor):
@@ -844,6 +857,7 @@ class ReviewCoordinator:
                 getattr(actor, "_producer_payload", {"message": {"content": actor.raw_text}, "error": actor.error}))
             if not actor.response_ref:
                 raise OSError(f"Review producer outcome is not durable: {actor.operation_id}")
+            self._try_release_session(actor)
         if producer or not actor.late_result_pending:
             publish_seat_execution(request, slot, actor, self.usage_ctx,
                                    fallback_root=self._custody_drive_root(), record_id=record_id)
@@ -870,17 +884,12 @@ class ReviewCoordinator:
 
     def _persist_producer_outcome(self, request, actor, call_id, call_type, payload):
         """Stamp the completed producer beside its existing full response body."""
-        from ouroboros.plan_intention_ledger import persist_plan_producer
-        from ouroboros.review_seat_outcome import producer_outcome_fields
+        from ouroboros.review_seat_outcome import publish_review_producer
 
-        actor._producer_payload = payload
-        facts = producer_outcome_fields(actor)
+        suffix = "error" if actor.status == "error" else "response"
         try:
-            return persist_plan_producer(
-                persist_call, self._custody_drive_root(), request, actor, task_id=request.task_id or "review",
-                call_id=f"{call_id}_{'error' if actor.status == 'error' else 'response'}",
-                call_type=f"{call_type}_{'error' if actor.status == 'error' else 'response'}",
-                payload={**payload, "usage": actor.usage, **facts},
+            return publish_review_producer(
+                persist_call, self._custody_drive_root(), request, actor, call_type=f"{call_type}_{suffix}", payload=payload,
                 manifest={"surface": request.surface, "slot_id": actor.slot_id,
                           "model": actor.model, "producer_complete": True,
                           **({"status": "error"} if actor.status == "error" else {}),
