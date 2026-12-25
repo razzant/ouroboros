@@ -173,7 +173,9 @@ def test_a_stop_hands_over_the_answer_that_has_read_my_humans_words_and_no_other
     from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
 
     stopped = _handle_direct_turn_hard_stop(ctx)[0]
-    assert ("The report with the totals." in stopped, "no further work was done" in stopped) == (not overtaken, overtaken)
+    assert stopped == ("⏹ The owner stopped this chat turn; no further work was done.\n\nThe last complete answer, written "
+                       "before the newest words arrived:\n\n> The report with the totals." if overtaken else
+                       "The report with the totals.")
     assert not asked, "Stop now buys no model call"
     text = loop_mod._handle_owner_stop_finalization(ctx, "")[0]
     assert text.startswith("The report in euros." if overtaken else "The report with the totals.")
