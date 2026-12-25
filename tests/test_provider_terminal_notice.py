@@ -951,9 +951,8 @@ def test_stream_403_reaches_stored_result_and_card(tmp_path, monkeypatch, marked
         loop._replace_delivery_candidate(registry, ctx, trace, RAW, control="selected")
 
     marker = "synthetic-private-frame-marker"
-    metadata = {"flagged_input": marker}
-    if marked:
-        metadata["error_type"] = "content_policy_violation"
+    # ``flagged_input`` alone says moderation too (OpenRouter documents it for nothing else).
+    metadata = {"flagged_input": marker, "error_type": "content_policy_violation"} if marked else {"raw": marker}
     frames = ({"choices": [{"index": 0, "delta": {"content": "part"}}]},
               {"error": {"code": 403, "message": marker, "metadata": metadata}})
     body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
