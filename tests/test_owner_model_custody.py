@@ -1403,7 +1403,7 @@ def test_in_cyber_pro_a_running_work_takes_a_model_of_my_own_choice_and_its_card
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
     assert "only Cyber Pro allows it" in _switch_model(ctx, B, primary="set")
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
-    assert "Unknown model" in _switch_model(ctx, "vendor/unlisted-model")
+    assert "Nothing was switched" in _switch_model(ctx, "vendor/unlisted-model")
     for wrong in ({"primary": "set"}, {"primary": "set", "model": "  "}, {"primary": "return", "model": B}):
         assert "'set' with one" in _switch_model(ctx, **wrong)
     assert "omit owner_words" in _switch_model(ctx, B, primary="set", owner_words="Use it.")  # a cite and a choice of mine never mix
