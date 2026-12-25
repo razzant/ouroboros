@@ -31,7 +31,8 @@ def test_a_publication_before_task_done_keeps_the_queued_room(qenv, monkeypatch,
     emitted = []
     monkeypatch.setattr(qenv.q, "_emit_cancel_task_done",
                         lambda task, task_id, **_kw: emitted.append((task_id, task.get("chat_id"))))
-    qenv.q.PENDING.append({"id": "turn-1", "type": "task", "chat_id": chat, "root_task_id": "turn-1"})
+    qenv.q.PENDING.append({"id": "turn-1", "type": "task", "chat_id": chat, "root_task_id": "turn-1",
+                           "admitted_dispatch": "none"})
     cancel_intents.request_cancel(qenv.drive, "turn-1", source="http_single")
 
     assert qenv.tl.cancel_task_custody("turn-1") == qenv.tl.CANCEL_CANCELLED
@@ -49,7 +50,8 @@ def test_the_assignment_pass_drop_keeps_the_queued_room_too(qenv, monkeypatch):
                         lambda task, tid, status, **_kw: emitted.append((tid, task.get("chat_id"))) or True)
     monkeypatch.setattr(workers, "PENDING", qenv.q.PENDING, raising=False)
     monkeypatch.setattr(workers, "DRIVE_ROOT", qenv.drive, raising=False)
-    qenv.q.PENDING[:] = [{"id": "turn-2", "type": "task", "chat_id": 9346735, "root_task_id": "turn-2"}]
+    qenv.q.PENDING[:] = [{"id": "turn-2", "type": "task", "chat_id": 9346735, "root_task_id": "turn-2",
+                          "admitted_dispatch": "none"}]
     cancel_intents.request_cancel(qenv.drive, "turn-2", source="http_single")
 
     workers._drop_cancelled_pending()
@@ -59,7 +61,7 @@ def test_the_assignment_pass_drop_keeps_the_queued_room_too(qenv, monkeypatch):
 
 
 def test_an_existing_address_wins_and_a_missing_one_is_never_invented():
-    assert "chat_id" not in _cancel_result_fields({"chat_id": 1}, existing={"chat_id": 0}, result="x")
-    assert _cancel_result_fields({"chat_id": 1}, existing={"status": "scheduled"}, result="x")["chat_id"] == 1
-    assert _cancel_result_fields({"chat_id": -1001}, existing=None, result="x")["chat_id"] == -1001
-    assert "chat_id" not in _cancel_result_fields({"id": "t"}, existing={}, result="x")
+    assert "chat_id" not in _cancel_result_fields({"chat_id": 1}, existing={"chat_id": 0}, result="x", artifact_capture="never_started")
+    assert _cancel_result_fields({"chat_id": 1}, existing={"status": "scheduled"}, result="x", artifact_capture="never_started")["chat_id"] == 1
+    assert _cancel_result_fields({"chat_id": -1001}, existing=None, result="x", artifact_capture="never_started")["chat_id"] == -1001
+    assert "chat_id" not in _cancel_result_fields({"id": "t"}, existing={}, result="x", artifact_capture="never_started")

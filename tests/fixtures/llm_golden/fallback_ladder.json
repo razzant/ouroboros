@@ -2855,7 +2855,7 @@
     },
     {
       "id": "fallback.async.no_proxy_client",
-      "route": "chat_async(no_proxy=True) builds and closes a proxy-free async client",
+      "route": "chat_async(no_proxy=True) builds and closes an async client of one call, direct where no proxy is configured",
       "spec": {
         "env": {
           "OPENROUTER_API_KEY": "or-fixture-key"
