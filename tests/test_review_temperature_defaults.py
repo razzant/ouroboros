@@ -801,7 +801,7 @@ def test_the_task_local_rung_keeps_it_withdrawn_and_teaches_nothing(api):
             return "temperature can only be 1"
         if infer_tool_dialect(payload) == "openai_chat_custom":
             return "custom tools cannot be used"
-        return "function tools are not supported" if payload_effort(payload) != "none" else None
+        return "function tools are not supported with reasoning" if payload_effort(payload) != "none" else None
 
     api.rule = rule
     _message, usage = _caller(PROVIDER_DRIVERS["openai"].model)(default_temperature=0.2, tools=TOOLS)
