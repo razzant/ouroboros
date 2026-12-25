@@ -40,7 +40,7 @@ def external_launcher(monkeypatch, tmp_path):
 def test_external_ui_reopen_attaches_without_browser(external_launcher, monkeypatch):
     launcher = external_launcher
     monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: False)
-    monkeypatch.setattr(launcher, "_read_port_file", lambda: 9876)
+    monkeypatch.setattr(launcher, "_read_port_file", lambda default=None: 9876)
     monkeypatch.setattr(launcher, "_wait_for_server", lambda *args, **kwargs: True)
     launcher.main(["--no-ui"])
     assert launcher._headless
@@ -60,7 +60,7 @@ def test_a_start_beside_a_launcher_that_a_stop_is_ending_goes_on_once_it_has_end
 
     monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: tries.append(1) or len(tries) == ends)
     monkeypatch.setattr(launcher, "_wait_for_server", lambda *_a, **_kw: False)
-    monkeypatch.setattr(launcher, "time", types.SimpleNamespace(time=lambda: next(clock), sleep=lambda _seconds: None))
+    monkeypatch.setattr("ouroboros.launcher_readiness.time", types.SimpleNamespace(time=lambda: next(clock), sleep=lambda _seconds: None))
     monkeypatch.setattr(launcher, "check_git", lambda: True)
     monkeypatch.setattr(launcher, "bootstrap_repo", bootstrap)
     if ends:
@@ -69,6 +69,38 @@ def test_a_start_beside_a_launcher_that_a_stop_is_ending_goes_on_once_it_has_end
     else:
         launcher.main(["--no-ui"])
     assert len(tries) == (ends or 21) and ("already running" in capsys.readouterr().err) is (not ends)
+
+
+@pytest.mark.parametrize("took,asks", [(1.2, 2), (1.0, 2), (0.2, 1)])
+def test_a_late_answer_beside_a_launcher_that_a_stop_is_ending_does_not_end_a_new_start(external_launcher, monkeypatch, took, asks, capsys):
+    """Its server can still answer while the last requests drain. An answer after the second asks for the lock again;
+    a prompt one is a launcher that lives on."""
+    launcher, tries, now = external_launcher, [], [0.0]
+
+    class ReachedBootstrap(Exception):
+        pass
+
+    def bootstrap():
+        raise ReachedBootstrap()
+
+    def passes(seconds):
+        now[0] += seconds
+        return True
+
+    clock = types.SimpleNamespace(time=lambda: now[0], sleep=passes)
+    monkeypatch.setattr(launcher, "time", clock)
+    monkeypatch.setattr("ouroboros.launcher_readiness.time", clock)
+    monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: tries.append(1) or len(tries) == 2)
+    monkeypatch.setattr(launcher, "_read_port_file", lambda default=None: 9876)
+    monkeypatch.setattr(launcher, "_wait_for_server", lambda *_a, **_kw: passes(took))
+    monkeypatch.setattr(launcher, "check_git", lambda: True)
+    monkeypatch.setattr(launcher, "bootstrap_repo", bootstrap)
+    if asks == 2:
+        with pytest.raises(ReachedBootstrap):
+            launcher.main(["--no-ui"])
+    else:
+        launcher.main(["--no-ui"])
+    assert len(tries) == asks and ("already running at" in capsys.readouterr().err) is (asks == 1)
 
 
 @pytest.mark.parametrize("presentation,watches", [("android_app", True), ("web", False), ("", False)])
@@ -649,8 +681,8 @@ def test_headless_already_running_opens_browser_at_existing_url(monkeypatch, cap
     monkeypatch.setattr(launcher, "_detect_headless", lambda: None)
     monkeypatch.setattr(launcher, "_headless", True)
     monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: False)
-    monkeypatch.setattr(launcher, "_read_port_file", lambda: 8123)
-    monkeypatch.setattr(launcher, "_wait_for_server", lambda port, timeout=1.0: True)
+    monkeypatch.setattr(launcher, "_read_port_file", lambda default=None: 8123)
+    monkeypatch.setattr(launcher, "_wait_for_server", lambda port, **kw: True)
     monkeypatch.setattr(
         launcher,
         "_open_browser_detached",
@@ -688,9 +720,9 @@ def test_headless_already_running_rereads_stale_port_file(monkeypatch):
     monkeypatch.setattr(launcher, "_detect_headless", lambda: None)
     monkeypatch.setattr(launcher, "_headless", True)
     monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: False)
-    monkeypatch.setattr(launcher, "_read_port_file", lambda: next(ports))
+    monkeypatch.setattr(launcher, "_read_port_file", lambda default=None: next(ports))
     monkeypatch.setattr(
-        launcher, "_wait_for_server", lambda port, timeout=1.0: health[port]
+        launcher, "_wait_for_server", lambda port, **kw: health[port]
     )
     monkeypatch.setattr(launcher.time, "sleep", lambda s: None)
     monkeypatch.setattr(
