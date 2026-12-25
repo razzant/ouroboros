@@ -134,11 +134,13 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
         "Plan construction and review",
         "Deep self-review",
         "Post-task work",
-        "Durable memory and project focus",
     )
-    context_children = ("Context fitting, retry, and compaction", "Prompt caching")
-    for title in (*tool_children, *planning_children, *context_children):
+    context_groups = ("What stands in view at a start", "Prompt caching", "The memory view")
+    for title in tool_children:
         assert f"    - {title} — lines " in m, title
+    for title in (*planning_children, *context_groups):
+        assert f"  - {title} — lines " in m, title
+    assert "    - Temporary Low — lines " in m
 
     def _range(indent: str, title: str) -> tuple[int, int]:
         prefix = f"{indent}- {title} — lines "
@@ -146,10 +148,7 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
         start, end = row.removeprefix(prefix).split("-", 1)
         return int(start), int(end)
 
-    for parent_title, children in (
-        ("Tool capability and execution", tool_children),
-        ("Planning, deep review, post-task work, memory", planning_children),
-    ):
+    for parent_title, children in (("Tool capability and execution", tool_children),):
         parent_start, parent_end = _range("  ", parent_title)
         child_ranges = [_range("    ", title) for title in children]
         assert all(parent_start < start <= end <= parent_end for start, end in child_ranges)
