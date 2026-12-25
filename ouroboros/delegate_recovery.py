@@ -143,8 +143,13 @@ _RECEIVER_ENV = records.RECEIVER_ENV
 _HELD_RESTRICTIONS: dict[str, dict] = {}  # per drive root: the owner door this process's restore held, until spent
 
 
+def _made_here(row: Mapping[str, Any]) -> bool:
+    """Whether this process made the record, or the server whose pool it works in did."""
+    return (row.get("generation"), row.get("supervisor_pid")) == _receiver()
+
+
 def _preparing_here(row: dict) -> bool:
-    return row.get("status") == "prepared" and (row.get("generation"), row.get("supervisor_pid")) == _receiver()
+    return row.get("status") == "prepared" and _made_here(row)
 
 
 def _receiver() -> tuple[str, int]:
@@ -919,36 +924,34 @@ def _pid_alive(pid: int) -> bool:
     return bool(pid_is_alive(pid))
 
 
-def _restore_wait_checkpoint(drive_root: Any, row: Mapping[str, Any]) -> None:
-    """Restore cursor/mailbox/interaction facts before successor wait resumes."""
+def _restore_wait_checkpoint(drive_root: Any, row: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a reserved wait to its run's record; give back the payload of the wake that record then owes.
 
-    task_id = str(row.get("task_id") or "")
-    run_id = str(row.get("run_id") or "")
-    if not run_id:
-        return
+    Every cold return of an attempt adopts its handoff again, so the copy only fills what the record lacks:
+    the run's later wake, checkpoint and acknowledgements stay, and a hold that ended stays ended. The record is
+    read, filled and saved in one locked pass, so a wake acknowledged meanwhile is neither shown nor put back.
+    """
+    task_id, run_id = str(row.get("task_id") or ""), str(row.get("run_id") or "")
     path = pathlib.Path(drive_root) / "state" / "delegate_supervision" / f"{task_id}.json"
-    state = checkpoints.run_view(checkpoints.read(path), run_id)
-    pending_wake = row.get("pending_wake") if isinstance(row.get("pending_wake"), dict) else {}
-    state.update({"status": "wake_pending" if pending_wake else "adopted",
-                  "journal_cursor": max(int(state.get("journal_cursor") or 0), int(row.get("journal_cursor") or 0)),
-                  "interaction_acknowledged_ids": sorted(set(state.get("interaction_acknowledged_ids") or [])
-                                                         | set(row.get("interaction_acknowledged_ids") or []))})
-    if pending_wake:
-        state["pending_wake"] = dict(pending_wake)
-        state["last_wake"] = dict(pending_wake.get("payload") or {})
-    if isinstance(row.get("checkpoint"), dict):
-        state["checkpoint"] = dict(row["checkpoint"])
-    for key, value in checkpoints.task_facts(row).items():
-        if key not in state:
-            state[key] = value
-    checkpoints.save_view(path, drive_root, task_id, state)
-    interaction_ids = frozenset(
-        str(item) for item in (row.get("interaction_acknowledged_ids") or []) if str(item)
-    )
-    if interaction_ids and run_id:
-        from ouroboros.delegate_interactions import _REPORTED_INTERACTIONS
 
-        _REPORTED_INTERACTIONS[run_id] = interaction_ids
+    def fill(state: dict) -> None:
+        state.update({"journal_cursor": max(int(state.get("journal_cursor") or 0), int(row.get("journal_cursor") or 0)),
+                      "interaction_acknowledged_ids": sorted(set(state.get("interaction_acknowledged_ids") or [])
+                                                             | set(row.get("interaction_acknowledged_ids") or []))})
+        for key in ("checkpoint", *checkpoints.TASK_FIELDS):  # an ended hold is absent: only a lost file takes it back
+            if key in row and key not in state and (key != "unknown_provider_hold" or not path.exists()):
+                state[key] = row[key]
+        wake = holders.pending_wake(state, row.get("pending_wake") or {})
+        if str(wake.get("attempt_key") or "") != str(row.get("new_attempt") or ""):
+            wake = _successor_pending_wake(wake)  # an earlier attempt's loop controls ended with it
+        state["pending_wake"] = wake  # what it filtered away is owed no longer, also at the next reservation
+        if wake:
+            state["status"] = "wake_pending"
+        elif state.get("status") != "awake":  # an acknowledged wake stays replayable if this attempt's worker dies
+            state["status"] = "adopted"
+
+    state = checkpoints.edit_view(path, drive_root, task_id, run_id, fill)
+    return (state["pending_wake"].get("payload") or {}) if state["status"] == "wake_pending" else {}
 
 
 def _successor_pending_wake(value: Any) -> dict[str, Any]:
@@ -971,7 +974,8 @@ def _successor_pending_wake(value: Any) -> dict[str, Any]:
         payload["wake_events"] = kept
     else:
         payload.pop("wake_events", None)
-    if not kept and str(payload.get("status") or "") in _QUIET_STATUSES:
+    told = kept or payload.get("questions") or payload.get("observation_lost")
+    if not told and str(payload.get("status") or "") in _QUIET_STATUSES:
         return {}
     return {**wake, "payload": payload}
 
@@ -1061,8 +1065,8 @@ def prepare_handoff(
         return {}
     row = {"schema": 2, "task_id": task_id, "status": "reserved", "holders": reserved,
            "cause": cause, "old_attempt": int(old_attempt), "new_attempt": int(new_attempt),
-           "worker_id": int(worker_id), "supervisor_pid": os.getpid(), "exitcode": exitcode,
-           "restart_transaction_id": str(restart_transaction_id or ""),
+           "worker_id": int(worker_id), "generation": _PROCESS_GENERATION, "supervisor_pid": os.getpid(),
+           "exitcode": exitcode, "restart_transaction_id": str(restart_transaction_id or ""),
            "no_resume_veto_causes": list(NO_RESUME_CAUSES), "created_at": utc_now_iso(),
            **checkpoints.task_facts(supervision)}
     _write(drive_root, row)
@@ -1077,10 +1081,7 @@ def _recoverable_rows(drive_root: Any, look: records.RestartLook):
         row = _read(drive_root, path.stem)
         if row.get("status") not in {"reserved", "pre_adopted", "deferred"}:
             continue
-        same_generation_crash = (
-            row.get("cause") == CAUSE_WORKER_CRASH
-            and int(row.get("supervisor_pid") or 0) == os.getpid()
-        )
+        same_generation_crash = row.get("cause") == CAUSE_WORKER_CRASH and _made_here(row)
         planned_restart = False
         if row.get("cause") == CAUSE_PLANNED_SELF_RESTART:
             tx_id = str(row.get("restart_transaction_id") or "")
@@ -1419,7 +1420,7 @@ def _adoption_problem(drive: Any, row: dict, task: Mapping[str, Any]) -> str:
     if row.get("cause") not in _ALLOWED_CAUSES or int(row.get("new_attempt") or 0) != int(task.get("_attempt") or 1):
         return "successor_binding_mismatch"
     if row.get("cause") == CAUSE_WORKER_CRASH:
-        return "" if int(row.get("supervisor_pid") or 0) == os.getpid() else "successor_generation_mismatch"
+        return "" if _made_here(row) and not records.receiver_revoked() else "successor_generation_mismatch"
     tx_id = str(row.get("restart_transaction_id") or "")
     if not tx_id:
         return "restart_transaction_missing"
@@ -1493,8 +1494,9 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, id
     if run is not None and not run.settled and not saved and _run_probe_error(drive, run, seen):
         return {**identity, "run_id": run.run_id, "status": "deferred", "reason": "run_unobserved", **said}
     run_id = run.run_id if run is not None else ""
-    if run_id:
-        _restore_wait_checkpoint(drive, {**scoped, "run_id": run_id})
+    # A bound run answers from its own record; an unbound start has only its reserved copy.
+    wake = (_restore_wait_checkpoint(drive, {**scoped, "run_id": run_id}) if run_id
+            else (holder.get("pending_wake") or {}).get("payload") or {})
     holder.update(status="adopted", run_id=run_id, adopted_at=utc_now_iso())
     identity["run_id"] = run_id
     _write(drive, row)
@@ -1503,7 +1505,6 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, id
         "pending_invocation_id": holder.get("pending_invocation_id", ""),
         "cause": row.get("cause"), "new_attempt": row.get("new_attempt"),
         **{key: holder.get(key, "") for key in holders.IDENTITY_FIELDS}})
-    wake = (holder.get("pending_wake") or {}).get("payload") or {}
     return {"status": "adopted", "run_id": run_id, "cause": row.get("cause"),
             **({"liveness": "unobserved"} if saved else {}),
             **({"settled": run.settled, "terminal_state": run.terminal_state,  # the adopted run's own recorded end
