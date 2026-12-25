@@ -44,7 +44,7 @@ def _seed(tmp_path, task_id, chat_id, delegation_role="subagent", *, status="com
     write_task_result(tmp_path, task_id, status, **{**fields, **extra})
 
 
-def _run(tmp_path, task_id, chat_id, delegation_role="subagent", *, deliver=None, running=None, stored=None):
+def _run(tmp_path, task_id, chat_id, delegation_role="subagent", *, deliver=None, running=None, stored=None, event=None):
     sent, pushed = [], []
     ctx = _mk_ctx(tmp_path, sent, pushed, deliver)
     task = {
@@ -62,7 +62,7 @@ def _run(tmp_path, task_id, chat_id, delegation_role="subagent", *, deliver=None
         "type": "task_done", "task_id": task_id, "task_type": "task",
         "worker_id": 0, "chat_id": chat_id,
         "ts": "2026-08-29T00:00:00Z",
-        "_files_prepared_attempt": int(task.get("_attempt") or 1),
+        "_files_prepared_attempt": int(task.get("_attempt") or 1), **(event or {}),
     }
     _handle_task_done(evt, ctx)
     events_file = tmp_path / "logs" / "events.jsonl"
@@ -145,6 +145,221 @@ def test_a_child_terminal_notice_names_the_physical_attempt_it_ends(tmp_path):
     sent, _, _ = _run(tmp_path, "child-other", 1, stored={"execution_owner": {"task_id": "someone-else", "task_attempt": 3}})
     [notice] = [meta for _c, _t, meta in sent if meta.get("subagent_event")]
     assert "task_attempt" not in notice
+
+
+def _ending_host(tmp_path, monkeypatch):
+    """The real sender and task-done handler over one disposable root, and the chat frames a page gets from them."""
+    from supervisor import message_bus
+    from tests._cancel_intents_shared import local_answer_host
+
+    (tmp_path / "logs").mkdir()
+    sender, frames = local_answer_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(message_bus, "_BRIDGE", message_bus.get_bridge())
+    ctx = _mk_ctx(tmp_path, [], [])
+    ctx.send_with_budget = sender.send_with_budget
+    return ctx, frames
+
+
+def _end_child(ctx, tid, words, *, attempt=1, end_first=False):
+    """A running child's real ending: its worker stores the result and makes its final and ``task_done``, which the host
+    handles in that order, or in the other one when the end was rebuilt from the stored result and names no answer."""
+    from ouroboros.agent_task_pipeline import emit_task_results
+    from ouroboros.headless import prepare_terminal_task_files
+    from supervisor.events import _handle_task_done
+    from supervisor.events_chat_delivery import _handle_send_message
+    from tests._store_shared import seed_result
+
+    root, pending = ctx.DRIVE_ROOT, []
+    task = {"id": tid, "type": "task", "chat_id": 1, "text": "Check.", "role": "researcher", "delegation_role": "subagent",
+            "parent_task_id": "root-9", "root_task_id": "root-9", **({"_attempt": attempt} if attempt else {}),
+            "_execution_owner": {"task_id": tid, "task_attempt": attempt}}
+    ctx.RUNNING[tid] = {"task": task}
+    seed_result(root, tid, {**{key: task[key] for key in ("chat_id", "role", "delegation_role", "parent_task_id", "root_task_id")},
+                            "status": "running", "task_attempt": attempt, "execution_owner": task["_execution_owner"]})
+    emit_task_results(SimpleNamespace(drive_root=root, repo_dir=root), None, None, pending, task, words,
+                      {"rounds": 1, "terminal_origin": "model_final"}, {"tool_calls": [], "reasoning_notes": []}, 0.0,
+                      root / "logs")
+    assert not prepare_terminal_task_files(root, task)["error"]
+    [final] = [row for row in pending if row["type"] == "send_message"]
+    [done] = [row for row in pending if row["type"] == "task_done"]
+    done = {**done, "worker_id": 0, "_files_prepared_attempt": attempt or 1}
+    assert done["_child_answer_id"] == final["delivery_id"]
+    if end_first:
+        del done["_child_answer_id"]
+    steps = [(_handle_send_message, final), (_handle_task_done, done)]
+    for handle, event in reversed(steps) if end_first else steps:
+        handle(event, ctx)
+    return final["delivery_id"]
+
+
+def _history(tmp_path):
+    from ouroboros.gateway.history import make_chat_history_endpoint
+
+    response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"chat_id": "1"})))
+    assert response.status_code == 200
+    return json.loads(response.body)["messages"]
+
+
+def _reports(rows, tid):
+    """The rows a client may take for the child's own report, by the three facts its ending's notice points at."""
+    return [(row["delivery_id"], row["task_attempt"], row.get("text") or row.get("content")) for row in rows
+            if row.get("task_id") == tid and row.get("role") == "assistant" and row.get("terminal_origin") == "model_final"]
+
+
+def _notices(rows, tid):
+    return [row for row in rows if row.get("task_id") == tid and row.get("system_type") == "subagent_terminal_notice"]
+
+
+def _detail(tmp_path, tid):
+    """The real ``GET /api/tasks/{task_id}``: where a page that missed this ending's frames reads it."""
+    from tests._task_file_http import task_file_client
+
+    response = task_file_client(tmp_path).get(f"/api/tasks/{tid}")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize(("attempt", "end_first"), [(0, False), (2, True)], ids=["report-first", "end-first"])
+def test_a_childs_ending_names_the_report_it_repeats_live_and_on_a_cold_read(tmp_path, monkeypatch, attempt, end_first):
+    """One ending makes two rows of the same words (#1698): the child's own report and the host's notice, which previews
+    it. The notice names that report by its id and attempt, so a client can show the words once; both rows stay whole.
+    So does the detail a page reads when it missed both frames, beside the whole result.
+    Two children who wrote the same words, and one who had said them while working, stay three utterances."""
+    from supervisor import message_bus
+
+    ctx, frames = _ending_host(tmp_path, monkeypatch)
+    words = "Payment works on the phone. " * 200  # longer than the preview: its text alone could not name the report
+    message_bus.send_with_budget(1, words, is_progress=True, task_id="twin-a", narration=True, progress_meta={
+        "delegation_role": "subagent", "parent_task_id": "root-9", "root_task_id": "root-9"})
+    ids = {tid: _end_child(ctx, tid, words, attempt=attempt, end_first=end_first) for tid in ("twin-a", "twin-b")}
+    assert len(set(ids.values())) == 2
+    for rows in (frames, _history(tmp_path)):
+        for tid, delivery_id in ids.items():
+            assert _reports(rows, tid) == [(delivery_id, attempt, words)]
+            [notice] = _notices(rows, tid)
+            assert (notice["copied_final_delivery_id"], notice["task_attempt"]) == (delivery_id, attempt)
+            assert notice["result_truncated"] is True and notice["result"].startswith("Payment works on the phone.")
+            assert "delivery_id" not in notice, "the copy is not a second report"
+        assert len([row for row in rows if (row.get("text") or row.get("content")) == words]) == 3
+    for tid, delivery_id in ids.items():
+        detail = _detail(tmp_path, tid)
+        assert (detail["copied_final_delivery_id"], detail["task_attempt"], detail["result"]) == (delivery_id, attempt, words)
+
+
+def test_a_childs_revised_report_is_no_longer_proven_its_own_final(tmp_path, monkeypatch):
+    """On a child's delivered report ``terminal_origin`` says whose words the row holds, so its ending's notice can leave
+    them to that row (#1698). An edit drops it and keeps the delivery id and attempt; the old words, edited back or
+    replayed, do not bring it back. On any other row the key is its attempt's ending, which an edit does not touch."""
+    from ouroboros import dialogue_store
+    from ouroboros.task_results import load_task_result
+    from ouroboros.terminal_projection import _project_row
+
+    ctx, _frames = _ending_host(tmp_path, monkeypatch)
+    words, edited = "Two rows match the sample.", "One row matches the sample."
+    final = _end_child(ctx, "kid", words)
+    [(seq, sent)] = [(entry.seq, entry.row) for entry in dialogue_store.iter_rows(tmp_path, "chat")
+                     if entry.row.get("text") == words]
+
+    def revise(text):
+        return dialogue_store.revise_text(tmp_path, "chat", seq, text)
+
+    def served(text):  # the facts by which a client pairs a row with the notice's copy
+        return [(row["task_attempt"], row.get("delivery_id"), row.get("terminal_origin")) for row in _history(tmp_path)
+                if (row.get("text") or row.get("content")) == text]
+
+    assert revise(words) == sent and served(words) == [(1, final, "model_final")]  # the same words: still proven
+    unproven = {key: value for key, value in sent.items() if key not in ("reply_attempt", "terminal_origin")}
+    assert (unproven["delivery_id"], unproven["task_attempt"]) == (final, 1)
+    assert revise(edited) == {**unproven, "text": edited} and served(edited) == [(1, None, None)]
+    assert revise(words) == unproven
+    replay = dialogue_store.append(tmp_path, "chat", sent, idempotent=True)
+    assert (replay.duplicate, replay.seq, replay.row) == (True, seq, unproven)
+    assert served(words) == [(1, None, None)]
+    [notice] = _notices(_history(tmp_path), "kid")
+    assert (notice["copied_final_delivery_id"], notice["result"]) == (final, words)  # its own copy stays for the reader
+
+    summary = _project_row("kid", load_task_result(tmp_path, "kid"), {}, {"chat_id": 1})  # the child's terminal card
+    assert summary["delegation_role"] == "subagent" and "delivery_id" not in summary
+    for other in (summary, {**sent, "task_id": "root-9", "delegation_role": "root"}):
+        stored = dialogue_store.append(tmp_path, "chat", other)
+        assert dialogue_store.revise_text(tmp_path, "chat", stored.seq, edited)["terminal_origin"] == "model_final"
+
+
+def test_a_second_attempts_ending_does_not_name_the_first_ones_report_as_its_own(tmp_path, monkeypatch):
+    """The same words from two attempts share a delivery id, so only the first attempt's row is in the chat. The second
+    ending names its own attempt, for which no row stands: a client keeps that notice's copy, and its detail's."""
+    ctx, frames = _ending_host(tmp_path, monkeypatch)
+    first, second = (_end_child(ctx, "kid", "Checked twice.", attempt=attempt) for attempt in (1, 2))
+    assert first == second
+    for rows in (frames, _history(tmp_path)):
+        assert _reports(rows, "kid") == [(first, 1, "Checked twice.")]
+        assert [(row["copied_final_delivery_id"], row["task_attempt"]) for row in _notices(rows, "kid")] == [(first, 1), (first, 2)]
+    detail = _detail(tmp_path, "kid")
+    assert (detail["copied_final_delivery_id"], detail["task_attempt"], detail["result"]) == (first, 2, "Checked twice.")
+
+
+def test_a_childs_ending_names_only_a_report_its_stored_result_proves(tmp_path):
+    """Its own origin, attempt and whole text prove it; equal words alone never do. Linked or not, the notice keeps its
+    copy and says which of its previews are cut."""
+    from supervisor.terminal_delivery import delivery_id_for
+
+    own, error = "own", "The model stopped answering. "
+    for name, (stored, answer, linked) in {
+        "named": ({}, own, True),
+        "unnamed": ({}, "", True),  # the end was rebuilt from the stored result
+        "failed": ({"status": "failed", "error": error.ljust(1000, ".")}, own, True),  # its partial report is its own too
+        "failed-long": ({"status": "failed", "error": error.ljust(1001, ".")}, own, True),
+        "at-the-limit": ({"result": "x" * 4000}, "", True),
+        "other-words": ({}, "final:someone:0000000000000000", False),  # this end sent another text
+        "host-notice": ({"terminal_origin": "host_notice"}, own, False),
+        "host-salvage": ({"terminal_origin": "host_salvage"}, own, False),
+        "no-origin": ({"terminal_origin": ""}, own, False),  # stored before origins
+        "no-attempt": ({"execution_owner": {}}, own, False),
+        "empty-owner": ({"execution_owner": {}, "task_attempt": 2}, own, True),  # says nothing against the recorded attempt
+        "foreign-owner": ({"execution_owner": {"task_id": "someone-else", "task_attempt": 2}}, own, False),
+        # The attempt recorded beside such an owner does not make up for it: the equal number is another task's, or no one's.
+        "foreign-owner-beside-attempt": ({"execution_owner": {"task_id": "someone-else", "task_attempt": 2}, "task_attempt": 2},
+                                         own, False),
+        "unread-owner-beside-attempt": ({"execution_owner": {"kind": "pooled"}, "task_attempt": 2}, own, False),
+        "other-attempt": ({"task_attempt": 1}, own, False),  # the stored words are another attempt's
+        "empty": ({"result": ""}, "", False),
+    }.items():
+        owner = {"task_id": name, "task_attempt": 2}
+        stored = {"result": "Checked.", "terminal_origin": "model_final", "execution_owner": owner, **stored}
+        delivery_id = delivery_id_for(name, stored["result"])
+        event = {"execution_owner": stored["execution_owner"] or owner,  # as ``emit_task_results`` names it
+                 **({"_child_answer_id": delivery_id if answer == own else answer} if answer else {})}
+        sent, _, [durable] = _run(tmp_path, name, 1, running={"_attempt": 2, "_execution_owner": owner}, stored=stored,
+                                  event=event)
+        [notice] = [meta for _c, _t, meta in sent if meta.get("subagent_event")]
+        assert notice.get("task_attempt") == (2 if event["execution_owner"] == owner else None), name
+        assert notice.get("copied_final_delivery_id") == (delivery_id if linked else None), name
+        assert notice["result"] == stored["result"] and notice["result_truncated"] is False, name
+        cut = name == "failed-long"
+        assert notice["error_truncated"] is cut and (notice["error"] != stored.get("error", "")) is cut, name
+        assert "copied_final_delivery_id" not in durable, name
+        # Its detail reads the same proof. Which send the end named is not stored: that id then finds no row to pair with.
+        detail, named = _detail(tmp_path, name), linked or name == "other-words"
+        assert detail.get("copied_final_delivery_id") == (delivery_id if named else None), name
+        assert detail["result"] == stored["result"] and (not named or detail["task_attempt"] == 2), name
+
+
+def test_only_an_ended_childs_detail_names_the_final_its_result_repeats(tmp_path):
+    """A root's answer has no host copy to pair with, a running child has ended nothing, and an ending whose execution
+    another task claims proves no attempt. A copy id their records carry is not served; the ended child's is derived."""
+    from ouroboros.task_results import load_task_result
+    from supervisor.terminal_delivery import delivery_id_for
+    from tests._store_shared import seed_result
+
+    for tid, own in {"kid": {}, "root": {"delegation_role": "root", "parent_task_id": ""}, "busy": {"status": "running"},
+                     "claimed": {"execution_owner": {"task_id": "someone-else", "task_attempt": 0}}}.items():
+        stale = f"final:{tid}:0000000000000000"
+        seed_result(tmp_path, tid, {"status": "completed", "chat_id": 1, "delegation_role": "subagent", "parent_task_id": "root-9",
+                                    "result": "Checked.", "terminal_origin": "model_final", "task_attempt": 0,
+                                    "copied_final_delivery_id": stale, **own})
+        assert load_task_result(tmp_path, tid)["copied_final_delivery_id"] == stale, tid
+        named = delivery_id_for(tid, "Checked.") if tid == "kid" else None
+        assert _detail(tmp_path, tid).get("copied_final_delivery_id") == named, tid
 
 
 @pytest.mark.parametrize(("cause", "result", "incident"), [
