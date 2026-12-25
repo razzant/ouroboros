@@ -6,7 +6,6 @@ side: the bytes of an upload's PUT, the query of an operation or a catalog read.
 ``includeModelLimits`` with a result's ``modelLimits`` and a catalog row's ``limitsObservation``."""
 from __future__ import annotations
 
-import asyncio
 import copy
 import functools
 import hashlib
@@ -20,10 +19,11 @@ import pytest
 
 from ouroboros import claudexor_model_recovery as recovery
 from ouroboros import claudexor_model_source as source
-from ouroboros import context, task_pacing
+from ouroboros import context, remote_engines, task_pacing
 from ouroboros import llm_claudexor as transport
 from ouroboros.context_budget import bound_host_row
 from ouroboros.context_fit import seal_task_transcript
+from ouroboros.gateways import claudexor_metadata
 from ouroboros.llm_capability_policy import model_catalog
 from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
 from ouroboros.loop_messages import CONTEXT_FACTS_HEADER, CONTEXT_FACTS_NAME
@@ -130,7 +130,7 @@ def connected(tmp_path, monkeypatch):
         for name in ("ensure_owned_gateway", "read_owned_gateway"):
             monkeypatch.setattr(transport, name, connect.open)
         monkeypatch.setattr("ouroboros.llm_capability_policy.read_owned_gateway", connect.open)
-        monkeypatch.setattr(transport, "current_engine", lambda: engine.build)
+        monkeypatch.setattr(claudexor_metadata, "current_engine", lambda: engine.build)
         monkeypatch.setattr(transport, "owned_engine_version", _turn_engine)
         return asked
 
@@ -365,6 +365,29 @@ def test_fit_catalog_supplies_both_options_without_another_read(setup, connected
     assert [p for p in asked if "model-sources" in p] == before
     assert engine.requests[0]["options"][PREFIX] == 3
     assert engine.requests[0]["options"][LIFETIME] == "1h"
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+@pytest.mark.parametrize("connection", ["", "vps"])
+def test_a_catalog_is_kept_only_for_the_build_that_answered_it(connected, monkeypatch, connection, replaced):
+    """The fit's read, on This Mac's engine and a remote one: a build replaced while it answers keeps nothing."""
+    engine, path = _Engine(), "/v2/model-sources/claude/models"
+    asked, answer = connected(engine), engine[path]
+    monkeypatch.setattr(remote_engines, "gateway", lambda _name, **_kw: connected.open())
+    monkeypatch.setattr(remote_engines, "published", lambda name: {
+        "ssh_host": f"{name}.invalid", "engine_home": "~/.claudexor/v3", "store": "srv-store",
+        "engine_version": engine.build[0], "engine_build_sha": engine.build[1]})
+
+    def read(request):
+        if replaced:
+            engine.build = ("7.2.1", "build-two")
+        return answer(request)
+
+    engine[path] = read
+    model_catalog("claude", requested_model=LISTED, engine=connection)
+    target = {"source": "claude", "resolved_model": LISTED, "connection": connection}
+    assert transport.prepare_processing_target(target)[source.CACHE_OPTIONS_KEY] == list(BOTH)
+    assert sum("model-sources" in p for p in asked) == 1 + replaced  # the new build is asked for its own
 
 
 def test_a_build_is_asked_once_and_one_without_the_options_again_later(connected, monkeypatch):

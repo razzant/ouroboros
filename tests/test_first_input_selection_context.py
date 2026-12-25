@@ -275,11 +275,11 @@ def test_declared_tool_descriptions_leave_exchange_strategy_to_assignment():
     entry = next(tool for tool in get_tools() if tool.name == "schedule_subagent")
     schema = entry.schema
     selection = schema["parameters"]["properties"]["input_sources"]["description"]
-    assert "The assignment defines retention/collaboration" in selection
+    assert "That it writes a first position down before it reads those of others, only the assignment can ask" in selection
     assert "forward_to_worker" not in selection
     # The field carries the full selection contract; the lead carries only the short cue
     # (custom projections drop parameter prose) without repeating the paragraph or exchange strategy.
-    assert "for an independent first position" in selection
+    assert "for a blind judge or an independent first position" in selection
     assert "input_sources=declared" not in schema["description"]
     assert "forward_to_worker" not in schema["description"]
     assert "Retain the first position via forward_to_worker before" not in schema["description"]

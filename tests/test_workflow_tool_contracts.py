@@ -133,4 +133,5 @@ def test_cwd_argument_repair_and_lazy_artifact_schema(process_context):
     result = registry.execute_result("run_command", {"cmd": ["unused"], "root": "system_repo"})
     assert result.code == "TOOL_ARG_ERROR" and "Use cwd=system_repo" in result.text
     description = registry.get_schema_by_name("write_file")["function"]["description"]
-    assert "created lazily" in description and "artifact_store" in description
+    # Until then list_files answers "Directory not found" there: no fault, and nothing to create first.
+    assert "root=artifact_store; its folder appears with the first file" in description

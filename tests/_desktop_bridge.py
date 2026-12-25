@@ -33,7 +33,7 @@ def native_file_api(port, read_sizes=None, data_root=None, **names):
         response.read = read
         return response
 
-    namespace = {"actual_port": port, "_generation_port": None, "DATA_DIR": data_root, "log": logging.getLogger(__name__),
+    namespace = {"actual_port": port, "host": "127.0.0.1", "_generation_at": None, "DATA_DIR": data_root, "log": logging.getLogger(__name__),
                  "FileBridge": FileBridge, "DesktopApi": DesktopApi, "background": None, "_shell_facts": lambda: {},
                  "SimpleNamespace": SimpleNamespace, **names}
     exec(compile(ast.Module(body=[main_api], type_ignores=[]), str(LAUNCHER), "exec"), namespace)

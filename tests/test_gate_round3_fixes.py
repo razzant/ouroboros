@@ -163,7 +163,7 @@ def test_incomplete_evolution_stop_leaves_the_campaign_open_until_settle(tmp_pat
     assert el._read_evolution_campaign().get("status") == "active", (
         "an INCOMPLETE stop must not close the campaign"
     )
-    assert any("INCOMPLETE" in text for text in sent)
+    assert any("INCOMPLETE" in text for text in sent) and not any("paused" in text for text in sent)
 
     # The settle-time backstop closes it once the live task settles — invoked
     # from the evolution terminal path even for a rejected terminal (finally).

@@ -310,8 +310,8 @@ from ouroboros.code_search_rg import (  # noqa: E402
     MAX_SEARCH_FILES_SCANNED as _MAX_SEARCH_FILES_SCANNED,
     _search_wall_clock_sec,
     is_search_skippable as _is_search_skippable,  # noqa: F401 — re-exported for tests/call sites
-    search_skip_reason as _search_skip_reason, matches_include,
-    MATCH_WINDOW_CHARS, format_file_cap_note, match_window, search_text,
+    search_file_facts as _search_file_facts, Admitted, matches_include,
+    DEADLINE_NOTE, MATCH_WINDOW_CHARS, UNWRITABLE_NAME, format_file_cap_note, match_window, search_text,
 )
 
 
@@ -377,17 +377,23 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     # (parity with list_files/read_file), never a denial or an invalid query.
     from ouroboros import work_domain
     from ouroboros.task_source_views import (
-        append_fallback_virtual_matches, has_virtual_source, logical_virtual_path, merge_virtual_search,
+        append_fallback_virtual_matches, archive_index_drives, has_virtual_source, logical_virtual_path, merge_virtual_search,
     )
 
     # A work root is searched by held descriptors only (``work_domain``): no service process opens its paths, so the
     # ripgrep path is the service's own roots' and a link is named, never followed.
     work = work_domain.is_work(search_root)
     search_kind = work_domain.kind(search_root) if work else ""
-    # Where saved sources are looked up.
+    import time as _time
+    _search_t0 = _time.monotonic()  # start the wall-clock budget BEFORE the archive probe and rg, so a
+    # subsequent fallback degradation shares ONE budget (not a fresh 2nd one).
+    # Where saved sources are looked up; a path that is on disk needs no probe of them to be found.
     vroot = search_root if work else logical_virtual_path(ctx, binding, search_root)
-    virtual = (not work) and has_virtual_source(vroot)
-    if not (search_kind not in ("", "missing") if work else (search_root.exists() or virtual)):
+    on_disk = not work and search_root.exists()
+    index_drives = archive_index_drives(ctx, binding)
+    virtual = not (work or on_disk) and has_virtual_source(
+        vroot, index_drives=index_drives, deadline=_search_t0 + _search_wall_clock_sec())
+    if not (search_kind not in ("", "missing") if work else (on_disk or virtual)):
         return f"⚠️ SEARCH_NOT_FOUND: path not found: {display_search_path}"
     protected_root_read_block = block_reason_for_path(
         ctx, search_root, "read_bytes", binding
@@ -405,7 +411,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
         search_drops[reason] = search_drops.get(reason, 0) + 1
         return False
 
-    def _path_allowed_for_rg(fp: pathlib.Path, *, virtual: bool = False, size: int | None = None) -> bool:
+    def _path_allowed_for_rg(fp: pathlib.Path, *, virtual: bool = False, size: int | None = None) -> bool | Admitted:
         # Resolve, then CONFINE to the resource root: a path whose resolved target
         # escapes it (e.g. an in-root symlink to outside) is rejected — no leak.
         try:
@@ -422,14 +428,9 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
             return _drop("runtime_data_policy")
         if block_reason_for_path(ctx, fp, "read_bytes", binding):
             return _drop("protected_artifact")
-        skip = _search_skip_reason(fp, virtual=virtual, size=size)
-        if skip:
-            return _drop(skip)
-        return True
+        skip, held = _search_file_facts(fp, virtual=virtual, size=size)
+        return _drop(skip) if skip else Admitted(held)
 
-    import time as _time
-    _search_t0 = _time.monotonic()  # start the wall-clock budget BEFORE rg, so a
-    # subsequent fallback degradation shares ONE budget (not a fresh 2nd one).
     try:
         from ouroboros.code_search_rg import RgSearchResult, format_search_result, search_with_rg
 
@@ -437,14 +438,14 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
             rg_res = (
                 search_with_rg(
                     search_root, query, regex=bool(regex), include=include,
-                    max_results=max_results, path_allowed=_path_allowed_for_rg,
+                    max_results=max_results, path_allowed=_path_allowed_for_rg, dropped=search_drops,
                 )
                 if search_root.is_dir() else RgSearchResult([], False, False, False, 0)
             )
             rg_res = merge_virtual_search(
                 rg_res, search_root, query, regex=bool(regex), include=include, max_results=max_results,
                 path_allowed=_path_allowed_for_rg, deadline=_search_t0 + _search_wall_clock_sec(),
-                dropped=search_drops, logical_root=vroot,
+                dropped=search_drops, logical_root=vroot, index_drives=index_drives,
             )
             return format_search_result(
                 display_path=display_search_path, root_name=normalized,
@@ -452,8 +453,8 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                 max_results=max_results, result=rg_res, dropped=search_drops,
             )
     except (FileNotFoundError, RuntimeError, subprocess.SubprocessError, OSError) as e:
-        # Degrade to the policy-aware Python scanner for rg absent/failed/timeout
-        # AND OSError (wrong-arch/non-executable bundled rg -> 'Exec format
+        # Degrade to the policy-aware Python scanner for rg absent, or failed with no
+        # match held (OSError: wrong-arch/non-executable bundled rg -> 'Exec format
         # error'). MemoryError etc. still propagate rather than silently degrade.
         logging.getLogger(__name__).debug("search_code: ripgrep unavailable, using fallback: %s", e)
 
@@ -468,6 +469,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     matches: List[str] = []
     files_searched = 0
     search_drops.clear()  # the fallback re-walks the tree; drop any partial rg counts
+    unlisted: List[str] = []  # the folders this walk could not list: the search of archives counts none of them again
     truncated = False
     files_capped = False
     deadline_hit = False
@@ -476,7 +478,8 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     if (search_kind == "file") if work else search_root.is_file():
         _walker = [(str(search_root.parent), [], [search_root.name])]
     else:
-        _walker = work_domain.walk(search_root) if work else os.walk(str(search_root))
+        _walker = () if virtual else (work_domain.walk if work else os.walk)(
+            search_root, onerror=lambda error: unlisted.append(str(error.filename)) or _drop("unlisted_directories"))
     # Bound TOTAL (rg attempt + this fallback walk) to one budget, but always grant
     # the fallback a small floor so an rg that ate the budget still makes some progress.
     _search_deadline = max(_search_t0 + _search_wall_clock_sec(), _time.monotonic() + 5.0)
@@ -509,6 +512,9 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                     kept_dirs.append(d)
             dirnames[:] = kept_dirs
         for fname in sorted(filenames):
+            if _time.monotonic() > _search_deadline:  # one folder can hold the whole tree
+                deadline_hit = True
+                break
             fp = pathlib.Path(dirpath) / fname
 
             if not matches_include(fname, include):
@@ -524,7 +530,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                 _drop("protected_artifact")
                 continue
 
-            if _skip := _search_skip_reason(fp):
+            if _skip := _search_file_facts(fp)[0]:
                 _drop(_skip)
                 continue
 
@@ -553,6 +559,9 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
             # These lines are read_file's own (universal newlines, splitlines, code points).
             for lineno, line in enumerate(text.splitlines(), 1):
                 if found := pattern.search(line):
+                    if UNWRITABLE_NAME.search(shown_path):  # a real match, but the answer cannot hold its file's name
+                        _drop("unwritable_names")
+                        break
                     shown = line.rstrip() if len(line) <= MATCH_WINDOW_CHARS else match_window(
                         line, found.start(), found.end(), count=sum(1 for _ in pattern.finditer(line)),
                         read_line=lineno if decodable else 0)
@@ -570,17 +579,13 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
             matches, search_root, root_path, lambda r: _root_display_path(normalized, root_path / r, binding), query,
             regex=bool(regex), include=include, max_results=max_results,
             path_allowed=_path_allowed_for_rg, deadline=_search_deadline, dropped=search_drops,
-            logical_root=vroot,
+            logical_root=vroot, index_drives=index_drives, unlisted=unlisted,
         )
         files_searched += vf
 
     # A deadline cutoff means even a "no matches" may be INCOMPLETE (parity with the rg
     # path's deadline signal) — never let a timed-out fallback read as authoritative empty.
-    deadline_note = (
-        " Search stopped at the time budget before the whole tree was scanned — results "
-        "may be incomplete; narrow the path or glob, or raise OUROBOROS_SEARCH_CODE_WALL_SEC."
-        if deadline_hit else ""
-    )
+    deadline_note = DEADLINE_NOTE if deadline_hit else ""
     protected_omitted = search_drops.get("protected_artifact", 0)
     # Filter receipt for the remaining ordinary exclusions (D3): oversized,
     # symlinks, excluded names, unreadable, policy-scoped — never silent.
@@ -615,8 +620,8 @@ def get_tools() -> List[ToolEntry]:
             "name": "read_file",
             "description": (
                 "Read a UTF-8 text file from a declared resource root. "
-                "The result header shows root:path and 'lines X\u2013Y of Z'; each displayed source line has a cat -n style number and tab. "
-                "Line numbers are display guides, not file content: exclude them when copying edit context."
+                "The result header shows root:path and 'lines X\u2013Y of Z'. Each line comes after its number and a tab, "
+                "which are not file text: an edit that copies them does not match."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -624,14 +629,13 @@ def get_tools() -> List[ToolEntry]:
                 "max_lines": {"type": "integer", "default": 2000, "description": "Default 2000."},
                 "start_line": {"type": "integer", "default": 1, "description": "1-indexed first line."},
                 "start_char": {"type": "integer", "default": 0,
-                               "description": "Source-character cursor: skip this many characters (Unicode code points) "
-                                              "of the selected source window before adding display line numbers. Use it "
-                                              "to advance WITHIN a single line longer than what one turn can hold; a "
-                                              "partial result view names the exact start_char of its omitted range."},
+                               "description": "Characters (Unicode code points) of the selected lines to skip, line numbers "
+                                              "not counted; it moves on WITHIN a line longer than one turn can hold. A "
+                                              "partial view names the start_char of what it left out."},
                 "max_chars": {"type": "integer", "minimum": 1,
-                              "description": "Exact source-character budget for THIS view of the selected window, counted "
-                                             "after start_char; display line numbers are not counted. Choose the piece instead "
-                                             "of having the result cut from outside. Omit for the whole window."},
+                              "description": "How many characters to show after start_char, line numbers not counted. "
+                                             "Omitted: all the selected lines; the host cuts what one turn cannot hold "
+                                             "and says where."},
                 "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
             }, "required": ["path"]},
@@ -654,10 +658,9 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("write_file", {
             "name": "write_file",
             "description": (
-                "Create, overwrite or append UTF-8 files using path+content or files=[...]. "
-                "Canonical output uses root=artifact_store, created lazily. "
-                "On repo roots an overwrite returns a diff to check. Before replacing a person's own bytes every file tool "
-                "keeps them, unless Git has them; the result names the copy."
+                "Create, overwrite or append UTF-8 files: path+content, or files=[...]. Results go to root=artifact_store; "
+                "its folder appears with the first file. Before replacing a person's own bytes every file tool keeps "
+                "them, unless Git has them; the result names the copy."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -675,10 +678,9 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("edit_text", {
             "name": "edit_text",
             "description": (
-                "Replace exactly one occurrence of old_str with new_str in a file, "
-                "or pass edits=[{old_str,new_str,count?}, ...] for ordered atomic "
-                "replacements in that SAME file. Do not mix the forms. "
-                "For several files use edit_batch or apply_patch; editor calls run one after another in call order."
+                "Replace old_str, which must occur exactly once in the file, with new_str; or pass "
+                "edits=[{old_str,new_str,count?}, ...]: replacements in order in that SAME file, all or none. One form per "
+                "call. For several files: edit_batch or apply_patch. Editor calls run one after another in call order."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},

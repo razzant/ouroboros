@@ -2,13 +2,20 @@
 (ouroboros/i18n_cleanup.py). ``ui_dictionary_7_14_8.json`` is what 7.14.8 itself wrote: a dictionary and its queue."""
 from __future__ import annotations
 
+import ast
+import itertools
 import json
 import pathlib
+import re
+import shutil
 
 import pytest
 
-from ouroboros import i18n_cleanup as cleanup, i18n_memory as memory, ui_translation as gen
+from ouroboros import i18n_cleanup as cleanup
+from ouroboros import i18n_memory as memory
+from ouroboros import ui_translation as gen
 from ouroboros.contracts.skill_manifest import parse_skill_manifest_text
+from tests.group_run import run_in_group
 
 SAMPLE = json.loads((pathlib.Path(__file__).parent / "fixtures" / "ui_dictionary_7_14_8.json").read_text(encoding="utf-8"))
 STRANGERS = {"alice@private.test", "Use alice@private.test in rotation", "alice{n}@private.test", "openai/gpt-quill",
@@ -34,11 +41,13 @@ def old(tmp_path):
 
 def test_an_entry_stays_when_the_program_itself_says_every_piece_of_it(ours):
     for label in ("Settings", "Out of rotation", "{n1} of {n2} in rotation", "New task in {name}", "Built in · Official",
-                  "Consciousness per 24 hours", "Consciousness per {n} hours", "code:MyApp.Title", "code:task.headline.done"):
+                  "Consciousness per 24 hours", "Consciousness per {n} hours", "code:MyApp.Title", "code:task.headline.done",
+                  "Messages, posts, skills, connectors and starting work are read first. Saved in Settings."):  # two sentences the page joins
         assert ours(label, {}), label
     for stranger in (*STRANGERS, "$38 of $200", "58% used · resets in 1d", "Alice", "Ian", "Work laptop of Alice", "Alice Quill · Official", "code:Private Alice",
                      "Next up: alice{n}", "code:Alice", "code:alice@private.test", "14:05", "Main <alice@private.test>", "Settings {alice@private.test}",
-                     "Settings · 14:35", "Active · $34.50"):
+                     "Settings · 14:35", "Active · $34.50", "$15", "$500", "$1,200", "2026-12-20", "{alice}",
+                     "Settings. Alice"):
         assert not ours(stranger, {}), stranger
     # What a bundled skill says it is for, also where its manifest writes that in quotes.
     for skill in ("consilium", "telegram"):
@@ -46,6 +55,61 @@ def test_an_entry_stays_when_the_program_itself_says_every_piece_of_it(ours):
         assert ours(manifest.description, {}), skill
     # A name that spells a word of the interface cannot be told from it, and says no more than the interface does.
     assert ours("Main", {}) and ours("Fix the calendar", {"context": memory.HOST_TEMPLATE_CONTEXT})
+
+
+# Every phrase the page hands to its translator, in each of its wordings, as a parser of the language reads it.
+_PHRASES = r"""
+import { readdirSync, readFileSync } from 'node:fs';
+import * as acorn from './tests/vendor/acorn.mjs';
+const PHRASE = { tx: 0, fmt: 0, say: 0, sentence: 0, tr: 1, fmtInto: 1 }, found = new Set();
+const sums = (heads, tails) => heads.flatMap((head) => tails.map((tail) => head + tail));
+function wordings(node) {
+    if (node.type === 'TemplateLiteral') return node.quasis.reduce((all, { value }, i) => sums(i ? sums(all, wordings(node.expressions[i - 1])) : all, [value.cooked]), ['']);
+    if (node.type === 'BinaryExpression' && node.operator === '+') return sums(wordings(node.left), wordings(node.right));
+    if (node.type === 'ConditionalExpression') return [...wordings(node.consequent), ...wordings(node.alternate)];
+    if (node.type === 'LogicalExpression') return [...wordings(node.left), ...wordings(node.right)];
+    return [typeof node.value === 'string' ? node.value : '{}'];
+}
+function visit(node) {
+    const argument = node.type === 'CallExpression' && node.arguments[PHRASE[(node.callee.property || node.callee).name]];
+    if (argument) for (const phrase of wordings(argument)) found.add(phrase);
+    for (const child of Object.values(node).flat()) if (child?.type) visit(child);
+}
+for (const name of ['app.js', ...readdirSync('modules', { recursive: true }).filter((name) => name.endsWith('.js')).map((name) => `modules/${name}`)]) {
+    visit(acorn.parse(readFileSync(name, 'utf8'), { ecmaVersion: 'latest', sourceType: 'module' }));
+}
+console.log(JSON.stringify([...found]));
+"""
+
+
+def _wordings(node):
+    if isinstance(node, ast.JoinedStr):
+        return ["".join(one) for one in itertools.product(*map(_wordings, node.values))]
+    if isinstance(node, ast.FormattedValue):
+        return _wordings(node.value)
+    if isinstance(node, ast.IfExp):
+        return [*_wordings(node.body), *_wordings(node.orelse)]
+    return [node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else "{}"]
+
+
+def test_no_phrase_of_the_page_or_the_host_is_taken_for_a_persons_word(ours):
+    """The whole list, not examples: a phrase lost here turns English again on every install and is bought once more."""
+    node = shutil.which("node")
+    assert node, "Node is required: the page's modules are read by a parser of their language"
+    run = run_in_group([node, "--input-type=module", "-e", _PHRASES], cwd=cleanup._REPO / "web", timeout=100)
+    assert run.returncode == 0, run.stdout + run.stderr
+    phrases = [phrase for phrase in json.loads(run.stdout) if re.search("[A-Za-z]{2}", re.sub(r"\{\w*\}", "", phrase))]
+    assert len(phrases) > 3_000 and [phrase for phrase in phrases if not ours(memory.key_text(phrase), {})] == []
+    sentences = set()
+    for path in ("ouroboros/consciousness_view.py", "supervisor/queue.py", *sorted((cleanup._REPO / "ouroboros" / "gateway").glob("*.py"))):
+        nodes = list(ast.walk(ast.parse((cleanup._REPO / path).read_text(encoding="utf-8"))))
+        inside = {id(part) for node in nodes if isinstance(node, (ast.JoinedStr, ast.Expr)) for part in ast.walk(node) if part is not node}
+        for node in nodes:
+            if id(node) not in inside and isinstance(node, (ast.Constant, ast.JoinedStr)):
+                sentences.update(_wordings(node))
+    # Two words at least; a text that itself writes braces describes a request to a developer and is never a label.
+    sentences = {text for text in sentences if re.search("[a-z]{2} [a-z]{2}", text) and "{" not in re.sub(r"\{\w*\}", "", text)}
+    assert len(sentences) > 1_500 and [text for text in sentences if not ours(memory.key_text(text), {})] == []
 
 
 def test_the_cleaning_takes_the_strangers_once_and_leaves_the_owners_and_imported_words(old, ours, monkeypatch):

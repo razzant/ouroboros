@@ -299,10 +299,11 @@ def _reserved_address_only(ask: Mapping[str, Any], seat: Mapping[str, Any]) -> b
 
 
 def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str, Any], participant: Mapping[str, Any],
-                             *, usage_ctx: Any, unattended: bool = False, on_external_pending=None,
-                             decide_claim: bool = False) -> tuple[Optional[Dict[str, Any]], Mapping[str, Any]]:
+                             *, usage_ctx: Any, unattended: bool = False, on_external_pending=None, decide_claim: bool = False,
+                             stop: Any = None, silent: Optional[dict] = None) -> tuple[Optional[Dict[str, Any]], Mapping[str, Any]]:
     """Return the observation and the exact seat used to read it, including any checkpoint refresh.
-    An unreadable call leaves this seat owed, not its siblings; `StoreBusy` asks for another pass."""
+    An unreadable call leaves this seat owed, not its siblings; `StoreBusy` asks for another pass.
+    The pass's ``stop`` and ``silent`` reach the seat's own reader."""
     from types import SimpleNamespace
 
     from ouroboros import plan_record
@@ -352,7 +353,8 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
             decide_claim = opted_in(saved) and not first_handoff(saved)
         actor = collect_recorded_review_actor(root, task_id=task_id, surface="plan_review", row=row,
                                               retry_key=str(ask.get("retry_key") or ""), usage_ctx=usage_ctx,
-                                              unattended=unattended, decide_claim=decide_claim, raise_source_busy=True)
+                                              unattended=unattended, decide_claim=decide_claim, raise_source_busy=True,
+                                              stop=stop, silent=silent)
     except PLAN_CALL_READ_ERRORS as exc:
         raise_review_read_contention(exc)
         actor = asdict(unread_outcome_actor(slot, str(participant["operation_id"]), row, exc))

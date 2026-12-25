@@ -107,8 +107,8 @@ _EDIT_BATCH_ITEM_PROPERTIES: Dict[str, Dict[str, Any]] = {
 _EDIT_BATCH_ITEM_KEYS: Tuple[str, ...] = tuple(_EDIT_BATCH_ITEM_PROPERTIES)
 _EDIT_BATCH_ITEM_REQUIRED: Tuple[str, ...] = ("path", "old_str", "new_str")
 _FILE_ROOT_DESCRIPTION = (
-    "When omitted, relative paths use active_workspace; absolute paths select the permitted "
-    "physical root (including user_files for home paths). Explicit roots remain explicit."
+    "Omitted: a relative path is in active_workspace, an absolute one in the permitted root that holds it "
+    "(a home path in user_files). A path outside a named root is refused; a read may come from the right root and says so."
 )
 # Reference for sibling file tools co-resident with read_file (standing in every mode, Nano included).
 _FILE_ROOT_REF = "Omitted: as read_file.root."
@@ -1222,11 +1222,8 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("apply_patch", {
             "name": "apply_patch",
             "description": (
-                "Apply a context-anchored multi-file patch (no line numbers). Validation is "
-                "atomic: every file and hunk must resolve before ANYTHING is written, so "
-                "an unmatched hunk aborts the whole patch untouched (a mid-write disk "
-                "error is the one case that can leave earlier files applied, and it says "
-                "so). Format:\n"
+                "Change one or several files in one call by context, without line numbers. Nothing is written unless "
+                "every file and hunk resolves. Format:\n"
                 "*** Begin Patch\n"
                 "*** Update File: relative/path.py\n"
                 "@@ def some_function\n"
@@ -1237,21 +1234,17 @@ def get_tools() -> List[ToolEntry]:
                 "+each line of the new file prefixed with +\n"
                 "*** Delete File: old/file.py\n"
                 "*** End Patch\n"
-                "The optional @@ line is a lower bound: the hunk is searched at or after its first hit; "
-                "context must still match exactly once. Repeat '*** Update File:' to chain "
-                "edits on an already patched file. Delete File stores the file's exact bytes "
-                "as a task artifact first. On a repo root, a written file whose final Python/JSON "
-                "does not parse (Add File included) is reported as SYNTAX_WARNING after it is "
-                "applied, never refused; write_file keeps its own full-write check. "
-                "Prefer this over many edit_text calls for related multi-file changes. "
-                "NOT for rewrites touching most of a file — there the patch grows as "
-                "large as the file itself; use write_file instead."
+                "The @@ line is optional: the hunk is searched from that line's first hit on, and the context must match "
+                "exactly once there. A second '*** Update File:' for a file goes on from the patched text. Delete File first "
+                "keeps the file's exact bytes as a task artifact. On a repo root, Python or JSON that does not parse is "
+                "still written, in a new file too, and the answer says so. For a rewrite of most of a file the patch "
+                "grows as large as the file; write_file is shorter."
             ),
             "parameters": {"type": "object", "properties": {
-                "patch": {"type": "string", "description": "The full patch text (envelope lines optional)."},
+                "patch": {"type": "string", "description": "The patch text; the Begin and End lines may be left out."},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_REF},
-                "bucket": {"type": "string", "description": "Skill payload bucket for root=skill_payload."},
-                "skill_name": {"type": "string", "description": "Skill slug for root=skill_payload."},
+                "bucket": {"type": "string", "description": "Set only for root=skill_payload."},
+                "skill_name": {"type": "string", "description": "Set only for root=skill_payload."},
                 "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller); required to delete a file outside the repo roots."},
             }, "required": ["patch"]},
         }, _apply_patch, is_code_tool=True, mutates_worktree=True),

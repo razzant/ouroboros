@@ -81,8 +81,8 @@ fits your editing workflow.
 
 ```yaml
 ---
-name: weather                       # required, alnum/underscore/dash, ≤64 chars
-title: Weather                      # optional human title on Skills; name remains the technical id
+name: weather                       # names the skill beside its controls and in their notices; the technical id is the folder's name (letters, digits, _ - ., ≤64 chars)
+title: Weather                      # optional human title on Skills
 description: Live weather widget    # required, short summary
 version: 0.2.1                      # required, free-form (semver recommended)
 type: extension                     # instruction | script | extension
@@ -3162,8 +3162,8 @@ open a reachable binary by path) — and the payload content hash
 covers every byte, so changing one byte of a module stales the stored review
 exactly like editing `widget.js`. The admission exists because WebAssembly
 executes only inside the browser's sandboxed widget frame, never natively in
-the host process; native loader magics (ELF, PE, Mach-O, `.pyc`) remain hard
-review blockers. Reviewers judge the JavaScript that instantiates the module
+the host process; outside Cyber Pro native loader magics (ELF, PE, Mach-O, `.pyc`)
+remain hard review blockers. Reviewers judge the JavaScript that instantiates the module
 and the module's provenance instead of its bytes.
 
 Ship and load it through your own route: register a route that returns the

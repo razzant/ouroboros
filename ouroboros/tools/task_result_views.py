@@ -16,7 +16,7 @@ def validate_authority_selection(fields: Any, source_only: Any, digest: Any) -> 
     """New explicit selectors never change the legacy None/omitted path."""
     if fields is not None and (not isinstance(fields, list)
             or any(not isinstance(key, str) for key in fields) or len(set(fields)) != len(fields)):
-        raise ValueError("authority_fields must be an array of distinct exact top-level field names")
+        raise ValueError("authority_fields must be a list of distinct top-level field names; [] lists those the record has")
     if type(source_only) is not bool:
         raise ValueError("source_only must be a boolean")
     if not isinstance(digest, str) or digest and (len(digest) != 64 or digest.strip("0123456789abcdef")):
@@ -41,32 +41,33 @@ def validate_result_selectors(selectors: Mapping[str, Any]) -> tuple[str, bool]:
         "focus_source_sha256", "review_source_sha256", "delegated_output_sha256", "presence_reentry_sha256",
     )) or selectors["presence_reentry_offset"] is not None
     other_source = bool(sources or call_id or manifest)
+    sent = ", ".join(key for key in (
+        "include_authority", "authority_fields", "authority_projection_sha256", "source_only",
+        "include_work_order_source", "include_completion_source", "include_focus_source", "focus_source_sha256",
+        "review_source_sha256", "delegated_output_sha256", "presence_reentry_sha256", "presence_reentry_offset",
+        "call_id", "manifest_sha256", "source_start_char", "source_end_char",
+    ) if selectors[key] is not None and selectors[key] is not False and selectors[key] != "")
     if selected and other_source:
-        raise ValueError("authority_fields/authority_projection_sha256 cannot be combined with another source selector")
+        raise ValueError(f"one call reads fields of the record or one other source, not both (sent: {sent})")
     if digest and fields is None and not (source_only and include):
         raise ValueError("authority_projection_sha256 requires authority_fields or source_only with include_authority")
     if source_only and (not (fields is not None or include or other_source)
             or selectors["focus_source_sha256"] and not selectors["include_focus_source"]
             or selectors["presence_reentry_offset"] is not None and not selectors["presence_reentry_sha256"]):
-        raise ValueError("source_only requires an authority or complete source selector")
+        raise ValueError(f"source_only needs the source it is about (sent: {sent}): authority_fields, include_authority or "
+                         "one of the other sources with all of its fields")
     if call_id or manifest:
         if (not isinstance(call_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", call_id)
                 or call_id in {".", ".."} or not isinstance(manifest, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", manifest)):
             raise ValueError("call_id and a lowercase 64-character manifest_sha256 are required together")
         if include or sources:
-            raise ValueError("call_id cannot be combined with another authority/source selector")
+            raise ValueError(f"a saved call is read alone (sent: {sent}): drop the other selectors")
     view = validate_result_view(selectors["view"])
     source_request = (include or other_source or selected or source_only
                       or selectors["source_start_char"] is not None or selectors["source_end_char"] is not None)
     # A short view and an explicit field list are two readings of one record: the view then carries the selection.
     if view not in {"", "full"} and source_request and (fields is None or source_only):
-        sent = ", ".join(key for key in (
-            "include_authority", "authority_fields", "authority_projection_sha256", "source_only",
-            "include_work_order_source", "include_completion_source", "include_focus_source", "focus_source_sha256",
-            "review_source_sha256", "delegated_output_sha256", "presence_reentry_sha256", "presence_reentry_offset",
-            "call_id", "manifest_sha256", "source_start_char", "source_end_char",
-        ) if selectors[key] is not None and selectors[key] is not False and selectors[key] != "")
         raise ValueError(f"view={view} is incompatible with authority/source selectors (sent: {sent}): omit view or "
                          f"send view=full to read that source, or drop {sent} to get the {view} view")
     return view, other_source

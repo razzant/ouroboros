@@ -192,6 +192,7 @@ def test_a_call_without_a_joined_final_response_keeps_its_claim(tmp_path, monkey
     # A lost response surfaces as the SDK's closed-connection error, not a result.
     assert (result.status, result.code) == (("timeout", "MCP_TIMEOUT") if failure == "timeout"
                                             else ("error", "MCP_ERROR")), result
+    assert "The remote outcome is unknown" in result.text and "before retrying" in result.text, "said of both alike"
     assert calls == ["effect"], "the remote call started once and is never resent"
     assert load_task_result(tmp_path, "root").get("launch_handoffs")
     _consumers(tmp_path, registry, queue, workers, held=True)

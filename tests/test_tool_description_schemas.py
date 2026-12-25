@@ -63,22 +63,24 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
         parameters = projected["input_schema" if dialect == "anthropic" else "parameters"]
     assert parameters["properties"]["answer_sha256"] == selector
 
-# Conditions the custom projection clipped from the schedule_subagent tail before #502. Check the
-# instructions in the delivered lead, not the placement or exact wording of the old paragraph.
+# What a caller must know before the first call, so it stands in the lead, which the custom projection clipped before #502:
+# whom it starts, what a start costs, what a helper may do and change, and what leaves this machine. The rest stands in
+# the field it concerns.
 _SCHEDULE_PRECALL = (
-    "own knowledge notes, memory marks, chronicle drafts",
-    "no commits, tool self-grants or identity/scratchpad",
-    "Cyber: bounded review/skill/runtime",
-    "Same-round starts overlap",
-    "Either input risks a full cold prefix write",
-    "Native: message any task in-tree",
-    "set interim reports, recipients, when to stop",
-    "Omit input_sources: shared room or inherited declared (blind only)",
-    "Shared: inherited_attachment_paths=[] skips opening copies",
-    "sessions/Continue may carry whole eligible linked rows",
-    "First session start: persistent=owner's verbatim opt-in",
-    "Owner picks computer",
-    "read the handoff",
+    "whose result I read by the returned task_id",
+    "Helpers started in one round work at the same time",
+    "each may pay for its whole first request",
+    "By default a helper only reads: repository, data, history, web and browser",
+    "It has no shell, no reviews and no hand in the runtime or in skills, and writes only knowledge notes, memory marks and "
+    "chronicle drafts in its own name",
+    "With write_surface it changes files, runs commands and can ask for a review",
+    "it cannot commit, grant itself tools or change my identity or scratchpad; in Cyber Pro only its contract",
+    "self_worktree: each helper apart, in a private copy of a Git folder",
+    "external_workspace: all together, straight in one folder",
+    "In Git both take the root of the worktree, and objective names the subfolder to work in",
+    "genesis: in a new, empty Git repository of its own",
+    "what was said in conversations linked in this work's notes, other people's words included",
+    "input_sources='declared' keeps that, my memory and my view out of a start",
 )
 
 
@@ -95,11 +97,11 @@ def test_schedule_readonly_choice_survives_custom_projection(tmp_path, constrain
     function = schema["function"]
     # Normal/pruned function schemas carry parameter prose; the custom codec sends a tool this large
     # without it and keeps the tool prose only as far as its description bound allows.
-    assert "Select readonly for read-only session execution" in function["parameters"]["properties"]["access"]["description"]
+    access = function["parameters"]["properties"]["access"]["description"]
+    assert "with readonly it just reads" in access and "works in a private copy that is kept as evidence" in access
     catalog = project_function_tools_to_openai_custom([schema])
     description = catalog.wire_tools()[0]["custom"]["description"]
     assert description.startswith(" ".join(function["description"].split()) + "\n")
-    assert "Non-acting sessions: private evidence-only copies, configured access or access='readonly'" in description
     for condition in _SCHEDULE_PRECALL:
         assert condition in description, condition
     assert catalog.schema_binding("schedule_subagent").schema() == function["parameters"]
@@ -252,16 +254,16 @@ def test_prose_edits_keep_structure_and_deliver_conditions_in_every_profile(tmp_
             # The full function schema explains eligibility and effects; the lead carries the
             # pre-call choices on custom even when there is no room for the field prose.
             selection = function["parameters"]["properties"]["inherited_attachment_paths"]["description"]
-            for words in ("omit for default initial copies", "attachment_paths imports within this set",
-                          "up to 32 distinct staged attachments/<name> paths (images allowed)",
-                          "owner_text mail (routed late answers included, live quiz_answer excluded)",
-                          "cutoff is at scheduling, even for unread mail",
-                          "Read rights and later addressed files stay"):
+            for words in ("Omitted: the usual ones", "attachment_paths chooses among these", "at most 32, images too",
+                          "in my human's mail (owner_text, late answers too) before this call, read or not",
+                          "the answer to a live question card does not",
+                          "can still open the others, and later files addressed to it still come"):
                 assert words in selection, words
             documents = function["parameters"]["properties"]["attachment_paths"]["description"]
             # A declared child's scheduled manifest and the folderless start's lineage copies are separate.
-            for words in ("owner_text mail, listed in the work order", "only these enter the scheduled manifest",
-                          "lineage copies can include other files unless replaced by nonempty input_files"):
+            for words in ("Files of my human's later mail (owner_text) count too, and the order lists them all",
+                          "Under declared input no other file comes with the assignment",
+                          "without a folder still gets this tree's files unless input_files names some"):
                 assert words in documents, words
         structure = json.dumps(stripped, sort_keys=True, separators=(",", ":"))
         assert hashlib.sha256(structure.encode()).hexdigest()[:16] == _STRUCTURE[name][profile], name
@@ -279,8 +281,7 @@ def test_prose_edits_keep_structure_and_deliver_conditions_in_every_profile(tmp_
         "db": "current", "query": None, "max_rows": 100, "snapshot": False, "timeout_sec": 1, "tail": 100}
     for field in ("db", "max_rows"):
         assert query["parameters"]["properties"][field]["description"].startswith("op=sql only")
-    assert "accepts only the default current, as if omitted" in query["parameters"]["properties"]["db"]["description"]
-    assert "accepts only the default 100" in query["parameters"]["properties"]["max_rows"]["description"]
+    assert "another op refuses any snapshot and other non-default values" in query["description"]
 
 
 _EVERY = frozenset(_PROFILES)
@@ -292,8 +293,6 @@ _SCHEDULE_REMOVALS_CARRIED_BY = (
     ("forward_to_worker", "To wait for a reply without spending model rounds, call await_messages", _EVERY),
     ("delegate_answer", "Answer a delegated run's pending interactive question", _EVERY),
     ("chronicle_write", "publishes pages and parts only as drafts signed in its own name", _EVERY),
-    ("delegate_start", "Only a top-level task can edit one existing user-managed skill (root='skill_payload', "
-                       "bucket, skill_name)", _EVERY),
     # Only a caller that can request write_surface can schedule these children.
     ("integrate_subagent_patch", "Genesis is a standalone directory, not a repo patch", {"full", "acting"}),
     ("integrate_subagent_patch", "This never commits", {"full", "acting"}),
@@ -361,10 +360,7 @@ def test_nano_selected_schedule_lead_stands_without_other_delegation_leads(subte
             custom = next(tool["custom"]["description"] for tool in project_function_tools_to_openai_custom(schemas).wire_tools()
                           if tool["custom"]["name"] == "schedule_subagent")
             assert custom.startswith(" ".join(function["description"].split()) + "\n")
-            for condition in (*_SCHEDULE_PRECALL, "write_root or workspace_root (match if both), else my folder",
-                              "Default native READ-ONLY", "no other writes or shell/review/runtime/skills",
-                              "ACTING write_surface: self_worktree",
-                              "configured access or access='readonly'", "private evidence-only copies"):
+            for condition in _SCHEDULE_PRECALL:
                 assert condition in custom, condition
             system = " ".join((pathlib.Path(__file__).resolve().parents[1] / "prompts" / "SYSTEM.md")
                               .read_text(encoding="utf-8").split())

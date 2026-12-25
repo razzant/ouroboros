@@ -886,8 +886,8 @@ def test_actual_profile_catalogs_carry_every_tool_lead_whole(tmp_path, profile):
 #: that names them. A tool joins the list only together with the fact that needed the room, named in the commit; it never
 #: joins unnoticed, and one whose texts were rewritten to fit leaves it.
 _FIELD_TEXTS_LEFT_OUT = frozenset({
-    "chronicle_write", "commit_reviewed", "delegate_start", "delegate_wait", "escalate", "get_task_result",
-    "github_read", "github_write", "knowledge_write", "manage_schedules", "memory_read", "plan_task", "query_data",
+    "chronicle_write", "commit_reviewed", "delegate_start", "escalate", "get_task_result",
+    "github_read", "knowledge_write", "manage_schedules", "memory_read", "plan_task", "query_data",
     "review_change", "schedule_followup", "schedule_subagent", "start_task", "verify_and_record",
 })
 
@@ -930,38 +930,28 @@ def test_knowledge_tools_project_whole_where_parameter_prose_does_not_arrive(nam
 
 _DELEGATION_LEAD_WORDS = {
     # Runtime data as a write_surface is SYSTEM's, resident in every mode (tests/test_tool_description_schemas.py).
-    "schedule_subagent": ["whole knowledge_notes even declared", "knowledge_read addresses", "Reselect; []/omit for none",
-                          "Owner picks computer", "READ-ONLY", "self_worktree", "external_workspace", "genesis",
-                          "integrate_subagent_patch", "integrate_delegated_patch",
-                          "Omit input_sources: shared room or inherited declared", "blind only",
-                          "sessions/Continue may carry whole eligible linked rows",
-                          "Shared: inherited_attachment_paths=[] skips opening copies",
-                          "First session start: persistent=owner's verbatim opt-in",
-                          "access='readonly'", "prefix write", "input_files", "[staged]", "worktree root, never a subfolder",
-                          "message any task in-tree", "interim reports", "when to stop"],
-    "delegate_start": ["knowledge_notes", "knowledge_read", "whole", "declared", "reselect",
-                       "retry_of without selectors", "look up or replay the saved request and receipt",
-                       "reselect or send none", "does not erase history",
-                       "Read-only", "PRIVATE SNAPSHOT", "in_place", "integrate_delegated_patch",
-                       "directory_strategy=direct (default", "edits land there", "no full rollback",
-                       "copy with nonempty scope_paths", "No folder: scope_paths names staged paths",
-                       "fresh outputs", "copy source files with input_files",
-                       "workspace_capture", "Only integrate_delegated_patch applies copies", "reject there too",
-                       "continue_from", "subagent_id", "Subscription is requested",
-                       "skill_payload", "may not see owner sessions", "attempts a start before the first round",
-                       "read its receipt",
-                       "fallback may bill", "zero, billed, estimated, undisclosed", "host verification receipts are yours",
-                       "[staged]", "Fresh direct start: persistent needs my human's verbatim opt-in",
-                       "For Persistent, use one concrete Auto-effort model (ask/agent); omit effort. No fallback"],
+    "schedule_subagent": ["task_id", "may pay for its whole first request", "By default a helper only reads",
+                          "knowledge notes, memory marks and chronicle drafts", "cannot commit", "in Cyber Pro only its contract",
+                          "self_worktree", "uncommitted files included", "external_workspace", "objective names the subfolder",
+                          "genesis", "integrate_subagent_patch", "other people's words included",
+                          "input_sources='declared'", "blind judge", "independent first position"],
+    "delegate_start": ["schedule_subagent", "sends my whole view", "asks for my human's subscription",
+                       "may still cost money", "other people's words included", "Every call starts a new run",
+                       "retry_of, for a start whose answer was lost", "continue_from goes on with a run that has ended",
+                       "tried to start its run before my first round", "the receipt is in my first request",
+                       "works in a private copy", "integrate_delegated_patch", "or I reject them there",
+                       "workspace='in_place'", "a folder without Git unless directory_strategy='copy'",
+                       "no call takes that back whole", "neither checked nor reviewed",
+                       "only a check of mine makes a receipt", "neither sees nor reaches the chats that my human has open"],
 }
 
 
 @pytest.mark.parametrize("name", sorted(_DELEGATION_LEAD_WORDS))
-def test_delegation_leads_carry_named_notes_and_floor_semantics(name):
-    """Parameter prose may not fit beside the structure on the custom wire,
-    so the named-notes choice and the pre-call floor — access, writable surfaces, shared/isolated mutation
-    and its integration tool, cost, recovery lookup-vs-continuation, data — must live in the lead itself,
-    unclipped. Semantic word/phrase checks, not exact sentences, so a faithful rephrase still passes."""
+def test_delegation_leads_carry_what_decides_the_call(name):
+    """Parameter prose may not fit beside the structure on the custom wire, where the request's notice says how to read it.
+    What decides whether and how to call at all — who may write and where, the tool that takes the changes, cost, what is
+    sent out, recovery by lookup or continuation — must live in the lead itself, unclipped. Semantic word/phrase checks,
+    not exact sentences, so a faithful rephrase still passes."""
     from ouroboros.tools.control import get_tools as control_tools
     from ouroboros.tools.delegate import get_tools as delegate_tools
 

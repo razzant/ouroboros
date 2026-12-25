@@ -747,7 +747,7 @@ def test_a_refused_port_is_the_whole_sentence_of_the_card_whatever_started_the_c
     """The card shows a failed load's words as they are, and keeps its switch usable when they begin with the port: every
     way a start can be refused records that sentence alone, without the loader's own words before it."""
     from ouroboros import extension_process_runner
-    from ouroboros.extension_companion import CompanionPortRefused
+    from ouroboros.extension_companion import CompanionRefused
 
     init_server_process_pid()
     loaded, repo, drive = _reviewed_companion_skill(tmp_path)
@@ -755,7 +755,7 @@ def test_a_refused_port_is_the_whole_sentence_of_the_card_whatever_started_the_c
     said = "Port 4321 is in use by node (process 812). Close it or ask Ouroboros in chat, then start this skill again."
 
     def refused(*_args, **_kwargs):
-        raise CompanionPortRefused(said)
+        raise CompanionRefused(said)
 
     def load():
         return extension_loader.reconcile_extension(loaded.name, drive, lambda: {}, repo_path=str(repo))

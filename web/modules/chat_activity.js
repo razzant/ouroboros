@@ -27,6 +27,7 @@ import {
     renderMarkdown,
 } from './utils.js';
 import { formatLimitUsd } from './storage_format.js';
+import { captureQuestionTurn } from './confirm_dialog.js';
 import { renderSkillIcon } from './page_icons.js';
 import { keepSelection, restoreSelection, ownFootEnd, ownLiveActionsEl, paintCardFactMarkup, paintCardFactRows, timelineReplyAttrs } from './chat_render_batch.js';
 export { ownLiveActionsEl, resayLiveCard } from './chat_render_batch.js';
@@ -364,13 +365,14 @@ async function readLiveActivities() {
  * destructive command for a later reconnect.
  */
 export async function confirmAndSendRestart({ openConfirmDialog, ws, readActivities = readLiveActivities }) {
+    const newest = captureQuestionTurn();  // the census may answer late: a key meant for what was opened meanwhile restarts nothing
     let activities = null;
     try {
         activities = await readActivities();
     } catch {
         activities = null;
     }
-    const confirmed = await openConfirmDialog({
+    const asks = newest(), confirmed = asks && await openConfirmDialog({ ...asks,
         title: 'Restart agent', body: restartConfirmBody(activities), details: RESTART_FACTS, confirmLabel: 'Restart', danger: true,
     });
     if (!confirmed) return 'cancelled';
@@ -704,7 +706,8 @@ export function taskCostProjection(payload = {}, rawTs = '') {
 }
 
 /**
- * Sticky per-card cost precedence (v6.82 P1). Rank unavailable < pending < final:
+ * Sticky per-card cost precedence (v6.82 P1). The wider scope wins first: the root tree, a rollup, the task's own.
+ * Within one scope rank unavailable < pending < final:
  * an honest reading always outranks an unknown (one transient ledger-read failure
  * must not pin the card for the whole run) and a settled value outranks both.
  * Among equal rank the newer raw source timestamp wins, so an older history replay

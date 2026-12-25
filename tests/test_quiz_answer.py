@@ -477,7 +477,7 @@ def test_escalate_invalid_payload_is_typed(tmp_path):
     assert out.startswith("⚠️ QUIZ_OPTIONS_INVALID")
     out = _escalate(ctx, question="?", options=["a", "b"], assumption="")
     assert out.startswith("⚠️ QUIZ_ASSUMPTION_REQUIRED")
-    assert "what you do meanwhile" in out  # the refusal names its own repair
+    assert "assumption is empty: say there what you do until the answer comes" in out  # the refusal names its own repair
 
 
 
@@ -984,8 +984,8 @@ def test_escalate_refusals_are_typed_per_branch_and_a_headless_root_still_asks(t
     headless = _tool_ctx(tmp_path)  # a queued root: not a direct chat, no owner_wait_callback
     assert _escalate(headless, question="?", options=["a", "b"], assumption="a").startswith("OK: quiz ")
     required = _escalate(headless, question="?", options=["a", "b"], assumption="", wait_for_answer=True)
-    assert required == ("⚠️ ESCALATE_UNAVAILABLE: required owner waiting needs a root task with a live "
-                        "continuation owner.")
+    assert required == ("⚠️ ESCALATE_UNAVAILABLE: the quiz was not sent: only a live root task can wait for its answer. "
+                        "Send it without wait_for_answer and say in assumption what you do meanwhile.")
 
 
 def test_two_recommended_options_are_refused_and_one_survives_live_and_replay_alike(tmp_path):
@@ -998,7 +998,7 @@ def test_two_recommended_options_are_refused_and_one_survives_live_and_replay_al
     out = _escalate(ctx, question="Which db?",
                     options=[{"label": "sqlite", "recommended": True}, {"label": "postgres", "recommended": True}],
                     assumption="sqlite meanwhile")
-    assert out == ("⚠️ QUIZ_RECOMMENDED_INVALID: mark at most one option as recommended. "
+    assert out == ("⚠️ QUIZ_RECOMMENDED_INVALID: more than one option is marked recommended; mark at most one. "
                    "The quiz was not sent.")
     assert not [e for e in ctx.pending_events if e.get("type") == "send_quiz"]
     assert quiz_states(tmp_path, "root-1") == {}

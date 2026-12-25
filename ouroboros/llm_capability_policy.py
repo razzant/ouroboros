@@ -134,7 +134,7 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
                                          name="includeModelLimits", value="true"):
                 hint["include_model_limits"] = True
         from ouroboros import claudexor_model_source as claude
-        from ouroboros.llm_claudexor import serving_build
+        from ouroboros.gateways.claudexor_metadata import serving_build
 
         build = serving_build(engine) if source == claude.SOURCE_ID else None
         catalog = gateway.list_source_models(source, credential_profile_id, **hint, **budget())

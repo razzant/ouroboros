@@ -17,6 +17,7 @@ import { closeModelSheet, openModelSheet } from '../modules/model_sheet.js';
 import { CHAT_ULTRAFAST_FOLLOWS, CHAT_ULTRAFAST_PROFILE_SCOPE, CHAT_ULTRAFAST_SCOPE, confirmChatUltrafast } from '../modules/processing_choice.js';
 import { ElementStub } from './chat_dom_fixture.js';
 import { modelSheetOutline, modelSheetRows, mountPair, sleep, stubDocument } from './composer_controls_fixture.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 const ASTRA = 'claudexor::codex=gpt-6-astra';
 const SOL = 'claudexor::codex=gpt-6.1-sol';
@@ -444,13 +445,15 @@ test('one Model sheet in the window: another one opening closes this one, and cl
     second.controls.destroy();
 });
 
-test('in the stack layout the sheet rises from the bottom over a scrim, modal; the scrim\'s own click closes it', async () => {
+test('in the stack layout the sheet rises from the bottom over a scrim, modal; the scrim\'s own click closes it, and so does Back', async (t) => {
+    const layers = shellStack(t);
     const r = room({ model: { isStack: () => true } });
     await r.open();
     const sheet = r.sheet();
     const scrim = r.doc.body.children.find((node) => node.classList.contains('model-sheet-scrim'));
     assert.equal(sheet.dataset.sheet, 'bottom');
-    assert.equal(sheet.getAttribute('aria-modal'), 'true', 'what is on top: Back gives it its Escape first (layers.js back())');
+    assert.equal(sheet.getAttribute('aria-modal'), 'true');
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === sheet], [1, true], 'one layer over the page (layers.js bindDialogLayer)');
     assert.ok(scrim && r.doc.body.children.indexOf(scrim) < r.doc.body.children.indexOf(sheet), 'under the sheet');
     assert.equal(scrim.getAttribute('aria-hidden'), 'true');
     assert.ok(sheet.children[0].classList.contains('model-sheet-grab'));
@@ -461,10 +464,14 @@ test('in the stack layout the sheet rises from the bottom over a scrim, modal; t
     await r.fire(scrim, 'click', { preventDefault() { prevented = true; } });
     assert.deepEqual([r.sheet(), r.doc.body.children.includes(scrim), prevented], [null, false, true],
         'the dismissing click closes it and goes no further');
+    await r.open();
+    assert.equal(layers.size(), 1, 'opened again: one layer again, the first one gone with its sheet');
+    layers.back('host-back');
+    assert.deepEqual([r.sheet(), layers.size()], [null, 0], 'Back closes the sheet and only it');
     r.controls.destroy();
     const desk = room();
     await desk.open();
-    assert.equal(desk.sheet().getAttribute('aria-modal'), '', 'the desk\'s popover is no modal');
+    assert.deepEqual([desk.sheet().getAttribute('aria-modal'), layers.size()], ['', 0], 'the desk\'s popover is no modal and no layer');
     desk.controls.destroy();
 });
 

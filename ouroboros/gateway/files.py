@@ -25,12 +25,14 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 
 from ouroboros import chat_uploads, store
+from ouroboros.force_remove import force_rmtree
 from ouroboros.gateway._helpers import json_error, run_sync_to_completion
 from ouroboros.peer_link_store import is_secret_file, may_be_secret_file
 from ouroboros.platform_file_rename import publish_new
+from ouroboros.platform_layer import pid_is_alive
 from ouroboros.server_auth import is_loopback_host
 from ouroboros.temp_sweep import atomic_temp_path
-from ouroboros.utils import safe_relpath, write_text_atomic
+from ouroboros.utils import replace_atomic, safe_relpath, write_text_atomic
 from ouroboros.contracts.skill_payload_policy import (
     is_skill_control_plane_path as _policy_is_skill_control_plane_path,
     is_skill_owner_state_alias,
@@ -319,29 +321,64 @@ def _guess_media_type(path: pathlib.Path) -> str:
     return guessed or "application/octet-stream"
 
 
-def _entry_within_root(entry: pathlib.Path, root_dir: pathlib.Path) -> bool:
-    try:
-        entry.relative_to(root_dir)
-        return True
-    except Exception:
-        return False
-
-
-def _copy_path(source: pathlib.Path, destination: pathlib.Path) -> None:
-    if source.is_symlink():
-        destination.symlink_to(os.readlink(source), target_is_directory=source.is_dir())
-        return
+def _copy_bytes(source: pathlib.Path, destination: pathlib.Path) -> None:
     if source.is_dir():
         # A WAL index stays behind: the copy's first open rebuilds its own from the copied log.
         shutil.copytree(source, destination, symlinks=True, copy_function=store.copy_file_bytes,
                         ignore=lambda folder, names: [name for name in names
                                                       if store.is_wal_index(pathlib.Path(folder) / name)])
+    else:
+        store.copy_file_bytes(source, destination)
+
+
+def _discard(copy: pathlib.Path) -> None:
+    """A copy takes over what keeps its source from being removed: the lock of a Mac, the read-only mark of Windows."""
+    with suppress(OSError):
+        for path in (copy, *copy.rglob("*")) if hasattr(os, "chflags") else ():
+            os.chflags(path, 0, follow_symlinks=False)
+    force_rmtree(copy)  # of a file it takes the mark alone
+    with suppress(OSError):
+        copy.unlink()
+
+
+# The hidden name a copy grows under (``atomic_temp_path`` with this tag), and in it the pid of the program that makes it.
+_COPYING = re.compile(r"\..*\.copy\.tmp\.([0-9]+)\.[0-9]+\.[0-9a-f]{8}", re.DOTALL)
+
+
+def _copy_path(source: pathlib.Path, destination: pathlib.Path) -> None:
+    """The copy takes its name when it is whole: a program closed in the middle leaves no half that looks like all of it.
+    What it leaves instead, under the hidden name, the next copy into that folder removes."""
+    if source.is_symlink():
+        destination.symlink_to(os.readlink(source), target_is_directory=source.is_dir())
         return
-    store.copy_file_bytes(source, destination)
+    with suppress(OSError, OverflowError):  # a folder that takes files but lists none; a number that is no pid
+        for left in destination.parent.iterdir():
+            made = _COPYING.fullmatch(left.name)
+            if made and (int(made[1]) == os.getpid() or not pid_is_alive(int(made[1]))):  # changes go one at a time
+                _discard(left)
+    staged = atomic_temp_path(destination, tag="copy")
+    with suppress(OSError):
+        try:
+            _copy_bytes(source, staged)
+            replace_atomic(staged, destination, publication=lambda _replace, *ends: publish_new(*ends, link=False))
+            return
+        finally:
+            _discard(staged)
+    # Its name was taken meanwhile; or a file cannot be read, a path is too long for Windows, the folder is locked, or
+    # Windows keeps its name while a program reads in it. Then straight under the name, as ever: what can be copied stands,
+    # and the error tells the rest.
+    if os.path.lexists(destination):
+        raise FileExistsError(errno.EEXIST, "taken", str(destination))
+    _copy_bytes(source, destination)
 
 
 def _relative_path(root_dir: pathlib.Path, path: pathlib.Path) -> str:
     return path.relative_to(root_dir).as_posix() or "."
+
+
+def _landed(root_dir: pathlib.Path, place: pathlib.Path, **more: Any) -> JSONResponse:
+    rel = _relative_path(root_dir, place)
+    return JSONResponse({"ok": True, "path": rel, "display_path": _format_path(root_dir, rel), "name": place.name, **more})
 
 
 def _file_preview_payload(
@@ -412,7 +449,7 @@ def api_files_list(request: Request) -> JSONResponse:
         for entry in visible_entries:
             if len(entries) >= _FILE_BROWSER_MAX_DIR_ENTRIES:
                 break
-            if not _entry_within_root(entry, root_dir):
+            if not entry.is_relative_to(root_dir):
                 continue
             item: dict[str, Any] = {
                 "name": entry.name,
@@ -643,15 +680,7 @@ def api_files_write(request: Request, payload: Any) -> JSONResponse:
         # The text as sent, its line endings included; the file a link names, so the link and the file's mode stay. A link
         # that names no file gives its place to the new one.
         write_text_atomic(target if created else resolved, content, publication=land)
-        rel = _relative_path(root_dir, target)
-        return JSONResponse({
-            "ok": True,
-            **({"created": True} if created else {}),
-            "path": rel,
-            "display_path": _format_path(root_dir, rel),
-            "name": target.name,
-            "size": int(target.stat().st_size),
-        })
+        return _landed(root_dir, target, size=int(target.stat().st_size), **({"created": True} if created else {}))
     except _FileChanged:
         return JSONResponse({"error": f"File was changed since it was read: {target.name}", "code": FILE_CHANGED,
                              "name": target.name}, status_code=409)
@@ -682,15 +711,7 @@ def api_files_mkdir(request: Request, payload: Any) -> JSONResponse:
         if os.path.lexists(destination):
             return _path_exists_error(f"Path already exists: {name}", name)
         destination.mkdir(parents=False, exist_ok=False)
-
-        rel = _relative_path(root_dir, destination)
-        return JSONResponse({
-            "ok": True,
-            "path": rel,
-            "display_path": _format_path(root_dir, rel),
-            "name": destination.name,
-            "type": "dir",
-        })
+        return _landed(root_dir, destination, type="dir")
     except ValueError as exc:
         return json_error(str(exc), status=400)
     except Exception as exc:
@@ -792,33 +813,19 @@ def api_files_transfer(request: Request, payload: Any) -> JSONResponse:
         destination = dest_dir / source.name
         if os.path.lexists(destination):  # a link that leads nowhere has the name too
             return _path_exists_error(f"Path already exists: {destination.name}", destination.name)
-        try:
-            destination.relative_to(root_dir)
-        except ValueError:
+        if not destination.is_relative_to(root_dir):
             return json_error("Destination escapes file browser root.", status=400)
+        if source.is_dir() and not source.is_symlink() and destination.is_relative_to(source):
+            return json_error("Cannot move or copy a directory into itself.", status=400)
 
-        if source.is_dir() and not source.is_symlink():
-            try:
-                destination.relative_to(source)
-            except ValueError:
-                pass
-            else:
-                return json_error("Cannot move or copy a directory into itself.", status=400)
-
-        if mode == "copy":
-            _copy_path(source, destination)
-        else:
+        if mode == "move":
             shutil.move(str(source), str(destination))
-
-        rel = _relative_path(root_dir, destination)
-        return JSONResponse({
-            "ok": True,
-            "mode": mode,
-            "path": rel,
-            "display_path": _format_path(root_dir, rel),
-            "name": destination.name,
-            "type": "dir" if destination.is_dir() else "file",
-        })
+        else:
+            try:
+                _copy_path(source, destination)
+            except FileExistsError:  # taken while the copy was under way
+                return _path_exists_error(f"Path already exists: {destination.name}", destination.name)
+        return _landed(root_dir, destination, mode=mode, type="dir" if destination.is_dir() else "file")
     except ValueError as exc:
         return json_error(str(exc), status=400)
     except store.WalIndexRefused as exc:
@@ -877,14 +884,7 @@ def _upload(request: Request, form: Any) -> JSONResponse:
             with suppress(OSError):
                 tmp_destination.unlink()
 
-        rel = _relative_path(root_dir, destination)
-        return JSONResponse({
-            "ok": True,
-            "path": rel,
-            "display_path": _format_path(root_dir, rel),
-            "name": destination.name,
-            "size": bytes_written,
-        })
+        return _landed(root_dir, destination, size=bytes_written)
     except FileBrowserPayloadTooLarge as exc:
         return json_error(str(exc), status=413)
     except ValueError as exc:

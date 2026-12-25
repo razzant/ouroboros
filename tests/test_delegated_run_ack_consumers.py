@@ -32,6 +32,7 @@ from ouroboros import delegate_custody as custody
 from ouroboros.context import build_llm_messages
 from ouroboros.memory import Memory
 from ouroboros.tools.registry import ToolRegistry
+from tests._run_wait_shared import acknowledged_wakes, disk_full, supervision_rows
 from tests.test_delegated_run_discovery import (  # noqa: F401  (fixtures: autouse transport, geo)
     ROOT,
     _owned_gateway_uses_each_test_transport,
@@ -272,22 +273,48 @@ def test_the_hold_acknowledges_only_after_its_receipt_is_in_the_transcript(tmp_p
 
 
 def test_a_hold_whose_acknowledgement_never_lands_drops_its_receipt_and_records_nothing(tmp_path, monkeypatch):
+    """The disk fills once the wake is published: the run state never holds the acknowledgement, so no row claims one
+    and each of the hold's bounded attempts leaves its own refusal."""
+    import ouroboros.delegate_hold as delegate_hold
+    from ouroboros import delegate_supervision_state as checkpoints
+
+    _settle(tmp_path, task_id=TASK)
+    registry = _hold_registry(tmp_path)
+
+    def publish_then_fill_the_disk(ctx, runs, **_k):
+        wake = _terminal_wake(ctx, runs[0])
+        monkeypatch.setattr(checkpoints, "atomic_write_json", disk_full)
+        return wake
+
+    monkeypatch.setattr(delegate_hold, "hold_wake", publish_then_fill_the_disk)
+    monkeypatch.setattr(delegate_hold.time, "sleep", lambda _s: None)
+    messages = [{"role": "user", "content": "supervise"}]
+    assert _hold(registry, tmp_path, messages) == "terminal"
+    assert messages == [{"role": "user", "content": "supervise"}], "the unacknowledged receipt is removed"
+    assert _acks(tmp_path) == [] and acknowledged_wakes(tmp_path) == []
+    assert [(row["run_id"], row["reason"], row["error_type"]) for row in supervision_rows(tmp_path, "wake_ack_refused")
+            ] == [("run-1", "acknowledgement_state_unsaved", "OSError")] * delegate_hold._ACK_ATTEMPTS
+    assert OWN_LINE in _system_text(_fresh_messages(tmp_path, _registry(tmp_path)))
+
+
+def test_a_hold_resumes_on_a_saved_acknowledgement_whose_row_was_lost(tmp_path, monkeypatch):
+    """The opposite control: the run state holds the acknowledgement, so losing its diagnostic row neither drops the
+    receipt of a healthy leaf nor withholds the terminal fact this attempt's next context reads."""
     import ouroboros.delegate_hold as delegate_hold
 
     _settle(tmp_path, task_id=TASK)
     registry = _hold_registry(tmp_path)
     monkeypatch.setattr(delegate_hold, "hold_wake", lambda ctx, runs, **_k: _terminal_wake(ctx, runs[0]))
     monkeypatch.setattr(delegate_hold.time, "sleep", lambda _s: None)
-    # The supervision acknowledgement row is rejected by the event log: the real
-    # acknowledgement refuses before the terminal row, so nothing may claim an append.
     real = custody.emit
-    monkeypatch.setattr(custody, "emit", lambda root, kind, payload: False
-                        if kind == "delegate_supervision_wake_acknowledged" else real(root, kind, payload))
+    monkeypatch.setattr(custody, "emit", lambda root, kind, payload, **kwargs: False
+                        if kind == "delegate_supervision_wake_acknowledged" else real(root, kind, payload, **kwargs))
     messages = [{"role": "user", "content": "supervise"}]
-    assert _hold(registry, tmp_path, messages) == "terminal"
-    assert messages == [{"role": "user", "content": "supervise"}], "the unacknowledged receipt is removed"
-    assert _acks(tmp_path) == []
-    assert OWN_LINE in _system_text(_fresh_messages(tmp_path, _registry(tmp_path)))
+    assert _hold(registry, tmp_path, messages) == "resume"
+    assert messages[-1]["content"].startswith("[DELEGATED LEAF WAKE / UNKNOWN-HOLD RESUME]")
+    assert acknowledged_wakes(tmp_path) == [] and supervision_rows(tmp_path, "wake_ack_refused") == []
+    assert _acks(tmp_path) == [("run-1", TASK, "1")]
+    assert OWN_LINE not in _system_text(_fresh_messages(tmp_path, _registry(tmp_path)))
 
 
 # --- the configured-session startup receipt (crash-retry adoption) ---------------------

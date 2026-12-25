@@ -789,8 +789,9 @@ def _child_workspace(ctx, metadata, params):
     from ouroboros import body_candidate
     from ouroboros.workspace_copies import same_directory
 
-    own_body_copy = str(params.get("write_surface") or "").strip().lower() == "self_worktree"
-    from ouroboros.tool_access_reads import admit_child_start_folder, capture_parent_workspace
+    surface = str(params.get("write_surface") or "").strip().lower()
+    own_body_copy = surface == "self_worktree"
+    from ouroboros.tool_access_reads import admit_child_start_folder, capture_parent_workspace, folder_from_parent
 
     parent_workspace = capture_parent_workspace(ctx)
     unavailable = parent_workspace.get("availability") == "unavailable"
@@ -806,24 +807,22 @@ def _child_workspace(ctx, metadata, params):
         workspace_root, workspace_mode = str(body_candidate.descriptor(ctx)["path"]), "self_worktree"
     if not unavailable or parent_workspace.get("root"):
         workspace_root, workspace_mode = _inherited_workspace_from_active_repo(ctx, workspace_root, workspace_mode)
-    if selected_folder:
-        try:
+    try:
+        if surface == "external_workspace" and (written := _mapped_param_write_root(ctx, params)):  # no other surface uses it
+            params["write_root"] = str(folder_from_parent(parent_workspace, written, "write_root"))
+        if selected_folder:
             from ouroboros.workspace_executor import executor_ref_from_ctx
             from ouroboros.workspace_executor_paths import map_executor_backend_folder
 
             selected_folder = map_executor_backend_folder(executor_ref_from_ctx(ctx), selected_folder)
-            selected_path = Path(selected_folder).expanduser()
-            if not selected_path.is_absolute() and (not parent_workspace["root"]
-                    or parent_workspace.get("availability") == "unavailable"):
-                raise ValueError("relative workspace_root needs an available parent folder; name an absolute readable folder")
-            selected_path = selected_path if selected_path.is_absolute() else Path(parent_workspace["root"]) / selected_path
+            selected_path = folder_from_parent(parent_workspace, selected_folder, "workspace_root")
             if (own_body_copy and body_candidate.is_bound(ctx)
                     and same_directory(selected_path, body_candidate.serving_repo_dir_for(ctx))):
                 selected_path = Path(body_candidate.descriptor(ctx)["path"])
             workspace_root = admit_child_start_folder(ctx, selected_path, params)
             workspace_mode = "read_only"
-        except (OSError, ValueError, RuntimeError) as exc:
-            return workspace_root, workspace_mode, parent_workspace, f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {exc}"
+    except (OSError, ValueError, RuntimeError) as exc:
+        return workspace_root, workspace_mode, parent_workspace, f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {exc}"
     return workspace_root, workspace_mode, parent_workspace, ""
 
 

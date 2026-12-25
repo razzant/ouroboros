@@ -114,13 +114,13 @@ def test_schedule_subagent_tells_the_parent_children_write_signed_memory_and_dra
 
     description = next(entry.schema for entry in get_tools() if entry.name == "schedule_subagent")["description"]
     # These rights belong to the child by name, independently of the write surface it gets.
-    assert "own knowledge notes, memory marks, chronicle drafts" in description
+    assert "writes only knowledge notes, memory marks and chronicle drafts in its own name" in description
     system = (pathlib.Path(__file__).resolve().parents[1] / "prompts" / "SYSTEM.md").read_text(encoding="utf-8")
     assert "I accept, reject or correct via `chronicle_write`" in " ".join(system.split())
-    assert "no commits, tool self-grants or identity/scratchpad" in description
-    assert description.startswith("One objective; read the handoff (task_id).")
-    assert "Default native READ-ONLY: repo/data/history, web/browser" in description
-    assert "no other writes or shell/review/runtime/skills" in description
+    assert "it cannot commit, grant itself tools or change my identity or scratchpad; in Cyber Pro only its contract" in description
+    assert description.startswith("Give a helper one objective: ") and "whose result I read by the returned task_id" in description
+    assert "By default a helper only reads: repository, data, history, web and browser" in description
+    assert "It has no shell, no reviews and no hand in the runtime or in skills" in description
     # Which records a child drafts is said once, by the tool that writes them, in the same catalog.
     chronicle = next(entry.schema for entry in chronicle_tools() if entry.name == "chronicle_write")["description"]
     assert ("A delegated child or nanny publishes pages and parts only as drafts signed in its own name "

@@ -48,7 +48,7 @@ from ouroboros.primary_route_observation import (
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_prefix, remember_attempt_prefix, rewrite_epoch,
                                          rewrite_view, with_attempt_prefix)
-from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
+from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
 from ouroboros.window_learning import (ASKED, NANO_STEP_KEY, emit_physical_mode as _emit_physical_mode, fit_route_tool_ceiling as _fit_route_tool_ceiling,
                                        HEARD, holds_low_start, in_nano, in_walk, leave_nano, nano_follows, note_nano, only_long, past_estimate, route_schema_trials,
                                        sent_as, step_route, stopped_by_size, within_preparation_limit)

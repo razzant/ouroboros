@@ -964,12 +964,12 @@ def test_a_default_valued_parameter_of_another_operation_takes_the_omitted_path(
 def test_schema_states_where_each_limit_and_parameter_applies():
     properties = get_tools()[0].schema["parameters"]["properties"]
     max_bytes = properties["max_bytes"]["description"]
-    assert "Output budget after select/filter/tail (canonical JSON counts)" in max_bytes
-    assert "op=sql stops fetching rows at it (truncated=true) before select" in max_bytes
-    assert "fixed 8 MiB input budget, shared by ids, is separate and precedes select" in max_bytes
-    assert "8 MiB scan window shared by ids (256 MiB for knowledge_history)" in properties["tail"]["description"]
+    assert "Output budget after select, filter and tail, counted as JSON" in max_bytes
+    assert "op=sql stops fetching rows at it, before select" in max_bytes
+    assert "the fixed input budget of 8 MiB, shared by ids and spent before select" in max_bytes
+    assert "One scan covers 8 MiB, shared by ids (256 MiB for knowledge_history)" in properties["tail"]["description"]
     assert "A *_log tail continues into its newest archive segments" in properties["tail"]["description"]
-    assert "a selected queue_snapshot spends only its file there" in max_bytes
+    assert "a selected queue_snapshot spends only its file" in max_bytes
     assert properties["plane"]["enum"] == ["canonical"] and "default" not in properties["plane"]
     assert properties["plane"]["description"].startswith("*_log kinds only: the installation's log")
     assert properties["filter"]["description"] == "op=jsonl only; keeps whole rows before tail."

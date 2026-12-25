@@ -135,7 +135,7 @@ export function passkeysHtml(listed, { desktop = false, win = globalThis.window 
  *  `show(line)` its status line, `refresh()` rereads the card. Returns the click handler to remove on dispose. */
 export function bindPasskeyBlocks(section, { approve, show, refresh, api = passkeysApi, win = globalThis.window }) {
     const status = (line) => (show ? show(line) : setResult(section.querySelector('[data-win-hosting-status]'), line));
-    const words = (error) => (error?.approval ? { tone: error.approval === 'failed' ? 'danger' : 'warn', text: error.message, authored: error.authored } : errorWords(error, { authored: true }));
+    const words = (error) => (error?.approval ? { tone: error.approval === 'failed' ? 'danger' : 'warn', text: error.message, authored: error.authored } : errorWords(error, { authored: 'server' }));
     const actions = {
         'key-remove': async (sha) => {
             const approval = await approve('revoke_key', { sha });

@@ -18,11 +18,11 @@ carry inline and which it reaches through a navigation map. Three tiers:
    the share), its design bible alone for changed words elsewhere, and its numbered
    principles alone where the share cannot hold the whole bible. Body packets with frozen frames also
    fit the whole screen-building section, since a packet seat cannot open its source while judging pixels;
-   the review-and-commit protocol chapter always; and
-   the DEVELOPMENT chapters that name a touched file. A packet gets only their
-   sections that name one, with those they refer to by title (``book_matches``), and
-   last, into room nothing else needs, the rest of these chapters (``with_rest``),
-   because a rule that names no file has no match. Bounded by
+   the review-and-commit protocol chapter always; and of the other DEVELOPMENT
+   chapters the sections that name a touched file, with those they refer to by title
+   (``book_matches``). A rule that names no file has no match: a packet gets the rest of
+   these chapters last, into room nothing else needs (``with_rest``); a seat with tools
+   is told where it stands. Bounded by
    :data:`~ouroboros.runtime_limits.REVIEW_GOVERNANCE_INLINE_SHARE` of the
    reviewer's usable window, largest-relevance-first. Whenever DESIGN is not
    inlined, every body reviewer receives its generated heading map.
@@ -83,7 +83,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from ouroboros.runtime_limits import REVIEW_GOVERNANCE_INLINE_SHARE
-from ouroboros.tools.book_matches import book_units, cited_units, mentions, normalize, rest_units, touched_names
+from ouroboros.tools.book_matches import book_units, cited_units, normalize, rest_units, touched_names
 from ouroboros.utils import estimate_tokens
 
 BIBLE_PATH = "BIBLE.md"
@@ -169,11 +169,16 @@ NAVIGATION_WORDS = {
             "what is only named or indexed was NOT delivered as governance. State any remaining uncertainty."),
         RETRIEVING_DELIVERY: (
             "## Governance navigation (read on demand)",
-            "The rules above are the ones this change activates. Available sources below remain complete on disk "
-            "and untruncated; missing sources are named. Read any range with `read_file(root=\"system_repo\", "
-            "path=..., start_line=A, max_lines=N)`. Ranges are inclusive and a parent heading includes its "
-            "descendant group. A document named here and not inlined was NOT dropped — it is one read away, and "
-            "the review's governance manifest records the disposition of each one."),
+            "The rules above are the general ones and those that name a file this change touches. Available sources "
+            "below remain complete on disk and untruncated; missing sources are named. Read any range with "
+            "`read_file(root=\"system_repo\", path=..., start_line=A, max_lines=N)`; a seat without this tool opens the "
+            "same path in its copy. Ranges are inclusive and a parent heading includes its descendant group. A document "
+            "named here and not inlined was NOT dropped — it is one read away, and the review's governance manifest "
+            "records the disposition of each one. Of the handbook, its review chapter stands above whole, and of any "
+            "other chapter only the sections that name a touched file, with what introduces them, belongs to them or is "
+            "cited by them, as far as there is room; what found none is named below. A rule that names no file can bind "
+            "this change all the same and is in none of them: look through the headings below of every chapter whose "
+            "subject covers this change, and at what it says before its first heading, and open what bears on it."),
     },
     SKILL_LAYER: {
         PACKET_DELIVERY: (
@@ -370,8 +375,8 @@ def navigation_material(layer: str, delivery: str, *, packet_frames: bool = Fals
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): a layer's governance navigation
     as its renderer composes it for ``delivery``, over placeholders (the subject's documents, the sources a skill
     owes). The documents it names, their headings and the guides' own text are not here."""
-    from ouroboros.context_layout import (PACKET_ATLAS, PACKET_CHANGE_INDEX, PACKET_CHAPTER_DIR, PACKET_INDEX,
-                                          design_navigation)
+    from ouroboros.context_layout import (CHAPTER_FILES, PACKET_ATLAS, PACKET_CHANGE_INDEX, PACKET_CHAPTER_DIR,
+                                          PACKET_INDEX, design_navigation)
     from ouroboros.tools.review_helpers import GOVERNANCE_OMISSION
 
     words = NAVIGATION_WORDS.get(layer, {})
@@ -385,10 +390,11 @@ def navigation_material(layer: str, delivery: str, *, packet_frames: bool = Fals
                 notes.extend(_screen_disclosure(path) for path in _DESIGN_REVIEW_MAP)
                 pointers += [_DESIGN_SCREEN_GAP, _left_out_line([(_DESIGN_SCREEN_PATH, 0)], {})]
             pointers.extend(design_navigation("", source="⟨source⟩", disclosure=note, compact=compact) for note in notes)
-            pointers.append(_INVARIANTS_UNAVAILABLE)
+            pointers += [_INVARIANTS_UNAVAILABLE, *([] if compact else [_left_out_line([("⟨path⟩", 0)], {}, packet=False)])]
         # a result's packet has no index of the books: its identity keeps the words it had
-        index = [PACKET_CHANGE_INDEX if layer in (BODY_LAYER, SKILL_LAYER) else PACKET_INDEX,
-                 PACKET_CHAPTER_DIR.format(folder="⟨folder⟩"), PACKET_ATLAS] if delivery == PACKET_DELIVERY else []
+        books = layer in (BODY_LAYER, SKILL_LAYER)
+        index = ([PACKET_CHANGE_INDEX if books else PACKET_INDEX, PACKET_CHAPTER_DIR.format(folder="⟨folder⟩"), PACKET_ATLAS]
+                 if delivery == PACKET_DELIVERY else [PACKET_INDEX, CHAPTER_FILES] if books else [])
         return [*(text.format(required="⟨required⟩") for text in words.get(delivery, ())), *omissions,
                 *(pointers if layer == BODY_LAYER else ()), *index]
     heading, with_rules, without_rules, subject_words = words["every"]
@@ -488,7 +494,7 @@ def _contract_text(root: Path, path: str) -> str:
 def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklist_section_text: str,
                          manifest_facts: Any) -> GovernanceContext:
     """The skill layer (module docstring): tiers by the manifest's facts, never by a verdict."""
-    from ouroboros.context_layout import PACKET_CHANGE_INDEX, generate_doc_nav_map
+    from ouroboros.context_layout import PACKET_CHANGE_INDEX, PACKET_INDEX, generate_doc_nav_map
     from ouroboros.tools.review_helpers import load_governance_doc
 
     root = Path(repo_dir)
@@ -554,7 +560,7 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
     required_names = [row["path"] for row in rows if row["disposition"] == "required"]
     heading, words = NAVIGATION_WORDS[SKILL_LAYER][PACKET_DELIVERY if packet else RETRIEVING_DELIVERY]
     navigation = _join([heading, words.format(required=", ".join(f"`{name}`" for name in required_names)),
-                        PACKET_CHANGE_INDEX if packet else "", *maps])
+                        PACKET_CHANGE_INDEX if packet else PACKET_INDEX, *maps])
     stable_inline = _join(_render(title, text) for title, text in tier1)
     selected_inline = _join(_render(title, text) for title, text in selected)
     return GovernanceContext(
@@ -564,24 +570,22 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
         layer=SKILL_LAYER)
 
 
-def _handbook_rules(chapters: Iterable[Any], names: tuple, *, packet: bool, resident_selectable: bool) -> tuple:
+def _handbook_rules(chapters: Iterable[Any], names: tuple, *, resident_selectable: bool) -> tuple:
     """What of the handbook a change is offered: ``(candidates, units, introduced, matched, rows)``, a candidate being
     ``(order, path, title, reason)`` and the others as ``book_matches.book_units`` gives them; ``matched`` holds the paths
-    of a packet's chapters that name a touched file anywhere.
+    of the chapters that name a touched file anywhere.
 
-    A packet's seat can open nothing, so it is sent the parts that concern its change; one with tools gets each chapter
-    that names a touched file whole."""
+    Every seat is sent the parts that concern its change: a chapter names many files, and one mention does not make all
+    of it a rule of this change. A rule in the rest that names no file may still bind it: a packet is offered that rest
+    (``with_rest``), and a seat with tools is told to look there."""
     chapters = list(chapters)
-    units, introduced = book_units([chapter for chapter in chapters if packet and chapter.source_path != REVIEW_PROTOCOL_CHAPTER],
+    units, introduced = book_units([chapter for chapter in chapters if chapter.source_path != REVIEW_PROTOCOL_CHAPTER],
                                    names, resident_selectable=resident_selectable, parts=True)
     candidates = [((2, *order), address, address, reason) for order, address, _text, reason in units]
     in_parts, rows = {path for (listing, _rank, path, _start), _address, _text, _reason in units if not listing}, []
-    for chapter in chapters:
-        path, (files, count) = chapter.source_path, (0, 0) if packet else mentions(chapter.text, names)
+    for path, chapter in ((chapter.source_path, chapter) for chapter in chapters):
         if path == REVIEW_PROTOCOL_CHAPTER:
             candidates.append(((0, 0, path), path, path, "the review protocol this reviewer executes"))
-        elif files:
-            candidates.append(((2, -files * 1000 - count, path), path, path, f"mentions {files} touched file(s), {count} time(s)"))
         else:
             rows.append(_row(path, 2, "navigation", len(chapter.text), "its sections that name a touched file are selected below"
                              if path in in_parts else "its introduction, in this index, names a touched file"
@@ -629,7 +633,7 @@ def governance_context(
     touched_paths = tuple(touched_paths or ())
     call = dict(locals())  # this selection's arguments: a selection derived from it overrides only what differs
     settled = dict(settled or {})
-    from ouroboros.context_layout import PACKET_CHANGE_INDEX, design_navigation, design_section
+    from ouroboros.context_layout import PACKET_CHANGE_INDEX, PACKET_INDEX, design_navigation, design_section
     from ouroboros.tools.review_helpers import load_checklist_section, load_governance_doc
 
     if layer not in GOVERNANCE_LAYERS:
@@ -753,7 +757,7 @@ def governance_context(
                      else dev_problem or "no chaptered membership: navigation only"))
 
     candidates, dev_units, dev_introduced, matched_chapters, dev_rows = _handbook_rules(
-        dev_chapters, names, packet=packet, resident_selectable=resident_openings_selectable)
+        dev_chapters, names, resident_selectable=resident_openings_selectable or not packet)
     rows += dev_rows
 
     web_touched = any(path.startswith("web/") for path in touched)
@@ -833,7 +837,8 @@ def governance_context(
     # A rule of the handbook that names no file has no match: what a matched chapter says beside its matched sections is
     # offered here and taken last (``with_rest``). It is never named as left out.
     rest = []
-    for path, body in rest_units(dev_chapters, [path for path in matched_chapters if not _rides(path)], {row["path"] for row in rows}):
+    beside = [path for path in matched_chapters if not _rides(path)] if packet else []
+    for path, body in rest_units(dev_chapters, beside, {row["path"] for row in rows}):
         title = path + REST_OF_A_CHAPTER
         if settled.get(path):
             _admit(path, title, body, 2, "the rest of a matched chapter, for the room that was left")
@@ -858,8 +863,8 @@ def governance_context(
     navigation = _join([
         nav_heading, nav_words,
         "\n".join(pointer for pointer in pointers if pointer),
-        PACKET_CHANGE_INDEX if packet else "",
-        _left_out_line(left_out, inline_texts) if packet else "",
+        PACKET_CHANGE_INDEX if packet else PACKET_INDEX,
+        _left_out_line(left_out, inline_texts, packet=packet),
         design_map,
         # an introduction that names a touched file was skipped above because this index carries it
         *(_book_navigation(root, book_id, book, load_governance_doc, instructions=not packet, touched=touched | arch_introduced | dev_introduced,
@@ -888,18 +893,21 @@ def governance_context(
 
 
 PACKET_LEFT_OUT = "Matched to this change and left out of this packet for fit"
+RETRIEVING_LEFT_OUT = "Matched to this change and not above for want of room"
 REST_OF_A_CHAPTER = " (the rest of a chapter that names a touched file)"
 
 
-def _left_out_line(left_out: list, inline_texts: dict) -> str:
-    """What a packet's seat is told of the matched units it was not given: it cannot open them, and the manifest
-    reaches no reviewer, so the packet names their addresses on its own wire, at its own price, and says the
-    judgment they own stays open. DESIGN's map says which bible excerpt rode; a whole book covers its sections."""
+def _left_out_line(left_out: list, inline_texts: dict, *, packet: bool = True) -> str:
+    """What a seat is told of the matched units it was not given: the manifest reaches no reviewer, so its own brief names
+    their addresses, at its own price. A seat with tools opens them; a packet's cannot, and the judgment they own stays
+    open. DESIGN's map says which bible excerpt rode; a whole book covers its sections."""
     withheld = [path for path, _cost in left_out if path.split("#", 1)[0] not in inline_texts
                 and (path == _DESIGN_SCREEN_PATH or path.split("#", 1)[0] != DESIGN_PATH)]
-    return (f"{PACKET_LEFT_OUT}: {'; '.join(f'`{path}`' for path in withheld)}. Their text is not in this packet and "
-            "this seat cannot open it: a judgment that one of them owns stays open, and the answer says which."
-            if withheld else "")
+    named = "; ".join(f"`{path}`" for path in withheld)
+    return "" if not withheld else (
+        f"{PACKET_LEFT_OUT}: {named}. Their text is not in this packet and this seat cannot open it: a judgment that one "
+        "of them owns stays open, and the answer says which." if packet
+        else f"{RETRIEVING_LEFT_OUT}: {named}. Open each before you judge what it owns.")
 
 
 def settled_by_fit(governance: Any, tokens: int, limit: int, measure: Any) -> Any:

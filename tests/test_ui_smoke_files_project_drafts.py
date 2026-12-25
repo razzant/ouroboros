@@ -600,16 +600,19 @@ def test_files_late_mutations_keep_newer_work(direct_server_with_data, engine): 
                     page.locator("#files-preview-content").evaluate("el => {window.pendingPreview = el.firstChild;}")
                     expected_path = page.locator("#files-preview-path").inner_text()
                     list_count = len(fixture["list_paths"])
+                    fixture["folders"]["came meanwhile"] = []
                     pending, data = fixture["pending_operations"].pop()
                     pending.fulfill(json=data)
                     expected_status = {"upload": "Upload complete", "transfer": "Copied", "delete": "File deleted"}[operation]
                     expect(page.locator("#files-preview-status")).to_contain_text(expected_status)
+                    # The folder on screen learns what was done, and what was opened there stays; another folder is left alone.
+                    expect(page.locator(".files-entry").filter(has_text="came meanwhile")).to_have_count(0 if newer == "directory" else 1)
                     assert page.locator("#files-preview-path").inner_text() == expected_path
                     assert page.evaluate("window.pendingPreview === document.querySelector('#files-preview-content').firstChild")
                     if newer == "typing":
                         _same_draft(page, "Newer input while action is pending", [4, 9])
                         expect(page.locator("#files-save")).to_be_enabled()
-                    else:
+                    elif newer == "directory":
                         assert len(fixture["list_paths"]) == list_count, "Completion must not cancel/navigate the newer view"
                     if operation == "transfer":
                         assert fixture["transfers"] == [{"source_path": "other.txt", "destination_dir": ".", "mode": "copy"}]

@@ -436,15 +436,14 @@ def _handle_toggle_evolution(evt: Dict[str, Any], ctx: Any) -> None:
     for line, said in stop_lines:
         _notify(line, said)
     if enabled:
-        state_str = "ON"
+        state_str = "ON (via agent tool)"
     elif stop_incomplete:
-        state_str = ("OFF (mode disabled) — but the stop is INCOMPLETE: see the "
-                     "still-live task(s) above. The campaign stays open until "
-                     "they settle. Post-task auto-evolution stays paused until "
-                     "/evolve start")
+        state_str = ("OFF (via agent tool), but the stop is INCOMPLETE. The tasks named above were not stopped, and the "
+                     "campaign closes when they end. None starts after a task until one is started again")
     else:
-        state_str = "OFF — post-task auto-evolution also paused until /evolve start"
-    text, said = phrase("evolution_toggled", f"Evolution: {state_str} (via agent tool){persisted}", **persistence_values)
+        state_str = ("OFF (via agent tool). The campaign is stopped, and none starts after a task until one is "
+                     "started again")
+    text, said = phrase("evolution_toggled", f"Evolution: {state_str}{persisted}", **persistence_values)
     _notify(f"🧬 {text}", said)
 
 

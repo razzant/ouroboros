@@ -121,7 +121,7 @@ function dialogSurface() {
     doc.addEventListener = doc.removeEventListener = () => {};
     doc.createElement = tag => {
         const backdrop = create(tag), dialog = new NodeStub();
-        dialog.ownerDocument = doc; dialog.removeEventListener = () => {};
+        backdrop.ownerDocument = dialog.ownerDocument = doc; dialog.removeEventListener = () => {};
         dialog.querySelectorAll = () => [];
         backdrop.append(dialog);
         backdrop.querySelector = selector => selector === '[role="dialog"]' ? dialog : null;

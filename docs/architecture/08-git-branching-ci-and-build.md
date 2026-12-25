@@ -56,7 +56,7 @@ After a check that passed, the recovery point moves to the clean commit that was
 
 ### CI topology
 
-**No workflow runs on every pull request**, and none of these holds up a merge; DEVELOPMENT §14 tells what is checked before one.
+**No workflow runs on every pull request**, and none of these holds up a merge; DEVELOPMENT §14 tells what is checked before one. The files lie in `.github/workflows/`.
 
 | Event | What runs |
 |---|---|
@@ -81,7 +81,7 @@ After a check that passed, the recovery point moves to the clean commit that was
 | `test-verdict` | lists the failed, repeated and never run tests of the four jobs under **Red tests** and does not turn red for them, but the release refuses when a failed or never run one stands there | `tests` | yes |
 | `quick-test` | the ordinary tests on Linux with SQLite's journal mode PERSIST, as an older installation runs them; 3 parts, and part 1 runs all Node tests | `release` | yes |
 | `system-e2e-mock` | the scenarios of **System E2E suite** below | `release` | yes |
-| `ui-smoke` (`ui-browser.yml`) | all browser tests; the parts and the list of tests must come from one plan made for this run (DEVELOPMENT §14) | `release`; also `ui-browser-push.yml`, there also a part for diagnosis | yes |
+| `ui-smoke` (`ui-browser.yml`) | the tests marked `ui_browser` and two modules marked `browser`; one more such module runs on Windows, the others in no job (DEVELOPMENT §14). The parts and the list of tests must come from one plan made for this run | `release`; also `ui-browser-push.yml`, there also a part for diagnosis | yes |
 | `docker-ui-smoke`, `docker-portable-test` | the Docker image (**Docker** below) | `release` | yes |
 | `skill-smoke`, `marker-guards` | real skills, with `OPENROUTER_API_KEY`; that no group of tests chosen by a marker has become empty | `release` | yes |
 | `integration-test`, `integration-optional` (`provider-canary.yml`) | calls to real providers, each test marked `required_provider` or `optional_provider`, each key handed over by name. Models of Google, Anthropic and OpenAI reached through OpenRouter use a key of their own, `OPENROUTER_PROVIDER_ROUTES_API_KEY`, because they refuse the shared one | `release` | only for `integration-test`, the required ones; on a `v*` tag of the official repository a skipped one counts as failed, elsewhere it is only reported |
@@ -95,9 +95,9 @@ None of these checks sees a stranger's pull request together with a key: whateve
 
 **The ordinary tests** run on Linux, macOS and Windows for a pushed tag and `scope=release`, on Linux and Windows for `scope=tests`, macOS on request. They use the shipped Python and SQLite's journal mode WAL. `ci_retry.py` runs `run_tests.py` over a fixed division into whole files, four parts on Linux and macOS and eight on Windows; `journal-persist` runs the modules that keep stores once more with PERSIST, on Linux alone for `scope=tests`. Part 1 also checks the lists of tests, Node, size and imports and, on Windows, runs a few browser tests in Chromium, where an empty or skipped result counts as a failure. `full-test` joins the parts.
 
-**After a merge** `post-merge.yml` tests what was pushed to `ouroboros`, several pushes together if they come close. Linux with WAL and Windows with PERSIST each run the tests the merged changes touch and repeat a red one once, but a test whose process crashed stays FAILED. Linux also runs ruff for undefined names, the check of size against the base, and for up to eight minutes the check of scaling (`tests/test_cost_contract.py`), which fails when an idle server or a common operation does more work because the history is thirty times longer (a hundred times on request).
+**After a merge** `post-merge.yml` tests what was pushed to `ouroboros`, several pushes together if they come close. Linux with WAL and Windows with PERSIST each run the tests the merged changes touch and repeat a red one once, with one exception. A test of the parallel pass whose process crashed is FAILED at once, and the tests that the pass still owed run without it, after the other passes and in at most three further rounds. Linux also runs ruff for undefined names, the check of size against the base, and for up to eight minutes the check of scaling (`tests/test_cost_contract.py`), which fails when an idle server or a common operation does more work because the history is thirty times longer (a hundred times on request).
 
-GitHub's Windows machines differ almost fourfold in speed, and a selection that one of them cannot finish holds the base for every later check. So a selection too wide for the slowest of them is shared (`run_tests.py --plan` counts the machines by the size of its test files): each `windows-part` job runs its share in a few short passes and decides nothing, and the Windows job then takes over the passes that came to their own end, runs the others and everything else itself, and reports for all of them. One test may take 15 minutes there, elsewhere five, because on Windows a test at its limit ends its whole pass. A failure or a crash of a test in a pass that broke off still counts. What the helpers finished stands for this run and, for two weeks, for a repeat of its failed jobs, not for the next check, and the Windows job waits until the last of them has had its machine.
+GitHub's Windows machines differ almost fourfold in speed, and a selection that one of them cannot finish holds the base for every later check. So a selection too wide for the slowest of them is shared (`run_tests.py --plan` counts the machines by the size of its test files): each `windows-part` job runs its share in a few short passes and decides nothing, and the Windows job then takes over the passes that came to their own end, runs the others and everything else itself, and reports for all of them. One test may take 15 minutes there, elsewhere five, because on Windows a test at its limit crashes its process. A failure or a crash of a test in a pass that broke off still counts. What the helpers finished stands for this run and, for two weeks, for a repeat of its failed jobs, not for the next check, and the Windows job waits until the last of them has had its machine.
 
 Its report keeps apart failures it can compare with the base and blame on a change, parts it could not measure, and failures of cost that are known and expected. When `tests/test_repo_health_smoke.py` differs between the two versions, it and the tests that use it are not compared.
 
@@ -137,7 +137,7 @@ Its paid part, `live`, uses API keys and the script of the made-up task to let a
 - `context-gate.yml` checks whether my context still fits the windows of models: `scripts/context_gate.py` runs its tests without keys, and `scripts/nano_reference_capacity.py` measures the smallest mode with inputs fixed by their hashes.
 - `desktop-window.yml` checks on Windows whether the window fits (§3) and whether the separate window with the requests of a turn opens, compares two requests and switches rooms.
 - `dependency-graph.yml` reports the engine named in `ouroboros/claudexor_runtime_pin.json` as something I need at run time, not as a package of Python or Node, and may write only contents.
-- `scorecard.yml` has its actions pinned by commit and may only read, publish security events and prove its identity.
+- `.github/workflows/scorecard.yml` has its actions pinned by commit and may only read, publish security events and prove its identity.
 
 Facts about the project for others are in `CODE_OF_CONDUCT.md`, `CITATION.cff`, `site/paper/index.html` and `docs/benchmarks/evidence.json`; the README decides what is claimed about benchmarks.
 

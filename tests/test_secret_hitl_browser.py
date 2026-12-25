@@ -25,6 +25,7 @@ from starlette.testclient import TestClient
 from ouroboros import owner_quiz
 from ouroboros import secret_requests as sr
 from ouroboros.task_results import write_task_result
+from tests._phone_room_shared import telegram_sdk
 from tests.test_secret_hitl import TASK, _write_skill
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, capture
 from tests.test_subscription_setup_browser import subscription_ui as subscription_ui
@@ -356,6 +357,48 @@ def test_close_waits_for_a_save_in_flight_and_its_refusal_leaves_a_live_form(eng
     card.locator(".chat-secret-status").filter(has_text="Replaced in Settings: botToken").wait_for()
     assert _settings(backend)["FAKEPLUG_TOKEN"] == CANARY_B
     _no_canary(page, backend, seen, console, CANARY, CANARY_B)
+
+
+def test_telegrams_back_hides_the_form_and_waits_for_a_save_in_flight(engine_ui, backend):
+    """On a phone in Telegram the open form is a layer of the shell (layers.js ``bindDialogLayer``): Telegram shows its Back,
+    which hides the form as Close does. While a save is in flight the form, its layer and that Back stay until the reply
+    settles it; then Telegram's Close returns."""
+    page = engine_ui["page"]
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.add_init_script(telegram_sdk())
+    push, seen, held, forward, console = _load(engine_ui, page, backend)
+    quiz_id, frame = backend.ask()
+    push(frame)
+    card = page.locator(f'.chat-quiz-card[data-quiz-id="{quiz_id}"]')
+    dialog = page.locator(".secret-request-dialog")
+    back = "() => Telegram.WebApp.BackButton.callback()"
+    shown = "() => [Telegram.WebApp.BackButton.isVisible, window.__ouroLayers.size()]"  # Back and not Close, the layers
+    card.locator(".chat-secret-open").wait_for()
+    assert page.evaluate(shown) == [False, 0]
+    card.locator(".chat-secret-open").click()
+    dialog.locator(".secret-request-key").filter(has_text="not set").wait_for()
+    assert page.evaluate(shown) == [True, 1]
+    page.evaluate(back)
+    dialog.wait_for(state="detached")
+    assert page.evaluate(shown) == [False, 0]
+    card.locator(".chat-secret-open").click()
+    dialog.locator(".secret-request-key").filter(has_text="not set").wait_for()
+    dialog.locator("input.secret-request-input").fill(CANARY)
+    backend.hold = True
+    dialog.locator(".secret-request-ok").click()
+    page.wait_for_function("document.querySelector('.secret-request-ok')?.textContent === 'Saving…'")
+    page.evaluate(back)
+    assert dialog.is_visible() and page.evaluate(shown) == [True, 1], "the form waits for the reply that settles it"
+    capture(page, "secret-form-telegram-saving")
+    backend.hold = False
+    since = len(backend.frames)
+    forward(held.pop())
+    dialog.wait_for(state="detached")
+    _push_states(backend, push, since)
+    card.locator(".chat-secret-status").filter(has_text="Saved to Settings: botToken").wait_for()
+    assert page.evaluate(shown) == [False, 0]
+    assert _settings(backend)["FAKEPLUG_TOKEN"] == CANARY
+    _no_canary(page, backend, seen, console, CANARY)
 
 
 def test_a_held_save_releases_the_owner_after_the_wait_and_its_late_reply_settles(engine_ui, backend):
