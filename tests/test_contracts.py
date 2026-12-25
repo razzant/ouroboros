@@ -1391,10 +1391,15 @@ def test_model_routing_wire_is_additive_and_closed():
     assert set(wire.RouteOption.__annotations__) == {"id", "name", "model", "local", "available", "reason"}
 
 
-def test_extension_route_methods_contract_matches_server_dispatch():
+def test_extension_route_methods_contract_matches_server_dispatch(tmp_path):
     from ouroboros.contracts.plugin_api import VALID_EXTENSION_ROUTE_METHODS
+    from ouroboros.gateway.router import collect_routes
 
     assert VALID_EXTENSION_ROUTE_METHODS == {"GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"}
+    # A method that an extension may name but the server's own route does not take would register and then answer 405.
+    (dispatch,) = [route for route in collect_routes(data_dir=tmp_path)
+                   if getattr(route, "path", "") == "/api/extensions/{skill}/{rest:path}"]
+    assert set(dispatch.methods) == VALID_EXTENSION_ROUTE_METHODS
 
 
 def test_state_response_declares_runtime_and_capability_keys():
