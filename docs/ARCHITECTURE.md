@@ -17,6 +17,7 @@ This book keeps three layers current. **Structural**: the components, modules, e
 - [4. Server API Endpoints](architecture/04-server-api-endpoints.md)
 - [4.1 Live Connection of a Page](architecture/04-socket.md)
 - [5. Supervisor Loop](architecture/05-supervisor-loop.md)
+- [5.1 Holding, Stopping & Finishing Work](architecture/05-1-holding-stopping-finishing.md)
 - [6.1 Agent Core — Loop, Tools & Safety](architecture/06-1-loop-tools-and-safety.md)
 - [6.2 Agent Core — Model Calls, Usage & Budget](architecture/06-2-model-calls-and-budget.md)
 - [6.3 Agent Core — Delegated Subagents & Vendor Maintenance](architecture/06-3-delegation-and-subagents.md)
