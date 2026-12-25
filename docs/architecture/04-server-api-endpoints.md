@@ -184,7 +184,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/windows-hosting/passkeys/approve/finish` | user verification, counter |
 | GET | `/api/model-catalog` | scopes/batch: CLIENT_CONTRACT §14 |
 | POST | `/api/openai-compatible/models` | |
-| POST | `/api/providers/test` | `connection_edit` binds a saved key; `draft_only` refuses an occupied name (CLIENT_CONTRACT §4). |
+| POST | `/api/providers/test` | `connection_edit` binds one key, setup's `connections_if_unchanged` the list; `draft_only` refuses an occupied name (CLIENT_CONTRACT §4). |
 | POST | `/api/tasks` | |
 | GET | `/api/tasks` | |
 | GET | `/api/tasks/{task_id}` | `review_wait=<id>`: addressed live review wait without loading ordinary detail (CLIENT_CONTRACT §7) |
