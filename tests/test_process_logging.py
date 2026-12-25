@@ -95,6 +95,44 @@ def test_server_bootstrap_writes_server_log_through_redacting_handlers(tmp_path)
         assert "Stack (most recent call last):" in text
 
 
+def test_a_key_saved_in_settings_is_hidden_in_a_log_whatever_its_form(tmp_path, monkeypatch):
+    """Few providers' keys are known by their form: one in an address, or a plain password, stood whole in ``server.log``
+    and in the row of a crash. The filter hides what this process last read from Settings and reads nothing itself."""
+    import logging
+    import traceback
+    from urllib.parse import quote
+
+    from ouroboros import config, redaction
+    from ouroboros.observability import SecretRedactingLogFilter
+    from ouroboros.utils import error_fields
+
+    keys = {"GEMINI_API_KEY": "AIzaMadeUp0123456789_abcdefghijklmnopqrs", "WEATHER_APPID": "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+            "OUROBOROS_NETWORK_PASSWORD": "correct horse battery", "SIGNED_FEED_KEY": "Zm9v+bar/baz=="}
+    monkeypatch.setattr(os, "environ", {**os.environ})
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    config.SETTINGS_PATH.write_text(json.dumps(keys), encoding="utf-8")
+    url = "https://maps.example/api?key={GEMINI_API_KEY}&appid={WEATHER_APPID}".format(**keys) + f"&s={quote(keys['SIGNED_FEED_KEY'], safe='')}"
+
+    def said():
+        try:
+            raise ConnectionError(f"403 for {url}, signed in with {keys['OUROBOROS_NETWORK_PASSWORD']}")
+        except ConnectionError as exc:
+            record = logging.LogRecord("probe", logging.ERROR, __file__, 1, "GET %s failed", (url,), (type(exc), exc, exc.__traceback__))
+            assert SecretRedactingLogFilter().filter(record)
+            return [record.getMessage(), record.exc_text, *error_fields(exc, traceback.format_exc()).values()]
+
+    assert all(keys["WEATHER_APPID"] in text for text in said())  # nothing read yet: no rule knows this one
+    config.apply_settings_to_env(config.load_settings())
+    with monkeypatch.context() as unread:
+        unread.setattr(config, "load_settings", lambda *_a, **_k: pytest.fail("a log line read the settings"))
+        hidden = said()
+    monkeypatch.setattr(redaction, "configured_secret_values", lambda: ())  # a document nobody could read
+    assert redaction.saved_key_values() == () and said() == hidden
+    for text in hidden:
+        assert "https://maps.example/api?key=" in text and ("failed" in text or "403 for" in text)
+        assert not [name for name, key in keys.items() if key in text or quote(key, safe="") in text], text
+
+
 def test_httpx_logger_quieted(tmp_path):
     """httpx logs each request URL at INFO; the bootstrap keeps it at WARNING."""
     completed = _run("""

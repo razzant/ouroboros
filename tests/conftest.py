@@ -200,6 +200,14 @@ def _this_process_knows_its_own_birth():
     own_kernel_birth()
 
 
+@pytest.fixture(autouse=True)
+def _no_earlier_tests_keys_hide_words_here():
+    """A process keeps the keys it last read from Settings, to hide them in its logs: an earlier test's made-up key can be
+    an ordinary word in this one's."""
+    if (redaction := sys.modules.get("ouroboros.redaction")) is not None:
+        redaction._LOG_KEYS = (), frozenset()
+
+
 # Product modules that bind, at their first import, a name some tests replace at its source: ``remote_engines``
 # names ``gateways.claudexor.ClaudexorGateway`` as a base in a class statement, and four Host Service door modules
 # import ``host_service._authenticated``; ``park_confirmation`` imports ``task_results.write_task_result``. A first
