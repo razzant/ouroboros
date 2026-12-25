@@ -849,7 +849,7 @@ def _named_rows(ctx: Any, chosen: Dict[str, Any]) -> tuple:
 def _own_lane_folder(ctx: Any) -> str:
     """The folder whose lane this root's tree holds, as its own row records it (``project_lease.lane_folder``): its
     recorded folder, the serving checkout an explicit ``system_repo`` intent edits in place, or its room's for a chat
-    turn taken to the background; ``""`` for none."""
+    turn taken to the background (``project_lease._running_folder``); ``""`` for none."""
     from ouroboros.project_lease import lane_folder, note_serving_body
 
     note_serving_body(getattr(ctx, "serving_repo_dir", None) or getattr(ctx, "repo_dir", None))

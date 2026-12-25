@@ -11,7 +11,7 @@ Lanes belong to trees (``lane_holders``): a writing subagent waits for its in-pl
 (``wait_folders``). A live in-place writer keeps its actual folder for its running or sleeping tree even if the root moves.
 A read-only subagent waits for none and keeps none. A conversation-lane turn (an
 owner's room turn, a wake, a Presence body) holds none: it answers beside the room's work, so a Resume or Continue
-it grants starts at once.
+it grants starts at once. Taken to the background it holds its room's folder while it runs (``_running_folder``).
 
 A held lane uses the folder a row's tools bind to. A pending move's ``_placement_folder`` is what it waits for
 at readmission, not what the sleeping tree holds. Without an external folder, an explicit ``system_repo`` intent
@@ -110,31 +110,16 @@ def _body_lane(task: Dict[str, Any]) -> str:
     return serving_body() if _intent(task).get("kind") == "system_repo" else ""
 
 
-def _working_folder(task: Dict[str, Any]) -> str:
-    """The shared folder a top-level row works in: the one it records, else the in-place serving checkout its explicit
-    ``system_repo`` intent works in, else its room's for a chat turn the mind took to the background
-    (``continue_in_background``): it goes on there (``workspace_admission.room_lens_applies``), and only its admission
-    names that folder. In its chat the same turn holds none."""
-    if folder := recorded_folder(task) or _body_lane(task):
-        return folder
-    from ouroboros.project_admission import admitted_folder
-    from ouroboros.workspace_admission import room_lens_applies
-
-    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-    if not (task.get("detached_at") or metadata.get("detached_at")) or not room_lens_applies(task):
-        return ""
-    return admitted_folder(task.get("_project_admission"), _task_project_id(task)) or ""
-
-
 def lane_folder(task: Any) -> str:
-    """The shared folder whose lane a top-level row holds, as its row records it, else ``""``: the one it works in
-    (``_working_folder``); a pending move's projection ``_placement_folder`` (``project_placement.placement_folder``)
-    stands for the one its readmission will select."""
+    """The shared folder whose lane a top-level row holds, as its row records it, else ``""``: its external folder
+    (a pending move's projection ``_placement_folder``, ``project_placement.placement_folder``, stands for the one its
+    readmission will select), else the in-place serving checkout its explicit ``system_repo`` intent works in."""
     task = _as_task(task)
     if not _is_lane_occupant(task):
         return ""
     placement = task.get("_placement_folder")  # publication encodes an unset field as null, not as an empty move
-    return _working_folder(task) if placement is None else str(placement) or _body_lane(task)
+    folder = recorded_folder(task) if placement is None else str(placement)
+    return folder or _body_lane(task)
 
 
 def _reads_only(task: Any) -> bool:
@@ -318,7 +303,7 @@ def _sleepers(pending: Iterable[Any]) -> dict[int, tuple[dict, str, bool]]:
         if _is_lane_occupant(task) and (task.get("_budget_pause") or task.get("_budget_pause_resume")):
             cold = carrier_keeps_custody(task, project_lane=True)
             if (cold or _asleep(task)) and not resumes_on_lane(task):
-                observed[id(task)] = (task, _working_folder(task), cold)
+                observed[id(task)] = (task, recorded_folder(task) or _body_lane(task), cold)
     return observed
 
 
@@ -336,12 +321,26 @@ def _live_lane_roots(running: Iterable[Any], sleepers: dict) -> set[str]:
             | {_tree(task) for task, _, _ in sleepers.values()})
 
 
+def _moved_turn_folder(task: Dict[str, Any]) -> str:
+    """The folder a chat turn the mind took to the background (``continue_in_background``) goes on writing in: its
+    room's (``workspace_admission.room_lens_applies``), which only its admission names."""
+    from ouroboros.project_admission import admitted_folder
+    from ouroboros.workspace_admission import room_lens_applies
+
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    if not (task.get("detached_at") or metadata.get("detached_at")) or not room_lens_applies(task):
+        return ""
+    return admitted_folder(task.get("_project_admission"), _task_project_id(task)) or ""
+
+
 def _running_folder(item: Any, roots: set[str]) -> str:
-    """The root's running/claimed/selected lane, or the actual shared path a live child can write."""
+    """The root's running/claimed/selected lane, or the actual shared path a live child can write. A chat turn taken to
+    the background keeps its room's folder from the works that start after it, and itself waits for none: it was at work
+    beside those already there, and one of them may be waiting for it."""
     if not _pooled(item):
         return ""
     if _is_lane_occupant(item):
-        return lane_folder(item)
+        return lane_folder(item) or _moved_turn_folder(_as_task(item))
     task, tree = _as_task(item), _tree(item)
     return recorded_folder(task) if tree and tree in roots and not _reads_only(task) else ""
 

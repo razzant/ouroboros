@@ -1788,3 +1788,15 @@ def test_a_signal_killed_presence_carrier_settles_its_host_waiter_and_reads_as_a
         presence_turn_replay(tmp_path, turn_id, "k")
     assert refused.value.code == "presence_attempt_outcome_unknown" and refused.value.disposition == "retained"
     assert row.get("status_reconciled_from") == "running"  # the reconciled origin the Presence rule reads
+
+
+@pytest.mark.parametrize("crashes,lost", [(0, True), (1, False)])
+def test_an_attempt_that_lost_its_memory_view_is_judged_by_crashes_not_by_returns(monkeypatch, crashes, lost):
+    """The body asks whether the queue still owes it a retry with the reaper's own count: a third launch after two
+    Restarts leaves no terminal of its own, a launch after a crash does."""
+    import supervisor.workers as W
+    from ouroboros.memory_view_job import ViewJobFailed
+    from supervisor.worker_chat_lane import attempt_lost
+
+    monkeypatch.setattr(W, "QUEUE_MAX_RETRIES", 1)
+    assert attempt_lost({"_attempt": 3, "_worker_crashes": crashes}, ViewJobFailed("fixture")) is lost

@@ -1290,7 +1290,8 @@ def test_a_work_that_came_back_still_has_its_one_crash_retry(tmp_path, monkeypat
     for owner, name, value in (
             (task_reaper, "reap_queue", jobs), (queue, "_reap_queue", jobs), (queue, "_ensure_reaper_started", lambda: None),
             (workers, "respawn_worker", lambda *_a, **_k: None), (workers, "send_with_budget", lambda *_a, **_k: None),
-            (workers, "_LAST_SPAWN_TIME", 0), (workers, "_reconcile_confirmed_dead_review_owner", lambda *_a: None),
+            (workers, "_LAST_SPAWN_TIME", 0), (workers, "QUEUE_MAX_RETRIES", 1),
+            (workers, "_reconcile_confirmed_dead_review_owner", lambda *_a: None),
             (workers, "reconstruct_task_cost", lambda *_a, **_k: {}), (workers, "repo_writer_task_allowed", lambda _task: True),
             (state, "budget_remaining", lambda *_a, **_k: 5.0)):
         monkeypatch.setattr(owner, name, value)

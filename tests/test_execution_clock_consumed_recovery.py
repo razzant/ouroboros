@@ -93,7 +93,7 @@ def test_assignment_tick_already_folds_lost_consumption(host, monkeypatch, clock
 
 @pytest.mark.parametrize("crashes", [0, 1], ids=["first-crash", "second-crash"])
 def test_a_consumed_resume_leaves_the_one_crash_retry(host, monkeypatch, clock, crashes):  # noqa: F811
-    """The Resume raised the attempt, and no process had died: the first death after it is retried, the second is not."""
+    """The attempt was raised by a return, and no process had died: the first death is retried, the second is not."""
     from supervisor import worker_health
     from ouroboros.task_results import load_task_result
     from tests.test_worker_crash_retry import _make_worker
@@ -101,6 +101,7 @@ def test_a_consumed_resume_leaves_the_one_crash_retry(host, monkeypatch, clock, 
     _consumed(host, monkeypatch, clock)
     meta = workers.RUNNING['held']
     meta['task']['_worker_crashes'] = crashes
+    monkeypatch.setattr(workers, 'QUEUE_MAX_RETRIES', 1)
     worker = _make_worker(busy_task_id='held', exitcode=1)
     worker.reaping = True
     workers.WORKERS[0] = worker

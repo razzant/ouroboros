@@ -100,11 +100,11 @@ def test_ready_detach_arms_then_parks_same_id_and_sleep_grant_is_single_use(tmp_
             assert q.resume_budget_paused_task("head")["ok"], "explicit owner Resume can release the retained sleep"
 
 
-def test_a_turn_taken_to_the_background_waits_for_the_work_in_its_rooms_folder(tmp_path, monkeypatch):
-    """The real row, parked by the supervisor and restored from the saved queue, still names the folder it writes in."""
+def test_a_turn_taken_to_the_background_still_names_the_folder_it_writes_in(tmp_path, monkeypatch):
+    """The real row, parked by the supervisor and restored from the saved queue, keeps the next work out as it runs."""
     from ouroboros import budget_pause
     from ouroboros.project_admission import project_admission_basis
-    from ouroboros.project_lease import candidate_is_leasable, lane_folder, lane_holders
+    from ouroboros.project_lease import candidate_is_leasable, lane_holders
     from ouroboros.projects_registry import create_project
     from supervisor import message_bus
     from tests.conversation_carrier_support import lane_row, park_lane_pause
@@ -121,16 +121,15 @@ def test_a_turn_taken_to_the_background_waits_for_the_work_in_its_rooms_folder(t
     task = {"id": "head", "type": "task", "chat_id": 0, "_is_direct_chat": True, "_attempt": 1, "project_id": room["id"],
             "_project_admission": project_admission_basis(room["id"], room, frozen=True)}
     slot = lane_row(workers, task)
-    assert lane_folder(workers.RUNNING["head"]) == "", "in its chat it answers beside the room's work"
+    work = {"id": "work", "root_task_id": "work", "workspace_root": room["working_dir"], "workspace_mode": "external"}
+    assert lane_holders(workers.RUNNING.values(), [work]) == {}, "in its chat it answers beside the room's work"
     park_lane_pause(budget_pause.pause_event(task, raised.value.pause), worker_id=slot.wid)
     budget_pause.end_dispatch_fence("head")
     assert q.persist_queue_snapshot(reason="detached")
     workers.PENDING[:] = []
     assert q.restore_pending_from_snapshot() == 1
     [parked] = workers.PENDING
-    assert lane_folder(parked) == room["working_dir"]
-    work = {"id": "work", "root_task_id": "work", "workspace_root": room["working_dir"], "workspace_mode": "external"}
-    assert not candidate_is_leasable(parked, lane_holders([{"task": work}], [parked]))
+    assert not candidate_is_leasable(work, lane_holders([{"task": parked}], [work]))
 
 
 @pytest.mark.parametrize("kind", ["service", "delegated_run", "custody_unreadable"])
