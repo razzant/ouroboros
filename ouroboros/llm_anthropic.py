@@ -718,6 +718,10 @@ class _AnthropicLaneMixin:
         require_key(target)  # no x-api-key, no request
         pop_replay_omission()
         reasoning_omitted = False
+        request_timeout = float(timeout) if timeout and timeout > 0 else 120
+        # A caller that leaves this lane its own two minutes is answered by a stream: they bound a silence then, not the
+        # time Claude thinks. One that allows less keeps the whole answer within its time.
+        asked, stream = stream, stream or request_timeout >= 120
         payload = self._build_remote_candidate(
             target, messages, reasoning_effort, max_tokens, tool_choice, temperature, tools,
             stream=stream,
@@ -730,7 +734,6 @@ class _AnthropicLaneMixin:
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
-        request_timeout = float(timeout) if timeout and timeout > 0 else 120
         prior_capture = None
         sent = None
 
@@ -764,7 +767,13 @@ class _AnthropicLaneMixin:
                         if refusal is error:
                             raise error
                         raise refusal from error
-                    return consume_stream(stream_answered(sent), native=True, started_mono=t_dispatch) if candidate.get("stream") else sent
+                    if not candidate.get("stream"):
+                        return sent
+                    headers = getattr(sent, "headers", None) or {}
+                    if asked or "text/event-stream" in str(headers.get("content-type")):
+                        return consume_stream(stream_answered(sent), native=True, started_mono=t_dispatch)
+                    getattr(sent, "content", None)  # a gateway that does not stream answers whole; read inside this send
+                    return sent
 
                 def post(sender):
                     nonlocal t_dispatch
@@ -778,7 +787,7 @@ class _AnthropicLaneMixin:
                     except Exception as error:
                         stamp_physical_timing(error, t_dispatch)  # a refused send's measured time rides its error
                         raise
-                    if not candidate.get("stream"):
+                    if not isinstance(out, AssembledResponse):
                         stamp_physical_timing(out, t_dispatch)
                     return out
 
