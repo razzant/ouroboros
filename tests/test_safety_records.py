@@ -205,7 +205,7 @@ def test_safety_audit_attempts_both_logs_on_unconfirmed_appends(tmp_path, monkey
             root = path.parent.parent.name
             attempted.append(root)
             if failed in (root, "both"):
-                utils.os.write(fd, b'{"ts')
+                utils.os.write(fd, data[:5])
                 raise OSError("partial record")
         return write(fd, data, path)
 
@@ -234,7 +234,7 @@ def test_safety_audit_attempts_both_logs_on_unconfirmed_appends(tmp_path, monkey
                                 "confirmed" if failed == "data" else "unconfirmed"),
                             "event": {**event, "ts": fallback["ts"], "task_id": "wake"}}
         assert frames == rows and attempted == ["task-drive", "data"]
-        assert (shared / "logs" / "events.jsonl").read_bytes() == b'{"ts'
+        assert not (shared / "logs" / "events.jsonl").read_bytes().strip()
         assert "unconfirmed; attempting supervisor log fallback" in caplog.text
     if eq is not None:
         assert eq.empty()
