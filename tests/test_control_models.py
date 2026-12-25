@@ -329,9 +329,10 @@ def test_a_model_scope_that_names_nothing_is_a_typed_argument_error_before_any_e
 
 
 def test_the_start_tool_lead_says_what_a_named_model_is_for_beside_the_schema_prose():
-    """Direct OpenAI gets this tool's lead plus the schema the host judges arguments by, field descriptions included
-    when both fit (`openai_chat_custom._description_with_schema`). The lead alone tells words for this work from a
-    choice for the room it creates; an explicit empty scope is a call like the one that leaves it out."""
+    """Direct OpenAI gets this tool's lead plus the schema the host judges arguments by, and of the field descriptions
+    the shorter ones that still fit (`openai_chat_custom._description_with_schema`). The lead alone tells words for this
+    work from a choice for the room it creates, and is short enough to push out no price of the handbook; an explicit
+    empty scope is a call like the one that leaves it out."""
     import inspect
     import re
 
@@ -347,10 +348,11 @@ def test_the_start_tool_lead_says_what_a_named_model_is_for_beside_the_schema_pr
     lead = wire.partition("\n")[0]
     assert offered["model"]["description"] not in lead and offered["model_scope"]["description"] not in lead
     clauses = re.split(r"[.;] ", lead)
-    for mode, meaning in (("model_scope omitted or ''", "begins on it too, but not as your human's choice, even when you cite them"),
-                          ("'work'", "to this work"), ("'new_room'", "about that room, which keeps it as their choice"),
-                          ("existing room", "keeps its own: switch_model(scope='room')")):
+    for mode, meaning in (("room this start creates", "begins on the model I name too, unless model_scope='work'"),
+                          ("'new_room'", "about that room, which keeps it as my human's choice"),
+                          ("room that exists", "keeps its own")):
         assert any(mode in clause and meaning in clause for clause in clauses), mode
+    assert offered["context_requires_development"]["description"] in wire
     for scope in ({}, {"model_scope": ""}, {"model_scope": "work"}, {"model_scope": "new_room"}):
         call = {"objective": "Do it", "title": "It", "model": "vendor/fast-one", **scope}
         assert _schema_validation_error(catalog.schema_binding("start_task").schema(), call, "start_task") == ("", "")
