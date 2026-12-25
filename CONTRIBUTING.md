@@ -129,10 +129,10 @@ That is the fast recipe: the Node lane (every web test), then the Python lane in
 one xdist pass and its `serial("exclusive")` tests alone; a bare `pytest tests/`
 skips Node and runs one process, many times slower. Like CI's
 default lanes it leaves out the opt-in marker lanes (`size_ratchet`, `browser`,
-`ui_browser`, `portable_detail`, `skill_smoke`, `integration`). A change that
-touches repository size, a reference-book chapter or the words a mind is sent
-(`BIBLE.md`, the prompts, a chapter's opening, a tool description) also runs the
-size lane against its contribution base:
+`ui_browser`, `ui_browser_docker`, `portable_detail`, `skill_smoke`,
+`integration`). A change that touches repository size, a reference-book chapter
+or the words a mind is sent (`BIBLE.md`, the prompts, a chapter's opening, a tool
+description) also runs the size lane against its contribution base:
 
 ```bash
 OURO_SIZE_RATCHET_BASE_REF=upstream/ouroboros python -m pytest -o addopts="" tests/ -m size_ratchet
@@ -150,8 +150,8 @@ named and does not count against it; what your change broke stops it. Verifier
 changes and `full_tests` run the whole battery (a selected pass is not);
 post-merge CI selects per commit.
 Ordinary PR/branch cloud CI is disabled: local verification and independent
-review remain. `change-check.yml`, started by hand on a branch, runs the tests and
-screens a change affects on Linux and Windows and says which reds are its own
+review remain. `change-check.yml`, started by hand on a branch, runs the tests a
+change affects on Linux and Windows and its screens on Linux, and says which reds are its own
 ([DEVELOPMENT §14](docs/development/14-build-and-ci.md#checking-a-change-before-its-merge));
 no merge waits for it.
 Maintainers may dispatch CI for a reviewed candidate; review outside code before
