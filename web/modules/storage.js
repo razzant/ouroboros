@@ -347,7 +347,7 @@ function placesHtml(response, now, deletedShown = {}) {
     const rows = groupRows(counted).flatMap((group) => [...group.members].sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1)));
     const middle = Math.ceil(rows.length / 2);
     const deleted = deletedProjectsHtml(count, { placeLabel: (id) => fmt(words({ id }).label), shown: deletedShown, now });
-    return `<div class="storage-folders">${[rows.slice(0, middle), rows.slice(middle)].map((half) => `<ul>${half.map(memberHtml).join('')}</ul>`).join('')}</div>${deleted}${count ? diskHtml(response, now) : ''}`;
+    return `<div class="storage-folders">${[rows.slice(0, middle), rows.slice(middle)].filter((half) => half.length).map((half) => `<ul>${half.map(memberHtml).join('')}</ul>`).join('')}</div>${deleted}${count ? diskHtml(response, now) : ''}`;
 }
 
 export const freeOf = (response) => response?.free || { state: 'idle', groups: [], run: null, error: null, done: 0, total: 0, pool: null };

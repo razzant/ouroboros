@@ -8208,7 +8208,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
    ring follows the tray. The disclosure brings the caret, the focus ring and, under a finger, its height (the folder's
    own minimum is the weaker rule); the cells keep their own type. The two halves part as the folders do when stacked. */
 .storage-folders { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-1) var(--space-5); margin-top:var(--space-2); }
-.storage-folders:has(> ul:empty) { grid-template-columns:minmax(0,1fr); }
+.storage-folders > ul:only-child { grid-column:1 / -1; }
 .storage-folders > ul { display:grid; align-content:start; gap:var(--space-1); padding:0; margin:0; list-style:none; }
 .storage-folder { border:1px solid transparent; border-radius:var(--radius-inner); background:var(--surface-tray); }
 .storage-folder-fold > summary { min-height:32px; }
