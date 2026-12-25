@@ -287,25 +287,27 @@ def sought_continuation(messages: Any) -> str:
                                     for message in reversed(messages or ())) else ""
 
 
-def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = None,
+def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = None, work: Any = None,
                  consume: bool = False) -> tuple[dict, dict]:
     """``(account, identity)`` of the next send of ``target``: what the engine is asked for, and the exact account its
     evidence binds (``{}``: none). The send and every rebind ask this one question.
 
     A pin stays a pin. On Auto the order is the last answer of this model in ``messages`` (the conversation's
-    account), else the account an Auto ``plan`` was built on (``plan_account``), else none; it is named as
-    ``preferredProfileId``, a preference the engine may overrule, never a pin. The account that just failed is
+    account), else the account an Auto ``plan`` was built on (``plan_account``), else the account that answered the
+    last Auto call of ``work`` on this route (``answered_on_auto``; ``work`` carries its plan too), else none; it is
+    named as ``preferredProfileId``, a preference the engine may overrule, never a pin. The account that just failed is
     preferred by nothing (read here; ``consume`` spends it, which only a dispatch does), nor after a redo or re-ask
     (``_no_account_preference``); a correlated retry is built without this function and names no account.
     A preferred profile without a fingerprint stays advice; only a complete route is an identity.
     A role's pin belongs to its configured source on its engine (``model_role_option`` with the actual send model).
     """
+    from ouroboros.llm_observability import answered_on_auto
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
 
     override = parameters.get("model_account_override")
     if override is not None and not isinstance(override, str):
         raise ValueError("model_account_override must be a profile name, empty Auto, or None")
-    role = parameters.get("model_role", "")
+    role, plan = parameters.get("model_role", ""), getattr(work, "context_fit_plan", plan)
     pin = override.strip() if override is not None else model_role_option(  # a network send: no label makes it local
         MODEL_ACCOUNTS_KEY, role, model=target.get("usage_model"), use_local=False)
     avoided = avoided_account_profiles(target, parameters, consume=consume)
@@ -317,7 +319,7 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
         return {"mode": "pin", "profileId": pin}, (_identity(held) if (held or {}).get("credentialProfileId") == pin else {})
     route = {} if parameters.get("_no_account_preference") else (
         answered if answered is not None else {} if getattr(plan, "account_pin", "")
-        else plan_account(plan, target, role, require_window_proof=False))
+        else plan_account(plan, target, role, require_window_proof=False) or answered_on_auto(work, target, role))
     profile = str(route.get("credentialProfileId") or "")
     if not profile or profile in avoided:
         return {"mode": "auto"}, {}

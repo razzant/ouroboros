@@ -63,7 +63,7 @@ def terminal_host(tmp_path, monkeypatch):
 ])
 def test_crash_terminal_reaches_durable_and_live_consumers(terminal_host, task_type, exitcode, attempt, status, split):
     host = terminal_host
-    task = {"id": "host-terminal", "type": task_type, "chat_id": 0, "_attempt": attempt}
+    task = {"id": "host-terminal", "type": task_type, "chat_id": 0, "_attempt": attempt, "_worker_crashes": attempt - 1}
     if split:
         child = host.root / "state/headless_tasks/host-terminal/data"
         task["drive_root"] = str(child)
@@ -106,7 +106,7 @@ def test_crash_terminal_write_failure_keeps_the_same_recovery_owner(terminal_hos
     from supervisor.task_reaper import TerminalFileRecoveryPending
 
     host = terminal_host
-    task = {"id": "host-terminal", "type": "task", "chat_id": 0, "_attempt": 2}  # its one retry spent: terminal
+    task = {"id": "host-terminal", "type": "task", "chat_id": 0, "_attempt": 2, "_worker_crashes": 1}  # its one retry spent: terminal
     write_task_result(host.root, task["id"], "running")
     meta = {"task": task, "worker_id": 0, "attempt": 2}
     host.ctx.RUNNING[task["id"]] = meta

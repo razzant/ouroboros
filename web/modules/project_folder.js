@@ -362,7 +362,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             chosen.hidden = !at || Number.isNaN(at.getTime());
             if (!chosen.hidden) {
                 chosen.textContent = fmt(view.no_folder.by === 'owner' ? 'Chosen by you on {date}.' : 'Chosen by Ouroboros on {date}.',
-                    { date: at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) });
+                    { date: { own: at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) } });
             }
             const reason = q('[data-pf-reason]');
             reason.hidden = !view.reason;

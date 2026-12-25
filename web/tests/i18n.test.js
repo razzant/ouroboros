@@ -14,7 +14,7 @@ import { startFailureCause, startingStatus } from '../modules/host_starting_stat
 import {
     applyPayload, catalogLabel, createTranslator, currentPayload, englishTag, entryText, flushMisses, fmt, fmtInto, isEnglish,
     localeDirection, lookupString, missKeyFor, pendingMisses, pluralSelectMap, setLanguage, setMissTransport, tr, translateString, tx,
-    patchChromeAttribute, patchChromeText, sentence,
+    patchChromeAttribute, patchChromeText, sentence, translateNow,
     CODE_PREFIX, EXCLUDE_SELECTOR, SCOPE_SEPARATOR, SKIP_ROOTS, USER_CONTENT,
 } from '../modules/i18n.js';
 
@@ -64,10 +64,31 @@ test('a string with one number uses its {n} template and the plural form Intl se
     assert.equal(translateString('3 errors'), '3 ошибки');
     assert.equal(translateString('11 errors'), '11 ошибок');
     assert.equal(translateString('25 errors'), '25 ошибок');
+    assert.deepEqual([translateString('1,231 errors'), translateString('1,234 errors')], ['1,231 ошибка', '1,234 ошибки'], 'a thousand is counted whole');
     assert.equal(translateString('2.5 errors'), '2.5 ошибки');
     assert.equal(translateString('12 B'), '12 Б');
-    // Two numbers are not a template; the string stays.
+    // Its own template is not known: the string stays.
     assert.equal(translateString('3 of 12 errors'), '3 of 12 errors');
+});
+
+test('several numbers read one template and come back each to its own place; words written for one exact string win', () => {
+    const entries = { ...RU_ENTRIES, '{n1}% used · resets in {n2}d': { text: 'сброс через {n2} дн. · занято {n1} %' },
+        '{n} left': { forms: { one: 'остался {n}', other: 'осталось {n}' } },
+        'Step {n1} of {n2}': { text: 'Шаг {n1} из {n2}' }, 'Step 2 of 3': { text: 'Почти готово', provenance: 'owner' } };
+    applyPayload({ ...RU, entries });
+    assert.equal(translateString('41% used · resets in 3d'), 'сброс через 3 дн. · занято 41 %');
+    assert.equal(translateString('7% used · resets in 12d'), 'сброс через 12 дн. · занято 7 %');
+    assert.equal(translateString('Step 1 of 3'), 'Шаг 1 из 3');
+    assert.equal(translateString('Step 2 of 3'), 'Почти готово', 'the owner wrote these words for this very string');
+    // A clock or a share is one value and picks no plural form of its own.
+    assert.equal(translateString('1 left'), 'остался 1');
+    assert.equal(translateString('09:30 left'), 'осталось 09:30');
+    const sentence = el('p', {}, 'Step 4 of 9: press ', el('kbd', {}, 'F5'));
+    applyPayload({ ...RU, entries: { ...entries, 'Step {n1} of {n2}: press <1>F{n3}</1>': { text: 'Нажмите <1>F{n3}</1>: шаг {n1} из {n2}' } } });
+    createTranslator().applyTo(sentence);
+    assert.equal(sentence.textContent, 'Нажмите F5: шаг 4 из 9');
+    assert.deepEqual(pendingMisses(), []);
+    applyPayload(EN);
 });
 
 test('an unknown string is returned unchanged, non-strings pass through, inherited keys never match', () => {
@@ -96,8 +117,14 @@ test('an entry whose text equals its source is found, not missing; a miss report
     assert.deepEqual(lookupString('Files'), { text: 'Files', found: false });
     assert.equal(missKeyFor('12.3 KB'), '{n} KB');
     assert.equal(missKeyFor('5 minutes ago'), '{n} minutes ago');
-    assert.equal(missKeyFor('3 of 12 errors'), '3 of 12 errors', 'two numbers are not one template');
-    assert.equal(missKeyFor('v7.5.1'), 'v7.5.1');
+    assert.equal(missKeyFor('3 of 12 errors'), '{n1} of {n2} errors', 'each number keeps a place of its own');
+    assert.equal(missKeyFor('41% used · resets in 3d'), '{n1}% used · resets in {n2}d');
+    // One value however it is written: a clock, a version, a share, thousands, a day, a zone.
+    for (const [said, key] of [['Sleeping until 09:30 (UTC+03:00).', 'Sleeping until {n1} (UTC+{n2}).'], ['Release v7.14.8', 'Release v{n}'],
+        ['own tasks 0/2', 'own tasks {n}'], ['1,234,567 tokens', '{n} tokens'], ['Since 2026-12-24', 'Since {n}'],
+        ['Press <1>F5</1> twice in 3 s', 'Press <1>F{n1}</1> twice in {n2} s']]) assert.equal(missKeyFor(said), key);
+    // A template stays itself; nothing but numbers, an address, a path and a timestamp have no words to translate.
+    for (const said of ['{n1} of {n2} files', '14:05', '3 / 20', 'https://a.test/v2/x1', '/var/log/7', '2026-10-03T10:00:00Z']) assert.equal(missKeyFor(said), said);
     const root = el('div', {}, el('span', {}, 'Ouroboros'), el('span', {}, '12.3 KB'));
     createTranslator().applyTo(root);
     assert.deepEqual(pendingMisses(), ['{n} KB'], 'the identity entry is not re-reported; the size reports its template');
@@ -252,6 +279,17 @@ test('tx translates a host-composed sentence the memory knows and reports one it
     await flushMisses();
     assert.equal(sent[0].items[0].context.role, 'host-text');
     assert.equal(tx(''), '');
+});
+
+test('a host sentence is asked for as the sentence it is; words saved while it was keyed as a code still answer', () => {
+    const off = 'Nothing wakes it between your messages.', clock = 'Sleeping until 14:05 (UTC+03:00).';
+    applyPayload({ ...RU, entries: { ...RU_ENTRIES, [CODE_PREFIX + off]: { text: 'Его ничто не будит.', provenance: 'owner' } } });
+    assert.equal(tx(off, off), 'Его ничто не будит.', 'the owner\'s words stand');
+    assert.equal(tx(clock, clock), clock);
+    assert.deepEqual(pendingMisses(), ['Sleeping until {n1} (UTC+{n2}).'], 'one template, whatever the time');
+    applyPayload({ ...RU, entries: { ...RU_ENTRIES, 'Sleeping until {n1} (UTC+{n2}).': { text: 'Спит до {n1} (UTC+{n2}).' } } });
+    assert.equal(tx('Sleeping until 09:30 (UTC+03:00).'), 'Спит до 09:30 (UTC+03:00).');
+    applyPayload(EN);
 });
 
 test('fmt fills placeholders into the translated template and selects the plural form by n', () => {
@@ -536,6 +574,14 @@ test('untranslated chrome is reported as a miss; volatile strings and user conte
     sent.length = 0;
     await flushMisses();
     assert.equal(sent[0].items[0].context.role, 'span');
+});
+
+test('a text in another alphabet is never asked for, whatever numbers stand in it; an English line with a number is', () => {
+    applyPayload(RU);
+    const theirs = ['Встреча с Зоей в 14:05', 'Проект 7', 'Оплата 41,07 $ из 50,00 $', 'Зоя, тел. +7 912 555-01-00', '2026年12月25日 14:05'];
+    createTranslator().applyTo(el('div', {}, ...[...theirs, 'Meeting at 14:05', '7 GB'].map((words) => el('span', {}, words))));
+    assert.deepEqual(pendingMisses(), ['Meeting at {n}', '{n} GB']);
+    applyPayload(EN);
 });
 
 test('a scoped word wins only inside its scope and restores like any other', () => {
@@ -905,6 +951,180 @@ test('a producer-written fmt result is left alone by the overlay', () => {
     assert.equal(target.textContent, 'Новая задача в Settings');
 });
 
+test('what fmt filled is a finished phrase wherever it is put: its template is asked for, never the names and numbers in it', () => {
+    // English first: a page that turns to another language keeps phrases its producers do not say again.
+    applyPayload(EN);
+    const early = el('button', { title: fmt('Remove {name}', { name: 'alice@private.test' }) }, 'Remove');
+    applyPayload(RU);
+    const meta = fmt('{name} · last seen {when}', { name: 'Alice Quill', when: '3 minutes ago' });
+    const row = el('button', { 'aria-label': fmt('Use {name} in rotation', { name: 'alice@private.test' }) }, 'Use');
+    const root = el('div', {}, early, row, el('span', {}, meta), el('span', {}, 'Paused by you'));
+    createTranslator().applyTo(root);
+    assert.equal(tx(fmt('{name}: {message}', { name: 'Atlas', message: 'the server closed the connection' })), 'Atlas: the server closed the connection');
+    // Both directions: the names never leave, while each template and the plain labels beside them are asked for.
+    assert.deepEqual(pendingMisses(), ['{name} · last seen {when}', 'Use {name} in rotation', 'Remove', 'Use', 'Paused by you', 'Remove {name}'],
+        'a template of values alone has no words to ask for');
+    // Later passes of the overlay, with newer numbers in the same phrase, leave it too.
+    const clock = (minutes) => fmt('{name} · last seen {when}', { name: 'Alice Quill', when: `${minutes} minutes ago` });
+    applyPayload({ ...RU, revision: 8 });
+    root.childNodes[2].childNodes[0].nodeValue = clock(44);
+    createTranslator().applyTo(root);
+    assert.deepEqual(pendingMisses().filter((key) => /Quill|private/.test(key)), []);
+    applyPayload(EN);
+});
+
+test('a finished phrase is known as the page reads it back and in a line of pieces, and it never hides a real label', () => {
+    applyPayload(RU);
+    // Filled with an escaped name, and with markup that parts the phrase into text nodes: what the page then holds.
+    fmt('Show {name}', { name: 'Alice&#39;s &quot;lab&quot; &amp; co' });
+    fmt('Confirmed in the room of {name}', { name: '<span data-i18n-authored>Sources</span>' });
+    const line = `7 files · ${fmt('Opened {when} by {name}', { when: '3 min ago', name: 'Alice Quill' })} · read only`;
+    // Facts of one phrase among others, and a dot that markup left at the edge.
+    const facts = `${fmt('{name} · seen {when}', { name: 'Bob Reed', when: '2 days ago' })} · 5 tasks`, edge = ` · ${fmt('Run by {name}', { name: 'Bob Reed' })}`;
+    // Sentences parted by a space, as a toast or a question over several paragraphs joins them.
+    const sentences = `Could not save. ${fmt('Stopped {name}. Its log is kept.', { name: 'Dr. Quill' })}\n\nNothing else changed.`;
+    // The line around a phrase may close it with a stop or open with its capital.
+    const closed = `${fmt('kept by {name}', { name: 'Carol Reed' })}. ${fmt('{name} left', { name: 'dan quill' }).replace('d', 'D')}.`;
+    // A value said alone may spell a label, inside markup too ("Sources" above).
+    fmt('{word}', { word: 'Accept' });
+    createTranslator().applyTo(el('div', {}, el('span', {}, 'Show Alice\'s "lab" & co'), el('span', {}, 'Confirmed in the room of ', el('b', {}, el('span', {}, '…'))),
+        el('span', { title: line }, 'Read only'), el('span', { title: facts }, edge), el('p', { title: closed }, sentences), el('button', {}, 'Accept'), el('button', {}, 'Sources')));
+    assert.deepEqual(pendingMisses(), ['Show {name}', 'Confirmed in the room of {name}', 'Opened {when} by {name}', '{name} · seen {when}', 'Run by {name}', 'Stopped {name}. Its log is kept.', 'kept by {name}', '{name} left', 'Confirmed in the room of', 'Read only', 'Accept', 'Sources',
+        '{n} files', 'read only', '{n} tasks'], 'the page\'s own facts beside a finished phrase are still asked for');
+    applyPayload(EN);
+});
+
+test('a finished phrase on the page changes its words in place when its translation arrives or the language changes', () => {
+    const page = el('div', {});
+    return withBrowser(page, () => {
+        applyPayload({ ...RU, entries: { Settings: { text: 'Настройки' } } });
+        const kept = fmt('Kept by {name}', { name: 'Settings' });
+        // A word of the page inside a phrase (`own`) is said again with it, in a phrase inside a phrase as well; a name that
+        // spells the same word stays a name.
+        const state = (name) => fmt('{name}: {state}', { name, state: { own: 'Settings' } });
+        assert.equal(fmt('Kept{note}', { note: { own: false } }), 'Kept', 'no word is no word');
+        const add = (...nodes) => { for (const node of nodes) { node.parentElement = page; page.childNodes.push(node); } };
+        add(el('p', { title: fmt('Use {name} now', { name: 'Settings' }) }, `${kept} · 3 files`), el('p', {}, `${kept} `, el('strong', {}, 'Settings')),
+            el('p', {}, fmt('{line}.{note}', { line: kept, note: ` ${fmt('{name} said no', { name: 'Quill' })}` })), el('p', {}, fmt('{word}', { word: 'Settings' })),
+            el('p', {}, fmt('{when}, {line}', { when: { own: 'Now' }, line: state('Quill') })), el('p', {}, `${state('Settings')}.`));
+        const shown = () => [text(page.childNodes[0]), page.childNodes[0].getAttribute('title'), text(page.childNodes[1]), text(page.childNodes[1].childNodes[1]),
+            text(page.childNodes[2]), text(page.childNodes[4])];
+        applyPayload({ ...RU, entries: { Settings: { text: 'Настройки' } } });
+        assert.deepEqual(shown(), ['Kept by Settings · 3 files', 'Use Settings now', 'Kept by Settings ', 'Настройки', 'Kept by Settings. Quill said no', 'Now, Quill: Настройки'],
+            'a phrase beside a tag is no part of one sentence with it');
+        const next = { ...RU, revision: 2, entries: { 'Kept by {name}': { text: 'Хранит {name}' }, 'Use {name} now': { text: 'Взять {name}' }, '{n} files': { text: 'файлов: {n}' },
+            Settings: { text: 'Параметры' }, Now: { text: 'Сейчас' } } };
+        for (let pass = 0; pass < 2; pass += 1) applyPayload(next);
+        assert.deepEqual(shown(), ['Хранит Settings · файлов: 3', 'Взять Settings', 'Хранит Settings ', 'Параметры', 'Хранит Settings. Quill said no', 'Сейчас, Quill: Параметры'],
+            'a phrase inside a phrase too, and a name in it stays');
+        assert.equal(text(page.childNodes[5]), 'Settings: Параметры.', 'the stop its line gave it stays');
+        // Back to English, also for a control that was out of the page meanwhile.
+        const away = page.childNodes.pop();
+        applyPayload(EN);
+        translateNow(away, { returning: true });
+        assert.deepEqual([...shown(), text(away)], ['Kept by Settings · 3 files', 'Use Settings now', 'Kept by Settings ', 'Settings', 'Kept by Settings. Quill said no',
+            'Now, Quill: Settings', 'Settings: Settings.']);
+        assert.deepEqual(pendingMisses(), []);
+    });
+});
+
+test('a phrase given to another one as a word of the page goes back to English with it', () => {
+    const page = el('div', {});
+    return withBrowser(page, () => {
+        applyPayload({ ...RU, entries: { 'Dictate · {line}': { text: 'Диктовать · {line}' }, 'On {host}': { text: 'На {host}' } } });
+        const mic = el('p', { title: fmt('Dictate · {line}', { line: { own: fmt('On {host}', { host: 'quill.lan' }) } }) }, '');
+        mic.parentElement = page;
+        page.childNodes.push(mic);
+        assert.equal(mic.getAttribute('title'), 'Диктовать · На quill.lan');
+        applyPayload(EN);
+        assert.equal(mic.getAttribute('title'), 'Dictate · On quill.lan');
+    });
+});
+
+test('a line of facts is translated and asked for fact by fact, and an entry for the whole line still answers first', () => {
+    applyPayload({ ...RU, entries: { 'Built in': { text: 'Встроенный' }, '{n} files': { forms: { one: '{n} файл', few: '{n} файла', many: '{n} файлов' } },
+        'Official · {n} votes': { text: 'Официальный, голосов: {n}', provenance: 'owner' } } });
+    const row = el('p', { title: 'Built in · 21 files' }, 'Built in · 3 files · read only'), quill = el('span', {}, 'Settings');
+    quill.dataset.i18nAuthored = '';
+    const page = el('div', {}, row, el('p', {}, 'Official · 7 votes'), el('p', {}, 'Built in · ', el('strong', {}, '3 files'), ' · edited'),
+        el('p', {}, 'Built in · ', quill, ' · asleep'), el('p', {}, 'A question.\n\nBuilt in · asked'));
+    createTranslator().applyTo(page);
+    assert.deepEqual([text(row), row.getAttribute('title')], ['Встроенный · 3 файла · read only', 'Встроенный · 21 файл'], 'each count picks its own form');
+    assert.equal(text(page.childNodes[1]), 'Официальный, голосов: 7');
+    const [before, name, after] = page.childNodes[3].childNodes;
+    assert.deepEqual([before.nodeValue, text(name), after.nodeValue], ['Встроенный · ', 'Settings', ' · asleep'], 'a dot at the edge parts a fact too');
+    assert.deepEqual(pendingMisses(), ['read only', 'asleep', 'A question. Built in · asked', 'Built in · <1>{n} files</1> · edited'],
+        'markup and paragraphs keep a text one phrase');
+    // The rest arrives: the line is read from its English again.
+    applyPayload({ ...RU, revision: 2, entries: { 'Built in': { text: 'Встроенный' }, 'read only': { text: 'только чтение' } } });
+    createTranslator().applyTo(page);
+    assert.equal(text(row), 'Встроенный · 3 files · только чтение');
+    applyPayload(EN);
+});
+
+test('a count that fmt filled hides no label with another number; the very count is said again with its own template', () => {
+    applyPayload({ ...RU, entries: { '{count} files': { text: 'файлов: {count}' } } });
+    const said = fmt('{count} files', { count: 3 }), step = fmt('Step {n}: save', { n: 1 }), used = fmt('{used}% used · {left} left', { used: 41, left: 3 });
+    const page = el('div', {}, ...[said, '3 files', '5 files', `Built in · ${said}`, step, 'Step 2: save', `Quota · ${used}`, '12% used · 5 left'].map((words) => el('p', {}, words)));
+    createTranslator().applyTo(page);
+    assert.deepEqual(pendingMisses().sort(), ['Step {n}: save', '{used}% used · {left} left', '{n} files', 'Built in', 'Quota', '{n}% used', '{n} left'].sort(), 'a translated count is never asked for');
+    applyPayload(EN);
+});
+
+test('the words around a name in a phrase are no phrase of their own: a sentence that shares them stays whole', () => {
+    applyPayload(RU);
+    fmt('Open {place}, then press {key}.', { place: '<b>Quill</b>', key: '<b>Enter</b>' });
+    fmt('Moved to {place} by {name}', { place: '<a data-i18n-authored><b>Quill</b></a>', name: 'Bob Reed' });
+    const place = (name) => el('a', {}, el('b', {}, name)), marked = place('Quill'), other = place('Carol');
+    for (const node of [marked, other]) node.dataset.i18nAuthored = '';
+    const link = el('a', {}, 'Quill');
+    link.dataset.i18nAuthored = '';
+    createTranslator().applyTo(el('div', {}, el('p', {}, 'Moved to ', link, ' by Bob Reed'), el('p', {}, 'Open Costs, then press ', el('strong', {}, 'Check'), '.'), el('button', {}, 'Open'),
+        el('p', {}, 'Moved to ', marked, ' by Bob Reed'), el('p', {}, 'Moved to', place('Files')), el('p', {}, 'Moved to ', other)));
+    assert.deepEqual(pendingMisses().slice(2), ['Open', 'Moved to', 'Files', 'Open Costs, then press <1>Check</1>.'], 'a phrase is asked for by its template; its own words beside a marked name are asked for as they stand');
+    applyPayload(EN);
+});
+
+test('an element may keep its own title and aria-label as written while the words inside it translate', () => {
+    applyPayload(RU);
+    const dialog = el('dialog', { 'aria-label': 'Settings', title: 'budget Alice.xlsx' }, el('button', { title: 'Search' }, 'Settings'));
+    dialog.dataset.i18nSkipAttrs = '';
+    createTranslator().applyTo(el('div', {}, dialog));
+    assert.deepEqual([dialog.getAttribute('aria-label'), dialog.getAttribute('title')], ['Settings', 'budget Alice.xlsx'], 'a file may be called Settings');
+    assert.deepEqual([text(dialog.childNodes[0]), dialog.childNodes[0].getAttribute('title')], ['Настройки', 'Поиск']);
+    assert.deepEqual(pendingMisses(), []);
+    applyPayload(EN);
+});
+
+test('a marked piece of a sentence keeps its place and never its words; the words around it translate and it stays live', () => {
+    const secret = el('code', {}, 'ssh-key 7f3a9c1e: bad\nsecret');
+    secret.dataset.i18nSkip = '';
+    const name = el('strong', {}, 'Alice Quill');
+    name.dataset.i18nAuthored = '';
+    const line = el('p', {}, 'Exact message: ', secret);
+    const who = el('p', {}, 'Signed in as ', name, ' on this computer');
+    const plain = el('p', {}, 'Type a code such as ', el('code', {}, 'pt-BR'), ' or a name.');
+    const root = el('div', {}, line, who, plain);
+    applyPayload(RU);
+    createTranslator().applyTo(root);
+    assert.deepEqual(pendingMisses(), ['Exact message: <1></1>', 'Signed in as <1></1> on this computer']);
+    assert.equal(plain.textContent, 'Введите код, например pt-BR, или название.', 'words of the program itself stay in the key');
+    applyPayload({ ...RU, entries: { ...RU_ENTRIES, 'Exact message: <1></1>': { text: 'Точное сообщение: <1></1>' },
+        'Signed in as <1></1> on this computer': { text: 'На этом компьютере вошли как <1>кто-то</1>' } } });
+    const translator = createTranslator();
+    translator.applyTo(root);
+    assert.equal(line.textContent, 'Точное сообщение: ssh-key 7f3a9c1e: bad\nsecret');
+    assert.equal(who.textContent, 'На этом компьютере вошли как Alice Quill', 'a translation cannot write into it');
+    // The producer updates the piece in place: a later pass and a switch back leave its new words alone.
+    name.childNodes[0].nodeValue = 'Bob Reed';
+    translator.applyTo(root);
+    assert.equal(who.textContent, 'На этом компьютере вошли как Bob Reed');
+    translator.restore(root);
+    assert.equal(who.textContent, 'Signed in as Bob Reed on this computer');
+    assert.equal(line.textContent, 'Exact message: ssh-key 7f3a9c1e: bad\nsecret');
+    applyPayload(EN);
+});
+
 test('restore returns every rewritten node and attribute to its exact English source', () => {
     applyPayload(RU);
     const root = sampleTree();
@@ -1024,7 +1244,7 @@ for (const language of ['', 'en-GB']) test(`a pin under English (${language || '
                 ['{n} files', { forms: { one: '{n} paper', other: '{n} papers' } }]].map(([key, entry]) => [key, { ...entry, provenance: 'owner' }])) });
         assert.deepEqual([tx('A host sentence.'), sentence('A host sentence.'), fmt('{n} files', { n: 1 }), fmt('{n} files', { n: 2 }), sentence('{n} files', { n: 1 })],
             ['Said my way.', 'Said my way.', '1 paper', '2 papers', '{n} paper']);
-        assert.equal(tr('chat.copy_code', 'Copy'), 'Take', 'a label its code writes is pinned by its words too');
+        assert.deepEqual([tr('chat.copy_code', 'Copy'), fmt(`${CODE_PREFIX}chat.copy_code`, {}, 'Copy')], ['Take', 'Take'], 'a label its code writes is pinned by its words too');
         assert.equal(catalogLabel(el('button', {}, 'Copy'), 'chat.copy_code', 'Copy', '…'), 'Take…');
         const added = el('span', { class: 'nav-row-label' }, 'Files');
         added.parentElement = root;
@@ -1188,12 +1408,33 @@ test('a stored plural map answers its exact entry before its period', () => {
 
 
 test('a string that is already a translation in the memory is never reported as a miss', () => {
-    applyPayload({ ...RU, entries: { ...RU_ENTRIES, 'code:task.chip.paused': { text: 'На паузе', provenance: 'generated', source: 'Paused' } } });
-    // A producer wrote its label through tr(); the node happens to sit where the overlay walks.
-    const root = el('div', {}, el('span', {}, tr('task.chip.paused', 'Paused')), el('span', {}, 'Files'));
+    applyPayload({ ...RU, entries: { ...RU_ENTRIES, 'code:task.chip.paused': { text: 'На паузе', provenance: 'generated', source: 'Paused' },
+        '{n1} of {n2} files': { text: 'из {n2} files показано {n1}' } } });
+    // A producer wrote its label through tr() or tx(); the node happens to sit where the overlay walks.
+    const root = el('div', {}, el('span', {}, tr('task.chip.paused', 'Paused')), el('span', {}, tx('3 of 12 files')), el('span', {}, 'Files'));
+    assert.equal(root.childNodes[1].textContent, 'из 12 files показано 3');
     createTranslator().applyTo(root);
     assert.deepEqual(pendingMisses(), ['Files'], 'the Russian label is not queued as a new English key');
     applyPayload(RU);
+});
+
+test('a read of the memory names the language this window last showed', async () => {
+    const { refreshDictionary } = await import('../modules/i18n.js');
+    const savedFetch = globalThis.fetch;
+    const named = [];
+    globalThis.fetch = async (_url, init) => {
+        named.push(new Headers(init?.headers).get('X-Ouroboros-Language'));
+        return { ok: true, status: 200, json: async () => ({ language: '', english: true, entries: {} }) };
+    };
+    try {
+        applyPayload(RU);
+        await refreshDictionary();
+        await refreshDictionary();
+        assert.deepEqual(named, [RU.language, null], 'a start that cannot read the choice answers by it; English needs none');
+    } finally {
+        globalThis.fetch = savedFetch;
+        applyPayload(RU);
+    }
 });
 
 test('the read behind the first socket open brings an update that landed before the subscription existed', async () => {
@@ -1231,6 +1472,7 @@ test('the read behind the first socket open brings an update that landed before 
     const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
     const open = source.slice(source.indexOf("ws.on('open', ({ offerStateRead } = {}) => {"), source.indexOf("ws.on('close', () => {"));
     assert.match(open, /pendingBootRead\(\)\.then\(refreshDictionary\);/, 'app.js re-reads on every open, behind the boot read');
+    assert.match(source, /markBootRead\(apiClient\.uiI18n\(storedLanguage\(\)\)/, 'its first read names the language last shown');
     assert.match(source, /\.then\(\(i18n\) => setLanguage\(i18n\.language, i18n\)\.then\(\(\) => i18n\)\)/, 'and its boot read settles after the payload is applied');
 });
 

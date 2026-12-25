@@ -1,4 +1,5 @@
 import { apiClient } from './api_client.js';
+import { fmt, tx } from './i18n.js';
 import { errorWords, escapeHtmlAttr as escapeHtml, setInlineStatus, setResult } from './ui_primitives.js';
 import { shellBridgeApi } from './ui_helpers.js';
 import { approveWithPasskey, bindPasskeyBlocks, managedKeysHtml, passkeysApi, passkeysHtml } from './settings_win_hosting_passkeys.js';
@@ -52,7 +53,7 @@ const ITEMS = {
         rule_not_tcp22: ['The SSH server’s rule does not let TCP port 22 in.', 'Set up corrects it.'],
         open_on_public: ['The SSH server’s rule is open on public networks too.', 'Set up keeps it to home and work networks.'],
         private_closed: ['The SSH server’s rule is closed on home and work networks.', 'Set up opens it there.'], '': ['Could not read the SSH server’s firewall rule.'] }],
-    network_category: ['Network', { public_network: [(item) => `Windows treats ${networkNames(item)} as a public network, where the firewall rule Set up adds does not let SSH in.`,
+    network_category: ['Network', { public_network: ['Windows treats {networks} as a public network, where the firewall rule Set up adds does not let SSH in.',
         'Set up can mark it as a home or work network.'], no_network: ['This computer is not connected to a network.'], '': ['Could not read which networks this computer is on.'] }],
     account_allowed: ['Your account', { not_in_openssh_users: ['Not in the OpenSSH Users group, which this SSH server lets sign in.', 'Set up adds it.'],
         group_not_allowed: ['This SSH server’s settings do not let your account sign in.', 'Ouroboros leaves them as they are.'],
@@ -62,7 +63,7 @@ const ITEMS = {
     key_authorized: ['Key from your other computer', { admin_keys_absent: NO_KEY, keys_absent: NO_KEY, no_keys: NO_KEY,
         keys_file_custody: ['Your key file can be changed by other accounts, so the SSH server ignores it.', 'Ouroboros adds no key to it: make the file owned by your account and changeable only by you, SYSTEM and Administrators, then add the key.'],
         admin_keys_unreadable: ['Only an administrator can read which keys may sign in to this administrator account.', 'Keys added through Set up show here as allowed.'],
-        custom_key_file: [(item, view) => `The SSH server reads this account’s keys from ${view?.account?.key_file_value || 'another file'}, which Set up does not write.`,
+        custom_key_file: ['The SSH server reads this account’s keys from {file}, which Set up does not write.',
             'Copy commands names it and the line to add.'],
         key_file_unknown: ['Only an administrator can read which file the SSH server reads this account’s keys from, so Set up writes no key.'],
         account_unreadable: ['Could not read this Windows account.'], '': ['Could not read your key file.'] }],
@@ -95,22 +96,21 @@ const OUTCOMES = {
         + `a computer whose updates come from WSUS may not offer it. ${BY_HAND}` }),
     script_tampered: () => ({ tone: 'danger', text: 'The setup files changed before Windows ran them, so nothing ran. Try again; if it repeats, something on this computer is changing Ouroboros’s files.' }),
     changed_since_check: () => ({ tone: 'warn', text: 'The SSH server or its settings changed after this card read them, so Windows changed nothing. Check the card and press Set up again.' }),
-    incomplete: (op) => ({ tone: 'warn', copy: true, text: `Some steps did not finish${op.error ? `: ${op.error}` : '.'}` }),
-    undo_incomplete: (op) => ({ tone: 'warn', text: `Undo could not put everything back${op.differences?.length ? `: ${op.differences.join(', ')}` : '.'}` }),
+    incomplete: (op) => ({ tone: 'warn', copy: true, text: op.error ? fmt('Some steps did not finish: {error}', { error: op.error }) : 'Some steps did not finish.' }),
+    undo_incomplete: (op) => ({ tone: 'warn', text: op.differences?.length ? fmt('Undo could not put everything back: {differences}', { differences: op.differences.join(', ') })
+        : 'Undo could not put everything back.' }),
     unknown: () => ({ tone: 'danger', text: 'Ouroboros could not read what Windows did. The card shows what it sees now.' }),
 };
 
 const networkLabel = (entry) => {
-    const name = entry?.name || entry?.alias || 'this network';
+    const name = entry?.name || entry?.alias || tx('this network');
     return entry?.name && entry?.alias && entry.alias !== entry.name ? `“${name}” (${entry.alias})` : `“${name}”`;
 };
 
 function networkNames(item) {
     const names = (item?.offer || []).map(networkLabel);
-    return names.length ? names.join(', ') : 'this network';
+    return names.length ? names.join(', ') : tx('this network');
 }
-
-const said = (part, item, view) => (typeof part === 'function' ? part(item, view) : part);
 
 /** What the card lists: each item that is missing, unreadable or needs an administrator to read, in card order, as
  *  `{id, title, text, tone}`. A server set up outside Ouroboros keeps its service and rule: those say so instead. */
@@ -121,7 +121,9 @@ export function pendingLines(view) {
             const [title, codes] = ITEMS[item.id] || [item.id, {}];
             const [fact, fix] = codes[item.code] || codes[''] || ['Not ready.'];
             const own = !editable && ['service_running_auto', 'firewall_rule'].includes(item.id) ? LEFT_AS_IS : fix;
-            const text = [said(fact, item, view), item.state === 'missing' && own ? said(own, item, view) : ''].filter(Boolean).join(' ');
+            const words = [fact, item.state === 'missing' && own ? own : ''].filter(Boolean).join(' ');
+            const text = /\{(?:networks|file)\}/.test(words)  // what someone named, and a path, stand in the line as they are
+                ? fmt(words, { networks: networkNames(item), file: view?.account?.key_file_value || { own: 'another file' } }) : words;
             const tone = item.state !== 'unknown' ? 'warn' : /unreadable$/.test(item.code || '') ? 'danger' : 'muted';
             return { id: item.id, title, text, tone };
         });
@@ -192,13 +194,13 @@ export function outcomeLine(op, { ownership = '', installed = false } = {}) {
             ? `Done. ${FOREIGN} Only the key, the group and the network you chose were handled.` : 'Done. Windows applied every step.' };
     }
     const line = OUTCOMES[op?.outcome]?.(op || {});
-    return { copy: false, ...(line || { tone: 'danger', text: op?.error ? `The step did not finish: ${op.error}` : 'The step did not finish.' }) };
+    return { copy: false, ...(line || { tone: 'danger', text: op?.error ? fmt('The step did not finish: {error}', { error: op.error }) : 'The step did not finish.' }) };
 }
 
 function firstConnectHtml(first) {
     const name = `${first.user || 'your Windows account'}@${first.computer || 'this computer'}`;
-    const prints = (first.fingerprints || []).map((print) => `<code>${escapeHtml(print)}</code>`);
-    return `<p class="settings-card-lead">On your other computer, introduce this one by the SSH name <code>${escapeHtml(name)}</code>`
+    const prints = (first.fingerprints || []).map((print) => `<code data-i18n-authored>${escapeHtml(print)}</code>`);
+    return `<p class="settings-card-lead">On your other computer, introduce this one by the SSH name <code data-i18n-authored>${escapeHtml(name)}</code>`
         + ' (or put this computer’s address after the @).</p>'
         + (prints.length ? `<p class="settings-card-lead">At the first connection, check that the key fingerprint it shows is ${prints.length > 1 ? 'one of ' : ''}${prints.join(' ')}.</p>`
             : '<p class="settings-card-lead">This computer’s key fingerprint is not readable yet (the SSH server makes its keys when it first starts).</p>');
@@ -227,7 +229,8 @@ function setupContent(view, picked) {
     const offer = (view.items || []).find((item) => item.id === 'network_category' && item.state === 'missing')?.offer || [];
     const admin = Boolean(view.account?.is_admin_target);
     const help = !keyWritable(view)
-        ? `Set up does not write it: the SSH server reads this account’s keys from ${view.account?.key_file_value || 'a file Ouroboros could not read'}. Copy commands then shows the line to add there.`
+        ? fmt('Set up does not write it: the SSH server reads this account’s keys from {file}. Copy commands then shows the line to add there.',
+            { file: view.account?.key_file_value || { own: 'a file Ouroboros could not read' } })
         : admin ? 'A key here can sign in to every administrator account on this computer, since Windows keeps one key list for all of them. Each further key needs one more Windows approval.'
             : 'It is written into your own key file, which needs no Windows administrator rights.';
     return { label: 'Set up choices', mount(container) {
@@ -236,10 +239,10 @@ function setupContent(view, picked) {
         const changes = make('div', 'settings-rows');
         const unwritableNote = () => {
             if (keyWritable(view)) return '';
-            const why = view.account?.key_file === 'custom'
-                ? `the SSH server reads this account’s keys from ${view.account?.key_file_value || 'another file'}`
+            const why = view.account?.key_file === 'custom' ? 'the SSH server reads this account’s keys from {file}'
                 : 'only an administrator can read which key file the SSH server uses for this account';
-            return `<p class="settings-card-note">The key you pasted is not written by Set up: ${escapeHtml(why)}. Use Copy commands for the line to add there.</p>`;
+            return `<p class="settings-card-note">${escapeHtml(fmt(`The key you pasted is not written by Set up: ${why}. Use Copy commands for the line to add there.`,
+                { file: view.account?.key_file_value || { own: 'another file' } }))}</p>`;
         };
         const render = () => {
             const rows = setupDialogText(view, { actions: plannedActions(view, { key: Boolean(picked.key), interfaces: [...picked.interfaces] }) }).actions;
@@ -256,7 +259,7 @@ function setupContent(view, picked) {
             const row = make('label', 'ui-field ui-field-inline');
             const box = Object.assign(make('input', 'ui-checkbox'), { type: 'checkbox' });
             box.addEventListener('change', () => { if (box.checked) picked.interfaces.add(entry.id); else picked.interfaces.delete(entry.id); render(); });
-            row.append(box, make('span', '', `Mark ${networkLabel(entry)} as a home or work network`));
+            row.append(box, make('span', '', fmt('Mark {network} as a home or work network', { network: networkLabel(entry) })));
             container.append(row);
         }
         const field = make('label', 'ui-field');
@@ -282,7 +285,9 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
     let destroyed = false, busy = false, switching = false, generation = 0, view = null, timer = null;  // busy: a Setup or Undo is followed
     let request = {};  // the key and networks of the last Set up, which Copy commands repeats
 
-    const show = (line) => setResult(node.status, { text: line?.text || '', tone: line?.tone || 'muted', details: line?.details || '', ends: Boolean(line?.ends) });
+    const show = (line) => setResult(node.status, { text: line?.text || '', tone: line?.tone || 'muted', details: line?.details || '',
+        ends: Boolean(line?.ends), authored: Boolean(line?.authored) });
+    const failed = (error) => errorWords(error, { authored: true });  // the host's own answer stays as it said it
     const paintBusy = () => { for (const name of ['setup', 'undo']) if (node[name]) node[name].disabled = busy; };
     const paint = (next) => {
         view = next;
@@ -297,7 +302,8 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
         if (node.toggle) Object.assign(node.toggle, { checked: Boolean(next.hosting), disabled: switching });
         const door = next.door;
         const closed = next.hosting && door && !door.listening;
-        setInlineStatus(node['toggle-note'], closed ? `On, but Ouroboros is not listening for linked computers yet${door.error ? `: ${door.error}` : '.'}` : TOGGLE_NOTE, 'warn');
+        setInlineStatus(node['toggle-note'], !closed ? TOGGLE_NOTE : door.error ? fmt('On, but Ouroboros is not listening for linked computers yet: {error}', { error: door.error })
+            : 'On, but Ouroboros is not listening for linked computers yet.', 'warn');
         if (!closed && node['toggle-note']?.dataset) delete node['toggle-note'].dataset.tone;  // a note, not a status
         if (node.undo) node.undo.hidden = !next.receipt_present;
         if (node['first-connect']) Object.assign(node['first-connect'], { hidden: !next.first_connect, innerHTML: next.first_connect ? firstConnectHtml(next.first_connect) : '' });
@@ -317,7 +323,7 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
             for (let missed = 0; !destroyed && missed <= MAX_MISSED_READS;) {
                 await sleep(POLL_MS);
                 if (destroyed) return;
-                const next = await apiClient.windowsHostingStatus().catch((error) => { missed += 1; show(errorWords(error)); return null; });
+                const next = await apiClient.windowsHostingStatus().catch((error) => { missed += 1; show(failed(error)); return null; });
                 if (destroyed || !next) continue;
                 missed = 0;
                 if (next.supported) paint(next);
@@ -328,7 +334,7 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
                 }
                 if (op.state === 'running') continue;
                 const line = outcomeLine(op, context);
-                show(context.dropped ? { ...line, text: `${line.text} ${DROPPED}` } : line);
+                show(context.dropped ? { ...line, text: fmt('{line} {note}', { line: { own: line.text }, note: { own: DROPPED } }) } : line);
                 return;
             }
         } finally {
@@ -354,7 +360,7 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
             result = { submitted: false, error: error?.message || String(error || '') };
         }
         if (result?.cancelled) throw Object.assign(new Error(NOT_APPROVED), { approval: 'cancelled' });
-        if (result?.submitted !== true) throw Object.assign(new Error(result?.error || LOST_APPROVAL), { approval: 'failed' });
+        if (result?.submitted !== true) throw Object.assign(new Error(result?.error || LOST_APPROVAL), { approval: 'failed', authored: Boolean(result?.error) });
         for (let reads = 0; reads < APPROVAL_READS && !destroyed; reads += 1) {  // the host reads it from that channel
             const state = (await apiClient.windowsHostingPreviewState(preview.preview_id))?.state;
             if (state === 'approved') return preview.preview_id;
@@ -364,8 +370,8 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
         throw Object.assign(new Error(LOST_APPROVAL), { approval: 'failed' });
     };
     const refusal = (error) => (error?.approval
-        ? { tone: error.approval === 'failed' ? 'danger' : 'warn', text: error.message, details: (error.lines || []).join('\n') }
-        : errorWords(error));
+        ? { tone: error.approval === 'failed' ? 'danger' : 'warn', text: error.message, authored: error.authored, details: (error.lines || []).join('\n') }
+        : failed(error));
 
     const start = async (operation, fields, send, context) => {
         if (busy || destroyed) return;
@@ -420,8 +426,8 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
             }
         } catch (error) {
             if (destroyed || current !== generation || !view) return;  // never read: the card stays hidden
-            const words = errorWords(error);
-            show({ ...words, text: `Could not read this computer’s state. ${words.text}` });
+            const words = failed(error);
+            show({ ...words, authored: false, text: fmt('Could not read this computer’s state. {reason}', { reason: words.authored ? words.text : { own: words.text } }) });
         }
     };
 
@@ -465,7 +471,7 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
             const answer = await apiClient.windowsHostingCommands(requestBody(request));
             if (!destroyed) await copy(answer?.text || '', { okMessage: 'Commands copied for this computer as it is now. Paste them into PowerShell opened with Run as administrator; if the SSH server or its settings change before you run them, they leave it as it is.' });
         } catch (error) {
-            if (!destroyed) show(errorWords(error));
+            if (!destroyed) show(failed(error));
         }
     };
 
@@ -479,7 +485,8 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
         } catch (error) {
             if (!wanted || error?.body?.code !== 'cli_foreign' || destroyed) throw error;
             const replace = await ask({ title: 'Replace the ouroboros command?', danger: true, confirmLabel: 'Replace',
-                body: `${error.body.error || ''}\n\nA different program is installed under the name ouroboros. Your other computers use this command to connect.` });
+                body: '{error}\n\nA different program is installed under the name ouroboros. Your other computers use this command to connect.',
+                bodyParams: { error: error.body.error || '' } });
             if (!replace) throw Object.assign(new Error(''), { kept: true });
             return approved(true);
         }
@@ -494,14 +501,14 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
             if (destroyed) return;
             switching = false;
             paint({ ...view, ...next });  // its answer carries no door or operation: the reread below brings them
-            const failed = Object.entries(next?.steps || {}).filter(([, step]) => step?.state === 'failed')
-                .map(([name, step]) => `${STEP_NAMES[name] || name}: ${step.error || step.code || 'failed'}`);
+            const steps = Object.entries(next?.steps || {}).filter(([, step]) => step?.state === 'failed')
+                .map(([name, step]) => `${tx(STEP_NAMES[name] || name)}: ${step.error || step.code || tx('failed')}`).join('; ');
             // An unread state file is left as it is: neither press saved anything, and the switch it holds counts again
             // once the file reads, so an off press says only that and asks for a repeat.
             const unsaved = next?.steps?.hosting?.state === 'failed';
-            show(unsaved && wanted ? { tone: 'warn', text: `Not turned on: ${failed.join('; ')}.` }
-                : unsaved ? { tone: 'warn', text: `Not turned off: ${failed.join('; ')}. Turning off was not saved; once that file can be read again, turn this off again.` }
-                : failed.length ? { tone: 'warn', text: `Turned ${wanted ? 'on' : 'off'}, but not every part: ${failed.join('; ')}.` }
+            show(unsaved && wanted ? { tone: 'warn', text: fmt('Not turned on: {steps}.', { steps }) }
+                : unsaved ? { tone: 'warn', text: fmt('Not turned off: {steps}. Turning off was not saved; once that file can be read again, turn this off again.', { steps }) }
+                : steps ? { tone: 'warn', text: fmt(`Turned ${wanted ? 'on' : 'off'}, but not every part: {steps}.`, { steps }) }
                 : { tone: 'ok', ends: true, text: wanted ? 'Turned on.' : 'Turned off. Computers already linked keep connecting until you remove them in Circles.' });
         } catch (error) {
             if (destroyed) return;

@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { ROWS, rowById } from '../modules/settings_rows.js';
-import { servedUiStatus } from '../modules/settings_ui.js';
+import { servedUiStatus, tuneComputerRows } from '../modules/settings_ui.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 test('the choice is one row of Host computer › Advanced, a plain field that travels only when edited', () => {
     const row = rowById('OUROBOROS_UI_DIR');
@@ -34,6 +35,15 @@ test('the applied-state line names what is served now, and a refused choice with
     assert.deepEqual(servedUiStatus({ source: 'builtin', error: refused }), {
         text: `Serving now: the built-in interface. ${refused}`, tone: 'warn',
     });
+    // Its reason holds a folder of the owner's: the translator is asked for the served interface alone, never for the
+    // reason, and a host set by hand is a value of its sentence.
+    const host = { ...rowById('OUROBOROS_SERVER_HOST') }, rows = ['OUROBOROS_NETWORK_PASSWORD', 'computer:address', 'computer:about'].map((id) => ({ ...rowById(id) }));
+    const { page, asked } = overlaid(() => {
+        tuneComputerRows([host, ...rows], { OUROBOROS_SERVER_HOST: 'quill.private.test', _meta: {} });
+        return `<p>${servedUiStatus({ source: 'builtin', error: refused }).text}</p><p>${host.meta}</p>`;
+    });
+    assert.deepEqual(page.children.map((node) => node.textContent), [`Serving now: the built-in interface. ${refused}`, 'Listens on quill.private.test: set outside Settings.']);
+    assert.deepEqual(asked.sort(), ['Listens on {host}: set outside Settings.', 'Serving now: the built-in interface.']);
     // A core older than the choice, or an unreadable fact, shows nothing.
     for (const value of [undefined, null, {}, { source: 'other' }, 'builtin']) {
         assert.equal(servedUiStatus(value), null);

@@ -11,7 +11,10 @@ import {
     placeRowHtml, placeRowsHtml, unassignedFoldHtml,
 } from '../modules/circles.js';
 import { normalizePlacesResponse } from '../modules/consciousness_api.js';
+import { renderConfirmDialogDetails } from '../modules/confirm_dialog.js';
+import { failureStatus } from '../modules/place_sheet.js';
 import { setup, NodeStub } from './dashboard_dom_fixture.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const strip = (html) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 const raw = (id, fields = {}) => ({ place_id: id, connector: 'chat-bridge', provider: 'chat', label: `Chat · ${id}`, state: 'active',
@@ -337,6 +340,27 @@ test('the directory: places grouped by their circle in the owner\'s order; a los
     assert.match(strip(unassignedFoldHtml([], {}, {}, { alone: true })), /No place yet\. Add one to start; a circle gathers places that share words\. Add a place/);
     assert.deepEqual(migrationProblemLines([{ code: 'connector_missing', detail: 'gone.' }, { code: 'connector_missing', detail: 'gone' }]),
         ['Could not move an old connection: gone. Connect it again.']);
+    assert.deepEqual(migrationProblemLines([{ code: '', detail: '' }]), ['Could not move an old connection. Connect it again.']);
+});
+
+test('the translator is asked for the page\'s words, never for a circle\'s name and words, a place\'s, or a refusal\'s', (t) => {
+    const page = overlayPage(t);
+    const [named] = normalizePlacesResponse({ ...RESPONSE, places: [raw('x', { label: 'Settings', readiness: { text: 'Off in Skills', tone: 'warn' },
+        description: { text: 'Quill purpose', author: 'owner', at: '' }, last_activity_at: RESPONSE.places[0].last_activity_at })] }).places;
+    const circle = { ...team, name: 'Settings', text: 'Quill words 3' };
+    const refused = failureStatus(Object.assign(new Error('Quill 7 left the circle'), { status: 400 }));
+    const root = page.draw(circleFoldHtml(circle, [named], { open: 'team', status: { team: refused } })
+        + migrationProblemLines([{ code: 'x', detail: 'the behavior skill quill-bot is not installed' }]).map((line) => `<p>${line}</p>`).join('')
+        // The Delete question's row: the circle's name labels its words.
+        + renderConfirmDialogDetails({ rows: [{ label: circle.name, value: circle.text, authored: true }] }, true));
+    assert.deepEqual(page.asked().filter((key) => /quill/i.test(key)), []);
+    assert.deepEqual(['.circle-head-name', '.consciousness-place-name', 'dt'].map((where) => root.querySelector(where).textContent), ['Settings', 'Settings', 'Settings']);
+    for (const key of ['Open {place} ({where}): {facts}', 'Could not move an old connection: {why}. Connect it again.', 'Off in Skills', 'Edit', 'Show details']) {
+        assert.ok(page.asked().includes(key), key);
+    }
+    // A failure that never reached Ouroboros is the page's own sentence: that one translates.
+    page.draw(circleFoldHtml(team, [], { open: 'team', status: { team: failureStatus(new TypeError('Load failed')) } }));
+    assert.ok(page.asked().includes("Couldn't reach Ouroboros."));
 });
 
 const MODELS = { items: [
@@ -596,7 +620,8 @@ test('Delete names how many places stay connected and that they lose the words; 
     await view.press('[data-circles-act="edit"][data-circle="team"]');
     await view.press('[data-circles-act="delete"][data-circle="team"]');
     assert.equal(view.confirms[0].body, 'Its 2 places stay connected and keep their own notes, but lose these words.');
-    assert.equal(view.confirms[0].details.rows[0].value, team.text, 'the words that would be lost are shown before');
+    assert.deepEqual(view.confirms[0].details.rows, [{ label: 'Team', value: team.text, authored: true }], 'the words that would be lost are shown before');
+    assert.equal(view.confirms[0].composed, true, 'its label is the circle\'s name, never a word to translate');
     assert.ok(view.confirms[0].danger);
     assert.equal(deletes.length, 0, 'Cancel deletes nothing');
     answer = true;

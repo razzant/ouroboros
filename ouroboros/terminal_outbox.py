@@ -232,8 +232,8 @@ def read_emitted_answer(root: Any, task_id: str, receipt: dict) -> dict:
 
 
 def registered_answer(root: Any, task_id: str, *, attempt: int | None = None, registry: Any = None) -> dict:
-    """Outbox custody, never result prose. Unknown evidence still refuses a second generation. ``registry`` is
-    the wake's one shared read; an owed ID without a readable row for this task also leaves it a reading gap."""
+    """Outbox custody, never result prose. Unknown evidence still refuses a second generation. ``registry`` is the
+    caller's one shared read; where it proves no answer, an owed ID without a readable row is a reading gap."""
     from ouroboros.project_completion_facts import recorded_attempt
     from ouroboros.task_finalization import HOST_AUTHORED_TERMINAL_ORIGINS
     from supervisor.terminal_delivery import terminal_answer_receipts
@@ -259,9 +259,6 @@ def registered_answer(root: Any, task_id: str, *, attempt: int | None = None, re
 
     receipts = terminal_answer_receipts(root, task_id, **({"registry": registry} if registry is not None else {}))
     if receipts.get("registry") == "unreadable":
-        return witness("", "unreadable")
-    if registry is not None and set(receipts["owed_delivery_ids"]).difference(
-            row["delivery_id"] for row in receipts["owed"]):
         return witness("", "unreadable")
     unverified = [str(did) for did in receipts.get("unverified_delivery_ids", ())]
     unverified_outbox = {}
@@ -306,6 +303,9 @@ def registered_answer(root: Any, task_id: str, *, attempt: int | None = None, re
         if record.get("terminal_origin") == "model_final" and not identity:
             continue  # legacy or malformed sender evidence proves no selected model answer
         return carried(record, "delivered")
+    if registry is not None and set(receipts["owed_delivery_ids"]).difference(
+            row["delivery_id"] for row in receipts["owed"]):
+        return witness("", "unreadable")  # no answer above, and a debt nobody can read
     return unverified_outbox or (witness(unverified[-1]) if unverified else {})
 
 
@@ -546,6 +546,19 @@ def _read_registry(drive_root: Any) -> Dict[str, Any]:
     from ouroboros.utils import read_json_strict
 
     return read_json_strict(pathlib.Path(drive_root) / "state" / "terminal_deliveries.json") or {}
+
+
+def answered_registry(drive_root: Any) -> Dict[str, Any]:
+    """``_read_registry`` for whoever can ask again: any failure but a damaged file is no answer yet, also a "no such
+    file" of a link whose volume is away (a list never written reads as empty)."""
+    from ouroboros.utils import JsonDamaged
+
+    try:
+        return _read_registry(drive_root)
+    except JsonDamaged:
+        raise
+    except Exception as exc:
+        raise OSError("the terminal delivery registry cannot answer now") from exc
 
 
 def _delivered_rows(current: Dict[str, Any], *, strict: bool = False) -> List[str]:

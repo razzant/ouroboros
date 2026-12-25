@@ -11,10 +11,11 @@ import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { bindRenderedMarkdown, mountChatMarkdown, destroyChatMarkdown } from './chat_markdown.js';
 import { mountConnectorPlaces } from './connector_places.js';
 import { mountSkillSignIn } from './skill_sign_in.js';
+import { fmt, tx } from './i18n.js';
 import { reviewSentence } from './skill_card_renderer.js';
 import {
-    catalogWhoHtml, connectsServices, declaredPermissionWords, displayAddress, externalLinkHtml, grantItemLabel, officialMarkHtml, permissionWords, popularityText,
-    relativeAge, repoLabel, routeExternalLink, skillOfferChanged, skillTitle, trustSentence, versionText,
+    authored, catalogWhoHtml, connectsServices, declaredPermissionWords, displayAddress, externalLinkHtml, grantItemLabel, officialMarkHtml, permissionWords, popularityText,
+    relativeAge, repoLabel, routeExternalLink, skillOfferChanged, skillTitle, sourceWords, trustSentence, versionText,
 } from './skill_presentation.js';
 
 function section(title, html) {
@@ -27,10 +28,10 @@ function versionsHtml(detail, item, installed) {
     const rows = Array.isArray(detail?.versions) && detail.versions.length
         ? detail.versions
         : (item.version ? [{ version: item.version, date: item.updated_at, current: true }] : []);
-    const lines = rows.map((row) => [versionText(row.version), relativeAge(row.date), row.current ? 'current' : '', row.note || '']
-        .filter(Boolean).map(escapeHtml).join(' · '));
+    const lines = rows.map((row) => [...[versionText(row.version), relativeAge(row.date), row.current ? 'current' : ''].filter(Boolean).map(escapeHtml),
+        ...(row.note ? [authored(row.note)] : [])].join(' · '));
     if (installed?.version) lines.unshift(`You have ${escapeHtml(versionText(installed.version))}.`);
-    if (item.withdrawn) lines.push(`${escapeHtml(versionText(item.version))} was withdrawn${item.withdrawn.reason ? `: ${escapeHtml(item.withdrawn.reason)}` : '.'}`);
+    if (item.withdrawn) lines.push(`${escapeHtml(versionText(item.version))} was withdrawn${item.withdrawn.reason ? `: ${authored(item.withdrawn.reason)}` : '.'}`);
     return lines.length ? `<p>${lines.join('<br>')}</p>` : '';
 }
 
@@ -47,14 +48,15 @@ function usesHtml(detail, item, declared = false) {
         if (word && !words.includes(word)) words.push(word);
     }
     const keys = uses ? uses.filter((use) => use.kind === 'key').map((use) => String(use.id || '')).filter(Boolean) : (item.needs_keys || []);
-    return `<p>${words.length ? words.map(escapeHtml).join(' · ') : 'Nothing beyond its own folder'}</p>${note(`Your keys: ${keys.length ? keys.map((id) => escapeHtml(grantItemLabel(id))).join(', ') : 'none'}`)}`;
+    const named = keys.map((id) => (grantItemLabel(id) === id ? authored(id) : `<span>${escapeHtml(grantItemLabel(id))}</span>`));
+    return `<p>${words.length ? words.map(escapeHtml).join(' · ') : 'Nothing beyond its own folder'}</p>${note(`Your keys: ${named.join(', ') || 'none'}`)}`;
 }
 
 function authorRepoHtml(item) {
     if (!item.author_repo) return '';
-    const parts = [externalLinkHtml(item.author_repo, repoLabel(item.author_repo))];
+    const parts = [externalLinkHtml(item.author_repo, repoLabel(item.author_repo), true)];
     const stars = item.signals?.author_repo_stars;
-    if (typeof stars === 'number') parts.push(`★ ${escapeHtml(String(stars))} ${stars === 1 ? 'star' : 'stars'} on ${escapeHtml(repoLabel(item.author_repo))}`);
+    if (typeof stars === 'number') parts.push(`★ ${escapeHtml(String(stars))} ${stars === 1 ? 'star' : 'stars'} on ${authored(repoLabel(item.author_repo))}`);
     return `<p>${parts.join(' · ')}</p>${note('The source keeps a pointer to this repository; the author keeps the stars, issues and releases.')}`;
 }
 
@@ -64,9 +66,9 @@ function linksHtml(detail, item) {
     const rows = [
         [links.author_repo || item.author_repo, 'Author’s repository'],
         [links.discussion || item.signals?.discussion_url, `Discussion${typeof comments === 'number' ? ` (${comments})` : ''}`],
-        [links.repo || item.repo_url, `${item.source_name || 'Source'} repository`],
+        item.source_name ? [links.repo || item.repo_url, fmt('{source} repository', { source: sourceWords(item.source_name) }), true] : [links.repo || item.repo_url, 'Source repository'],
     ].filter(([url]) => url);
-    return rows.length ? `<p>${rows.map(([url, label]) => externalLinkHtml(url, label)).join(' · ')}</p>` : '';
+    return rows.length ? `<p>${rows.map((row) => externalLinkHtml(...row)).join(' · ')}</p>` : '';
 }
 
 // The sheet is named as the card that opened it (`item` carries that card's title: a Browse card's catalog title, a
@@ -76,14 +78,14 @@ const sheetTitle = (item) => skillTitle(item);
 function detailsHtml(item, installed) {
     const rows = [
         ['ID', sheetTitle(item) !== item.name ? item.name : ''],
-        ['Source', [item.source_name, displayAddress(item.repo_url)].filter(Boolean).join(' · ')],
+        ['Source', [sourceWords(item.source_name), displayAddress(item.repo_url)].filter(Boolean).join(' · ')],
         ['Exact version', [versionText(item.version), item.digest || ''].filter(Boolean).join(' · ')],
         ['Installed folder', installed?.payload_root || ''],
         ['Ouroboros’s check', installed?.install?.check?.notes || ''],
     ].filter(([, value]) => value);
     if (!rows.length) return '';
     return `<details class="ui-disclosure skills-details skills-sheet-details"><summary>Details</summary><dl class="skills-sheet-facts">${rows.map(([label, value]) =>
-        `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join('')}</dl></details>`;
+        `<div><dt>${escapeHtml(label)}</dt><dd data-i18n-authored>${escapeHtml(value)}</dd></div>`).join('')}</dl></details>`;
 }
 
 /**
@@ -150,11 +152,12 @@ export function openSkillDetailSheet({ item, installed = null, policy = null, ac
         // A queue-only job has no installed review; a new install says how it goes while its source's setting holds.
         const review = installed ? (installed.lifecycle_virtual ? '' : reviewSentence(installed)) : trustSentence(policy, { detail: true });
         const aboutError = detail && !detail.about && detail.about_error
-            ? note(`Its SKILL.md couldn’t be read (${escapeHtml(detail.about_error)}); this is the catalog’s description.`) : '';
+            ? note(escapeHtml(fmt('Its SKILL.md couldn’t be read ({error}); this is the catalog’s description.', { error: detail.about_error }))) : '';
+        const source = item.source_name ? sourceWords(item.source_name) : tx('its source');
         destroyChatMarkdown(content.querySelector('.skills-sheet-about'));
         content.innerHTML = [
-            reading ? `<p class="skills-sheet-status" role="status">Reading ${escapeHtml(sheetTitle(item))} from ${escapeHtml(item.source_name || 'its source')}…</p>` : '',
-            error ? `<div class="skills-sheet-status is-error" role="alert"><p>Couldn’t read the full description from ${escapeHtml(item.source_name || 'its source')}: ${escapeHtml(error)}.</p><button type="button" class="btn btn-default btn-sm" data-sheet-retry>Try again</button></div>` : '',
+            reading ? `<p class="skills-sheet-status" role="status">${escapeHtml(fmt('Reading {name} from {source}…', { name: sheetTitle(item), source }))}</p>` : '',
+            error ? `<div class="skills-sheet-status is-error" role="alert"><p>${escapeHtml(fmt('Couldn’t read the full description from {source}: {error}.', { source, error }))}</p><button type="button" class="btn btn-default btn-sm" data-sheet-retry>Try again</button></div>` : '',
             offerChanged ? `<p class="skills-sheet-status" role="status">${access === undefined
                 ? 'This offer changed. Close this sheet, refresh Browse, and open the card again.'
                 : 'The catalog could not confirm details for these installed files. Showing the installed description.'}</p>` : '',

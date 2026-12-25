@@ -1454,7 +1454,7 @@ readInitialPreferences()
 // answers the chosen tag and the memory the overlay paints from at /api/ui/i18n. Other
 // clients learn about a change from the frames below; the settings save path broadcasts
 // nothing, so these are the only cross-client signals.
-markBootRead(apiClient.uiI18n()
+markBootRead(apiClient.uiI18n(storedLanguage())
     .then((i18n) => setLanguage(i18n.language, i18n).then(() => i18n))
     .catch(() => setLanguage(storedLanguage()).then(() => null)));
 ws.on('ui_language_changed', () => { refreshDictionary(); });

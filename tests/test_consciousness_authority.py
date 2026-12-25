@@ -222,6 +222,8 @@ def test_act_and_observe_cannot_touch_the_repo_in_any_install_mode(subtests, tmp
                     result = reg.execute(tool_name, dict(args))
                     expected = "RESOURCE_CONSTRAINT_BLOCKED" if level == "observe" and tool_name != "commit_reviewed" else "LIGHT_MODE_BLOCKED"
                     assert expected in result, (mode, level, tool_name, result[:300])
+                    if (level, tool_name) == ("act", "write_file"):  # no installation mode would let it through
+                        assert "holds it to light in every installation mode" in result and "Switch to" not in result, result
                     assert not (tmp_path / "repo" / "x.py").exists()
                     assert (tmp_path / "repo" / "README.md").read_text(encoding="utf-8") == "ok\n"
 
@@ -238,7 +240,8 @@ def test_full_follows_the_install_mode(tmp_path, monkeypatch, mode):
 def test_full_in_a_light_install_is_still_light(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
     reg = _registry(tmp_path, _wake_task("full")["metadata"])
-    assert "LIGHT_MODE_BLOCKED" in reg.execute("write_file", {"path": "README.md", "content": "x"})
+    refused = reg.execute("write_file", {"path": "README.md", "content": "x"})
+    assert "LIGHT_MODE_BLOCKED" in refused and "Switch to advanced/pro only for reviewed" in refused, refused
 
 
 def _change(tool, path):

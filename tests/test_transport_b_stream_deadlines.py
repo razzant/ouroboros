@@ -1142,6 +1142,34 @@ def test_native_sse_private_receipt_and_json_parity(isolated, monkeypatch, forke
     assert response.closed and rows(isolated)[-1]["cost_usd"] == 0.4
 
 
+@pytest.mark.parametrize(("allowed", "streamed", "whole"), [
+    (None, True, False), (120, True, False), (2700, True, False), (60, False, True), (None, True, True)])
+def test_two_minutes_on_the_anthropic_key_bound_a_silence_and_not_the_whole_answer(isolated, monkeypatch, allowed, streamed, whole):
+    """A reviewer on the person's own Anthropic key names no time (``review_transport_timeout``) and asked for no stream,
+    so the lane's 120 seconds bounded all of its thinking: a review of three minutes was written for nobody, and so was
+    a deep self-review's report. It is a stream now, as Main's is; a caller that allows less keeps a whole answer, and a
+    gateway that answers whole all the same is read as before."""
+    import requests
+    events, expected = native_events()
+    sent = []
+
+    def post(*_args, **kw):
+        sent.append(kw)
+        if whole:
+            return SimpleNamespace(status_code=200, headers={"content-type": "application/json"}, json=lambda: expected)
+        response = WireResponse(sse(*events, done=False))
+        response.headers["content-type"] = "text/event-stream; charset=utf-8"
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    client = LLMClient()
+    msg, usage = client._chat_anthropic(target("anthropic"), MESSAGES, TOOLS, "high", 1024, "auto", timeout=allowed)
+    known, _ = client._normalize_anthropic_response(expected, target("anthropic"), prompt_cache_ttl=usage.get("prompt_cache_ttl"))
+    assert msg == known and usage["completion_tokens"] == 12
+    assert [bool(kw["json"].get("stream")) for kw in sent] == [bool(kw.get("stream")) for kw in sent] == [streamed]
+    assert sent[0]["timeout"] == (allowed or 120)
+
+
 @pytest.mark.parametrize(("fragments", "expected_args"), [
     pytest.param(('{"arguments":{"items":["first"]},', '"arguments":{}}'), None, id="duplicate"),
     pytest.param(('{"q":{"tags":[{"tag":1,', r'"\u0074ag":2}]}}'), None, id="nested-duplicate"),

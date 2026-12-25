@@ -821,18 +821,10 @@ def test_no_other_model_is_asked_while_my_own_one_holds_the_work(long_work, monk
     assert [(row.model, row.mode) for row in sent[1:]] == [("primary", "nano")] * 3 and all("word " * 160_000 in row.text for row in sent[1:])
 
 
-def test_a_work_my_human_calls_back_to_its_own_model_stays_there_in_nano(long_work, monkeypatch):
+def test_a_work_my_human_calls_back_to_its_own_model_stays_there_in_nano(long_work):
     """Its account was refused once, and a wide model paid by use took the work. My human calls it back ("Return to primary", the
     act of ``switch_model``). Its own window holds the work in Nano, not in Low: it answers there from that request on, and
     the paid model does not take the work back in that very round."""
-    from ouroboros import loop
-
-    def settings_name_the_primary(**kwargs):  # whatever model acts
-        monkeypatch.setattr(type(kwargs["llm"]), "default_model", lambda _self: "primary")
-        return run(**kwargs)
-
-    run = loop.run_llm_loop
-    monkeypatch.setattr(loop, "run_llm_loop", settings_name_the_primary)
     work, refused = long_work.begin(300_000, fallbacks=("other",)), []
 
     def turn(_size, kwargs):
@@ -1368,7 +1360,7 @@ def test_a_retry_of_the_acting_models_own_last_step_is_no_change_of_route(long_w
     look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
     sent = work.live(turn, *look, loop_world.DONE)
     assert cards == ["small"] and [(row.model, row.mode) for row in sent[2:]] == [
-        ("small", "nano"), ("narrow", "nano"), ("small", "nano"), ("small", "nano")]
+        ("small", "nano"), ("primary", "max"), ("narrow", "nano"), ("small", "nano"), ("small", "nano")]  # the primary refuses again
     assert work.ctx.route_choice == {"kind": "explicit", "source": "fallback"}
 
 
