@@ -351,8 +351,8 @@ def test_a_first_send_its_server_refuses_goes_out_again_with_the_count(routes, m
 
 def test_a_work_captured_again_after_a_restart_goes_on_with_the_count(routes, monkeypatch, tmp_path):  # noqa: F811
     """No estimate refuses its capture (``held_note_resume``), so it stands over the window until the request is refused."""
-    planned, [sent] = turn(routes, monkeypatch, tmp_path, 360, _uniform([], 1.0), held_note_resume={"entries": []})
-    assert not by_count(planned) and by_count(sent) == [360]
+    planned, [sent] = turn(routes, monkeypatch, tmp_path, 450, _uniform([], 1.0), held_note_resume={"entries": []})
+    assert not by_count(planned) and by_count(sent) == [450]
 
 
 def test_nanos_own_frame_pays_a_refusal_before_any_message_goes_by_count(tmp_path):

@@ -1129,7 +1129,7 @@ def test_a_read_i_chose_stands_whole_beside_nanos_reply_and_never_beyond_its_win
 
     def turn(_size, _kwargs):
         if len(work.sent) == 1:
-            work.incoming.put({"text": "word " * 209_600, "msg_id": "long"})
+            work.incoming.put({"text": "word " * 216_000, "msg_id": "long"})  # some 8,000 tokens past Low's room, as many within Nano's
 
     sent = work.live(turn, loop_world._move("small"), loop_world.DONE)
     assert [(row.model, row.mode) for row in sent[1:]] == [("small", "nano")]
