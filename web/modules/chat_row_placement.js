@@ -243,7 +243,8 @@ export const childLineKey = (childId, row, ts = row.ts) => `subagent-line:${chil
 // What a row says for itself, without the ending its page stamped on it (that ending is the answer's): its words and every
 // fact its identity is read by.
 const ROW_WORDS = ['role', 'system_type', 'is_progress', 'source', 'text', 'content', 'notice', 'narration', 'ts', 'task_id',
-    'row_address', 'history_id', 'history_position', 'stored_history_id', 'pending_row', 'reply_author_label', 'reply_author_default'];
+    'row_address', 'history_id', 'history_position', 'stored_history_id', 'pending_row', 'reply_author_label', 'reply_author_default',
+    'delivery_id', 'task_attempt', 'terminal_origin'];
 const ownWords = row => Object.fromEntries(ROW_WORDS.filter(key => row[key] !== undefined).map(key => [key, row[key]]));
 
 // A report with a known attempt keeps that placement on this card. A later page's

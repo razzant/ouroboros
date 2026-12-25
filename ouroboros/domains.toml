@@ -288,6 +288,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/chromium_runtime.py" = "D05"
 "ouroboros/cancel_intents.py" = "D09"
 "ouroboros/cancel_retry_lineage.py" = "D09"
+"ouroboros/cancel_stop_observation.py" = "D09"
 "ouroboros/model_wait.py" = "D09"
 "ouroboros/local_custody_repair.py" = "D09"
 "ouroboros/custody_owed.py" = "D09"  # local custody writes a process knows but could not yet land
