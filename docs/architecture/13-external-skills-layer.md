@@ -1,6 +1,6 @@
 # 13. External Skills Layer
 
-Skills give me new tools, scripts and screens. I find them with `skill_search`, add them with `skill_install` and have them checked with `skill_review`.
+Skills give me new tools, scripts and screens. I find them with `skill_search`, add them with `skill_install` and have them checked with `skill_review`. Switching one on is neither a review nor a grant.
 
 "Skill gates" below says what a skill needs before it runs. Telegram, desktop actions, letters to other agents and live calls stand in §13.1.
 

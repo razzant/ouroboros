@@ -1,6 +1,6 @@
 # 7.1 Saving, Keys & Providers
 
-How a setting gets its value, which key I use.
+How a setting gets its value (saved, environment, default, rules), who saves my human's (`gateway/owner_settings.py`), which key I use.
 
 §7 holds the table of settings and the models of my roles. This chapter tells where settings are kept, where a value comes from, when a change counts and how it is saved, which key pays for a call, and what is special about single providers and about the servers that my human runs themselves.
 

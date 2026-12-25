@@ -1,6 +1,6 @@
 # 6.1 Agent Core — Loop, Tools & Safety
 
-I load a tool with `enable_tools`, call it with `call_tool`. File roots, Safety and my access level limit me.
+`loop.py` runs my turns, tasks, helpers and wakes. `enable_tools` shows a tool's parameters, `call_tool` calls it. A tool may refuse by file root, profile, access level (Light, Advanced, Pro, Cyber Pro) or Safety; protection goes by where a file really is, not by its name. That a call ran, a goal is met, a check or review passed and a file is final are separate facts.
 
 The words used here are explained in §10 "Words used here". The queue and the workers are covered in §5 and §5.1, result reviews, the files of a result and the verbs for other works in §6.7, and my wakes and Evolution in §6.13. How I read files, records, folders, the web and pictures, use Git and order pictures is in §6.14, and so is what a command leaves behind. How a Stop, a Pause and a wait work is in §5.1 and §6.8, money and providers in §6.2, the review of a commit in §6.4.
 

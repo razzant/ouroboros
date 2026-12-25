@@ -1,6 +1,6 @@
 # 6.5 Agent Core — Plans & Skills
 
-Plans (`plan_task`), my deep review (`request_deep_self_review`), skills, MCP (`call_tool`), browser (`browse_page`).
+Plans (`plan_task`), my deep review (`request_deep_self_review`), the work after a task's answer, skills and their gates (§13), MCP (`call_tool`) and my browser (`browse_page`, `browser_action`), each with limits of address and policy.
 
 Four reviews judge four subjects: the review of a plan judges an intention, the review of a result what was delivered, the review of a commit a staged change of my body, and the deep self-review my whole system (§6.4). None lends its authority to another, so a plan without objections approves no commit. Post-task work and memory record what was done and approve nothing.
 
