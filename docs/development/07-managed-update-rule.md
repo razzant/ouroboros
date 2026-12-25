@@ -67,7 +67,7 @@ Read Git with the environment of `git_observation.host_git_env`. It takes no opt
 
 ### Restore and the recovery point
 
-Restore stops work as an update does, but promises none of it a return. It keeps the old HEAD on a branch and pushes nothing. An older version may bring an older `BIBLE.md` with it, and the constitution asks to record beforehand whether that text was ever reviewed (BIBLE P9); no code does this yet. An older version could still honour a promise that an earlier restart made, so Restore withdraws those before it changes the files (ARCHITECTURE §9 "Restart and retention").
+Restore stops work as an update does, but promises none of it a return. It keeps the old HEAD on a branch and pushes nothing. An older version may bring an older `BIBLE.md` with it, and the constitution asks to record beforehand whether that text was ever reviewed (BIBLE P9); no code does this yet. It could also still honour a promise that an earlier restart made, so Restore withdraws those before it changes the files (ARCHITECTURE §9 "Restart and retention").
 
 Save recovery point and `promote_to_stable` read the development commit once and move the local `ouroboros-stable` to it; the second may also push that same commit, but only to the owner's own copy. Neither moves the official QA feed, whose branch has the same name (`promote_branch_exact`; ARCHITECTURE §8).
 
