@@ -175,11 +175,15 @@ def test_a_packet_index_says_the_reference_atlas_is_not_there_in_one_line():
                                  b"- [Core](architecture/01-core.md)\n- [The web](architecture/02-web.md)\n\n"
                                  b"## Reference Atlas\n\n- [DESIGN.md](DESIGN.md) \xe2\x80\x94 how the screens look.\n\n"
                                  b"## See also\n\nA closing word.\n"),
-        "docs/architecture/01-core.md": b"# Core\n\nWhat the core gives me.\n\n### Loop\n\nA.\n",
-        "docs/architecture/02-web.md": b"# Web\n\nWhat the web gives me.\n\n## Pages\n\nC.\n",
+        "docs/architecture/01-core.md": b"# Core\n\nWhat the core gives me.\n\n### Loop\n\nA.\n\n#### Rounds\n\nB.\n\n### Stop\n\nC.\n",
+        "docs/architecture/02-web.md": b"# Web\n\nWhat the web gives me.\n",
     }
     book = load_reference_book(Path("unused"), "architecture", lambda path: files[path])
     packet = cl.book_navigation(book, instructions=False)
+    # what this reader cannot open is named, not addressed: sections without lines, their subheadings not at all
+    assert packet.endswith("Core: 01-core.md\nWhat the core gives me.\nSections: Loop; Stop\n"
+                           "Web (listed as The web): 02-web.md\nWhat the web gives me.")
+    assert "Loop — lines " in cl.book_navigation(book) and "Rounds — lines " in cl.book_navigation(book)
     assert packet.startswith("# Body\n\nThe map; the Reference Atlas below lists the rest.\n\n## Chapters\n\n"
                              f"{cl.PACKET_ATLAS}\n## See also\n\nA closing word.\n")
     assert "DESIGN.md" not in packet and packet.count(cl.PACKET_ATLAS) == 1
