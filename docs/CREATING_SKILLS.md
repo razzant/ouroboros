@@ -1557,9 +1557,10 @@ Use the connector's ordinary content-hash-bound skill token for:
   heard (`change_actor_unknown`; `/identity` `presence_change_context: 1`).
 - Optional message facts: `reply_to_message` (`message_id`; author `from`/`sender_chat` with
   `first_name`/`last_name`/`title`/`display_name`/`name`, `username`, `id`; `text`/`caption`; `forward_origin`;
-  `attachments[].file_name`), `reply_to_message_id`, `quote.text` (alone: author not recorded), `media_group_id`
-  with integer `media_group_position`, and `entities`/`caption_entities` `text_link` entries (UTF-16
-  `offset`/`length` into `event.text`, `url`), rendered without changing `event.text`.
+  `attachments[].file_name`), `reply_to_message_id`, `quote.text` (alone: author not recorded) with `quote.position`
+  (its UTF-16 offset there), `media_group_id` with integer `media_group_position`, and
+  `entities`/`caption_entities` `text_link` entries (UTF-16 `offset`/`length` into `event.text`, `url`),
+  rendered without changing `event.text`.
 - Optional `event.message.forward_origin` (any non-empty value; a string as given, or a mapping naming `sender_user`,
   `sender_user_name`, `sender_chat`/`chat`, `author_signature`, epoch `date`): another author's words (a forward, or
   another person's text the event copies under the sender), never recorded as the sender's own;

@@ -175,14 +175,18 @@ def _answers(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     from ouroboros.presence_message_facts import reply_target, reply_word_field
 
     message = _mapping(_mapping(row.get("transport")).get("message"))
-    target, selected = reply_target(message, room=f"room {row.get('chat_id')}"), _mapping(message.get("quote")).get("text")
+    target, quote = reply_target(message, room=f"room {row.get('chat_id')}"), _mapping(message.get("quote"))
+    selected, at = quote.get("text"), quote.get("position")
     if not (target and isinstance(selected, str) and selected.strip()):
         return target
+    at = at if type(at) is int and at >= 0 else None
     if reply_word_field(_mapping(message.get("reply_to_message"))) is None:  # the chat gave the passage, not the message
         return {**target, "text": "", "author": target["author"].removesuffix(" (quoted excerpt)"),
-                "excerpt": {"text": selected, "start_utf16": None}, SOURCE_AVAILABLE: False}
-    before, _found, _after = target["text"].partition(selected)
-    at = len(before.encode("utf-16-le")) // 2 if target["text"].count(selected) == 1 else None  # never guessed between two
+                "excerpt": {"text": selected, "start_utf16": at}, SOURCE_AVAILABLE: False}
+    words, wire, picked = target["text"], target["text"].encode("utf-16-le"), selected.encode("utf-16-le")
+    if at is None or wire[2 * at:2 * at + len(picked)] != picked:  # the place is not told, or the words do not stand there
+        first = words.find(selected)
+        at = len(words[:first].encode("utf-16-le")) // 2 if first >= 0 > words.find(selected, first + 1) else None
     return {**target, "excerpt": {"text": selected, "start_utf16": at}, SOURCE_AVAILABLE: True}
 
 

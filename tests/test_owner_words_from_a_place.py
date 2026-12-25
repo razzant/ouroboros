@@ -174,21 +174,28 @@ def test_two_answers_to_one_message_keep_the_passage_each_was_given_to(desk):  #
     assert given(site) == given(door.helper(desk, site)) == {"No": '"Release the draft?"', "Yes": '"Send a preview?"'}
 
 
-def test_where_a_passage_stands_is_never_guessed(desk):  # noqa: F811
-    """A chat tells the passage, not its place. Found twice, its place is not told. Without the message it was taken from,
-    the fragment is not passed off as the whole message."""
+def test_where_a_passage_stands_is_told_or_unknown_never_guessed(desk):  # noqa: F811
+    """The same words can stand twice in a message. The chat's own account of the place is kept where the words do stand
+    there; else the place is unknown. Without the message they came from, they are not passed off as the whole message."""
     from ouroboros.owner_words import safety_sources
 
     door.place(desk.root)
     site = door.started(desk, door.owner_turn(desk), "Site")
-    twice = {"message_id": 7, "from": {"first_name": "Kate"}, "text": "Draft: send? Preview: send?"}
-    turn = door.place_turn(desk, MINE, text="Yes", reply_to_message=twice, quote={"text": "send?"})
-    door.heard(desk.root, MINE, sid="e-2", text="This one", reply_to_message_id=8, quote={"text": "the blue logo"})
-    assert "Queued for" in _tell_task(turn, site.task_id, "", quote=[_address(desk.root), _address(desk.root, "e-2")])
+    twice = {"message_id": 7, "from": {"first_name": "Kate"}, "text": "\U0001f4dd Draft: send? Preview: send?"}
+    turn = door.place_turn(desk, MINE, text="Yes", reply_to_message=twice, quote={"text": "send?", "position": 25})
+    said = {"e-2": ("Sure", {"text": "send?"}), "e-3": ("Fine", {"text": "send?", "position": 4}), "e-4": ("Good", {"text": "Preview"})}
+    for sid, (text, quote) in said.items():
+        door.heard(desk.root, MINE, sid=sid, text=text, reply_to_message=twice, quote=quote)
+    door.heard(desk.root, MINE, sid="e-5", text="This one", reply_to_message_id=8, quote={"text": "the blue logo", "position": 12})
+    picked = [_address(desk.root), *(_address(desk.root, sid) for sid in (*said, "e-5"))]
+    assert "Queued for" in _tell_task(turn, site.task_id, "", quote=picked)
     _heard(desk, site)
     words = {row["content"]: row for row in safety_sources(site)}
-    assert words["Yes"]["reply_citation"].endswith('UTF-16 offset not told, citation only] "send?"')
-    assert words["This one"]["reply_citation"].endswith('"the blue logo"') and not words["This one"]["reply_to"]["text"]
+    stands = {text: words[text]["reply_citation"].partition("UTF-16 offset ")[2] for text in ("Yes", "Sure", "Fine", "Good", "This one")}
+    assert stands == {"Yes": '25, citation only] "send?"', "Sure": 'unknown, citation only] "send?"',
+                      "Fine": 'unknown, citation only] "send?"', "Good": '16, citation only] "Preview"',
+                      "This one": '12, citation only] "the blue logo"'}
+    assert words["Yes"]["reply_to"]["text"] == twice["text"] and not words["This one"]["reply_to"]["text"]
 
 
 def test_a_long_description_is_cut_with_a_reader_that_opens_it(desk):  # noqa: F811
