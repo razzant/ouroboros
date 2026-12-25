@@ -49,6 +49,10 @@ test('promptCampaignObjective: cancel starts nothing, confirmed-empty starts the
 
     // A running campaign is asked for a new objective in place; its words say an empty one keeps the current one.
     const asked = [];
+    const said = [];
+    for (const waits of [false, true]) await promptCampaignObjective({ paused: true, waits, dialogImpl: async ({ body }) => { said.push(body); } });
+    assert.deepEqual(said, ['The paused campaign continues with this objective. Leave it empty to keep the current one.',
+        'The paused campaign continues with this objective. Leave it empty to keep the current one. Its next cycle waits for a restart of Ouroboros.']);
     const retarget = await promptCampaignObjective({ running: true,
         dialogImpl: async (options) => { asked.push(options); return { confirmed: true, value: ' faster history ' }; } });
     assert.deepEqual(retarget, { confirmed: true, objective: 'faster history', entered: ' faster history ' });

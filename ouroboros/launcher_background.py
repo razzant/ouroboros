@@ -44,7 +44,7 @@ from ouroboros.desktop_notifications import UNAVAILABLE, capability, native_noti
 from ouroboros.launcher_appearance import NativeAppearance
 from ouroboros.launcher_page_zoom import PageZoom
 from ouroboros.launcher_pre_main import PreMainClose
-from ouroboros.launcher_server_reaper import yield_to_panic_exit
+from ouroboros.launcher_server_reaper import request_captured_stops, yield_to_panic_exit
 from ouroboros.launcher_window_chrome import WindowChrome
 from ouroboros.loopback_http import open_url
 from ouroboros.platform_layer import request_native_attention, signal_pid
@@ -740,25 +740,8 @@ class Background:
         except Exception as exc:
             notes.append(("Panic input publication unavailable; installation Panic continues.", exc))
         try:
-            proc, job = self.panic_child()
-            if proc is not None and proc.poll() is None:
-                from ouroboros.platform_layer import IS_WINDOWS, kill_process_tree, request_process_tree_kill
-
-                if IS_WINDOWS:
-                    stopped = request_process_tree_kill(proc, job_handle=job)
-                    notes.append((f"Panic captured server stop: {stopped}", None))
-                else:
-                    # Capture descendants before server exit orphans workers' separate-session children.
-                    kill_process_tree(proc)
-        except Exception as exc:
-            notes.append(("Captured server stop request failed; installation Panic continues.", exc))
-        finally:  # the bootstrap requests too, before the coordinator: a frozen POSIX child has no guardian (#5015)
-            try:
-                from ouroboros.launcher_bootstrap import stop_bootstrap_commands
-
-                notes.append((f"Bootstrap stop requests: {stop_bootstrap_commands()}", None))
-            except Exception as exc:
-                notes.append(("Bootstrap stop request failed; installation Panic continues.", exc))
+            request_captured_stops(self.panic_child, notes)
+        finally:
             walked.set()
         if inline is not None:
             inline()  # never returns: thread admission failure cannot turn the owner gesture into a no-op
