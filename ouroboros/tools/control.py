@@ -396,27 +396,26 @@ def _switch_model_entry() -> ToolEntry:
         "name": "switch_model",
         "description": (
             "Switch model or effort next round. No args lists models. "
-            "Models beyond Main/Light need your human's word (owner_words, scope) or, in Cyber Pro, primary='set': "
-            "this work's own by your decision, named on its card."
+            "Models beyond Main/Light need your human's word (owner_words, scope) or, in Cyber Pro, primary='set'."
         ),
         "parameters": {"type": "object", "properties": {
-            "model": {"type": "string", "description": "Exact model route. Cited work/Main choices need it; cited room/new accepts '' or 'main' to follow Main. Uncited empty work switch keeps acting route."},
-            "model_as_typed": {"type": "boolean", "default": False, "description": "Use the exact typed id despite catalog suggestions; stays unverified and grants no model authority."},
+            "model": {"type": "string", "description": "Exact model route. Cited work/Main choices need it; cited room/new accepts '' or 'main' to follow Main."},
+            "model_as_typed": {"type": "boolean", "default": False, "description": "Use the typed id despite catalog suggestions; it stays unverified."},
             "owner_words": {"type": "string", "description": "Human's verbatim words, complete pressed label or the row address of either; host verifies."},
             "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
-                      "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves new Main/room default; main changes Main role. Without a cite, work keeps Main/Light switching; in Cyber Pro use the settings writer for your own room/Main changes."},
+                      "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves new Main/room default; main changes Main role. In Cyber Pro use the settings writer for your own room/Main changes."},
             "project_id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
                            "description": "Scope room: room id, list of ids, or '*' (all active rooms); omit for this work's room."},
             "match_model": {"type": "string",
                             "description": "Batch scope room filter (with project_id='*' or list): match concrete pinned model or route/connection prefix (openrouter@name, claudexor::codex, local); Main-following rooms stay untouched."},
             "effort": {"type": "string", "enum": list(EFFORT_SCALE),
-                       "description": "Next-round effort inside human's range. Main keeps its level outside Cyber Pro (delegate deeper thinking via schedule_subagent(effort=…)); child/evolution/wake moves in range; pinned/model-named focus keeps its level. Empty keeps current."},
+                       "description": "Next-round effort inside human's range. Main keeps its level outside Cyber Pro (delegate deeper thinking via schedule_subagent(effort=…)); child/evolution/wake moves in range; pinned/model-named focus keeps its level."},
             "primary": {"type": "string", "enum": ["return", "wait", "set"],
                         "description": (
                             "After host fallback, 'return'|'wait': back to this turn's primary route (model, role, account policy, "
                             "owner wait choice); effort stays; no model. If it refuses, 'return' retries configured routes, 'wait' waits "
-                            "where allowed instead of paid fallbacks (after content-filter stop, ends interrupted). Next real send tests it. "
-                            "'set' with model, Cyber Pro: lasting, never over your human's own choice."
+                            "where allowed instead of paid fallbacks (after content-filter stop, ends interrupted). "
+                            "'set' with model, Cyber Pro: this work's own by your decision, named on its card, never over your human's choice."
                         )},
             "route_options": {"type": "object", "description": "OpenRouter routing object (only/ignore/order/sort/quantizations/max_price/preferred_*/allow_fallbacks/zdr/data_collection); {} clears caller's layer. Inspect via inspect_route."},
             "route_scope": {"type": "string", "enum": ["work", "standing"], "default": "work",

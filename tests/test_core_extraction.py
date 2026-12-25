@@ -214,8 +214,11 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # no repeat, for until then list_files finds no directory there (7e1727dd... before).
     # Rolled for escalate alone: its first paragraph names the whole call, since it is called from the map of tools, and each
     # field says its own fact once, in the first person; 0 structure drift (188089e1... before).
+    # Rolled for escalate alone: a detail that words of my human's allowing such a step did not foresee is settled by the
+    # mind, and what they did not name is asked; the rest of the lead says its facts in fewer words, so the first request
+    # grows by nothing; 0 structure drift (41f213d1... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "41f213d1c04e8c6367f4a4819dcd22fde025c9bfc0b4d856f1fd6aa6e122c89a"
+        "1dae7c5101e9f61c2aabb5de25e527b04edb678d78763344a9691619d69e4971"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
