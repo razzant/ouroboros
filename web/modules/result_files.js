@@ -181,15 +181,20 @@ function earlierFilesHtml(files) {
         + `<div>${files.map((file) => fileRow(fileHtml(file))).join('')}</div></details>`;
 }
 
-// Files of this task that the host left out of its result by its rules.
+// The capture's own names of its kinds, in a person's words; its other reasons are sentences already.
+const LEFT_OUT_REASONS = { 'dotenv secret': 'may hold passwords or keys', 'junk artifact': 'a temporary or system file',
+    'incidental lockfile: no matching changed manifest found': 'a lock file whose own project file did not change' };
+
+// Files of this task that the host left out of its result by its rules; a tap opens the reasons, on a phone too.
 function leftOutHtml({ rows, total }) {
     const name = (row) => artifactNameText(String(row.path)) + (row.files ? ` (${fileCountText(row.files)})` : '');
     const names = rows.slice(0, RESULT_FILE_ROWS).map(name);
     const more = total - names.length;
     if (more > 0) names.push(fmt('… {count} more', { count: number(more) }));
-    const reasons = rows.map((row) => `${name(row)}: ${row.reason}`).join('\n');
-    return `<span class="md-li" title="${escapeHtmlAttr(reasons)}">${escapeHtml(
-        fmt('Not included in the result: {names}', { names: names.join(', ') }))}</span>`;
+    const reasons = rows.map((row) => fileRow(escapeHtml(`${name(row)}: ${tx(LEFT_OUT_REASONS[row.reason] || row.reason)}`)));
+    return `<details class="ui-disclosure md-li"><summary>${escapeHtml(
+        fmt('Not included in the result: {names}', { names: names.join(', ') }))}</summary><div>${reasons.join('')}`
+        + `<span class="md-li">${escapeHtml(tx('Leaving a file out of the result does not delete it from the folder.'))}</span></div></details>`;
 }
 
 // Saved work and earlier captures that explain a gap stay reachable ahead of the ordinary file preview.

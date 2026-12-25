@@ -1142,8 +1142,11 @@ def _assign_before_capacity():
             for task in _pool().PENDING:
                 if fenced and not resumes_on_lane(task) or _pool()._invalid_depth_deferred(task, unresolved_invalid_id_set):
                     continue  # (a fenced pool's own rows wait for Restart)
-                if not _asked(task, remaining) or _PAID_AT_LIMIT.get(str(task.get("id") or "")) is not True:
+                task_id = str(task.get("id") or "")
+                if not _asked(task, remaining) or _PAID_AT_LIMIT.get(task_id) is not True:
                     continue  # owner 2A: $0 work is neither paused nor stripped of its grant; undecided waits a tick
+                if task_id in _pool().STOP_OWED:
+                    continue  # its accepted Stop writes the end, with the last draft
                 if isinstance(task.get("_budget_pause_resume"), dict):
                     # Money vanished between the grant and this dispatch: the
                     # single-use grant returns to its exact pause, never to a
@@ -1153,7 +1156,6 @@ def _assign_before_capacity():
                     revoke_exact_budget_resume(task, "budget_exhausted_before_dispatch")
                     queue.persist_queue_snapshot(reason="budget_exact_resume_revoked")
                     continue
-                task_id = str(task.get("id") or "")
                 cost_fields = _pool().reconstruct_task_cost(task_id, fields=True, drive_root=_payer(task))
                 if cost_fields.get("cost_accounting_status") != "available":
                     log.error("Budget pause blocked: task attempt history unavailable for %s", task_id)
@@ -1161,7 +1163,9 @@ def _assign_before_capacity():
                 from supervisor.restart_retention import returned_before_body
                 from supervisor.restart_returns import its_places_alone
 
-                returned = returned_before_body(task) or {}
+                returned = returned_before_body(task)
+                if returned is None:
+                    continue  # unreadable this once: it proves nothing, and the row waits for the next pass
                 seed = bool(returned.get("seed_return"))  # D5: its given-back attempt never put
                 retry_lineage = bool(
                     int(task.get("_attempt") or 1) > 1 and not seed

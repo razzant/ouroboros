@@ -288,12 +288,12 @@ test('the typed capture gap keeps earlier rows out of the ordinary limit even wi
 test('a file left out of the result is named in the Files row', () => {
     const record = { groupId: TASK, items: [] };
     const manifest = { kind: 'workspace_patch_manifest', name: 'workspace_patch.json', size: 10, status: 'ready',
-        left_out: Array.from({ length: 9 }, (_, index) => ({ path: index ? `big${index}.bin` : 'a<b>.env', reason: 'why',
+        left_out: Array.from({ length: 9 }, (_, index) => ({ path: index ? `big${index}.bin` : 'a<b>.env', reason: index ? 'why' : 'dotenv secret',
             ...(index === 1 && { files: 2 }) })), left_out_total: 12 };
     assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [manifest] }), true);
     const html = render(record.items[0].resultArtifacts);
-    assert.match(html, /Not included in the result: a&lt;b&gt;\.env, big1\.bin \(2 files\), .*big7\.bin, … 4 more<\/span>/);
-    assert.match(html, /title="[^"]*big8\.bin: why/);
+    assert.match(html, /<summary>Not included in the result: a&lt;b&gt;\.env, big1\.bin \(2 files\), .*big7\.bin, … 4 more<\/summary>/);
+    assert.match(html, /• a&lt;b&gt;\.env: may hold passwords or keys<.*• big8\.bin: why<.*does not delete it from the folder/);
     // A result that left nothing out, or was written before the fact was kept, says nothing of it.
     assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [{ ...manifest, left_out: undefined }] }), true);
     assert.doesNotMatch(render(record.items[0].resultArtifacts), /Not included/);
