@@ -831,7 +831,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                              "lane1": [], "lane2": [], "told": [], "project_words": None, "newest": "", "sealed_by": []}
     if entries and spec.role not in DELEGATED_FOCUS_ROLES:  # S1: what a page in my finishing response covers here
         facts["newest"] = chat_chain.format_address(max(entries, key=entry_reader_rank)[0])
-    counts, facts["sealed_by"] = room_seals(store, room, label)
+    counts, facts["sealed_by"] = room_seals(store, room)
     facts["facts"].update(counts)
     if spec.room_page:
         units = {unit.record_id: unit for unit in memory_inventory.legacy_units(store, root)}
@@ -911,7 +911,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     notes = (_notes_by_room(store) if integrating or spec.other_conversations else
              _notes_by_room(store, spec.room_id) if spec.room_id is not None else {})
     gaps, quiet, sealed, ordered_seals = {}, {}, {}, set()  # gaps by room: ``room_appearances.GAP_DETAILS``
-    waiting, projects, lost = {}, [], {}
+    by_room, waiting, projects, lost = {}, {}, [], {}
     if spec.other_conversations:  # running works and closure notices (``closed.delivery``) of my other conversations
         from ouroboros.projects_registry import list_projects
 
@@ -921,14 +921,14 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                                                       sealed_rooms=memory_inventory.conversation_seal_rooms(notes, projects))
     elif spec.room_id is not None:  # the room's facts are counted from its open rows whatever the view prints of them
         by_room = {spec.room_id: memory_inventory.open_room_rows(root, spec.room_id, gaps=gaps.setdefault(spec.room_id, set()))}
-    else:
-        by_room = {}
     grouped()  # widening is complete; the remaining readers can reuse accepted room answers
     # The authors of rows written before the lineage epoch, read at once for every room (not one task at a time).
     for source in (by_room, quiet):
         warm_lineage(lineage, ((meta, pos) for entries in source.values() for _address, meta, pos in entries))
+    from ouroboros.memory_sealing import held_finishes
     from ouroboros.memory_view_work import bind, gists
-    summaries, proofs = gists(by_room, chat_chain.format_address, quiet, sealed)
+    held = held_finishes(root, by_room) if spec.room_lanes or spec.other_conversations else {}
+    summaries, proofs = gists(held, chat_chain.format_address, by_room, quiet, sealed)
     room = (_capture_room(store, root, spec, label, by_room.get(spec.room_id, []), notes, lineage, story, gaps, summaries=summaries)
             if spec.room_id is not None else None)
     marks = store.active_marks(None) if spec.marks != "none" or integrating else None
@@ -1478,8 +1478,8 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
     if drawn() == 1:
         put(("nothing",), lambda: ["", "Nothing open, retold or noted in this room."])
     put(("now",), lambda: ["", "### This room now", _facts_text(room["facts"])], "room_facts", [room["facts"]])
-    for n, item in enumerate(room.get("sealed_by") or ()):
-        put(("sealed", n), lambda: [tellings.sealed_line(item)], "sealed_by", [item], "address")
+    if sealed := room.get("sealed_by"):
+        put(("sealed",), lambda: [tellings.sealed_line(sealed, room["room_id"])], "sealed_by", sealed, "address")
 
 
 def render_room(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, floor_note: str = "", observe=None, part=_rendered,

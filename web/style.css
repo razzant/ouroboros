@@ -1188,6 +1188,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .chat-question-nav:not(:disabled):active { filter: var(--press); }
 .chat-question-nav[hidden] { display: none; }
 .chat-question-nav:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.chat-question-nav[aria-expanded="true"] { border-color: color-mix(in srgb, currentColor 45%, transparent); }  /* its list is open */
 .chat-question-nav-arrow.down { transform: rotate(180deg); }
 .chat-toolbar-row[data-owner-solo] .chat-question-nav { display: none; }
 @container composer (max-width: 460px) {
@@ -7329,7 +7330,7 @@ button.card-model-fact {
 }
 .card-model-refusal-words { flex: 1 1 16ch; min-width: 0; overflow-wrap: anywhere; }
 .card-model-acts { display: flex; flex: 0 0 auto; flex-direction: column; }
-.card-model-act {
+:is(.card-model-act, .waiting-row) {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
@@ -7347,15 +7348,24 @@ button.card-model-fact {
     cursor: pointer;
 }
 @media (hover: hover) {
-    .card-model-act:hover { background: var(--menu-item-hover); }
+    :is(.card-model-act, .waiting-row):hover { background: var(--menu-item-hover); }
 }
 @media (pointer: coarse) {
-    .card-model-act { min-height: var(--touch-target-min); align-content: center; }
+    :is(.card-model-act, .waiting-row) { min-height: var(--touch-target-min); align-content: center; }
 }
-.card-model-act:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+:is(.card-model-act, .waiting-row):focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
 .card-model-act-label { flex: 0 0 auto; font-weight: 500; }
 /* What the act does goes under its name where the line cannot hold both. */
 .card-model-act-sub { flex: 1 1 14ch; min-width: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; overflow-wrap: anywhere; }
+/* What waits for the owner (main_waiting.js), in the same sheet: wider, since a row is a title that wraps, and an
+   action's quiet line under it says what it needs. */
+.waiting-sheet:not([data-sheet]) { width: min(560px, var(--ui-popup-max-width)); max-height: min(580px, var(--ui-popup-max-height)); }
+.waiting-sheet > .ui-popup-body { grid-auto-rows: max-content; }  /* a list taller than the sheet scrolls; its rows never shrink */
+.waiting-sheet .chat-model-section { padding-bottom: var(--space-1); }
+.waiting-row { align-content: center; }
+.waiting-title, .waiting-need { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; text-wrap: pretty; }
+.waiting-title { font-weight: 500; }
+.waiting-need { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 
 
 /* Trays (DESIGN.md design bible; an object is ui.css .ui-card, which every card takes in its markup). Inside an object

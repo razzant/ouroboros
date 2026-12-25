@@ -1247,7 +1247,8 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
     requested_effort = str(effort or "").strip().lower()
     if requested_effort and requested_effort not in EFFORT_SCALE:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown effort: {effort}. Valid: {', '.join(EFFORT_SCALE)}")))
-    from ouroboros.tools.control_models import cited_switch_outcome, own_switch_outcome, refuse, tactical_switch_refusal
+    from ouroboros.tools.control_models import (
+        beyond_main_and_light, cited_switch_outcome, own_switch_outcome, refuse, tactical_switch_refusal)
 
     if ro_arg_err := switch_model_route_options_args_error(route_options, route_scope, route):
         return refuse(ctx, ro_arg_err)
@@ -1286,8 +1287,7 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         # read as before.
         printed = {local_lane_label(*rt): rt for rt in map(route_choice.following_route, ("light", "main")) if rt[1]}
         if model not in available and model not in printed:
-            offered = [*available, *(label for label in printed if label not in available)]  # every name it takes
-            return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown model: {model}. Available: {', '.join(offered)}")))
+            return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=beyond_main_and_light(model)))
         use_local = False
         if model in printed:
             model, use_local = printed[model]
@@ -1330,8 +1330,7 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
     if not changes:
         if ro_note:
             return f"{effort_note}\n{ro_note}".strip() if effort_note else ro_note
-        return effort_note or (f"Current available models: {', '.join(available)}. Pass model and/or effort to switch, "
-                               "or primary='return'/'wait' to go back to this turn's primary route.")
+        return effort_note or beyond_main_and_light()
     if (requested_primary or model) and ctx.active_model_override != getattr(ctx, "active_model", None):
         ctx._pending_handover_reason = "mind_switch"
     summary = f"OK: switching to {', '.join(changes)} on next round." + (f" {effort_note}" if effort_note else "")

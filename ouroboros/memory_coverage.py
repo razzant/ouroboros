@@ -23,6 +23,7 @@ from ouroboros.chronicle_quotes import same_words
 from ouroboros.chronicle_rules import own_draft
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_reading import ProjectChats, inside, needs_exact_span, row_keys
+from ouroboros.memory_sealing import in_view_over
 from ouroboros.memory_view_account import kept_quotes
 
 
@@ -391,11 +392,6 @@ def owner_words(root: Any, author: Mapping[str, Any], lineage: Optional[Mapping[
     def codes(addresses: Iterable[str]) -> set:
         return {code for address in addresses for code in (address, "#" + address.rpartition("#")[2])}
 
-    def top(ident: str) -> str:  # the record in view over this one, or itself
-        while over := store.holder_of(ident):
-            ident = over
-        return ident
-
     @cache
     def shown(ident: str) -> List[Tuple[Any, ...]]:  # my human's quotes a record puts in view, its own or kept from below
         record = store.get(ident) or {}
@@ -407,14 +403,14 @@ def owner_words(root: Any, author: Mapping[str, Any], lineage: Optional[Mapping[
         found = [(None, entry) for entry in [judged(root, {"address": name, "text": ""})[1]] if entry and mine and name not in missed]
         for holder in store.row_holders({room: [entry[0]["row_sha256"]] for room, entry in open_words(
                 root, found, lineage, every=True)}).values():
-            return f"told already; if its quote still stands on {top(holder)}, a telling over that record names it"
+            return f"told already; if its quote still stands on {in_view_over(store, holder)}, a telling over that record names it"
         return ("a helper names none" if not mine else "not shown to me whole nor read" if name in missed else
                 "no message of my human's open here; without over, only a whole address names one")
 
     store, lineage, mine, entries = ChronicleStore(root), lineage or {}, author.get("kind") == "mind", list(entries)
     names, said = [str(name).strip() for name in told], [(quote, *judged(root, quote)) for quote in quotes]
     his = [(format_address(entry[0]), room, entry) for room, entry in open_words(root, entries, lineage, every=True)]
-    below = [each for ident in held for over in [top(ident)] for each in shown(ident) if over == ident or each[3] is not None
+    below = [each for ident in held for over in [in_view_over(store, ident)] for each in shown(ident) if over == ident or each[3] is not None
              and any(there[1] == each[1] and there[3] is not None for there in shown(over))]  # under another record: what that shows whole
     whole = {address for _quote, address, _entry, words in said if words is not None}
     named = {address for address in (*(each[0] for each in his), *(each[1] for each in below))

@@ -865,7 +865,9 @@ def review_result(record: Dict[str, Any], *, reused: bool, cost: Optional[Dict[s
         "review_reference": {"record_id": str(record.get("record_id") or ""),
                              "task_id": str(record.get("task_id") or ""),
                              "surface": record.get("surface") if record.get("surface") in SINGLE_QUESTION else "change"},
-        "aggregate": str(verdict.get("aggregate") or ""), "per_question": dict(verdict.get("per_question") or {}),
+        "aggregate": str(verdict.get("aggregate") or ""),  # and why, in words where no verdict formed
+        "reason": NOT_PERFORMED_PHRASES.get(reason := str(verdict.get("reason") or ""), reason),
+        "per_question": dict(verdict.get("per_question") or {}),
         "per_row": dict(verdict.get("per_row") or {}),  # each seat's own verdict word, as the record reduced it
         "quorum": dict(verdict.get("quorum") or {}), "panel": {**dict(record.get("panel") or {}), **models},
         **({"panel_answers": answers} if answers else {}),

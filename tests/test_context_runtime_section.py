@@ -77,8 +77,8 @@ def test_an_install_with_nothing_to_show_has_no_schedule_block(tmp_path):
     assert "scheduled_tasks" not in runtime()
     idle = {"id": "idle", "enabled": False, "trigger": {"type": "cron", "expr": "0 9 * * *"}}
     path.write_text(json.dumps({"tasks": [history, idle]}), encoding="utf-8")
-    assert runtime()["scheduled_tasks"] == {"standing": [], "attention": [], "one_shots": [], "omitted_count": 0,
-                                            "inactive_standing_count": 1, "pointer": "manage_schedules(action='list')"}
+    assert runtime()["scheduled_tasks"] == {"standing": [], "one_shots": [], "attention": [],
+                                            "switched_off_count": 1, "pointer": "manage_schedules(action='list')"}
 
 
 @pytest.mark.parametrize("enforcement", ["blocking", "advisory"])

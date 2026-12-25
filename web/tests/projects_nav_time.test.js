@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { applyPayload, CODE_PREFIX, setMissTransport } from '../modules/i18n.js';
 import { rowLine, whenWords } from '../modules/projects_nav.js';
-import { absoluteTime, clockTime, dayTime, formatMsgTime, listTime, sinceLocalTime, terminalTimeNote } from '../modules/utils.js';
+import { absoluteTime, clockTime, dayHeading, dayTime, formatMsgTime, listTime, sinceLocalTime, terminalTimeNote } from '../modules/utils.js';
 
 setMissTransport(() => Promise.resolve(null));
 const EN = { language: '', english: true, revision: 0, entries: {} };
@@ -40,6 +40,18 @@ test('a row says its time by the calendar: the clock today, Yesterday, a weekday
     assert.equal(say('2025-12-03T10:00:00Z'), 'Dec 3, 2025', 'another calendar year: with its year');
     assert.equal(say('2026-11-29T10:00:00Z'), '13:00', 'a clock ahead of this one stays a clock');
     for (const unreadable of ['', null, undefined, 'nope']) assert.equal(say(unreadable), '', String(unreadable));
+});
+
+test('the day over a list\'s rows is Today, Yesterday, then the day itself, in the interface language', (t) => {
+    inZone(t, 'Europe/Moscow');
+    inLanguage(t, EN);
+    const said = ['2026-11-28T21:12:00Z', '2026-11-28T20:40:00Z', '2026-11-26T15:02:00Z', '2025-12-03T10:00:00Z', '2026-11-29T10:00:00Z', ''];
+    const over = () => said.map((at) => dayHeading(at, NOW));
+    assert.deepEqual(over(), ['Today', 'Yesterday', 'Nov 26', 'Dec 3, 2025', 'Today', ''], 'a named day never shrinks to a weekday');
+    assert.equal(dayHeading(Date.parse('2026-11-26T15:02:00Z'), NOW), 'Nov 26', 'the feed\'s own milliseconds read alike');
+    assert.equal(dayHeading(0, NOW), '', 'no time is no day');
+    applyPayload({ ...RU, entries: { ...RU.entries, [CODE_PREFIX + 'time.today']: { text: 'Сегодня' } } });
+    assert.deepEqual(over().slice(0, 2), ['Сегодня', 'Вчера']);
 });
 
 test('midnight turns today into Yesterday with no read of its own', (t) => {
