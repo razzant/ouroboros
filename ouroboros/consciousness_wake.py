@@ -46,7 +46,7 @@ from ouroboros.dialogue_provenance import (dialogue_speaker, is_presence_task, o
                                            reaction_note, render_memory_row, render_row_text, row_author,
                                            wordless_reaction)
 from ouroboros.host_notice import coalesce_wake_host_events, standalone_host_row
-from ouroboros.project_naming import summary_stands_as_name, work_shown_name
+from ouroboros.project_naming import work_shown_name
 
 log = logging.getLogger(__name__)
 
@@ -480,8 +480,7 @@ def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any
     status = str(row.get("status") or result.get("status") or "settled")
     cost = result.get("accounted_upper_bound_usd", result.get("cost_usd"))
     cost_text = f", ${float(cost):.2f}" if isinstance(cost, (int, float)) else ""
-    name = "" if summary_stands_as_name(result) else work_shown_name(result)  # its card's name; a gist's sentence is no name
-    title = _clip_preview(name or result.get("description") or result.get("text") or row.get("text"), 100)
+    title = _clip_preview(work_shown_name(result) or result.get("description") or result.get("text") or row.get("text"), 100)
     project = str(row.get("project_id") or result.get("project_id") or "")
     where = f" in project {projects.get(project, project)}" if project else ""
     summary = f": {result['wake_summary']}" if result.get("wake_summary") else ""
