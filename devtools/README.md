@@ -51,10 +51,13 @@ require separate evidence.
 
 ## Memory consolidation over a period
 
-`memory_report.py --data ROOT [--since DAY] [--until DAY] [--json]` reads the event and tool logs
-every install keeps and reports starts against the window, long-term writes, and what a fold freed
-and cost, so changes to folding and to memory can be compared by numbers. It is read-only, prints no
-text or identities, and its `--help` states each count and what it leaves unmatched.
+`memory_report.py --data ROOT [--since DAY] [--until DAY] [--room ID] [--json]` reads the event and tool
+logs and the chronicle every install keeps, and prints one line a day: how much one room's memory weighs at
+a start, the share of input the provider served from its cache, how much was retold, how many folds were
+asked for. The sections under it hold the breakdowns by role, model and kind and say what these logs cannot
+show. Run it for the time before a change and after it, with the same `--room`. It is read-only and prints
+no text and no identities; `--help` states each count. A busy install's fortnight can be ten gigabytes of
+logs: run it at low priority or on a copy.
 
 ## Test-retirement instruments
 
