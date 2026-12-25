@@ -163,7 +163,7 @@ ouroboros/ — agent core and shared runtime (§6)
   routing_wait.py — receipt waits, shared routing-act projection (§3)
   outcomes.py — typed multi-axis outcome/objective authority (§10.1)
   outcome_receipt_store.py — verification-receipt store; zero-run writes `incomplete`/`unknown` only (zero-run "complete" is unverifiable self-report)
-  depth_evidence.py — pure `requested_depth`/permitted/attempted/achieved projection
+  depth_evidence.py — the one parser of a task's lineage depth
   _outcome_receipts.py, _outcome_tool_errors.py — canonical receipt identity (§10.16); tool-error vocabularies (re-exported by `outcomes.py`)
   code_intelligence.py, code_intelligence_architecture.py — derived inventory cache (no bodies); pinned domain/contract facts (Code navigation)
   code_intelligence_module_map.py — `module_map`, only under the named prefix (Code navigation)
@@ -372,7 +372,7 @@ ouroboros/ — agent core and shared runtime (§6)
   argv_budget.py — ARG_MAX byte admission (argv + env; checked by `skill_exec`)
   workspace_executor.py, workspace_executor_paths.py, docker_process_observer.py — executor backends/output paths; docker_process_observer.py needs `sh`, `cat`, `/proc` (§9)
   deliverables_paths.py — lexical/case-folded Deliverables views
-  tool_capabilities.py — SSOT for core, inert-read, untruncated, browser, Presence-memory tool sets
+  tool_capabilities.py — SSOT for core, child, inert-read and browser tool sets
   tool_access.py — ToolProfile × ResourceRoot × Operation matrix, closed-enum `required_capabilities`
   tool_access_types.py, tool_access_roots.py, tool_access_paths.py, tool_access_user_files.py, tool_access_reads.py — matrix types/roots; inherited reads, separate action authority (§6 Resource roots and physical file identity)
   tool_policy.py — round-one visibility, Nano standing set (others: tool_capabilities.py)
@@ -418,7 +418,7 @@ ouroboros/ — agent core and shared runtime (§6)
   extension_loader.py, extension_process_runner.py — in-process `PluginAPIImpl`/child proxies; child processes (scrubbed env, per-skill deps, timeouts) (§13)
   extension_route_stream.py — stdio ASGI stream for out-of-process routes (§3)
   extension_ui_validation.py, extension_widget_assets.py, extension_contributions.py — widget/contribution schema, asset capture, manifest staging (§3)
-  extension_isolated_deps.py — non-reentrant `sys.path` leases; the RLock serializes cache sweeps, not plugin execution (§13)
+  extension_isolated_deps.py — a skill's packages on its one-call child's path; one lock per skill for its handlers (§13)
   extension_plugin_api.py, extension_registry_state.py, extension_liveness.py, extension_child_catalog.py, extension_import_staging.py, extension_surface_names.py — extension runtime (`PluginAPI`, §13)
   extension_routing.py — model router dispatch and invocation-bound model/source calls, including child stdio brokerage (§13)
   live_conversation.py, live_connections.py — `LiveHost`, connection admission, End and receipts (§13)

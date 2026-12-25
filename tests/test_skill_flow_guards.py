@@ -303,6 +303,11 @@ def test_skill_finalization_empty_text_preserves_canonical_response_and_user_tai
         def override_handler(self, _name, _handler):
             return None
 
+        def execute_result(self, name, args, *, check_types=False):
+            import pytest
+
+            pytest.fail(f"unexpected tool dispatch: {name}")  # bound by discovery, never called here
+
     class _LLM:
         def default_model(self):
             return "test-model"

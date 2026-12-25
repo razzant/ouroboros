@@ -1337,20 +1337,22 @@ class ClaudexorRuntimeManager:
 
         root = managed_runtime_root()
         lock_path = root / _INSTALL_LOCK_FILENAME
-        lock_fd = acquire_exclusive_file_lock(
-            lock_path,
-            timeout_sec=_INSTALL_LOCK_WAIT_SEC,
-            stale_sec=_INSTALL_LOCK_STALE_SEC,
-            metadata=f"pid={os.getpid()} version={pin.version} build_sha={pin.build_sha}\n",
-        )
+        take = functools.partial(
+            acquire_exclusive_file_lock, lock_path, stale_sec=_INSTALL_LOCK_STALE_SEC, outcome=(held := {}),
+            metadata=f"pid={os.getpid()} version={pin.version} build_sha={pin.build_sha}\n")
+        lock_fd = take(timeout_sec=_INSTALL_LOCK_WAIT_SEC, owner_aware_stale=True)  # a dead owner's is free at once
+        if lock_fd is None:  # its PID may be another program's by now: past an install's longest time its age frees it
+            lock_fd = take(timeout_sec=0)
         if lock_fd is None:
             command = ((self._resolve_node_toolchain(pin) if require_npm else self._resolve_node(pin, bundled=False))
                        if node_only else self._managed_cli_command() if require_npm else self._managed_command())
             if command:
                 return
+            if held.get("reason", "contention") != "contention":  # no access, an unreadable name: nobody is installing
+                raise ClaudexorRuntimeError(
+                    "runtime_install_lock_failed", f"no lock can be taken in {root}; check that this folder is writable")
             raise ClaudexorRuntimeError(
-                "runtime_install_in_progress", "another process is installing the managed runtime"
-            )
+                "runtime_install_in_progress", "another process is installing the managed runtime")
         self._installing = True
         try:
             if require_npm:
@@ -1360,11 +1362,7 @@ class ClaudexorRuntimeManager:
             if node_only:
                 return
             try:
-                command = (
-                    self._managed_cli_command()
-                    if require_npm
-                    else self._managed_command(probe=True)
-                )
+                command = self._managed_cli_command() if require_npm else self._managed_command(probe=True)
                 if command:
                     return
             except ClaudexorRuntimeError:
@@ -1560,13 +1558,15 @@ class ClaudexorRuntimeManager:
             ) from exc
 
     def _install_in_progress(self) -> bool:
-        if self._installing:
-            return True
+        from ouroboros.platform_layer import pid_is_alive
+
         lock = managed_runtime_root() / _INSTALL_LOCK_FILENAME
-        try:
-            return lock.is_file() and (time.time() - lock.stat().st_mtime) < _INSTALL_LOCK_STALE_SEC
+        try:  # a dead process's lock is no install, whatever its age
+            stamp = re.match(rb"pid=(\d+)", lock.read_bytes())
+            return self._installing or ((not stamp or pid_is_alive(int(stamp[1])))
+                                        and time.time() - lock.stat().st_mtime < _INSTALL_LOCK_STALE_SEC)
         except OSError:
-            return False
+            return self._installing
 
 
 _MANAGER: Optional[ClaudexorRuntimeManager] = None

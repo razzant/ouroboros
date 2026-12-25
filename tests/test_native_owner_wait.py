@@ -158,8 +158,8 @@ def test_bounded_wait_resumes_with_a_notice_that_names_the_recorded_assumption(t
     [notice] = messages
     assert notice["role"] == "user" and notice["content"].startswith("[SYSTEM NOTICE]")
     assert "within 5 minutes" in notice["content"]
-    assert "The question card stays open" in notice["content"]
-    assert "Proceed under your stated assumption: Keep the current layout" in notice["content"]
+    assert "The question stays open" in notice["content"]
+    assert "The assumption you stated with it: «Keep the current layout»" in notice["content"]
     assert not drain_owner_entries(tmp_path, ctx.task_id, set())  # no fabricated answer
     assert ctx._owner_wait_requested == "" and ctx._owner_wait_deadline_at == ""
     assert ctx._owner_wait_max_minutes == 0

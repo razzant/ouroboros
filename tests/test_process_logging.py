@@ -50,13 +50,25 @@ def _run(code: str, tmp_path: pathlib.Path, *, script: bool = False) -> subproce
 def test_server_bootstrap_writes_server_log_through_redacting_handlers(tmp_path):
     logs = tmp_path / "logs"
     completed = _run(f"""
-        import json, logging, pathlib, threading
+        import json, logging, pathlib, threading, time
         from ouroboros.observability import SecretRedactingLogFilter
+        from ouroboros import process_logging
         from ouroboros.process_logging import configure_process_logging
         configure_process_logging(drive_logs=pathlib.Path({str(logs)!r}))
         configure_process_logging(drive_logs=pathlib.Path({str(logs)!r}))  # idempotent
         root = logging.getLogger()
         logging.getLogger("probe").info("Authorization: Bearer sk-or-v1-{'a' * 64}")
+        def ask():
+            try:
+                raise ValueError("401 from https://me:sk-or-v1-{'b' * 64}@host.test/v1")
+            except ValueError as refused:
+                raise RuntimeError("the call failed") from refused
+        try:
+            ask()
+        except RuntimeError:
+            logging.getLogger("probe").error("first", exc_info=True, stack_info=True)
+            process_logging.RecordHandoff("probe").log(logging.getLogger("probe"), logging.ERROR, "second", exc_info=True)
+        process_logging.finish_record_handoffs(time.monotonic() + 30)
         for handler in root.handlers:
             handler.flush()
         print("STATE", json.dumps({{
@@ -74,6 +86,13 @@ def test_server_bootstrap_writes_server_log_through_redacting_handlers(tmp_path)
     assert state["httpx"] >= logging.WARNING
     server_log = (logs / "server.log").read_text(encoding="utf-8")
     assert "probe" in server_log and "a" * 64 not in server_log
+    # Logging adds an exception and a stack after the filter: the key they quote is masked, what failed and where is not.
+    assert "b" * 64 not in server_log + completed.stderr
+    for text in (server_log, completed.stderr):
+        for said in ("first", "second"):
+            told = text.partition(f"probe: {said}\n")[2]
+            assert "in ask" in told and "ValueError: 401 from https://" in told and "RuntimeError: the call failed" in told
+        assert "Stack (most recent call last):" in text
 
 
 def test_httpx_logger_quieted(tmp_path):
@@ -248,6 +267,13 @@ def test_worker_crash_goes_through_the_shared_appender_and_the_log(tmp_path, cap
     assert rows[-1]["type"] == "worker_crash" and rows[-1]["phase"] == "make_agent"
     assert rows[-1]["worker_id"] == 3 and rows[-1]["error"] == "RuntimeError('agent build failed')"
     assert "agent build failed" in rows[-1]["traceback"]
+    key = "sk-or-v1-" + "a" * 64
+    try:
+        raise ConnectionError(f"401 with {key}")
+    except ConnectionError as exc:
+        worker_process._log_worker_crash(3, tmp_path, "make_agent", exc, traceback.format_exc())
+    said = (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    assert key not in said and said.count("401 with ***REDACTED***") == 2, "the row keeps the reason, not the key"
     record = next(r for r in caplog.records if r.name == "supervisor.worker_process")
     assert record.exc_info[0] is RuntimeError
 

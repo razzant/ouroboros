@@ -331,7 +331,6 @@ def _publish_oop(loaded, drive_root, catalog, *, current_hash=None, expected_gen
         state_dir=drive_root / "state",
         settings_reader=lambda: {},
         granted_keys=[],
-        dependency_site_dirs_enabled=False,
         current_hash=current_hash,
         expected_generation=expected_generation,
     )

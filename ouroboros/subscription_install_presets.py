@@ -561,8 +561,8 @@ def factory_review_rows(doc: Mapping[str, Any]) -> List[Dict[str, Any]]:
     factory_default``, reads natively (the catalog's default delivery), and carries a non-empty
     effort: the document's ``OUROBOROS_EFFORT_REVIEW`` when it is on the scale, else ``high``
     (Astra F7). Ids are the first free ``review-<n>`` against the document's own catalog. Nothing
-    is read from the process environment; task actors are ``factory_actor_rows``, never a
-    reviewer template.
+    is read from the process environment but GigaChat's launch token (access, no setting); task
+    actors are ``factory_actor_rows``, never a reviewer template.
     """
     from ouroboros.config import EFFORT_SCALE
     from ouroboros.provider_models import (
