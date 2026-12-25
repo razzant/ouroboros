@@ -533,7 +533,8 @@ def go_before_ordinary_work() -> None:
         return
 
     def begin_risen(thread) -> None:
-        rise()
+        with suppress(Exception):  # whatever becomes of its place, a started thread does its work
+            rise()
         begin(thread)
 
     threading.Thread._bootstrap_inner = begin_risen

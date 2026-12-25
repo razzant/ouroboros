@@ -72,7 +72,8 @@ def test_the_server_tunes_its_interpreter_at_start(monkeypatch, tmp_path):
 
 def test_every_thread_of_the_server_rises_as_it_begins_and_a_refusal_changes_nothing(monkeypatch, caplog):
     """A plain thread, one whose class has its own ``run`` (the web server's pool) and an executor's rise once each and
-    do their work. A test's server never asks, and one the system refuses says so and starts as before."""
+    do their work, also where the call for it fails. A test's server never asks, and one the system refuses says so and
+    starts as before."""
     from concurrent.futures import ThreadPoolExecutor
 
     from ouroboros import platform_darwin_abi, server_entrypoint
@@ -81,10 +82,14 @@ def test_every_thread_of_the_server_rises_as_it_begins_and_a_refusal_changes_not
         def run(self):
             done.append("own run")
 
+    def rise():
+        risen.append(threading.current_thread())
+        raise PermissionError("a policy that forbids the call")
+
     risen, done, begin = [], [], threading.Thread._bootstrap_inner
     monkeypatch.setattr(threading.Thread, "_bootstrap_inner", begin)  # put back at the end
     monkeypatch.setattr(platform_darwin_abi, "IS_DARWIN", True)
-    monkeypatch.setattr(platform_darwin_abi, "rise_before_ordinary_work", lambda: lambda: risen.append(threading.current_thread()))
+    monkeypatch.setattr(platform_darwin_abi, "rise_before_ordinary_work", lambda: rise)
     monkeypatch.setenv("OUROBOROS_PYTEST_ACTIVE", "1")
     server_entrypoint.go_before_ordinary_work()
     assert threading.Thread._bootstrap_inner is begin, "a test's server"
