@@ -476,18 +476,17 @@ def unlink_lockfile(lock_path: pathlib.Path) -> None:
     _unlink_lock_path(pathlib.Path(lock_path), None)
 
 
-def open_path_external(path: pathlib.Path) -> None:
-    """Open a local path with the platform default application."""
+def open_path_external(path: pathlib.Path) -> "subprocess.Popen | None":
+    """Open a local path with the platform default application; the started helper's exit says whether there was one."""
 
     target = pathlib.Path(path)
     if IS_MACOS:
-        subprocess.Popen(["open", str(target)])
-    elif IS_WINDOWS:
-        os.startfile(str(target))  # type: ignore[attr-defined]
-    else:
-        from ouroboros.desktop_media import host_environment
+        return subprocess.Popen(["open", str(target)])
+    if IS_WINDOWS:
+        return os.startfile(str(target))  # type: ignore[attr-defined]  # raises when nothing opens it
+    from ouroboros.desktop_media import host_environment
 
-        subprocess.Popen(["xdg-open", str(target)], env=host_environment())
+    return subprocess.Popen(["xdg-open", str(target)], env=host_environment())
 
 
 def windows_process_search_paths() -> tuple[str, str, str, str, str | None] | None:
