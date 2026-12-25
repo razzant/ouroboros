@@ -94,8 +94,7 @@ def test_received_price_survives_stream_failure(isolated, phase, cost, envelope)
     with pytest.raises(type(failure)) as caught:
         run_driver(wire)
     assert caught.value is failure
-    # The async accounting custody wrapper re-emits cancellation; the original
-    # physical failure retains its usage and no caller receives a partial reply.
+    # The physical failure retains its usage and no caller receives a partial reply.
     assert failure.stream_usage["total_cost_usd" if envelope else "cost"] == cost
     rows = ledger_rows(isolated)
     assert len(rows) == 1  # No repeated generation after partial response or Stop.

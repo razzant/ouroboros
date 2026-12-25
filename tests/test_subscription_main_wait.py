@@ -688,7 +688,7 @@ def test_a_legacy_shaped_exchange_leaves_a_live_turn_untouched(setup, monkeypatc
 
 
 def test_an_opted_in_exchange_still_adopts_and_then_clears_the_turn(setup, turn_engine):
-    """Both entrypoints keep the opt-in contract the legacy guard sits beside."""
+    """The opt-in contract the legacy guard sits beside is kept."""
     _root, gateway, client = setup
     gateway.results = [{**result(), "nativeContinuation": deepcopy(TURN)}, result()]
     gateway.dispatch = ["response_received"] * 2

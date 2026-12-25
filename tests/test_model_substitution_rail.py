@@ -318,7 +318,7 @@ def test_a_repair_after_a_redo_never_brings_the_account_preference_back(setup, m
     assert gateway.uploads[2][0]["options"]["processingPreference"] == "standard"
 
 
-def test_the_account_preference_is_dropped_on_both_transports(setup):
+def test_the_account_preference_is_dropped_from_the_redo(setup):
     root, gateway, client = setup
     history = [
         {"role": "user", "content": "first"},
@@ -329,8 +329,6 @@ def test_the_account_preference_is_dropped_on_both_transports(setup):
     ]
     gateway.results = [substituted(), result(route=OTHER_ACCOUNT)]
     gateway.dispatch = ["response_received"] * 2
-    # The async loop offloads its blocking work to a thread, whose context is a
-    # copy: a preference dropped there would never reach the next request.
     client.chat(history, MODEL, None, "high")
     first, second = (payload for payload, _ in gateway.uploads)
     assert first["account"] == {"mode": "auto", "preferredProfileId": "account-a"}

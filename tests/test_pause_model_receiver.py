@@ -248,7 +248,7 @@ def test_claudexor_sender_acknowledges_and_closes_after_its_receiver_left():
             events.append(("close",))
 
     invocation = _ModelInvocation.__new__(_ModelInvocation)
-    invocation.gateway, invocation.io_lock = Gateway(), threading.Lock()
+    invocation.gateway = Gateway()
     invocation.operation_id, invocation.response_ref = "op-1", {"sha256": "abc"}
     invocation.retained, invocation.retention_error = {"manifest_ref": {"path": "x"}}, ""
     from ouroboros._usage_wait import close_unless_abandoned, late_transport_custody

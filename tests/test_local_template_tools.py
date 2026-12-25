@@ -960,7 +960,7 @@ def _native_route(monkeypatch):
 @pytest.mark.parametrize("model", ["pulled again with tools", "still without tools"])
 def test_removing_the_last_fallback_during_ps_requires_its_own_tag_read(install_http, monkeypatch, data_root,
                                                                        model):  # noqa: F811
-    """Read the live leave after /ps, through both LLMClient entry points, never the now-stale loaded runner."""
+    """Read the live leave after /ps, never the now-stale loaded runner."""
 
     without = model == "still without tools"
     server = _Ollama(["completion"], reply=lambda body: httpx.Response(400, json={

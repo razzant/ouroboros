@@ -1,6 +1,6 @@
 """Unbound sends that already raised retain unknown money, not a live writer.
 
-Real sync/async accounting, store, Continue admission/selection, owner Pause
+Real accounting, store, Continue admission/selection, owner Pause
 settlement and paused-task Resume run here. Provider outcomes are local
 callbacks; no provider is called.
 """

@@ -1,7 +1,7 @@
 """A send's host-measured time reaches the ledger bound to its own attempt, never through returned usage (#4951).
 
 A controlled clock runs the stamping modules 750 ms past the dispatch start, so every carried time is known to be
-the host's own, nonzero measurement: through sync and async JSON sends, sync and async streams, a refused send
+the host's own, nonzero measurement: through JSON sends, streams, a refused send
 (the Chat driver's and a direct Anthropic one's) and a late receipt, and on to ``inspect_route``. A provider's field
 of the same name is never read as timing.
 """

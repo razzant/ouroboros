@@ -1403,8 +1403,8 @@ def test_only_a_private_compatible_address_with_a_query_takes_the_query_form():
 @pytest.mark.parametrize("no_proxy", [False, True])
 def test_the_permitted_chat_and_its_read_name_one_connection(install_http, world, no_proxy):
     """The read that permits a compatible send keeps the base's own prefix and query verbatim (``_url``); the
-    client the route builds composes each path before the same query bytes, so on both transport lanes of both
-    clients the metadata reads and the permitted chat name one connection: one origin, one prefix, one query
+    client the route builds composes each path before the same query bytes, so on both transport lanes the
+    metadata reads and the permitted chat name one connection: one origin, one prefix, one query
     with its order, repeats and escapes."""
     from ouroboros.llm import LLMClient
 

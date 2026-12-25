@@ -1,6 +1,6 @@
 """Main's host clock line: sampled per new physical candidate, sealed with it, replayed once consumed.
 
-Real consumers only: the OpenAI-compatible sync/async ladder, Anthropic Messages,
+Real consumers only: the OpenAI-compatible ladder, Anthropic Messages,
 the local and GigaChat lanes, Claudexor invocations, the forced-final admission and
 ``call_llm_with_retry``'s canonical replay. Each physical send is checked at the
 ledger: the bytes measured and priced (the reservation row), sealed (the candidate

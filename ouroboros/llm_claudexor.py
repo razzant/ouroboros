@@ -13,7 +13,6 @@ import hashlib
 import json
 import re
 import logging
-import threading
 import time
 from typing import Any
 
@@ -617,7 +616,6 @@ class _ModelInvocation:
         self.create_stamp = None
         self.create_options: dict = {}
         self.credit_operations: list | None = [] if self.native_credit_boundary and not included_only else None
-        self.io_lock = threading.Lock()
         self.outage_episode = None
 
     def check_control(self, *, starting=False, before_create=False, before_upload=False):
@@ -1153,8 +1151,7 @@ class _ModelInvocation:
         return message, usage
 
     def close(self):
-        with self.io_lock:
-            gateway, self.gateway = self.gateway, None
+        gateway, self.gateway = self.gateway, None
         if gateway is not None:
             gateway.close()
 

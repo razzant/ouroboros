@@ -1,7 +1,6 @@
 """``transport``: the API provider double over a fresh data root and its usage scope.
 
-Its ``LLMClient`` reaches an SDK (sync and async) and the native ``requests`` lane that record each physical send and
-answer it "ok", so a module drives the real send ladder without importing another test module. Yields
+Its ``LLMClient`` reaches an SDK and the native ``requests`` lane that record each physical send and answer it "ok", so a module drives the real send ladder without importing another test module. Yields
 ``(root, client, sent)``."""
 
 import copy
