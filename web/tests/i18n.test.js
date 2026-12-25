@@ -1250,6 +1250,7 @@ test('the read behind the first socket open brings an update that landed before 
     const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
     const open = source.slice(source.indexOf("ws.on('open', ({ offerStateRead } = {}) => {"), source.indexOf("ws.on('close', () => {"));
     assert.match(open, /pendingBootRead\(\)\.then\(refreshDictionary\);/, 'app.js re-reads on every open, behind the boot read');
+    assert.match(source, /markBootRead\(apiClient\.uiI18n\(storedLanguage\(\)\)/, 'its first read names the language last shown');
     assert.match(source, /\.then\(\(i18n\) => setLanguage\(i18n\.language, i18n\)\.then\(\(\) => i18n\)\)/, 'and its boot read settles after the payload is applied');
 });
 
