@@ -114,7 +114,8 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
                                                      if manual in chapters] for path in paths}
     # a folder's own name is a common word, so ``_touched_names`` has none for it
     units, _skipped = _architecture_units(architecture.chapters, _touched_names(paths), resident_selectable=False)
-    sections = [source(path, text, why, section="" if title.startswith("opening block") else title, excerpt=bool(listing))
+    sections = [source(path, text, why, section="" if title.startswith("opening block") else title,
+                       excerpt=bool(listing) or path.endswith(LISTING))  # the words before a list's rows are no chapter either
                 for (listing, *_order), address, text, why in units for path, title in [address.split("#", 1)]]
     first = Counter(found[0] for found in owners.values() if found)
     others = Counter(manual for found in owners.values() for manual in found[1:] if manual not in first)
