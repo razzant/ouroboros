@@ -12,8 +12,8 @@ lock; the envelope stays the server's alone (only listings publish it), so a cal
 rewrites the listing every process adopts. A failed listing keeps the start of its open
 failing series (``listing_failing_since``) and a failed call its own (``latest_call.since``)
 on repeats; a record without one has an unknown start. Whether the server answered is seen
-where its message arrives (``answering_session``), before the SDK parses or checks it; the HTTP
-transport's own stand-in for a lost session is told apart there (``http_transport``).
+where its message arrives (``answering_session``), before the SDK parses or checks it, or where
+it refused the call's own POST over HTTP (``http_transport``).
 """
 from __future__ import annotations
 
@@ -232,9 +232,8 @@ def note_call(cfg: Any, *, ok: bool, code: str = "", method: str = "") -> None:
         log.debug("MCP call outcome mark failed for %s", getattr(cfg, "id", "?"), exc_info=True)
 
 
-# A connection's ``tools/call`` ids whose POST its HTTP transport answered itself: an HTTP 404 with no JSON-RPC
-# message, for which the SDK makes its own error ("Session terminated") that no server sent (``http_transport``).
-_HTTP_STANDINS: ContextVar = ContextVar("mcp_http_standins", default=None)
+# One connection's ``{"session": ...}``: the session whose call its HTTP transport carries (``http_transport``).
+_HTTP_CALLER: ContextVar = ContextVar("mcp_http_caller", default=None)
 
 # A notification POST its HTTP transport answered with an error status (#2528): the SDK's post writer
 # swallows its own ``raise_for_status`` error for a notification and closes the connection's streams, so
@@ -248,21 +247,23 @@ def answering_session(base: Any) -> Any:
     ``result`` or ``error`` with that call's id, seen as it arrives, before the SDK parses or checks it
     (``mcp_call_answered``). The server's ``error`` is its whole answer, so the call returns it as an ``isError``
     result in the server's words; a failure after an answer (a result the SDK refuses, a timeout or a close
-    during the SDK's output-schema listing) carries ``mcp_server_answered``. The SDK's
-    stand-ins for no answer never arrive so: a closed connection and a request timeout are made inside the
-    session, and an HTTP 404 to the call's POST is its transport's (``http_transport``). Every session of a
-    call, a task session's too, is built from this class and runs one call at a time."""
+    during the SDK's output-schema listing) carries ``mcp_server_answered``. The SDK's stand-ins for no answer
+    never arrive so: a closed connection and a request timeout are made inside the session. A refusal of the
+    call's POST is brought by its transport (``http_refusal``). Every session of a call, a task session's too,
+    is built from this class and runs one call at a time."""
     if base is None:
         return None
 
     class AnsweringSession(base):
         mcp_call_answered = False
-        _mcp_call_id = _mcp_call_error = None
+        mcp_call_refused = _mcp_call_id = _mcp_call_error = None
 
         async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
             # The call's tools/call is the next request this session sends: it takes the next id.
             self._mcp_call_id, self.mcp_call_answered = getattr(self, "_request_id", None), False
-            self._mcp_call_error = None
+            self._mcp_call_error = self.mcp_call_refused = None
+            if (caller := _HTTP_CALLER.get()) is not None:
+                caller["session"] = self
             try:
                 return await super().call_tool(*args, **kwargs)
             except BaseException as exc:
@@ -278,11 +279,33 @@ def answering_session(base: Any) -> Any:
             root = getattr(getattr(message, "message", None), "root", None)
             raw = getattr(root, "id", None)
             answered = getattr(self, "_normalize_request_id", lambda value: value)(raw) if raw is not None else None
-            if answered is not None and answered == self._mcp_call_id and answered not in (_HTTP_STANDINS.get() or ()):
+            if answered is not None and answered == self._mcp_call_id:
                 self.mcp_call_answered, self._mcp_call_error = True, getattr(root, "error", None)
             await super()._handle_response(message)
 
+        async def http_refusal(self, call_id: Any, error: Any, refused: "MCPCallRefused | None") -> bool:
+            """End the waiting call with the server's own ``error``, its answer like any other, or, where only an HTTP
+            status speaks, with ``refused``, which is no answer of the tool. False when the call is over already: over
+            SSE its answer comes on another stream and can be here before its POST ends."""
+            from mcp.shared.message import SessionMessage
+            from mcp.types import JSONRPCError, JSONRPCMessage
+
+            if self.mcp_call_answered or call_id != self._mcp_call_id:
+                return False
+            self.mcp_call_refused = refused
+            message = SessionMessage(JSONRPCMessage(JSONRPCError(jsonrpc="2.0", id=call_id, error=error)))
+            await (self if refused is None else super())._handle_response(message)
+            return True
+
     return AnsweringSession
+
+
+class MCPCallRefused(RuntimeError):
+    """The server refused a ``tools/call`` POST, or failed at it, by its HTTP status alone: the call is over, unanswered."""
+
+    def __init__(self, status: int, words: str) -> None:
+        self.may_have_begun = status >= 500  # a 4xx turns the request down; a server that fails may have begun it
+        super().__init__(f"HTTP {status} {words}")
 
 
 def _error_answer(error: Any) -> Any:
@@ -304,65 +327,95 @@ def with_answer(session: Any, exc: BaseException) -> BaseException:
 
 
 _POST_BODY = "ouroboros_mcp_post_body"  # a POST's own JSON body in ``httpx.Request.extensions``, which a redirect copies
-_POST_EXCHANGE = "ouroboros_mcp_post_exchange"  # opaque identity; follows this POST across redirects and auth replay
 
 
 def http_transport(opener: Any) -> Any:
-    """``opener`` (the SDK's Streamable HTTP or SSE transport) for one connection whose HTTP client notes each
-    ``tools/call`` POST answered with HTTP 404 (``_HTTP_STANDINS``, read by that connection's session), also at
-    the end of a same-origin 307/308 chain: the first hop keeps its body in its extensions, which every hop of the
-    chain carries while the redirected body is a stream httpx cannot read again, and notes a notification POST
-    answered with an error status for ``carrying_http_rejection`` to join to a failure of the closed-stream
-    family (``_HTTP_REJECTION``)."""
+    """``opener`` (the SDK's Streamable HTTP or SSE transport) for one connection whose HTTP client reads the final answer
+    to each POST: after a sign-in renewed on the way, and at the end of a same-origin 307/308 chain, whose later hops
+    carry the first one's body in their extensions because httpx cannot read a redirected body again. A refused
+    ``tools/call`` ends that call at once (``_end_refused_call``), where the SDK would break the whole connection, wait
+    for the call's timeout (SSE) or name a lost session (any 404). A refused notification is noted for
+    ``carrying_http_rejection`` to join to a failure of the closed-stream family (``_HTTP_REJECTION``)."""
     @contextlib.asynccontextmanager
     async def opened(*args: Any, httpx_client_factory: Any, **kwargs: Any) -> Any:
-        standins: set = set()
+        import httpx  # comes with the SDK
+
+        caller: dict = {}
         slot = _HTTP_REJECTION.get()
         if slot is not None:
             slot.clear()  # each connection explains only its own exchange; an older record is not this failure's cause
 
         def factory(*client_args: Any, **client_kwargs: Any) -> Any:
             client = httpx_client_factory(*client_args, **client_kwargs)
+            sends = client.send
 
-            async def keep(request: Any) -> None:
-                if request.method != "POST":
-                    return
-                if _POST_EXCHANGE not in request.extensions:
-                    request.extensions[_POST_EXCHANGE] = object()
-                elif slot and slot.get("exchange") is request.extensions[_POST_EXCHANGE]:
-                    # httpx is resending this POST (e.g. StoredBearer refreshed). Its earlier
-                    # response is no longer the transport's final response to this notification.
-                    slot.clear()
-                if _POST_BODY not in request.extensions:
-                    with contextlib.suppress(Exception):  # a body that is already a stream keeps no copy
-                        request.extensions[_POST_BODY] = request.content
-
-            async def note(response: Any) -> None:
-                if response.request.method != "POST" or response.status_code < 400:
-                    return
+            async def send(request: Any, **options: Any) -> Any:
+                with contextlib.suppress(Exception):  # a body that is already a stream keeps no copy
+                    request.extensions.setdefault(_POST_BODY, request.content)
+                response = await sends(request, **options)
+                if request.method != "POST" or response.status_code < 400:
+                    return response
                 try:
-                    sent = json.loads(response.request.extensions.get(_POST_BODY) or b"{}")
+                    sent = json.loads(request.extensions.get(_POST_BODY) or b"{}")
                 except Exception:  # noqa: BLE001 - an unreadable body names neither call nor stage
-                    return
-                if not isinstance(sent, dict):
-                    return
-                if response.status_code == 404:
-                    if sent.get("method") == "tools/call":
-                        standins.add(sent.get("id"))
-                    return
-                _note_rejected_notification(response, sent)
-            client.event_hooks["request"].append(keep)
-            client.event_hooks["response"].append(note)
+                    return response
+                if isinstance(sent, dict) and sent.get("method") == "tools/call":
+                    if await _end_refused_call(caller.get("session"), sent.get("id"), response):
+                        await response.aclose()  # one whose body broke off is open still
+                        return httpx.Response(202, request=response.request)  # the SDK's transport has nothing left to do
+                elif isinstance(sent, dict) and response.status_code != 404:  # the SDK tolerates a 404 there
+                    _note_rejected_notification(response, sent)
+                return response
+            client.send = send
             return client
 
-        token = _HTTP_STANDINS.set(standins)
+        token = _HTTP_CALLER.set(caller)
         try:
             async with opener(*args, httpx_client_factory=factory, **kwargs) as streams:
                 yield streams
         finally:
             with contextlib.suppress(ValueError):  # a generator closed from another context keeps its value
-                _HTTP_STANDINS.reset(token)
+                _HTTP_CALLER.reset(token)
     return opened
+
+
+async def _end_refused_call(session: Any, call_id: Any, response: Any) -> bool:
+    """End ``session``'s call with this HTTP refusal of its POST; False when what became of the call stays unknown.
+
+    A JSON-RPC ``error`` with the call's number is the server's answer whatever the status, as in the SDK's next major
+    version. Without one the status decides: the server turned the request down (4xx) or failed at it itself (500, 501),
+    and what it wrote, unless that is a page for a browser, says why. After a 408 or another 5xx the call may run still:
+    gateways, hosts and time limits inside a server answer so when they stop waiting for it (502, 503, 504, a CDN's 52x)."""
+    from mcp.types import ErrorData
+
+    if session is None:
+        return False
+    status, headers, text = response.status_code, response.headers, ""
+    over = status < 502 and status != 408
+    with contextlib.suppress(Exception):  # a body cut short leaves the status
+        await response.aread()
+        text = response.text.strip()
+    error, refused = _rpc_error(text, (call_id, str(call_id), *((None,) if over else ()))), None
+    if error is None:
+        if not over:
+            return False
+        after = f", Retry-After: {headers['retry-after']}" if "retry-after" in headers else ""
+        words = f": {text}" if text and "html" not in headers.get("content-type", "").lower() else ""
+        refused = MCPCallRefused(status, f"{response.reason_phrase}{after}{words}")
+        error = ErrorData(code=status, message=str(refused))
+    return await session.http_refusal(call_id, error, refused)
+
+
+def _rpc_error(text: str, numbers: tuple) -> Any:
+    """The JSON-RPC ``error`` a refused POST's body holds, if its number is one of ``numbers`` (None: it has none)."""
+    from mcp.types import ErrorData
+
+    try:
+        said = json.loads(text)
+        ours = said.get("jsonrpc") == "2.0" and said.get("id") in numbers
+        return ErrorData.model_validate(said["error"]) if ours else None
+    except Exception:  # noqa: BLE001 - not a message of the protocol
+        return None
 
 
 # A standard notification stage name: the observed fact kept for the failure note is only a stage
@@ -373,14 +426,14 @@ _NOTIFICATION_STAGE = re.compile(r"notifications/[a-z0-9_-]{1,60}\Z")
 def _note_rejected_notification(response: Any, sent: dict) -> None:
     """Record a notification POST the server answered with an error status (#2528). The SDK's post
     writer swallows its own ``raise_for_status`` error for a notification and closes the
-    connection's streams, so the failing operation names neither step nor status; 404 is the SDK's
-    own tolerated exception and never records. Only the observed standard stage and HTTP status are
-    kept — never a body, header or URL; a method that is not a plain standard name records nothing."""
+    connection's streams, so the failing operation names neither step nor status. Only the observed
+    standard stage and HTTP status are kept — never a body, header or URL; a method that is not a
+    plain standard name records nothing."""
     slot = _HTTP_REJECTION.get()
     method = sent.get("method")
     if slot is None or "id" in sent or not isinstance(method, str) or not _NOTIFICATION_STAGE.fullmatch(method):
         return
-    slot.update(method=method, status=int(response.status_code), exchange=response.request.extensions[_POST_EXCHANGE])
+    slot.update(method=method, status=int(response.status_code))
 
 
 def _rejection_note(slot: dict) -> str:
@@ -435,9 +488,20 @@ def call_answered(exc: BaseException) -> bool:
     return any(getattr(error, "mcp_server_answered", False) is True for error in _leaves(exc))
 
 
-# What a call that was handed over and brought no answer may have done: said of a timeout and of a lost connection alike.
+def call_over(exc: BaseException | None) -> bool:
+    """Whether the server is done with a failed call: it answered, or refused the call's own request over HTTP."""
+    return isinstance(exc, MCPCallRefused) or call_answered(exc)
+
+
+# What a call that was handed over and brought no answer may have done: said alike of a timeout, a lost connection and a
+# server that failed at it.
 UNKNOWN_OUTCOME = ("The remote outcome is unknown: side effects may already have happened, and remote cancellation is not "
                    "confirmed. Use the server-specific status/read tool, if available, to reconcile the operation before retrying.")
+
+
+def outcome_note(exc: BaseException, *, unsent: bool) -> tuple:
+    """That caution as the host's lines after a failed call; none if it never left or its server turned it down."""
+    return () if unsent or isinstance(exc, MCPCallRefused) and not exc.may_have_begun else (UNKNOWN_OUTCOME,)
 
 
 def call_no_send(exc: BaseException, *, joined: bool) -> tuple[bool, bool]:

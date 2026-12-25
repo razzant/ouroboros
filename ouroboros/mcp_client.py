@@ -600,9 +600,15 @@ async def _stdio_with_diagnostics(params: Any, cfg: MCPServerConfig, launch: Any
         with stderr:
             if launch is not None:  # a managed domain's server: its container side is the executor's record first
                 launch.adopt()
+            entered = False
             try:
                 async with stdio_client(params, errlog=stderr) as streams:
+                    entered = True
                     yield streams
+            except OSError as refused:
+                if not entered:  # the program is missing or cannot run: nothing is left of the start
+                    refused.mcp_unsent_joined = True
+                raise
             finally:  # a task session's file spans its task loop: a bounded tail, never the whole file
                 # Any failure after adoption may follow the CLI's spawn (the SDK can raise attaching its pipes), so
                 # the container side is settled, never abandoned: an unconfirmed end keeps the executor's record.
@@ -645,7 +651,7 @@ async def _http_with_guards(cfg: MCPServerConfig, *, pinned: bool = False):
     client_factory = bearer_client if bearer is not None else guard.client
     sse = cfg.transport == "sse"
     with _redacted_sdk_logs(cfg, "mcp.client.sse" if sse else "mcp.client.streamable_http", **({"pinned": True} if pinned else {})):
-        opened = mcp_catalog.http_transport(sse_client if sse else streamablehttp_client)(  # notes its own 404 stand-ins
+        opened = mcp_catalog.http_transport(sse_client if sse else streamablehttp_client)(  # tells a call it was refused
             cfg.url, headers=cfg.wire_headers(), httpx_client_factory=client_factory, auth=bearer)
         try:
             async with opened as streams:
@@ -808,18 +814,18 @@ async def _call_tool_async(
             raise
         try:
             return await asyncio.wait_for(pending, timeout=timeout_sec)
-        except WorkDomainUnsettled as exc:
-            if returned is None:  # no result was kept; the operation may have happened, an answer stays one
-                raise mcp_catalog.with_answer(used, exc)
-            return _replace_tool_result(returned, code="MCP_ERROR",
-                text=returned.text + "\n⚠️ The response above was received, but server cleanup is unconfirmed. "
-                "Do not repeat the completed call. " + str(exc), meta_updates={"backend_settled": False})
         except BaseException as exc:
-            if unsent_joined:
-                # wait_for replaces CancelledError with TimeoutError; carry proof,
-                # not exception-class inference, over that conversion.
+            if returned is not None and isinstance(exc, WorkDomainUnsettled):
+                return _replace_tool_result(returned, code="MCP_ERROR",
+                    text=returned.text + "\n⚠️ The response above was received, but server cleanup is unconfirmed. "
+                    "Do not repeat the completed call. " + str(exc), meta_updates={"backend_settled": False})
+            if isinstance(exc, Exception) and getattr(used, "mcp_call_refused", None):  # the rest only ended this connection
+                raise used.mcp_call_refused from None
+            if unsent_joined or not handed and cfg.transport != "stdio":
+                # Proof is carried, never read from the exception's class (wait_for turns a cancellation into a timeout).
+                # Nothing outlives a connection that never carried the call; a started local program may.
                 exc.mcp_unsent_joined = True
-            elif not handed and not getattr(exc, "mcp_unsent_joined", False):  # it never left (a server that is down); its end is not proven
+            elif not handed and not getattr(exc, "mcp_unsent_joined", False):  # never sent, but its server's end is not proven
                 exc.mcp_unsent_closing = True
             if returned is not None or getattr(used, "mcp_call_answered", False):  # answered; what came after ran out
                 exc.mcp_server_answered = True
@@ -1446,9 +1452,9 @@ class MCPManager:
 
         def exited(value: Any, error: Optional[BaseException]) -> None:
             # This invocation's local call is over, whatever its outcome. Only the server's answer, even one the
-            # client could not read, or a proven no-send ends the remote duty too; nothing is ever resent.
+            # client could not read or a refusal, or a proven no-send ends the remote duty too; nothing is ever resent.
             record_mcp_call_returned(prefixed_name)
-            if (error is None and value is not None) or mcp_catalog.call_answered(error) or unsent(error):
+            if (error is None and value is not None) or mcp_catalog.call_over(error) or unsent(error):
                 confirmed()
         restarted = ""  # a task session's one host note: this call ran on a new process (mcp_task_session)
         masks = [cfg]  # the last one masks this call's text; a task session appends a copy with its callback tokens
@@ -1516,7 +1522,7 @@ class MCPManager:
                                             meta_updates={"mcp_call_not_sent": True})
             mcp_catalog.note_failed_call(cfg, exc, method=tool.raw_name)  # a local refusal or interruption says nothing
             detail = _model_facing_result(cfg, tool.raw_name, f"⚠️ MCP_TOOL_ERROR: {_exception_text(exc, masks[-1])}")
-            note = () if not_sent or closing else (mcp_catalog.UNKNOWN_OUTCOME,)
+            note = mcp_catalog.outcome_note(exc, unsent=not_sent or closing)
             return ToolResult(status="error", code="MCP_ERROR", text="\n\n".join((detail, *note)),
                               producer_text=detail if note else None, host_annotations=note,
                               meta={"dynamic_provider": True, "mcp_call_not_sent": not_sent or closing,
@@ -1584,15 +1590,6 @@ def ensure_configured_from_settings(*, event_queue: Any = None) -> None:
 def configuration_changed(*, reason: str = "settings") -> None:
     """Called only by server-owned boot and Settings-save handlers."""
     get_manager().discovery.adopt_saved(configuration_event=reason)
-
-
-def refresh_all_background(*, reason: str = "settings") -> None:
-    get_manager().refresh_all_background(reason=reason)
-
-
-def call_mcp_tool(name: str, arguments: Dict[str, Any]) -> str:
-    """ToolRegistry sync call helper."""
-    return get_manager().call_tool(name, arguments or {})
 
 
 def _call_mcp_tool_result(name: str, arguments: Dict[str, Any], ctx: Any = None, check_types: bool = False) -> ToolResult:
