@@ -171,6 +171,14 @@ def placed_workspace(workspace, root, task_id, gateway, authority, target_root, 
     return IN_PLACE if own else "copy"
 
 
+def in_own_copy(ctx, reference, target_root) -> bool:
+    """Whether this in-place start (``reference``) works in its task's own private copy, whose facts are then true of it."""
+    from ouroboros.headless import native_capture_owner
+
+    return is_in_place_run({"resource_ref": reference}) and bool(
+        native_capture_owner(custody.custody_root(ctx), str(ctx.task_id or ""), target_root))
+
+
 def in_place_start(adopted_copy, target_root, service=None):
     """(snapshot, refusal, resource_ref, binding, prepared) for an in-place Git writer: no copy is made.
     ``service`` makes its disposable scratch (``subagent_work_order.session_service_directories``),

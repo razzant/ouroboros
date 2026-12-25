@@ -190,6 +190,7 @@ def test_an_in_place_start_works_in_the_write_root_and_records_the_choice(tmp_pa
     assert pathlib.Path(request["scope"]["root"]).resolve() == target
     assert "DELEGATED IN-PLACE BINDING" in request["instructions"]
     assert "never reset, clean, stash, check out or commit" in request["instructions"]
+    assert "PROJECT ENVIRONMENT" not in request["instructions"]  # this folder is nobody's private copy
     assert payload["workspace"] == "in_place" and "baseline_id" not in payload
     assert pathlib.Path(payload["execution_root"]).resolve() == pathlib.Path(payload["authority_target_root"]).resolve() == target
     assert "DIRECTLY in your write root" in payload["note"] and "undo through git" in payload["note"]
@@ -213,6 +214,7 @@ def test_a_start_that_names_no_place_makes_no_second_copy_of_a_private_one(tmp_p
     assert is_in_place_run(entry) is (placed == "in_place") and len(_records(tmp_path)) == (placed == "copy")
     root = pathlib.Path(request["execution"]["workspaceRoot"]).resolve()
     assert (root == _target(ctx)) is (placed == "in_place")
+    assert "PROJECT ENVIRONMENT" in request["instructions"]  # a private copy's facts, whichever of the two it works in
     if placed == "in_place":
         assert "DIRECTLY in your write root" in payload["note"] and "your host task's own folder" in request["instructions"]
         assert not any(word in payload["note"] + request["instructions"] for word in ("as you chose", "as it chose"))
