@@ -1,6 +1,6 @@
 // Runs after `vite build`. The build keeps ../docs (it also holds the handbook), so the files of earlier builds
 // would stay beside the new ones. This removes, from docs/assets, a hashed bundle that nothing built still loads,
-// and from docs/ui, docs/fonts and docs/media, a file that has left site/public.
+// and from docs/ui, docs/fonts, docs/media and the guide's folders, a file that has left site/public.
 // A bundle is kept when a built page, a published file with a stable name or another kept bundle names it (an
 // imported chunk). A file that site/public/assets also holds is one of those stable files and is never removed.
 import { readdir, readFile, rm } from "node:fs/promises";
@@ -52,7 +52,7 @@ while (unread.length) {
 const removed = built
   .filter((name) => hashedBundle.test(name) && !loaded.has(name) && !stable.has(name))
   .map((name) => join("assets", name));
-for (const dir of ["ui", "fonts", "media"]) {
+for (const dir of ["ui", "fonts", "media", "guide/scenes", "guide/fonts"]) {
   const kept = new Set(await names(join(siteRoot, "public", dir)));
   for (const name of await names(join(outRoot, dir))) {
     if (!kept.has(name)) removed.push(join(dir, name));

@@ -1,0 +1,115 @@
+{
+  "id": "computer",
+  "name": ["Управление компьютером и браузером", "Computer and browser control"],
+  "sub": [
+    "Работа Ouroboros в окнах программ на компьютере и во вкладках вашего Chrome.",
+    "Lets Ouroboros operate desktop apps on your computer and tabs in your Chrome."
+  ],
+  "min": 4,
+  "what": [
+    "Управление компьютером — это встроенный навык `Computer control`, который позволяет Ouroboros видеть окна, нажимать кнопки и вводить текст. Для сайтов без ваших входов есть встроенный браузер, а навык `Chrome (shared tab)` подключает вкладки вашего Chrome.",
+    "`Computer control` is a built-in skill that lets Ouroboros inspect windows, click controls, and type text on macOS, Linux, and Windows. A built-in browser stays separate from your logins, while the `Chrome (shared tab)` skill connects tabs in your own Chrome."
+  ],
+  "need": [
+    [
+      "На macOS: разрешения `Accessibility` и `Screen & System Audio Recording`.",
+      "On macOS: `Accessibility` and `Screen & System Audio Recording` permissions."
+    ],
+    [
+      "Для своего Chrome: расширение браузера Playwright Extension в нужном профиле.",
+      "For your Chrome: Microsoft’s Playwright Extension installed in that profile."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно, чтобы Ouroboros посмотрел на открытое окно, нажал кнопку или ввёл текст.",
+      "You want Ouroboros to inspect an open app window, click buttons, or type text."
+    ],
+    [
+      "Требуется работа на сайте внутри вашего Chrome с сохранёнными входами.",
+      "You want Ouroboros to act inside tabs of your own signed-in Chrome."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Проверьте навык `Computer control`", "Check that `Computer control` is on"],
+      "p": [
+        "Откройте `Settings` → `Extensions` и во вкладке `Skills` найдите `Computer control`. По умолчанию этот встроенный навык уже включён для macOS, Linux и Windows.",
+        "Open `Settings` → `Extensions` and check `Computer control` under `Skills`. It is built in and switched on by default for macOS, Linux, and Windows."
+      ]
+    },
+    {
+      "t": ["Выдайте разрешения на macOS", "Grant macOS permissions"],
+      "p": [
+        "Если macOS блокирует доступ к экрану или кликам, откройте `Privacy & Security` в `System Settings`. Включите Ouroboros в `Accessibility` и `Screen & System Audio Recording`.",
+        "If macOS blocks access, open `Privacy & Security` in `System Settings`. Enable Ouroboros under `Accessibility` and `Screen & System Audio Recording`."
+      ]
+    },
+    {
+      "t": ["Попросите выполнить действие на экране", "Ask for an action on the computer"],
+      "p": [
+        "Напишите в чате, в каком окне и что сделать. Клики и ввод проходят [[access|проверку действий]]. Перед опасными шагами Ouroboros должен спросить вас, но полной гарантии нет.",
+        "Say in chat which window to use and what to do. Clicks and typing pass [[access|Safety Supervisor]] checks. Ouroboros should ask you before risky steps, but this is not guaranteed."
+      ]
+    },
+    {
+      "t": ["Подключите свой Chrome", "Use your own Chrome"],
+      "p": [
+        "Установите из каталога навык `Chrome`, откройте его карточку и нажмите `Connect tools`. Когда Ouroboros пришлёт ссылку в чате, откройте её в Chrome, выберите вкладку и нажмите `Allow & select`.",
+        "Install the `Chrome` skill from the catalog, open its card and click `Connect tools`. When Ouroboros sends a link in chat, open it in Chrome, choose a tab and click `Allow & select`."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "На Windows `Computer control` работает только с элементами интерфейса и не делает снимки экрана или клики по координатам. Программы без таких элементов не видны.",
+      "On Windows, `Computer control` reads standard Windows interface elements and never takes screenshots or clicks coordinates. Apps and games without standard controls appear empty."
+    ],
+    [
+      "На Linux в среде Wayland не поддерживаются команды нажатия клавиш, получение списка окон и переключение на нужное приложение.",
+      "On Linux Wayland, key presses, window listing, and switching to a specific app window are not supported."
+    ],
+    [
+      "Встроенный браузер Ouroboros не видит ваши пароли и куки (данные входа на сайты). Навык `Chrome (shared tab)` работает только во вкладках, которыми вы поделились или которые он открыл в своей группе вкладок.",
+      "Ouroboros’s built-in browser has no access to your passwords or cookies. `Chrome (shared tab)` reaches signed-in sites only in tabs you share or tabs it opens in its tab group."
+    ],
+    [
+      "Одноразовая ссылка для подключения Chrome действует 15 минут. Для входа, кодов и оплаты напишите, что сделаете это сами: Ouroboros остановится и продолжит, когда вы скажете.",
+      "The one-time Chrome approval link expires in 15 minutes. For logins, codes, and payments, say you will do it yourself: Ouroboros stops and continues when you say."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "На macOS вместо окна на снимках видны только обои",
+        "macOS screenshots capture only the desktop wallpaper"
+      ],
+      "a": [
+        "Программе не выдано право на запись экрана. Включите Ouroboros в `System Settings` → `Privacy & Security` → `Screen & System Audio Recording`.",
+        "Screen recording permission is missing. Enable Ouroboros in `System Settings` → `Privacy & Security` → `Screen & System Audio Recording`."
+      ]
+    },
+    {
+      "q": ["Клики и ввод текста на macOS не срабатывают", "Clicks or typing fail on macOS"],
+      "a": [
+        "Нет доступа к управлению интерфейсом. Включите Ouroboros в `System Settings` → `Privacy & Security` → `Accessibility`.",
+        "Accessibility permission is missing. Enable Ouroboros under `System Settings` → `Privacy & Security` → `Accessibility`."
+      ]
+    },
+    {
+      "q": [
+        "Ссылка для подключения Chrome устарела или не подключается к вкладке",
+        "Chrome tab sharing fails or the link expired"
+      ],
+      "a": [
+        "Одноразовая ссылка действует 15 минут, или прежняя вкладка осталась занятой в браузере. Попросите новую ссылку в чате и выберите другую вкладку.",
+        "The one-time link expires after 15 minutes, or Chrome keeps the previous tab locked. Ask Ouroboros for a fresh link and choose another tab."
+      ]
+    }
+  ],
+  "rel": ["skills", "access", "mcp", "help"],
+  "keys": [
+    "скриншоты, кликер, мышка, клавиатура, автоматизация, рабочий стол",
+    "mouse, keyboard, GUI automation, desktop automation, remote clicks, accessibility tree"
+  ]
+}

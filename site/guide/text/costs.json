@@ -1,0 +1,139 @@
+{
+  "id": "costs",
+  "name": ["Расходы и лимиты", "Costs and limits"],
+  "sub": [
+    "Учёт платных вызовов моделей, квоты подписок и потолки трат.",
+    "Track paid model calls, check subscription quotas, and set spending limits."
+  ],
+  "min": 3,
+  "what": [
+    "Страница `Costs` показывает, сколько потрачено на модели, и хранит лимиты. Лимит — это потолок расходов на платные вызовы по API-ключам: когда он достигнут, новые платные вызовы останавливаются. Подписки в лимит не входят, у них своя квота.",
+    "The `Costs` page shows how much models have cost and holds your limits. A limit is a ceiling on paid API-key calls: when it is reached, new paid calls stop. Subscriptions do not count toward limits. They use their own quota."
+  ],
+  "need": [],
+  "when": [
+    [
+      "Нужно посмотреть траты по API-ключам в разбивке по моделям, провайдерам или задачам.",
+      "You want to see API key spending by model, provider, or task category."
+    ],
+    [
+      "Вы хотите изменить общий лимит, лимит одной задачи или лимит на фоновую работу за 24 часа.",
+      "You want to adjust the total budget, per-task limit, or 24-hour cap."
+    ],
+    [
+      "Задача или фоновая работа встали на паузу из-за лимита расходов.",
+      "A task or background work paused at a limit and needs to continue."
+    ]
+  ],
+  "table": {
+    "title": ["Лимиты расходов по умолчанию", "Default spending limits"],
+    "head": [
+      ["Лимит", "Limit"],
+      ["По умолчанию", "Default"],
+      ["Когда достигнут", "When reached"]
+    ],
+    "rows": [
+      [
+        ["`Total budget`", "`Total budget`"],
+        ["$200", "$200.00"],
+        ["Новые платные вызовы не запускаются", "New paid work is refused"]
+      ],
+      [
+        ["`One task`", "`One task`"],
+        ["$50", "$50.00"],
+        ["Задача и её субагенты встают на паузу", "The task and its subagents pause"]
+      ],
+      [
+        ["`Consciousness per 24 hours`", "`Consciousness per 24 hours`"],
+        ["$15 за последние 24 ч", "$15.00 (24h)"],
+        [
+          "Фоновая работа останавливается, пока не освободится лимит",
+          "Background work stops until budget frees"
+        ]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Откройте страницу `Costs`", "Open the `Costs` page"],
+      "p": [
+        "Нажмите на значок бюджета над чатом или откройте `Dashboard` → `Costs`. Сверху видны общий расход и траты фоновой работы за последние 24 часа, а кнопка `Details` раскрывает подробности.",
+        "Click the budget badge above the chat or open `Dashboard` → `Costs`. The top meters show total spend and background spend over the last 24 hours, and `Details` shows the breakdown."
+      ]
+    },
+    {
+      "t": ["Измените лимиты расходов", "Change the limits"],
+      "p": [
+        "В блоке `Budget limits` задайте общий лимит, лимит на задачу и на фоновую работу за последние 24 часа. Ограничения по шагам и времени находятся в `More limits`, а значения сохраняются сразу.",
+        "Under `Budget limits`, edit the total limit, one-task limit, and 24-hour background limit. Open `More limits` for step or time caps, and values save immediately."
+      ]
+    },
+    {
+      "t": ["Продолжите остановленную задачу", "Continue a paused task"],
+      "p": [
+        "Общий лимит повысьте в `Costs`, а лимит уже начатой задачи попросите поднять в чате, назвав сумму. Затем нажмите `Resume` на карточке задачи.",
+        "Raise the total limit in `Costs`. For a task already started, ask in chat to raise its limit and name the amount, then click `Resume` on the task card."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Подписки `Codex`, `Claude Code`, `Cursor` и `Antigravity` расходуют квоту аккаунтов и не входят в долларовые лимиты.",
+      "Subscriptions (`Codex`, `Claude Code`, `Cursor`, `Antigravity`) use account quotas and do not count toward dollar spending limits."
+    ],
+    [
+      "Лимит `Total budget` действует сразу, а изменение `One task` применяется со следующей новой задачи. Уже начатые запросы могут чуть выйти за лимит.",
+      "`Total budget` applies to new paid calls right away, while changing `One task` affects only new tasks. In-flight requests may exceed the limit slightly."
+    ],
+    [
+      "Вызовы без цены в каталоге записываются без суммы, а не как $0.00, чтобы итог не занижался.",
+      "Unpriced calls are recorded without a price instead of $0.00 so totals do not underreport spend."
+    ],
+    [
+      "Лимит `Consciousness per 24 hours` считается за последние 24 часа с текущего момента, а не от полуночи.",
+      "`Consciousness per 24 hours` uses a rolling 24-hour window rather than resetting at midnight."
+    ],
+    [
+      "Расходы одного проекта по дням показывает блок `By project and day` на странице `Costs`.",
+      "The `By project and day` block on the `Costs` page shows what one project cost on each day."
+    ],
+    [
+      "Если дорого обходятся проверки, уменьшите `Max review cycles` в `Settings` → `Permissions and checks`: это предел платных раундов проверки.",
+      "If reviews cost too much, lower `Max review cycles` in `Settings` → `Permissions and checks`: it caps paid review rounds."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "Платные задачи не запускаются из-за общего лимита",
+        "New paid work is refused at the total budget limit"
+      ],
+      "a": [
+        "Расход достиг лимита `Total budget`. Увеличьте его в `Dashboard` → `Costs` (или задайте 0, чтобы снять лимит), затем нажмите `Resume` на карточках задач.",
+        "Recorded spending reached `Total budget`. Raise it under `Dashboard` → `Costs` (or enter 0 for unlimited), then click `Resume` on paused tasks."
+      ]
+    },
+    {
+      "q": [
+        "Одна задача встала на паузу, хотя `Total budget` ещё не исчерпан",
+        "One task paused while `Total budget` still has funds"
+      ],
+      "a": [
+        "Задача вместе с субагентами достигла лимита `One task` (по умолчанию $50). Попросите Ouroboros в чате поднять лимит этой задачи и нажмите `Resume`.",
+        "The task and its subagents hit `One task` (default $50.00). Ask Ouroboros in chat to raise that task’s limit, then click `Resume`."
+      ]
+    },
+    {
+      "q": ["У некоторых вызовов не отображается стоимость", "Some model calls show without a price"],
+      "a": [
+        "Модель работала по подписке или через сервер без тарифа в каталоге. Сумма здесь не появится и не равна $0.00. Проверьте расход у провайдера.",
+        "The call used a subscription or a provider without catalog pricing. Its price may never appear and is not $0.00, so check your provider’s billing page."
+      ]
+    }
+  ],
+  "rel": ["models", "consciousness", "stop", "agents"],
+  "keys": [
+    "деньги, биллинг, токены, траты, потолок, цена, стоимость, квота",
+    "billing, tokens, expenditure, expense, cost limit, tariff, allowance"
+  ]
+}

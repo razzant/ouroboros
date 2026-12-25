@@ -1,0 +1,153 @@
+{
+  "id": "main",
+  "name": ["Main: главный чат", "Main: primary chat"],
+  "sub": [
+    "Главный чат с Ouroboros: разовые задачи, обзор проектов и ответы на их вопросы.",
+    "Your primary Ouroboros chat for one-off tasks, a project overview and answers to project questions."
+  ],
+  "min": 3,
+  "what": [
+    "Main (главный чат) — это ваша основная переписка с Ouroboros. Здесь вы даёте разовые задачи, спрашиваете о состоянии всех проектов сразу и отвечаете на вопросы из них.",
+    "Main is your primary conversation with Ouroboros. Here you give one-off tasks, ask about all projects at once and answer questions that come from them."
+  ],
+  "need": [],
+  "when": [
+    [
+      "Вы хотите задать общий вопрос или дать разовую задачу без создания проекта.",
+      "You want to ask a general question or start a one-off task without a project."
+    ],
+    [
+      "Нужно узнать состояние задач сразу во всех проектах.",
+      "You need an overview across all of your projects at once."
+    ],
+    [
+      "Задача в одном из проектов прислала вопрос и ждёт вашего ответа.",
+      "A task in a project sent a question waiting for your answer."
+    ]
+  ],
+  "table": {
+    "title": ["Чем Main отличается от проекта", "How Main differs from a project"],
+    "head": [
+      ["", ""],
+      ["Main (главный чат)", "Main Chat"],
+      ["Проект", "Project"]
+    ],
+    "rows": [
+      [
+        ["Для чего", "Purpose"],
+        ["Разовые задачи и обзор всех проектов", "One-off tasks and overview of all projects"],
+        ["Одна тема или большая задача", "One topic or one large task"]
+      ],
+      [
+        ["Переписка", "Conversation"],
+        [
+          "Своя, плюс вопросы из проектов и итоги задач, переданных в проекты",
+          "Its own, plus project questions and results of handed-over tasks"
+        ],
+        ["Своя переписка, ход задач и файлы", "Its own messages, task progress and files"]
+      ],
+      [
+        ["Рабочая папка", "Working folder"],
+        ["Нет", "None"],
+        [
+          "Новая, существующая или репозиторий Git (папка с историей)",
+          "New, existing or Git repository (folder with history)"
+        ]
+      ],
+      [
+        ["Модель, Context, Effort, Subagents", "Model, Context, Effort, Subagents"],
+        ["Свои настройки", "Its own settings"],
+        ["Копируются из Main, потом меняются отдельно", "Copied from Main, then changed per project"]
+      ],
+      [
+        ["Память", "Memory"],
+        ["Общая память Ouroboros", "Shared Ouroboros memory"],
+        ["Общая и заметки этого проекта", "Shared memory and project notes"]
+      ],
+      [
+        ["Лимиты расходов", "Spending limits"],
+        ["Общие на всю программу", "Shared across Ouroboros"],
+        ["Общие на всю программу", "Shared across Ouroboros"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Напишите запрос обычными словами", "Write your request in plain words"],
+      "p": [
+        "Откройте `Main Chat` вверху боковой панели и отправьте сообщение. Если в чате остались вопросы к вам, кнопка над полем ввода прокрутит ленту прямо к ним.",
+        "Click `Main Chat` at the top of the sidebar and send your message. If questions wait elsewhere in chat, the amber button above the message field scrolls straight to them."
+      ]
+    },
+    {
+      "t": ["Спросите сразу о всех проектах", "Ask about all projects at once"],
+      "p": [
+        "Спросите в Main о ходе задач сразу во всех проектах. Сюда сами приходят вопросы из проектов и итоги работы, переданной в проекты из Main, со ссылкой на нужный [[project|проект]].",
+        "Ask in Main about progress across all projects at once. Project questions and results of work handed over from Main arrive here with a link to the [[project|project]]."
+      ]
+    },
+    {
+      "t": ["Ответьте на карточку с вопросом", "Answer a question card"],
+      "p": [
+        "Когда Ouroboros нужно ваше решение, в чате появляется карточка с вопросом. Нажмите на вариант, и ответ сразу уйдёт, или напишите свой вариант и нажмите `Send my answer`.",
+        "When Ouroboros needs your decision, a question card appears in chat. Click an option to send it right away, or type your own answer and click `Send my answer`."
+      ]
+    },
+    {
+      "t": ["Найдите старое сообщение", "Find an older message"],
+      "p": [
+        "Нажмите `Cmd+F` (на Windows и Linux `Ctrl+F`) или откройте значок статуса вверху и выберите `Search this chat`. Введите слова и выберите нужное сообщение из списка.",
+        "Press `Cmd+F` (or `Ctrl+F` on Windows and Linux), or open the top status badge and choose `Search this chat`. Type your words and click a match to jump to it."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Обычная переписка проекта, промежуточные шаги и готовые файлы остаются только внутри чата проекта.",
+      "Routine project messages, task steps and delivered files stay inside the project chat."
+    ],
+    [
+      "Поиск находит сообщения только в открытом чате, а не внутри других проектов.",
+      "Chat search checks only the open chat, not messages inside other project chats."
+    ],
+    [
+      "На карточку с вопросом можно ответить даже после того, как задача уже завершилась: ответ уйдёт новым сообщением.",
+      "You can still reply to a question card after its task finishes: your answer arrives as a new chat message."
+    ],
+    [
+      "Если карточка с вопросом запрашивает пароль или ключ через `Enter secret…`, эти данные сохраняются в `Settings` и не попадают в историю чата.",
+      "Passwords or keys entered through `Enter secret…` save directly to `Settings` without appearing in chat history."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Ответ на карточке с вопросом не отправляется", "My answer on a question card stays pending"],
+      "a": [
+        "Подтверждение от программы не пришло вовремя. Нажмите `Check status` на карточке или отправьте ответ повторно кнопкой `Retry same answer`.",
+        "Confirmation from Ouroboros did not arrive in time. Click `Check status` on the card, or resend it with `Retry same answer`."
+      ]
+    },
+    {
+      "q": ["Поиск нашёл сообщение, но нужных слов не видно", "Search found a match, but I cannot see the words"],
+      "a": [
+        "Длинный ответ из проекта свернулся, и нужные слова остались в скрытой части. Нажмите на ссылку проекта в этом ответе, чтобы прочитать текст целиком.",
+        "A long project summary was clipped, and the match sits in the hidden part. Click the project link on that reply to read the full answer."
+      ]
+    },
+    {
+      "q": [
+        "Не нажимается крестик `×` на карточке с вопросом",
+        "The close button `×` on a question card does not work"
+      ],
+      "a": [
+        "Крестик не нажимается, пока в поле ответа есть текст, чтобы вы не потеряли черновик. Очистите поле и нажмите `×`.",
+        "Closing stays disabled while text remains in the answer field so you do not lose a draft. Clear the field and click `×`."
+      ]
+    }
+  ],
+  "rel": ["project", "work", "composer", "tour"],
+  "keys": [
+    "домашний чат, лента, беседа, сводка, тред, квиз, опросник, общий список, быстрый старт",
+    "home thread, feed, central chat, digest, quiz, poll, dialogue, global view, lookup"
+  ]
+}

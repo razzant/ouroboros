@@ -1,0 +1,106 @@
+{
+  "id": "ex-bug",
+  "example": true,
+  "name": ["Исправить ошибку в коде", "Fix a bug in code"],
+  "sub": [
+    "Поиск ошибки в коде, проверка тестами и запись правки в ветку Git.",
+    "Find a bug in code, test the fix and commit it to a Git branch."
+  ],
+  "min": 4,
+  "what": [
+    "Поиск ошибки в коде — это задача в отдельном проекте со своей папкой. Ouroboros находит причину сбоя, правит файлы, запускает тесты и оставляет изменения на диске до вашей команды.",
+    "Fixing a bug in code is a task in a project linked to your folder. Ouroboros finds the cause, edits files and runs tests. It leaves the changes on disk until you decide what to do next."
+  ],
+  "need": [
+    [
+      "Репозиторий Git (папка с историей изменений) на компьютере, где запущен Ouroboros.",
+      "A Git repository folder on the computer running Ouroboros."
+    ]
+  ],
+  "when": [
+    [
+      "В программе появилась ошибка, и нужно найти её причину.",
+      "There is a bug in your code and you need to find its cause."
+    ],
+    [
+      "Нужно протестировать правку и увидеть, чем она проверена.",
+      "You want the fix tested and to see how it was verified."
+    ],
+    [
+      "Нужно записать правку в отдельную ветку, не трогая рабочий сервер.",
+      "You want the fix saved to a separate branch without touching the live server."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Создайте проект с папкой кода", "Create a project with your code folder"],
+      "p": [
+        "Нажмите плюс рядом с `Find a project` и введите название. Выберите `Existing folder…` (существующая папка), укажите папку с кодом и нажмите `Create project`.",
+        "Click the plus next to `Find a project` and enter a name. Choose `Existing folder…`, select your code folder and click `Create project`."
+      ]
+    },
+    {
+      "t": ["Опишите проблему своими словами", "Describe the problem in plain words"],
+      "p": [
+        "Напишите в чате проекта, что сломалось. Например: «Возвраты иногда уходят дважды. Найди причину и исправь.» Чем подробнее описан сбой, тем быстрее Ouroboros найдёт причину.",
+        "Say in the project chat what is broken. For example: “Some refunds go out twice. Find the cause and fix it.” The more detail you give, the faster Ouroboros finds the cause."
+      ]
+    },
+    {
+      "t": ["Следите за работой по карточке задачи", "Follow progress on the task card"],
+      "p": [
+        "На карточке задачи меняются шаги: поиск причины, правка и тесты. Чтобы уточнить задачу, нажмите на карточку правой кнопкой мыши (на телефоне — долгим нажатием) и выберите `Reply`, а остановить работу можно кнопкой `Stop…`.",
+        "Steps update on the task card as Ouroboros finds the cause, edits files and runs tests. Right-click or long-press the card for `Reply` to add details, or use `Stop…` to stop the work."
+      ]
+    },
+    {
+      "t": ["Проверьте результат работы", "Check the result"],
+      "p": [
+        "В ответе Ouroboros назовёт причину сбоя и покажет, чем проверил правку. Нажмите `Details` на карточке задачи, чтобы посмотреть все шаги и расходы.",
+        "In its reply, Ouroboros explains the cause and shows how it checked the fix. Click `Details` on the task card to inspect all steps and cost."
+      ]
+    },
+    {
+      "t": ["Укажите, что делать с правками", "Say what to do with changes"],
+      "p": [
+        "Когда правка подходит, напишите: «Закоммить в отдельную ветку. На рабочий сервер не выкладывай.» Ouroboros сохранит изменения в отдельной ветке Git и не тронет сервер.",
+        "When the fix looks right, write: “Commit it to a separate branch. Do not deploy.” Ouroboros saves the change to a separate Git branch and leaves the server untouched."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "В рабочей папке проекта Ouroboros может читать и менять файлы и запускать команды.",
+      "Inside a project’s working folder, Ouroboros can read and change files and run commands."
+    ],
+    [
+      "Пункт `Pause` в меню `Stop…` на карточке задачи приостанавливает всю задачу вместе с субагентами.",
+      "`Pause` inside the task card’s `Stop…` menu pauses the entire task together with its subagents."
+    ],
+    [
+      "Удаление проекта убирает его из боковой панели, но папка и репозиторий Git остаются на диске.",
+      "Deleting a project removes it from the sidebar while keeping the folder and Git repository on disk."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Ouroboros не находит папку с кодом", "Ouroboros cannot find the code folder"],
+      "a": [
+        "Папку перенесли или удалили на диске. Нажмите `⋯` у проекта, выберите `Working folder…` и укажите папку заново.",
+        "The folder was moved or deleted on disk. Click `⋯` on the project, choose `Working folder…` and select it again."
+      ]
+    },
+    {
+      "q": ["Задача остановилась до завершения правки", "The task stopped before finishing the fix"],
+      "a": [
+        "Работа оборвалась из-за сбоя. Откройте `Details` на карточке задачи, чтобы увидеть причину, и нажмите `Continue`.",
+        "Work stopped due to an error. Open `Details` on the task card to see why, then click `Continue`."
+      ]
+    }
+  ],
+  "rel": ["project", "work", "swarm", "access"],
+  "keys": [
+    "баг, отладка, дебаг, репо, фикс, хотфикс, пул-реквест",
+    "bugfix, debug, hotfix, troubleshoot, pull request, patch"
+  ]
+}

@@ -1,0 +1,195 @@
+{
+  "id": "models",
+  "name": ["Модели и аккаунты", "Models and accounts"],
+  "sub": [
+    "Подключение подписок и API-ключей, выбор моделей и смена аккаунта.",
+    "Connecting subscriptions and API keys, choosing models and rotating accounts."
+  ],
+  "min": 5,
+  "what": [
+    "Настройки моделей и аккаунтов задают, какие нейросети отвечают в чате и выполняют отдельные роли. Подключите подписку, API-ключ (платный доступ напрямую) или локальную модель, чтобы продолжать работу, когда заканчивается квота (лимит подписки).",
+    "Model and account settings control which AI models reply in chat and handle roles. Connect subscriptions, a pay-per-use API key or a local model so you can keep working when a subscription quota runs out."
+  ],
+  "need": [
+    [
+      "Подписка, API-ключ поддерживаемого провайдера или файл локальной модели GGUF.",
+      "A supported subscription, a provider API key or a local GGUF model file."
+    ]
+  ],
+  "when": [
+    [
+      "Вы хотите сменить основную модель или добавить запасные модели на случай сбоя.",
+      "You want to change the main model or add fallback models in case a request fails."
+    ],
+    [
+      "Вы хотите подключить несколько аккаунтов одной подписки, чтобы они сменяли друг друга.",
+      "You want to connect several accounts of one subscription so they rotate automatically."
+    ],
+    [
+      "Вы хотите запустить локальную модель на компьютере или не останавливаться из-за лимита квоты.",
+      "You want to run a local model on your computer or keep working when you hit quota limits."
+    ]
+  ],
+  "table": {
+    "title": ["Источники моделей и их возможности", "Model sources and where they work"],
+    "head": [
+      ["Источник", "Source"],
+      ["Ответы в Main", "Answers in Main"],
+      ["Работа как субагент", "Works as subagent"],
+      ["Как оплачивается", "How you pay"]
+    ],
+    "rows": [
+      [
+        ["Подписка Codex (аккаунт ChatGPT)", "Codex (ChatGPT account)"],
+        ["Да", "Yes"],
+        ["Да (и проверки)", "Yes (and reviews)"],
+        ["Квота подписки (кредиты с разрешения)", "Subscription quota (credits if allowed)"]
+      ],
+      [
+        [
+          "Claude Code, Cursor, Antigravity (подписки сервисов)",
+          "Claude Code, Cursor, Antigravity (their subscriptions)"
+        ],
+        ["Нет", "No"],
+        ["Да (Claude Code и Cursor ещё проверяют)", "Yes (Claude Code and Cursor also review)"],
+        ["Квота подписки", "Subscription quota"]
+      ],
+      [
+        ["API-ключ (на сайте OpenRouter, OpenAI и др.)", "API key (from OpenRouter, OpenAI, etc.)"],
+        ["Да", "Yes"],
+        ["Да", "Yes"],
+        ["По расходу, с баланса у провайдера", "Per use, from your provider balance"]
+      ],
+      [
+        [
+          "Локальная модель (файл GGUF, например с Hugging Face)",
+          "Local model (GGUF file, e.g. Hugging Face)"
+        ],
+        ["Да", "Yes"],
+        ["Через роль `Light`", "Via the `Light` role"],
+        ["Бесплатно, на вашем компьютере", "Free, on your computer"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Подключите подписку или ключ", "Connect a subscription or key"],
+      "p": [
+        "Откройте `Settings` → `Accounts and keys`. Подключите аккаунт с подпиской или нажмите `Add key`, чтобы сохранить API-ключ. Несколько аккаунтов одного сервиса сменяют друг друга автоматически.",
+        "Open `Settings` → `Accounts and keys`. Sign in to a subscription or click `Add key` to save an API key. Multiple accounts for one provider rotate automatically."
+      ]
+    },
+    {
+      "t": ["Выберите основную модель", "Choose the main model"],
+      "p": [
+        "Откройте `Settings` → `Models` и выберите `Main model`. Укажите источник, нужную модель и сохраните выбор: он начнёт действовать со следующего запроса.",
+        "Open `Settings` → `Models` and select `Main model`. Choose a source and model, then save your changes. Active chats switch on the next request."
+      ]
+    },
+    {
+      "t": ["Назначьте остальные роли моделей", "Assign the other model roles"],
+      "p": [
+        "В `Settings` → `Models` можно задать отдельные модели для разных задач. Если `Light` и `Consciousness` не выбраны, используется `Main model`, а вместо незаданного `Safety Supervisor` работает `Light`.",
+        "In `Settings` → `Models`, you can assign separate models to other tasks. Empty `Light` and `Consciousness` use `Main model`, and an empty `Safety Supervisor` uses `Light`."
+      ],
+      "list": [
+        [
+          ["`Fallback models`", "`Fallback models`"],
+          [
+            "запасной список, если выбранная модель не отвечает",
+            "backup list tried when the active model fails"
+          ]
+        ],
+        [
+          ["`Light`", "`Light`"],
+          [
+            "память, простые субагенты, итоги проверок и перевод",
+            "memory, light subagents, review verdicts and translation"
+          ]
+        ],
+        [
+          ["`Safety Supervisor`", "`Safety Supervisor`"],
+          ["проверка выбранных действий до запуска", "checks selected actions before they run"]
+        ],
+        [
+          ["`Vision model`", "`Vision model`"],
+          [
+            "разбирает картинки, видео, аудио и PDF. Если она не выбрана, картинки читает `Main model`",
+            "reads images, video, audio and PDF. If it is empty, `Main model` reads images"
+          ]
+        ],
+        [
+          ["`Consciousness`", "`Consciousness`"],
+          ["модель для самостоятельной фоновой работы", "model used for background Consciousness wakes"]
+        ],
+        [
+          ["`Web search`", "`Web search`"],
+          ["источник и модель для встроенного поиска в сети", "source and model for built-in web search"]
+        ]
+      ]
+    },
+    {
+      "t": ["Продолжите работу при нехватке квоты", "Continue when quota runs out"],
+      "p": [
+        "Когда квота кончается, Ouroboros ищет запасную модель. Если подходящей нет, на карточке ожидания оставьте включённым `Continue automatically when quota resets` или нажмите `Change model or account`.",
+        "When quota runs out, Ouroboros tries backup models first. If none work, keep `Continue automatically when quota resets` checked on the wait card or click `Change model or account`."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Подписки Claude Code, Cursor и Antigravity не подходят для `Main model`: из подписок в основном чате работает только Codex.",
+      "Claude Code, Cursor and Antigravity cannot be used for `Main model`: only Codex works as a subscription source for Main."
+    ],
+    [
+      "Локальную модель GGUF подключают на странице `Settings` → `Models` → `Local model` через кнопку `Start`.",
+      "Local GGUF models are started on `Settings` → `Models` → `Local model` using the `Start` button."
+    ],
+    [
+      "Изменения настроек локальной модели не действуют, пока она работает: нажмите `Stop` и `Start` на странице `Local model`.",
+      "Local model setting changes do not affect a running model: click `Stop` and `Start` on the `Local model` page."
+    ],
+    [
+      "Локальные модели не умеют читать изображения: для работы с картинками назначьте отдельную `Vision model`.",
+      "Local models cannot read images: assign a separate `Vision model` if you send images."
+    ],
+    [
+      "Откройте роль в `Settings` → `Models`, чтобы закрепить за ней определённый аккаунт или задать скорость обработки.",
+      "Open a role in `Settings` → `Models` to pin a specific account to it or set the processing speed."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "Подключённых Claude Code или Cursor нет в списке `Main model`",
+        "Connected Claude Code or Cursor is missing from `Main model`"
+      ],
+      "a": [
+        "Эти подписки подходят только для субагентов и проверяющих моделей. Для `Main model` подключите Codex, добавьте API-ключ или включите локальную модель.",
+        "Those subscriptions work only for subagents and reviews. For `Main model`, connect Codex, add an API key or use a local model."
+      ]
+    },
+    {
+      "q": [
+        "В строке `Main model` указано, что ключ отключён или не найден",
+        "`Main model` says its key is off or missing"
+      ],
+      "a": [
+        "API-ключ выключили или удалили. Включите его в `Settings` → `Accounts and keys` или выберите другой источник.",
+        "The API key was turned off or deleted. Re-enable it in `Settings` → `Accounts and keys` or choose another source."
+      ]
+    },
+    {
+      "q": ["Локальная модель не запускается", "Local model fails to start"],
+      "a": [
+        "Не установлена среда запуска. Откройте `Settings` → `Models` → `Local model` и нажмите `Install the local runtime`.",
+        "The local model runtime is not installed yet. Open `Settings` → `Models` → `Local model` and click `Install the local runtime`."
+      ]
+    }
+  ],
+  "rel": ["start", "composer", "swarm", "costs"],
+  "keys": [
+    "нейросети, ллм, gpt, minimax, gemini, openrouter, openai, anthropic, deepseek, тарифы",
+    "llm, gpt, minimax, gemini, openrouter, openai, anthropic, deepseek, billing, llama"
+  ]
+}
