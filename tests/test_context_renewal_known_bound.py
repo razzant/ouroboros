@@ -560,7 +560,8 @@ def test_an_unprepared_round_prices_a_text_seed_as_sent_where_its_last_image_lef
 def _nano_frame(tmp_path, monkeypatch, book_words=0, serving=0):
     """A Nano frame declaring a total of 108 192 on route ``wire-route`` (whose send asks a 16 384-token reply), its
     system row holding a handbook of ``book_words`` words as the renderer's own block where there is one. ``serving``:
-    the total that route's own server states now, that declaration the owner's setting beside it."""
+    the total that route's own server states now, that declaration the owner's word of the route beside it (the number
+    typed for a role is a limit no acceptance outgrows)."""
     from ouroboros.context_window import resolve_window
     from ouroboros.section_floor import RequiredBookPlacement
     from tests._context_fit_fixtures import _plan, _projection
@@ -570,7 +571,7 @@ def _nano_frame(tmp_path, monkeypatch, book_words=0, serving=0):
     monkeypatch.setattr(ce, "resolve_main_token_density", lambda *_a, **_kw: (1.0, "cold_estimate"))
     evidence = ce.CapabilityEvidence(108_192, "confirmed", "metadata", "wire-route", window_kind="total")
     if serving:
-        evidence = replace(evidence, source=ce.SOURCE_USER_SETTING, provider="openai-compatible", server_window={
+        evidence = replace(evidence, source=ce.SOURCE_OWNER_ACK, provider="openai-compatible", server_window={
             "tokens": serving, "kind": "total", "source": ce.SOURCE_SERVER_METADATA, "observed_at": ce.utc_now_iso()})
     start, projection = resolve_window(evidence, 8_192, observation_fp="wire-route"), _projection("nano")
     if book_words:
@@ -895,7 +896,7 @@ def test_a_refusal_confirms_a_declared_total_only_while_no_acceptance_outgrew_it
     plan was built with), though another task's answered request of 120 000 on this route outgrew the declaration
     since. The window holds the refusal's number and no longer the declaration, so host rows buy no round; while the
     declaration stands, the same rows leave as before. Beside its server's own statement an acceptance counts for a
-    day: the record still names an older one, but the owner's setting stands again."""
+    day: the record still names an older one, but the owner's word stands again."""
     from ouroboros.context_window import resolve_window
 
     rows = _bookkeeping("one-fact")[0]
