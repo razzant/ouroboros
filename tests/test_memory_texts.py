@@ -235,7 +235,8 @@ def test_the_doors_list_pages_by_its_fingerprint_and_refuses_a_changed_list(tmp_
     assert "position_mismatch" in _read(ctx, source="identity", start=after)  # a continuation names its list
     assert _read(ctx, source="identity", start=after, fingerprint=fingerprint).startswith("[identity: versions newest")
     _update_identity(ctx, IDENTITY + "\nLater.\n", _sha(identity.read_bytes()))
-    assert "position_mismatch" in _read(ctx, source="identity", start=after, fingerprint=fingerprint)
+    moved = _read(ctx, source="identity", start=after, fingerprint=fingerprint)
+    assert "position_mismatch" in moved and "from start=0, without a fingerprint" in moved  # start=0 with the old one fails too
 
 
 @pytest.mark.parametrize(("arguments", "said"), [
