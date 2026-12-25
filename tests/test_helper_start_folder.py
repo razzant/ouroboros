@@ -247,7 +247,7 @@ def test_an_omitted_write_root_is_the_folder_its_description_names(start_registr
     else:
         assert (written / ".git").exists() and tmp_path / "projects" in written.parents
     said = registry.get_schema_by_name("schedule_subagent")["function"]["parameters"]["properties"]["write_root"]["description"]
-    assert "Omitted: workspace_root, else my own folder; work without a folder gets one new Git tree" in said
+    assert "Omitted: workspace_root, else my own folder; work without a folder has one Git tree of its own, made once" in said
 
 
 @pytest.mark.parametrize("surface", ["read_only", "self_worktree"])
