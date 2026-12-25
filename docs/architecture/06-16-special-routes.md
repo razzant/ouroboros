@@ -40,7 +40,7 @@ The words used here are explained in §10 "Words used here". This chapter is abo
 
 **Whose count it is.** The host knows the built-in server by its process id. On Windows it therefore starts the real interpreter and not a virtual environment's launcher, or the counts would seem to come from another server.
 
-### What Kimi and Z.ai need
+### What Kimi, Z.ai and Hopscotch need
 
 **Kimi** has three levels of effort. `none`, `minimal` and `low` are sent as `low`, `medium` and `high` as `high`, everything above and any unknown level as `max`, and an empty level as `high`. To a model with adjustable effort the host never sends the word `none`, because Kimi Code can refuse it or answer with another model. The files `ouroboros/kimi_code.py` and `ouroboros/kimi_payg.py` list the models. For a listed model with adjustable effort no repair of a refused request (`ouroboros/request_wire_recovery.py`) drops or changes the level, because by Kimi's documentation a K3 model on the Open Platform runs at `max` without the field. The listed K2 models of the Open Platform and `kimi-for-coding-highspeed` on Kimi Code have a fixed effort and get no field. K3 models on the Open Platform take the reply limit as `max_completion_tokens`. An unlisted model counts as adjustable on Kimi Code and as an ordinary Chat model on the Open Platform.
 
@@ -49,6 +49,8 @@ The words used here are explained in §10 "Words used here". This chapter is abo
 **Direct Z.ai** gets its earlier reasoning back with the conversation, but only the connection, key and model that wrote it. Reasoning of another origin stays in the history only, and the size of a request is estimated with all of it. If Z.ai refuses the field `reasoning_content` by name before any work, the host sends the request once more without it. If that brings a usable answer, this conversation, mine or a native reviewer's, drops the reasoning of exactly that connection, key and model, and the route learns nothing from it.
 
 **A streamed Z.ai reply** that holds tool calls or finished as one counts only after `[DONE]`, because Z.ai can report an interruption after calls that already look finished. If a reply with tool calls, streamed or ordinary JSON, finishes with one of the endings in `ouroboros/zai_chat.py`, such as `network_error`, the whole batch is rejected and none of its calls runs. The host still reads the stream to its end, even if an error came in the same frame, so that a late bill is recorded; only an explicit timeout ends the reading at once. Such a rejection of a complete reply proves that the send has ended, even while a disputed bill still holds its reservation. The logs carry only the host's own words, even if an error follows later, and the provider's words stay in the private record. Such an ending is no refusal of the key and opens no notice about the connection.
+
+**Hopscotch** is a gateway with one address and a key of its own (`ouroboros/hopscotch.py`). Its two GLM models, `z-ai/glm-5.3` and `z-ai/glm-5.3-flash`, take Z.ai's levels of effort, and because the gateway refused `medium` there, that level is sent as `high`. They get no cache marks. They need plain strings instead of lists of text parts for the system text and for my own replies, and `z-ai/glm-5.3` also for my human's text. Every other model there gets a cache mark of one hour as one of five minutes, because the gateway refused the hour.
 
 ### Proxies and certificates
 

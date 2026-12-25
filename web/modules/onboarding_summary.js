@@ -13,6 +13,7 @@ import { sourcePresentation } from './harness_presentation.js';
 import { languageBlockHtml } from './settings_language.js';
 import { apiConnections, apiProviderLabel, compoundSessionEffort, isLocalFilesystemSource, isSubscriptionSource, processingIntentLabel } from './route_editor_primitives.js';
 import { kimiPayment, kimiCodeSource, kimiPinLabel } from './kimi_code_preset.js';
+import { isHopscotchGlm, isHopscotchRow } from './hopscotch_preset.js';
 import { apiRowKey, kimiRowEffort } from './agent_reasoning_facets.js';
 import { computerLabel } from './computers.js';
 import { effortLabel } from './effort_levels.js';
@@ -64,7 +65,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
 
     // One model role as Start saves it. The route's effective lane decides: the local runtime, else the subscription
     // the full descriptor read names (whether or not it serves this setup), else the API source, always in words; a
-    // Kimi Code key by its name and how it is paid, as the Main composer says it (chat_model_routes.js).
+    // profiled key by its own label (a Kimi key's says what pays), as Settings › Models says it.
     // `compact` keeps the source, the model and a pinned account: Main's row among the choices.
     function assignment(role, read, localName, compact = false) {
         const { slot, local, source, model, account, inherits, context, contextFrom, processing, inheritedProcessing } = role;
@@ -72,8 +73,8 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         const [, engine, ...name] = remote ? source.split(':') : [];
         const connections = subscription ? [] : apiConnections(read.draft, profiles);
         const provider = subscription ? sourcePresentation(remote ? name.join(':') : source.slice(13), read.sources).label
-            : kimiPayment(source, connections) ? apiProviderLabel(source, profiles, connections)  // its label says what pays
-                : apiProviderLabel(source, profiles);
+            : kimiPayment(source, connections) ? apiProviderLabel(source, profiles, connections)
+                : connections.find((entry) => entry.id === source)?.choiceLabel || apiProviderLabel(source, profiles);
         const facets = [local ? (localName ? `Local · ${localName}` : 'Local model')
             : [remote && computerLabel(engine), provider, model].filter(Boolean).join(' · ')];
         if (subscription && (account || !compact)) facets.push(account ? `Account: ${account}` : 'Auto rotation');
@@ -99,16 +100,21 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
 
     // Its seat's computer and account are what the Agents editor reads for the row (`read.agents.seats`): the pin shown
     // is the one the seat asks there, never the saved profile of another computer. A key or the local model names none.
-    // A reviewer on a Kimi key is named as a role on it is (its label says what pays), and its effort as the Agents editor
-    // says it (agent_reasoning_facets.js): the level its call sends, an older pin kept in view with what it sends.
+    // A reviewer on a profiled key is named as a role on it is (Kimi's label says what pays), and its effort as the Agents editor
+    // says it: Kimi names what it sends; Hopscotch GLM keeps the request distinct from the actual wire level.
     function reviewer(row, seat, connections) {
         const key = apiRowKey(row), kimi = kimiRowEffort(row, { connections });
-        const name = key && kimiPayment(key.source, connections) ? `${apiProviderLabel(key.source, profiles, connections)} · ${key.model}`
+        const connection = key && connections.find((entry) => entry.id === key.source);
+        const requested = isHopscotchGlm(connection, key?.model);
+        const label = key && (kimiPayment(key.source, connections) ? apiProviderLabel(key.source, profiles, connections)
+            : isHopscotchRow(connection) && connection.choiceLabel);
+        const name = label ? `${label} · ${key.model}`
             : seat?.target || row.route?.target_id || row.subagent_id;
-        const effort = !kimi ? effortLabel(compoundSessionEffort(row.route?.target_id)) || row.effort || 'Auto'
+        const effort = requested ? effortLabel(row.effort) || 'Auto'
+            : !kimi ? effortLabel(compoundSessionEffort(row.route?.target_id)) || row.effort || 'Auto'
             : row.effort ? kimiPinLabel(kimi, row.effort) : kimi.fixed ? 'Fixed by the model' : 'Auto';
         return [name, ...(seat ? [`Computer: ${computerLabel(seat.engine)}`, seat.pin ? `Account: ${seat.pin}` : 'Auto rotation'] : []),
-            `Effort: ${effort}`, `Processing: ${processingIntentLabel(row.processing_preference, '')}`].filter(Boolean).join(' · ');
+            `${requested ? 'Requested effort' : 'Effort'}: ${effort}`, `Processing: ${processingIntentLabel(row.processing_preference, '')}`].filter(Boolean).join(' · ');
     }
 
     function parts(read) {
