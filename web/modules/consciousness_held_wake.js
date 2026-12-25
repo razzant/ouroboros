@@ -13,7 +13,7 @@
  * facts it already reads; the last confirmed controls stay, disabled, while the newest state read failed or the socket
  * is down, and every press re-checks those facts as they are then.
  */
-import { catalogChrome, catalogLabel, patchChromeText, translateNow } from './i18n.js';
+import { catalogChrome, catalogLabel, isEnglish, patchChromeText, tr, translateNow } from './i18n.js';
 import { allowanceHold, clockText, costsMove, heldWake, heldWakeState, mountedAdvice, totalBudgetNow, wakeResumeRoomWords } from './consciousness_words.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { doorSignNode } from './page_icons.js';
@@ -30,6 +30,9 @@ const SEP = ' · ';
 let sequence = 0;
 
 const catalogWord = (code, english) => catalogChrome(say => say(code, english));
+// A host sentence is asked for as the sentence it is, by the overlay, its amounts as slots; words saved while it was keyed
+// as a code of its own still answer.
+const hostSentence = (text) => ({ source: text, catalog: !isEnglish() && text && tr(text, text, null, { passive: true }) !== null ? text : undefined });
 const paintCatalogWord = (node, { source, catalog }) => patchChromeText(node, source, catalog);
 
 /**
@@ -162,7 +165,7 @@ export function createHeldWake(doc, { current = () => null, connected = () => tr
         writeTextInPlace(name, named);
         paintCatalogWord(word, view.word);
         for (const [node, source] of [[text, view.text], [note, view.note]]) {
-            paintCatalogWord(node, source ? catalogWord(source, source) : { source: '' });
+            paintCatalogWord(node, hostSentence(source));
             node.hidden = !node.textContent;
         }
         const words = view.sayAdvice?.(advice) ?? '';

@@ -17,9 +17,8 @@ export const actorUnresolved = (actor) => ['in_flight', 'custody_lost'].includes
 // `pending` status) is awaiting, never "not reached"; a seat with a readable answer was reached.
 export const actorOwed = (actor) => actorAwaiting(actor) || actorUnresolved(actor) || text(actor?.transport_status) === 'pending';
 export const actorAnswered = (actor) => ['valid', 'partial'].includes(text(actor?.parse_status));
-// A reviewer that answered in words no verdict could be read from: they are kept to read, nothing in them is counted.
-export const actorUnread = (actor) => text(actor?.parse_status) === 'malformed' && text(actor?.transport_status) === 'success'
-    && Array.isArray(actor?.sources) && actor.sources.length > 0;
+// A reviewer that answered, in words no verdict could be read from (kept to read) or with nothing: no part of it is counted.
+export const actorUnread = (actor) => text(actor?.parse_status) === 'malformed' && text(actor?.transport_status) === 'success';
 // An adviser is heard, never counted: a pool-era record says so in `additional`, an earlier one in its role.
 export const seatAdviser = (actor) => actor?.additional === true || /\badditional\b/.test(text(actor?.actor_role));
 // A settled record's lost seat is terminal (its outcome unknown, never re-sent): not reached, never awaited.

@@ -220,7 +220,7 @@ def _write_file(
     former, refused = keep(ctx, () if append else [(binding, item["content"]) for item, binding, shrink
                                                    in zip(items, binding_items, refusals) if not shrink])
     if refused:
-        return publish_no_effect(ctx, f"{refused} Nothing was written.", tool_name="write_file")
+        return publish_no_effect(ctx, refused, tool_name="write_file")
     begun = new_skill_targets(binding_items)
     tracker = NonRepoWriteReceipt(ctx, normalized, binding_items)
     results, faults, written = [], [], 0
@@ -356,8 +356,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     root_path = binding.base_path
     search_root = binding.target_path
     outside_home_search = normalized == "user_files" and not path_is_relative_to(search_root, root_path)
-    display_path = binding.target_path.relative_to(root_path).as_posix() if normalized in {"active_workspace", "system_repo"} else path
-    display_search_path = f"{normalized}:{search_root}" if outside_home_search else _root_display_path(normalized, display_path)
+    display_search_path = _root_display_path(normalized, search_root, binding)
     if normalized != "user_files":
         # Reject a search ROOT that escapes its resource root (e.g. the requested path is an
         # in-tree symlink pointing outside — untrusted child project/deliverable trees) BEFORE
@@ -449,7 +448,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
             )
             return format_search_result(
                 display_path=display_search_path, root_name=normalized,
-                root_path=root_path, query=query, regex=bool(regex),
+                root_path=binding.logical_base_path or root_path, query=query, regex=bool(regex),
                 max_results=max_results, result=rg_res, dropped=search_drops,
             )
     except (FileNotFoundError, RuntimeError, subprocess.SubprocessError, OSError) as e:
@@ -549,7 +548,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                 continue
 
             files_searched += 1
-            shown_path = f"{normalized}:{fp}" if outside_home_search else _root_display_path(normalized, fp.relative_to(root_path).as_posix())
+            shown_path = _root_display_path(normalized, fp, binding)
 
             # These lines are read_file's own (universal newlines, splitlines, code points).
             for lineno, line in enumerate(text.splitlines(), 1):
@@ -568,7 +567,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     virtual_file_capped = False
     if not work and not truncated and not files_capped and not deadline_hit:
         vf, truncated, virtual_file_capped, deadline_hit = append_fallback_virtual_matches(
-            matches, search_root, root_path, lambda r: _root_display_path(normalized, r), query,
+            matches, search_root, root_path, lambda r: _root_display_path(normalized, root_path / r, binding), query,
             regex=bool(regex), include=include, max_results=max_results,
             path_allowed=_path_allowed_for_rg, deadline=_search_deadline, dropped=search_drops,
             logical_root=vroot,
@@ -662,9 +661,9 @@ def get_tools() -> List[ToolEntry]:
             "description": (
                 "Create, overwrite or append UTF-8 files using path+content or files=[...]. "
                 "Canonical output uses root=artifact_store, created lazily. "
-                "Repo overwrites return a diff; check it. Invalid Python/JSON is blocked unless force=true. "
-                "Use mode='append' for chunks. A person's own file keeps its former version when a task first changes it; "
-                "the result names the copy (source_handles/previous_versions)."
+                "On repo roots an overwrite returns a diff to check, and invalid Python/JSON needs force=true. "
+                "Use mode='append' for chunks. Before replacing a person's own bytes every file tool keeps them, unless Git has them; "
+                "the result names the copy."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -674,7 +673,7 @@ def get_tools() -> List[ToolEntry]:
                     "required": list(_WRITE_FILE_ITEM_KEYS)}},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_REF},
                 "mode": {"type": "string", "enum": ["overwrite", "append"], "default": "overwrite"},
-                "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller) or invalid Python/JSON."},
+                "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller) or, on repo roots, invalid Python/JSON."},
                 "bucket": {
                     "type": "string",
                     "description": "Skill payload bucket — set ONLY when root=skill_payload (skill authoring); leave empty for normal file edits.",

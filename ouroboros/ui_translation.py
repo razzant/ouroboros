@@ -70,7 +70,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ouroboros import i18n_memory as memory
+from ouroboros import i18n_cleanup, i18n_memory as memory
 from ouroboros.ui_language import invented_language_tag, is_english, normalize_language_tag
 from ouroboros.utils import utc_now_iso
 
@@ -157,14 +157,14 @@ def catalog_entries() -> Dict[str, Dict[str, Any]]:
     from ouroboros.gateway.owner_settings import settings_notice_catalog
     from ouroboros.gateway.ws import WS_NOTICE_TEMPLATES
     from ouroboros.host_notice import HISTORY_TEMPLATES, legacy_fixed_sources
-    from ouroboros.server_liveness import BOOT_NOTICE_TEMPLATES
+    from ouroboros.server_liveness import BOOT_NOTICE_TEMPLATES, HELD_WORDS
 
     out = {memory.key_text(text): {"text": text, "context": {"table": prefix, "role": "host-text", "note": note}}
            for prefix, templates, note in (
                ("notice.history", HISTORY_TEMPLATES.values(), "Archived project openings and retained skills"),
                ("notice.fixed", sorted(legacy_fixed_sources()), "Fixed System notices"),
                ("notice.ws", (*WS_NOTICE_TEMPLATES.values(), *MODEL_CHOICE_NOTICE_TEMPLATES.values()), "Chat connection and composer notices"),
-               ("notice.boot", BOOT_NOTICE_TEMPLATES.values(), "Startup and recovery notices"),
+               ("notice.boot", (*BOOT_NOTICE_TEMPLATES.values(), *HELD_WORDS.values()), "Startup and recovery notices"),
                ("notice.reconnect", ("Restart complete",), "First chat connection after an update"),
            ) for text in templates}
     out.update({key: {"text": text, "context": {"table": "notice.settings", "role": "host-text", "note": note}}
@@ -368,7 +368,8 @@ def _profile_prefix(doc: Optional[Dict[str, Any]], tag: str) -> str:
         "Rules: translate meaning, not words; keep the register of a calm, precise product; keep "
         "product names (Ouroboros, Claudexor, Telegram, GitHub) and code identifiers as they are; "
         "keep every placeholder exactly as written — `{n}`, `{name}` and numbered inline slots such "
-        "as `<1>…</1>` — and add none; never add markup; keep the length close to the English so "
+        "as `<1>…</1>` (an empty `<1></1>` too) — and add none; with several numbers, `{n1}`, `{n2}`, "
+        "word the text so that it reads right with any of them; never add markup; keep the length close to the English so "
         "the layout holds; a short label stays a short label; sentence-case where the English is.",
         "The strings come with their place in the interface (`context`): a button, a heading, a "
         "placeholder, a status word, a sentence under a task. Translate for that place.",
@@ -750,6 +751,8 @@ class _Worker:
                 self.wake.clear()
                 root, due, asked = self.drive_root, self.due, self.asked
                 self.due, self.asked = False, {}
+            if root is not None:
+                i18n_cleanup.run(root, lambda lang, revision: announce(root, lang, revision))
             tag = memory.current_language()
             if root is None or not tag or is_english(tag):
                 self._set("idle")
@@ -902,10 +905,9 @@ def start_background(drive_root: pathlib.Path, halt: Optional[threading.Event] =
         _WORKER.drive_root = pathlib.Path(drive_root)
         _WORKER.halt = halt
         tag = memory.current_language()
-        if not tag or is_english(tag):
-            return
-        queued = enqueue_catalog(pathlib.Path(drive_root), tag)
-        if queued or memory.pending_count(pathlib.Path(drive_root), tag):
+        asks = tag and not is_english(tag) and (enqueue_catalog(pathlib.Path(drive_root), tag)
+                                                or memory.pending_count(pathlib.Path(drive_root), tag))
+        if asks or i18n_cleanup.waiting(pathlib.Path(drive_root)):  # an older dictionary, of another language too
             _WORKER.schedule(pathlib.Path(drive_root))
     except Exception:
         log.warning("ui translation: boot re-check failed", exc_info=True)

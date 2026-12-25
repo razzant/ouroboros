@@ -10,7 +10,7 @@
  * `detail.place`) and whether a page is the one on screen (`onScreen(path)`, what a mounted page asks before a late
  * read repaints it). Each section keeps its own list, band words, landing, search, attention and doors. */
 
-import { patchChromeAttribute, translateNow } from './i18n.js';
+import { fmt, patchChromeAttribute, translateNow } from './i18n.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { settingsPageFor } from './settings_pages.js';
 import { resetSecretReveals } from './settings_secrets.js';
@@ -81,7 +81,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
             const line = document.createElement('p');
             line.className = 'ui-result';
             body.replaceChildren(line);
-            setResult(line, { text: `This page could not be shown: ${err?.message || err}`, tone: 'danger' });
+            setResult(line, { text: fmt('This page could not be shown: {error}', { error: err?.message || err }), tone: 'danger' });
         };
         if (!found) { failed(new Error('no page serves this address')); return; }
         const retitle = () => {

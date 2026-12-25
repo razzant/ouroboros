@@ -9,6 +9,8 @@ import {
     harnessMaintenanceInventory, startHarnessMaintenance,
     harnessMaintenanceOperation, cancelHarnessMaintenance,
 } from '../modules/api_client.js';
+import { pendingMisses } from '../modules/i18n.js';
+import { ENGLISH, RUSSIAN, overlaid, speak } from './helpers/overlay_page.js';
 
 const allowed = { available: true, reason: null, commands: [{kind: 'exec', command: '/vendor/program', args: ['update']}] };
 const entry = (extra = {}) => ({
@@ -807,6 +809,48 @@ test('details carry actual commands once, script evidence, limitations and no in
     assert.match(latest, /action="latest"/);
 });
 
+test('paths, commands and the engine\'s own words are shown as written and never asked of the translator; the labels are', () => {
+    const command = { binary: '/opt/quill/bin', args: ['update'], env: { QUILL: '1' } };
+    const receipt = operation({ state: 'failed', problem: { message: 'Settings' }, commands: [{ ...command, script: { url: 'quill.test/i', size: 1, sha256: 'q' } }],
+        requester: { source: 'quill-cli' }, installationHome: 'quill home', limitations: ['Quill kept the old one.'], progress: ['quill step'] });
+    const { page, asked } = overlaid(() => harnessMaintenanceMarkup(entry({ operation: receipt,
+        selection: { path: 'Settings', realPath: 'quill/real', version: '2.0.0', overrideEnv: 'QUILL_BIN', overrideValue: 'quill' },
+        actions: { update: { available: false, reason: 'Quill refuses it.', commands: [{ ...command, args: ['other'] }] } } })));
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    assert.equal(page.querySelector('.harness-maintenance-exact').textContent, 'Exact message: Settings');
+    assert.equal(page.querySelectorAll('dd')[0].textContent, 'Settings', 'a folder may be called Settings');
+    for (const key of ['Program {n}', 'Exact message: <1></1>', 'Program path', 'Override', 'Command', 'Ran', 'Requested by', 'Installation home',
+        'Installer script', 'Update failed', 'Installed files may have changed', 'Details']) assert.ok(asked.includes(key), `${key} is asked for`);
+});
+
+test('a refusal keeps the engine\'s words as a value of one sentence, the only one asked for', async () => {
+    const refuse = async () => { throw new Error('Quill at /Users/quill said no'); };
+    const said = async (api, act) => {
+        const { controller } = setup(api);
+        speak(RUSSIAN);
+        try {
+            await controller.refresh({ harness: 'fixture' });
+            await act(controller);
+            const view = controller.view('fixture');
+            return [view.operationError || view.inspectionError, pendingMisses()];
+        } finally { speak(ENGLISH); }
+    };
+    const start = (controller) => controller.start('fixture', { kind: 'latest' });
+    for (const [api, act, template] of [
+        [{ harnessMaintenanceInventory: refuse }, async () => {}, 'Program inspection unavailable: {reason}'],
+        [{ startHarnessMaintenance: refuse }, start, 'Update acceptance unconfirmed: {error}'],
+        [{ harnessMaintenanceOperation: refuse }, async (controller) => { await start(controller); await controller.readOperation('fixture'); },
+            'Operation status unconfirmed: {error}. Check the same operation before starting another update.'],
+        [{ cancelHarnessMaintenance: refuse }, async (controller) => { await start(controller); await controller.cancel('fixture'); },
+            'Cancellation unconfirmed: {error}. Check the operation for its result.'],
+    ]) {
+        const [sentence, asked] = await said(api, act);
+        assert.equal(sentence, template.replace(/\{\w+\}/, 'Quill at /Users/quill said no'));
+        assert.deepEqual(asked, [template]);
+        assert.deepEqual(overlaid(() => `<p>${sentence}</p>`).asked, [template], 'on the page too');
+    }
+});
+
 // ---- A current inspection whose reported executable is gone (#2461) ----
 const MISSING = '/Applications/Moved.app/Contents/Frameworks/node-standalone/bin/node';
 const spawnError = (extra = {}) => Object.assign(new Error(`spawn ${MISSING} ENOENT`), { status: 500, body: { error: {
@@ -1019,7 +1063,7 @@ test('a retained failed operation after a healthy replacement advises nothing an
     assert.equal(view.operation.termination, 'unconfirmed');
     const html = harnessMaintenanceMarkup(row, view);
     assert.match(html, /Update failed · Installer may still be running/);
-    assert.match(html, /Exact message: <code>spawn .* ENOENT<\/code>/);
+    assert.match(html, /Exact message: <code data-i18n-authored>spawn .* ENOENT<\/code>/);
     assert.doesNotMatch(html, /Restart|no longer present/);
     assert.doesNotMatch(serviceBannerLine(readyStore(), { programProblem: controller.inspectionProblem }).text, /Restart/);
 });

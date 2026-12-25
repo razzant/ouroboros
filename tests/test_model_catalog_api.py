@@ -53,7 +53,7 @@ def test_model_catalog_tags_provider_values(monkeypatch):
         }[provider_id]
         return [model_catalog_api._build_model_catalog_entry(provider_id, provider_label, model_id, model_id)]
 
-    async def fake_gigachat(_credentials, _scope, _base_url, _verify, _user="", _password=""):
+    async def fake_gigachat(_target):
         return [model_catalog_api._build_model_catalog_entry("gigachat", "GigaChat", "giga-pro", "giga-pro")]
 
     monkeypatch.setattr(model_catalog_api, "_fetch_openrouter_model_catalog", fake_openrouter)

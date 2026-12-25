@@ -464,11 +464,14 @@ def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) ->
     A legacy delivered id proves no exact answer bytes, but still prevents a
     second generation. An unreadable registry also cannot authorize a replay.
     """
+    from ouroboros.terminal_outbox import answered_registry
+    from ouroboros.utils import JsonDamaged
     from supervisor.terminal_delivery import terminal_answer_receipts
 
-    receipts = terminal_answer_receipts(root, task_id)
+    document = answered_registry(root) if strict else None
+    receipts = terminal_answer_receipts(root, task_id, registry=(lambda: document) if strict else None)
     if strict and receipts.get("registry") == "unreadable":
-        raise OSError("the terminal delivery registry cannot answer now")
+        raise JsonDamaged("the terminal delivery registry holds rows nobody can use")
     return (receipts.get("state") in {"delivered", "owed", "exhausted"}
             or bool(receipts.get("unverified_delivery_ids")) or receipts.get("registry") == "unreadable")
 
@@ -760,13 +763,15 @@ def complete_pause_from_working(root: Any, task_id: str, row: Dict[str, Any], at
 
 
 def load_recovery(ctx: Any, handoff: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """The loop side: the frozen source named by this start's ``_working_recovery``."""
+    """The loop side: the frozen source named by this start's ``_working_recovery``, made for this very attempt."""
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.runtime_limits import explicit_execution_timeout_sec
 
-    handoff = handoff or getattr(ctx, "working_recovery", None)
+    own, handoff = handoff is None, handoff or getattr(ctx, "working_recovery", None)
     if not isinstance(handoff, dict) or not handoff.get("source_ref"):
         return {}
+    if own and getattr(ctx, "task_attempt", None) not in (None, handoff.get("target_attempt") or int(handoff.get("from_attempt") or 0) + 1):
+        raise ValueError("working recovery belongs to an earlier attempt")  # kept by a failed relay; a lane retry meets no queue
     source_task = str(handoff.get("source_task_id") or ctx.task_id)
     kind = str(handoff.get("source_kind") or SOURCE_WORKING)
     state = json.loads(read_actor_source_bytes(_root(ctx), source_task, handoff["source_ref"]))

@@ -337,7 +337,7 @@ class _MainMemoryBudgetCounts(TypedDict, total=False):
 
 
 class MainMemoryBudgetResponse(_MainMemoryBudgetCounts, total=False):
-    """``GET /api/settings?main_memory_budget=1`` (§6.6): the read-only compact Main Nano budget.
+    """``GET /api/settings?main_memory_budget=1`` (§6.12): the read-only compact Main Nano budget.
 
     ``reference`` names the verified template/vocabulary family on success. The internal measurement of a
     pending edit adds ``pending`` only on exact in-process measurement; the Settings GET accepts no edits.
@@ -1009,8 +1009,8 @@ class FileBrowserReadResponse(TypedDict):
     is_pdf: bool
     content: str
     truncated: bool
-    # Text only. size: more than 256 KiB or 120,000 characters, the rest left out; encoding: some bytes are not UTF-8
-    # text and stand in ``content`` as U+FFFD. Empty: ``content`` is the file, byte for byte.
+    # Text only. size: more than 256 KiB or 120,000 characters, the rest left out; encoding: it holds a NUL, or bytes
+    # that are not UTF-8 and stand in ``content`` as U+FFFD. Empty: ``content`` is the file, byte for byte.
     read_only: NotRequired[List[Literal["size", "encoding"]]]
     media_type: NotRequired[str]
     content_url: NotRequired[str]  # /api/files/content?path=...
@@ -1023,11 +1023,13 @@ class FileMkdirRequest(TypedDict):
 
 class FileWriteRequest(TypedDict):
     """Writes ``content`` as sent, in UTF-8 with its own line breaks, over whatever is there: repeating it is safe, and
-    the file keeps its mode. ``create: true`` allows a new file but claims no free name; ``upload`` does."""
+    the file keeps its mode. ``create: true`` allows a new file but claims no free name; ``upload`` does. ``expected``
+    is the text the edit began from: a file that holds neither it nor ``content`` by now stays as it is (409)."""
 
     path: str
     content: str
     create: NotRequired[bool]
+    expected: NotRequired[str]
 
 
 class FilePathRequest(TypedDict):
@@ -1063,10 +1065,11 @@ class FileChangeResponse(TypedDict, total=False):
 
 
 class FilePathExistsResponse(TypedDict):
-    """A 409 from mkdir, transfer or upload; the original error stays available to legacy readers."""
+    """A 409 from mkdir, transfer or upload, or of a write whose ``expected`` text is no longer there (``file_changed``);
+    the original error stays available to legacy readers."""
 
     error: str
-    code: Literal["path_already_exists"]
+    code: Literal["path_already_exists", "file_changed"]
     name: str  # literal destination leaf
 
 

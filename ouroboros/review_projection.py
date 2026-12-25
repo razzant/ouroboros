@@ -20,7 +20,7 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Any, Dict, List, TYPE_CHECKING
 
-from ouroboros.review_execution_projection import ledger_seat_executions, ledger_seat_for_read, ledger_seat_model, plan_ledger_quorum, plan_panel_availability, plan_saved_tally, read_by_light, saved_compact_actor
+from ouroboros.review_execution_projection import ledger_seat_executions, ledger_seat_for_read, ledger_seat_model, plan_ledger_quorum, plan_panel_availability, plan_saved_tally, saved_compact_actor, seat_marks
 from ouroboros.review_records import review_slot_awaiting, review_slot_unresolved
 
 # A slot released at the dispatch barrier has no transport or parse event:
@@ -378,7 +378,7 @@ def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str
                                 if status not in _LEDGER_PARSE else ""),
         "executions": executions,
     }
-    actor.update(read_by_light(seat) | {key: _sub().redact_projection(seat[key]).value for key in _sub().TYPED_FAILURE_FACT_KEYS if seat.get(key) not in (None, "")})
+    actor.update(seat_marks(seat) | {key: _sub().redact_projection(seat[key]).value for key in _sub().TYPED_FAILURE_FACT_KEYS if seat.get(key) not in (None, "")})
     # The browser gets a selector, never a filesystem path. The source door
     # re-reads the owning record/seat and verifies the exact saved source.
     actor["sources"] = [
@@ -407,8 +407,8 @@ def seat_verdicts(record: Dict[str, Any]) -> List[Dict[str, Any]]:
     ``verdict`` is the record's own word for the seat (``verdict.per_row``: PASS, FAIL, ``pending``,
     ``unanswered``, ``NOT_DISPATCHED``), never reduced again here; ``critical`` counts the criticals of the parts
     the seat was asked; ``model`` is the observed one, "" while execution is unknown, beside the requested one
-    (``_ledger_seat_actor``, the card's own adapter). An added adviser is marked: heard, never counted. A verdict the
-    Light model read from a story is marked too (``read_by_light``). A seat whose
+    (``_ledger_seat_actor``, the card's own adapter). An added adviser is marked: heard, never counted. What a reader is
+    told beside a verdict rides too (``seat_marks``). A seat whose
     host preparation failed carries its bare ``service_gap`` beside its verdict, never as one."""
     from ouroboros.helper_receipt import service_gap_fact
 
@@ -420,7 +420,7 @@ def seat_verdicts(record: Dict[str, Any]) -> List[Dict[str, Any]]:
                      "requested_model": actor["requested_model"],
                      "verdict": str(per_row.get(actor["slot_id"]) or actor["semantic_verdict"]),
                      "critical": sum(answer["critical"] for answer in actor["answers"].values()),
-                     **({"additional": True} if seat.get("additional") else {}), **read_by_light(seat), **service_gap_fact(seat)})
+                     **({"additional": True} if seat.get("additional") else {}), **seat_marks(seat), **service_gap_fact(seat)})
     return rows
 
 

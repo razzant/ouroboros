@@ -234,6 +234,7 @@ def _capture_arrived(root):
 def run(root, should_stop):
     from ouroboros.code_intelligence import prune_stale_code_intel_roots
     from ouroboros.delegate_state_sweep import sweep_settled_delegate_state
+    from ouroboros.desktop_files import prune_unchanged_copies
     from ouroboros.extension_reconcile_queue import prune_failed_reconcile_markers
     from ouroboros.headless import prune_task_trees
     from ouroboros.review_thread_retention import retire_finished_review_threads
@@ -263,6 +264,7 @@ def run(root, should_stop):
         steps = [("delegate_state", sweep_settled_delegate_state),
                  ("skill_state", sweep_uninstalled_skill_state), ("code_intel", prune_stale_code_intel_roots),
                  ("failed_reconcile", prune_failed_reconcile_markers), ("agent_media", prune_agent_media_uploads),
+                 ("opened_files", prune_unchanged_copies),
                  ("call_wire", lambda root: prune_call_wire_journals(
                      root, should_stop=should_stop, notes=wire_notes, previous=wire_waiting)),
                  ("worked_copies", lambda root: prune_worked_copies(root, should_stop=should_stop)),

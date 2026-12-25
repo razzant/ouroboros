@@ -937,12 +937,11 @@ def _retry_claim_matches(task: Any, intent: Any) -> bool:
     """Prove that a refused claim is this process's exact marker claim."""
     if not _retry_claim_identity(task, intent):
         return False
+    from ouroboros.cancel_intents import claim_is_ours
+
     raw = task.get(_TERMINALIZATION_RETRY_FIELD)
     try:
-        return (
-            int(raw.get("claim_generation")) == int(intent.get("generation"))
-            and int(raw.get("claim_pid")) == int(intent.get("claim_pid")) == os.getpid()
-        )
+        return int(raw.get("claim_generation")) == int(intent.get("generation")) and claim_is_ours(intent)
     except (TypeError, ValueError, OverflowError):
         return False
 

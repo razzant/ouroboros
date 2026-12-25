@@ -21,7 +21,7 @@
  * portal's successor's ordinary frames, so that successor's census row is its live present there.
  */
 import { apiClient, fetchTaskDetailStrict } from './api_client.js';
-import { tr } from './i18n.js';
+import { fmt, tr, tx } from './i18n.js';
 import { showToast } from './toast.js';
 import { isTerminalTaskDetail, lateOutcomeIsCurrent, normalizeLogTs, taskPresentation, taskTerminalPhase, toldNobody } from './log_events.js';
 import { censusTaskFacts, liveCardLabel, syncParkedPhase } from './task_phase_chip.js';
@@ -776,9 +776,9 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
             const payload = await apiClient.projectFromTask(taskId);
             const project = payload?.project;
             if (!project?.id || payload?.binding?.project_id !== project.id) {
-                throw new Error('Project binding response is unconfirmed; check the Project list before retrying.');
+                throw new Error(tx('Project binding response is unconfirmed; check the Project list before retrying.'));
             }
-            showToast(`${payload.adopted ? 'Project opened' : 'Project created'}: ${project.name || project.id}`, 'ok');
+            showToast(fmt(payload.adopted ? 'Project opened: {name}' : 'Project created: {name}', { name: project.name || project.id }), 'ok');
             window.dispatchEvent(new CustomEvent('ouro:project-created', { detail: { project } }));
             converted(record, payload);
             const notice = receiptNotice(payload.handoff_receipt);
@@ -788,7 +788,7 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
             const reason = exc?.body?.reason_code;
             const detail = NAMING_REFUSALS.has(reason)
                 ? tr(`task.card.project_refused.${reason}`, exc.message)
-                : `Project conversion not confirmed: ${exc.message || exc}`;
+                : fmt('Project conversion not confirmed: {reason}', { reason: exc.message || exc });
             showToast(detail, 'error', { dismissLabel: tr('toast.dismiss', 'Dismiss notice') });
         } finally {
             delete record.root.dataset.projectCreating;

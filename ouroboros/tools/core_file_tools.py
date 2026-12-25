@@ -454,7 +454,8 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
     from ouroboros.code_search_rg import matches_include
     from ouroboros.evidence_packs import _checkpoint_path
 
-    base, target, user_files = binding.base_path, binding.target_path, binding.root == "user_files"
+    target, user_files = binding.target_path, binding.root == "user_files"
+    base = (binding.logical_base_path if user_files else None) or binding.base_path  # Deliverables: from the home
     work = work_domain.is_work(target)  # each folder listed from held descriptors: a link named, never followed
 
     def shown(entry: pathlib.Path) -> str:  # an outside-home user_files tree has no home-relative form
@@ -759,15 +760,18 @@ def read_admission(ctx: ToolContext, root: str, path: str, *, bucket: str = "", 
     return normalized, binding, refusal or None
 
 
-def _root_display_path(root: str, path: str) -> str:
-    return f"{root}:{safe_relpath(str(path or '.')).removeprefix('./') or '.'}"
+def _root_display_path(root: str, target: pathlib.Path, binding: ResolvedResourceBinding) -> str:
+    """The address a read or a search gives what it opened, one that a call takes back: from the root's own folder, or
+    whole where that folder does not hold it (outside the home, a file of an earlier task)."""
+    own = binding.logical_base_path or binding.base_path
+    return f"{root}:{target.relative_to(own).as_posix() if target.is_relative_to(own) else target}"
 
 
 def _stamp_read_view(ctx: ToolContext, target: Any, opened: str, opened_root: str,
                      extent: Dict[str, Any], rendered: str) -> str:
     """Stamp this read's resolved target, root-relative opened_path, normalized
-    opened_root and renderer window as ctx.last_read_view for native review receipts.
-    The registry normalizes absolute, padded and redundant-root spellings first.
+    opened_root and renderer window as ctx.last_read_view for native review receipts,
+    whatever spelling asked for the file.
     Per-call binding: _read_file resets on entry; the episode clears before dispatch.
     These sole writers are statically pinned. This is per-context disclosure,
     never a gate or a change to the actual read."""
@@ -852,35 +856,34 @@ def _read_file(
     except ValueError:
         opened = str(target)
     opened_root = str(binding.root)  # the NORMALIZED root the binding used, not the model's spelling
+    shown = _root_display_path(normalized, target, binding)
     selectors = (f", bucket={json.dumps(bucket or binding.source)}, skill_name={json.dumps(skill_name or binding.skill_name)}"
                  if normalized == "skill_payload" else "")  # a hint's call keeps the canonical/physical identity
     if work_domain.is_dir(target):  # admitted, but no file here (a work path's kind: its own, never followed)
         call = f"list_files(root={json.dumps(normalized)}, path={json.dumps(str(target))}" + selectors
         return _publish_tool_result(ctx, ToolResult(status="ok", code="LEGACY_WARNING", text=(
-            f"⚠️ NOT_FOUND: {_root_display_path(normalized, opened)} is a directory, not a file. List it:\n"
+            f"⚠️ NOT_FOUND: {shown} is a directory, not a file. List it:\n"
             f"  {call})")))
     try:
         if normalized in {"active_workspace", "system_repo", "runtime_data"}:
-            reader, display_path = ((partial(_data_read, end_window=_end_window), _root_display_path(normalized, path))
+            reader, display_path = ((partial(_data_read, end_window=_end_window), shown)
                                     if normalized == "runtime_data" else
-                                    (_repo_read, f"{target} (project room)" if binding.source == "project_room"
-                                     else _root_display_path(normalized, opened)))
+                                    (_repo_read, f"{target} (project room)" if binding.source == "project_room" else shown))
             return _stamp_read_view(ctx, target, opened, opened_root, extent, reader(
                 ctx, path, binding, display_path, max_lines=max_lines, start_line=start_line,
                 start_char=start_char, extent=extent, max_chars=max_chars))
         from ouroboros.task_source_views import logical_virtual_path
 
         content = _read_source_text(target, extent, logical_virtual_path(ctx, binding, target))
-        header_path = f"{normalized}:{target}" if opened == str(target) else _root_display_path(normalized, path)
-        rendered = _render_line_slice(header_path, content,
+        rendered = _render_line_slice(shown, content,
                                       max_lines=max_lines, start_line=start_line,
                                       start_char=start_char, extent=extent, max_chars=max_chars)
         return _stamp_read_view(ctx, target, opened, opened_root, extent, rendered)
     except FileNotFoundError as exc:  # a retired saved state says when it went and where its content is
         return _publish_tool_result(ctx, ToolResult(status="ok", code="LEGACY_WARNING", text=f"⚠️ NOT_FOUND: "
-                                    f"{_root_display_path(normalized, path)} (resolved: {target}){f'; {exc}' if getattr(exc, 'retired', False) else ''}"))
+                                    f"{shown} (resolved: {target}){f'; {exc}' if getattr(exc, 'retired', False) else ''}"))
     except UnicodeDecodeError as exc:
-        return not_text_refusal(ctx, _root_display_path(normalized, path), normalized, path, target, exc, selectors)
+        return not_text_refusal(ctx, shown, normalized, path, target, exc, selectors)
     except UserFilesPathBlockedError as exc:
         # The typed policy-denial prefix keeps this runtime refusal from degrading the task to tool_failure.
         return _publish_tool_result(ctx, ToolResult(
@@ -939,7 +942,7 @@ def _list_files(
             lister = _data_list if normalized == "runtime_data" else _repo_list
             return lister(ctx, binding, max_entries)
         if normalized == "user_files":
-            items = _list_user_files_dir(ctx, binding.base_path, binding.target_path, max_entries)
+            items = _list_user_files_dir(ctx, binding.logical_base_path or binding.base_path, binding.target_path, max_entries)
             return json.dumps(items, ensure_ascii=False, indent=2)
         from ouroboros.task_source_views import logical_virtual_path
 

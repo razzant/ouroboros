@@ -13,8 +13,8 @@ import {
     openAddSourceDialog, openFirstStartDialog, openRemoveSourceDialog, openRenameSourceDialog, openTrustDialog, sourceProblemsHtml,
 } from './skill_dialogs.js';
 import {
-    buttonHtml, chipHtml, officialMarkHtml, plural, relativeAge, sourceAboutText, sourceAddressText,
-    statusHtml, trayHtml, trustValueText,
+    authored, buttonHtml, chipHtml, isOwnSource, officialMarkHtml, plural, relativeAge, sourceAboutText, sourceAddressText,
+    sourceWords, statusHtml, trayHtml, trustValueText,
 } from './skill_presentation.js';
 
 /**
@@ -29,8 +29,9 @@ export function sourceHealthHtml(source, health) {
         return statusHtml(age ? `reading… (list from ${escapeHtml(age)})` : 'reading…', 'muted', { work: true });
     }
     if (health.state === 'error' || health.error) {
-        const shown = health.state === 'ready' && age ? ` — showing the list from ${escapeHtml(age)}` : '';
-        return `${statusHtml(`couldn’t be read: ${escapeHtml(health.error || 'no answer')}${shown}`, 'warn')} ${buttonHtml('Try again', { tone: 'ghost', attrs: `data-source-action="refresh" data-source-id="${escapeHtml(source.id)}"` })}`;
+        const said = fmt(health.state === 'ready' && age ? 'couldn’t be read: {error} — showing the list from {age}' : 'couldn’t be read: {error}',
+            { error: health.error || { own: 'no answer' }, age: { own: age } });
+        return `${statusHtml(escapeHtml(said), 'warn')} ${buttonHtml('Try again', { tone: 'ghost', attrs: `data-source-action="refresh" data-source-id="${escapeHtml(source.id)}"` })}`;
     }
     if (source.kind === 'registry' || health.state === 'search') return statusHtml('read when chosen or searched', 'muted');
     return statusHtml(age ? `read ${escapeHtml(age)}` : 'read', 'muted');
@@ -44,7 +45,7 @@ function sourceFactsHtml(source, { items = null, health = null, installed = null
     const meta = [];
     const state = health || source;
     const address = sourceAddressText(source);
-    if (address) meta.push(escapeHtml(address));
+    if (address) meta.push(authored(address));
     // A count is a fact of a list read for this source: Built in counts what is installed, any other source what its own
     // catalogue read answered (0 when it answered empty). Unknown, it is never 0: the health sentence says the list is
     // unread, or, where that sentence reads as read, "count not read" says it once.
@@ -75,11 +76,12 @@ export function renderSourceRow(source, { items = null, health = null, installed
     ].join('');
     const state = health || source;
     const suggested = source.confirmed === false;
-    const more = escapeHtml(`More actions for ${source.name}`);
+    const name = sourceWords(source.name), more = escapeHtml(fmt('More actions for {source}', { source: name }));
+    const setting = `${trustValueText(source)}${suggested ? ' (suggested)' : ''}`;
     return `<div class="skills-source-row" data-source-row="${id}">
-        <div class="skills-source-main"><strong>${escapeHtml(source.name)}</strong>${marks}</div>
+        <div class="skills-source-main"><strong${isOwnSource(source.name) ? '' : ' data-i18n-authored'}>${escapeHtml(source.name)}</strong>${marks}</div>
         <div class="skills-source-actions">
-            <button type="button" class="skills-trust-value${suggested ? ' is-suggested' : ''} ui-hit-area" data-source-action="trust" data-source-id="${id}" aria-label="${escapeHtml(`${source.name}: ${trustValueText(source)}${suggested ? ' (suggested)' : ''}. Change`)}">${escapeHtml(trustValueText(source))}${suggested ? ' (suggested)' : ''}${doorSignHtml()}</button>
+            <button type="button" class="skills-trust-value${suggested ? ' is-suggested' : ''} ui-hit-area" data-source-action="trust" data-source-id="${id}" aria-label="${escapeHtml(fmt('{source}: {setting}. Change', { source: name, setting: { own: setting } }))}">${escapeHtml(setting)}${doorSignHtml()}</button>
             <div class="skills-card-menu"><button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="${more}" title="${more}" aria-haspopup="menu" aria-expanded="false" data-source-menu="${id}">${SHELL_ICONS.more}</button></div>
         </div>
         <div class="skills-source-meta">
@@ -92,14 +94,14 @@ export function renderSourceRow(source, { items = null, health = null, installed
 
 /** A saved source this version cannot use, with its reason: it is kept, used for nothing, and Remove takes it out. */
 const unusableRowHtml = (source) => `<div class="skills-source-row" data-source-row="${escapeHtml(source.id)}">
-        <div class="skills-source-main"><strong>${escapeHtml(source.name)}</strong></div>
-        <div class="skills-source-actions">${buttonHtml('Remove…', { attrs: `data-source-action="remove" data-source-id="${escapeHtml(source.id)}"` })}</div>
-        <div class="skills-source-meta"><div class="skills-source-about">${escapeHtml(source.error)}</div></div>
+        <div class="skills-source-main"><strong${source.id === '#list' ? '' : ' data-i18n-authored'}>${escapeHtml(source.name)}</strong></div>
+        <div class="skills-source-actions">${buttonHtml(source.id === '#list' ? 'Use defaults…' : 'Remove…', { attrs: `data-source-action="remove" data-source-id="${escapeHtml(source.id)}"` })}</div>
+        <div class="skills-source-meta"><div class="skills-source-about" data-i18n-authored>${escapeHtml(source.error)}</div></div>
     </div>`;
 
 /**
  * Mount the Sources view. `host` = { sources(options), sourceSnapshot(): { rows, error, problem, unusable }, sourceSuggestions(),
- *   catalog({refresh}), installedSkills(): rows|null, reloadAll(): Promise, toast(msg, tone), showMadeHere(),
+ *   catalog({refresh}), installedSkills(): rows|null, reloadAll(): Promise, toast(msg, tone, options), showMadeHere(),
  *   openSettings(path, options) }.
  */
 export function createSkillSources({ pane, host, api = skillSourcesApi }) {
@@ -136,7 +138,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         if (destroyed) return;
         const { rows, error, problem, unusable = [] } = host.sourceSnapshot();
         const sources = rows || [];
-        const summary = error ? statusHtml(`couldn’t be read: ${escapeHtml(error.message || error)}`, 'danger')
+        const summary = error ? statusHtml(escapeHtml(fmt('couldn’t be read: {error}', { error: error.message || error })), 'danger')
             : rows ? statusHtml(`${plural(sources.length, 'source')} connected`, 'muted') : '';
         // Keep the footer's navigation controls mounted: a jump's return may hold one during a Sources read.
         if (!pane.querySelector('.skills-sources-card')) pane.innerHTML = `
@@ -243,32 +245,32 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
             const item = event.target.closest('[data-menu-action]');
             if (!item) return;
             binding.close({ restoreFocus: true });
-            run(item.dataset.menuAction, source).catch((err) => host.toast(`${source.name}: ${err?.message || err}`, 'danger'));
+            run(item.dataset.menuAction, source).catch((err) => host.toast(fmt('{source}: {error}', { source: source.name, error: err?.message || err }), 'danger'));
         });
     }
 
     async function run(action, source) {
         if (action === 'refresh') {
             await api.refresh(source.id);
-            host.toast(`Reading ${source.name}…`, 'muted');
+            host.toast(fmt('Reading {source}…', { source: sourceWords(source.name) }), 'muted');
             await afterChange();
         } else if (action === 'rename') {
             const result = await openRenameSourceDialog(source);
             const name = String(result?.value || '').trim();
             if (result?.confirmed && name && name !== source.name) {
                 await api.update(source.id, { name });
-                await afterChange(`Renamed to ${name}.`);
+                await afterChange(fmt('Renamed to {name}.', { name }));
             }
         } else if (action === 'remove') {
             if (await openRemoveSourceDialog(source, installedFrom(source.id)) === true) {
                 await api.remove(source.id);
-                await afterChange(`${source.name} removed.`);
+                await afterChange(source.id === '#list' ? 'The default sources are back.' : fmt('{source} removed.', { source: source.name }));
             }
         } else if (action === 'trust') {
             const trust = await openTrustDialog(source, { installedCount: installedFrom(source.id).length });
             if (trust && (trust !== source.trust || source.confirmed === false)) {
                 await api.update(source.id, { trust, confirmed: true });
-                await afterChange(trust === 'trusted' ? `Skills from ${source.name} now install without review.` : `Skills from ${source.name} are now reviewed first.`);
+                await afterChange(fmt(trust === 'trusted' ? 'Skills from {source} now install without review.' : 'Skills from {source} are now reviewed first.', { source: sourceWords(source.name) }));
             }
         }
     }
@@ -284,14 +286,14 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         try {
             if (action === 'add') {
                 const added = await openAddSourceDialog({ api, suggestions: host.sourceSuggestions?.() || [] });
-                if (added) await afterChange(`${added.name || 'The source'} added. Its skills are in Browse.`);
+                if (added) await afterChange(added.name ? fmt('{source} added. Its skills are in Browse.', { source: added.name }) : 'The source added. Its skills are in Browse.');
             } else if (action === 'first_start') await confirmFirstStart();
             else if (action === 'made_here') await host.showMadeHere();
             else if (action === 'auto_grant') host.openSettings('permissions', { row: 'OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS', opener: target });
             else if (action === 'skill_sources') host.openSettings('skill-sources', { opener: target });
             else if (source) await run(action, source);
         } catch (err) {
-            host.toast(err?.message || String(err), 'danger');
+            host.toast(err?.message || String(err), 'danger', { translate: false });  // the host's own words
         }
     };
     pane.addEventListener('click', onClick);

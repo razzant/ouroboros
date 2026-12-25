@@ -884,6 +884,8 @@ test('a phone image scene toggles existing chrome without changing the image, wh
         stage.dispatch('click', { detail: 1 });
         assert.deepEqual([head.hidden, dialog.classList.contains('is-scene-chrome-hidden'), images[0].getAttribute('src')],
             [true, true, ARTIFACT_PNG]);
+        // Its heading hidden, the dialog is named by its file: that name is the file's, while the words inside it translate.
+        assert.deepEqual([dialog.getAttribute('aria-label'), dialog.dataset.i18nSkipAttrs], ['chart.png', '']);
         stage.dispatch('pointerdown', { pointerId: 2, pointerType: 'touch', clientX: 20, clientY: 20, isPrimary: true });
         stage.dispatch('pointermove', { pointerId: 2, pointerType: 'touch', clientX: 40, clientY: 20 });
         stage.dispatch('pointerup', { pointerId: 2, pointerType: 'touch', clientX: 40, clientY: 20, isPrimary: true });
@@ -991,7 +993,7 @@ test('a delivered photo tile previews in the chat; Open stays explicit; the tile
     const outside = [];
     globalThis.window = {
         open: (...args) => outside.push(['window.open', ...args]),
-        pywebview: { api: { open_file_with_default_app: async (url, name) => { outside.push(['bridge', url, name]); return { ok: true }; } } },
+        pywebview: { api: { show_file() {}, open_file_with_default_app: async (url, name) => { outside.push(['bridge', url, name]); return { ok: true, edited: true, path: `/data/${name}` }; } } },
     };
     try {
         const photo = (second, extra = {}) => ({ type: 'photo', role: 'assistant', task_id: 'task-p', mime: 'image/png',
@@ -1016,6 +1018,7 @@ test('a delivered photo tile previews in the chat; Open stays explicit; the tile
         reader.querySelector('[data-reader-action="open"]').click();
         await settle();
         assert.deepEqual(outside, [['bridge', '/api/tasks/task-p/artifacts/chat-media-2.png', 'image.png']], "the reader's Open goes out on purpose");
+        assert.equal(reader.querySelector('.toast-action')?.textContent, 'Show file', 'its notice stands in the reader with the way to the copy');
         fx.media.release(bubbles[1]);
         assert.ok(fx.reader(), 'the emptied bubble that never reached the feed owns nothing');
         fx.media.release(wrapper);

@@ -116,7 +116,7 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    Ouroboros retries by itself once the retry is scheduled); its codes, raw errors, paths, worker slots
    and commits are its details, behind Details for the owner and beside the phrase for the mind
    (together with any literal `instruction` command). Standalone System rows stay visible to all
-   integrating foci per owner decision 1A (mechanics: `docs/architecture/06-5-planning-memory-and-skills.md`). A thing with an accepted name in the field keeps
+   integrating foci per owner decision 1A (mechanics: `docs/architecture/06-11-memory.md`). A thing with an accepted name in the field keeps
    it (subagents, MCP servers, context window, max output tokens, worktrees, fallback models), the
    product's own things keep the product's names (rooms, places, wake-ups), and a plainer paraphrase
    replaces neither. Clarity comes from placement, never from
@@ -1872,9 +1872,11 @@ reviews create child tasks or prove execution.
   tray. A reviewer is two lines: model (else the requested one, `requested · not
   reported`), counted or adviser, outcome; then its critical finding (or that it
   is only in the full answer), else a note, else the engine's own cause (a
-  reviewer's own first words, where no verdict could be read from its answer),
-  with Read. A verdict the Light model read from a reviewer's story says so, and
-  Read opens the story, then that reading. A review Ouroboros itself could not complete (owner 01.11, #2516 taken:
+  reviewer's own first words, or that its answer was empty, where no verdict
+  could be read), with Read. A verdict the Light model read from a reviewer's
+  story says so, and Read opens the story, then that reading. A reviewer
+  Ouroboros wrote to during the review says that too, in a plan's council as
+  well. A review Ouroboros itself could not complete (owner 01.11, #2516 taken:
   the review reaches the parent with its cause) says so in one line before its
   reviewers, with Read of its saved note, secrets masked; a reviewer it never
   sent, or whose outcome it lost, then adds no cause line. A narrow card (its own
@@ -3414,7 +3416,7 @@ dialog: its body is one sentence of fact, `Restarting Claudexor ends N runs: X o
 Ouroboros, Y of other programs.`, plus any pin warning; the serving and pinned engines,
 model calls in flight and the runs open under "Engine and runs". A count that could not
 be read is said as unknown, never zero; a preview that changed while the dialog was open
-asks again with the new facts. The outcome note says the stop and the start apart.
+asks again. Show stop and start separately. Follow a recovering start until ready.
 
 Context details show the server-built sourced window line: "set in Settings"
 labels a manual value; the Clear confirmation button removes the route acknowledgement.

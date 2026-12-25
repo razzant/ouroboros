@@ -8,7 +8,9 @@ import { configuredApiProviders, routeChoiceGroups } from '../modules/route_edit
 import { markChosenTiers, modelRoleRows as roleRows, resolveModelRoleAssignments, retainedTierOf, roleBody, setupTiers,
     tierMapKey } from '../modules/model_role_values.js';
 import { settingsTitle } from '../modules/settings_home.js';
+import { pendingMisses } from '../modules/i18n.js';
 import { toneOf } from './helpers/button_html.js';
+import { ENGLISH, RUSSIAN, markupOf, overlaid, speak } from './helpers/overlay_page.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
 
@@ -703,6 +705,20 @@ test('the wizard cannot apply a draft from a prior server after returning to the
     await scene.type('8192');
     await scene.apply();
     assert.deepEqual(scene.writes, [[scene.a, 'server-a2', 8192]]);
+});
+
+test('a refused maximum shows the server\'s own words as written; the next words of that line are the interface\'s again', async (t) => {
+    const scene = await maximumProposalScene(t), line = scene.row.querySelector('[data-response-note]');
+    await scene.type('8192');
+    scene.writeError = 'Settings';
+    await scene.apply();
+    assert.deepEqual([line.textContent, line.hasAttribute('data-i18n-authored')], ['Settings', true]);
+    assert.equal(overlaid(() => markupOf(line)).page.textContent, 'Settings', 'a word the memory knows is not changed there');
+    scene.writeError = '';
+    await scene.type('8192');
+    await scene.apply();
+    assert.match(line.textContent, /8,192 tokens/);
+    assert.equal(line.hasAttribute('data-i18n-authored'), false);
 });
 
 for (const outcome of ['saved', 'refused', 'new edit']) {
@@ -1706,6 +1722,21 @@ test('an empty Safety Supervisor\'s page names the route it runs on as the runti
     assert.equal(placeholder(viaLight), 'Empty uses the Light model: gpt-light');
 });
 
+test('an account\'s name and a key\'s own label in a role\'s lines are never asked of the translator; the lines around them are', async (t) => {
+    speak(RUSSIAN);
+    t.after(() => speak(ENGLISH));
+    const safety = await rolePage(t, 'safety', { ...MAIN_ON_CODEX, OUROBOROS_MODEL_ACCOUNTS: { main: 'quill' } });
+    const placeholder = safety.host.querySelector('[data-model-role-model]').getAttribute('placeholder');
+    assert.equal(placeholder, 'Empty uses the Light model: gpt-6-astra · account quill');
+    const key = (name) => ({ id: `openai@${name}`, kind: 'openai', name, label: `Quill ${name}`, builtin: false, enabled: true, configured: true, source: 'settings', display: `OpenAI · Quill ${name}` });
+    const main = await rolePage(t, 'main', { OUROBOROS_MODEL: 'openai::gpt-main', _meta: { main_connection_choice: ['openai@work', 'openai@home'], connections: [key('work'), key('home')] } });
+    const status = main.host.querySelector('[data-model-role-status]');
+    assert.match(status.textContent, /Main is not set yet\. Choose the key it uses: .*Quill work or .*Quill home\./);
+    const templates = pendingMisses();
+    assert.deepEqual([...templates, ...overlaid(() => `<input placeholder="${placeholder}">${markupOf(status)}`).asked].filter((said) => /quill/i.test(said)), []);
+    for (const said of ['account {name}', 'Empty uses the Light model', 'Main is not set yet. Choose the key it uses: {keys} or {last}.']) assert.ok(templates.includes(said), `${said} is asked for`);
+});
+
 /* --- Read again beside a role's unread catalogue (owner decision of 27.11.2026: retry where the field is) --- */
 
 const SOURCES_READ = '/api/model-catalog?view=sources';
@@ -2293,6 +2324,59 @@ test('Main on Claude Code says whose limits it spends, its conditions folded in 
         { slot: 'light', mainNote: true, answer: () => offered });
     const setup = await readsPage(t, { OUROBOROS_MODEL: claude }, { only: false, slots: ['main'], answer: () => offered });
     assert.deepEqual([note(light), note(setup)], [null, null]);
+});
+
+// A Claude Code turned on that this engine does not have yet is not in the source list: Main's page says the next step
+// from the status alone, so a list not read hides nothing, and follows the reads made anyway.
+test('Main says what a Claude Code turned on still waits for, before and after the list is read, and only there', async (t) => {
+    const saved = { OUROBOROS_MODEL: 'claudexor::codex=gpt-test', OUROBOROS_CLAUDE_MODEL_SOURCE: true };
+    const engine = (given, extra = {}) => ({ daemon: { state: 'running', self_started: true, claude_model_source: { given }, ...extra } });
+    const without = { items: [], model_sources: NO_CLAUDE, read_state: 'ok' };
+    const offered = { ...without, model_sources: [...NO_CLAUDE, { id: 'claude', label: 'Claude', credentialHarness: 'claude' }] };
+    const owed = 'Claude Code is turned on. The running Claudexor was started without it. '
+        + 'Restart Claudexor in Settings › Accounts and keys › Claude Code to apply it.';
+    const open = async (settings, { daemon = engine(false), answer = () => without, ...options } = {}) => {
+        const store = { snapshot: daemon, error: '', accountsKnown: true, subscribe(listener) { store.changed = listener; return () => {}; } };
+        const page = await readsPage(t, settings, { mainNote: true, store, answer, ...options });
+        page.editor.mount();
+        const node = page.host.querySelector('[data-model-claude-step]');
+        return { ...page, store, node, said: () => (node.hidden ? null : [node.dataset.tone, node.textContent]),
+            now: (snapshot, error = '') => { Object.assign(store, { snapshot, error }); store.changed(); } };
+    };
+    // The list failed, then has no Claude Code, then a new start recovers, lists none either and at last offers it.
+    let list = new Error('engine offline');
+    const page = await open(saved, { answer: () => list });
+    assert.deepEqual(page.said(), ['warn', owed]);
+    list = without;
+    await page.editor.refreshCatalogs({ force: true });
+    assert.deepEqual(page.said(), ['warn', owed]);
+    page.reads.length = 0;
+    page.now(engine(true, { servingMode: 'recovery_only' }));
+    assert.deepEqual(page.said(), ['muted', 'Claude Code is turned on. Claudexor is still recovering after its start. '
+        + 'Its model sources are read here when it is ready.']);
+    page.now(engine(true, { servingMode: 'recovery_only' }), 'HTTP 502');
+    assert.match(page.said()[1], /Could not read Claudexor’s status\. Claude Code availability is unknown\.$/);
+    assert.deepEqual([page.reads, page.changes()], [[], 0], 'the step follows the status, reads nothing and changes no draft');
+    page.now(engine(true));
+    await page.editor.refreshCatalogs({ force: true });
+    assert.deepEqual(page.said(), ['warn', 'Claude Code is turned on. Claudexor was started with Claude Code on but lists no '
+        + 'Claude Code models. Check its version in Settings › Accounts and keys › Claude Code.']);
+    list = offered;
+    await page.editor.refreshCatalogs({ force: true });
+    assert.equal(page.said(), null);
+
+    // Main already on Claude Code: the step beside it says where, so the refusal under the row does not say it again.
+    const refused = await open({ ...saved, OUROBOROS_MODEL: 'claudexor::claude=claude-opus-5-6[1m]' }, {
+        answer: (url) => (url.includes('source_id=claude') ? { items: [], model_sources: NO_CLAUDE,
+            errors: [{ source_id: 'claude', code: 'model_source_unavailable', error: 'not provided' }] } : without) });
+    assert.deepEqual(refused.said(), ['warn', owed]);
+    assert.equal(refused.status(), 'This engine does not offer Claude Code. Your selection is kept.');
+
+    // Turned off, or Main on the local runtime: nothing waits here. Another role and setup's list have no such line.
+    assert.equal((await open({ ...saved, OUROBOROS_CLAUDE_MODEL_SOURCE: false })).said(), null);
+    assert.equal((await open({ ...saved, USE_LOCAL_MAIN: true })).said(), null);
+    assert.equal((await open(saved, { slot: 'light' })).node, null);
+    assert.equal((await open(saved, { only: false, slots: ['main'], mainNote: false })).node, null);
 });
 
 test('a saved account that no model source can use says so', async (t) => {

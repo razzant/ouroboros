@@ -46,6 +46,7 @@ from ouroboros.cancel_retry_lineage import (
     validated_retry_chain as _validated_retry_chain,
     validated_retry_root as _validated_retry_root,
 )
+from ouroboros.process_custody import current_custody_session_id
 from ouroboros.utils import append_jsonl, update_json_locked, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -69,6 +70,7 @@ CLAIM_STALE_SEC = 180.0
 
 INTENT_REQUESTED = "requested"
 INTENT_CLAIMED = "claimed"
+_CLAIM_KEYS = ("claim_owner", "claim_pid", "claim_session", "claimed_at")
 
 # Cancel SCOPE: a cascade intent must be re-fed as a cascade, not as a single
 # cancel — a watchdog replay of the root alone would leave descendants live.
@@ -834,9 +836,8 @@ def claim_intent(drive_root: Any, task_id: str, *, owner: str,
     ``claim_refused: True`` so the caller can restore custody and let the real
     owner — or the watchdog, once the claim is ABANDONED — finish.
 
-    An ABANDONED claim (its process is gone, or it aged past ``CLAIM_STALE_SEC``)
-    is taken over and the generation is bumped, which is exactly what makes the
-    old holder's late ``settle``/``release`` a no-op (see ``expected_generation``).
+    An ABANDONED claim is taken over and the generation is bumped, which is exactly what
+    makes the old holder's late ``settle``/``release`` a no-op (see ``expected_generation``).
     Returns None when no active intent exists, or when ``only_if`` rejects the
     current row in this same write: an exact parked Close takes no claim of an
     ordinary Stop that replaced it (``_close_replaced`` keeps its request id).
@@ -869,6 +870,7 @@ def claim_intent(drive_root: Any, task_id: str, *, owner: str,
         row["state"] = INTENT_CLAIMED
         row["claim_owner"] = str(owner or "")
         row["claim_pid"] = int(os.getpid())
+        row["claim_session"] = current_custody_session_id()
         row["claimed_at"] = utc_now_iso()
         row["generation"] = int(row.get("generation") or 0) + 1
         intents[tid] = row
@@ -964,9 +966,8 @@ def release_claim(
         row = dict(row)
         row["state"] = INTENT_REQUESTED
         row["last_error"] = str(error or "")[:500]
-        row.pop("claim_owner", None)
-        row.pop("claim_pid", None)
-        row.pop("claimed_at", None)
+        for key in _CLAIM_KEYS:
+            row.pop(key, None)
         intents[tid] = row
         released.update(row)
         return _encode_intents(intents)
@@ -1041,9 +1042,8 @@ def settle_intent(
                 released = dict(row)
                 released["state"] = INTENT_REQUESTED
                 released["last_error"] = "cascade settle deferred to postcondition"
-                released.pop("claim_owner", None)
-                released.pop("claim_pid", None)
-                released.pop("claimed_at", None)
+                for key in _CLAIM_KEYS:
+                    released.pop(key, None)
                 intents[tid] = released
                 cascade_deferred["_claim_released"] = True
                 return _encode_intents(intents)
@@ -1151,21 +1151,25 @@ def claim_is_stale(intent: Dict[str, Any], *, now: Optional[float] = None) -> bo
     return (current - claimed_ts) > CLAIM_STALE_SEC
 
 
+def claim_is_ours(intent: Dict[str, Any]) -> bool:
+    """This very server made the claim. Its PID alone does not say so: a container's next server is PID 1 again."""
+    return (intent.get("claim_pid"), intent.get("claim_session")) == (os.getpid(), current_custody_session_id())
+
+
 def claim_is_abandoned(intent: Dict[str, Any], *, now: Optional[float] = None) -> bool:
     """Whether a claimed intent has no live owner left.
 
-    ABANDONED (GR3-2) means the claimant pid is provably DEAD, or the claim is
-    age-stale while liveness is UNKNOWN (pid missing/unparseable, or the probe
-    raised). A claimant the probe just proved ALIVE is NEVER abandoned — age
-    alone must not let a second custody steal a live claim and double-settle;
-    the live owner settles or releases, and a genuinely wedged live claimant is
-    the fenced write's problem, not the watchdog's. A demonstrably dead
-    claimant is taken over immediately (waiting out ``CLAIM_STALE_SEC`` would
-    keep a worker slot marked ``reaping`` — skipped by assignment and by the
-    crash detector — for three minutes).
+    ABANDONED (GR3-2) means another server generation made the claim (one server at a time holds a data
+    folder, so that one is gone, whoever bears its pid now), or the claimant pid is provably DEAD, or the
+    claim is age-stale while liveness is UNKNOWN (pid missing/unparseable, or the probe raised). A claimant
+    proved ALIVE is otherwise NEVER abandoned: age alone must not let a second custody steal a live claim
+    and double-settle. A dead one is taken over at once, or its worker slot stays ``reaping``, given no
+    work, for ``CLAIM_STALE_SEC``.
     """
     if not isinstance(intent, dict) or intent.get("state") != INTENT_CLAIMED:
         return False
+    if intent.get("claim_session") != current_custody_session_id():
+        return True
     try:
         pid = int(intent.get("claim_pid") or 0)
     except (TypeError, ValueError):
@@ -1178,22 +1182,18 @@ def claim_is_abandoned(intent: Dict[str, Any], *, now: Optional[float] = None) -
         except Exception:
             log.debug("claim owner liveness probe failed", exc_info=True)
         else:
-            if not alive:
-                return True
-            return False  # probed alive: never abandoned, regardless of age
+            return not alive  # probed alive: never abandoned, regardless of age
     return claim_is_stale(intent, now=now)
 
 
 def claim_still_owned(drive_root: Any, task_id: str, claim: Dict[str, Any]) -> bool:
-    """Whether OUR fenced claim (pid + request_id + generation) still owns the intent.
+    """Whether OUR fenced claim (``claim_is_ours`` + request_id + generation) still owns the intent.
 
-    The minimal write-fence (GR3-2): cancellation custody re-checks this
-    immediately BEFORE the durable terminal write — after the kill/join window,
-    where a stale-takeover could have re-claimed. A lost claim aborts the
-    publication (the caller restores custody and returns ``failed``); this is
-    deliberately NOT a renewable-lease subsystem. Fail-CLOSED: an unreadable
-    projection cannot prove ownership. A claim-less custody (legacy/no-intent
-    path) passes trivially — capture under the queue lock is its exclusion.
+    The minimal write-fence (GR3-2), deliberately no renewable lease: cancellation custody re-checks this
+    immediately BEFORE the durable terminal write, after the kill/join window, where a stale-takeover could
+    have re-claimed. A lost claim aborts the publication (the caller restores custody and returns ``failed``).
+    Fail-CLOSED: an unreadable projection cannot prove ownership. A claim-less custody (legacy/no-intent
+    path) passes trivially: capture under the queue lock is its exclusion.
     """
     if not isinstance(claim, dict) or not claim.get("request_id"):
         return True
@@ -1205,7 +1205,7 @@ def claim_still_owned(drive_root: Any, task_id: str, claim: Dict[str, Any]) -> b
             row.get("state") == INTENT_CLAIMED
             and str(row.get("request_id") or "") == str(claim.get("request_id") or "")
             and int(row.get("generation") or 0) == int(claim.get("generation") or 0)
-            and int(row.get("claim_pid") or 0) == int(os.getpid())
+            and claim_is_ours(row)
         )
     except Exception:
         log.debug("claim ownership re-check failed for %s", task_id, exc_info=True)
@@ -1285,7 +1285,7 @@ def claimed_cascade(root, txn, tid, claim):
     exact = intents.get(tid) or {}
     latch = claim["cascade_latch"]
     if (exact.get("cascade_latch") != latch or exact.get("scope") != SCOPE_SINGLE
-            or conditional_park_close(exact) or exact.get("claim_pid") != os.getpid()
+            or conditional_park_close(exact) or not claim_is_ours(exact)
             or exact.get("state") != INTENT_CLAIMED or exact.get("task_id") != tid
             or any(exact.get(k) != claim.get(k) for k in ("request_id", "generation"))):
         raise CancelIntentLineageIndeterminate(f"cascade retry lost its exact claim: {tid}")
