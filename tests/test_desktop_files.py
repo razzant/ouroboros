@@ -175,6 +175,7 @@ def test_a_transfer_cut_short_leaves_no_file_and_the_next_one_takes_the_name(she
     answer = getattr(shell.api, act)(REPORT, "report.docx")
     assert answer["ok"] is False and "nothing was saved" in answer["error"] and shell.opened == []
     assert _files(getattr(shell, folder)) == {}
+    assert StorageCounter().projection(shell.data)["opened_files"] is False, "nothing was opened: Storage has no row for it"
     shell.cut.clear()
     landed = pathlib.Path(getattr(shell.api, act)(REPORT, "report.docx")["path"])
     assert landed.name == "report.docx" and landed.read_bytes() == shell.served[REPORT]
