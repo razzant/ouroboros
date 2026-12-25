@@ -16,7 +16,7 @@ import inspect
 import logging
 import pathlib
 from dataclasses import replace
-from typing import Any, Callable, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 import ouroboros.tools.extension_dispatch as extension_dispatch
 import ouroboros.tools.registry_guard_process as registry_guard_process
@@ -24,9 +24,6 @@ import ouroboros.tools.registry_guards as registry_guards
 import ouroboros.tools.shell_guards as shell_guards
 import ouroboros.tools.tool_resolution as tool_resolution
 from ouroboros.runtime_mode_policy import (
-    PROTECTED_RUNTIME_PATHS,
-    core_patch_notice,
-    mode_allows_protected_write,
     mode_has_unrestricted_agency,
     protected_paths_in,
     protected_write_block_message,
@@ -277,28 +274,6 @@ def _protected_write_block_result(*, path: str, runtime_mode: str, action: str) 
     )
 
 
-def _append_shell_core_notice(
-    result: str | ToolResult, raw_cmd: Any, *, paths: list[str] | None = None,
-) -> str | ToolResult:
-    """Attach the same protected-change notice used by editor writes.
-
-    The shell guard deliberately returns ``None`` for Pro/Cyber rewrites, so
-    the post-execution path records that a protected surface was attempted
-    without turning the mode-aware allowance into an unreviewed success claim.
-    """
-    text = (" ".join(str(part) for part in raw_cmd)
-            if isinstance(raw_cmd, list) else str(raw_cmd or "")).replace("\\", "/").lower()
-    paths = list(paths or [path for path in sorted(PROTECTED_RUNTIME_PATHS) if path.lower() in text])
-    if not paths:
-        return result
-    notice = core_patch_notice(paths)
-    if isinstance(result, ToolResult):
-        if result.status == "blocked":
-            return result
-        return _replace_tool_result(result, text=result.text + "\n\n" + notice)
-    return str(result) + "\n\n" + notice
-
-
 def _stamp_safety_override(name: str, res: str | ToolResult, safety_msg: Any) -> str | ToolResult:
     """Preserve ``safety_overridden`` on early/environment error returns after a released DANGEROUS call."""
     if not getattr(safety_msg, "overridden", False):
@@ -343,7 +318,6 @@ class ToolRegistry:
         self._entries.update(self._base_catalog.entries)
         self._entry_origins = dict(self._base_catalog.origins)
         self._scoped_entries: Dict[str, ToolEntry] = {}
-        self._handler_overrides: Dict[str, Callable] = {}
 
     _FROZEN_TOOL_MODULES = [
         "browser", "compact_context", "control",
@@ -433,7 +407,7 @@ class ToolRegistry:
         view = copy.copy(self)
         view._ctx = ctx
         view._entries, view._scoped_entries = dict(self._entries), dict(self._scoped_entries)
-        view._entry_origins, view._handler_overrides = dict(self._entry_origins), dict(self._handler_overrides)
+        view._entry_origins = dict(self._entry_origins)
         return view
 
     def register(self, entry: ToolEntry, *, origin: str = "") -> None:
@@ -690,9 +664,6 @@ class ToolRegistry:
                                       operation=operation).allow]
         return schema
 
-    def _schemas_for_entry(self, entry: ToolEntry) -> List[Dict[str, Any]]:
-        return [self._schema_for_entry(entry)]
-
     def _visible_dynamic_tools(
         self, surface: str, tools: List[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
@@ -823,10 +794,9 @@ class ToolRegistry:
         unavailable_tools = {name: (reason, detail) for name, (available, reason, detail) in availability.items()
                              if not available and name not in disabled_tools}
         built_in = [
-            schema
+            self._schema_for_entry(entry)
             for entry in self._entries.values()
             if self._builtin_hidden(entry, view, availability[entry.name]) is None
-            for schema in self._schemas_for_entry(entry)
         ]
         if disabled_tools:
             self._capability_omissions.append({"surface": "tools", "reason": "disabled_by_contract", "tools": sorted(disabled_tools)})
@@ -1297,7 +1267,6 @@ class ToolRegistry:
             if isinstance(seam, body_candidate.CandidateRefused):
                 return ToolResult(status="blocked", code=seam.code, text=f"⚠️ {seam.code}: {seam.text}")
             _route_note = "\n\n".join(part for part in (_route_note, seam) if part)
-        selected_skill = bool(task_constraint and task_constraint.has_selected_skill)
         workspace_mode = bool(getattr(self._ctx, "is_workspace_mode", lambda: False)())
         effective_constraint = task_constraint
         if entry is not None and not (skip_binding := _configured_delegate_selector(self._ctx, name, args)):
@@ -1371,16 +1340,6 @@ class ToolRegistry:
         )
         if interpreter_block is not None:
             return interpreter_block
-        allow_short_relative = bool(
-            effective_constraint and effective_constraint.has_selected_skill
-        )
-        light_skill_scoped_str_replace = resolved_binding is None and (
-            registry_guards._light_mode_payload_mutation_allowed(
-                ctx=self._ctx, tool_name=name, args=args, runtime_mode=_runtime_mode,
-                effective_constraint=effective_constraint,
-                implicit_skill_cwd_allowed=selected_skill,
-                allow_short_relative=allow_short_relative,
-            ))
         if name in _REPO_MUTATION_TOOLS and (managed := tool_resolution.serving_body_refusal(
                 self._ctx, resolved_binding, intrinsic=name in _SYSTEM_INTRINSIC_REPO_MUTATION_TOOLS)):
             return ToolResult(status="blocked", code="MANAGED_BY_DEPLOYMENT", text=(
@@ -1389,24 +1348,20 @@ class ToolRegistry:
         if name in tool_resolution._ROOT_ARG_REPO_WRITE_TOOLS and (
                 managed := tool_resolution.required_extension_refusal(resolved_binding)):
             return ToolResult(status="blocked", code="MANAGED_BY_DEPLOYMENT", text=f"⚠️ MANAGED_BY_DEPLOYMENT: {managed}")
-        if name in _SYSTEM_INTRINSIC_REPO_MUTATION_TOOLS:
-            light_targets_system = True
-        elif resolved_binding is not None:
-            # The light gate reads the RESOLVED target, not the root label,
-            # exactly as it does for direct shell writes: a cyber_pro install
-            # resolves user_files to the whole host, so a repository path
-            # reached under THAT root is still Ouroboros self-modification.
-            light_targets_system = (
-                _binding_set_is_light_restricted(self._ctx, resolved_binding) or acting_system_worktree
-                or _user_files_binding_reaches_repo(self._ctx, resolved_binding)
-            )
-        else:
-            light_targets_system = not workspace_mode or acting_system_worktree
+        # The light gate reads the RESOLVED target, not the root label,
+        # exactly as it does for direct shell writes: a cyber_pro install
+        # resolves user_files to the whole host, so a repository path
+        # reached under THAT root is still Ouroboros self-modification.
+        # A mutating tool that bound no target would stay closed.
+        light_targets_system = (
+            resolved_binding is None or name in _SYSTEM_INTRINSIC_REPO_MUTATION_TOOLS or acting_system_worktree
+            or _binding_set_is_light_restricted(self._ctx, resolved_binding)
+            or _user_files_binding_reaches_repo(self._ctx, resolved_binding)
+        )
         if (
             _runtime_mode == "light"
             and name in _REPO_MUTATION_TOOLS
             and light_targets_system
-            and not light_skill_scoped_str_replace
             and not registry_guards._authorized_managed_update_resolver(self._ctx)
         ):
             light_redirect = light_cognitive_or_root_redirect(name, args)
@@ -1516,13 +1471,6 @@ class ToolRegistry:
             result = checked
         elif early_error is not None:
             return _stamp_safety_override(name, early_error, safety_msg)
-        if (name in _PROCESS_COMMAND_TOOLS and mode_allows_protected_write(_runtime_mode)
-                and targets_system_repo and getattr(self._ctx, "_protected_shell_notice_paths", None)):
-            result = _append_shell_core_notice(
-                result, args.get("cmd", args.get("command", "")),
-                paths=getattr(self._ctx, "_protected_shell_notice_paths", None),
-            )
-
         return _compose_execute_result_result(name, result, _route_note, safety_msg) if _route_note or safety_msg else result
 
     def execute_result(self, name: str, args: Dict[str, Any], *, check_types: bool = False) -> ToolResult:
@@ -1570,7 +1518,6 @@ class ToolRegistry:
         entry = self._entries.get(name)
         if entry:
             projected = replace(entry, handler=handler)
-            self._handler_overrides[name] = handler
             self._entries[name] = projected
             if name in self._scoped_entries:
                 self._scoped_entries[name] = projected

@@ -434,8 +434,9 @@ def test_overlong_skill_identity_is_rejected_instead_of_prefix_truncated():
         )
 
 
-def test_metadata_is_extracted_from_full_result_before_visible_head_truncation():
-    from ouroboros.loop_tool_execution import _extract_result_metadata, _truncate_tool_result
+def test_metadata_is_extracted_from_full_result_before_visible_head_truncation(tmp_path):
+    from ouroboros.loop_tool_execution import _extract_result_metadata
+    from tests._tool_result_delivery_shared import deliver, delivery_ctx, measured_fit, result_row
 
     payload = json.loads(_success_result())
     receipt = payload.pop("receipt")
@@ -443,24 +444,30 @@ def test_metadata_is_extracted_from_full_result_before_visible_head_truncation()
     payload["receipt"] = receipt
     full = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
-    # The actor's bounded view under a measured allowance omits most of the padding;
-    # the metadata is read from the FULL result, never from the view.
-    visible = _truncate_tool_result(full, tool_name="submit_skill_to_hub", allowance_chars=4_000)
-    assert len(visible) < len(full) and "x" * 10_000 not in visible
+    # The actor's view in a small measured frame omits most of the padding; the
+    # metadata is read from the FULL result, never from the view, and reaches the trace.
     metadata = _extract_result_metadata("submit_skill_to_hub", full, False)
-    assert metadata["skill_publish_receipt"]["url"] == receipt["url"]
-    assert metadata["skill_publish_attempt"]["completed_stage"] == "pr_opened"
+    messages, trace = deliver(
+        delivery_ctx(tmp_path), [result_row("publish", "submit_skill_to_hub", full, meta=metadata)],
+        measured_fit(window=16_000, reserve=1_000))
+    visible, call = messages[0]["content"], trace["tool_calls"][0]
+    assert call["result_partial"] is True
+    assert len(visible) < len(full) and "x" * 10_000 not in visible
+    assert call["skill_publish_receipt"]["url"] == receipt["url"]
+    assert call["skill_publish_attempt"]["completed_stage"] == "pr_opened"
 
 
 def test_typed_failed_publish_is_delivered_to_the_next_llm_turn():
     from ouroboros.loop_tool_execution import (
         _extract_result_metadata,
-        _is_tool_execution_failure,
+        _typed_execution_failure,
         process_tool_results,
     )
+    from ouroboros.tools.tool_result import LegacyTextResultAdapter
 
     result = _failed_result()
-    is_error = _is_tool_execution_failure(True, result)
+    typed = LegacyTextResultAdapter.from_text("submit_skill_to_hub", result)
+    is_error = _typed_execution_failure(True, typed)
     assert is_error is True
     result_meta = _extract_result_metadata("submit_skill_to_hub", result, is_error)
     messages: list = []
@@ -476,6 +483,7 @@ def test_typed_failed_publish_is_delivered_to_the_next_llm_turn():
                 "args_for_log": {"skill": "demo"},
                 "is_code_tool": False,
                 "result_meta": result_meta,
+                "tool_result": typed,
             }
         ],
         messages,

@@ -41,6 +41,7 @@ REFUSAL_REASONS = (
     "invalid_skill_repair_constraint", "skill_repair_payload_missing",
     "skill_repair_payload_unreadable", "skill_repair_admission_unwritable",
     "repair_promotion_failed", "task_acceptance_fence", "invalid_task_depth",
+    "restart_intake_closed", "restart_admission_unconfirmed", "billing_authority_unavailable",
     "letter_work_starts_no_separate_root",
     # a private start's owner origin (presence_owner_contact.private_start_refusal)
     "private_owner_source_invalid", "private_owner_source_unavailable",

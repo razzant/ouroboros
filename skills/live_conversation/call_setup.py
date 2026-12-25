@@ -132,19 +132,19 @@ def call_tools(state_dir):
     async def set_languages(host, arguments):
         if not isinstance(arguments, dict) or set(arguments) != {"languages"}:
             raise ValueError("set_call_languages takes a languages list")
-        languages, unsaved = language_tags(arguments["languages"]), ""
+        languages, saved = language_tags(arguments["languages"]), True
         try:
             record_call_languages(state_dir, languages, binding_id=host.hub.spec.presence_binding_id)
         except OSError:  # a busy or unreadable file never ends the call, nor keeps this one from the list
-            unsaved = " But saving it failed just now: later calls keep the earlier list until you record it again."
-        return await take_languages(host, languages) + unsaved
+            saved = False
+        return await take_languages(host, languages, saved)
 
-    async def take_languages(host, languages):
+    async def take_languages(host, languages, saved):
         if languages == host.state.get("languages", ()):
             held = tuple(host.state.get("recognition", ()))
             if host.state.get("recognition_instead") == (languages, held):  # recognition holds its engine's answer
-                return languages_result(languages, held)  # to this very list (#4446), not the list itself
-            return languages_result(languages, None if host.state.get("refit_after_answer") else "unchanged")
+                return languages_result(languages, held, saved)  # to this very list (#4446), not the list itself
+            return languages_result(languages, None if host.state.get("refit_after_answer") else "unchanged", saved)
         # The list is the call's from now on: any later connection carries it. The serving one takes it in place
         # when its engine can (#4426); otherwise a renewal at the next quiet moment applies it, as before.
         # A fallback answered the previous selection, not a new request for the same tags later.
@@ -161,7 +161,7 @@ def call_tools(state_dir):
                 hold_instead(host.state, languages, ())
             elif taken not in (NEXT_CONNECTION, RECONNECTING):  # a fresh open records what it opens with
                 host.state["recognition"] = languages
-        return languages_result(languages, taken)
+        return languages_result(languages, taken, saved)
 
     return (
         CallTool("end_call", CALL_ENDING_GUIDANCE + " Say your goodbye first; the call ends once it has been heard.",
@@ -197,33 +197,33 @@ def languages_waiting(state):
     return held != recorded and state.get("recognition_instead") != (recorded, held)
 
 
-def languages_result(languages, taken):
+def languages_result(languages, taken, saved=True):
     """What the tool tells the mind, from what the serving session reported (``taken``: the tags its engine accepted
     now, () for detection, which for one recorded language means the engine did not take it; None when nothing was
     applied; "unchanged", RECONNECTING, NEXT_CONNECTION), never from the engine's name. An echo proves the engine
-    accepted a setting, so the words say "accepted"."""
-    listed = ", ".join(languages) or "no languages"
+    accepted a setting, so the words say "accepted". A list that could not be ``saved`` is this call's alone."""
+    listed, said = ", ".join(languages) or "no languages", "Recorded" if saved else "For this call"
+    later = ("later calls start with the list" if saved else
+             "saving the list failed just now, so later calls keep the earlier one until you record it again")
     if taken == "unchanged":
-        return f"Recorded: unchanged ({listed}); later calls start with it."
+        return f"{said}: unchanged ({listed}); {later}."
     if taken == RECONNECTING:
-        return (f"Recorded: {listed}. The engine did not confirm the change, so the call reconnects now; the new "
-                "connection starts with the list, and later calls start with it.")
+        return (f"{said}: {listed}. The engine did not confirm the change, so the call reconnects now; the new "
+                f"connection starts with the list, and {later}.")
     if taken == NEXT_CONNECTION:
-        return (f"Recorded: {listed}. This engine takes the list only when it starts a fresh connection for another "
-                "reason, or on the next call; until then recognition keeps the setting this connection started with.")
+        return (f"{said}: {listed}. This engine takes the list only when it starts a fresh connection for another "
+                f"reason; until then recognition keeps the setting this connection started with, and {later}.")
     if taken is None:
-        return (f"Recorded: {listed}. The list is saved; a short reconnection at the next pause applies it, and "
-                "later calls start with it.")
+        return f"{said}: {listed}. A short reconnection at the next pause applies it, and {later}."
     if taken:
-        return (f"Recorded: {listed}. The engine accepted {', '.join(taken)} for speech recognition now; later calls "
-                "start with it.")
+        return f"{said}: {listed}. The engine accepted {', '.join(taken)} for speech recognition now; {later}."
     if len(languages) == 1:
-        return (f"Recorded: {listed}. The engine did not take {listed} for speech recognition, so it now detects the "
-                "language of each utterance itself; later calls start with the list.")
+        return (f"{said}: {listed}. The engine did not take {listed} for speech recognition, so it now detects the "
+                f"language of each utterance itself; {later}.")
     if languages:
-        return (f"Recorded: {listed}. Speech recognition takes one language at a time, so with several recorded it now "
-                "detects the language of each utterance itself; later calls start with the list.")
-    return "Recorded: no languages. Speech recognition now detects the language of each utterance itself."
+        return (f"{said}: {listed}. Speech recognition takes one language at a time, so with several recorded it now "
+                f"detects the language of each utterance itself; {later}.")
+    return f"{said}: {listed}. Speech recognition now detects the language of each utterance itself; {later}."
 
 
 def session_options(host, resume_handle=""):

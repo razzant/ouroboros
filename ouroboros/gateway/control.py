@@ -16,7 +16,7 @@ from starlette.background import BackgroundTask
 
 from ouroboros import deployment_policy as _deployment_policy, get_version
 from ouroboros.gateway._helpers import (boot_precondition, json_error, json_exception, request_drive_root,
-                                        request_json_or, request_repo_dir, run_sync_to_completion)
+                                        request_json_or, request_repo_dir, run_sync_to_completion, unopened_error)
 from ouroboros.gateway.ws import broadcast_ws_sync
 from ouroboros.gateway import update_progress
 from ouroboros.git_observation import local_git_objects
@@ -275,7 +275,7 @@ async def api_command(request: Request) -> JSONResponse:
                 if action is not None:
                     return JSONResponse({"status": "ok"}, background=BackgroundTask(action))
             if bridge is None:
-                return json_error("Complete provider setup before sending this command.", 409, accepted=False)
+                return unopened_error(request.app.state, "Complete provider setup before sending this command.")
             bridge.ui_send(cmd, **send_kwargs)
             if visible_task_id:
                 _RECENT_VISIBLE_COMMANDS[visible_task_id] = time.monotonic()
