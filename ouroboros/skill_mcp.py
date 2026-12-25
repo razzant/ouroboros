@@ -142,7 +142,7 @@ def _skill_env(drive_root: pathlib.Path, skill: Any, *, start: bool) -> Tuple[Di
     from ouroboros.execution_domain import skill_state_dir  # managed: the work domain's own state folder
     from ouroboros.gateway.secret_rows import typed_connection_secret_fields
     from ouroboros.marketplace.isolated_deps import augment_env_for_skill_deps
-    from ouroboros.secret_masking import MASKED_SECRET_SETTING_KEYS, is_custom_secret_setting_key
+    from ouroboros.secret_masking import MASKED_SECRET_SETTING_KEYS, configured_secret_values, is_custom_secret_setting_key
     from ouroboros.skill_loader import grant_status_for_skill, skill_state_dir_path
     from ouroboros.tools.skill_exec import _grant_refusal, _scrub_env, load_settings, skill_settings
 
@@ -158,10 +158,12 @@ def _skill_env(drive_root: pathlib.Path, skill: Any, *, start: bool) -> Tuple[Di
         key.upper() in MASKED_SECRET_SETTING_KEYS
         or is_custom_secret_setting_key(key, known_setting_keys=SETTINGS_DEFAULTS)))
     delivered = {key: value for key, value in env.items() if key.upper() in named}
-    if "MCP_SERVERS" in delivered:  # a list is handed over whole, with the key of each row
-        secrets += tuple(str(row["auth_token"]) for row in settings["MCP_SERVERS"] if isinstance(row, dict) and row.get("auth_token"))
+    # A list is handed over whole, with the key of each row; a blank or a local stub ("ollama") is no key.
+    rows = settings["MCP_SERVERS"] if "MCP_SERVERS" in delivered else ()
+    keys = {str(row.get("auth_token")) for row in rows if isinstance(row, dict)}
     if "OUROBOROS_CONNECTIONS" in delivered:
-        secrets += tuple(value for _field, value in typed_connection_secret_fields(settings["OUROBOROS_CONNECTIONS"]))
+        keys |= {value for _field, value in typed_connection_secret_fields(settings["OUROBOROS_CONNECTIONS"])}
+    secrets += tuple(sorted({key.strip() for key in keys} & set(configured_secret_values()))) if keys else ()
     digest = hashlib.sha256(json.dumps(delivered, sort_keys=True).encode()).hexdigest() if delivered else ""
     return (augment_env_for_skill_deps(env, pathlib.Path(skill.skill_dir)) if start else env), secrets, digest
 
