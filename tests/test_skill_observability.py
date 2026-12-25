@@ -5,7 +5,8 @@ import pathlib
 
 from ouroboros.skill_loader import compute_content_hash, summarize_skills
 from ouroboros.tools.registry import ToolRegistry
-from ouroboros.tool_policy import initial_tool_schemas, list_non_core_tools
+from ouroboros.tools.tool_discovery import list_available_tools
+from ouroboros.tool_policy import initial_tool_schemas
 
 
 def _write_reviewed_extension(drive: pathlib.Path, name: str = "anime_studio") -> pathlib.Path:
@@ -76,19 +77,20 @@ def test_initial_tool_schemas_includes_enabled_extension_tools_when_pinned_and_m
     try:
         # Unpinned extensions default to on-demand (callable via call_tool, mapped in Block B).
         monkeypatch.delenv("OUROBOROS_STANDING_TOOLS", raising=False)
-        unpinned_names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
-        assert tool_name not in unpinned_names
+        unpinned = initial_tool_schemas(registry)
+        assert tool_name not in {schema["function"]["name"] for schema in unpinned}
         assert tool_name in {schema["function"]["name"] for schema in registry.schemas()}
+        assert f"- {tool_name} [not loaded]" in list_available_tools(registry, registry._ctx, unpinned, "anime_studio")
         # Pinning the skill loads its schemas from task start in Low/Max.
         monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "anime_studio")
-        pinned_names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
-        non_core = {entry["name"] for entry in list_non_core_tools(registry)}
+        pinned = initial_tool_schemas(registry)
+        listed = list_available_tools(registry, registry._ctx, pinned, "anime_studio")
     finally:
         with extension_loader._lock:
             extension_loader._tools.pop(tool_name, None)
 
-    assert tool_name in pinned_names
-    assert tool_name not in non_core
+    assert tool_name in {schema["function"]["name"] for schema in pinned}
+    assert f"- {tool_name} [loaded]" in listed
 
 
 def test_initial_schemas_skip_disabled_or_unreviewed_extensions(tmp_path, monkeypatch):
@@ -130,14 +132,14 @@ def test_extension_schema_size_does_not_silently_omit_initial_schema(tmp_path, m
     monkeypatch.setattr(extension_loader, "is_extension_live", lambda *_args, **_kwargs: True)
     monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "big_skill")
     try:
-        names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
-        non_core_names = {entry["name"] for entry in list_non_core_tools(registry)}
+        started = initial_tool_schemas(registry)
+        listed = list_available_tools(registry, registry._ctx, started, "big_skill")
     finally:
         with extension_loader._lock:
             extension_loader._tools.pop(big_name, None)
 
-    assert big_name in names
-    assert big_name not in non_core_names
+    assert big_name in {schema["function"]["name"] for schema in started}
+    assert f"- {big_name} [loaded]" in listed
     assert "extension schema budget exceeded" not in caplog.text
 
 
