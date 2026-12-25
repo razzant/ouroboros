@@ -60,6 +60,7 @@ def test_each_seat_gets_the_chapters_of_the_declared_file_as_its_own_window_hold
     for text in (wide, narrow):  # what every plan for the body is held to, the one section that names the file, what that refers to
         assert all(text.count(piece) == 1 for piece in ("ONE OWNER RULE.", "A FROZEN SHAPE.", BESIDE, "THE PRICE OF A CALL."))
         assert "NOT NEEDED." not in text
+        assert "\n13-15 Apart\n" in text  # an index with lines: the seat names the ones it lacks, the author attaches them
     assert wide.count(OWNED) == 1 and "Left out of this packet" not in wide
     assert OWNED not in narrow and f"Left out of this packet for room: `{OWNER}`." in narrow
     rows = {row["seat_id"]: row for row in _record(council)["asks"][0]["participants"]}

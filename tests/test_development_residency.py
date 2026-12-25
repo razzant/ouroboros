@@ -62,7 +62,7 @@ def _core(env, memory, task):
 
 def _handbook_free(core):
     assert core.development_required is False and core.development_md == "" and core.required_book_tokens() == 0
-    assert core.body_map.startswith("## Body map") and "docs/development/change.md" in core.body_map  # the Map stays
+    assert core.body_map.startswith("## Body map") and "`docs/development/<name>.md`:\nchange: Change" in core.body_map
     assert HANDBOOK_RULE not in core.body_map
 
 
