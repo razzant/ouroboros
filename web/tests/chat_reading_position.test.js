@@ -1171,6 +1171,22 @@ test('a write that chose the place keeps it though a taller box still waits on a
     start.reading.mutate(() => { start.picture.y += 700; start.row.y += 700; start.feed.scrollHeight += 700; return true; });
     start.rest();
     assert.equal(start.feed.scrollTop, 0, 'an older page landing as Home rests leaves the feed at its start');
+    // A diagram drawn inside the message read, above the words read, while the resize waits: they stay, with a step taken
+    // in the new box before it or none.
+    for (const step of [0, -20]) for (const laid of [false, true]) {
+        const { feed, reading, frame, wheel, tall, above, line, below } = tallRoom(t);
+        feed.getBoundingClientRect = () => ({ top: 0, bottom: feed.clientHeight, left: 0, right: 400, width: 400, height: feed.clientHeight });
+        const read = () => { reading.observe(); frame(); };
+        wheel(-20); frame(); feed.scrollTop -= 20; read();
+        feed.clientHeight += 100; feed.offsetHeight += 100;
+        if (laid) reading.reflow();
+        if (step) { feed.scrollTop += step; read(); }
+        const at = line.getBoundingClientRect().top;
+        reading.mutate(() => { above.height += 120; line.dy += 120; below.dy += 120; tall.height += 120; feed.scrollHeight += 120; return true; });
+        if (!laid) reading.reflow();
+        for (let i = 0; i < GLIDE_FRAMES; i++) frame();
+        assert.equal(line.getBoundingClientRect().top, at, `step ${step}, ${laid ? 'laid out before' : 'laid out after'} the write`);
+    }
 });
 
 test('rows are lazy only while the width keeps moving; once it holds, every row is laid out and the place re-applied', t => {

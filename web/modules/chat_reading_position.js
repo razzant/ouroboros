@@ -1117,10 +1117,10 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     // stays the place, moved by as far as the write moved the box itself (not by a lift the feed's limit
                     // may not have applied); so does a row the limit still holds back. A width not laid out yet (a resize
                     // waiting on an animation) is read nowhere: the place read before it is the one its reflow puts back.
-                    // Nor is a height, unless this write chose the place: a line it was told to keep, a reply in a desktop
-                    // window that grew (as at rest), or Home, whose place is the start.
-                    const waits = travels() && settledBox !== feedBox()
-                        && !keep?.isConnected && !(outgrown && replied) && !flight();
+                    // Nor is a height while the place is still the one read before it, unless this write chose another: a
+                    // line it was told to keep, a reply in a desktop window that grew (as at rest).
+                    const waits = travels() && settledBox !== feedBox() && lastPlace?.anchor === viewportAnchor
+                        && !keep?.isConnected && !(outgrown && replied);
                     const boxKept = !dragging && box?.isConnected && feed.contains(box);
                     if (boxKept) viewportAnchor.offset += flowTop(box) - stood - unbanded;
                     if (keepShown) state.remember(true);
