@@ -89,6 +89,7 @@ PLACES: Tuple[Tuple[str, str, Any], ...] = (
     ("memory_skills", "work", (("memory",), ("projects",), ("skills",), ("state", "skills"))),
     ("project_folders", "work", "get_subagent_projects_root"),
     ("deliverables", "work", "get_deliverables_root"),
+    ("opened_files", "work", (("opened_files",),)),  # desktop_files: chat documents opened in other programs
     ("work_folders", "temporary", (("task_drives",), ("state", "headless_tasks"))),
     ("working_copies", "temporary", "get_subagent_worktree_root"),
     ("session_scratch", "temporary", "ouroboros.session_scratch.recorded_scratch_roots"),  # the folders its records name
@@ -251,6 +252,7 @@ class StorageResponse(TypedDict):
     retention_days: int
     free: "StorageFree"
     removers: Dict[str, List["StorageRemover"]]  # place id -> its removers, read on every answer (``storage_removers``)
+    opened_files: bool  # files opened from chat stand now, in no count yet perhaps (``desktop_files``)
     write_amplification: NotRequired[Optional[StorageWriteAmplification]]  # None: no count measured it
     crossed: NotRequired[Literal[True]]  # a count was admitted while this was read: no count's state here, read again
     started: NotRequired[bool]
@@ -921,6 +923,7 @@ class StorageCounter:
             "counting": counting, "error": error, "volume": _volume(data_root), "attempt": attempt,
             "retention_days": _retention_days(), "free": (free or storage_free.free).projection(data_root),
             "removers": storage_removers.place_removers(data_root, recent=True),  # 1 s polls share one engine read
+            "opened_files": any(pathlib.Path(data_root).glob("opened_files/*")),
             "write_amplification": write_amplification(saved["latest"] if saved else None),
         }
         with self._lock:  # after the last read, a slow one too: each admission is its own thread (``start``)

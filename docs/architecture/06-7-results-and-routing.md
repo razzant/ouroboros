@@ -148,7 +148,7 @@ If the task was given no folder and works in its own scratch (`task_drive`), a f
 
 Each file is named by its path, its hash and an exact copy, because a later write would otherwise change what the subject means. A symbolic link is named by its text, and a missing copy by its reason.
 
-**A reviewer without tools** sees excerpts of the text files. A reviewer whose engine runs on another computer gets the subject in its prompt, the saved text of the subject if there is one, and exactly the saved copies the subject names. It gets a copy of the project only if the task changed a project folder (§6.3), and a reviewer that must have a copy it can write in cannot start without one.
+**A reviewer without tools** sees excerpts of the text files. A reviewer whose engine runs on another computer gets the subject in its prompt, the saved text of the subject if there is one, and exactly the saved copies the subject names. It gets a copy of the project only if the task changed a project folder (§6.9), and a reviewer that must have a copy it can write in cannot start without one.
 
 Before anything is sent to an engine on another computer, the host checks the named copies and measures the text with the paths it will have there. It refuses if a copy is missing or changed, or if the text is too long for the engine even with the prompt and the instructions sent as files. How large the posted request was is recorded apart from this limit (`first_send_basis=remote_http_body`).
 
