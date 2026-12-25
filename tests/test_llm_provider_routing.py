@@ -761,7 +761,7 @@ def test_chat_anthropic_sends_tool_cache_control_without_ttl(monkeypatch):
     monkeypatch.setattr(
         requests,
         "post",
-        lambda _url, headers=None, json=None, timeout=None: (
+        lambda _url, headers=None, json=None, timeout=None, stream=False: (
             captured.update({"payload": json}) or fake_response
         ),
     )

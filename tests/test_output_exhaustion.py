@@ -1035,7 +1035,7 @@ def test_a_cut_batch_is_saved_with_its_results_and_restores_with_no_unknown_call
     assert closed == ([] if finish == "length" else ["note-1", "note-2"])
     if finish == "length":
         tool_rows = [row["content"] for row in messages if row.get("role") == "tool"]
-        assert all(text.startswith("[HOST NOTICE] NOT STARTED:") and "split or shorten" in text.lower()
+        assert all(text.startswith("[HOST NOTICE] NOT STARTED:") and "fewer or shorter calls" in text.lower()
                    for text in tool_rows) and len(tool_rows) == 2
 
 

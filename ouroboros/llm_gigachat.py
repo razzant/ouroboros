@@ -15,7 +15,7 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros._usage_response import _bounded_response_metadata_label, preserve_round_finish, sdk_choice_has_finish_reason
-from ouroboros.deadline_utils import physical_dispatch_timeout
+from ouroboros.deadline_utils import llm_transport_timeout_sec, physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send
 
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, token_count
@@ -40,7 +40,7 @@ _ACCOUNTED_SEND: contextvars.ContextVar[bool] = contextvars.ContextVar("gigachat
 def _bound_library_request(request: Any) -> None:
     """httpx request hook: narrow each library request of an accounted send as it starts (#572).
 
-    The library takes its socket timeout (the caller's, else its own default) when
+    The library takes its socket timeout (the caller's, else every route's own) when
     it builds its HTTP clients and sends none per request, while one
     ``client.chat`` may make several requests: an OAuth token request, the chat
     request and, after a 401, another token request and the same sealed bytes
@@ -187,7 +187,7 @@ class _GigaChatLaneMixin:
         scope = str(target.get("scope") or "GIGACHAT_API_PERS")
         base_url = str(target.get("base_url") or "")
         verify = bool(target.get("verify_ssl_certs", True))
-        timeout_key = float(timeout) if timeout and timeout > 0 else None
+        timeout = timeout_key = llm_transport_timeout_sec(timeout)  # never the library's own thirty seconds
         from ouroboros.net_transport import extra_ca_bundle, way_out
 
         # The connection and its effective access token are part of the client's identity: an explicit field (empty
