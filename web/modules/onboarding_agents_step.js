@@ -164,14 +164,14 @@ export function onboardingSettingsDraft({
     };
 }
 
-/** The draft as setup sends it. A provider filled neither in it nor in `shown` (the form as it opened, each Start since)
- *  is left out whole: this page says nothing of a key saved meanwhile in another window, and the server keeps what is
- *  saved for a field the body does not name. */
-export function withoutUntouchedProviders(draft, shown) {
-    const blank = (key) => [draft, ...shown].every((form) => !String(form[key] ?? '').trim());
-    const untouched = new Set(PROVIDER_CARDS.map((card) => [...card.fields, card.consent].map((field) => field?.settingKey))
-        .filter((keys) => keys.every(blank)).flat());
-    return Object.fromEntries(Object.entries(draft).filter(([key]) => !untouched.has(key)));
+/** The draft as setup sends it. The blank fields of a provider that neither it nor an earlier Start of this page changed
+ *  from the form as it `opened` are left out: they say nothing of a key saved meanwhile in another window, and the
+ *  server keeps what is saved for a field the body does not name. */
+export function withoutUntouchedBlanks(draft, opened, starts) {
+    const text = (form, key) => String(form[key] ?? '').trim();
+    const untouched = PROVIDER_CARDS.map((card) => [...card.fields, card.consent].flatMap((field) => field?.settingKey ?? []))
+        .filter((keys) => keys.every((key) => [draft, ...starts].every((form) => text(form, key) === text(opened, key)))).flat();
+    return Object.fromEntries(Object.entries(draft).filter(([key]) => text(draft, key) || !untouched.includes(key)));
 }
 
 /** Settings' local-only Fallback (`initialState.localFallbackOnly`) reads as Main's local label, which is no saved chain:

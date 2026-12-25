@@ -701,7 +701,7 @@ def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str
             return [], {}, typed, str(exc)
     for field in _PROVIDER_FIELDS:
         setting_key = field["settingKey"]
-        if setting_key not in data:  # a provider the page neither showed nor was given: what is saved stays; '' clears
+        if setting_key not in data:  # blank on a page that did not change this provider: what is saved stays; '' clears
             keys[setting_key] = _string(current_settings.get(setting_key))
             continue
         raw_value = data[setting_key]

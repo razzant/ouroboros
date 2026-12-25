@@ -2647,10 +2647,11 @@ test('a reopened wizard saves an existing install\'s Vision as it was, blank or 
     }
 });
 
-test('Start leaves out a provider it opened blank and nobody filled; a cleared one, or one an earlier Start sent, goes', async () => {
+test('Start leaves out the blank fields of a provider this page did not change; one cleared, or typed for an earlier Start, goes', async () => {
     const saved = BOOTSTRAP.secretPlaceholder, server = completionServer();  // the unknown answer keeps the page open
-    const initialState = { ...BOOTSTRAP.initialState, openrouterKey: saved, anthropicKey: saved, automaticModels: [] };
-    await withWizard({ ...BOOTSTRAP, freshInstall: false, stepOrder: ['accounts', 'summary'], initialState }, 'untouched-providers', async ({ doc }) => {
+    // The API choice an OpenAI key left behind when it was removed says nothing about a key added since in another window.
+    const initialState = { ...BOOTSTRAP.initialState, openrouterKey: saved, anthropicKey: saved, openaiApiSurface: 'responses', automaticModels: [] };
+    await withWizard({ ...BOOTSTRAP, freshInstall: false, stepOrder: ['accounts', 'summary'], initialState }, 'untouched-blanks', async ({ doc }) => {
         for (const typed of [{ 'anthropic-key': '', 'zai-key': ZAI_KEY }, { 'zai-key': '' }]) {
             for (const [id, value] of Object.entries(typed)) Object.assign(doc.getElementById(id), { value }).fire('input');
             for (const id of ['next-btn', 'next-btn', 'back-btn']) { doc.getElementById(id).fire('click'); await settle(); }
@@ -2658,7 +2659,7 @@ test('Start leaves out a provider it opened blank and nobody filled; a cleared o
     }, { fetch: server.fetch, location: server.location });
     const sent = server.bodies.map((body) => Object.fromEntries(BOOTSTRAP.contract.providerFields.map(({ settingKey }) => settingKey)
         .filter((key) => key in body).map((key) => [key, body[key]])));
-    const first = { OPENROUTER_API_KEY: saved, ANTHROPIC_API_KEY: '', ZAI_API_KEY: ZAI_KEY, ZAI_PLAN: '' };
+    const first = { OPENROUTER_API_KEY: saved, OPENAI_API_SURFACE: 'responses', ANTHROPIC_API_KEY: '', ZAI_API_KEY: ZAI_KEY, ZAI_PLAN: '' };
     assert.deepEqual(sent, [first, { ...first, ZAI_API_KEY: '' }]);
 });
 
@@ -2857,11 +2858,11 @@ async function consentWalk(query, { stored = false, first, second, back = true, 
 }
 
 test('Back keeps the last visible consent choice of the built-in and a named compatible key: Start sends exactly it', async () => {
-    const lab = (body) => [body.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED, body.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab').continue_unconfirmed ?? ''];
+    const lab = (body) => [body.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED ?? 'left out', body.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab').continue_unconfirmed ?? ''];
     const cases = [  // [what happens, stored, before Next, after Back, the boxes ticked on return, what Start sends]
         ['given in the first setup', false, true, undefined, [], [LAB, LAB_ROW], false],
         ['given, kept across Back', false, true, undefined, [true, true], [LAB, LAB_ROW]],
-        ['given, then cleared after Back', false, true, false, [true, true], ['', '']],
+        ['given, then cleared after Back', false, true, false, [true, true], ['left out', '']],
         ['given only after Back', false, undefined, true, [false, false], [LAB, LAB_ROW]],
         ['given, then the address retyped after Back', false, true, 'address', [true, true], ['', '']],
         ['a stored one withdrawn, kept across Back', true, false, undefined, [false, false], ['', '']],
