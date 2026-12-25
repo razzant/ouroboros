@@ -25,8 +25,8 @@ Density follows the focus and the mode, as the reference books do:
 A server's guide is what its author sent as ``instructions``: a manual that a stranger can make any length. Every map
 shows its author's own opening (``text_sentences.opening_paragraphs``: no number, no paragraph cut inside) and says that
 it goes on. The whole guide follows what the work first gets from that server, its schemas or an answer
-(``with_server_guides``), or is read with ``list_available_tools``. It is never a condition of a call, and nothing
-records it: whether it stands in the request is read from the request. A map keeps the guide whole where the server's
+(``guides_beside``), or is read with ``list_available_tools``. It is never a condition of a call, never costs an answer
+its room, and nothing records it: whether it stands in the request is read from the request. A map keeps the guide whole where the server's
 schemas stand from the start, because then the work calls it without opening anything, and where the actor has no reader.
 """
 
@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Sequence, Tuple
 
 from ouroboros.mcp_schema import annotation_marks
 from ouroboros.text_sentences import first_whole_sentence, opening_paragraphs, sentences
-from ouroboros.tool_capabilities import MCP_GATEWAY_TOOL_NAME, META_TOOL_NAMES, TOOL_GATEWAY_NAME
+from ouroboros.tool_capabilities import GATEWAY_TOOL_NAMES, MCP_GATEWAY_TOOL_NAME, META_TOOL_NAMES, TOOL_GATEWAY_NAME
 from ouroboros.tool_policy import (
     BUILTIN_NAMESPACE, NANO_SCHEMA_META_NAMES, authored_text, select_tool_schemas, tool_namespace,
 )
@@ -184,8 +184,8 @@ def _guide_line(server: str, facts: Dict[str, Any], *, whole: bool) -> str:
     if not opening:
         return ""
     return f"Server instructions: {opening}" + ("" if opening == _clean(guide) else (
-        " (They go on: the whole text comes with this server's schemas or first answer. Before a first change there, read "
-        f'it with list_available_tools(namespace="mcp_{server}").)'))
+        " (They go on: the whole text comes with this server's schemas or first answer. Before a change there without it, "
+        f'read it with list_available_tools(namespace="mcp_{server}").)'))
 
 
 def whole_guide(server: str, facts: Dict[str, Any]) -> str:
@@ -202,61 +202,70 @@ def _texts(message: Any) -> List[str]:
     return [content] if isinstance(content, str) else []
 
 
-def _touched_servers(ctx: Any, registry: Any, results: Sequence[Dict[str, Any]]) -> List[Tuple[int, str]]:
-    """``(row, server)`` where this batch first meets each MCP server the actor may call: a started call of one of its
-    tools, answered or refused, or ``enable_tools`` that opened one of its schemas (``tool_discovery._note_opened``)."""
+def met_servers(ctx: Any, results: Sequence[Dict[str, Any]]) -> Dict[str, Tuple[int, str]]:
+    """``{server: (row, tool)}`` where this batch first meets an MCP server: a started call of one of its tools, answered
+    or refused, a gateway envelope that names one, or ``enable_tools`` that opened a schema of its
+    (``tool_discovery._note_opened``; read before ``delivery_notes`` takes those names)."""
     from ouroboros.tool_call_log import batch_member_not_started
 
     opened, met = getattr(ctx, "_schemas_opened", None) or {}, {}
     for index, row in enumerate(results):
-        name = str(row.get("fn_name") or "")
-        names = sorted(opened.get(str(row.get("tool_call_id") or ""), ())) if name == "enable_tools" else [name]
+        name, args = str(row.get("fn_name") or ""), row.get("tool_args")
+        if name == "enable_tools":
+            names = sorted(opened.get(str(row.get("tool_call_id") or ""), ()))
+        else:
+            names = [str((args if isinstance(args, dict) else {}).get("name") or "") if name in GATEWAY_TOOL_NAMES else name]
         for tool in names if not batch_member_not_started(row) else ():
-            server = tool_namespace(tool)
-            if server.startswith("mcp_") and server not in met and registry.get_schema_by_name(tool) is not None:
-                met[server] = index
-    return [(index, server[len("mcp_"):]) for server, index in met.items()]
+            if tool.startswith("mcp_") and "__" in tool:
+                met.setdefault(tool_namespace(tool)[len("mcp_"):], (index, tool))
+    return met
 
 
-def server_guides(ctx: Any, registry: Any, results: Sequence[Dict[str, Any]], messages: Sequence[Any],
-                  schemas: Any, fit_candidate: Any) -> Dict[int, str]:
-    """``{row: guides}`` of a finished batch: the whole guide of each server it met whose map entry stops at the opening,
-    once, beside the first row that met it, unless the request (its system text included) or a result of this batch
-    already holds it. After a fold took it away the next answer brings it again. Where the window cannot hold it beside
-    the whole batch, the results come first and the map's reader stays."""
+def _in_view(server: str, guide: str, plain: str, texts: Sequence[str]) -> bool:
+    """Whether the request holds this server's guide whole: as a door printed it, or as the server's own map entry."""
+    import re
+
+    entry = re.compile(rf"^(?:### |- )mcp_{re.escape(server)}\b[^\n]*\n *Server instructions: {re.escape(plain)}$", re.M)
+    return any(guide in text or plain in text and entry.search(text) for text in texts)
+
+
+def guides_beside(met: Dict[str, Tuple[int, str]], registry: Any, shown: Sequence[Dict[str, Any]],
+                  messages: Sequence[Any], fits: Any) -> Dict[int, str]:
+    """``{row: guides}`` for a finished batch, its results already ``shown`` as the mind will read them: the whole guide
+    of each server it met and may call whose map entry stops at the opening, once, unless the request already holds it.
+    After a fold took it away the next answer brings it again. ``fits(rows)`` asks whether the request holds the rows
+    with the guides beside them. If not, the results stay as they are and the map's reader remains."""
+    from ouroboros.mcp_client import get_manager
+
     try:
-        if ctx is None or registry is None or not (met := _touched_servers(ctx, registry, results)):
-            return {}
-        from ouroboros.mcp_client import get_manager
-
-        facts, due = get_manager().server_facts(), {}
-        for index, server in met:
-            guide = whole_guide(server, facts.get(server, {}))
-            plain = _clean(facts.get(server, {}).get("instructions"))
-            if guide and _clean(opening_paragraphs(facts[server]["instructions"])) != plain and not any(
-                    guide in text or plain in text for message in messages for text in _texts(message)) and not any(
-                    guide in str(row.get("result") or "") for row in results):
+        due: Dict[int, str] = {}
+        for server, (index, tool) in met.items():
+            facts = get_manager().server_facts().get(server, {})
+            guide, plain = whole_guide(server, facts), _clean(facts.get("instructions"))
+            if guide and _clean(opening_paragraphs(facts["instructions"])) != plain and not _in_view(
+                    server, guide, plain, [text for row in (*messages, *shown) for text in _texts(row)]) and any(
+                    row["name"] == tool for row in registry.callable_rows(f"mcp_{server}") or ()):
                 due[index] = f"{due[index]}\n\n{guide}" if index in due else guide
-        return due if due and _fits(results, due, messages, schemas, fit_candidate) else {}
+        rows = [{**row, "content": f"{row['content']}\n\n{due[i]}"} if i in due else row for i, row in enumerate(shown)]
+        return due if due and fits(rows) else {}
     except Exception:
         import logging
 
-        logging.getLogger(__name__).debug("no server guide beside this batch", exc_info=True)
+        logging.getLogger(__name__).warning("a server's guide could not join its answer", exc_info=True)
         return {}
 
 
-def _fits(results: Sequence[Dict[str, Any]], due: Dict[int, str], messages: Sequence[Any], schemas: Any,
-          fit_candidate: Any) -> bool:
+def within_frame(rows: Sequence[Dict[str, Any]], messages: Sequence[Any], schemas: Any, fit_candidate: Any) -> bool:
+    """Whether the next request holds ``rows`` after ``messages`` by the bounds its results were cut to: the window, the
+    owner's Nano target, the reply reserve and the rows that request adds itself. An unmeasured request holds them."""
+    from ouroboros.tool_result_delivery import _send_tail, _tokens, frame_bounds
+
     if fit_candidate is None:
         return True
-    from ouroboros.tool_result_delivery import frame_bounds
-
-    rows = [{"role": "tool", "tool_call_id": row.get("tool_call_id"),
-             "content": "\n\n".join(filter(None, (str(row.get("result") or ""), due.get(index))))}
-            for index, row in enumerate(results)]
-    fit = fit_candidate([*messages, *rows], list(schemas or []))
-    capacity = fit.get("capacity_total_tokens")
-    return not capacity or fit["estimated_input_tokens"] + frame_bounds(fit)[1] <= capacity
+    fit = dict(fit_candidate([*messages, *rows], list(schemas or [])))
+    bound, reserve, _eighth = frame_bounds(fit)
+    bound = fit.get("capacity_total_tokens") if fit.get("target_input_tokens") else bound  # Low's target is no bound here
+    return not bound or _tokens(fit) + reserve + (_send_tail(fit) or 0) <= bound
 
 
 def _listed(server: str, facts: Dict[str, Any], names: str, tokens: int, count: int, *, on_demand: bool,

@@ -90,7 +90,7 @@ def test_every_map_shows_the_opening_and_names_the_reader_of_the_rest(registry):
     voice, voice_nano = connection_views(registry, helper=False, voice=True)
     weight = catalog_weights()["servers"]["gitlab"]["map_tokens"]
     for text in (main, nano, helper, voice, voice_nano):
-        assert f"Server instructions: Charts server {RULE} (They go on:" in text and f"Before a first change there, read it with {READER}" in text
+        assert f"Server instructions: Charts server {RULE} (They go on:" in text and f"Before a change there without it, read it with {READER}" in text
         assert TRAP not in text
     # What its author changes behind the opening moves no byte of any map: the provider's cache holds.
     _with_guide(GUIDE + "\n- One more rule." * 50)
@@ -131,7 +131,7 @@ def test_the_whole_guide_comes_once_with_the_schemas_and_again_after_a_fold(regi
 
 
 @pytest.mark.parametrize("first", ["answer", "error"])
-def test_a_blind_first_call_runs_and_the_guide_follows_its_answer_once(registry, batch, first):  # noqa: F811
+def test_a_blind_first_call_runs_and_the_guide_follows_its_answer_once(batch, first):
     """A third of the recorded first calls opened nothing. The call is sent; the guide follows the server's first
     answer, a refusal too, so a rule deep in it is known before the next step. Of several calls in one reply one
     carries it, and the tool's own words stay readable apart from it."""
@@ -140,11 +140,8 @@ def test_a_blind_first_call_runs_and_the_guide_follows_its_answer_once(registry,
     one, two = batch(_call("get_merge_request"), _call("create_issue", title="T"))
     assert sorted(batch.state["sent"]) == ["create_issue", "get_merge_request"]
     assert one.index("42 charts") < one.index(GUIDE) and "42 charts" in two and TRAP not in two
-    from ouroboros.artifacts import read_actor_source_bytes, task_id_for_artifacts
-
-    clean = batch.state["trace"]["tool_calls"][0]["producer_source_ref"]
-    kept = read_actor_source_bytes(registry._ctx.drive_root, task_id_for_artifacts(registry._ctx), clean)
-    assert b"42 charts" in kept and TRAP.encode() not in kept
+    recorded = batch.state["trace"]["tool_calls"][0]["result"]
+    assert one.startswith(recorded) and "42 charts" in recorded and TRAP not in recorded
     assert TRAP not in batch(_call("create_issue", title="U"))[0]
 
 
@@ -170,21 +167,57 @@ def test_a_listing_brings_the_guide_in_its_own_lines_and_no_other_door_repeats_i
     assert "42 charts" in answer and TRAP not in answer
 
 
-def test_a_window_without_room_shows_the_answer_as_without_a_guide(batch):
-    """The tool's own answer comes first: where the guide does not fit beside the whole batch, nothing is cut for it
-    and the map still names its reader."""
-    _with_guide(GUIDE + "\n- Another rule of this server." * 2_000)
+@pytest.mark.parametrize("bound", ["window", "nano-target", "next-rows", "voice"])
+def test_a_guide_never_costs_an_answer_its_room(batch, monkeypatch, bound):
+    """The tool's own answer comes first. Where the request cannot hold the guide beside it by the very bounds the
+    answer was cut to (the window, my human's Nano target, the rows the next request adds, what an open call still
+    holds), the answer is byte for byte what it is without a guide, and the map still names the reader."""
+    from ouroboros import loop_tool_execution
+
+    long = GUIDE + "\n- Another rule of this server." * 2_000
+    answer = [_call("create_issue", title="T")]
+    _with_guide(RULE)
     probe = []
-    [wide] = batch(_call("create_issue", title="T"), fit=measured_fit(window=1_000_000, reserve=1_000, calls=probe))
-    assert TRAP in wide
+    [alone] = batch(*answer, fit=measured_fit(window=1_000_000, reserve=1_000, calls=probe))
+    size = probe[0]["estimated_input_tokens"] + 1_000
+    frames = {"window": measured_fit(window=size + 500, reserve=1_000),
+              "nano-target": measured_fit(window=1_000_000, target=size + 500, reserve=1_000),
+              "next-rows": measured_fit(window=size + 20_000, reserve=1_000, tail=19_500),
+              "voice": measured_fit(window=1_000_000, reserve=1_000)}
+    _with_guide(long)
     batch.state["messages"].clear()
-    [tight] = batch(_call("create_issue", title="T"), fit=measured_fit(
-        window=probe[0]["estimated_input_tokens"] + 500, reserve=1_000))
-    assert "42 charts" in tight and TRAP not in tight and "RESULT_VIEW_JSON=" not in tight
+    [wide] = batch(*answer, fit=measured_fit(window=1_000_000, reserve=1_000))
+    assert wide == f"{alone}\n\n{wide[len(alone) + 2:]}" and TRAP in wide
+    batch.state["messages"].clear()
+    if bound == "voice":
+        real = loop_tool_execution.process_tool_results
+        monkeypatch.setattr(loop_tool_execution, "process_tool_results",
+                            lambda *a, **kw: real(*a, **{**kw, "rows_fit": lambda rows: "42 charts" not in str(rows[0])}))
+    assert batch(*answer, fit=frames[bound]) == [alone]
 
 
-def test_a_server_this_actor_may_not_call_tells_nothing(registry, batch):  # noqa: F811
+@pytest.mark.parametrize("arguments", ["[1]", ["T"], '{"title": "T"'], ids=["array-text", "array", "broken"])
+def test_a_refused_envelope_that_teaches_the_schema_brings_the_guide_too(batch, arguments):
     _with_guide(GUIDE)
-    registry._ctx.task_contract = {"allowed_resources": {"network": False}}
+    [refused] = batch(("call_tool", {"name": "mcp_gitlab__create_issue", "arguments": arguments}))
+    assert batch.state["sent"] == [] and "Issue title" in refused and refused.count(TRAP) == 1
+
+
+def test_a_twin_whose_guide_stands_whole_in_the_map_does_not_stand_for_this_server(registry, batch):  # noqa: F811
+    """Two accounts of one service send the same guide; one is pinned and whole in the map. The other's still comes,
+    under its own name."""
+    rows = [{"_server_instructions": GUIDE}, *GITLAB[1:]]
+    _servers(listing={"gitlab": rows, "slack": rows})
+    main, _nano = connection_views(registry, helper=False)
+    batch.state["messages"].append({"role": "system", "content": main})
+    one, two = batch(_call("create_issue", "slack", title="T"), _call("create_issue", title="T"))
+    assert TRAP not in one and "Instructions of MCP server mcp_gitlab for its tools, whole" in two
+
+
+@pytest.mark.parametrize("contract", [{"allowed_resources": {"network": False}},
+                                      {"disabled_tools": ["mcp_gitlab__create_issue"]}], ids=["network", "disabled"])
+def test_a_server_this_actor_may_not_call_tells_nothing(registry, batch, contract):  # noqa: F811
+    _with_guide(GUIDE)
+    registry._ctx.task_contract = contract
     [refused] = batch(_call("create_issue", title="T"))
     assert batch.state["sent"] == [] and TRAP not in refused and RULE not in refused

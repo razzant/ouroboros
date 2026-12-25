@@ -1418,12 +1418,14 @@ def process_tool_results(
     fit_candidate: Optional[FitCandidate] = None,
     tool_schemas: Optional[list] = None,
     project_results: Optional[Callable] = None,
+    rows_fit: Optional[Callable] = None,
 ) -> int:
     """Append tool results to messages/trace and return error count.
 
     The batch is first projected as a whole under the measured frame
     (``fit_candidate``/``tool_schemas``, see ``handle_tool_calls``); each
     delivered view carries its typed facts and exact source when partial.
+    ``rows_fit``: a live call's own word on what its open connection still holds.
     """
     error_count = 0
     ctx = getattr(tools, "_ctx", None) if tools is not None else None
@@ -1438,10 +1440,9 @@ def process_tool_results(
     # What the host adds to a call (``delivery_notes``) trails what the mind sees of it: a delivery
     # note measured with the batch; a mark's note keeps the clean producer payload beside it, so the
     # host readers below (acknowledgements, receipts, result review) parse the result without it.
-    from ouroboros.tool_connections import server_guides
-    guides = server_guides(ctx, tools, results, messages, tool_schemas, fit_candidate)  # before the notes take what it opened
-    notes = [note._replace(retained="\n\n".join(filter(None, (note.retained, guides.get(index)))))
-             for index, note in enumerate(delivery_notes(ctx, results))]
+    from ouroboros.tool_connections import guides_beside, met_servers, within_frame
+    met = met_servers(ctx, results) if ctx is not None else {}  # before the notes take the names it opened
+    notes = delivery_notes(ctx, results)
     results = prepare_producer_sources(with_knowledge_index(ctx, results), getattr(ctx, "drive_root", None),
                                        task_id_for_artifacts(ctx) if ctx is not None else "", notes)
     from ouroboros.tools.owner_delivery import pending_owner_dialogue, acknowledge_owner_dialogue
@@ -1462,11 +1463,16 @@ def process_tool_results(
         review_pending = dict(ctx._pending_review_context)
         staged, review_updates = updates_for(ctx, review_pending, staged, fit_candidate and (lambda rows, news, trace: deliver(
             ctx, results, rows, tool_schemas, fit_candidate, trace, [*news, *dialogue_updates, *image_messages])))
-    views = deliver(ctx, results, staged, tool_schemas, fit_candidate, llm_trace,
-                    [*review_updates, *dialogue_updates, *image_messages])
+    beside = [*review_updates, *dialogue_updates, *image_messages]
+    views = deliver(ctx, results, staged, tool_schemas, fit_candidate, llm_trace, beside)
+    # A server's guide joins an answer that already has its final form, so it can never cost the answer its room.
+    guides = guides_beside(met, tools, [{"role": "tool", "tool_call_id": row["tool_call_id"], "content": with_delivery_note(
+        row, with_producer_source(row, str(view["result"])))} for row, view in zip(results, views)], staged,
+        lambda rows: rows_fit([*rows, *beside]) if rows_fit else within_frame(
+            [*rows, *beside], staged, tool_schemas, fit_candidate)) if met else {}
     messages[:] = staged
 
-    for exec_result, view, observation in zip(results, views, image_observations):
+    for index, (exec_result, view, observation) in enumerate(zip(results, views, image_observations)):
         fn_name, is_error = exec_result["fn_name"], exec_result["is_error"]
         truncated_result = str(view["result"])
         result_partial = bool(view.get("result_partial"))
@@ -1476,12 +1482,13 @@ def process_tool_results(
         from ouroboros.context_assembly_trace import note_contribution
         truncated_result = with_producer_source(exec_result, truncated_result)
         shown_result = with_delivery_note(exec_result, truncated_result)
+        content = f"{shown_result}\n\n{guides[index]}" if index in guides else shown_result  # the trace keeps the tool's own
         messages.append({
             "role": "tool",
             "tool_call_id": exec_result["tool_call_id"],
-            "content": shown_result,
+            "content": content,
             TOOL_RESULT_RECORD_KEY: make_tool_result_record(
-                exec_result, shown_result, facts=typed_result_facts(exec_result, whole=not result_partial),
+                exec_result, content, facts=typed_result_facts(exec_result, whole=not result_partial),
                 source_ref=result_source_ref),
         })
         note_contribution(ctx, messages[-1], 'result_selection', form=(
