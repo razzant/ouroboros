@@ -86,6 +86,23 @@ def test_a_persons_document_survives_the_first_change_of_a_work(place, monkeypat
     assert back.status == "ok" and document.read_bytes() == original, back.text
 
 
+def test_the_same_text_written_once_more_leaves_the_file_the_persons(place):
+    """A work that first wrote the very text the file held took it for its own, and its first real change kept nothing."""
+    base, registry = place
+    note = base / "home" / "note.txt"
+    note.write_text("first\nsecond\n", encoding="utf-8")
+    work = registry("again")
+
+    def write(text):
+        result = work.execute_result("write_file", {"root": "user_files", "path": "note.txt", "content": text})
+        assert result.status == "ok" and result.meta["artifact_registered"] is True, result.text
+        return [pathlib.Path(kept).read_text(encoding="utf-8") for _path, kept, _size in KEPT.findall(result.text)]
+
+    assert write("first\nsecond\n") == write("first\nsecond\n") == []
+    assert write("first\nsecond changed\n") == ["first\nsecond\n"]
+    assert write("first\nsecond changed\n") == write("first\nsecond changed twice\n") == []  # its own by now
+
+
 def test_only_what_git_has_committed_needs_no_copy(place):
     """Asked by content: an empty ``git status`` is no proof when untracked files are hidden by a setting or an edit
     by ``skip-worktree``, and an outer repository says nothing of an inner one."""
@@ -179,19 +196,27 @@ def test_a_version_that_cannot_be_kept_stops_the_change_or_is_said(place, monkey
     assert "could not be kept (OSError: [Errno 28] No space left on device)" in result, result
     if mode == "advanced" or cap:  # as a deletion that cannot keep the file: nothing is lost
         assert present == "first\nsecond\n" and result.startswith("⚠️ PREVIOUS_VERSION_ERROR: "), result
-        assert "so it was not changed" in result and work.execute_result(tool, call).status == "error", "a fault, no refusal of the call"
+        assert "so nothing was written" in result and work.execute_result(tool, call).status == "error", "a fault, no refusal of the call"
         assert f"Free space on the disk of {base / 'data'} (Dashboard → Storage → Free shows what can go)" in result, "what to free, and where"
+        assert result.endswith(", then repeat the call."), result
         if tool == "write_file":  # the whole call stops, before its first file
             both = work.execute(tool, {"root": "user_files", "files": [
                 {"path": "fresh.txt", "content": "new\n"}, {"path": "note.txt", "content": call["content"]}]})
-            assert both.endswith("Nothing was written.") and not (base / "home" / "fresh.txt").exists(), both
+            assert "so nothing was written" in both and not (base / "home" / "fresh.txt").exists(), both
             (base / "home" / "first.txt").write_text("first\nsecond\n", encoding="utf-8")
             monkeypatch.setattr(artifacts, "copy_artifact_file", lambda source, destination, **kwargs: (
                 full if "note-" in str(destination) else real)(source, destination, **kwargs))
             both = work.execute(tool, {"root": "user_files", "files": [
                 {"path": name, "content": call["content"]} for name in ("first.txt", "note.txt")]})
             store = base / "data" / "task_results" / "artifacts" / "full" / "source_handles" / "previous_versions"
-            assert both.endswith("Nothing was written.") and not list(store.iterdir()), "a copy no answer names stayed"
+            assert "so nothing was written" in both and not list(store.iterdir()), "a copy no answer names stayed"
+
+            def no_place(source, destination, **kwargs):
+                raise PermissionError(13, "Permission denied", str(destination))
+
+            monkeypatch.setattr(artifacts, "copy_artifact_file", no_place)
+            closed = work.execute(tool, call)  # nothing is wrong with the person's file
+            assert "The file could be read; see that its copy can be written under " in closed and "aside" not in closed, closed
     else:  # there the work decides for itself, and reads what it did not keep
         assert present == "first\nsecond changed\n" and "PREVIOUS_VERSION_NOT_KEPT" in result, result
 
@@ -348,6 +373,23 @@ def test_a_document_a_command_changes_is_kept_before_it_runs(place, monkeypatch)
         broken.setattr(shell_outputs, "_fingerprint_output", locked)
         said = run(work, b"\x00after a locked look")
     assert said.status == "ok" and "PREVIOUS_VERSION_NOT_KEPT" in said.text and "locked by another program" in said.text, said.text
+
+    # One output that another program holds costs the readable ones nothing, whichever is named first.
+    (folder / "held.bin").write_bytes(b"\x00open in another program")
+
+    def one_held(source, *, strict=False, **kwargs):
+        if strict and source.name == "held.bin":
+            raise PermissionError(13, "locked by another program", str(source))
+        return measure(source, strict=strict, **kwargs)
+
+    for number, names in enumerate((["held.bin", "q3.bin"], ["q3.bin", "held.bin"])):
+        report.write_bytes(b"\x00the person's %d" % number)
+        with monkeypatch.context() as broken:
+            broken.setattr(shell_outputs, "_fingerprint_output", one_held)
+            said = work.execute_result("run_command", {"cwd": str(folder), "outputs": names, "cmd": [
+                sys.executable, "-c", f"open('q3.bin', 'wb').write(b'made {number}')"]})
+        assert said.status == "ok" and kept(said) == [b"\x00the person's %d" % number], said.text
+        assert "PREVIOUS_VERSION_NOT_KEPT: a declared output could not be read" in said.text and "held.bin" in said.text
     real = artifacts.copy_artifact_file
 
     def full(source, destination, **kwargs):

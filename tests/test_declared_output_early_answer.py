@@ -571,6 +571,7 @@ def test_a_service_output_the_baseline_cannot_read_is_disclosed_at_start_and_sto
     kept = task_drive / "kept.html"
     kept.write_text("same")
     kept.chmod(0o000)
+    (task_drive / "readable.html").write_text("same")  # beside it the gap is said all the same
     marker = task_drive / "started.txt"
     seen = []
     registry._ctx.emit_progress_fn = lambda text: seen.append((text, marker.exists()))
@@ -579,7 +580,7 @@ def test_a_service_output_the_baseline_cannot_read_is_disclosed_at_start_and_sto
     try:
         started = json.loads(registry.execute("start_service", {
             "name": "locked", "cmd": [sys.executable, "-c", body], "cwd": str(task_drive),
-            "outputs": ["kept.html"], "readiness": {"log_contains": "READY", "timeout_sec": 5}}))
+            "outputs": ["readable.html", "kept.html"], "readiness": {"log_contains": "READY", "timeout_sec": 5}}))
         try:
             assert started["state"] == "running"
             assert started["output_baseline_unavailable"].startswith("PermissionError")

@@ -27,13 +27,16 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 from ouroboros import work_domain
 
 FOLDER = "previous_versions"
+_THEIRS = "the person's "
 
 
 def remember_landed(ctx: Any, target: pathlib.Path, version: Any) -> None:
     """This work itself left these bytes at ``target``: ``version`` is their running SHA-256, which an append of its
     own carries on, or the digest measured of a command's result. Kept on the work's own context, so another work's
-    writes are never taken for this one's. A restart forgets it, which costs one copy more."""
-    _landed(ctx)[str(target)] = version
+    writes are never taken for this one's. A restart forgets it, which costs one copy more. Bytes that ``keep`` found
+    there already, a person's file written once more as it was, stay the person's."""
+    if _landed(ctx).get(str(target)) != _THEIRS + (version.hexdigest() if hasattr(version, "hexdigest") else version):
+        _landed(ctx)[str(target)] = version
 
 
 def remember_appended(ctx: Any, target: pathlib.Path, data: bytes) -> None:
@@ -66,7 +69,7 @@ def keep(ctx: Any, changes: Iterable[Tuple[Any, str]]) -> Tuple[Dict[pathlib.Pat
 
     lines: Dict[pathlib.Path, str] = {}
     present: List[Tuple[Any, Dict[str, Any]]] = []
-    lost: Dict[pathlib.Path, Exception] = {}
+    lost: Dict[pathlib.Path, Tuple[Exception, str]] = {}  # why, and what the refusal advises
     for binding, text in changes:
         target = pathlib.Path(binding.target_path)
         try:
@@ -74,9 +77,12 @@ def keep(ctx: Any, changes: Iterable[Tuple[Any, str]]) -> Tuple[Dict[pathlib.Pat
                 continue  # a link is left only on a container's path, whose writer goes through it
             measured = _measure(target)
         except Exception as exc:  # noqa: BLE001 - the person's bytes are still in place
-            lost[target] = exc
+            lost[target] = exc, "Make the file readable or move it aside"
             continue
-        if measured["sha256"] in {hashlib.sha256(text.encode("utf-8")).hexdigest(), _own(ctx, target)}:
+        if measured["sha256"] == _own(ctx, target):
+            continue
+        if measured["sha256"] == hashlib.sha256(text.encode("utf-8")).hexdigest():
+            _landed(ctx)[str(target)] = _THEIRS + measured["sha256"]
             continue
         if denied := next((reason for operation in ("read_bytes", "copy") if (
                 reason := block_reason_for_path(ctx, target, operation, binding))), ""):
@@ -94,14 +100,16 @@ def keep(ctx: Any, changes: Iterable[Tuple[Any, str]]) -> Tuple[Dict[pathlib.Pat
             made += [copy] if new else []
             lines[target] = _kept(target, copy, measured["size"])
         except Exception as exc:  # noqa: BLE001 - the person's bytes are still in place
-            lost[target] = exc
-    for target, exc in lost.items():
+            root = canonical_data_root(ctx)
+            lost[target] = exc, (
+                f"Free space on the disk of {root} (Dashboard → Storage → Free shows what can go)"
+                if getattr(exc, "errno", None) in (errno.ENOSPC, errno.EDQUOT) else
+                f"The file could be read; see that its copy can be written under {root / 'task_results' / 'artifacts'}")
+    for target, (exc, way) in lost.items():
         if not mode_has_unrestricted_agency(task_runtime_mode(ctx)):
             _drop(made)
-            way = (f"Free space on the disk of {canonical_data_root(ctx)} (Dashboard → Storage → Free shows what can go)"
-                   if getattr(exc, "errno", None) in (errno.ENOSPC, errno.EDQUOT) else "Make the file readable or move it aside")
-            return {}, (f"⚠️ PREVIOUS_VERSION_ERROR: {_problem(target, exc)}, so it was not changed. {way}, then repeat "
-                        "the call.")
+            return {}, (f"⚠️ PREVIOUS_VERSION_ERROR: {_problem(target, exc)}, so nothing was written. {way}, then "
+                        "repeat the call.")
         lines[target] = f"⚠️ PREVIOUS_VERSION_NOT_KEPT: {_problem(target, exc)}"
     return lines, ""
 
@@ -111,14 +119,14 @@ def keep_before_command(ctx: Any, outputs: Mapping[str, Tuple[bool, int, str]], 
     """Keep the declared outputs of a command that already stand as files, by what was measured of them just before it.
 
     A document that is no text (a spreadsheet, a PDF) is changed by a script. A command is never refused over a copy:
-    what could not be kept is said, and so is ``unread``, why the outputs could not be measured. Nothing is kept inside
-    ``project``, the Git checkout it runs in, where a build makes its products again and Git has what was committed; and
-    nothing of a folder's members. ``changed_by_command`` words the answer once the command ended."""
+    what could not be kept is said, and so is ``unread``, why some of the outputs could not be measured. Nothing is
+    kept inside ``project``, the Git checkout it runs in, where a build makes its products again and Git has what was
+    committed; and nothing of a folder's members. ``changed_by_command`` words the answer once the command ended."""
     from ouroboros.tool_access_user_files import ouroboros_owns
 
     checkout = work_domain.settle(project) if project is not None else None
-    kept: List[Dict[str, Any]] = [{"line": "⚠️ PREVIOUS_VERSION_NOT_KEPT: what the declared outputs held before the "
-                                           f"command could not be read ({unread})"}] if unread else []
+    kept: List[Dict[str, Any]] = [{"line": "⚠️ PREVIOUS_VERSION_NOT_KEPT: a declared output could not be read before "
+                                           f"the command ({unread})"}] if unread else []
     for name, (exists, size, digest) in outputs.items():
         target = pathlib.Path(name)
         if (not exists or _own(ctx, name) == digest or ouroboros_owns(ctx, target)
