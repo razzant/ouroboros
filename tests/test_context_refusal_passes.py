@@ -225,7 +225,6 @@ def test_first_contact_preference_reaches_the_next_real_chat_request(tmp_path, m
     """Real fitting, loop, attempt settlement and Chat HTTP; the second chat has no provider-usage anchor."""
     import json
     import re
-    import shutil
     from pathlib import Path
     from ouroboros import capability_evidence as ce, context, context_fit as cf, context_window as cw, dialogue_store
     from ouroboros.chronicle_lead import LEAD_RULE_VERSION
@@ -291,7 +290,13 @@ def test_first_contact_preference_reaches_the_next_real_chat_request(tmp_path, m
     with Numberless() as server:
         seed = _episode(tmp_path, monkeypatch, server)
         drive, repo = seed.drive, seed.tools._ctx.repo_dir
-        shutil.copytree(Path(__file__).resolve().parents[1] / "docs/development", repo / "docs/development")
+        # A handbook of this scene's own, of a fixed weight: the story pays for it, and a copy of the real one would ask
+        # for a longer story with every chapter (razzant/ouroboros#6280).
+        for name, text in (("docs/DEVELOPMENT.md", "# Handbook\n\nHow I change.\n\n## Chapters\n\n- [Checks](development/01-checks.md)\n"),
+                           ("docs/development/01-checks.md", "# Checks\n\nHow I check a change.\n\n### Hermetic preflight isolation\n\n"
+                            + "A rule of the handbook. " * 8_000 + "\n")):
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text(text, encoding="utf-8", newline="\n")
         page = _turn_shapes._page
         def told_page(room, ids, text):
             return {**page(room, ids, f"Room {room} settled its mock work.\n\n{text}"),
@@ -306,7 +311,7 @@ def test_first_contact_preference_reaches_the_next_real_chat_request(tmp_path, m
         env = SimpleNamespace(repo_dir=repo, drive_root=drive, repo_path=lambda p: repo / p, drive_path=lambda p: drive / p)
         if scenario == "enough":
             # The same foreign subject is normally served with the Development map. Mock only the Git fact;
-            # a directly required handbook then adds its real chapters to both the projection and physical send.
+            # a directly required handbook then adds its chapters to both the projection and physical send.
             foreign = tmp_path / "foreign"
             foreign.mkdir()
             body_fact = review_body_fact.body_fact
