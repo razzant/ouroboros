@@ -8,28 +8,33 @@ period of the events and tools logs (``ROOT/archive``, ``ROOT/logs``) and the ch
 opens no retained request. The chronicle's text is read only to be measured: the output holds counts, sizes, kinds,
 models and days, never words, and names no room, work or account.
 
-- days: the figures to compare, one line a day. ``room_memory`` is one room's, so that a busy day elsewhere does not
-  move it: the room ``--room`` names, else the one with most receipts. Compare two periods with the same ``--room``.
+- days: the figures to compare, one line a day. ``room_…`` is one room's memory, so that a busy day elsewhere does
+  not move it: the room ``--room`` names, else the one with most receipts. Compare two periods with the same ``--room``.
 - starts: ``context_memory_view`` receipts of integrating roles (all but a child and a nanny). One work writes one
-  at its start and one at each later rebuild. ``memory`` is what the Max gate weighed of the memory alone, in host
-  tokens: its telling form where the whole did not fit, else the whole. ``need`` adds the rest of the request at the
-  route's own density, so it moves with the model. Where Max was not chosen, or a running work was rebuilt, no gate
-  was measured: these are ``-``, and ``memory_sent``, the memory as it went out, is the only size.
+  at its start and one at each later rebuild. The Max gate weighs the memory in host tokens: ``memory_whole`` with
+  every word in place, ``memory_told`` as its tellings stand, weighed only where the whole did not fit. ``need`` adds
+  the rest of the request at the route's own density, so it moves with the model. Where Max was not chosen or a running
+  work was rebuilt, no gate was measured: these are ``-``, and ``memory_sent``, the memory as it went out, is the only
+  size. ``max, window unknown`` is a route that named no window: nothing was weighed or cut before its first send, so it
+  has no size here and is not among ``held_max``, the starts Max was measured to fit.
+- holding: what stands in the room's view by kind, in host tokens. Untold words of other conversations keep the price
+  of their whole text there even where only their address stands.
 - cache: the works' own model calls (``llm_usage`` rows of the loop) by model. A first request is the work's first
-  call in the files read.
-- long_term: the chronicle's records by kind and writer. ``told_tokens`` are the words a telling stands over when it
-  is written; a telling over tellings counts their words, so the sum measures the retelling, not distinct speech. A
-  helper's offer takes nothing until it is accepted: offers stand apart and count as told on the day of acceptance.
-  Pages and parts record rows, not tokens.
-- folds: accepted ``compact_context`` calls that ask for a new view. They are requests: whether one was applied and
+  call in the files read. The daily share moves with the choice of models: compare ``by_model``. A row with more cached than input tokens is counted as unreadable, not as a full hit.
+- long_term: the chronicle's records by kind and writer. ``told_tokens`` are the words a record took the place of when
+  it was written: a telling keeps them itself, a page's or a part's stand only in its receipt in the tool log, and one
+  whose receipt was cut or is gone counts as ``unsized``. A telling over tellings counts their words, so the sum
+  measures the retelling, not distinct speech. A helper's offered telling takes nothing until it is accepted: offers
+  stand apart and count as told on the day of acceptance.
+- folds: accepted ``compact_context`` calls that write a working note. They are requests: whether one was applied and
   what it freed stands in a ``context_view`` checkpoint, which a work with a drive of its own keeps there, so
-  ``outcome_not_in_these_logs`` says how many are unknown.
+  ``not_in_these_logs`` says how many are unknown. One known not to have applied is left out of what follows a fold.
 
-"Asked again" counts the calls of the built-in reading tools (``READ_TOOLS``) that name a source (``SOURCES``) this
-work had already named to the same tool; ``same_call`` are those whose every argument is the same, the rest read
-another part. Extension and MCP tools, shell commands and writes are not counted. The 20 calls after a fold stand
-beside the 20 before it, neither reaching past the neighbouring fold. Only long works fold, so compare periods, or
-after with before, never works that fold with works that do not.
+"Asked again" counts the calls of the built-in reading tools (``READ_TOOLS``) that name a source (``SOURCES``) which one
+of the ``LOOK_BACK`` calls before them named to the same tool; ``same_call`` are those whose every argument is the same,
+the rest read another part. Extension and MCP tools, shell commands and writes are not counted. The 20 calls after a
+fold stand beside the 20 before it, neither reaching past the neighbouring fold. Only long works fold, so compare
+periods, or after with before, never works that fold with works that do not.
 """
 from __future__ import annotations
 
@@ -44,13 +49,18 @@ from pathlib import Path
 from statistics import median
 
 WINDOW_CALLS = 20
+LOOK_BACK = 40  # the same reach on both sides of a fold, or the later side finds more by itself
 DELEGATED = ("child", "nanny")
 SELECTORS = ("keep_last_n", "fold_last_n", "keep_unit_ids", "replace_note_ids", "restore_unit_refs", "view_address")
 READ_TOOLS = frozenset({"read_file", "list_files", "search_code", "query_code", "vcs_read", "github_read", "read_archive",
                         "knowledge_read", "memory_read", "chat_history", "browse_page", "web_search", "query_data",
                         "view_image", "extract_pdf_text", "extract_video_frames"})
-SOURCES = ("path", "file_path", "url", "query", "pattern", "topic", "words", "search", "node_id", "room_id", "source_ref")
+SOURCES = ("path", "file_path", "url", "query", "pattern", "topic", "words", "search", "node_id", "room_id", "conversation_id",
+           "thread_id", "source_ref")
+TOLD_WORDS = re.compile(r"its [\d,]+ \w+(?:'s|s') own words: ([\d,]+) tokens(?!, \d+ size not read)")  # a page's or a part's receipt
+NODE = re.compile(r'"node_id": ?"([^"]+)"')
 ACCOUNT = re.compile(r"@[^:]*(?=::)")  # a route names the person's own account: not a fact of this report
+UNKNOWN_WINDOW = "max, window unknown"
 EVENT_MARKS = (b'"context_memory_view"', b'"context_view"', b'"llm_usage"')
 
 Round = namedtuple("Round", "ts task model input cached")
@@ -85,16 +95,22 @@ def _number(value) -> int | None:
 def _view(row: dict, ts: str, task: str) -> dict:
     floor, gate, sent = row.get("floor") or {}, row.get("max_room") or {}, row.get("blocks") or {}
     switch, whole = floor.get("mode_switch") or {}, (gate.get("story"), gate.get("room"))
-    return {"ts": ts, "task": task, "role": str(row.get("role") or "unknown"), "room": str(row.get("room_id")),
-            "mode": f"{switch.get('from')} to {switch.get('to')}" if switch else str(floor.get("mode") or "unknown"),
-            "memory": gate.get("telling", None if None in whole else sum(whole)),
-            "sent": (sent.get("story_tokens") or 0) + (sent.get("room_tokens") or 0) if sent else None,
-            "need": gate.get("telling_need", gate.get("need")), "window": gate.get("window")}
+    need, window = gate.get("telling_need", gate.get("need")), gate.get("window")
+    weighed, mode = isinstance(need, int) and isinstance(window, int), str(floor.get("mode") or "unknown")
+    if switch:
+        mode = f"{switch.get('from')} to {switch.get('to')}"
+    elif mode == "max" and floor.get("window_tokens", 0) is None:
+        mode = UNKNOWN_WINDOW
+    return {"ts": ts, "task": task, "role": str(row.get("role") or "unknown"), "room": str(row.get("room_id")), "mode": mode,
+            "held": mode == "max" and weighed, "whole": None if None in whole else sum(whole), "told": gate.get("telling"),
+            "sent": (sent.get("story_tokens") or 0) + (sent.get("room_tokens") or 0) if sent and mode != UNKNOWN_WINDOW else None,
+            "need": need if weighed else None, "window": window if weighed else None,
+            "holding": (floor.get("holding") or {}).get("tokens") or {}}
 
 
 def scan(path: Path) -> dict:
     """One log file reduced to the few fields the report joins; no text of it is kept."""
-    out: dict = {"views": [], "rounds": [], "outcomes": [], "calls": [], "folds": [], "other": [], "broken": Counter()}
+    out: dict = {"views": [], "rounds": [], "outcomes": [], "calls": [], "folds": [], "other": [], "told": [], "broken": Counter()}
     if path.name.startswith("tools"):
         for row in _rows(path, (b'"tool_call"',), out["broken"]):
             if row.get("type") != "tool_call":
@@ -102,15 +118,21 @@ def scan(path: Path) -> dict:
             args = row.get("args") if isinstance(row.get("args"), dict) else {}
             tool, ts, task = str(row.get("tool") or ""), str(row.get("ts") or ""), str(row.get("task_id") or "")
             if tool == "compact_context":
-                what = "refused" if row.get("is_error") else "inspected" if args.get("inspect") else ""
+                what = ("refused" if row.get("is_error") else "inspected" if args.get("inspect") else
+                        "" if args.get("working_note") else "restored_or_memory_form")
                 if what:
                     out["other"].append((ts, what))
                 else:
                     out["folds"].append(Fold(ts, task, [(k, _number(args[k])) for k in SELECTORS if args.get(k) is not None]))
                 continue
-            if tool == "chronicle_write" and row.get("is_error"):
-                out["other"].append((ts, "refused_writes"))
-            named = {k: args[k] for k in SOURCES if args.get(k)} if tool in READ_TOOLS else {}
+            if tool == "chronicle_write":
+                receipt = str(row.get("result_preview") or "")
+                if row.get("is_error"):
+                    out["other"].append((ts, "refused_writes"))
+                elif told := TOLD_WORDS.search(receipt):
+                    typed, shown = (row.get("tool_result_meta") or {}).get("chronicle_record_id"), NODE.search(receipt)
+                    out["told"].append((typed or shown and shown[1], int(told[1].replace(",", ""))))
+            named = {k: args[k] for k in SOURCES if args.get(k) not in (None, "", [], {})} if tool in READ_TOOLS else {}
             out["calls"].append(Call(ts, task, _digest(tool, named) if named else None, _digest(tool, args) if named else None))
         return out
     for row in _rows(path, EVENT_MARKS, out["broken"]):
@@ -157,16 +179,23 @@ def _share(part: int, whole: int) -> float | None:
 
 def _starts(views: list, room: str | None) -> dict:
     def block(rows: list) -> dict:
-        gate = [v for v in rows if isinstance(v["need"], int) and isinstance(v["window"], int)]
+        gate = [v for v in rows if v["need"] is not None]
         return {"receipts": len(rows), "works": len({v["task"] for v in rows}),
                 "modes": dict(Counter(v["mode"] for v in rows).most_common()),
-                "median_memory": _median(v["memory"] for v in rows), "median_memory_sent": _median(v["sent"] for v in rows),
-                "gate_measured": len(gate), "short": sum(v["need"] > v["window"] for v in gate),
+                "gate_measured": len(gate), "held_max": sum(v["held"] for v in rows),
+                "median_memory_whole": _median(v["whole"] for v in rows), "median_memory_told": _median(v["told"] for v in rows),
+                "median_memory_sent": _median(v["sent"] for v in rows),
                 "median_need": _median(v["need"] for v in gate), "median_window": _median(v["window"] for v in gate)}
 
     return {"all": {**block(views), "rooms": len({v["room"] for v in views})},
             **{role: block([v for v in views if v["role"] == role]) for role in sorted({v["role"] for v in views})},
-            "the_room": block([v for v in views if v["room"] == room]), "other_rooms": block([v for v in views if v["room"] != room])}
+            "the_room": block([v for v in views if v["room"] == room])}
+
+
+def _holding(views: list) -> list:
+    kinds = Counter(kind for view in views for kind in view["holding"])
+    rows = [{"kind": kind, "receipts": n, "median_tokens": _median(v["holding"].get(kind) for v in views)} for kind, n in kinds.items()]
+    return sorted(rows, key=lambda row: -row["median_tokens"])
 
 
 class _Cache:
@@ -176,14 +205,18 @@ class _Cache:
         self.calls = self.input = self.cached = self.first = self.first_input = self.first_cached = 0
 
     def add(self, row: Round, first: bool) -> None:
-        hit = min(row.cached, row.input)
-        self.calls, self.input, self.cached = self.calls + 1, self.input + row.input, self.cached + hit
+        self.calls, self.input, self.cached = self.calls + 1, self.input + row.input, self.cached + row.cached
         if first:
-            self.first, self.first_input, self.first_cached = self.first + 1, self.first_input + row.input, self.first_cached + hit
+            self.first, self.first_input = self.first + 1, self.first_input + row.input
+            self.first_cached += row.cached
 
     def facts(self) -> dict:
         return {"calls": self.calls, "input_tokens": self.input, "cached_share": _share(self.cached, self.input),
                 "first_requests": self.first, "first_cached_share": _share(self.first_cached, self.first_input)}
+
+
+def _counted(row: Round) -> bool:
+    return isinstance(row.input, int) and isinstance(row.cached, int) and 0 <= row.cached <= row.input
 
 
 def _cache(rounds: list, inside) -> tuple[dict, dict]:
@@ -193,29 +226,30 @@ def _cache(rounds: list, inside) -> tuple[dict, dict]:
         seen.add(row.task)
         if not inside(row.ts):
             continue
-        if not isinstance(row.input, int) or not isinstance(row.cached, int):
+        if not _counted(row):
             unsized += 1
             continue
         for part in (total, models[row.model], days[row.ts[:10]]):
             part.add(row, first)
     ranked = sorted(models.items(), key=lambda item: -item[1].input)
-    return ({"all": total.facts(), "calls_without_token_counts": unsized,
+    return ({"all": total.facts(), "calls_without_readable_counts": unsized,
              "by_model": [{"model": name, **part.facts()} for name, part in ranked]},
             {day: part.facts() for day, part in days.items()})
 
 
-def _long_term(root: Path, inside, broken: Counter) -> tuple[dict, dict]:
+def _long_term(root: Path, inside, receipts: dict, broken: Counter) -> tuple[dict, dict | None]:
     """The period's records from the chronicle itself: the tool log keeps 2,000 characters of a receipt, and the widest
-    tellings lose their sizes there."""
+    tellings lose their sizes there. ``receipts`` holds what pages and parts told, by record."""
     path = root / "memory" / "chronicle" / "records.jsonl"
     if not path.is_file():
-        return {"chronicle": "not found under --data"}, {}
+        return {"chronicle": "not found under --data"}, None
     groups, told, offers, accepted, decided = defaultdict(list), Counter(), {}, set(), Counter()
     for line in _rows(path, (b'"records"',), broken):
         for record in line.get("records") or ():
             kind, ts, meta = str(record.get("kind")), str(record.get("ts") or ""), record.get("metadata") or {}
-            facts, offer = meta.get("coverage_facts") or {}, bool(meta.get("candidate"))
-            words, target = facts.get("over_tokens") or 0, record.get("target_id")
+            facts, covers = meta.get("coverage_facts") or {}, record.get("covers") or {}
+            offer, target = kind == "telling" and bool(meta.get("candidate")), record.get("target_id")
+            words = facts.get("over_tokens") if kind == "telling" else receipts.get(record.get("id"))
             if kind == "decision" and not record.get("accepted"):
                 decided["withdrawn"] += inside(ts)
             elif kind == "decision" and target in offers and target not in accepted:  # an offer precedes its decision
@@ -223,24 +257,25 @@ def _long_term(root: Path, inside, broken: Counter) -> tuple[dict, dict]:
                 decided["offers"] += inside(ts)
                 told[ts[:10]] += offers[target] if inside(ts) else 0
             if offer:
-                offers[record.get("id")] = words
+                offers[record.get("id")] = words or 0
             if not inside(ts):
                 continue
-            if kind == "telling" and not offer:
-                told[ts[:10]] += words
-            author = record.get("author") or {}
+            if kind in ("telling", "page", "part") and not offer:
+                told[ts[:10]] += words or 0
+            author, text = record.get("author") or {}, str(record.get("text") or "")
             role = str((author.get("focus") or {}).get("role") or author.get("kind") or "unknown")
-            rows = facts.get("rows", sum((facts.get("by_author") or {}).values()))
-            text = str(record.get("text") or "")
+            taken = (facts.get("rows") or sum((facts.get("by_author") or {}).values())
+                     or sum(not str(ref).startswith("note:") for ref in covers.get("rows") or ()))
+            records = len(covers.get("member_ids") or (record.get("over") or {}).get("tellings") or ())
             own = (len(json.dumps(text, ensure_ascii=False)) + 3) // 4 if text else 0  # the host's own estimate
-            groups[f"{kind} offered" if offer else kind, role].append((rows, words, own, bool(facts.get("unsized"))))
+            groups[f"{kind} offered" if offer else kind, role].append((taken, records, words, own, bool(facts.get("unsized"))))
     table = []
     for (kind, role), acts in sorted(groups.items()):
-        table.append({"kind": kind, "role": role, "acts": len(acts), "rows": sum(a[0] for a in acts),
-                      "own_tokens": sum(a[2] for a in acts)})
-        if kind.startswith("telling"):
-            table[-1].update(told_tokens=sum(a[1] for a in acts), partly_unsized=sum(a[3] for a in acts),
-                             median_compression=_median(a[1] / a[2] for a in acts if a[1]))
+        table.append({"kind": kind, "role": role, "acts": len(acts), "own_tokens": sum(a[3] for a in acts)})
+        if kind.split()[0] in ("telling", "page", "part"):
+            table[-1].update(rows=sum(a[0] for a in acts), records=sum(a[1] for a in acts), told_tokens=sum(a[2] or 0 for a in acts),
+                             unsized=sum(a[2] is None or a[4] for a in acts),
+                             median_compression=_median(a[2] / a[3] for a in acts if a[2] and a[3]))
     return {"told_tokens": sum(told.values()), "offers_accepted": decided["offers"],
             "rejected_or_withdrawn": decided["withdrawn"], "by_kind_and_role": table}, {day: n for day, n in told.items() if n}
 
@@ -259,10 +294,12 @@ def _folds(data: dict, inside) -> tuple[dict, dict]:
     for task, own in _by_task(data["folds"]).items():
         work, answered = calls[task], rounds[task]
         call_times, round_times = [c.ts for c in work], [r.ts for r in answered]
-        first: dict = {}  # where this work first named a source, and first made exactly this call
+        last: dict = {}  # where this work last named a source, and last made exactly this call
+        repeats = []  # for each call, whether one of the LOOK_BACK calls before it named the source, or was the same
         for index, call in enumerate(work):
-            first.setdefault(("source", call.source), index)
-            first.setdefault(("exact", call.exact), index)
+            keys = ("source", call.source), ("exact", call.exact)
+            repeats.append([key in last and index - last[key] <= LOOK_BACK for key in keys])
+            last.update(dict.fromkeys(keys, index))
         splits = [0, *(bisect_right(call_times, fold.ts) for fold in own), len(work)]
         for index, fold in enumerate(own):
             if not inside(fold.ts):
@@ -274,27 +311,27 @@ def _folds(data: dict, inside) -> tuple[dict, dict]:
                 numbers[name].append(number)
             following = own[index + 1].ts if index + 1 < len(own) else "9999"
             outcome = next((o for o in outcomes[task] if fold.ts < o.ts <= following), None)
-            statuses[outcome.status if outcome else "outcome_not_in_these_logs"] += 1
-            if outcome and outcome.status == "applied":
-                freed.append(outcome.freed)
+            statuses[outcome.status if outcome else "not_in_these_logs"] += 1
+            if outcome and outcome.status != "applied":
+                continue
+            freed.append(outcome.freed if outcome else None)
             answer = next(iter(answered[bisect_right(round_times, fold.ts):][:1]), None)
-            if answer and isinstance(answer.input, int) and isinstance(answer.cached, int):
-                uncached[answer.model].append(answer.input - min(answer.cached, answer.input))
+            if answer and answer.ts <= following and _counted(answer):
+                uncached[answer.model].append(answer.input - answer.cached)
             else:
                 missing += 1
             previous, split, end = splits[index:index + 3]
             for side, start, stop in (("after", split, min(split + WINDOW_CALLS, end)),
                                       ("before", max(previous, split - WINDOW_CALLS), split)):
-                named = [c for c in work[start:stop] if c.source]
-                again[side].update(calls=stop - start, named=len(named),
-                                   same_source=sum(first["source", c.source] < start for c in named),
-                                   same_call=sum(first["exact", c.exact] < start for c in named))
+                named = [index for index in range(start, stop) if work[index].source]
+                again[side].update(calls=stop - start, named=len(named), same_source=sum(repeats[index][0] for index in named),
+                                   same_call=sum(repeats[index][1] for index in named))
     others = Counter(what for ts, what in data["other"] if inside(ts))
-    every = [value for values in uncached.values() for value in values]
     return {"requests": sum(days.values()), "works": len(works), "inspected": others["inspected"], "refused": others["refused"],
+            "restored_or_memory_form": others["restored_or_memory_form"],
             "selectors": [{"selector": k, "requests": n, "median_number": _median(numbers[k])} for k, n in selectors.most_common()],
             "outcomes": dict(statuses.most_common()), "median_tokens_freed": _median(freed),
-            "median_next_uncached_input": _median(every), "next_call_missing": missing,
+            "next_call_missing": missing,
             "next_uncached_by_model": [{"model": name, "requests": len(values), "median": _median(values)}
                                        for name, values in sorted(uncached.items(), key=lambda item: -len(item[1]))],
             "asked_again": {side: {**{k: n[k] for k in ("calls", "named", "same_source", "same_call")},
@@ -319,22 +356,24 @@ def report(root: Path, since: str = "", until: str = "", room: str = "") -> dict
     whole = [v for v in views if v["role"] not in DELEGATED]
     held = room or next(iter(Counter(v["room"] for v in whole).most_common(1)), (None,))[0]
     cache, cache_days = _cache(data["rounds"], inside)
-    long_term, told = _long_term(root, inside, broken)
+    long_term, told = _long_term(root, inside, dict(data["told"]), broken)
     folds, fold_days = _folds(data, inside)
     starts = defaultdict(list)
     for view in whole:
         starts[view["ts"][:10]].append(view)
     days = {}
-    for day in sorted({*starts, *cache_days, *told, *fold_days}):
+    for day in sorted({*starts, *cache_days, *(told or ()), *fold_days}):
         rows, day_cache = starts.get(day, []), cache_days.get(day, {})
         own = [v for v in rows if v["room"] == held]
-        days[day] = {"receipts": len(rows), "in_max": sum(v["mode"] == "max" for v in rows), "room_receipts": len(own),
-                     "room_memory": _median(v["memory"] for v in own), "room_memory_sent": _median(v["sent"] for v in own),
+        days[day] = {"receipts": len(rows), "held_max": sum(v["held"] for v in rows), "room_receipts": len(own),
+                     "room_memory_whole": _median(v["whole"] for v in own), "room_memory_told": _median(v["told"] for v in own),
+                     "room_memory_sent": _median(v["sent"] for v in own),
                      "cached_share": day_cache.get("cached_share"), "first_cached_share": day_cache.get("first_cached_share"),
-                     "told_tokens": told.get(day, 0), "fold_requests": fold_days.get(day, 0)}
+                     "told_tokens": None if told is None else told.get(day, 0), "fold_requests": fold_days.get(day, 0)}
     return {"period": {"since": since or None, "until": until or None, "room": "named" if room else "busiest"},
             "files": len(paths), "broken_lines": broken["lines"], "days": days,
-            "starts": {**_starts(whole, held), "delegated_receipts": dict(Counter(v["role"] for v in views if v["role"] in DELEGATED))},
+            "starts": {**_starts(whole, held), "delegated_receipts": dict(Counter(v["role"] for v in views if v["role"] in DELEGATED)),
+                       "holding": _holding([v for v in whole if v["room"] == held])},
             "cache": cache,
             "long_term": {**long_term, "refused_writes": sum(what == "refused_writes" and inside(ts) for ts, what in data["other"])},
             "folds": folds}

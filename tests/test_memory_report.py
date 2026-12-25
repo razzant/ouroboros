@@ -15,16 +15,18 @@ def at(minute: int, day: str = DAY) -> str:
     return f"{day}T10:{minute:02d}:00+00:00"
 
 
-def view(task: str, role: str, room: int, minute: int, *, telling: int | None = None, chosen: str = "max", day: str = DAY) -> dict:
-    """A start receipt: Max held (no ``telling``), Max lowered, or a chosen Low, where no gate was measured."""
+def view(task: str, role: str, room: int, minute: int, *, telling: int | None = None, chosen: str = "max", day: str = DAY,
+         window: int | None = 1000) -> dict:
+    """A start receipt: Max held (no ``telling``), Max lowered, a chosen Low, or Max on a route that named no window."""
     gate = {"window": 1000, "need": 900, "story": 300, "room": 200}
     if telling is not None:
         gate.update(need=5000, telling=telling, telling_need=telling + 600)
     lowered = telling is not None
     return {"ts": at(minute, day), "type": "context_memory_view", "task_id": task, "role": role, "room_id": room,
             "blocks": {"story_tokens": 60, "room_tokens": 40},
-            "floor": {"mode": "low" if lowered else chosen, "mode_switch": {"from": "max", "to": "low"} if lowered else None},
-            "max_room": gate if chosen == "max" else None}
+            "floor": {"mode": "low" if lowered else chosen, "mode_switch": {"from": "max", "to": "low"} if lowered else None,
+                      "window_tokens": window, "holding": {"tokens": {"tellings": minute + 10}}},
+            "max_room": gate if chosen == "max" and window else None}
 
 
 def model_call(task: str, minute: int, prompt: int, cached: int, model: str = "acme::m1", source: str = "loop") -> dict:
@@ -63,6 +65,7 @@ def make_root(tmp_path: Path) -> Path:
         view("guest", "presence", 7, 2, telling=1000),  # a person's room: Presence integrates too
         view("wake", "consciousness", 9, 2),  # Max held: its whole memory was weighed
         view("other", "integrator", 9, 3, chosen="low"),  # no gate was measured
+        view("blind", "integrator", 9, 3, window=None),  # nothing was weighed: never a held Max
         view("helper", "nanny", 7, 3),
         view("main", "integrator", 7, 0, telling=5000, day="2026-12-06"),  # past --until
         model_call("main", 9, 900, 90, "acme@secret-account::m1"),
@@ -70,7 +73,7 @@ def make_root(tmp_path: Path) -> Path:
         outcome("main", 11, "applied", 300),
         model_call("main", 12, 600, 100),
         outcome("main", 18, "no_op", 0),
-        model_call("main", 19, 700, 800, "m2"),  # a provider's count above the input is the whole input
+        model_call("main", 19, 700, 800, "m2"),  # more cached than sent: unreadable, never a full hit
         model_call("idle", 9, 500, 0),
     ]
     calls = [
@@ -80,22 +83,30 @@ def make_root(tmp_path: Path) -> Path:
         call("main", 4, "edit_text", {"path": "a.py"}),  # not a read
         call("main", 5, "compact_context", {"inspect": True}),
         call("main", 6, "compact_context", {"keep_last_n": 1}, is_error=True),
+        call("main", 7, "compact_context", {"view_address": ["mode:max"]}),  # folds nothing
         call("main", 10, "compact_context", {"keep_last_n": 2, "working_note": "secret words"}),
         call("main", 13, "read_file", {"path": "a.py", "start_line": 5}),  # the same source, another part
         call("main", 14, "read_file", {"path": "c.py"}),
         call("main", 15, "run_command", {"cmd": "ls"}),
         call("main", 16, "memory_read", {"node_id": "kept"}),  # exactly the same call
-        call("main", 17, "compact_context", {"keep_unit_ids": [], "replace_note_ids": ["n1", "n2"]}),
+        call("main", 17, "compact_context", {"keep_unit_ids": [], "replace_note_ids": ["n1", "n2"], "working_note": "w"}),
         *[call("main", minute, "read_file", {"path": "a.py"}) for minute in range(20, 42)],  # 22, past the cap
-        call("idle", 11, "compact_context", {"keep_last_n": 0}),  # no later call, no outcome, no other tool
+        call("idle", 11, "compact_context", {"keep_last_n": 0, "working_note": "w"}),  # no later call, no outcome, no other tool
         call("main", 50, "chronicle_write", {"kind": "telling"}, result_preview="the widest receipt … cut in the log"),
         call("main", 51, "chronicle_write", {"kind": "page"}, is_error=True),
+        call("guest", 42, "chronicle_write", {"kind": "page"}, result_preview=json.dumps({"effect": (
+            "the page's own words: 9 tokens; its 4 rows' own words: 3,000 tokens … the log cut the id")}),
+            tool_result_meta={"chronicle_record_id": "p1"}),
+        call("guest", 43, "chronicle_write", {"kind": "page"}, result_preview=json.dumps({"effect": (
+            "its 5 rows' own words: 80 tokens, 1 size not read"), "node_id": "p2", "ok": True})),
     ]
     offered = telling("o1", 20, 700, role="child", offer=True, text="secret words")
     chronicle = [[telling("t1", 50, 1000)], [offered, telling("o2", 21, 50, role="child", offer=True)],
                  [{**record("d1", "decision", 40), "text": "", "accepted": True, "target_id": "o1"}, telling("t2", 40, 200)],
                  [{**record("d2", "decision", 41), "accepted": False, "target_id": "t0"}],
                  [record("p1", "page", 42, "presence", metadata={"coverage_facts": {"rows": 4}})],
+                 [record("p2", "page", 43, "light", covers={"rows": ["a", "b", "note:n"]}, metadata={"candidate": True})],
+                 [record("part", "part", 44, covers={"member_ids": ["p1", "p2"]})],
                  [telling("late", 0, 9999, day="2026-12-06")]]
     put(tmp_path / "archive" / "events_20261205T110000.jsonl", events, '{"type": "llm_usage", broken\n')
     put(tmp_path / "logs" / "tools.jsonl", calls)
@@ -108,18 +119,28 @@ def test_a_day_line_follows_one_room_and_sections_name_what_is_unknown(tmp_path:
 
     assert result["broken_lines"] == 1
     assert result["days"] == {DAY: {
-        "receipts": 5, "in_max": 1, "room_receipts": 3, "room_memory": 1000, "room_memory_sent": 100,
-        "cached_share": round(890 / 2700, 4), "first_cached_share": round(90 / 1400, 4), "told_tokens": 1900, "fold_requests": 3}}
+        "receipts": 6, "held_max": 1, "room_receipts": 3, "room_memory_whole": 500, "room_memory_told": 1000, "room_memory_sent": 100,
+        "cached_share": round(190 / 2000, 4), "first_cached_share": round(90 / 1400, 4), "told_tokens": 4900, "fold_requests": 3}}
 
     starts = result["starts"]
-    assert starts["all"]["modes"] == {"max to low": 3, "max": 1, "low": 1}
-    assert (starts["all"]["works"], starts["all"]["gate_measured"], starts["all"]["short"], starts["all"]["rooms"]) == (4, 4, 3, 2)
-    assert (starts["presence"]["median_memory"], starts["consciousness"]["median_memory"]) == (1000, 500)
-    assert (starts["other_rooms"]["receipts"], starts["delegated_receipts"]) == (2, {"nanny": 1})
+    assert starts["all"]["modes"] == {"max to low": 3, "max": 1, "low": 1, "max, window unknown": 1}
+    assert (starts["all"]["works"], starts["all"]["gate_measured"], starts["all"]["held_max"], starts["all"]["rooms"]) == (5, 4, 1, 2)
+    assert (starts["consciousness"]["median_memory_whole"], starts["consciousness"]["median_memory_told"]) == (500, None)
+    assert starts["presence"]["median_memory_told"] == 1000 and starts["delegated_receipts"] == {"nanny": 1}
+    assert starts["holding"] == [{"kind": "tellings", "receipts": 3, "median_tokens": 11}]
 
     cache = result["cache"]
-    assert [(m["model"], m["calls"], m["cached_share"], m["first_requests"]) for m in cache["by_model"]] == [
-        ("acme::m1", 3, 0.095, 2), ("m2", 1, 1.0, 0)]
+    assert cache["calls_without_readable_counts"] == 1
+    assert [(m["model"], m["calls"], m["cached_share"], m["first_requests"]) for m in cache["by_model"]] == [("acme::m1", 3, 0.095, 2)]
+
+
+def test_the_whole_and_the_told_memory_are_two_series(tmp_path: Path) -> None:
+    """Memory that outgrows the window starts a second figure; the first goes on, so growth never reads as a fall."""
+    put(tmp_path / "logs" / "events.jsonl", [view("a", "integrator", 1, 0), view("b", "integrator", 1, 1, telling=90, day="2026-12-06")])
+
+    days = memory_report.report(tmp_path)["days"]
+
+    assert [(row["room_memory_whole"], row["room_memory_told"], row["held_max"]) for row in days.values()] == [(500, None, 1), (500, 90, 0)]
 
 
 def test_a_chosen_low_prints_the_memory_as_sent_and_no_gate(tmp_path: Path) -> None:
@@ -127,48 +148,63 @@ def test_a_chosen_low_prints_the_memory_as_sent_and_no_gate(tmp_path: Path) -> N
 
     result = memory_report.report(tmp_path)
 
-    assert result["days"][DAY]["room_memory"] is None and result["days"][DAY]["room_memory_sent"] == 100
+    day = result["days"][DAY]
+    assert (day["room_memory_whole"], day["room_memory_told"], day["room_memory_sent"], day["held_max"]) == (None, None, 100, 0)
+    assert day["told_tokens"] is None  # unread, never "nothing was told"
     assert result["starts"]["all"]["modes"] == {"low": 1} and result["starts"]["all"]["gate_measured"] == 0
     assert result["long_term"]["chronicle"] == "not found under --data"
-    assert "room_memory -, room_memory_sent 100" in memory_report.render(result)
+    assert "room_memory_told -, room_memory_sent 100" in memory_report.render(result)
 
 
 def test_tellings_are_sized_by_the_chronicle_and_offers_stand_apart(tmp_path: Path) -> None:
     long_term = memory_report.report(make_root(tmp_path), DAY, DAY)["long_term"]
 
-    assert (long_term["told_tokens"], long_term["offers_accepted"], long_term["rejected_or_withdrawn"]) == (1900, 1, 1)
+    assert (long_term["told_tokens"], long_term["offers_accepted"], long_term["rejected_or_withdrawn"]) == (4900, 1, 1)
     assert long_term["refused_writes"] == 1
     rows = {(row["kind"], row["role"]): row for row in long_term["by_kind_and_role"]}
-    assert (rows["telling", "root"]["acts"], rows["telling", "root"]["told_tokens"], rows["telling", "root"]["rows"]) == (2, 1200, 6)
-    assert (rows["telling offered", "child"]["acts"], rows["telling offered", "child"]["told_tokens"]) == (2, 750)
-    assert rows["telling", "root"]["own_tokens"] == 20 and rows["telling", "root"]["median_compression"] == 60
-    assert rows["page", "presence"] == {"kind": "page", "role": "presence", "acts": 1, "rows": 4, "own_tokens": 10}
+    own, offered = rows["telling", "root"], rows["telling offered", "child"]
+    assert (own["acts"], own["told_tokens"], own["rows"], own["own_tokens"], own["median_compression"]) == (2, 1200, 6, 20, 60)
+    assert (offered["acts"], offered["told_tokens"]) == (2, 750)
+    assert rows["page", "presence"]["told_tokens"] == 3000 and rows["page", "presence"]["unsized"] == 0
+    assert (rows["page", "light"]["rows"], rows["page", "light"]["told_tokens"], rows["page", "light"]["unsized"]) == (2, 0, 1)
+    assert (rows["part", "root"]["rows"], rows["part", "root"]["records"]) == (0, 2)
 
 
 def test_folds_are_requests_with_the_outcomes_these_logs_hold(tmp_path: Path) -> None:
     folds = memory_report.report(make_root(tmp_path), DAY, DAY)["folds"]
 
-    assert (folds["requests"], folds["works"], folds["inspected"], folds["refused"]) == (3, 2, 1, 1)
+    assert (folds["requests"], folds["works"], folds["inspected"], folds["refused"], folds["restored_or_memory_form"]) == (3, 2, 1, 1, 1)
     assert folds["selectors"] == [{"selector": "keep_last_n", "requests": 2, "median_number": 1.0},
                                   {"selector": "keep_unit_ids", "requests": 1, "median_number": 0},
                                   {"selector": "replace_note_ids", "requests": 1, "median_number": 2}]
-    assert folds["outcomes"] == {"applied": 1, "no_op": 1, "outcome_not_in_these_logs": 1}
+    assert folds["outcomes"] == {"applied": 1, "no_op": 1, "not_in_these_logs": 1}
     assert folds["median_tokens_freed"] == 300
-    assert folds["next_uncached_by_model"] == [{"model": "acme::m1", "requests": 1, "median": 500},
-                                               {"model": "m2", "requests": 1, "median": 0}]
-    assert folds["next_call_missing"] == 1
-    # neither window reaches past the neighbouring fold, and both stop at 20 calls
+    assert folds["next_uncached_by_model"] == [{"model": "acme::m1", "requests": 1, "median": 500}]
+    assert folds["next_call_missing"] == 1  # what follows the one that did not apply is no consequence of a fold
     after, before = folds["asked_again"]["after"], folds["asked_again"]["before"]
-    assert (after["calls"], after["named"], after["same_source"], after["same_call"]) == (24, 23, 22, 21)
-    assert (before["calls"], before["named"], before["same_source"], before["same_call"]) == (8, 6, 2, 1)
+    assert (after["calls"], after["named"], after["same_source"], after["same_call"]) == (4, 3, 2, 1)
+    assert (before["calls"], before["named"], before["same_source"], before["same_call"]) == (4, 3, 0, 0)
+
+
+def test_steady_reading_shows_no_difference_around_a_fold(tmp_path: Path) -> None:
+    """Three calls of four name a source read four calls earlier, before the fold as after it: both sides look equally far
+    back, so a fold that changed nothing shows nothing."""
+    fold = call("w", 30, "compact_context", {"keep_last_n": 0, "working_note": "n"})
+    put(tmp_path / "logs" / "tools.jsonl", [
+        *[call("w", i, "read_file", {"path": f"{i % 4}.py" if i % 4 else f"new{i}.py"}) for i in range(60)],
+        {**fold, "ts": f"{DAY}T10:30:30+00:00"}])
+
+    again = memory_report.report(tmp_path)["folds"]["asked_again"]
+
+    assert again["before"]["source_share"] == again["after"]["source_share"] == 0.75
 
 
 def test_a_fold_past_the_period_still_bounds_the_one_inside(tmp_path: Path) -> None:
     root = make_root(tmp_path)
     put(root / "logs" / "tools.jsonl", [
-        {**call("main", 58, "compact_context", {"keep_last_n": 0}), "ts": f"{DAY}T23:58:00+00:00"},
+        {**call("main", 58, "compact_context", {"keep_last_n": 0, "working_note": "w"}), "ts": f"{DAY}T23:58:00+00:00"},
         {**call("main", 1, "read_file", {"path": "a.py"}), "ts": at(1, "2026-12-06")},
-        {**call("main", 2, "compact_context", {"keep_last_n": 0}), "ts": at(2, "2026-12-06")},
+        {**call("main", 2, "compact_context", {"keep_last_n": 0, "working_note": "w"}), "ts": at(2, "2026-12-06")},
         {**call("main", 3, "read_file", {"path": "a.py"}), "ts": at(3, "2026-12-06")}])
 
     folds = memory_report.report(root, DAY, DAY)["folds"]
@@ -187,7 +223,7 @@ def test_output_prints_no_text_or_identity_and_writes_nothing(tmp_path: Path, ca
 
     assert not any(word in text + json.dumps(named) for word in ("secret", "a.py", "kept", "t1\"", "idle", "main"))
     assert all(title in text for title in ("DAYS:", "STARTS:", "CACHE:", "LONG TERM:", "FOLDS:"))
-    assert named["period"]["room"] == "named" and named["days"][DAY]["room_receipts"] == 2  # the room asked for, not the busiest
+    assert named["period"]["room"] == "named" and named["days"][DAY]["room_receipts"] == 3  # the room asked for, not the busiest
     assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
 
 
