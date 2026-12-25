@@ -1,6 +1,6 @@
 # 11.1 What is frozen
 
-I read this before I change a shape that others rely on: which files own it, which tests pin it, and what it promises. `gateway/schema.py` builds `GET /api/contract`; `web/modules/api_types.js` keeps the limits that the page shares.
+I read this before I change a shape that others rely on: which files own it, which tests pin it, and what it promises.
 
 `query_code` compares changed paths with the last two columns of the table, so a new contract file has to be named there with its full path, and the table has to stay one table. The sections below it say what a row cannot hold; the fields are described beside the Python types.
 
