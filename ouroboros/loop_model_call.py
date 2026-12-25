@@ -366,8 +366,8 @@ def _run_cross_model_fallback_chain(
             and accumulated_usage.get("_last_llm_error_kind") not in (CODEX_CONTENT_POLICY_DENIED, HOST_DISPATCH_WITHHELD)):
         accumulated_usage[RESOURCE_REFUSAL_KEY] = terminal_deferral.terminal(
             owner_wait="not_asked" if terminal_deferral is deferred and _asks_owner() else "not_allowed",
-            fallbacks_tried=[model for model in tried if model not in {row["model"] for row in skipped if "words" in row}])
-        if unsent := [row for row in skipped if "words" in row]:  # not sent, never "tried without an answer"
+            fallbacks_tried=[model for model in tried if model not in {row["model"] for row in skipped}])  # not sent, not tried
+        if unsent := [row for row in skipped if "words" in row]:
             accumulated_usage[FALLBACK_PRESEND_SIZE_KEY] = {"skipped": unsent, "trailing_skip": bool(skip)}
     if (msg is None and kept_entry and terminal_deferral is None and not recovering_output and not _walk_fenced(slot, accumulated_usage)
             and not accumulated_usage.get("_pending_transport_outcome")):

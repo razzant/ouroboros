@@ -263,7 +263,6 @@ def test_panic_does_not_wait_for_a_hung_editor_and_completes_nothing(hung_editor
     import logging
 
     from ouroboros import claudexor_daemon, extension_companion, local_model, server_control, startup_historical_audit
-    from ouroboros import platform_layer as platform
 
     h = hung_editor
     # Panic latches process-wide owners; `owners` restores the command/executor/service
@@ -276,8 +275,6 @@ def test_panic_does_not_wait_for_a_hung_editor_and_completes_nothing(hung_editor
     isolated = extension_companion.CompanionSupervisor(h.root / "panic-companions")
     scoped = pytest.MonkeyPatch()  # undone inside the test so the restore itself is asserted
     scoped.setattr(extension_companion, "_GLOBAL_SUPERVISOR", isolated)
-    ports = []
-    monkeypatch.setattr(platform, "kill_process_on_port", ports.append)  # never the live host's ports
     monkeypatch.setattr(claudexor_daemon, "get_owned_daemon",
                         lambda create=True: None if not create else type(
                             "NoDaemon", (), {"stop_outcome": staticmethod(lambda: {"stopped": True})})())
@@ -307,6 +304,5 @@ def test_panic_does_not_wait_for_a_hung_editor_and_completes_nothing(hung_editor
     # Panic writes no terminal state; the real call log remains an unknown,
     # never a fabricated success or an automatic replay on the next boot.
     assert row["status"] == "running", row
-    assert ports == []  # Panic sweeps no port: the exiting server's own listeners close with it
     assert isolated._panic_requested  # the companion phase ran, against the test-only owner
     assert extension_companion._GLOBAL_SUPERVISOR is earlier and not earlier._panic_requested

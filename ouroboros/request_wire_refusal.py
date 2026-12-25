@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_left
 from dataclasses import dataclass
-from typing import Any, Callable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Mapping, Optional, Tuple
 
 from ouroboros.request_wire_contract import (
     DROP_FIELDS, NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD, OPTIONAL_REQUEST_FIELDS, PendingWireAction,
@@ -150,18 +150,22 @@ class WireRejection:
 
 
 def _status_claims(transport: Tuple[Any, ...], *carriers: Any) -> set:
-    """Each numeric status the received answer states: the transport's (a 2xx one carries a returned error body or
-    a stream's sentinel and states none of its own) and every carrier's ``status_code``, ``status`` and ``code``.
-    A 422 and a 400 both say the request was refused as invalid: a wrapper's generic input-error code beside the
-    other is one claim, so only a status of another kind (a limit, an access answer, a server failure) disagrees."""
-    claims = {value for value in transport if type(value) is int and not 200 <= value < 300}
-    for carrier in carriers:
+    """Each numeric status the received answer states (``_stated``). A 422 and a 400 both say the request was refused
+    as invalid: a wrapper's generic input-error code beside the other is one claim, so only a status of another kind
+    (a limit, an access answer, a server failure) disagrees."""
+    return {400 if claim == 422 else claim for claim in _stated(transport, *carriers)}
+
+
+def _stated(transport: Tuple[Any, ...], *carriers: Any) -> Iterator[int]:
+    """The numeric statuses an answer states, in order: the transport's, then every carrier's ``status_code``,
+    ``status`` and ``code``. A 2xx brought a returned error body or a stream's sentinel and states none of its own;
+    a textual one (``INVALID_ARGUMENT``) or a null hides no other."""
+    for carrier in (*({"status_code": value} for value in transport), *carriers):
         for key in ("status_code", "status", "code") if isinstance(carrier, Mapping) else ():
             value = carrier.get(key)
             value = int(value) if isinstance(value, str) and re.fullmatch(r"[1-5][0-9]{2}", value) else value
-            if type(value) is int and 100 <= value <= 599:
-                claims.add(value)
-    return {400 if claim == 422 else claim for claim in claims}
+            if type(value) is int and 100 <= value <= 599 and not 200 <= value < 300:
+                yield value
 
 
 def _bare_expected(message: str) -> bool:
@@ -217,11 +221,7 @@ def read_wire_rejection(error: Any, *, response_body: Any = None) -> WireRejecti
     body = received if isinstance(received, Mapping) else {}
     node = body.get("error") if isinstance(body.get("error"), Mapping) else body
     transport = (getattr(error, "status_code", None), getattr(response, "status_code", None))
-    status = transport[0] or transport[1] or body.get("status_code", body.get("status", body.get("code")))
-    try:
-        status = int(status) if status is not None else None
-    except (TypeError, ValueError, OverflowError):
-        status = None
+    status = next(_stated(transport, body, node), None)
     status_conflict = len(_status_claims(transport, body, node)) > 1
     original = _refusal_text(error, received, body, node)
     message = original.lower()
@@ -271,7 +271,7 @@ def read_wire_rejection(error: Any, *, response_body: Any = None) -> WireRejecti
         if clauses := [clause for clause in found if not _negated_before(message, clause.start())]:
             if not param:
                 fields = {*OPTIONAL_REQUEST_FIELDS, *EFFORT_FIELDS, "thinking.type"}
-                param = next((name for name in reversed(_PATH.findall(message, 0, clauses[0].start()))
+                param = next((name for name in reversed(_PATH.findall(field_text(message[:clauses[0].start()])))
                               if name in fields), "")
             if param in EFFORT_FIELDS:
                 stated = [_clause_values(message, clause.end()) for clause in clauses]
@@ -292,6 +292,17 @@ def read_wire_rejection(error: Any, *, response_body: Any = None) -> WireRejecti
                          str(rejected).lower() if rejected is not None else None, routing_step, numbers, typed_param,
                          enum_unread or status_conflict, bare_effort_enum,
                          current_codes=tuple(value.lower() for value in current), denial_scan_complete=answer.walk_complete)
+
+
+def field_text(message: str, model: Any = "") -> str:
+    """The message without what names no setting of a request: the sent model's name, with or without its vendor and
+    its ``:free`` or other tag; any name with a hyphen inside (``x-ai/grok-4-fast-reasoning``,
+    ``claude-3.7-sonnet:thinking``), as no field is sent so; ``reasoning models``; and a path into the history
+    (``messages[1].reasoning``)."""
+    sent = str(model or "").lower().partition(":")[0]
+    runs = r"(\b(?:reasoning|thinking)\s+models?\b|\b(?:body\.)?(?:messages|input)(?:[.\[]+\w+\]?)+)|[\w./:-]+"
+    return re.sub(runs, lambda run: " " if run[1] or re.search(r"\w-\w", run[0])
+                  or run[0].strip(".:-").partition(":")[0] in (sent, sent.rsplit("/", 1)[-1]) else run[0], message)
 
 
 def _negated_before(message: str, start: int) -> bool:
@@ -319,7 +330,7 @@ def _foreign_segment(segment: str) -> bool:
     from ouroboros.local_role_order import _REPLY_BUDGET_PARAMS
 
     fields = {*OPTIONAL_REQUEST_FIELDS, *EFFORT_FIELDS, "thinking.type"}
-    own = {name for name in _PATH.findall(segment)
+    own = {name for name in _PATH.findall(field_text(segment))
            if name in fields or name.rsplit(".", 1)[-1] in (_REQUEST_NAMES | _REPLY_BUDGET_PARAMS)}
     return bool(own and not own & EFFORT_FIELDS)
 
@@ -538,7 +549,7 @@ def _quote_contradicts(quoted: dict, outer: WireRejection, sent: str, aliases: f
                          or inner.code in VALUE_REFUSAL_CODES or _UNSUPPORTED_VALUE.search(inner.message)) if dropping
                         else (unknown or inner.code in {"unsupported_param", "unsupported_parameter"}
                               or _UNSUPPORTED_FIELD.search(inner.message)))
-    return bool((contradicts_kind and (param or aliases.intersection(_PATH.findall(inner.message))))
+    return bool((contradicts_kind and (param or aliases.intersection(_PATH.findall(field_text(inner.message)))))
                 or (inner.rejected_value is not None and inner.rejected_value != (outer.rejected_value or sent))
                 or (inner.allowed and sorted(inner.allowed) != sorted(outer.allowed))
                 or inner.enum_unread)

@@ -388,6 +388,14 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx,
                                 subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit,
                                 limits=caps, seat_history=False, votes=votes, layer=layer)
+    if input_limit and prompt_tokens <= input_limit and getattr(assemble, "settle", None):
+        # Last, into room that nothing else needs: neither past the limit nor past a seat that holds the request now.
+        from ouroboros.tools.governance_context import with_rest
+
+        room = min([input_limit - prompt_tokens, *(cap - sent for cap in caps.values() if cap >= sent)])
+        assemble.settle(with_rest(assemble.governance(), prompt_tokens + room, measure))
+        prompt, stable_prefix_len = assemble(*rung)
+        prompt_tokens, sent = estimate_tokens(prompt), request(prompt, stable_prefix_len)
     below = [f"{key} ({cap} tokens)" for key, cap in caps.items() if cap < sent]
     if below and input_limit and prompt_tokens <= input_limit and isinstance(getattr(ctx, "_review_degraded_reasons", None), list):
         ctx._review_degraded_reasons.append(

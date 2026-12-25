@@ -21,7 +21,7 @@ import time
 from collections import deque  # noqa: F401
 from typing import Any, Dict, Optional
 
-from ouroboros.utils import append_jsonl, atomic_write_json, truncate_for_log, utc_now_iso  # noqa: F401
+from ouroboros.utils import append_jsonl, atomic_write_json, error_fields, truncate_for_log, utc_now_iso  # noqa: F401
 from ouroboros.config import get_max_subagent_depth  # noqa: F401 -- facade name tests monkeypatch
 from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE, LOCAL_READONLY_SUBAGENT_MODE  # noqa: F401
 from ouroboros.contracts.task_constraint import VALID_WRITE_SURFACES  # noqa: F401
@@ -595,7 +595,7 @@ def dispatch_event(evt: Dict[str, Any], ctx: Any, *, progress_writer=None, first
                 "ts": utc_now_iso(),
                 "type": "worker_event_handler_error",
                 "event_type": event_type,
-                "error": repr(e),
+                **error_fields(e),
                 **_event_shape(evt),  # the event's own task ids (content-free): the row stays attributable
             },
         )

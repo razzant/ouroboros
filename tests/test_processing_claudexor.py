@@ -26,7 +26,8 @@ def source_view(monkeypatch):
         "sources": [{"id": "codex", "processingPreferences": ["standard", "fast", "economy"]}]})
 
 
-@pytest.mark.parametrize(("preference", "asynchronous"), [("standard", False), ("fast", True), ("economy", False)])
+@pytest.mark.parametrize(("preference", "asynchronous"), [
+    ("standard", False), ("fast", False), ("fast", True), ("economy", False)])
 def test_advertised_preference_is_frozen_in_body_and_result_survives_settlement(setup, preference, asynchronous):
     root, gateway, client = setup
     observed = receipt(preference, "priority" if preference == "fast" else "flex" if preference == "economy" else "default", preference)
@@ -41,6 +42,7 @@ def test_advertised_preference_is_frozen_in_body_and_result_survives_settlement(
 
 @pytest.mark.parametrize(("preference", "reason", "asynchronous", "counters", "cash"), [
     ("economy", "capacity", False, None, None),
+    ("economy", "unsupported", False, 0, None),
     ("economy", "unsupported", True, 0, None),
     ("fast", "unsupported", False, 0, 0.0),
 ])
@@ -125,8 +127,10 @@ def test_only_explicit_no_start_advisory_proof_allows_retry(setup, axis):
 
 @pytest.mark.parametrize(("contradiction", "asynchronous", "cash", "knowledge"), [
     ("usage", False, None, "unknown"),
+    ("price", False, .12, "exact"),
     ("price", True, .12, "exact"),
     ("price", False, .34, "estimated"),
+    ("output", False, None, "unknown"),
     ("output", True, None, "unknown"),
     ("substitution", False, None, "unknown"),
 ])

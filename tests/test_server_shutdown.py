@@ -1048,8 +1048,8 @@ def test_the_fault_door_texts_say_its_kept_works_runs_end():
     kept work's own delegated runs end, which a Close does not do, while the shared engine stays."""
     docs = pathlib.Path(__file__).resolve().parents[1] / "docs"
     rows = (docs / "architecture" / "09-shutdown-and-process-cleanup.md").read_text(encoding="utf-8").splitlines()
-    row = next(line for line in rows if line.startswith("| Fault ("))
-    assert row.split(" | ")[1] == "as Close; kept work's delegated runs end"
+    row = next(line for line in rows if line.startswith("| **Fault**"))
+    assert row.split(" | ")[1] == "as on Close, and the delegated runs of the work that is kept"
     deployment = " ".join((docs / "DEPLOYMENT.md").read_text(encoding="utf-8").split())
     assert "daemon is untouched, while the kept tasks' own delegated runs end." in deployment
 
@@ -1175,7 +1175,6 @@ def test_emergency_cleanup_joins_the_one_owned_stop(monkeypatch):
     monkeypatch.setattr(server, "stop_owned_work", lambda root: stop_calls.append(root))
     monkeypatch.setattr("supervisor.workers.kill_workers", lambda **kw: worker_calls.append(kw))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda _port: None)
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda: None)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     server._restart_requested.clear()
@@ -1196,7 +1195,6 @@ def test_emergency_cleanup_during_restart_marks_tasks_cancelled(monkeypatch):
     monkeypatch.setattr(server, "stop_owned_work", lambda _root: None)
     monkeypatch.setattr("supervisor.workers.kill_workers", lambda **kw: worker_calls.append(kw))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda _port: None)
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda: None)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     server._restart_requested.set()
@@ -1521,7 +1519,6 @@ def test_panic_stop_kills_services_without_log_finalization(monkeypatch, tmp_pat
     native_calls = []
     monkeypatch.setattr("ouroboros.platform_layer.request_process_tree_kill",
                         lambda child: native_calls.append(child.pid) or {"requested": True})
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda _port: None)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     monkeypatch.setattr(server_control.os, "_exit", lambda code: (_ for _ in ()).throw(ExitCalled(code)))
 

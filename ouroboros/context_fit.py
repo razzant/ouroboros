@@ -1489,7 +1489,7 @@ def build_context_fit_plan(
         first_contact, cap = first_contact_route_scope(route)
         target = route.get("_resolved_target")
         if (first_contact and schemas and core.memory_view is not None and cap == state.output_reserve
-                and (limits := first_contact_limits(target, cap, scope=first_contact))[2] and opening_owner_turn(env, core, task)):
+                and (limits := first_contact_limits(target, cap, scope=first_contact))[2] and opening_owner_turn(env, core.memory_view, task)):
             ordinary = contents, initial_mode
             chosen = _prefer_first_contact(core, preferred, ordinary, lambda **options: project(state, core.user_content_json, **options),
                                            target, tool_schemas, limits, state.tool_frames)

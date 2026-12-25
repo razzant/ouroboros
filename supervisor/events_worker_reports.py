@@ -515,6 +515,5 @@ def _handle_acceptance_fence(evt: Dict[str, Any], ctx: Any) -> None:
     try:
         atomic_write_json(ack_path, {**result, "ts": utc_now_iso()}, trailing_newline=True)
     except Exception:
-        # Loud: without the acknowledgement the worker fails closed rather than
-        # reviewing against a possibly-racing subtree.
+        # Loud: the worker that asked hears nothing and delivers over that gap, which its own row keeps.
         log.error("Could not acknowledge acceptance-fence transition", exc_info=True)

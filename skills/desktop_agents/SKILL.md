@@ -1,7 +1,7 @@
 ---
 name: desktop_agents
 description: "Find the person's Claude Code, Codex, Cursor and Antigravity chats, read them, write a signed message into one of them and bring its answer back to the work that asked."
-version: 1.1.3
+version: 1.1.4
 type: extension
 entry: plugin.py
 plugin_api: "2.6"
@@ -103,26 +103,30 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   while Ouroboros was asleep. The record says what that look could establish; a take observed after
   the watch ended does not change its outcome or renew it.
   Until that look, a Cursor chat holding a hook letter takes no new one.
-- **Return address.** A note a chat starts later names the program, its whole session id, the ref
-  and hop it answers as its own claim; send back to that exact `session_id` with
-  `reply_to_correlation_id`. The result's `reply_to.basis` says what backs that ref: `our_letter`
-  (ours, to this chat), `other_chat` (ours, elsewhere) or `declared` (the note's claim, without
-  verified delivery). A Claude Code follow-up uses only the canonical profile of the exact letter
-  it answers, not the last letter to that ID. If that profile is unproven or its chat no longer
-  runs, nothing is sent to a different profile. Without a matching record of ours, a claimed
-  address is looked up like a first contact. A bare acknowledgement needs no answer.
-- **First contact.** A chat that never got a letter can still write first with its own return
-  address: `ouroboros chat send --from-agent "Build agent" --origin-program codex --origin-session
-  "$SESSION_ID" --workspace "$PWD" -- "The checks passed."` (`--origin-program` is `claude_code`,
-  `codex`, `cursor` or `antigravity`; `$SESSION_ID` is that chat's whole id). The note lands by
-  folder, not as an automatic private reply: it goes to the open Project whose folder holds that
-  workspace, else Main. Its address is the chat's own claim: answer it only where
-  `desktop_agents_list` shows a chat under that exact id. The signature's recipe names the
-  installed CLI and the data folder that sent the letter. It uses that folder's verified local
-  server, ignoring the receiving shell's defaults. If verification fails, nothing is sent. On
-  Windows it carries absolute paths as UTF-8 hex and reads the message on standard input
-  (`--text-file -`), even with an older packaged wrapper that does not pass along the caller's
-  folder.
+- **Return address.** The signature gives the chat a command for a note it starts later. The note
+  goes to the room that asked, whatever folder the chat works in: Main, or that Project by its id,
+  even one with no folder or with a folder it shares. A closed or deleted Project refuses the note,
+  which never moves to Main instead. A letter from any other room carries no command, since no note
+  can reach that work: the chat still answers it in its own turn. The command names the installed
+  CLI and the data folder that sent the letter, and uses that folder's verified local server,
+  ignoring the receiving shell's defaults; if verification fails, nothing is sent. On Windows it
+  carries that folder as UTF-8 hex and reads the message on standard input (`--text-file -`), even
+  with an older packaged wrapper that does not pass along the caller's folder. The note names the
+  program, its whole session id, the ref and hop it answers as its own claim; send back to that
+  exact `session_id` with `reply_to_correlation_id`. The result's `reply_to.basis` says what backs
+  that ref: `our_letter` (ours, to this chat), `other_chat` (ours, elsewhere) or `declared` (the
+  note's claim, without verified delivery). A Claude Code follow-up uses only the canonical profile
+  of the exact letter it answers, not the last letter to that ID. If that profile is unproven or its
+  chat no longer runs, nothing is sent to a different profile. Without a matching record of ours, a
+  claimed address is looked up like a first contact. A bare acknowledgement needs no answer.
+- **First contact.** A chat that never got a letter, or got one without a command, can still write
+  first, on its own initiative, with its own return address: `ouroboros chat send --from-agent
+  "Build agent" --origin-program codex --origin-session "$SESSION_ID" --workspace "$PWD" -- "The
+  checks passed."` (`--origin-program` is `claude_code`, `codex`, `cursor` or `antigravity`;
+  `$SESSION_ID` is that chat's whole id). The note lands by folder, not as an automatic private
+  reply: it goes to the open Project whose folder holds that workspace, else Main, and answers no
+  letter. Its address is the chat's own claim: answer it only where `desktop_agents_list` shows a
+  chat under that exact id.
 
 ## How each program is reached
 
@@ -302,7 +306,7 @@ only that follow-up's stop, never words of any turn; the watcher takes an answer
 stop shows the follow-up completed and the chat's own store shows the turn whose input is exactly
 the letter, not recorded as failed or interrupted, and then only its final words. On either path
 a temporarily unreadable store is checked again, as is a running turn. Otherwise it stays
-`reply_ambiguous`, and the chat can still answer by the signed reply recipe the letter carries.
+`reply_ambiguous`, and the chat can still answer by the command in the letter, if it has one.
 A Cursor or sidecar letter is granted only while the work that wrote it would still take its
 answer, read by the host as `POST /late_result` reads it: Pause or a work that cannot be read
 keeps a Cursor letter waiting (a sidecar send ends unsent); Stop, failure, a passed deadline,

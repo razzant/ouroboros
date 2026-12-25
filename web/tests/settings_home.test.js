@@ -26,6 +26,7 @@ import { initSettings } from '../modules/settings.js';
 import { bindSettingRows, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
 import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows, searchEntries, searchSettings } from '../modules/settings_home.js';
 import { KIMI } from '../modules/kimi_code_preset.js';
+import { HOPSCOTCH } from '../modules/hopscotch_preset.js';
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
 import { rowById } from '../modules/settings_rows.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
@@ -196,6 +197,13 @@ test('the Accounts summary counts membership keys separately', () => {
         OUROBOROS_CONNECTIONS: [{ kind: membership.kind, name: membership.name, profile: 'kimi-code' }] } }).accounts.text;
     assert.equal(connections([membership]), '1 membership key');
     assert.equal(connections([membership, { id: 'openai', configured: true }]), '1 API key, 1 membership key');
+});
+
+test('search finds the Hopscotch entry behind More providers and opens its page', () => {
+    for (const words of ['Hopscotch', 'Hopscotch key', 'More providers']) {
+        assert.deepEqual(searchSettings(words, searchEntries({ forms: [] })).filter((entry) => entry.id === 'door:hopscotch')
+            .map((hit) => [hit.to, hit.name, hit.where]), [[HOPSCOTCH.path, 'Hopscotch', 'Accounts and keys › More providers']], words);
+    }
 });
 
 test('search finds the one Kimi entry behind More providers by either plan’s words and opens its page', () => {

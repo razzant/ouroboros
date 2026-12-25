@@ -7,6 +7,7 @@ from ouroboros.config import NETWORK_WAIT_BACKOFF_MAX_SEC, get_finalization_grac
 import contextlib
 import pathlib
 import queue
+import re
 import time
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -55,7 +56,7 @@ from ouroboros.task_custody import canonical_owner_root
 # Keep the repeat key and reader available here to the round and finalization callers.
 from ouroboros.transport_custody import (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY, ProcessingNotStarted, ProviderNotDispatched, answer_on_chain,
                                         TIMEOUT_REPEAT_KEY, _capture_on_chain, _unsent_call, attempt_custody_event_fields, changed_repeat_handover,
-                                        claim_timeout_repeat, exact_repeat_admission, exact_repeat_grant,
+                                        claim_timeout_repeat, connection_failed, exact_repeat_admission, exact_repeat_grant,
                                         http_response_on_chain, is_pre_dispatch_transport_failure, legacy_transport_round,
                                         outcome_unknown_on_chain, round_provider_outcome_unknown, timeout_repeat_blocked)
 from ouroboros._usage_response import (CONTENT_REFUSAL_FINISH_REASONS, INTERMEDIATE_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS,
@@ -623,7 +624,13 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         return LlmErrorClassification("provider_transient", True, status_code, vendor_code, retry_after_sec=retry_after)
     # The printout can repeat the rejected input even when the validator stated no sentence of its own.
     printed = "" if answer.validator_echo else safe
-    low = ("\n".join(text for _, text, history in answer.said if not history) or printed).lower()
+    said = "\n".join(text for _, text, history in answer.said if not history)
+    low = (said or printed).lower()
+    # A connection that broke or never opened brought no words of the provider's; and the numbers any failure with an
+    # unknown outcome prints (bytes received, the column where a body was cut off) are no codes.
+    broken = not status_code and not said and (connection_failed(exc) or is_pre_dispatch_transport_failure(exc))
+    if not status_code and not said and outcome_unknown_on_chain(exc):
+        low = re.sub(r"\d+", " ", low)
     if size_family and provider_code.lower() in _STRUCTURED_CONTEXT_OVERFLOW_CODES:
         return LlmErrorClassification("context_overflow", False, status_code, provider_code, basis="typed",
                                       said=(size_refusal(answer, status_code, [provider_code]) or (*[""] * 2, *answer.innermost()))[2:])
@@ -642,7 +649,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if provider_kind and (provider_code, provider_kind) != ("400", "bad_request"):
         return LlmErrorClassification(provider_kind, False, status_code, provider_code)
     if (provider_code.lower() in _RETRYABLE_PROVIDER_CODES or status_code == 429
-            or (not status_code and _is_rate_limit_text(low))):
+            or (not status_code and not broken and _is_rate_limit_text(low))):
         return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
     if size := size_refusal(answer, status_code, printed=printed):  # size evidence outranks output words on the same answer
         return LlmErrorClassification("context_overflow", False, status_code, size[1] or provider_code, basis=size[0], said=size[2:])
@@ -663,10 +670,13 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         return LlmErrorClassification("bad_request", False, status_code, provider_code)
     if provider_kind:
         return LlmErrorClassification(provider_kind, False, status_code, provider_code, untyped=untyped)
-    for kind, markers in _NON_RETRYABLE_PROVIDER_MARKERS.items():
-        # A known final status is the status: digits inside a sentence (a count like 4026546) never restate it.
-        if any(marker in low for marker in markers if not (status_code and marker.isdigit())):
-            return LlmErrorClassification(kind, False, status_code, provider_code, untyped=untyped)
+    server_side = status_code == 408 or (status_code is not None and 500 <= status_code <= 599)
+    if not server_side and not broken:  # words name a refusal only where nothing firmer speaks
+        for kind, markers in _NON_RETRYABLE_PROVIDER_MARKERS.items():
+            # A known final status is the status: digits inside a sentence (a count like 4026546) never restate it.
+            if any(not status_code and re.search(rf"\b{marker}\b", low) if marker.isdigit() else marker in low
+                   for marker in markers):
+                return LlmErrorClassification(kind, False, status_code, provider_code, untyped=untyped)
     if status_code in {400, 401, 402, 403, 422}:
         kind = {
             400: "bad_request",
@@ -676,7 +686,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
             422: "bad_request",
         }[status_code]
         return LlmErrorClassification(kind, False, status_code, provider_code, untyped=untyped)
-    if status_code == 408 or (status_code is not None and 500 <= status_code <= 599):
+    if server_side:
         return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
     if status_code is not None and 400 <= status_code <= 499:
         return LlmErrorClassification("provider_error", False, status_code, provider_code)

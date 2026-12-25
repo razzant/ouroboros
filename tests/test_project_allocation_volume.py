@@ -538,7 +538,9 @@ def test_literal_allocation_nesting_survives_stat_gaps(tmp_path, monkeypatch, ga
 
 
 def test_cooperative_workspace_refuses_a_missing_case_alias_before_git(allocation, git_calls, monkeypatch):
-    from ouroboros import body_candidate, project_volume, tool_access_paths
+    from ouroboros import body_candidate, project_volume
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_store import read_document
     from ouroboros.tools import control_delegation
 
     parent, _, data, repo, _ = allocation
@@ -547,11 +549,10 @@ def test_cooperative_workspace_refuses_a_missing_case_alias_before_git(allocatio
     monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(parent / "missingbuilds"))
     monkeypatch.setattr(project_volume, "_allocation_volume_rules", lambda *_: (True, False))
     monkeypatch.setattr(body_candidate, "serving_repo_dir_for", lambda *_: repo)
-    monkeypatch.setattr(tool_access_paths, "optional_canonical_data_root", lambda *_: data)
-    monkeypatch.setattr(control_delegation, "_COOP_SHARED_ROOTS", {})
-    result = control_delegation.ensure_cooperative_shared_root(SimpleNamespace(task_id="root"), "root")
+    write_task_result(data, "root", "running", root_task_id="root")
+    result = control_delegation.ensure_cooperative_shared_root(SimpleNamespace(task_id="root", drive_root=data), "root")
     assert result.startswith("⚠️ COOP_WORKSPACE_ERROR:") and "WorkRootUnavailable" in result
-    assert not root.exists() and not control_delegation._COOP_SHARED_ROOTS and not git_calls
+    assert not root.exists() and control_delegation.COOPERATIVE_WORKSPACE not in read_document(data, "root") and not git_calls
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="managed execution requires a POSIX host")

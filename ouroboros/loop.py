@@ -27,7 +27,8 @@ from ouroboros.tool_policy import CAPABILITY_OMISSION_HEADER, format_capability_
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.llm_claudexor import ModelTurnState
 from ouroboros.model_wait import OWNER_WORDS_WAITING, ModelWaitInterrupted, pause_control_kind
-from ouroboros.loop_completion_schema import append_ordinary_tool_reply, drain_before_completion, refused_door_end, resolve_completion_selection
+from ouroboros.loop_completion_schema import (append_ordinary_tool_reply, drain_before_completion, hold_selection_for_context,
+                                              refused_door_end, resolve_completion_selection)
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.held_note_relay import revalidate_restored
 from ouroboros.reply_source import append_opening_reply
@@ -262,8 +263,11 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
     if resume_candidate:
         content = ctx._delivery_candidate.full_text
     if resume_candidate and (ctx._delivery_candidate.finalization_control == "owner_revision_required"
-                             or _owner_generation_changed(ctx)):
+                             or ctx._delivery_candidate.overtaken or _owner_generation_changed(ctx)):
         _release_for_owner_followup(ctx, limit_ctx.llm_trace)
+        if getattr(ctx, "_completion_selected", None) is not None:  # its finish, whose diagram repair was cut, goes with it
+            hold_selection_for_context(tools, limit_ctx, origin="resume", words=("owner_input_changed",))
+            return None
         ctx._delivery_candidate.finalization_control = "owner_revision_required"
         if ctx._delivery_candidate.control_episode_seen:
             _arm_delivery_control(tools, limit_ctx, limit_ctx.llm_trace, control="owner_revision_required")
@@ -288,21 +292,13 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
     # A park records its hold; after tools, no selection ends only at a final schedule refusal.
     if not selected and (after_tools or park_for_left_review(tools, limit_ctx, content, emit_progress, origin)):
         return refused_door_end(tools, limit_ctx, after_tools=True) if after_tools else None
-    if selected:
-        from ouroboros.loop_messages import owner_source_sha256
-        observation = ctx._completion_selected.get("observation") or {}
-        if observation.get("owner_source_sha256") != owner_source_sha256(ctx):
-            ctx._completion_selected = ctx._presence_completion = None
-            ctx._delivery_candidate.control_episode_seen = True
-            _arm_delivery_control(tools, limit_ctx, limit_ctx.llm_trace, control="owner_revision_required")
-            observe_completion_hold(tools, limit_ctx, origin, "owner_input_changed")
-            return None
+    if selected:  # what came since its own request, the round top's drain held (``drain_before_completion``)
         content = ctx._delivery_candidate.full_text
         chosen, shown = ctx._completion_selected, content if offer_checked(ctx, ctx._delivery_candidate) else None
         author = chosen.get("_drafted_by", chosen.get("_answer_route"))
         if (not resume_candidate and chosen.get("action") == "finish" and not chosen.get("wake_silent")
                 and shown is None):  # words a finish chose that this offering never showed checked: new ones (a
-            # literal, a reply_later's prose), an offered draft, words kept unspoken; its own checked offer goes again
+            # literal, a reply_later's prose), or words kept unspoken; its own checked offer goes again
             go_on, content, picked = _first_display(content, limit_ctx, tools, emit_progress, chosen=True, author=author)
             if not go_on:
                 return content
@@ -780,7 +776,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._restored_owner_revision, ctx._restored_owner_inputs, ctx._restored_held_read_pending = None, None, False
     ctx._presence_completion, ctx._presence_completion_accepted, ctx._update_quiz_post_answer = None, False, None
     ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = None
-    ctx._completion_request = ctx._completion_selected = ctx._completion_observation = ctx._completion_offered = None
+    ctx._completion_request = ctx._completion_selected = ctx._completion_observation = None
     ctx._completion_conflict, ctx._completion_held_sha256, ctx._acceptance_pending_review_choice = False, "", ""
     ctx._result_review_pending, ctx._result_review_shown, ctx._result_review_refused = "", [], {}  # this turn's result review step
     ctx._result_review_request_asked = []
@@ -966,7 +962,6 @@ def _seal_decision_input(limit: _RoundLimitContext, messages: list, *, opening: 
         from supervisor.update_quiz_turn import append_post_answer_context
 
         append_post_answer_context(ctx, messages)
-    prepare_acceptance_observation(ctx, limit.llm_trace, limit.incoming_messages, messages)
     seal_task_transcript(messages)
     working_checkpoint.save_ready(limit)  # then the content mail it holds is ACKed
 
@@ -1015,6 +1010,7 @@ def run_llm_loop(
     tool_schemas, _enabled_extra_tools = _setup_dynamic_tools(tools, tool_schemas, messages, context_mode=active_context_mode, gateway=True)
     retry_mail_root = drive_root if task_type == "task" and task_id and task_id == getattr(ctx, "task_id", None) else None
     ctx.event_queue, ctx.task_id, ctx.messages = event_queue, task_id, messages
+    ctx._loop_incoming_messages = incoming_messages  # what the root seal and a waiting send peek at
     stateful_executor = StatefulToolExecutor()
     exit_ctx = _LoopExitContext(tools, drive_root, task_id, event_queue, drive_logs, accumulated_usage, llm_trace,
                                 ctx, getattr(ctx, "_execution_trace", None))
@@ -1294,7 +1290,6 @@ from ouroboros.loop_messages import (  # noqa: E402, F401 -- intentional public 
 from ouroboros.loop_messages import (  # noqa: E402, F401 -- intentional public re-exports
     _latch_final_answer_marker,
     _handle_text_response,
-    prepare_acceptance_observation,
 )
 from ouroboros.delivery_seal import (  # noqa: E402, F401 -- intentional public re-exports
     FenceOutcome,
@@ -1386,6 +1381,7 @@ from ouroboros.loop_delivery import (  # noqa: E402, F401 -- intentional public 
     _ensure_explicit_acceptance_binding,
     _forced_unaccepted_binding,
     _live_delivery_candidate,
+    with_kept_answer,
     _current_delivery_candidate,
     _degrade_retained_delivery_candidate,
     _merge_finalization_trace,
