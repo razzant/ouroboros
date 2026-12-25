@@ -931,12 +931,28 @@ class PluginAPIImpl:
         # refused registration leaves nothing on the bus to clean up.
         sub_id = uuid.uuid4().hex
         wrapped = self._wrap_runtime_handler(handler, opaque_surface=("event", topic))
+        wrapped.__dict__.pop("save_for_restart", None)  # ``functools.wraps`` copied it: only the guarded one is offered
+        if callable(save := getattr(handler, "save_for_restart", None)) and "supervised_task" in self._permissions:
+            wrapped.save_for_restart = self._restart_saver(save, topic)
         with _lock:
             self._require_open_locked()
             self._staged.event_subscriptions.append(
                 _StagedEventSubscription(sub_id=sub_id, topic=topic, handler=wrapped)
             )
         return sub_id
+
+    def _restart_saver(self, save: Callable[[Dict[str, Any]], Any], topic: str) -> Callable[[Dict[str, Any]], Any]:
+        """A subscription's ``save_for_restart`` (``event_bus.saving_for_restart``) as this API runs a supervised task:
+        dispatch disclosed, no per-skill execution lease, so a handler of the skill waiting on its network never holds
+        it; nothing once unload has started. Offered only with the ``supervised_task`` permission."""
+        async def save_for_restart(event: Dict[str, Any]) -> Any:
+            with _lock:
+                if self._runtime_closing or self._runtime_closed or self._skill in _unloading:
+                    return None
+            self._disclose_model_capable_dispatch("event", topic)
+            result = save(event)
+            return await result if inspect.isawaitable(result) else result
+        return save_for_restart
 
     def send_ws_message(self, message_type: str, data: Dict[str, Any]) -> None:
         _reject_extension_child_side_effect("send_ws_message")
