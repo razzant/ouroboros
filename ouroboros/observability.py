@@ -1368,8 +1368,8 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
                 continue
             message = payload.get("message") if isinstance(payload, dict) else None
             from ouroboros.loop_completion_schema import answer_in_finish_call
-            if answer := answer_in_finish_call(message):
-                return answer
+            if (answer := answer_in_finish_call(message)) != "":
+                return answer or ""  # it chose to say nothing, and no older text speaks for it
             content = message.get("content") if isinstance(message, dict) else None
             text = str(content or "").strip()
             if not text or _is_delivery_control_payload(text):
