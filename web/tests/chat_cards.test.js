@@ -60,7 +60,7 @@ function liveCards(chatId, captureCardVisit) {
     const admission = createHeldAdmission({ feed: root, chatId, thread, log: () => false, showsQuestion: () => false });
     const seen = new Set();
     const delivery = media.wireDeliveries({
-        onWs: ws.on, isMyThread: thread, hideTypingIndicatorOnly() {}, syncChatStatus() {},
+        onWs: ws.on, isMyThread: thread, syncChatStatus() {},
         seenMessageKeys: seen, rememberMessageKey: (key) => seen.add(key), chatMediaMessageKey: () => '',
         documentMessageKey: () => '', messagesRoot: () => root, captureCardVisit,
     });
@@ -520,7 +520,7 @@ test('the live card frame and its history row are one row; replay draws it befor
         const handlers = {};
         const seen = new Set();
         const delivery = media.wireDeliveries({
-            onWs: (type, fn) => { handlers[type] = fn; }, isMyThread: () => true, hideTypingIndicatorOnly() {}, syncChatStatus() {},
+            onWs: (type, fn) => { handlers[type] = fn; }, isMyThread: () => true, syncChatStatus() {},
             seenMessageKeys: seen, rememberMessageKey: (key) => seen.add(key),
             chatMediaMessageKey: () => '', documentMessageKey: () => '', messagesRoot: () => root,
         });
@@ -1699,7 +1699,7 @@ test('a replaced card shows its new title and words: heading, label, Copy, a mes
         });
         const handlers = {};
         media.wireDeliveries({
-            onWs: (type, fn) => { handlers[type] = fn; }, isMyThread: () => true, hideTypingIndicatorOnly() {}, syncChatStatus() {},
+            onWs: (type, fn) => { handlers[type] = fn; }, isMyThread: () => true, syncChatStatus() {},
             seenMessageKeys: new Set(), rememberMessageKey() {},
             chatMediaMessageKey: () => '', documentMessageKey: () => '', messagesRoot: () => root,
         });
