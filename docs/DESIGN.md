@@ -1239,7 +1239,7 @@ this Project" came to be drawn six ways. The rule is therefore about intents.
   when pressed. A Project is referred to by the Project reference (the Projects
   glyph, the Project's name, `↗`) and by nothing else, wherever content points
   at it. `project_reference.js` builds it and alone raises `ouro:open-project`;
-  a caller chooses a layout (`inline`, `bar`, `footer`), never a label or a
+  a caller chooses a layout (`inline`, `footer`), never a label or a
   class. It names the Project wherever its row carries the name; a Project never
   named, one beside a same-named title, and the owner's routed message (whose
   caption names the destination) read `Project`, never an id. It claims no
