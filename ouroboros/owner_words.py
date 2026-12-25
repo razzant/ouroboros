@@ -226,7 +226,8 @@ def _deduped(rows: List[Dict[str, Any]], *, addressed: bool = False, form_readin
         clock = accepted_answer_stamp(row, retained=True) if same_answer_submission(first, row) else {}
         if kind := exact_twin_mail_kind(first, row, body="text"):
             first["mail_kind"] = kind
-        first.update({k: row[k] for k in ("row_sha256", *clock, *REPLY_FACTS, *card_facts) if row.get(k) and k not in first})
+        first.update({k: row[k] for k in ("row_sha256", *clock, *REPLY_FACTS, *card_facts) if row.get(k) and k not in first
+                      and not (k == "reply_beside" and ("answer_input" in first or str(first.get(REPLY_ADDRESS)).startswith("row:")))})
         if citation := _mapping(row.get("reply_citation")):
             prior = first.setdefault("reply_citation", citation)
             # Two carriers of the same reply can differ only in whether they could read the original.
@@ -753,7 +754,7 @@ def task_governing_words(task: Mapping[str, Any], *, addressed: bool = False, un
 
 
 def _chat_words(row: Mapping[str, Any], *, key: str, carrier: str, source: str, task_id: str = "", root: Any = None,
-                addressed: bool = False, attachments: Any = None, targets: bool = True) -> List[Dict[str, Any]]:
+                addressed: bool = False, attachments: Any = None, targets: bool = True, brief: bool = False) -> List[Dict[str, Any]]:
     """One chat row of my human's (held by a focus, or read from its room) as rows of the set: its words under the
     carriers' one reference (its room and client id; ``key``, its address, for a row with no client id), its files
     named beside them, then the card it answers, else the message it replies to, under that message's own author
@@ -782,7 +783,7 @@ def _chat_words(row: Mapping[str, Any], *, key: str, carrier: str, source: str, 
                        ref=_chat_ref(row) if row.get("client_message_id") else key)
     if addressed:
         found[0]["address"] = key
-    return reply_context(found, reference, block, asker)
+    return reply_context(answered_in_brief(found, reference, block) if brief else found, reference, block, asker)
 
 
 def _held_words(held: Any, drive_root: Any, task_id: str, *, context: Any = None, accounts: Any = None,
@@ -844,18 +845,17 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
         if recognized_speech(row) != "call_transcript_revision" and not quotable_owner_row(row, drive_root, accounts=_noting(accounts, refused)):
             return []
         found = _chat_words(row, key=format_address(row_address(row)), carrier=carrier, source=source,
-                            root=drive_root, addressed=addressed, targets=targets)
+                            root=drive_root, addressed=addressed, targets=targets, brief=shorter)
         if addressed and carrier == "room":  # only this row passed room_rows; its quoted target did not
             found[0]["room_id"] = str(room)
-        return answered_in_brief(found) if shorter else found
+        return found
 
     def unread(why: Any, what: str, reader: str = "") -> None:  # what cannot be read: a named gap, never a withheld set
         log.warning("owner words: %s unreadable at a handoff (%r)", what, why)
         gaps.append(f"[Host fact: {what} could not be read here ({why if isinstance(why, str) else type(why).__name__}){reader}.]")
 
     rows: List[Dict[str, Any]] = []
-    gaps, refused = [], []
-    lacking, origin_gaps = set(), set()
+    gaps, refused, lacking, origin_gaps = [], [], set(), set()
     if room is None:  # an unknown room gives neither a Project's rows nor Main's marks
         marks = []
         unread("its task bindings cannot be read now", "the room of this work",
@@ -889,7 +889,7 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
             marks = store.active_marks(key) if store.log_path.exists() else []
         else:  # the store's own cut of every room's acting marks: this room's and the global ones
             marks = [mark for mark in marks if str(mark.get("room_id", "")) == key or mark.get("scope", "room") == "global"]
-        for mark in marks:
+        for mark in sorted(marks, key=lambda one: brief and one.get("scope") == "global"):  # this room's whole ones first
             target, marked = _mapping(mark.get("target_ref")), f"the row that mark {mark.get('id')} targets"
             if target.get("kind") != "chat_row" or not target.get("row_sha256"):
                 continue
@@ -1004,7 +1004,7 @@ def _room_of(drive_root: Any, task_id: Any, parent_id: Any, root_id: Any) -> Opt
         return None
 
 
-def work_words(ctx: Any) -> Tuple[List[Dict[str, Any]], str, List[str]]:
+def work_words(ctx: Any, *, brief: bool = False) -> Tuple[List[Dict[str, Any]], str, List[str]]:
     """``(rows, absence marker, gap lines)``: my human's rows for this run's work as a handoff renders them. In
     order: the tree's rows (``_tree_words``), the rows held as context, the bound Project room's rows read once
     here, the Project's origin rows, the marked rows; the first row of one identity keeps its carrier and date."""
@@ -1013,7 +1013,7 @@ def work_words(ctx: Any) -> Tuple[List[Dict[str, Any]], str, List[str]]:
     if root is not None:
         metadata, task_id = _ctx_metadata(ctx), str(getattr(ctx, "task_id", "") or "")
         live, gaps = _live_words(root, _room_of(root, task_id, metadata.get("parent_task_id"),
-                                                metadata.get("root_task_id")), accounts)
+                                                metadata.get("root_task_id")), accounts, brief=brief)
         rows = _deduped(rows + _held_words(getattr(ctx, "_held_owner_messages", None), root, task_id, context=True,
                                            accounts=accounts, read=True) + live)
     gaps = [*gaps, *_run_gaps(ctx, rows, root, accounts, context=True).values()]

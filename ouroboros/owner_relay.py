@@ -933,7 +933,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
         else:
             refs = {address, _chat_ref(row) if row.get("client_message_id") else "", earlier_ref}
             sources = [stamps[ref] for ref in refs - {""} if ref in stamps]
-            seen, from_context = bool(sources), any(part.startswith("room_message") for part in sources)
+            seen, from_context = bool(sources), any(part.startswith(("room_message", "marked_message")) for part in sources)
         cited = (addressed_here and (not seen or from_context)  # the row its Reply answers, before its words or fact
                  and reply_source.append_carried_reply(messages, ctx, row, entry))
         after_cut = not limited_attachments or (  # None: its first occurrence is unreadable behind a held writer

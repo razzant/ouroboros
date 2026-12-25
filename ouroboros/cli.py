@@ -486,8 +486,7 @@ def _chat_send_command(args: argparse.Namespace) -> int:
     if not labels:
         if any(flags.values()):
             raise CLIError(f"{', '.join(f for f, v in flags.items() if v)} need --from-agent; nothing was sent")
-        # The owner's own words, exactly as the ordinary 7.x line sent them: a `--` the text already
-        # contains is not a separator here and stays in it.
+        # The owner's own words, exactly as typed: a `--` the text contains is no separator here and stays in it.
         text = " ".join(args.text).strip()
         if not text:
             raise CLIError("chat send requires text")

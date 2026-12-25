@@ -436,36 +436,73 @@ def test_governing_capture_keeps_a_held_replys_author_and_unresolved_memberships
     assert all(s.get("read_gap") and "read" not in s for s in by_ref.values())
 
 
-@pytest.mark.parametrize("scope", ["global", "room"])
-def test_a_global_mark_brings_a_helper_their_words_whole_and_only_the_opening_of_what_they_answered(tmp_path, scope):
-    """A mark quotes a part, so the condition in the rest of my human's message must reach the helper and the session.
-    My own old message about another work must not: a real order carried a hundred thousand characters of such. A mark of
-    this very room keeps the message it answers whole, and so do reviewers, who are given marks without quotes."""
+def _marked_replies(tmp_path, scope):
+    """A Project work, and in Main four messages of my human's under marks: a reply to a long message of mine, a typed
+    "yes" beside a pressed option, a typed answer without a press and a reply to an earlier message of their own."""
     from ouroboros import dialogue_store as ds
     from ouroboros.chat_chain import format_address, row_address
     from ouroboros.chronicle_store import ChronicleStore
-    from ouroboros.owner_relay import task_words_text
 
+    def reply(row, role, label):
+        return {"address": format_address(row_address(row)), "role": role, "author_label": label, "kind": "message",
+                "snippet": row["text"][:60] + "…", "chars": len(row["text"])}
     room = _project(tmp_path)
     mine = {**_in_row("I could publish the notes myself. " + "A detail of another work. " * 40 + "MY_LAST_LINE", "mine"),
             "direction": "out"}
-    asked = format_address(row_address(mine))
-    _chat(tmp_path, mine,
-          _in_row("Publish them yourself. But never write to customers.", "theirs", ts=_at(2), reply_to={"address": asked}),
-          _in_row("Words in this project", "here", ts=_at(3), chat_id=room))
-    theirs = row_address(ds.accepted_row(tmp_path, 1, "theirs").row)
-    assert ChronicleStore(tmp_path).mark(theirs, "I publish notes", MIND, room_id=str(room if scope == "room" else 1),
-                                         scope=scope, quote="Publish them yourself.").ok
+    rule = _in_row("Rules for every project. " + "One more rule. " * 40 + "THEIR_LAST_RULE", "rule", ts=_at(1))
+    card = {"quiz_id": "q7", "question": "Who publishes? " + "The story of the card. " * 30 + "CARD_LAST_LINE", "state": "answered",
+            "options": ["Nobody", "The host"], "option_details": ["We wait", "Only within the team"], "assumption": "CARD_ASSUMPTION"}
+    answers = [
+        _in_row("Publish them yourself. But never write to customers.", "theirs", ts=_at(2), reply_to=reply(mine, "assistant", "Ouroboros")),
+        {**_in_row("yes", "press", ts=_at(3)), "type": "quiz_answer", "task_id": "asker", "quiz": {**card, "answered_index": 1, "comment": "yes"}},
+        {**_in_row("the 1st", "typed", ts=_at(4)), "type": "quiz_answer", "task_id": "asker", "quiz": {**card, "quiz_id": "q8", "comment": "the 1st"}},
+        _in_row("Keep them everywhere", "keep", ts=_at(5), reply_to=reply(rule, "user", "You"))]
+    _chat(tmp_path, mine, rule, *answers, _in_row("Words in this project", "here", ts=_at(6), chat_id=room))
+    store = ChronicleStore(tmp_path)
+    for row in answers:
+        target = row_address(ds.accepted_row(tmp_path, 1, row["client_message_id"]).row)
+        assert store.mark(target, "I act on this", MIND, room_id=str(room if scope == "room" else 1), scope=scope).ok
+    return room, reply(mine, "assistant", "Ouroboros")["address"], store
+
+
+@pytest.mark.parametrize("scope", ["global", "room"])
+def test_a_global_mark_brings_their_words_whole_and_my_old_text_in_a_line(tmp_path, scope):
+    """A mark quotes a part, so the condition in the rest of my human's message must reach a helper and a session. My own
+    old message or card about another work must not come whole: a real order carried a hundred thousand characters of
+    such. A mark of this very room brings it whole, and so do reviewers, whose marks stand without quotes."""
+    from ouroboros.owner_relay import task_words_text
+    from ouroboros.subagent_work_order import continuation_words_tail
+
+    _room, asked, _store = _marked_replies(tmp_path, scope)
     child = {"id": "helper", "parent_task_id": ROOT, "root_task_id": ROOT, "metadata": {"delegation_role": "subagent"}}
     ctx = _ctx(tmp_path, metadata={"root_task_id": ROOT}, directives=[{"source": "initial_user", "content": "Fix it"}])
     order = ow.governing_words_for_schedule(ctx, session=True)
-    for told in (task_words_text(tmp_path, child), ow.render_owner_words(order[ow.ROOM_FIELD], audience="session")):
+    whole = scope == "room"
+    for told in (task_words_text(tmp_path, child), ow.render_owner_words(order[ow.ROOM_FIELD], audience="session"),
+                 continuation_words_tail(ctx, {})):
         assert "Publish them yourself. But never write to customers." in told and "Words in this project" in told
-        assert asked in told and "I could publish the notes myself." in told
-        assert ("MY_LAST_LINE" in told) is (scope == "room")
-        assert (f"[Reply to Ouroboros {asked} (message): I could publish" in told and f"[{len(mine['text'])} chars in full]" in told
-                ) is (scope == "global")
-    assert "MY_LAST_LINE" in ow.work_words_text(ctx)  # a reviewer's, and what memory_read(owner_words=true) prints
+        assert "THEIR_LAST_RULE" in told  # an earlier instruction of theirs is never shortened
+        assert [part in told for part in ("MY_LAST_LINE", "CARD_LAST_LINE", "CARD_ASSUMPTION")] == [whole] * 3
+        assert (f"customers.\n[Reply to Ouroboros {asked} (message): I could publish" in told) is not whole
+        for line in (" Options: 1. Nobody; 2. The host. (host record: my human pressed option 2: Only within the team)]",
+                     "[Answer to a card of Ouroboros, task asker, quiz q8 of task asker: Who publishes? "):
+            assert (line in told) is not whole
+    assert "MY_LAST_LINE" in ow.work_words_text(ctx) and "CARD_ASSUMPTION" in ow.work_words_text(ctx)  # reviewers
+
+
+def test_a_row_that_the_room_brings_whole_takes_no_short_line_from_its_mark(tmp_path):
+    """One message under two carriers: the room's copy keeps what it answers, and the mark's short line adds nothing."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import row_address
+    from ouroboros.owner_relay import task_words_text
+
+    room, asked, store = _marked_replies(tmp_path, "global")
+    reference = {"address": asked, "role": "assistant", "author_label": "Ouroboros", "kind": "message", "snippet": "I could…", "chars": 1}
+    _chat(tmp_path, _in_row("Do it here", "both", ts=_at(7), chat_id=room, reply_to=reference))
+    assert store.mark(row_address(ds.accepted_row(tmp_path, room, "both").row), "Here too", MIND, room_id=str(room), scope="global").ok
+    told = task_words_text(tmp_path, {"id": "helper", "parent_task_id": ROOT, "root_task_id": ROOT,
+                                      "metadata": {"delegation_role": "subagent"}})
+    assert told.count("Do it here") == 1 and "Do it here\n[Reply to" not in told and "MY_LAST_LINE" in told
 
 
 def test_carried_coordinates_do_not_enter_the_shared_governing_field_or_its_fallback(tmp_path):
