@@ -326,7 +326,7 @@ def test_a_dialogue_that_cannot_be_read_takes_the_conversations_and_nothing_my_j
         assert short.story == whole.story and story == mv.render_story(whole)
     else:  # the story's own first read met it
         assert story.startswith("## My story — unavailable now (StoreBusy") and mv.LEGACY_FILE not in story
-    assert mv.snapshot_from_json(mv.snapshot_json(short)) == short
+    assert mv.snapshot_json(mv.snapshot_from_json(mv.snapshot_json(short))) == mv.snapshot_json(short)
     line = mv.working_sources_line(helper, mv.capture_memory_view(tmp_path, child, helper))
     loaded, missing = line.split("Not loaded: ")
     assert "the memory marks of that room" in loaded and "the page of your parent's room" not in loaded

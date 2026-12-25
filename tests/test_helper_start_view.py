@@ -190,13 +190,13 @@ def test_a_governing_text_that_was_not_loaded_is_said_in_its_place_and_in_a_help
     assert "the Constitution and system prompt" not in third
 
 
-@pytest.mark.parametrize("failure,reason", [
-    ({"kind": "import_pending", "reason": "legacy_memory_lock_busy"}, "legacy_memory_lock_busy"),
-    ({"kind": "import_refused", "reason": "invalid"}, "invalid"),
-    (OSError("journal io"), "OSError: journal io"),
+@pytest.mark.parametrize("failure,reason,until", [
+    ({"kind": "import_pending", "reason": "legacy_memory_lock_busy"}, "legacy_memory_lock_busy", "until my memory is activated"),
+    ({"kind": "import_refused", "reason": "invalid"}, "invalid", "until my memory is activated"),
+    (OSError("journal io"), "OSError: journal io", "now"),
 ])
 def test_a_child_starts_with_a_visible_gap_when_its_chronicle_cannot_be_read(tmp_path, monkeypatch, no_model_client,
-                                                                            failure, reason):
+                                                                            failure, reason, until):
     env, memory, rooms = world(tmp_path)
     child = _schedule(_root(env, memory, "bound", 1, ASKED), "Count shelf one")
 
@@ -209,9 +209,10 @@ def test_a_child_starts_with_a_visible_gap_when_its_chronicle_cannot_be_read(tmp
     monkeypatch.setattr(ChronicleStore, "ensure_activated", unavailable)
     _a, b, c, cap = _start(env, child)
     assert f"## My story — unavailable now ({reason})" in b
-    assert "read_file(root='runtime_data', path='memory/dialogue_blocks.json')" in b
-    assert (f"## This room (Project Alpha [chat_id={rooms['alpha']}])\n\nOpen conversation unavailable until my "
-            f"memory is activated ({reason}); read it: chat_history(count=100)") in c
+    # The old files hold it only while the import into the journal has not ended.
+    assert ("read_file(root='runtime_data', path='memory/dialogue_blocks.json')" in b) is (until != "now")
+    assert (f"## This room (Project Alpha [chat_id={rooms['alpha']}])\n\nOpen conversation unavailable {until} "
+            f"({reason}); read it: chat_history(count=100)") in c
     assert "Alpha began." not in b + c and "## Marks I keep in view" not in c
     # What does not come from the chronicle is whole: the owner's words and the role line.
     assert "\n  Count the alpha inventory\n  and name what is missing" in section(c, WORDS)
