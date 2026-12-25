@@ -1,4 +1,5 @@
 """Confirmed stop retains failed signals and concurrent ledger evidence."""
+import errno
 import json
 import os
 import subprocess
@@ -70,6 +71,32 @@ def test_reaper_preserves_same_pid_append_and_opaque_bytes(tmp_path, monkeypatch
     assert len(before) == observed_end
     assert path.read_bytes() == opaque + expected_tail
     assert custody._read_ledger(tmp_path) == [appended]
+
+
+@pytest.mark.parametrize("before", [b"", b'{"unfinished":'])
+def test_a_disk_that_fills_while_a_process_is_recorded_leaves_the_ledger_readable(tmp_path, monkeypatch, before):
+    """Half of one row refused every later update, restore and rollback (``custody_ledger:unreadable``) until somebody
+    edited the file. A half left by a power cut stays, but no longer swallows the row that follows it."""
+    from ouroboros import utils
+
+    path = custody.ledger_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(before)
+    write = utils._write_fd_fully
+
+    def full_disk(fd, data, target):
+        write(fd, data[:20], target)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("ouroboros.install_identity.require_owned_root", lambda root: root)
+    with monkeypatch.context() as disk:
+        disk.setattr(utils, "_write_fd_fully", full_disk)
+        with pytest.raises(OSError, match="custody record could not be written"):
+            custody.record_process(tmp_path, pid=os.getpid(), cmd=["probe"], purpose="first", scope="session")
+    assert path.read_bytes() == before
+    custody.record_process(tmp_path, pid=os.getpid(), cmd=["probe"], purpose="second", scope="session")
+    assert [row["purpose"] for row in custody._read_ledger(tmp_path)] == ["second"]
+    assert custody._read_ledger_strict(tmp_path)[0] is (not before)
 
 
 def test_reaper_defers_compaction_after_a_concurrent_prefix_rewrite(tmp_path, monkeypatch):

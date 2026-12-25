@@ -305,18 +305,14 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
         raise
 
 
-def _write_fully(write: Callable[[memoryview], Optional[int]], data: bytes, target: pathlib.Path) -> None:
+def _write_fd_fully(fd: int, data: bytes, target: pathlib.Path) -> None:
     """Finish short writes before a rename or an append acknowledgement."""
     view = memoryview(data)
     while view:
-        written = write(view)
-        if written is None or not 0 < written <= len(view):
+        written = os.write(fd, view)
+        if not 0 < written <= len(view):
             raise OSError(f"short write to {target}")
         view = view[written:]
-
-
-def _write_fd_fully(fd: int, data: bytes, target: pathlib.Path) -> None:
-    _write_fully(lambda chunk: os.write(fd, chunk), data, target)
 
 
 def write_bytes_atomic(path: pathlib.Path, content: bytes, *, fsync: bool = False,
@@ -673,6 +669,17 @@ def _open_jsonl_append(path: pathlib.Path) -> int | io.FileIO:
                 time.sleep(0.01 * (2 ** retry))
 
 
+def _take_back_half_row(path: pathlib.Path, fd: int, start: int, data: bytes) -> None:
+    """Under the journal's lock, cut off the part of ``data`` a failed append left after ``start``: with half a row in it
+    a strict reader refuses the whole file from then on. A row that lacks only its line end is whole and stays, and
+    nothing is cut once another writer's bytes are there too."""
+    with contextlib.suppress(OSError), path.open("rb") as stream:
+        stream.seek(start)
+        left = stream.read(len(data))
+        if 0 < len(left) < len(data) - 1 and data.startswith(left):
+            os.ftruncate(fd, start)
+
+
 def append_jsonl(
     path: pathlib.Path, obj: Dict[str, Any], *, ensure_record_boundary: bool = False,
     require_lock: bool = False, lock_timeout_sec: float = 2.0, live: bool = True, lock_held: bool = False,
@@ -729,10 +736,8 @@ def append_jsonl(
         try:
             seen_size = 0
             if ensure_record_boundary or record_integrity:
-                try:
+                with contextlib.suppress(FileNotFoundError):
                     seen_size = path.stat().st_size
-                except FileNotFoundError:
-                    seen_size = 0
             if ensure_record_boundary and seen_size:
                 with path.open("rb") as existing:
                     existing.seek(-1, os.SEEK_END)
@@ -743,17 +748,18 @@ def append_jsonl(
                     data = b"\n" + data
             handle = _open_jsonl_append(path)
             try:
-                if record_integrity:
-                    fd = handle if isinstance(handle, int) else handle.fileno()
-                    start = os.fstat(fd).st_size
-                    if start != seen_size:
-                        raise OSError("record integrity: another writer appended before this row")
+                fd = handle if isinstance(handle, int) else handle.fileno()
+                start = os.fstat(fd).st_size
+                if record_integrity and start != seen_size:
+                    raise OSError("record integrity: another writer appended before this row")
                 if outcome is not None:
                     outcome["write_attempted"] = True
-                if isinstance(handle, int):
-                    _write_fd_fully(handle, data, path)
-                else:
-                    _write_fully(handle.write, data, path)
+                try:
+                    _write_fd_fully(fd, data, path)
+                except OSError:
+                    if lock_held or lock_fd is not None:
+                        _take_back_half_row(path, fd, start, data)
+                    raise
                 if record_integrity and os.fstat(fd).st_size != start + len(data):
                     raise OSError("record integrity: this row is not contiguous at the journal end")
             finally:
