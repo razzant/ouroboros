@@ -199,27 +199,25 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 
 
 # What a reviewer without tools is delivered. The packet has a fixed cost: chapter 10, the checklist, chapter 5, the
-# design bible and the index of the books. When it grows, a change loses first its whole files, then a selected unit,
-# at last its review. Longer books move every edge down, so each row stands clear of the edge that would reach it
-# first, by about 30 lines even when the chapters still on their way are in (25 Dec 2026), and a few words more in a
-# book need no new measure. Where the edges stood then, with 100,000 tokens and 150 touched lines: the whole design
-# section through about EDGE_DESIGN added test lines, its principles through about EDGE_PRINC, the protocol chapter
-# through about EDGE_PROTO and a review at all through about EDGE_REVIEW; the whole source through about EDGE_SOURCE
-# touched lines, and at 131,072 through about EDGE_131. A row that turns red says that the books took more from a
-# change than that: shorten what every packet carries, or move the row and say in the commit what moved it.
+# design bible and the names of the books' chapters. When it grows, a change loses first its whole files, then a
+# selected unit, at last its review. Measured 25 Dec 2026, with 100,000 tokens and 150 touched lines: the whole design
+# section holds through about 446 added test lines, its principles through about 513, the protocol chapter through
+# about 639 and a review at all through about 787; the whole source holds through about 453 touched lines, and at
+# 131,072 through about 1,128. Longer texts move every edge down, so each row stands about 60 lines clear of the edge
+# that would reach it first. A row that turns red says that what every packet carries took more from a change than
+# that: shorten it, or move the row and say in the commit what moved it.
 # The packet's own room settles what the inline share selected (``governance_context.settled_by_fit``): a packet too large
 # gives its units up in the share's order before it is refused. ``SELECTED`` holds the units each such size carries.
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
-    (800, 0, 131_072, "full"),
-    (150, 100, 100_000, "diff"),
-    (150, 130, 100_000, "diff"),     # the whole design section; what it gives way to is searched for (DESIGN_STEPS)
-    (150, 325, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 460, 100_000, "diff"),     # every reviewer's rules, the whole diff, and the line naming the protocol as left out
-    (150, 615, 100_000, "refused"),  # even the irreducible packet does not fit
-    (135, 0, 100_000, "full"),       # the whole source
-    (320, 0, 100_000, "diff"),       # the staged diff still fits
+    (1060, 0, 131_072, "full"),
+    (150, 385, 100_000, "diff"),     # the whole design section; what it gives way to is searched for (DESIGN_STEPS)
+    (150, 575, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
+    (150, 720, 100_000, "diff"),     # every reviewer's rules, the whole diff, and the line naming the protocol as left out
+    (150, 850, 100_000, "refused"),  # even the irreducible packet does not fit
+    (390, 0, 100_000, "full"),       # the whole source
+    (520, 0, 100_000, "diff"),       # the staged diff still fits
     (900, 0, 256_000, "full"),       # roomy control
 ]
 _RULES = ["docs/CHECKLISTS.md#Shared Contract Ownership", "docs/architecture/10-key-invariants.md"]
@@ -228,13 +226,13 @@ _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 DESIGN_WHOLE = "docs/DESIGN.md#Design bible (excerpt: the whole section)"
 DESIGN_PRINCIPLES = "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"
 SELECTED = {
-    (150, 130): [*_RULES, _PROTOCOL, DESIGN_WHOLE],
-    (150, 325): [*_RULES, _PROTOCOL],
-    (150, 460): _RULES,
+    (150, 385): [*_RULES, _PROTOCOL, DESIGN_WHOLE],
+    (150, 575): [*_RULES, _PROTOCOL],
+    (150, 720): _RULES,
 }
-DESIGN_STEPS = (169, 208, 247, 286)  # added lines between the first two; the principles hold for about 67 lines somewhere there
+DESIGN_STEPS = (424, 463, 502, 541)  # added lines between the first two; the principles hold for about 67 lines somewhere there
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 130): None, (150, 325): None, (150, 460): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 385): None, (150, 575): None, (150, 720): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
