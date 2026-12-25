@@ -1,5 +1,6 @@
 import { formatLimitUsd, formatUsd, number } from './storage_format.js';
 import { apiFetch, withinRequestLifetime } from './api_client.js';
+import { openConfirmDialog } from './confirm_dialog.js';
 import { escapeHtmlAttr } from './ui_primitives.js';
 import { translateString } from './i18n.js';
 import { bindSettingRows, paintWithRow, readSettings, settingsRow, settingsSnapshot } from './settings_controls.js';
@@ -752,6 +753,11 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const clearBtn = event.target.closest?.('[data-clear-route]');
         if (!clearBtn || clearBtn.disabled) return;
         const route = clearBtn.dataset.clearRoute || '';
+        if (route === '*' && await openConfirmDialog({
+            title: 'Clear all saved provider preferences?',
+            body: 'They are deleted, and until you set them again, messages through OpenRouter may go to any provider. If you still need them, copy state/serving_preferences.json from the data folder first.',
+            confirmLabel: 'Clear all', danger: true,
+        }) !== true) return;
         const rowEl = clearBtn.closest?.('[data-pref-route]');
         const errEl = rowEl?.querySelector?.('.costs-pref-error');
         if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
