@@ -1115,9 +1115,45 @@ def bind_checking_thread(data_root: Any, task_id: str, seat: str, thread_id: str
         atomic_write_json(operation_marker_path, operation_marker)
 
 
+def _thread_binding(data_root: Any, task_id: str, seat: str) -> tuple[str, str]:
+    """``(thread id, copy)`` as the seat's marker names them before its lock; empty where it names none or does not
+    read (its locked reread refuses a damaged one typed)."""
+    try:
+        saved = json.loads((seat_dir(data_root, task_id, f"thread:{seat}") / "checking.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    saved = saved if isinstance(saved, dict) else {}
+    return str(saved.get("thread_id") or ""), str(saved.get("area") or "")
+
+
+def next_turn_thread(data_root: Any, task_id: str, surface: str, slot: Any,
+                     answered: Optional[Mapping[str, Any]]) -> tuple[str, Dict[str, str]]:
+    """The thread a hosted seat's next turn goes into (``""``: none is named), and why not the one its last answer
+    (``answered``, its settled row) names. A writable turn runs only in the thread its checking copy is bound to, so
+    that marker chooses, whatever the answer reports: ``session_checking`` refuses a changed choice. A read-only
+    turn continues only a thread its answer reports (a start's address proves no continuation), never the copy's own:
+    nothing but a writable turn refreshes that copy. The access that answer's row froze tells one from the other even
+    where the marker is gone or does not read; a row without it leaves that to the marker. ``""`` claims no new
+    conversation: the engine may give a repeated create its earlier thread (``ensure_review_thread``)."""
+    row = answered or {}
+    receipt, reported = row.get("review_thread_receipt") or {}, str(row.get("review_thread_id") or "")
+    prior = reported or str(receipt.get("prior_thread_id") or "")
+    bound = _thread_binding(data_root, task_id, f"{surface}:{slot.slot_id}")[0]
+    wrote = (row.get("slot") or {}).get("session_access") not in (None, "", "readonly")
+    if writable_seat(slot):
+        chosen, status = bound, "unsupported"
+        reason = "checking_copy_bound_to_different_thread" if bound else "no_checking_copy_binding"
+    elif reported and (wrote or reported == bound):
+        chosen, status, reason = "", "unsupported", "thread_bound_to_checking_copy"
+    else:
+        chosen, status = reported, "unavailable"
+        reason = str(receipt.get("reason") or receipt.get("status") or "")
+    return chosen, {} if prior in ("", chosen) else {"prior_thread_id": prior, "status": status, "reason": reason}
+
+
 def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operation_id: str, root: str,
                      source: Optional[Mapping[str, Any]], shape: Any, thread_seat: str = "",
-                     thread_id: str = "", route_id: str = "", facts: Optional[Dict[str, Any]] = None,
+                     thread_id: Optional[str] = None, route_id: str = "", facts: Optional[Dict[str, Any]] = None,
                      delivery_facts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Execution binding, instructions and custody facts of ONE writable reviewer seat.
 
@@ -1125,7 +1161,8 @@ def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operatio
     engine that cannot bind a private execution root, or a copy that could not
     be made never fall back to running in the author's root or to read-only.
     ``thread_seat`` names a sticky thread's persistent clone instead (its turns
-    carry no execution root: the thread owns it). A run seat on ``route_id`` gets the
+    carry no execution root: the thread owns it). A ``thread_id``, even an empty one, is the caller's choice and
+    must be the marker's; ``None`` lets the marker choose. A run seat on ``route_id`` gets the
     scratch and download-cache folders its engine negotiates (``seat_service_directories``); a failed
     preparation it could have used (``seat_usable_service``) joins ``delivery_facts`` by its bare code (``service_gap``).
     A new copy's ``allocation`` enters the caller's ``facts`` at once and the binding returned.
@@ -1145,15 +1182,9 @@ def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operatio
         from ouroboros.review_thread_continuity import require_delegated_review_threads
 
         require_delegated_review_threads(gateway)
+        saved_thread, saved_area = _thread_binding(custody_drive, task_id, thread_seat)
         try:
-            saved = json.loads((seat_dir(custody_drive, task_id, f"thread:{thread_seat}")
-                                / "checking.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            saved = {}
-        saved = saved if isinstance(saved, dict) else {}  # its locked reread refuses it typed
-        saved_thread, saved_area = str(saved.get("thread_id") or ""), str(saved.get("area") or "")
-        try:
-            if thread_id and saved_thread != thread_id:  # before any grant: no other thread is read or bound
+            if thread_id is not None and saved_thread != thread_id:  # before any grant: no other thread read or bound
                 raise CheckingAreaUnavailable("existing thread has no matching host checking-root binding; no retarget")
             if shape.access == "full":  # a new thread is made delegated; a reused one's own record must bind its copy
                 thread_full_access(gateway, str(root), custody_drive, saved_thread, saved_area)
