@@ -2029,7 +2029,7 @@ def test_raw_campaign_and_state_errors_do_not_skip_actual_stop_cancellation(root
     assert attempts[:3] == ["campaign", "state", "cancel"]
     assert evolution_lifecycle._STOP_LATCH["stopped"] is True
     # The owner command's reply: what did not persist stays in it, and it is settled (``completed``) as it always was.
-    assert status == "completed" and text.startswith("🧬 Evolution campaign: OFF — post-task auto-evolution also paused until /evolve start")
+    assert status == "completed" and text.startswith("🧬 Evolution campaign: stopped. Ouroboros starts no new one by itself until you start a campaign. The Stop holds")
     assert "campaign stop intent (OSError) and runtime state (OSError) did not persist" in text
     assert said["notice"]["code"] == "evolution_campaign_off" and said["notice"]["values"] == {
         "campaign_error": "OSError", "reason": "OSError"}

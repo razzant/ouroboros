@@ -1451,11 +1451,9 @@ def main(argv=()):
                     return {"confirmed": False, "error": "Unknown runtime mode."}
                 settings = _load_settings()
                 current = normalize_runtime_mode(settings.get("OUROBOROS_RUNTIME_MODE"))
-                message = (
-                    f"Change Ouroboros runtime mode from {current} to {mode_text}?\n\n"
-                    "The new mode is saved through the owner endpoint and takes effect after restart."
-                )
-                return {"confirmed": bool(self._native_confirm("Confirm Runtime Mode Change", message))}
+                old, new = (name.replace("_", " ").title() for name in (current, mode_text))  # as its row in Settings names them
+                message = f"Raise Access from {old} to {new}?\n\nThe change takes effect after restart."
+                return {"confirmed": bool(self._native_confirm("Raise Access", message))}
             except Exception as exc:
                 log.warning("Runtime mode native confirmation failed: %s", exc, exc_info=True)
                 return {"confirmed": False, "error": f"Native confirmation failed: {exc}"}

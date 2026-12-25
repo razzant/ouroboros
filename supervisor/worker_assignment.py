@@ -1273,7 +1273,7 @@ def _assign_before_capacity():
                 try:
                     write_task_result(_pool().DRIVE_ROOT, tid, STATUS_CANCELLED, _cancel_observed=True,
                                       reason_code=STATUS_CANCELLED, _field_projector=light_mode_cancel,
-                                      result="Evolution is disabled in light runtime mode.")
+                                      result="Evolution is off while Access is Light.")
                 except Exception:
                     log.debug("Failed to cancel light-mode evolution task %s", tid, exc_info=True)
             if st.get("owner_chat_id"):

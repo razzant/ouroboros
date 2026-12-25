@@ -539,7 +539,7 @@ def _bootstrap_supervisor_repo(settings: dict, git_ops_module=None):
                 from supervisor.evolution_lifecycle import disable_evolution_projection, pause_evolution_campaign
 
                 disable_evolution_projection()
-                pause_evolution_campaign(f"bootstrap blocked to protect active evolution transaction: {msg}")
+                pause_evolution_campaign("startup_refused", msg)
             except Exception:
                 log.debug("Failed to pause evolution after blocked bootstrap", exc_info=True)
         return ok, msg

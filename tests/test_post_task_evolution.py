@@ -344,11 +344,12 @@ def test_toggle_evolution_off_wires_owner_stop(tmp_path, monkeypatch):
         },
     )
 
+    sent = []
     ctx = types.SimpleNamespace(
         PENDING=[{"type": "evolution"}, {"type": "task"}],
         sort_pending=lambda: None,
         persist_queue_snapshot=lambda reason="": None,
-        send_with_budget=lambda cid, text, **kw: None,
+        send_with_budget=lambda cid, text, **kw: sent.append(text),
         load_state=lambda: {"owner_chat_id": 7},
     )
     _handle_toggle_evolution({"enabled": False}, ctx)
@@ -358,6 +359,7 @@ def test_toggle_evolution_off_wires_owner_stop(tmp_path, monkeypatch):
     assert captured["evolution_stop_source"] == "agent_tool"  # who stopped it: the tool, not the owner
     assert captured["post_task_autostop"] is False       # one-shot autostop cleared
     assert calls["complete"] == [("disabled via agent tool", "stopped")]  # terminal, not pause
+    assert sent == ["🧬 Evolution: OFF (via agent tool). The campaign is stopped, and none starts after a task until one is started again"]
     assert calls["start"] == []
     assert not (tmp_path / "state" / "post_task_evolution_request.json").exists()  # request dropped
     # GR2-13: pending evolution tasks are cancelled through the durable-intent +
