@@ -1497,8 +1497,8 @@ _DESCRIPTION = (
     "wave. A message that reaches you while the reviewers read returns the call as pending: they go on, and a saved wait "
     "can notify this task. A verdict never locks anything. subject=result asks whether this task's result does what was "
     "asked: with Task review on Auto you ask for it yourself, when another mind's check could change what you deliver or "
-    "your human asks for one. surface=preflight is an early look by one row. subject=system is /review: the call waits "
-    "for its report, and every call pays anew."
+    "your human asks for one. surface=preflight is an early look by one row. subject=system with surface=system is "
+    "/review: the call waits for its report, and every call pays anew."
 )
 
 
@@ -1521,7 +1521,7 @@ def get_tools() -> List[ToolEntry]:
             "have edited its subject. Alone, it collects the answers of the same wave, and may pay for a chosen or "
             "carried start or a Light reading. With continue_seats, record and send a new choice.")},
         "read": {"type": "boolean", "description": "With review_reference alone: a pure $0 read, never a send."},
-        # The lead fits the direct-OpenAI custom description bound by a few characters (#2628): the seat
+        # The direct-OpenAI custom description holds the opening and the shorter fields only (#2628): the seat
         # shape lives in the prose and in parse_selections' $0 refusal, not in this wire's schema clause.
         "continue_seats": {"type": "array", "items": {"type": "object"}, "description": CONTINUE_SEATS_SCHEMA["description"]},
         # The same bound: its shape lives in this prose and in conclude_change's $0 refusal (Astra RQ1 F12).
@@ -1547,20 +1547,20 @@ def get_tools() -> List[ToolEntry]:
                                     "pool. Result reviews count their own paid cycles.")},
         "base": _string("Base revision (required for base..head; index/worktree default HEAD)."),
         "head": _string("Head revision (base..head only)."),
-        "surface": _string("change = the panel review; preflight = an optional early look by the ONE enabled row you name, "
-                           "ticked or not, never the commit panel; system and result go with that subject (result is "
-                           "implied by it).", enum=list(PUBLIC_SURFACES), default=SURFACE),
+        "surface": _string("change = the panel review; preflight = an optional early look by the ONE row you name, never the "
+                           "commit panel; system and result go with that subject (result is implied by it).",
+                           enum=list(PUBLIC_SURFACES), default=SURFACE),
         "answer": _string("subject=result only: the reply under review. Omitted = your latest reply in this task."),
         "goal": _string("What the change is meant to achieve."),
         "scope": _string("What the change deliberately covers."),
         "author_questions": _names("Your own questions to the reviewers, passed verbatim."),
         "reviewers": _names("Ticked rows of the review pool (counted) or other enabled catalog rows (added critics: "
-                            "heard, not counted), by id or handle. Omitted = the whole pool. Outside Cyber Pro a review "
-                            "of Ouroboros's own body, or of a result on a Required root, names at least one ticked "
-                            "reviewer, with a reason when it names fewer than all; otherwise it is refused at $0. Other "
-                            "repositories, other results and Cyber Pro compose freely. Only Cyber Pro seats added "
-                            "critics alone: they give no verdict (NOT_PERFORMED, reused for free once all have "
-                            "answered) and no Required review."),
+                            "heard, not counted), by id or handle. Omitted = the whole pool. Outside Cyber Pro a panel "
+                            "needs at least one ticked reviewer, and for Ouroboros's own body or a result on a Required "
+                            "root also a reason when it names fewer than all; otherwise it is refused at $0. Cyber Pro "
+                            "composes freely; added critics alone, which only it seats, give no verdict (NOT_PERFORMED, "
+                            "reused for free once all have answered) and no Required review. surface=preflight takes "
+                            "exactly one enabled row, ticked or not; subject=system one, or Main when omitted."),
         "reason": _string("Why this panel, recorded with it. Required outside Cyber Pro when you name fewer than all ticked "
                           "reviewers for Ouroboros's own body or a result on a Required root."),
         "coupling_only": _names("Extra critics for the coupling question only; outside the quorum."),

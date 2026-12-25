@@ -96,10 +96,10 @@ _SCHEMA = {
         "the constitutional pack. ASK (the only paid act): ask='council' sends the current revision to the review pool "
         '(Main alone when no reviewer is marked), ask=[ids] to exactly those participants. Asked before any revision, '
         "it is a reading: participants receive your human's words, the objective with its author, the room and your "
-        'message, no plan, and say how they read the request; nothing they raise then holds. Participants answer in '
+        'message, no plan, and say how they read the request; what they raise then is advice. Participants answer in '
         "parallel the first time and see each other's answers on later asks; each receives the plan or its delta, the "
         'council so far, its own open objections, your message and your attachments. You go on working while they '
-        'answer, and a pending ask holds no ending. READ (no arguments, free) shows the current revision, every open '
+        'answer; neither a pending ask nor an open objection holds your ending. READ (no arguments, free) shows the current revision, every open '
         'objection with who raised it, who saw which revision, the latest contributions and the pending asks. An '
         'objection stands until the participant who raised it withdraws it (ask that participant again after you revise '
         'or argue); nobody votes and there is no verdict.'

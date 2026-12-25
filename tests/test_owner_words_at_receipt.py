@@ -237,7 +237,7 @@ def test_the_host_carries_at_receipt_with_no_turn_and_the_catch_up_sends_nothing
     assert sorted(run for run, *_rest in posted) == ["run-live", "run-root"]
     assert {(addr, line) for _run, _key, addr, line in posted} == {(address, row["text"])}
     assert [(f["outcome"], f["untold"]) for f in frames.placed_words(_nanny(tmp_path), "run-deaf")] == [("unsupported", True)]
-    assert all(frames.placed_words(_nanny(tmp_path), run) == [] for run in ("run-review", "run-foreign"))
+    assert all(frames.placed_words(_nanny(tmp_path), run) == [] for run in ("run-review", "run-system", "run-foreign"))
     sources = {json.loads(post["text"])["frame"]["source_task_id"] for post in stub.posts}
     assert sources == {"t-nanny", "t-root"}  # each frame names its session's starter
     _receive(tmp_path)  # a retried receipt: the members hold the id, each session's frame ended the row
