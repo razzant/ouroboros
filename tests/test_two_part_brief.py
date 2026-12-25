@@ -473,9 +473,9 @@ TARGET_ROWS = [  # (touched path, its row in the target's chapter-1 tree, verbat
     ('ouroboros/delegate_start_claims.py', 'delegate_start_claims.py — serializes custody recheck/`START_REQUESTED`, releasing root/store locks before waits (§6.3)'),
     ('ouroboros/workspace_admission.py', 'workspace_admission.py — disjoint roots, Project binding, never system-repo fallback (§6 Owner routing verbs; CLI / Headless Boundary)'),
     ('ouroboros/review_slot_cancel.py', 'review_slot_cancel.py — typed cancel outcomes reporting only proof (`ReviewSessionSucceededResultUnavailable`, never "may still be live")'),
-    ('web/modules/settings_language.js', 'i18n.js, settings_language.js — chrome-only translation overlay; chat prose, logs, code and owner names never walked (§3 Settings)'),
-    ('web/modules/project_reference.js', 'project_reference.js, task_reference.js — sole Project and Main task doors (DESIGN)'),
-    ('web/modules/model_chooser.js', 'model_roles.js, model_role_values.js, model_chooser.js — Settings/setup/wait role editor, saved-value maps and route chooser; catalogs never assign (§3 Navigation)'),
+    ('web/modules/settings_language.js', 'i18n.js, settings_language.js — translating the interface and nothing else: no messages, logs, code or names'),
+    ('web/modules/project_reference.js', 'project_reference.js, task_reference.js — the one way to a Project from anywhere on the page, and from a page to the card of a task (DESIGN)'),
+    ('web/modules/model_chooser.js', 'settings_models.js, model_roles.js, model_role_values.js, model_chooser.js — models, roles and web search'),
     ('supervisor/task_admission.py', 'task_admission.py — duplicate-ingress reservation fences before effects (§5)'),
     ('supervisor/schedule_occurrence.py', "schedule_time.py, schedule_occurrence.py — cron/tz, a series' end; at most one root per occurrence"),
     ('supervisor/direct_roots.py', 'direct_roots.py — retired: old file folded/removed at boot (§5)'),
@@ -552,18 +552,18 @@ def test_the_gate_reviews_a_conflict_anchor_outside_the_delta(tmp_path, monkeypa
 
 
 def test_a_chapter_opening_naming_a_touched_file_is_sent_once(tmp_path, monkeypatch):
-    """Chapter 12's first paragraph names ``ouroboros/place_arrivals.py``: the selector picks that paragraph for a
-    change to it, and the packet navigation (which carries every introduction) then skips it, so the reviewer reads
-    it once and its bytes are not paid twice (the gate assembles through the same governance selector)."""
+    """A chapter's first paragraph that names a file (chapter 12.1's names ``ouroboros/places.py``) is picked by
+    the selector for a change to it, and the packet navigation (which carries every introduction) then skips it, so the
+    reviewer reads it once and its bytes are not paid twice (the gate assembles through the same governance selector)."""
     from ouroboros.reference_books import _preamble, load_reference_book
     from ouroboros.tools import review as review_tool
 
     root = pathlib.Path(__file__).resolve().parents[1]
     chapter = next(c for c in load_reference_book(root, "architecture").chapters
-                   if c.source_path.endswith("12-host-service-companions-and-chat-ids.md"))
+                   if c.source_path.endswith("12-places-links-and-meetings.md"))
     opening = chapter.text_at(_preamble(chapter)).strip()
-    assert "place_arrivals.py" in opening
-    ctx, repo = _single_file_subject(tmp_path, "ouroboros/place_arrivals.py", b'"""Fixture."""\n')
+    assert "places.py" in opening
+    ctx, repo = _single_file_subject(tmp_path, "ouroboros/places.py", b'"""Fixture."""\n')
     frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(repo), "index", surface="commit_gate",
                                                    governance_root=str(root), layer="body"))
     monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 1_000_000)
