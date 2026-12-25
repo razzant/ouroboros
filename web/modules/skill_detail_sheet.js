@@ -2,8 +2,9 @@
 // install, or to understand an installed skill, on the delivered-document
 // reader's geometry — a dialog over the page, a full sheet on a phone. The head
 // comes from the card at once; the body reads the source's full entry and says
-// so while it does. Close, Escape and the backdrop return focus to the opener.
+// so while it does. Close, Escape, Back and the backdrop return focus to the opener.
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { disposeNotices } from './toast.js';
@@ -123,7 +124,7 @@ export function openSkillDetailSheet({ item, installed = null, policy = null, ac
     const actions = dialog.querySelector('[data-sheet-actions]');
     let disposePlaces = null, disposeSignIn = null;
     let closed = false;
-    let disposeFocus = null;
+    let disposeFocus = null, disposeLayer = null;
     const disposeFade = bindScrollFade(body);
     let controller = null;
     let readGeneration = 0;
@@ -131,6 +132,7 @@ export function openSkillDetailSheet({ item, installed = null, policy = null, ac
     const close = () => {
         if (closed) return;
         closed = true;
+        disposeLayer?.();
         controller?.abort();
         disposePlaces?.();
         disposeSignIn?.();
@@ -210,6 +212,7 @@ export function openSkillDetailSheet({ item, installed = null, policy = null, ac
     document.body.appendChild(dialog);
     if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', '');
     disposeFocus = bindDialogFocus(dialog, { initialFocus: body, returnFocus, onEscape: close });
+    disposeLayer = bindDialogLayer(dialog, close);
     if (installed && connectsServices(installed).length) {
         const places = dialog.querySelector('[data-sheet-places]'); places.hidden = false;
         disposePlaces = mountConnectorPlaces(places, installed.name, { leave: close });

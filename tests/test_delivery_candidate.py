@@ -686,9 +686,10 @@ def test_forced_fallback_rejects_stale_delivery_candidate(tmp_path, monkeypatch)
     )
 
     rebound = ctx.delivery_candidate
-    assert text == fallback
-    assert rebound.full_text == fallback
-    assert text != candidate.full_text
+    # The older answer stands quoted and dated under the host's own line: neither lost nor sent as the answer.
+    assert text == rebound.full_text == (
+        fallback + "\n\nThe last complete answer, written before the work last changed:\n\n> " + candidate.full_text)
+    assert usage["terminal_origin"] == "host_notice"
     assert usage["reason_code"] == "provider_unavailable"
     assert not usage.get("_best_effort_extracted")
     assert returned_trace["delivery_candidate"]["evidence_current"] is True

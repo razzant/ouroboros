@@ -56,6 +56,9 @@ initUpdates({mount:document.getElementById('dashboard-panel-updates'),state,ws})
 dashboard.activateTab('updates');
 </script>"""
 TASK = "d3adb33f"
+# The version row's one-time notice of a new build (update_announcement.js), in whatever words the overlay gives it: no
+# other notice of these checks carries an action.
+ARRIVAL = ".toast:has(> .toast-action)"
 INK = "el => [getComputedStyle(el).fontSize, getComputedStyle(el).color]"
 # The letter's head as drawn: the label's and the date's own text widths (their line boxes, whatever width flex gives
 # their elements), the visible actions' widths, the gaps between them, the head's room, and the rectangles of the
@@ -676,7 +679,9 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
     still unanswered; an answer that never arrives is said beside that writer, never taken for it. The request's
     current task (the first one, a host retry or an admitted Continue) calls a tool before it says anything, and
     the note's door waits for the covering newest read and lands on the card, focused under the header, without a second
-    history read (around-history has no row of it yet). Compare a cold Dashboard start with leaving an already drawn Main."""
+    history read (around-history has no row of it yet). Compare a cold Dashboard start with leaving an already drawn Main.
+    The build's arrival toast stands until Updates opens and does not come back for that build: in Main the landed
+    card's Details, which on a phone lies where the toast stood, takes an ordinary press (#5441)."""
     if os.environ.get("OUROBOROS_RUN_UI_SMOKE") != "1":
         pytest.skip("Set OUROBOROS_RUN_UI_SMOKE=1")
     monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
@@ -691,9 +696,15 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
     _offer(door.root)
     reads = _read_only(monkeypatch, _checked(monkeypatch))  # the server reads what its last check recorded
     output = diagnostic_directory(tmp_path, "update-description-door", publish=True)
+    visit = "warm" if warm else lineage or "first"
     case = {"key": _key(), "commits": 1, "version": "6.114.0", "qualification": None}
     history_reads, held, held_history, sockets = [], [], [], []
     hold_history = False
+
+    def shot(name, **options):
+        path = output / f"{name}-{engine}-{width}-{owner_chat}-{visit}.png"
+        page.screenshot(path=str(path), full_page=False, **options)
+        print(f"UPDATE_DESCRIPTION_SCREENSHOT={path}")
 
     def respond(route):
         url = urlparse(route.request.url)
@@ -733,7 +744,13 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
         page.click('[data-nav-page="dashboard"]')
     else:
         page.goto(ui["url"] + "/#dashboard")
+    arrival = page.locator(ARRIVAL)
+    arrival.wait_for()
+    shot("arrival", animations="disabled")
     page.click('[data-dashboard-tab="updates"]')
+    arrival.wait_for(state="detached")
+    page.wait_for_selector('html[data-update-mark="ok"] #btn-update-primary[data-action="update"]:enabled')
+    shot("updates", animations="disabled")
     action = page.locator("#updates-letter-action")
     assert action.inner_text() == "Describe this update"
     action.click()
@@ -791,8 +808,6 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
     page.wait_for_function(f"document.querySelector('#updates-letter-note').textContent.includes('{task_id}')")
     assert not [read for read in history_reads if "around" in read], history_reads
     assert len(history_reads) == visible_reads, "Main does not read history while covered by Dashboard"
-    visit = "warm" if warm else lineage or "first"
-    shot = output / f"main-card-{engine}-{width}-{owner_chat}-{visit}.png"
 
     hold_history = True
     route, answer = _open_update_door_with_history_held(page, door_button, held_history)
@@ -818,9 +833,17 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
     }""")
     assert landing["focused"] and landing["page"] and landing["address"] == f"task:{task_id}", landing
     assert landing["feedTop"] - 2 <= landing["top"] < min(height, landing["feedBottom"]), landing
-    page.screenshot(path=str(shot), full_page=False)
+    shot("main-card")
     assert history_reads[visible_reads:] == [query] and len(sockets) == 1, history_reads
-    print(f"UPDATE_DESCRIPTION_SCREENSHOT={shot}")
+    assert not arrival.count(), "the build's notice came back over Main"
+    head = card.locator(":scope > [data-live-summary-button]")
+    details = head.locator("[data-live-disclosure]")
+    # Playwright's click scrolls a covered control clear when it can, so the place the card landed at is hit-tested first.
+    assert details.evaluate("""el => { const r = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); }"""), landing
+    details.click()
+    head.locator('[data-live-disclosure][aria-expanded="true"]').wait_for()
+    shot("main-details", animations="disabled")
     assert ui["errors"].unexpected() == []
 
 

@@ -8,6 +8,7 @@ import test from 'node:test';
 
 import { promptCampaignObjective } from '../modules/evolution.js';
 import { sendPanic } from '../modules/chat_activity.js';
+import { openConfirmDialog } from '../modules/confirm_dialog.js';
 import { chooseAndSendReview } from '../modules/review_command.js';
 import { currentPayload } from '../modules/i18n.js';
 import { ENGLISH, RUSSIAN, overlaid, speak } from './helpers/overlay_page.js';
@@ -18,6 +19,7 @@ import {
     nextJobPollDelay,
 } from '../modules/harness_login_cards.js';
 import { ALLOW_EMPTY_REVIEW_POOL, availableSubagentsSavePayload } from '../modules/subagents_settings.js';
+import { setup } from './dashboard_dom_fixture.js';
 
 // ---------------------------------------------------------------------------
 // evolution: campaign objective (cancel = do NOT start, owner-approved Б1-8).
@@ -162,6 +164,38 @@ test('/review default sends the bare command (Main); cancel sends nothing', asyn
         assert.equal(await chooseAndSendReview({ ws, readSettings, openConfirmDialog: async () => resolution }), false);
     }
     assert.equal(sent.length, 1);
+});
+
+// The settings are read before the question. Enter in its list of reviewers confirms, so over a field of the page typed in
+// meanwhile it opens on Cancel; with nothing new it opens on the list, as ever.
+test('/review whose settings are read late leaves a newer question on screen and takes no key meant for a field', async (t) => {
+    const { document } = setup(t);
+    const sent = [], shown = () => document.body.querySelector('[role="dialog"]');
+    const cancel = () => shown().parentElement.fire('click', { target: shown().querySelector('[data-confirm-cancel]') });
+    const late = async (begin) => {
+        let read;
+        const review = chooseAndSendReview({ openConfirmDialog, ws: { send: (msg) => sent.push(msg) },
+            readSettings: () => new Promise((resolve) => { read = resolve; }) });
+        begin();
+        read(REVIEW_SETTINGS);
+        await new Promise((resolve) => setImmediate(resolve));
+        return { review };
+    };
+    let newer, question;
+    const passed = await late(() => { newer = openConfirmDialog({ title: 'Delete the note?' }); question = shown(); });
+    assert.deepEqual([await passed.review, shown() === question], [false, true]);
+    await cancel();
+    assert.equal(await newer, false);
+    for (const [begin, first] of [
+        [() => {}, '[data-confirm-input]'],
+        [() => document.body.appendChild(document.createElement('textarea')).focus(), '[data-confirm-cancel]'],
+    ]) {
+        const asked = await late(begin);
+        assert.equal(document.activeElement === shown().querySelector(first), true, first);
+        await cancel();
+        assert.equal(await asked.review, false);
+    }
+    assert.deepEqual(sent, []);
 });
 
 // ---------------------------------------------------------------------------

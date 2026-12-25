@@ -22,7 +22,6 @@ from ouroboros.config import (
     load_settings,  # noqa: F401
     save_settings,  # noqa: F401
 )
-from ouroboros.delegate_git_range import STAGED_INDEX
 from ouroboros.depth_evidence import parse_task_depth  # noqa: F401
 from ouroboros.memory_texts import edit_properties
 from ouroboros.headless import prepare_task_drive, task_state_dir  # noqa: F401
@@ -116,29 +115,17 @@ GIST_RULE = (
 # the card. Cited work is my human's (their allowance, not stopped by the consciousness switch); uncited work from a
 # wake is my own.
 _OWNER_WORDS_PARAM = (
-    "Optional: your human's order for this work. Their words verbatim from one message that reached this run, the complete "
-    "label they pressed, or the row address of either, from any room. The host verifies they are theirs (in a place: a "
-    "confirmed account). A verified order starts their work; a mere permission goes in call_tool's owner_evidence. "
-    "Uncited, a place turn's or a wake's work is your own; in Main it is your human's.")
+    "Optional. My human's order for this work: their words verbatim from one message that reached this run, the complete "
+    "label they pressed, or the row address of either, from any room. The host verifies that they are theirs (in a place: "
+    "a confirmed account). A verified order starts their work; a mere permission goes in call_tool's owner_evidence. "
+    "Uncited, work from a place turn or a wake is my own; in Main it is my human's.")
 _START_TASK_DESCRIPTION = (
-    (
-        'Start separate independent work with its own task id, card, short title and objective. This '
-        "request's work already exists. move_to_project places it with the same id. For an existing "
-        'artifact, ground-truth its existence with one cheap probe (list_skills/list_files); memory of past '
-        'work is not evidence it still exists. Use the exact project_id from list_projects for a chosen room, '
-        'especially one renamed or converted. claim_note, only for a room project_name creates, is one active global '
-        'note this work starts with: the start records the room in its claims for you before the work begins. '
-        "workspace_root selects its folder; workspace='none' opts out of the room's default "
-        "folder. A named model is this work's. With model_scope omitted or '' a room this start creates "
-        "begins on it too, but not as your human's choice, even when you cite them; 'work' keeps it to this "
-        "work; 'new_room' says the words you cite are about that room, which keeps it as their choice. An "
-        "existing room keeps its own: switch_model(scope='room') changes it. From a Presence conversation or "
-        'work acting for a place, name where each new work belongs with destination; without one nothing '
-        'starts. Elsewhere omit it. Set context_requires_development=true only when the task itself needs '
-        'the whole development handbook, about 120,000 tokens, in every mode, never for its subject; a route too small for it '
-        'refuses the task. The start is saved and queued at once; a refusal comes back to you, so there is nothing to '
-        'check or repeat.'
-    )
+    "Start separate independent work with its own task id, card, title and objective. This request's work already exists: "
+    "move_to_project places it, with the same id. Memory of past work is not evidence that an artifact still exists; one "
+    "cheap probe (list_skills, list_files) shows it. The work starts in this room, in the one that project_id names (from "
+    "list_projects), or by project_name in the active room that was made under that name and still has it, else in a new one. "
+    "A room that was renamed, converted or made otherwise needs its id: its title as project_name would make a second room. "
+    "From a Presence conversation or work acting for a place, destination is required; elsewhere it is omitted."
 )
 
 
@@ -165,10 +152,10 @@ _ROOT_EFFORT_PARAM = {"type": "string", "enum": list(EFFORT_SCALE), "description
 _START_CHOICE_PARAMS = {
     "reasoning_effort": _ROOT_EFFORT_PARAM,
     "destination": {"type": "string", "enum": ["place", "owner"], "description": (
-        "Presence callers only. 'place': this place's work, which may answer its conversation. 'owner': the owner's own "
-        "private work, asked for by their answer to a private question; it runs as ordinary owner work in Main or a "
-        "Project chosen here without an automatic place reply; the place can still read and stop it. That root schedules "
-        "its own follow-ups.")},
+        "Presence callers only. 'place': this place's work, which may answer its conversation. "
+        "'owner': my human's own private work, asked for by their answer to a private question; it runs as their ordinary "
+        "work in Main or a Project chosen here without an automatic place reply; the place can still read and stop it. That "
+        "root schedules its own follow-ups.")},
     "owner_quote": {"type": "string", "default": "", "description": (
         "With destination='owner': the held owner_quote_handle of the answer that asks for this work.")},
 }
@@ -179,25 +166,19 @@ _START_CHOICE_PARAMS = {
 # Facts SYSTEM holds in every mode, Nano included, stay there: the depth cap ("Depth bounds how DEEP delegation
 # goes") and "Runtime `data/` is never a `write_surface`"; genesis as the deliverable also has its own carriers.
 _SCHEDULE_SUBAGENT_DESCRIPTION = (
-    "One objective; read the handoff (task_id). Writes own knowledge notes, memory marks, "
-    "chronicle drafts; no commits, tool self-grants or identity/scratchpad. "
-    # The default child reads; only a write_surface value below makes it acting. Both words stay in this lead,
-    # which is all a custom projection without parameter prose shows of that choice.
-    "Default native READ-ONLY: repo/data/history, web/browser; no other writes or shell/review/runtime/skills. "
-    "workspace_root: existing (default mine; omit for genesis). "
-    f"Owner picks computer. input_files: read-only file/git_range {STAGED_INDEX}. "
-    "ACTING write_surface: self_worktree (Git only) isolates eligible files incl. uncommitted (integrate_subagent_patch); "
-    "external_workspace shares write_root or workspace_root (match if both), else my folder, else one Git tree, made once; "
-    "in Git both take the worktree root, never a subfolder; "
-    "genesis: own empty durable Git repo. Harness copies: integrate_delegated_patch. "
-    "Non-acting sessions: private evidence-only copies, configured access or access='readonly'. "
-    # The input choice stays here for the same reason: the ordinary choice first, then the deliberate exception.
-    "Omit input_sources: shared room or inherited declared (blind only). "
-    "Shared: inherited_attachment_paths=[] skips opening copies; sessions/Continue may carry whole eligible linked rows. "
-    "First session start: persistent=owner's verbatim opt-in; whole knowledge_notes even declared. "
-    "API: knowledge_read addresses. Reselect; []/omit for none. "
-    "Cyber: bounded review/skill/runtime. Same-round starts overlap. Either input risks a full cold prefix write. "
-    "Native: message any task in-tree; set interim reports, recipients, when to stop."
+    "Give a helper one objective: a task of this work with its own view, whose result I read by the returned task_id "
+    "(wait_tasks, get_task_result). Helpers started in one round work at the same time, and each may pay for its whole first "
+    "request. "
+    # The default child reads; only a write_surface value below makes it acting.
+    "By default a helper only reads: repository, data, history, web and browser. It has no shell, no reviews and no hand in the "
+    "runtime or in skills, and writes only knowledge notes, memory marks and chronicle drafts in its own name. With "
+    "write_surface it changes files, runs commands and can ask for a review, but it cannot commit, grant itself tools or "
+    "change my identity or scratchpad; in Cyber Pro only its contract and each tool's own checks bind it. "
+    "self_worktree: each helper apart, in a private copy of a Git folder, uncommitted files included, ignored ones not; I apply "
+    "the result with integrate_subagent_patch. external_workspace: all together, straight in one folder. In Git both take the "
+    "root of the worktree, and objective names the subfolder to work in. genesis: in a new, empty Git repository of its own. "
+    "A session can be sent, whole, what was said in conversations linked in this work's notes, other people's words included. "
+    "input_sources='declared' keeps that, my memory and my view out of a start, for a blind judge or an independent first position."
 )
 
 
@@ -477,36 +458,35 @@ def get_tools() -> List[ToolEntry]:
                 "type": "object",
                 "properties": {
                     "objective": {"type": "string", "description": "What the task must accomplish."},
-                    "title": {"type": "string", "description": "Short name the owner sees on its card and the Main receipt, <=80 chars; also the Project name if they convert it. The objective is not shown in its place."},
-                    "project_name": {"type": "string", "description": "A room at an id derived from this name: reuse an active title match or an unnamed legacy/source room there, else create one.", "default": ""},
+                    "title": {"type": "string", "description": "Short name my human sees on its card and in Main, at most 80 characters; also the Project's name if they convert it. The objective is not shown in its place."},
+                    "project_name": {"type": "string", "description": "The name of a new room, or the one an active room was made under.", "default": ""},
                     "expected_output": {"type": "string", "description": "What done looks like.", "default": ""},
                     "project_id": {"type": "string", "description": "Exact id from list_projects.", "default": ""},
-                    "claim_note": {"type": "object", "required": ["topic", "expected_revision"], "properties": {
+                    "claim_note": {"type": "object", "description": "Only for a room that project_name creates: one active global note this work starts with. The start records the room in that note's claims for me before the work begins.", "required": ["topic", "expected_revision"], "properties": {
                         "topic": {"type": "string"}, "expected_revision": {"type": "string", "description": "From knowledge_read."}}},
-                    "workspace_root": {"type": "string", "description": "Absolute ordinary folder or Git worktree root outside Ouroboros repo/data, validated at admission; Git operations need a worktree. Omit for the Project's working_dir or, in Main, Ouroboros's own repo.", "default": ""},
-                    "workspace": {"type": "string", "description": "'none' or empty.", "default": ""},
-                    "context_requires_self_body_docs": {"type": "boolean", "description": "True for work on Ouroboros code, UI design, mockups, or host-styled widgets, including copies elsewhere or projects in another folder: this task gets the design bible of docs/DESIGN.md from any folder, in every mode while it fits. It preloads no manual: read the chapters the body map names for what you touch.", "default": False},
-                    "context_requires_development": {"type": "boolean", "description": "true: all of docs/DEVELOPMENT.md in every mode; false: read it from the body map's addresses."},
-                    "review_answer": {"type": "boolean", "default": False, "description": "true when your human asks that this work's answer itself be checked: under task review Required the host reviews its whole final answer before delivery even when no file was made."},
+                    "workspace_root": {"type": "string", "description": "The work's folder by absolute path: an ordinary folder or, for work that uses Git, a worktree root, outside Ouroboros's own repo and data. Omitted: the room's folder or, in Main, Ouroboros's own repo.", "default": ""},
+                    "workspace": {"type": "string", "description": "'none': the work goes without the room's folder. Otherwise empty.", "default": ""},
+                    "context_requires_self_body_docs": {"type": "boolean", "description": "true for work on Ouroboros's code, UI design, mockups or host-styled widgets, a copy or another folder included: the task gets the design bible of docs/DESIGN.md in every mode while it fits. It preloads no manual; the body map names the chapters for what the work touches.", "default": False},
+                    "context_requires_development": {"type": "boolean", "description": "true: all of docs/DEVELOPMENT.md, about 120,000 tokens, in every mode, for a task that itself needs the whole book, never for its subject; a route too small for it refuses the task. false: read it from the body map."},
+                    "review_answer": {"type": "boolean", "default": False, "description": "true when my human asks that this work's answer itself be checked: under task review Required the host reviews its whole final answer before delivery even when no file was made."},
                     "source": {"type": "string", "description": (
-                        "Attach a folder or clone a Git URL under projects. A folder must be inside OUROBOROS_USER_FILES_ROOT if configured. "
-                        "Private auth failure: auth_required. Sets the Project/task workspace with provenance and trusted_at; "
-                        "on a reused Project it can replace a recorded No folder."
+                        "A folder to attach (inside OUROBOROS_USER_FILES_ROOT, if that is set) or a Git URL to clone under projects. It "
+                        "becomes the folder of the Project and of this work, even where No folder was recorded."
                     ), "default": ""},
                     **_START_CHOICE_PARAMS,
-                    "model": {"type": "string", "description": "Cite your human's words or their pressed choice in owner_words: it is then their choice for the work. An uncited choice is your own only in Cyber Pro; an owner choice still binds. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
+                    "model": {"type": "string", "description": "A model for this work; a room that exists keeps its own. With my human's words or press cited in owner_words it is their choice for the work. Uncited it is mine, which only Cyber Pro allows, and never over a model or routing rules my human chose where the work starts. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
                     # No enum: '' is as good as none here, and Gemini refuses a whole catalogue over an empty enum member.
                     "model_scope": {"type": "string", "default": "", "description": (
-                        "With model: '' (default), 'work' or 'new_room', as this tool's description says. Where you may not set a "
-                        "room's model, each keeps it to this work.")},
-                    "model_as_typed": {"type": "boolean", "default": False, "description": "Use the exact typed id despite similar catalog suggestions. The route is unverified; this confirms your choice, not availability."},
+                        "With model, for a room this start creates. '' (default): the room begins on it too, but not as my human's "
+                        "choice, even when I cite them. 'work': it stays with this work. 'new_room': the words I cite are about that "
+                        "room, which keeps it as their choice. Where I may not set a room's model, each keeps it to this work.")},
+                    "model_as_typed": {"type": "boolean", "default": False, "description": "true: take the id as typed although the catalog has similar ones. This confirms my choice, not that the route exists."},
                     "owner_words": {"type": "string", "description": _OWNER_WORDS_PARAM, "default": ""},
                     "owner_source": {"type": "string", "default": "", "description": (
-                        "A held owner_quote_handle: which of your human's messages the new work answers (its Reply, files and source); "
-                        "empty keeps the message this run answers, with its files. A held message's files never refuse the start; "
-                        "a turn's own fresh files stage what they can and refuse it only if none can; others' stay named, not given. "
-                        "Only a root your human started.")},
-                    "mine": {"type": "boolean", "description": "true: your own work, not your human's: consciousness switch, allowance and task cap apply."},
+                        "In a root my human started: the held owner_quote_handle of the message the new work answers, with its Reply, "
+                        "files and source. Empty: the message this run answers, with its files. The result names files that were not "
+                        "given.")},
+                    "mine": {"type": "boolean", "description": "true: my own work, not my human's: consciousness switch, allowance and task cap apply."},
                 },
                 "required": ["objective", "title"],
             },

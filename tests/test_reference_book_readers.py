@@ -252,7 +252,7 @@ def test_the_scope_session_governance_map_addresses_chapters():
     maps = governance_context(
         REPO, surface="scope", touched_paths=(), delivery="retrieving",
         checklist_section_text="(scope checklist)").navigation
-    assert "Source: `docs/architecture/10-key-invariants.md`" in maps
+    assert ": docs/architecture/10-key-invariants.md\n" in maps
     # The checklist book arrives as its applicable section plus a pointer to the
     # rest, so the navigation names it without mapping it.
     assert "`docs/CHECKLISTS.md` — the complete checklist book" in maps

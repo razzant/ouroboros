@@ -303,8 +303,9 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
     with line ranges into the PHYSICAL chapter file. A composed-book line
     number is never a `read_file` locator: the composition exists only in the
     prompt, so an offset taken from it would address the wrong bytes of the
-    entrypoint. The read instruction is stated once, by `overview_book`, rather
-    than repeated under every chapter.
+    entrypoint. Each fact is written once, for every reader (``_book_index``); ``instructions`` tells one who can open
+    files, whose view keeps the Reference Atlas, from one who cannot. A book whose Chapters list carries prose keeps
+    the longer overview (`overview_book`), which keeps that prose.
 
     The one place a source's SHAPE still decides anything: an exact historical
     revision is one physical file, and the single-source mapper is the right
@@ -325,8 +326,8 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
             rel_path=book.entrypoint.source_path,
             instructions=instructions,
         )
-    if not instructions and _plain_contents(book):
-        return _packet_book_index(book, inline=inline, lines_of=lines_of)
+    if _plain_contents(book):
+        return _book_index(book, inline=inline, lines_of=None if instructions else lines_of, atlas=instructions)
     return overview_book(
         book,
         lambda chapter: generate_doc_nav_map(
@@ -339,11 +340,13 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
     ).text
 
 
+# The notation of ``_book_index``, stated once beside the indexes.
 PACKET_INDEX = ("Indexes: `first-last title` per heading, inclusive lines of the file above; a heading within another's "
                 "range is its subheading. An introduction inlined above is not repeated.")
 # The index of a change's or a skill's packet (``book_navigation``, ``lines_of``): one string, sent and bound whole.
 PACKET_CHANGE_INDEX = f"{PACKET_INDEX} A chapter named without an index is not changed by what you review."
 PACKET_CHAPTER_DIR = "Chapters in `{folder}/`:"
+CHAPTER_FILES = "Chapters, each with its file:"  # in its place for a reader who opens them and gets whole paths
 PACKET_ATLAS = "Reference Atlas: not delivered in this packet; a seat without tools opens none of its documents."
 
 
@@ -365,33 +368,32 @@ def _plain_contents(book: ReferenceBook) -> bool:
         for item, link in zip(items, links))
 
 
-def _packet_book_index(book: ReferenceBook, *, inline: str = "", lines_of: Collection[str] | None = None) -> str:
-    """The view a reader without tools gets: the same facts as the overview, each written once.
+def _book_index(book: ReferenceBook, *, inline: str = "", lines_of: Collection[str] | None = None, atlas: bool = False) -> str:
+    """The index a reviewer gets: the same facts as the overview, each written once.
 
     The overview repeats each chapter's title and address (the contents list, the chapter heading, its source
     line, its map's heading) and spells the range convention on every heading. Here the contents list gives way
     to one line per chapter (title, the list's own wording where it differs, physical path); the entrypoint's
     other text, each authored introduction and every heading with its range stay verbatim, in the notation
-    ``PACKET_INDEX`` states once for the packet. A chapter outside ``lines_of`` keeps that first line alone
+    ``PACKET_INDEX`` states once for the brief. A chapter outside ``lines_of`` keeps that first line alone
     (``book_navigation``). An introduction is skipped only when ``inline`` (the text the same
-    packet already carries: a chapter inlined whole, a selected opening) holds it verbatim, so it is sent once.
-    The entrypoint's Reference Atlas is one line here (``PACKET_ATLAS``): the resident Body Map carries it for a
-    mind that can open its documents, and this reader can open none."""
+    brief already carries: a chapter inlined whole, a selected opening) holds it verbatim, so it is sent once.
+    Without ``atlas`` the entrypoint's Reference Atlas is one line (``PACKET_ATLAS``): the resident Body Map carries
+    it for a mind that can open its documents, and a reader without tools can open none."""
     from ouroboros.reference_books import BODY_MAP_ATLAS, _preamble
 
     entry = book.entrypoint
     listed, _items, links = _contents(book)
     cuts = [(listed.start_byte, listed.end_byte, b""),
             *((h.span.start_byte, h.section.end_byte, PACKET_ATLAS.encode() + b"\n")
-              for h in entry.headings if h.level == 2 and h.title == BODY_MAP_ATLAS)]
+              for h in entry.headings if h.level == 2 and h.title == BODY_MAP_ATLAS and not atlas)]
     raw = entry.raw
     for first, last, said in sorted(cuts, reverse=True):
         raw = raw[:first] + said + raw[last:]
     rows = [raw.decode("utf-8").rstrip()]
     folders = {posixpath.dirname(chapter.source_path) for chapter in book.chapters}
-    folder = folders.pop() if len(folders) == 1 else ""  # one home for the shared directory, stated once
-    if folder:
-        rows.append(PACKET_CHAPTER_DIR.format(folder=folder))
+    folder = folders.pop() if len(folders) == 1 and not atlas else ""  # stated once; who opens a file gets its whole path
+    rows.append(PACKET_CHAPTER_DIR.format(folder=folder) if folder else f"\n{CHAPTER_FILES}")
     for chapter, link in zip(book.chapters, links):
         title = chapter.headings[0].title
         listed_as = "" if link.label == title else f" (listed as {link.label})"
@@ -400,7 +402,8 @@ def _packet_book_index(book: ReferenceBook, *, inline: str = "", lines_of: Colle
         if lines_of is None or chapter.source_path in lines_of:
             opening = chapter.text_at(_preamble(chapter)).strip()
             rows += [] if opening in inline else [opening]  # the packet already carries it (a whole or selected unit)
-            rows += _nav_lines(_nav_entries(chapter.text), compact=True)
+            rows += (_nav_lines(_nav_entries(chapter.text), compact=True)
+                     or [f"1-{len(chapter.text.splitlines())} (no headings)"])  # a list of files says that it is long
     return "\n".join(rows)
 
 

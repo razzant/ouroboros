@@ -633,35 +633,37 @@ def test_the_parent_is_told_what_a_child_and_a_session_start_with():
     context, selection = schedule["context"]["description"], schedule["input_sources"]["description"]
     for text in (selection, prompt):
         assert all(fact in text for fact in ("my human's words", "marks", "knowledge outline", "knowledge_notes"))
-    assert "Shared input adds claimed and linked note heads, not the whole room" in prompt
-    assert "new start or Continue can carry eligible linked sources' whole rows" in prompt
-    assert "refuses with ranges rather than cutting rows" in prompt
+    assert ("unless my own input is declared, the opening texts of the notes held for this work and of those they link" in prompt
+            and "does not see this conversation" in prompt)
+    leads = [next(tool for tool in tools() if tool.name == name).schema["description"]
+             for tools, name in ((get_tools, "schedule_subagent"), (delegate.get_tools, "delegate_start"))]
+    # What leaves this machine stands before the fields: whole, other people's words too.
+    assert all("send it, whole, what was said" in lead or "sent, whole, what was said" in lead for lead in leads)
+    assert all("in conversations linked in this work's notes, other people's words included" in lead for lead in leads)
+    assert all("input_sources='declared'" in lead for lead in leads)  # and what keeps it in
     notes = schedule["knowledge_notes"]["description"]
-    assert "selections work with declared input" in notes
-    assert "even with declared input" in start["knowledge_notes"]["description"]
+    assert "under declared input too" in notes and "under declared input too" in start["knowledge_notes"]["description"]
 
-    assert "See input_sources for what the host adds" in context and "does not attach the whole conversation" in context
-    for fact in ("reference context", "not instructions", "purpose", "prior decisions", "material paths", "work order"):
+    assert "does not see this conversation: input_sources says what the host adds" in context
+    for fact in ("Background, not instructions", "purpose", "earlier decisions", "paths", "a session reads it in its order"):
         assert fact in context
-    assert "why the work exists" in prompt and "the host supplies the canonical work order" in prompt
-    assert "my human's words verbatim" in prompt
+    assert "why the work exists" in prompt and "only advice beside the order that the host sends itself" in prompt
+    assert "my human's words verbatim" in prompt and "tells the run not to commit, push" in prompt
 
-    assert "the marks in force and the knowledge outline" in selection
-    assert selection.startswith("Every child starts with my human's words for the work verbatim and dated, ")
-    common, modes = selection.split("Omit or shared:", 1)
-    shared, rest = modes.split("declared:", 1)
-    declared, selected = rest.split("Either choice can select knowledge_notes.", 1)
-    assert "SYSTEM/BIBLE" in common and "task authority" in common
-    assert "the body map" in common and "the body map" not in shared
-    assert "room-claiming and linked note heads" in shared
-    assert "eligible linked sources' complete rows" in shared and "recorded link positions" in shared
-    assert "my identity, life's top-level account" in shared and "originating words" not in selection
-    # Declared excludes the automatic heads and the other shared inputs, not the explicit selection.
-    assert ("without automatically loaded note heads or other shared memory (identity, life account, room page), "
-            "dialogue, inherited parent context or attachments" in declared)
-    assert "The first session start uses these whole current notes" in notes
-    assert "An API child receives only the addresses" in notes
-    assert "Other knowledge stays one read away" in selected
+    assert selection.startswith("Every helper gets this assignment, my human's words for the work, the marks in force and the "
+                                "knowledge outline. ")
+    modes = selection.split("shared (default) adds ", 1)[1]
+    shared, declared = modes.split("declared adds nothing but ", 1)
+    for fact in ("the opening texts of the notes held for this room and of those they link",
+                 "what was said in a linked conversation since the link, again at each start",
+                 "my identity, the page of the room and the files that came with the work", "my story too"):
+        assert fact in shared, fact
+    # Declared leaves out the automatic openings and the other shared inputs, not the notes and files I name.
+    for fact in ("knowledge_notes and the files I name", "without my answer or a peer's", "can only pass declared on",
+                 "can still open my memory"):
+        assert fact in declared, fact
+    assert "They go into the first start of a session" in notes
+    assert "An API helper gets the addresses and opens them itself" in notes
 
 
 def test_the_receipt_counts_exactly_the_rows_of_my_human_the_work_order_carries():

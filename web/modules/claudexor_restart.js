@@ -17,7 +17,7 @@
 import { writeText } from './kept_rows.js';
 import { apiFetch, withinRequestLifetime } from './api_client.js';
 import { RESTART_ENDPOINT, STATUS_READ_LIFETIME_MS, enginePhase, restartRefused } from './claudexor_status_store.js';
-import { openConfirmDialog } from './confirm_dialog.js';
+import { captureQuestionTurn, openConfirmDialog } from './confirm_dialog.js';
 import { fmt, tx } from './i18n.js';
 import { absoluteTime } from './utils.js';
 
@@ -169,6 +169,7 @@ async function readPreview(fetchImpl) {
  */
 export async function restartClaudexor({ store, fetchImpl = apiFetch, dialogImpl = openConfirmDialog,
     onBusy = () => {} } = {}) {
+    let newest = captureQuestionTurn();  // either preview may answer late: what is opened or typed meanwhile is kept
     let preview;
     try {
         preview = await readPreview(fetchImpl);
@@ -176,8 +177,10 @@ export async function restartClaudexor({ store, fetchImpl = apiFetch, dialogImpl
         const reason = error?.name === 'StateReadEnded' && error.reason === 'expired' ? tx('timed out') : (error.message || error);
         return { tone: 'error', text: fmt('Could not check what a restart would end: {reason}. Nothing was stopped.', { reason }) };
     }
+    let asks = newest();
     for (let changed = false; ; changed = true) {
-        if (await dialogImpl(restartConfirmCopy(preview, { changed })) !== true) return null;
+        if (!asks || await dialogImpl({ ...restartConfirmCopy(preview, { changed }), ...asks }) !== true) return null;
+        newest = captureQuestionTurn();  // the owner's own yes is the newest press
         onBusy(true);
         let outcome;
         try {
@@ -193,7 +196,8 @@ export async function restartClaudexor({ store, fetchImpl = apiFetch, dialogImpl
         }
         if (outcome?.httpStatus === 409 && answer?.code === STALE && typeof answer.preview?.token === 'string') {
             preview = answer.preview;
-            continue;
+            asks = newest();
+            if (asks) continue;  // a newer action keeps its own window; the refusal is said below
         }
         const refused = restartRefused(outcome?.httpStatus, answer);
         return { tone: 'error', text: refused

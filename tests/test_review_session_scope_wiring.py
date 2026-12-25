@@ -892,7 +892,12 @@ def test_the_brief_of_a_three_file_change_on_the_real_tree_is_measured(tmp_path)
     # five chapter maps and the openings in the navigation, the closed roads in the inlined invariants.
     # With the resident Body Map (2026-11-27) the same subject measures 299,375: the Reference Atlas back in the
     # retrieving navigation, and the constitution, checklist and closed-road lines this change adds, inlined.
-    assert without_diff < 320_000, without_diff
+    # With both books told in whole sentences (2026-12-25) it measures 339,047 (310,483 before): 9K more key invariants,
+    # 5K more review protocol, 4K more navigation, 8K more of the handbook. Whole matched chapters and an index that
+    # repeated every title and address measured 467,429.
+    assert without_diff < 362_000, without_diff
+    assert [row["path"] for row in manifest["governance_manifest"] if row["disposition"] == "inline" and "#" not in row["path"]
+            and row["path"].startswith("docs/development/")] == ["docs/development/05-review-and-commit-protocol.md"]
     assert any(row["path"] == "docs/DESIGN.md#Design bible" and row["disposition"] == "inline"
                for row in manifest["governance_manifest"])
     assert sections["repository_index"] > 20_000          # the index really ran

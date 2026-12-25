@@ -212,8 +212,10 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # (artifact_store) or in the tool's own answer (the diff after an overwrite); 0 structure drift (a59299f1... before).
     # Rolled for write_file alone: that the folder of results appears with its first file is back, in plain words; it is
     # no repeat, for until then list_files finds no directory there (7e1727dd... before).
+    # Rolled for escalate alone: its first paragraph names the whole call, since it is called from the map of tools, and each
+    # field says its own fact once, in the first person; 0 structure drift (188089e1... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "188089e196783b72331e3e3a5bc274015e8756aeb27f49d874ecc84c8b8e880a"
+        "b5127f3ea0f05e98abd958e799b3f601f2e534f75668384c3df1875058a1dd51"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

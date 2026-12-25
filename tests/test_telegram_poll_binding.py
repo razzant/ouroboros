@@ -80,14 +80,19 @@ def _in_memory(monkeypatch, servers: dict[str, _BotServer]) -> list[str]:
     return hosts
 
 
-async def _poll(plugin, api, condition) -> None:
+async def _poll(plugin, api, condition, *, pause: float = 0.01) -> None:
+    """The poller until ``condition``, looked at every ``pause`` (0: at each turn of the loop, as Windows does anyway:
+    its clock is coarser than a hundredth of a second). One that lives on after its stop fails here, and hangs no run."""
     poller = asyncio.create_task(plugin._poller(api))
     try:
-        await _until(condition)
+        await _until(condition, pause=pause)
     finally:
         poller.cancel()
+        ended, _ = await asyncio.wait({poller}, timeout=10)
+        poller.cancel()  # a second one ends it: the first was lost
         with contextlib.suppress(asyncio.CancelledError):
             await poller
+        assert ended, "the poller lived on after its stop"
 
 
 def _cursor(state) -> dict:
@@ -1005,7 +1010,7 @@ def test_a_panic_sent_now_does_not_wait_for_the_line_an_earlier_one_gets(tmp_pat
                     server.push(_owner_message("/panic"))
                 return bool(posts)
 
-            await _poll(plugin, api, asked)
+            await _poll(plugin, api, asked, pause=0)  # the app may end this reader the moment the host has answered
 
     asyncio.run(scenario())
     assert told == [plugin._LOCALIZED_TEXTS["en"]["panic_earlier"]] and [post["text"] for post in posts] == ["/panic"]
@@ -1064,6 +1069,26 @@ def test_a_panic_its_host_service_does_not_answer_reaches_the_process_it_runs_in
     assert said == ([words["before_panic"]] if stops and owner == "known" else
                     [words["panic_waits"]] if door == "closed" and not stops else
                     [words["panic_unconfirmed"], words["before_panic"]])
+
+
+def test_a_closed_door_is_known_before_a_panic_stops_waiting_for_it(tmp_path, monkeypatch):
+    """Windows refuses a closed port after two seconds, the whole time a Panic waits for its answer. Taken for a silent
+    door, that Panic was dropped with "will not be retried"; a closed one asked nobody, so it is asked again."""
+    plugin, _, _ = _load()
+    _saved, api = _state(tmp_path)
+
+    class ClosedOnWindows(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            limit = request.extensions["timeout"]["connect"]
+            await asyncio.sleep(min(limit, 2.03))
+            raise (httpx.ConnectTimeout if limit < 2.03 else httpx.ConnectError)("fixture: a closed port", request=request)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real(**kwargs, transport=ClosedOnWindows()))
+    monkeypatch.setattr("supervisor.message_bus.try_get_bridge", lambda: None)
+    with pytest.raises(plugin.InjectNotAccepted):
+        asyncio.run(plugin._handle_owner_message(
+            api, types.SimpleNamespace(bot_id="1"), {"update_id": 1, **_owner_message("/panic")}, 1, "all", "en"))
 
 
 def test_words_the_host_was_not_there_to_take_are_delivered_when_it_is(tmp_path, monkeypatch):

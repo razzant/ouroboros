@@ -96,10 +96,8 @@ _UNSENT_CODES = frozenset({"store_mismatch", "upload_import_unavailable"})
 _FINISHING_CODES = {"idempotency_conflict": "conflict", "upload_import_content_conflict": "conflict",
                     "sensitive_resource_rejected": "rejected"}
 _PATHS_CONTRACT = (
-    "Retained task inputs to attach as engine documents, by exact manifest relpath ('attachments/<name>'; "
-    "staged, non-image rows only). Omit to keep today's inputs (work-order paths and readonly copies); [] "
-    "attaches none. An engine without keyed document import, or a route whose attachmentInputs do not admit "
-    "a file, refuses typed instead of dropping it. Images keep their existing path.")
+    "Files that came with this work, by their exact name in its list ('attachments/<name>'), handed to the session as "
+    "documents. Omitted: it gets them as paths in its order and read-only copies, as images always travel. []: none.")
 
 
 def attachment_parameters(scope: str) -> Dict[str, Any]:
@@ -107,10 +105,9 @@ def attachment_parameters(scope: str) -> Dict[str, Any]:
     return {
         "attachment_paths": {"type": "array", "items": {"type": "string"}, "description": f"{_PATHS_CONTRACT} {scope}"},
         "attachment_import": {"type": "string", "enum": ["reuse", "new"], "description": (
-            "reuse (default) replays this task's recorded import of each selected input, so no second engine "
-            "resource exists; it never changes engine store. new explicitly begins another import of every "
-            "selected input in the serving store (after a cancelled, gapped, conflicting or other-store one) and "
-            "may create another resource; needs attachment_paths. Recover an unknown outcome with reuse, never new.")},
+            "reuse (default): each document is imported once, and a repeat finds that import, also after an unknown "
+            "outcome. new: imports all of attachment_paths again and may leave a second copy; it is for an import that "
+            "was cancelled, has gaps or a conflict, or lies in another engine store.")},
     }
 
 

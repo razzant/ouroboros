@@ -5,11 +5,12 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { createSkillSources, renderSourceRow, sourceHealthHtml, unconfirmedHubRows } from '../modules/skill_sources_view.js';
-import { choiceCardsHtml, firstStartTrustHtml, sourceViewSentence, trustChoices } from '../modules/skill_dialogs.js';
+import { choiceCardsHtml, firstStartTrustHtml, openAddSourceDialog, sourceViewSentence, trustChoices } from '../modules/skill_dialogs.js';
 import { applyPayload } from '../modules/i18n.js';
 import { overlayPage } from './helpers/overlay_page.js';
 import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
 import { NodeStub, orderedText, setup } from './dashboard_dom_fixture.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/skills_v4/${name}`, import.meta.url), 'utf8'));
 const SOURCES = fixture('skill_sources.json').sources;
@@ -45,6 +46,22 @@ test('Sources keeps a door focused during a pending return read, without taking 
     finish(SOURCES);
     await pending;
     assert.equal(document.activeElement, elsewhere, 'a late read leaves another focused control alone');
+    view.destroy();
+});
+
+test('a row a late catalog draws again keeps the focus on its Official mark', async (t) => {
+    const { mount, document } = setup(t);
+    let finish;
+    const view = createSkillSources({ pane: mount, host: { sources: async () => SOURCES, sourceSnapshot: () => ({ rows: SOURCES }),
+        catalog: () => new Promise((resolve) => { finish = resolve; }), installedSkills: () => [] } });
+    const pending = view.show({});
+    const mark = () => mount.querySelector('[data-official-mark]');
+    const first = mark();
+    first.focus();
+    finish(CATALOG);
+    await pending;
+    assert.notEqual(mark(), first, 'the catalog drew the row again');
+    assert.equal(document.activeElement, mark());
     view.destroy();
 });
 
@@ -341,6 +358,25 @@ test('the first-start question names a count only from each hub row\'s own read 
         }
     } finally {
         view.destroy();
+    }
+});
+
+test('Add a source is one layer for both its steps: Back cancels it from either', async (t) => {
+    const layers = shellStack(t);
+    const { document } = setup(t);
+    const dialog = () => document.body.querySelector('[role="dialog"]');
+    for (const step of [1, 2]) {
+        const answer = openAddSourceDialog({ api: { probe: async () => ({ found: ['notes', 'plans'], suggested_name: 'Team skills' }),
+            add: () => assert.fail('Back adds nothing') } });
+        if (step === 2) {
+            const typed = { address: 'https://example.com/skills.git', revision: '', subfolder: '' };
+            for (const [name, value] of Object.entries(typed)) dialog().querySelector(`[data-source-${name}]`).value = value;
+            await dialog().querySelector('[data-add-check]').fire('click');
+            assert.ok(dialog().querySelector('[data-add-ok]'), 'the second step is drawn in the same dialog');
+        }
+        assert.deepEqual([layers.size(), layers.get(layers.top())?.el === dialog()], [1, true], `step ${step}`);
+        layers.back('host-back');
+        assert.deepEqual([await answer, dialog(), layers.size()], [null, null, 0], `step ${step}`);
     }
 });
 

@@ -432,7 +432,7 @@ def test_promoted_self_body_requirement_reaches_the_contract_and_context_without
     assert parameters["properties"][field]["type"] == "boolean"
     assert field not in parameters["required"]
     description = parameters["properties"][field]["description"]
-    assert "Ouroboros code" in description and "copies elsewhere" in description
+    assert "Ouroboros's code" in description and "a copy or another folder included" in description
     explicit = parameters["properties"]["context_requires_development"]  # absent is not false (6A)
     assert explicit["type"] == "boolean" and "default" not in explicit and "context_requires_development" not in parameters["required"]
     events = []
@@ -601,5 +601,4 @@ def test_an_empty_seed_is_a_blank_drive_not_a_blank_context():
     rendered = json.dumps(messages, ensure_ascii=False)
     assert "I am Ouroboros." in rendered and "Principle 0: Agency" in rendered
     description = schedule_subagent_properties()["memory_mode"]["description"]
-    assert "starts blank" not in description and "not a blank context" in description
-    assert "canonical governance" in description and "empty seeds that drive with nothing" in description
+    assert "starts blank" not in description and "empty: none of them. It changes no view" in description

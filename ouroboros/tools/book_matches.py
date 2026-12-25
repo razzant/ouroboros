@@ -1,7 +1,7 @@
 """Which parts of the reference books speak about a set of files: exact names, no judgment and no model call.
 
-A reader that cannot open the books (a packet reviewer of a change, a council seat without tools) is sent the parts that
-name its files (``governance_context``, ``plan_body_pack``). The books are long, so a part is small: the smallest headed
+A reviewer of a change and a council seat without tools are sent the parts that name their files
+(``governance_context``, ``plan_body_pack``). The books are long, so a part is small: the smallest headed
 section that names a file, and not its chapter. Three things keep a small part from misleading its reader:
 
 * the words that open the sections it stands in come before it, because a part of a rule is read with what introduces it;
@@ -113,7 +113,7 @@ def chapter_parts(chapter) -> list:
 
 
 def _introduction(chapter) -> str:
-    """The paragraph under a chapter's title: no unit of its own, because the packet's index carries it where it names a
+    """The paragraph under a chapter's title: no unit of its own in a packet, whose index carries it where it names a
     touched file (``governance_context``)."""
     from ouroboros.reference_books import _preamble
 
