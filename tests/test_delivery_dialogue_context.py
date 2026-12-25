@@ -130,7 +130,9 @@ def test_post_batch_cold_checkpoint_keeps_words_without_resending(main_loop):
 
 
 @pytest.mark.parametrize("live", [True, False])
-def test_budget_abort_after_real_outward_send_preserves_pending_speech_on_restore(main_loop, monkeypatch, live):
+def test_words_sent_before_a_spent_limit_survive_its_pause_once(main_loop, monkeypatch, live):
+    """A limit met by one call pauses the work after the results of its batch, so what was said is in the history at once.
+    Words of a send that landed after its batch wait beside the history, and the saved pause keeps them as well."""
     from ouroboros.loop_tool_execution import handle_tool_calls, StatefulToolExecutor
     from ouroboros.usage_accounting import BudgetExceeded
 
@@ -138,8 +140,7 @@ def test_budget_abort_after_real_outward_send_preserves_pending_speech_on_restor
     f.ctx.task_id, f.ctx.current_chat_id = "dialogue-abort", 1
     f.ctx.messages = f.messages
     f.ctx.event_queue = f.events if live else None
-    # The first real handler sends; the second handler aborts the batch before
-    # process_tool_results can adopt its remembered speech.
+    # The first real handler sends; the second meets the limit.
     execute = f.registry.execute_result
     def execute_or_refuse(name, args):
         if name == "read_file":
@@ -157,8 +158,10 @@ def test_budget_abort_after_real_outward_send_preserves_pending_speech_on_restor
                               executor, f.messages, {"tool_calls": []}, lambda *_a, **_kw: None)
     finally:
         executor.shutdown()
-    pending = pending_owner_dialogue(f.ctx)
-    assert len(pending) == 1 and not _dialogue(f.messages)
+    [said] = _dialogue(f.messages)
+    assert not pending_owner_dialogue(f.ctx)
+    deliver_owner_event(f.ctx, {"type": "send_message", "chat_id": 1, "text": "Sent by a call whose batch had ended."})
+    [late] = pending_owner_dialogue(f.ctx)
     state = continuation_state(f.ctx, f.messages, {}, {}, 1, [], set())
     ref = store_continuation_source(f.ctx, state, "after-budget-abort")
     saved = json.loads(read_actor_source_bytes(f.ctx.drive_root, f.ctx.task_id, ref))
@@ -169,14 +172,14 @@ def test_budget_abort_after_real_outward_send_preserves_pending_speech_on_restor
     from ouroboros.loop_round_limits import _run_round_compaction
     from tests.test_context_view_tool import _context
     restored = _run_round_compaction(restored, _context(f.ctx.drive_root, f.ctx, [], monkeypatch))
-    assert closed == ["say", "large"]
-    assert _dialogue(restored) == pending and not pending_owner_dialogue(f.ctx)
+    assert not closed  # each call of the batch had its answer before the pause
+    assert _dialogue(restored) == [said, late] and not pending_owner_dialogue(f.ctx)
     assert f.events.qsize() == count  # restoring words never dispatches a send
-    position = restored.index(pending[0])
+    position = restored.index(said)
     assert [r.get("tool_call_id") for r in restored[position-2:position]] == ["say", "large"]
-    facts = _facts(restored[position])
-    assert facts["transport_mode"] == ("live" if live else "deferred")
-    assert facts["delivery_confirmation"] == facts["read_confirmation"] == "unknown"
+    for facts in map(_facts, (said, late)):
+        assert facts["transport_mode"] == ("live" if live else "deferred")
+        assert facts["delivery_confirmation"] == facts["read_confirmation"] == "unknown"
 
 
 def test_progress_and_child_or_host_authorship_are_not_protected_dialogue(tmp_path):
