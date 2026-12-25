@@ -11,9 +11,7 @@ update or back from a rollback."""
 from __future__ import annotations
 
 import html
-import itertools
 import logging
-import math
 import pathlib
 import re
 from typing import Any, Callable, Dict, Iterable, List, Tuple
@@ -27,16 +25,18 @@ log = logging.getLogger(__name__)
 MARK = "cleaned"  # the dictionary's header field: when, how many entries and refused keys left, and the file's revision
 _REPO = pathlib.Path(__file__).resolve().parents[1]
 _STRING = r"'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\""
-_SCRIPT = re.compile(r"//[^\n]*|/\*.*?\*/|" + _STRING + r"|/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/|[`(){}]", re.S)
+_LITERAL, _VALUE = re.compile(_STRING), re.compile(r"\{((?:[^{}]|\{[^{}]*\})*)\}")  # a value inside a literal has literals of its own
+# How a language spells text, and what stands between two texts that are one: comments, literals, patterns, templates, brackets.
+_SCRIPT = (re.compile(r"//[^\n]*|/\*.*?\*/|" + _STRING + r"|/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/|[`(){}]", re.S), re.compile(r"\s*\+\s*"))
+_PYTHON = (re.compile(r"#[^\n]*|\"\"\".*?\"\"\"|'''.*?'''|" + _STRING, re.S), re.compile(r"[\s\\+]*[rRbBfFuU]{0,2}"))
+_OPENS_PATTERN = re.compile(r"(?:[(,=:\[!&|?{};>+]|\b(?:return|typeof|case|in|of|else|await|yield)|\A)\s*\Z")  # before a division stands a value
 _CHUNK = re.compile(r"(?:\\.|\$(?!\{)|[^`\\$])*", re.S)  # a template up to its next value or its end
-_PYTHON = re.compile(r"#[^\n]*|\"\"\".*?\"\"\"|'''.*?'''|" + _STRING, re.S)
-_ADJOINING = re.compile(r"[\s\\+]*[rRbBfFuU]{0,2}")
 _ESCAPE = re.compile(r"\\(?:u\{?([0-9a-fA-F]{4,6})\}?|(.))", re.S)
 _MANIFEST = re.compile(r"^[ -]*\w+: +[\"']?([^\s'\"\[{|>].*?)[\"']?$", re.M)  # a skill's name and purpose, as its card shows them
 _CODE = re.compile(r"[\w-]+(?:\.[\w-]+)+")  # the name of a row of a closed table: `chat.copy_code`
 _SURE = frozenset({"Settings", "Cancel", "Save"})  # labels every version of the page spells: without them the files are not the page's
-# What parts a sentence, in a source and in a key alike: a slot, the marks of markup and of a value, and the dot between facts.
-_BREAK = re.compile(r"\{[A-Za-z_]\w*\}|</?\d+>|[<>\"{}]| · ")
+# What parts a text, in a source and in a key alike: a slot, the marks of markup and of a value, the dot between facts, a sentence's end.
+_BREAK = re.compile(r"\{[A-Za-z_]\w*\}|</?\d+>|[<>\"{}]| · |(?<=[.!?…]) ")
 _NUMBER = re.compile(r"-?\d+(?:[.,:/-]\d+)*")  # a key has a slot where its source may spell a number
 _EDGES = " \xa0.,:;…·()[]“”\"'‘’–—-+/%$→›"
 _MANY = 64  # wordings of one text; more of them are a list, not a sentence
@@ -48,22 +48,29 @@ def _pieces(texts: Iterable[str], between: re.Pattern = _BREAK) -> set:
 
 
 def _plain(literal: str) -> str:
+    if "\\" not in literal:
+        return literal
     return _ESCAPE.sub(lambda m: chr(int(m[1], 16)) if m[1] else " " if m[2] in "nt" else m[2].strip("\n"), literal)
 
 
-def _script_words(text: str) -> set:
-    """What a script spells: its literals, and every wording of the sums and templates made of them. In those a part is the
-    list of what may stand in its place: a literal, or ``{}`` for a value with the literals its expression holds."""
+def _spelled(text: str, tokens: re.Pattern, joint: re.Pattern) -> set:
+    """What a source spells: its literals, and every wording of the sums and templates made of them. In those a part is the
+    list of what may stand in its place: a literal, or ``{}`` for a value with the literals its expression holds. Comments
+    and texts in triple quotes speak to a reader of the code."""
     out: set = set()
 
     def wordings(parts: List[List[str]]) -> List[str]:
-        tails = {""}  # of the wordings so far, what stands after the last break: the rest of each is a piece already
-        for part in parts:
-            cut = [_BREAK.split(tail + choice) for tail in tails for choice in part]
-            out.update(piece for pieces in cut for piece in pieces[:-1])
-            tails = set(sorted({pieces[-1] for pieces in cut})[:_MANY])
-        out.update(tails)
-        return ["".join(one) for one in itertools.product(*parts)] if math.prod(map(len, parts)) <= _MANY else ["{}"]
+        texts = parts[0] if parts else []
+        for part in parts[1:]:
+            texts = [text + choice for text in texts for choice in part][:_MANY + 1]  # past that every choice still meets its neighbours
+        out.update(texts)
+        return texts if len(texts) <= _MANY else ["{}"]
+
+    def literal(body: str) -> List[str]:
+        if "{" not in body or not _LITERAL.search(body):
+            return [body]
+        return wordings([["{}", *(inner[1:-1] for inner in _LITERAL.findall(part))] if value % 2 else [part]
+                         for value, part in enumerate(_VALUE.split(body))])
 
     def template(at: int) -> Tuple[int, List[str]]:
         parts: List[List[str]] = []
@@ -78,20 +85,20 @@ def _script_words(text: str) -> set:
     def level(at: int) -> Tuple[int, List[str]]:
         """Read up to the bracket that closes this level: where it ends, and the texts said directly on it."""
         said, parts, end = [], [], at
-        while found := _SCRIPT.search(text, at):
+        while found := tokens.search(text, at):
             token, start, at = found[0], found.start(), found.end()
             if token in ")}":
                 break
-            if token[0] == "/":
-                if token[1] not in "/*" and text[:start].rstrip()[-1:] not in "(,=:[!&|?{};>+":
+            if token[0] in "/#" or token[:3] in ('"""', "'''"):
+                if token[0] == "/" and token[1] not in "/*" and not _OPENS_PATTERN.search(text, max(start - 99, 0), start):
                     at = start + 1  # a division, not a pattern
                 continue
             if token in "({":
                 at, inner = level(at)
                 part = ["{}", *inner]
             else:
-                at, part = template(at) if token == "`" else (at, [_plain(token[1:-1])])
-            if parts and text[end:start].strip() != "+":
+                at, part = template(at) if token == "`" else (at, literal(_plain(token[1:-1])))
+            if parts and not joint.fullmatch(text, end, start):
                 said += wordings(parts)
                 parts = []
             parts.append(part)
@@ -100,28 +107,17 @@ def _script_words(text: str) -> set:
         return at, said if len(said) <= _MANY else []
 
     at = 0
-    while at < len(text) and _SCRIPT.search(text, at):
+    while tokens.search(text, at):
         at, _said = level(at)
     return out
 
 
-def _python_words(text: str) -> set:
-    """Its literals, those that adjoin as one text; comments and texts in triple quotes speak to a reader of the code."""
-    texts, end = [""], 0
-    for found in _PYTHON.finditer(text):
-        if found[0][0] != "#" and found[0][:3] not in ('"""', "'''"):
-            if not _ADJOINING.fullmatch(text, end, found.start()):
-                texts.append("")
-            texts[-1] += _plain(found[0][1:-1])
-            end = found.end()
-    return set(texts)
-
-
 # The files that hold the interface's English: the page, the bundled skills, and the host, whose sentences the page shows.
 _READERS: Dict[str, Callable[[str], Iterable[str]]] = {
-    **dict.fromkeys(("web/*.html", "skills/**/*.html"), lambda text: {text} | _script_words(text)),
-    **dict.fromkeys(("web/*.js", "web/modules/**/*.js", "skills/**/*.js"), _script_words), "skills/*/SKILL.md": _MANIFEST.findall,
-    **dict.fromkeys(("skills/**/*.py", "ouroboros/**/*.py", "supervisor/**/*.py", "server.py"), _python_words)}
+    **dict.fromkeys(("web/*.html", "skills/**/*.html"), lambda text: {text} | _spelled(text, *_SCRIPT)),
+    **dict.fromkeys(("web/*.js", "web/modules/**/*.js", "skills/**/*.js"), lambda text: _spelled(text, *_SCRIPT)),
+    **dict.fromkeys(("skills/builtin.json", "skills/**/*.py", "ouroboros/**/*.py", "supervisor/**/*.py", "server.py"), lambda text: _spelled(text, *_PYTHON)),
+    "skills/*/SKILL.md": _MANIFEST.findall}
 
 
 def _interface_words() -> set:
@@ -133,7 +129,8 @@ def _interface_words() -> set:
             words |= _pieces(map(html.unescape, read(path.read_text(encoding="utf-8", errors="replace"))))
     if not _SURE <= words:
         raise FileNotFoundError(f"the interface's files under {_REPO} are not all there")
-    return words | _pieces(filter(_NUMBER.search, words), _NUMBER)
+    words |= _pieces(filter(_NUMBER.search, words), _NUMBER)
+    return {word for word in words if any(map(str.isalpha, word))}  # a bare number is an amount, whoever else spells it
 
 
 def own_words() -> Callable[[str, Dict[str, Any]], bool]:
@@ -149,7 +146,8 @@ def own_words() -> Callable[[str, Dict[str, Any]], bool]:
             key = key[len(memory.CODE_PREFIX):]
             if _CODE.fullmatch(key):
                 return True
-        return _pieces([memory.split_scope(key)[0]]) <= words
+        said = _pieces([memory.split_scope(key)[0]])
+        return bool(said) and said <= words
     return ours
 
 
