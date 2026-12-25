@@ -725,7 +725,7 @@ def test_ollama_closing_ps_can_withdraw_density_independently_of_window(install_
     assert ce.resolve_review_token_density(root, model, tokenizer=first.density_scope)[1] == "measured"
 
     target = resolve_target(model, settings)
-    assert is_ollama(target, True, before_send=True)  # use the same previously observed tag
+    assert is_ollama(target, before_send=True)  # use the same previously observed tag
     with ua.usage_scope(scope):
         message, usage = chat(asynchronous=asynchronous, target=target, window=0)
     assert message["content"] == "391" and usage["prompt_tokens"] == 25
@@ -769,7 +769,7 @@ def test_ollama_settlement_does_not_teach_a_pre_wait_manifest(install_http, monk
     evaluated_tokens = 5_600
     server.reply = completed(prompt_eval_count=evaluated_tokens)
     target = dict(TARGET)
-    assert llm_ollama.is_ollama(target, True, before_send=True)
+    assert llm_ollama.is_ollama(target, before_send=True)
     prepared = target_scope(target)
     assert prepared.startswith("tokenizer-v1:ollama:")
 
@@ -803,7 +803,7 @@ def test_ollama_settlement_does_not_teach_a_pre_wait_manifest(install_http, monk
         for operation in ("settle_attempt", "mark_unresolved"):
             monkeypatch.setattr(ua, operation, functools.partial(refuse, operation))
     options = dict(target=target, window=0, messages=[{"role": "user", "content": "ordinary question " * 1_200}],
-                   tools=None, reasoning_effort="high", max_tokens=2048, tool_choice="auto", no_proxy=True)
+                   tools=None, reasoning_effort="high", max_tokens=2048, tool_choice="auto")
 
     async def send_async():
         result = await llm_ollama.chat_ollama_async(**options)
@@ -1014,7 +1014,7 @@ def test_a_request_that_gave_way_is_read_again_even_when_its_slot_is_free_at_onc
 
     server.reply = reply
     with ua.usage_scope(scope):
-        assert llm_ollama.is_ollama(target, True, before_send=True)
+        assert llm_ollama.is_ollama(target, before_send=True)
         if case == "the owner's turn published a load":
             message, usage = chat(target=target, window=0, asynchronous=asynchronous)
             assert message["content"] == "391" and len(server.posts) == 2 and loads == [0, 80_000]
@@ -1039,7 +1039,7 @@ def test_a_compatible_send_that_gave_way_reads_its_route_again_before_its_cut(mo
     monkeypatch.setattr(llm_ollama, "_read_verdict", lambda target, resolve: (
         reads.append(net_transport._SEND_CUT.get()) or ("", "")))
     target = {"provider": "openai-compatible", "base_url": "http://127.0.0.1:8080/v1",
-              "usage_model": "openai-compatible::m", "ollama_probe_no_proxy": True}
+              "usage_model": "openai-compatible::m", "ollama_checked": True}
     llm_ollama_guard.note_check(target, "llama.cpp")  # a local engine, as an earlier send's own check identified it
     assert mc.stated_local_engine(target)
     request = ua.AttemptRequest(model="m", provider="openai-compatible", reservation_usd=.2)
@@ -1141,10 +1141,9 @@ def test_a_refusal_the_server_gave_stays_its_own_when_the_owners_call_arrives_wh
         target = {**TARGET, "base_url": base_url}
         try:
             with ua.usage_scope(scope):
-                assert llm_ollama.is_ollama(target, True, before_send=True)
+                assert llm_ollama.is_ollama(target, before_send=True)
                 outcome["background"] = llm_ollama.chat_ollama(
-                    target, [{"role": "user", "content": "a long read"}], None, "high", 64, "auto", no_proxy=True,
-                    window=0)
+                    target, [{"role": "user", "content": "a long read"}], None, "high", 64, "auto", window=0)
         except BaseException as error:  # the test reads it
             outcome["background"] = error
 
@@ -1232,7 +1231,7 @@ def test_a_queued_send_without_fresh_locality_is_not_cut_for_the_owner(tmp_path,
             outcome["background"] = error
 
     install_http(ollama)
-    assert llm_ollama.is_ollama(target, no_proxy=True, before_send=True) and mc.stated_local_engine(target)
+    assert llm_ollama.is_ollama(target, before_send=True) and mc.stated_local_engine(target)
     other = {**target, "resolved_model": "another-local-model", "usage_model": "openai-compatible::another",
              "ollama_record": {"protocol": "ollama", "local_model": True}}  # another local model of that server
 
@@ -1324,10 +1323,10 @@ def test_a_cold_native_ollama_background_send_that_gave_way_goes_again_and_is_an
         awaited.set(name == "owner")
         target = {**TARGET, "base_url": base_url}
         kwargs = dict(target=target, messages=[{"role": "user", "content": text}], tools=None, reasoning_effort="high",
-                      max_tokens=64, tool_choice="auto", no_proxy=True, window=0)
+                      max_tokens=64, tool_choice="auto", window=0)
         try:
             with ua.usage_scope(scope):
-                assert llm_ollama.is_ollama(target, True, before_send=True)
+                assert llm_ollama.is_ollama(target, before_send=True)
                 message, _usage = (asyncio.run(llm_ollama.chat_ollama_async(**kwargs)) if asynchronous
                                    else llm_ollama.chat_ollama(**kwargs))
             outcome[name] = message["content"]

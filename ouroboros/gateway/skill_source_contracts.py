@@ -136,10 +136,12 @@ class MySkillsResponse(TypedDict, total=False):
 
 
 class SkillCatalogItem(TypedDict, total=False):
-    """One skill a source offers. ``id`` is ``<source_id>/<name>``; ``digest`` names the exact release;
+    """One skill a source offers. ``id`` is ``<source_id>/<name>`` (a registry's, whose names several authors share:
+    ``<source_id>/<author>/<name>``); ``digest`` names the exact release;
     ``signals`` null means no data (never zero); ``installed`` null means not installed, else
     ``{state: installed, version, digest, modified, update_available}`` or ``{state: name_taken,
-    source_id, source_name}``. ``updated_at`` is when the release last changed in its source (a git
+    source_id, source_name}``; ``author_unknown`` marks a registry copy installed before authors were recorded, which
+    may be any author's skill of that name. ``updated_at`` is when the release last changed in its source (a git
     source's newest commit touching it, a registry's update time); absent when unknown. ``type``,
     ``needs_keys`` and ``permissions`` are the release manifest's: absent for a pointer entry, whose manifest
     lies in its author's repository and is read only by the detail or the install.
@@ -185,7 +187,7 @@ class SkillCatalogItem(TypedDict, total=False):
     source_key: Optional[str]  # opaque equality key of this item's source view (see SkillCatalogItem); present, null when unknown
     connects: List[str]  # the services a connector connects ("Slack"), [] for none
     icon: Dict[str, str]  # icon_spec: {kind: host, name} or {kind: svg, svg}; {} for the fallback
-    registry_slug: str  # registry hits only
+    registry_slug: str  # registry hits only: ``<author>/<name>``
     registry_stats: Dict[str, Any]  # registry hits only
 
 
@@ -214,7 +216,7 @@ class SkillCatalogSearchResponse(TypedDict, total=False):
 
 
 class SkillCatalogItemDetailResponse(TypedDict, total=False):
-    """``GET /api/skill-catalog/item/{source_id}/{name}``: the detail sheet. ``uses`` lists what the skill
+    """``GET /api/skill-catalog/item/{source_id}/{name:path}``: the detail sheet. ``uses`` lists what the skill
     can use ({kind: permission|key, id, label}); ``about`` is its SKILL.md text (``about_error`` when the
     files could not be read; ``about_truncated`` when clipped at the preview limit)."""
 
@@ -275,12 +277,18 @@ class SkillPublishPreflightRequest(TypedDict, total=False):
 class SkillUpdateRequest(TypedDict, total=False):
     """``POST /api/skills/{skill}/update``: ``mode`` replace | keep | merge, ``digest`` the candidate
     the dialog showed, ``local_digest`` the local revision it showed (a change refuses).
-    ``skip_review`` is the owner's Update without review, only for replace."""
+    ``skip_review`` is the owner's Update without review, only for replace. ``author`` is whose ClawHub skill
+    the copy follows from now on, when its record names none (``author_needed`` lists them); ``version`` is the
+    release a registry's card showed, which names no digest (absent: the newest), and ``expected_source_key`` its
+    ``source_key``: a copy that updates from another registry refuses (``another_registry``)."""
 
     mode: Required[str]
     digest: str
     local_digest: str
     skip_review: bool
+    author: str
+    version: str
+    expected_source_key: str
 
 
 class SkillUpdateResponse(TypedDict, total=False):

@@ -206,7 +206,7 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
     ({root, relpath, mime, is_image, label}); resolve its relpath under the task
     artifact store, base64-encode it, and emit a text+image_url pair in the SAME
     shape ``_view_image`` uses. At most MAX_LIVE_IMAGE_BLOCKS images are injected
-    live; the rest stay manifest-readable via read_file(root='artifact_store', ...).
+    live; each further one is named in its place with the path that opens it.
     Never raises — a per-file error skips just that image."""
     entries = task.get("attachment_manifest") or task.get("attachment_images")
     drive_root, task_id = task.get("drive_root"), task.get("id")
@@ -232,6 +232,7 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.context_assembly_trace import AttachmentSelection
     from ouroboros.context_budget import MAX_LIVE_IMAGE_BLOCKS
+    from ouroboros.context_images import PAST_LIMIT, image_placeholder
 
     selection = AttachmentSelection(facts)
     try:
@@ -248,9 +249,6 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
                              "not_selected_as_image" if isinstance(entry, dict) else "unreadable_entry")
             blocks.extend([media] if media else [])
             continue
-        if injected >= MAX_LIVE_IMAGE_BLOCKS:
-            selection.record(index, "image_count_limit")
-            continue
         relpath = str(entry.get("relpath") or "").strip()
         if not relpath:
             selection.record(index, "missing_source")
@@ -262,9 +260,14 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
             if not img_path.is_relative_to(artifact_dir.resolve()) or (artifact_dir / relpath).is_symlink():
                 failure = "invalid_source"
                 raise ValueError("image path escapes its staged artifact owner")
+            size = img_path.stat().st_size  # a file that is gone is told below, never promised
+            if injected >= MAX_LIVE_IMAGE_BLOCKS:
+                selection.record(index, "image_count_limit")
+                blocks.append(image_placeholder({"_caption": label, "_source_path": str(img_path), "_evicted_image": PAST_LIMIT}))
+                continue
             # Keep the existing admission budget; exceeding it is visible while
             # the complete original remains accessible through the manifest.
-            if img_path.stat().st_size > 8 * 1024 * 1024:
+            if size > 8 * 1024 * 1024:
                 failure = "image_byte_limit"
                 raise ValueError("image exceeds the 8 MiB automatic attachment read budget")
             raw = img_path.read_bytes()

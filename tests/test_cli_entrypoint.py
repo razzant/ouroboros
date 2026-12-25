@@ -256,6 +256,8 @@ def test_chat_history_without_limit_sends_no_quota(monkeypatch, capsys):
     (["preview", "ouroboros/weather"], "GET", "/api/skill-catalog/item/ouroboros/weather", None),
     (["install", "ouroboros/weather"], "POST", "/api/skill-catalog/install", {"id": "ouroboros/weather"}),
     (["update", "weather"], "POST", "/api/skills/weather/update", {"mode": "replace"}),
+    (["update", "weather", "--author", "steipete"], "POST", "/api/skills/weather/update",
+     {"mode": "replace", "author": "steipete"}),
     (["uninstall", "weather"], "POST", "/api/skills/weather/uninstall", {}),
 ])
 def test_marketplace_hub_alias_uses_source_routes(monkeypatch, hub, command, method, path, body):
