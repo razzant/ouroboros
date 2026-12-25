@@ -105,7 +105,7 @@ With `kind="rules"` the host also keeps the room's ordinary choice (`fallback`) 
 
 ### The contract of a task
 
-A task's contract holds the aim, the constraints, the resources, the budget profile and the acceptance claims, by which its result is judged. Which claims count is worked out at each reading (`effective_acceptance_claims`, §6.5): those given at the start, otherwise the `done_when` of my latest plan. Optional keys such as `input_sources` (§6.3), `review_answer` (§6.1) or `inherited_attachment_paths` (DELEGATED_ADMISSION §3a) are left out unless they are set, so that older contracts keep their exact shape (`task_contract.py`).
+A task's contract holds the aim, the constraints, the resources, the budget profile and the acceptance claims, by which its result is judged. Which claims count is worked out at each reading (`plan_record.acceptance_view`, §6.5): those given at the start, otherwise the `done_when` of my latest plan. Optional keys such as `input_sources` (§6.3), `review_answer` (§6.1) or `inherited_attachment_paths` (DELEGATED_ADMISSION §3a) are left out unless they are set, so that older contracts keep their exact shape (`task_contract.py`).
 
 ### Extensions, models and voice
 
