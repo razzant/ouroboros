@@ -4,6 +4,7 @@ import inspect
 import os
 import pathlib
 import re
+import sys
 import threading
 import time
 
@@ -254,7 +255,7 @@ def test_other_lock_modes_keep_their_stamp_format(tmp_path, monkeypatch, owner_a
     fd = acquire_exclusive_file_lock(path, metadata=pid + rest, owner_aware_stale=owner_aware, timeout_sec=0)
     assert fd is not None
     try:
-        birth = f" birth={process_kernel_birth(os.getpid())}" if owner_aware else ""
+        birth = f" birth={process_kernel_birth(os.getpid())}" if owner_aware and not sys.platform.startswith("linux") else ""
         assert path.read_text(encoding="utf-8") == pid + birth + rest
     finally:
         release_exclusive_file_lock(path, fd)

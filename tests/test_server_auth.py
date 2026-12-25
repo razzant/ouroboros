@@ -512,6 +512,7 @@ class _Install:
     @contextlib.contextmanager
     def start(self, peer=STRANGER):
         self._patch.setattr(server_auth, "_auth_secret_cache", None)
+        self._patch.setattr(server_auth, "_START_ANSWER", None)
         gate = server_auth.NetworkAuthGate(Starlette(routes=[Route("/api/secret", endpoint=_ok)]))
         with TestClient(gate, client=peer) as client:
             yield client
@@ -592,6 +593,17 @@ def test_the_door_is_right_again_as_soon_as_the_settings_are_read(install):
         assert _ask(visitor, x_ouroboros_password="second") == 200
         _damage(install)
         assert [_ask(visitor, x_ouroboros_password=word) for word in ("first", "second")] == [401, 200]
+
+
+def test_a_server_nobody_visited_yet_goes_by_what_its_start_read(install):
+    """The Settings page shows the start's line again and keeps nothing: it could land after a newer answer."""
+    install.save("secret")
+    with install.start() as visitor:
+        assert server_auth.get_network_auth_startup_warning("0.0.0.0") is None
+        install.save("typed later")
+        assert server_auth.get_network_auth_startup_warning("0.0.0.0", shown=True) is None
+        _damage(install)
+        assert [_ask(visitor, x_ouroboros_password=word) for word in ("secret", "typed later")] == [200, 401]
 
 
 def test_a_start_over_unread_settings_says_so_and_never_that_no_password_is_configured(install, caplog):

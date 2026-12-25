@@ -52,17 +52,17 @@ def test_a_number_that_lives_again_frees_the_lock_of_the_dead_one(tmp_path, monk
     """Where the kernel proves nothing (Windows' stamp, a volume without its locks) a settings lock left by a hard death
     was never freed while its number belonged to another program. A living writer still keeps its own."""
     monkeypatch.setattr(platform, "kernel_file_locks_enforced", lambda path: False)
+    monkeypatch.setattr(platform, "_BIRTH_IN_STAMP", True)
     path = tmp_path / "settings.lock"
-    held = platform.acquire_exclusive_file_lock(path, timeout_sec=0, owner_aware_stale=True)
+    os.close(platform.acquire_exclusive_file_lock(path, timeout_sec=0, owner_aware_stale=True))  # died: the file stays
     stamp = path.read_bytes()
     number, birth, _written = stamp.split()
     assert number == b"pid=%d" % os.getpid() and birth.startswith(b"birth=") and len(birth) > 6
     other = birth[:-1] + (b"1" if birth.endswith(b"0") else b"0")
     path.write_bytes(stamp.replace(birth, {"another": other, "its own": birth, "": b"by=an-earlier-version"}[stamped]))
     fd = platform.acquire_exclusive_file_lock(path, timeout_sec=0, stale_sec=0, owner_aware_stale=True)
+    platform.release_exclusive_file_lock(path, fd)
     assert (fd is not None) is taken
-    for owned in (held, fd):
-        platform.release_exclusive_file_lock(path, owned)
 
 
 def test_fresh_lock_of_reaped_process_is_recovered_within_caller_budget(tmp_path):

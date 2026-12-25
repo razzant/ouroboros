@@ -139,7 +139,8 @@ def start_settings(reader) -> tuple[dict, str]:
 
     until, cause, looks = time.monotonic() + _SETTINGS_PATIENCE_SEC, None, 0
     while looks < 2 or isinstance(cause, OSError) and time.monotonic() < until:
-        time.sleep(0.2 if looks else 0)  # a passing refusal (a scanner, a volume that wakes) is asked again
+        if isinstance(cause, OSError):  # a passing refusal (a scanner, a volume that wakes) is asked again
+            time.sleep(0.2)
         looks += 1
         try:
             return skill_settings(reader, strict=True), ""

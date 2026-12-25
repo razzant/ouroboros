@@ -90,6 +90,9 @@ def password_in_force(heard: str | None = None) -> tuple[str | None, Exception |
         return heard, exc
 
 
+_START_ANSWER: str | None = None  # what this server's start read, until the gate has read for itself
+
+
 def _say_unread(failure: Exception) -> None:
     log.warning("The settings could not be read: sign-in from the network goes by what this server read before, and is "
                 "closed where it read nothing yet", exc_info=failure)
@@ -217,6 +220,7 @@ def validate_network_auth_configuration(bind_host: str) -> str | None:
 def get_network_auth_startup_warning(bind_host: str, *, shown: bool = False) -> str | None:
     """The line of a start, ``shown`` again in Settings: there an unread document says nothing of the door, whose
     running gate may have heard an answer."""
+    global _START_ANSWER
     if is_loopback_host(bind_host):
         return None
     digest, unread = password_in_force()
@@ -225,6 +229,8 @@ def get_network_auth_startup_warning(bind_host: str, *, shown: bool = False) -> 
             return None
         _say_unread(unread)
         return SIGN_IN_CLOSED
+    if not shown:
+        _START_ANSWER = digest
     return None if digest else (
         "Server is binding to a non-loopback host without OUROBOROS_NETWORK_PASSWORD. "
         "Access will stay open to the network until a password is configured."
@@ -748,7 +754,8 @@ class NetworkAuthGate:
             if env:
                 digest, unread = password_digest(env), None
             else:
-                digest, unread = await _off_loop(functools.partial(password_in_force, self._answer))
+                heard = _START_ANSWER if self._answer is None else self._answer
+                digest, unread = await _off_loop(functools.partial(password_in_force, heard))
                 if unread is not None and self._unread is None:
                     _say_unread(unread)
             self._answer, self._unread = digest, unread
