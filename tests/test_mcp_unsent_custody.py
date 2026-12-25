@@ -120,7 +120,9 @@ def test_real_manager_keeps_only_unresolved_mcp_duty(tmp_path, monkeypatch, boun
     if phase in {"cleanup_unknown", "after_send", "init_cleanup_error", "store_cleanup_error", "store_after_send", "end_cleanup_unknown"}:
         assert result.status == "error" and len(remaining) == 1
         assert next(iter(remaining.values()))["external_pending"]
-        assert result.meta.get("mcp_call_not_sent") is not True
+        sent = phase in {"after_send", "store_after_send"}  # the others failed before the call, their closing unproven
+        assert result.meta["operation_outcome"] == "unknown" and result.meta["mcp_call_not_sent"] is not sent
+        assert ("The remote outcome is unknown" in result.text) is sent
     else:
         assert not remaining
         assert result.status == {"open": "ok", "end_after_send": "ok", "pause": "blocked", "init_timeout": "timeout",

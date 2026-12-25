@@ -531,7 +531,15 @@ def test_skill_exec_refuses_when_unconfigured(tmp_path, monkeypatch):
     monkeypatch.delenv("OUROBOROS_SKILLS_REPO_PATH", raising=False)
     ctx = _make_ctx(tmp_path)
     result = skill_exec_mod._handle_skill_exec(ctx, skill="x", script="y")
-    assert "SKILLS_UNAVAILABLE" in result
+    assert "SKILLS_UNAVAILABLE" in result and "skill_search" in result
+
+
+def test_a_refusal_says_where_a_skill_is_looked_up(tmp_path, monkeypatch):
+    monkeypatch.delenv("OUROBOROS_SKILLS_REPO_PATH", raising=False)
+    ctx = _make_ctx(tmp_path)
+    _build_skill(ctx.drive_root / "skills" / "external", "notes")
+    missing = skill_exec_mod._handle_skill_exec(ctx, skill="alpha", script="run.py")
+    assert "no installed skill is named 'alpha'" in missing and "list_skills" in missing
 
 
 # ---------------------------------------------------------------------------
