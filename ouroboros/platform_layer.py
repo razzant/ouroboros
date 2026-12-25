@@ -17,7 +17,9 @@ import threading
 import time
 from typing import Any, Callable, List, Optional
 from ouroboros.git_selection import keep_reached_git
-from ouroboros.platform_darwin_abi import local_boot_witness, start_token  # noqa: F401 — platform facade
+from ouroboros.platform_darwin_abi import (  # noqa: F401 — platform facade
+    app_location_labels, is_unstable_macos_app_path, local_boot_witness, start_token,
+)
 from ouroboros.platform_peer import local_connection_peer  # noqa: F401 — platform facade
 from ouroboros import platform_tcp_owner as windows_tcp_owner  # noqa: F401 — loopback TCP owner / owner-only paths
 from ouroboros.platform_process_target import (  # noqa: F401 — platform facade
@@ -488,19 +490,17 @@ def open_path_external(path: pathlib.Path) -> None:
         subprocess.Popen(["xdg-open", str(target)], env=host_environment())
 
 
-def app_location_labels(path) -> list:
-    """What is measured about where an app copy runs: ``translocated`` (an ``AppTranslocation`` path component),
-    ``read-only mount`` (``statvfs`` sets ``ST_RDONLY``; a path that cannot be measured gets no label)."""
-    labels = ["translocated"] if any("AppTranslocation" in pathlib.Path(p).parts for p in (path, os.path.realpath(path))) else []
-    try:
-        return labels + (["read-only mount"] if os.statvfs(path).f_flag & os.ST_RDONLY else [])
-    except (OSError, AttributeError):  # Windows has no statvfs
-        return labels
+def windows_process_search_paths() -> tuple[str, str, str, str, str | None] | None:
+    """Current Windows process's executable path, cwd, system and Windows directories, and native PATH.
 
-
-def is_unstable_macos_app_path(path: pathlib.Path) -> bool:
-    """Whether an app copy is translocated or on a read-only mount (a disk image); a writable volume is not."""
-    return bool(app_location_labels(path))
+    Callers select this only for Windows. A failed observation returns None, not an empty directory set.
+    """
+    with contextlib.suppress(ImportError, OSError):
+        import win32api
+        with contextlib.suppress(win32api.error):
+            return (win32api.GetModuleFileName(0), os.getcwd(), win32api.GetSystemDirectory(),
+                    win32api.GetWindowsDirectory(), win32api.GetEnvironmentVariable("PATH"))
+    return None
 
 
 def ensure_windows_user_path(path: pathlib.Path) -> None:
