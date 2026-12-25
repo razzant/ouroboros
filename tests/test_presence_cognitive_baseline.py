@@ -1,8 +1,8 @@
 """An admitted presence conversation keeps its own memory, and nothing more.
 
-The ceiling is compiled from the reviewed profile plus one constant set: the
-tools by which this mind reads and revises what it knows
-(`tool_capabilities.COGNITIVE_MEMORY_TOOL_NAMES`). The baseline adds no
+A saved ceiling was compiled from the reviewed profile plus one constant set:
+the tools by which this mind reads and revises what it knows
+(`frozen_presence_authority.COGNITIVE_BASELINE`). The baseline adds no
 authority to act outside the mind, it is covered by the ceiling digest, and it
 never displaces a selection the profile authored with argument bindings.
 """
@@ -14,7 +14,7 @@ import json
 import pytest
 
 from ouroboros.presence_authority import PresenceAuthorityError, apply_presence_argument_bindings, presence_ceiling_allows_tool, presence_ceiling_from_payload, presence_ceiling_payload
-from tests.frozen_presence_authority import build_presence_capability_ceiling
+from tests.frozen_presence_authority import COGNITIVE_BASELINE, build_presence_capability_ceiling
 from tests.frozen_presence_capabilities import (
     PresenceArgumentBinding,
     PresenceProfileResolution,
@@ -22,7 +22,6 @@ from tests.frozen_presence_capabilities import (
     PresenceToolTarget,
 )
 from tests.frozen_presence_runtime import ResolvedPresenceRuntime
-from ouroboros.tool_capabilities import COGNITIVE_MEMORY_TOOL_NAMES
 from ouroboros.tools.registry import ToolContext
 
 
@@ -54,9 +53,9 @@ _OWN_WORK = {"get_task_result", "recent_tasks", "tell_task"}
 def test_profile_without_tool_selections_still_carries_its_own_memory():
     ceiling = _ceiling()
 
-    assert [grant.name for grant in ceiling.tool_grants] == sorted(COGNITIVE_MEMORY_TOOL_NAMES | _OWN_WORK)
-    assert all(grant.bindings == () for grant in ceiling.tool_grants if grant.name in COGNITIVE_MEMORY_TOOL_NAMES)
-    for name in COGNITIVE_MEMORY_TOOL_NAMES:
+    assert [grant.name for grant in ceiling.tool_grants] == sorted(COGNITIVE_BASELINE | _OWN_WORK)
+    assert all(grant.bindings == () for grant in ceiling.tool_grants if grant.name in COGNITIVE_BASELINE)
+    for name in COGNITIVE_BASELINE:
         assert presence_ceiling_allows_tool(ceiling, name)
 
 
@@ -81,7 +80,7 @@ def test_a_selected_baseline_tool_keeps_the_profile_authored_bindings():
     assert [(item.argument_path, item.static_value) for item in grant.bindings] == [
         (("scope",), "global"),
     ]
-    assert [item.name for item in ceiling.tool_grants] == sorted(COGNITIVE_MEMORY_TOOL_NAMES | _OWN_WORK)
+    assert [item.name for item in ceiling.tool_grants] == sorted(COGNITIVE_BASELINE | _OWN_WORK)
 
     ctx = ToolContext(
         repo_dir=None,
