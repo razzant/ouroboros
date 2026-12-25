@@ -156,7 +156,7 @@ The data folder of a forked or an empty task is `state/headless_tasks/<task_id>/
 
 ### Data layout (`~/Ouroboros/`)
 
-The launcher uses this folder unless a setting names another one (§7). So does a server started from source without a launcher: only its code comes from its own checkout. The tree helps to find things and gives no right to delete them. `docs/PERSISTENCE.md` says of each lasting file in `data/` who writes it, in which form, how long it stays and what is lost when it is deleted while the server is stopped (the column "Reset"). What only the Android app writes is named above (**Updating the Android app**).
+The launcher uses this folder unless a setting names another one (§7). So does a server started from source without a launcher: only its code comes from its own checkout. The tree helps to find things and gives no right to delete them. `docs/PERSISTENCE.md` says of each lasting file in `data/` who writes it, in which form, how long it stays and what is lost when it is deleted while the server is stopped (the column "Reset").
 
 ```
 ~/Ouroboros/
@@ -274,7 +274,9 @@ The launcher uses this folder unless a setting names another one (§7). So does 
 └── ouroboros.pid ← lock of the running launcher; a crash releases it
 ```
 
-Whoever changes this tree: `scripts/regenerate_inventories.py --show data-layout` searches the repository and the text of my code for the last literal name in each line. That proves neither the whole path nor who owns it.
+The tree leaves out what only the Android app writes; that is named under **Updating the Android app** above.
+
+Whoever changes this tree: `scripts/regenerate_inventories.py --show data-layout` searches the names of all tracked files and the text of my running program, not that of `android/`, for the last literal name in each line. That proves neither the whole path nor who owns it.
 
 ### Code navigation
 
