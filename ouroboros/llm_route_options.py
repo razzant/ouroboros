@@ -92,7 +92,9 @@ def routing_rule(raw: Any) -> Optional[Dict[str, Any]]:
     says so, None for one nobody can use (a brace lost, a preset misspelled, a host's bare name)."""
     if isinstance(raw, dict):
         return copy.deepcopy(raw)
-    raw = str(raw or "").strip()
+    if not isinstance(raw, (str, type(None))):
+        return None
+    raw = (raw or "").strip()
     if raw.lower() in {"", "0", "false", "no", "off", "none", "null"}:
         return {}
     preset = _OR_PROVIDER_PRESETS.get(raw.lower())

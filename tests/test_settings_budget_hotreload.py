@@ -132,7 +132,7 @@ def test_settings_post_refuses_a_provider_rule_nobody_can_use(monkeypatch, tmp_p
     client = _settings_client(monkeypatch, tmp_path, current)
     for good in ("repro", '{"data_collection": "deny"}'):
         assert client.post("/api/settings", json={key: good}).status_code == 200 and current[key] == good
-    for bad in ('{"data_collection": "deny"', "{'data_collection': 'deny'}", "resiliance", "[1]"):
+    for bad in ('{"data_collection": "deny"', "{'data_collection': 'deny'}", "resiliance", "[1]", []):
         resp = client.post("/api/settings", json={key: bad})
         assert resp.status_code == 400 and resp.json()["error"].startswith(f"{key} must be a preset"), (bad, resp.text)
         assert current[key] == '{"data_collection": "deny"}'

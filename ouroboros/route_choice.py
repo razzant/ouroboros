@@ -12,9 +12,9 @@ stops every task's next send. The read has ``skill_settings()`` semantics (the f
 ``skill_environ()``: an operator's own variable still stands in for a key the document leaves
 unset; this process tree's own mirrored values never do, so a key the owner cleared cannot come
 back from a reused worker's environment), memoised behind the document's stat and the operator
-variables. A document that exists but cannot be read makes credential keys unavailable; nothing
-answers from stale env. A process with no saved document (an operator-run one) has nothing to
-resurrect and keeps reading its environment as every other key. An absent key is not an empty one:
+variables. A document that exists but cannot be read makes provider keys unavailable, never read from stale env; the
+GitHub token stays as the task began: without one ``gh`` acts as its own sign-in, another person. A process with no
+saved document (an operator-run one) keeps reading its environment as every other key. An absent key is not an empty one:
 only a key the document holds answers for itself. A live owner choice for a role replaces its
 configured route (``model_slots.route_binding``), and a deployment policy's managed key is read last,
 as the policy lets it (``settings_integrity.runtime_setting``). Every other setting keeps the
