@@ -125,7 +125,8 @@ _START_TASK_DESCRIPTION = (
     "move_to_project places it, with the same id. Memory of past work is not evidence that an artifact still exists; one "
     "cheap probe (list_skills, list_files) shows it. The work starts in this room, in the one that project_id names (from "
     "list_projects), or by project_name in the active room that was made under that name and still has it, else in a new one. "
-    "A room that was renamed, converted or made otherwise needs its id: its title as project_name would make a second room."
+    "A room that was renamed, converted or made otherwise needs its id: its title as project_name would make a second room. "
+    "From a Presence conversation or work acting for a place, destination is required; elsewhere it is omitted."
 )
 
 
@@ -152,7 +153,7 @@ _ROOT_EFFORT_PARAM = {"type": "string", "enum": list(EFFORT_SCALE), "description
 _START_CHOICE_PARAMS = {
     "reasoning_effort": _ROOT_EFFORT_PARAM,
     "destination": {"type": "string", "enum": ["place", "owner"], "description": (
-        "Presence callers only, and required of them. 'place': this place's work, which may answer its conversation. "
+        "Presence callers only. 'place': this place's work, which may answer its conversation. "
         "'owner': my human's own private work, asked for by their answer to a private question; it runs as their ordinary "
         "work in Main or a Project chosen here without an automatic place reply; the place can still read and stop it. That "
         "root schedules its own follow-ups.")},

@@ -819,7 +819,8 @@ def test_both_schemas_and_the_retry_notice_name_the_destination(tmp_path):
     properties = tool.schema["parameters"]["properties"]
     assert properties["destination"]["enum"] == ["place", "owner"] and "owner_quote" in properties
     assert set(tool.schema["parameters"]["required"]) == {"objective", "title"}  # ordinary callers keep their call
-    assert properties["destination"]["description"].startswith("Presence callers only, and required of them.")
+    # In the lead: on a route without room for every field this one's own text is left out.
+    assert "destination is required; elsewhere it is omitted" in tool.schema["description"]
     assert "schedules its own follow-ups" in properties["destination"]["description"]
     [schedule] = [entry for entry in schedule_tools() if entry.name == "schedule_followup"]
     properties = schedule.schema["parameters"]["properties"]
