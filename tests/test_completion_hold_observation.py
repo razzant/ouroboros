@@ -236,6 +236,38 @@ def test_a_park_its_owner_ends_keeps_its_recorded_hold(turn):
     assert canonical_holds_now(turn.root) == [(1, "prose", "left_review_wait", "parked", None)]
 
 
+@pytest.mark.parametrize("came", ["nothing", "a_note", "words", "words_and_a_wrap_up"])
+def test_an_answer_a_restart_cut_is_read_by_its_author_before_what_came_since(tmp_path, came):
+    """Prose that was ready when the work stopped stands in the saved state, not in the transcript. Nothing came since: it
+    goes, and the transcript stays as it was. Something came: its author reads the answer where it was written, then what
+    came, then that the answer was not sent. It would otherwise answer the new row alone, and the report would be lost."""
+    from ouroboros.loop_completion_schema import drain_before_completion
+    from tests.test_acceptance_preparation_loop import _delivery_ctx
+
+    trace = {"tool_calls": [], "reasoning_notes": []}
+    registry, limit_ctx = _delivery_ctx(tmp_path, trace)
+    kept = loop._replace_delivery_candidate(registry, limit_ctx, trace, "The long report.", control="candidate")
+    facts_of = {"nothing": {}, "a_note": {"agent_note": True}, "words": {"restored_owner_input_changed": True},
+                "words_and_a_wrap_up": {"restored_owner_input_changed": True, "finalize_now": "owner_requested_finalization"}}
+
+    def drain(messages, *_args, **_kwargs):
+        if came != "nothing":
+            messages.append({"role": "user", "content": "What came since."})
+        return dict(facts_of[came])
+
+    before = list(limit_ctx.messages)
+    drain_before_completion(registry, limit_ctx, pending_candidate=True, drain=drain)
+    if came == "nothing":
+        assert limit_ctx.messages == before
+        return
+    assert limit_ctx.messages[:len(before)] == before
+    assert limit_ctx.messages[len(before)] == {"role": "assistant", "content": "The long report."}
+    said = "\n".join(str(row["content"]) for row in limit_ctx.messages[len(before) + 1:])
+    assert said.count("The answer was not sent.") == 1 and said.index("What came since.") < said.index("Completion held: ")
+    assert f"answer_sha256={kept.content_sha256}" in said
+    assert ("write the whole answer" in said) is (came == "words"), "a Wrap up's own prompt says how its call answers"
+
+
 @pytest.mark.parametrize("cause, came", [("owner_input_changed", "mine"), ("owner_input_changed", "carried"),
                                          ("owner_input_changed", "chosen"), ("quiet_selection_lost", "")])
 def test_a_resumed_candidate_hold_is_attributed_to_the_resume(tmp_path, cause, came):
@@ -260,7 +292,7 @@ def test_a_resumed_candidate_hold_is_attributed_to_the_resume(tmp_path, cause, c
 
     # The next words are the model's own again: an older choice never ends the work over them, and it is told so.
     assert getattr(registry._ctx, "_completion_selected", None) is None
-    assert ("The answer was not sent." in str(limit_ctx.messages)) is (came == "chosen")
+    assert ("The answer was not sent." in str(limit_ctx.messages)) is bool(came)
     [row] = holds(tmp_path)
     assert facts(row) == (1, "resume", cause, None, sha("Saved answer"))
     assert row["task_id"] == "parent1" and row["candidate_revision"] == candidate.revision
@@ -477,6 +509,7 @@ def test_a_stop_pressed_beside_new_words_still_ends_the_work_whichever_drain_rea
         assert ("it has not read them" in str(usage.get("terminal_host_notice"))) is unanswered
     last = json.dumps(turn.calls[1], ensure_ascii=False)
     assert said in last and "[OWNER_STOP]" in last
+    assert "The answer was not sent." in last and "Your next answer needs no separate selection" not in last
 
 
 def test_words_carried_into_a_cut_wait_are_read_before_a_helpers_kept_answer_leaves(tmp_path, monkeypatch):

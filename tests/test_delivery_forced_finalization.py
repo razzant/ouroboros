@@ -1360,7 +1360,7 @@ def test_second_forced_owner_arrival_returns_exact_resume_fallback(tmp_path, mon
 
 
 @pytest.mark.parametrize("rail", ["round_limit", "grace", "owner_stop", "owner_stop_window", "budget", "hard_budget",
-                                  "timeout_repeat", "deadline_in_a_failed_round", "tools"])
+                                  "timeout_repeat", "deadline_in_a_failed_round", "stop_now_over_a_notice", "tools"])
 def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_words_overtook(tmp_path, monkeypatch, rail):
     """My human wrote after the answer was complete, and the work ends: its last call gives nothing, or there is no time
     or money for one. The complete answer goes out under the host's own line, which says what it was written before. The
@@ -1385,6 +1385,8 @@ def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_wor
     monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_args, **_kwargs: (None, 0.0))
     if rail == "owner_stop_window":
         monkeypatch.setattr(loop_round_limits, "_owner_stop_window_elapsed", lambda _ctx: True)
+    if rail == "stop_now_over_a_notice":  # a refusal left its own record; the stop won and speaks for itself
+        ctx.accumulated_usage["host_notice_row"] = {"text": "Paused.", "record": "The billing authority cannot be read."}
     if rail == "timeout_repeat":  # a sentence beside later work is no answer to put in the kept one's place
         ctx.messages.append({"role": "assistant", "content": "Now the prices."})
         ctx.accumulated_usage[TIMEOUT_REPEAT_KEY] = {"owed": True}
@@ -1399,7 +1401,8 @@ def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_wor
                 "root budget closed", limit_scope="root", root_task_id="parent1"), exit_ctx, limit_ctx=ctx),
             "timeout_repeat": lambda: loop._forced_final_answer(ctx, prompt="[DEADLINE]", fallback_text="Time is up.",
                                                                 reason_code="deadline_local"),
-            "deadline_in_a_failed_round": lambda: loop._handle_provider_unavailable(ctx, error_kind="deadline_exhausted")}
+            "deadline_in_a_failed_round": lambda: loop._handle_provider_unavailable(ctx, error_kind="deadline_exhausted"),
+            "stop_now_over_a_notice": lambda: loop_round_limits._handle_direct_turn_hard_stop(ctx)}
     ends["owner_stop_window"] = ends["owner_stop"]
     end = ends.get(rail, lambda: loop_round_limits._handle_round_limit(ctx))
     since = "the work last changed" if rail == "tools" else "the newest words arrived"
@@ -1412,8 +1415,7 @@ def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_wor
     assert (seen["role"], seen["text"]) == ("system", text)
     registry._ctx._delivery_candidate = kept
     kept.quiet = True
-    text, usage, _trace = end()
-    assert "report" not in text or usage["wake_silent"]
+    assert "report" not in end()[0]
 
 
 @pytest.mark.parametrize("met, line", [

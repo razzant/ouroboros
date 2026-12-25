@@ -269,7 +269,8 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
         if getattr(ctx, "_completion_selected", None) is not None:  # its finish, whose diagram repair was cut, goes with it
             hold_selection_for_context(tools, limit_ctx, origin="resume", words=("owner_input_changed",))
             return None
-        owe_revision(tools, limit_ctx, limit_ctx.llm_trace)
+        if ctx._delivery_candidate.finalization_control != "owner_revision_required":  # else its author was told
+            owe_revision(tools, limit_ctx, limit_ctx.llm_trace)
         observe_completion_hold(tools, limit_ctx, "resume", "owner_input_changed")
         return None
     from ouroboros.delivery_facts import note_checked, offer_checked
@@ -586,7 +587,7 @@ def _provider_unavailable_result(
     try:
         text, usage, llm_trace = _forced_final_answer(
             ctx, prompt=prompt,  # a deadline's own line: an answer it finds overtaken stands quoted under it
-            fallback_text=host_text() if is_deadline_exhausted and candidate is not None and not candidate.quiet else fallback,
+            fallback_text=host_text() if is_deadline_exhausted and candidate is not None else fallback,
             reason_code="deadline_local" if is_deadline_exhausted else "provider_unavailable",
             provider_terminal=not is_deadline_exhausted,
             fallback_host_words=None if is_deadline_exhausted else not salvaged,

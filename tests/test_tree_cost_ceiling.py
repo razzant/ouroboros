@@ -1212,11 +1212,12 @@ class TestWrapupAffordabilityRail:
                 {
                     "type": "image_url",
                     "image_url": {"url": "data:image/png;base64,aaa"},
-                    "_caption": "wire caption",
+                    "_caption": "[image: photo.png]",
                 },
             ],
         }]
         monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "caption")
+        monkeypatch.setattr("ouroboros.vision_routing._caption_for_block", lambda *_a, **_k: ("wire caption", ""))
         monkeypatch.setattr(
             "ouroboros.loop._loop_tree_accounting", lambda **_k: {"settled_usd": 20.0, "accounted_usd": 20.0},
         )

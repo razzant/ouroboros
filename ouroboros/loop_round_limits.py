@@ -11,7 +11,6 @@ import json
 import copy
 import pathlib
 import queue
-import time
 
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -225,9 +224,10 @@ def _drain_incoming_messages(
     _owner_msg_seen: set,
     owner_ctx: Any = None,
     defer_content_ack: bool = False,
-    place_live_runs: bool = False,
+    place_live_runs: bool = False, closing: bool = False,
 ) -> Dict[str, Any]:
-    """Injects dialogue; returns typed keys: controls to act on and facts of this delivery.
+    """Injects dialogue; returns typed keys: controls to act on and facts of this delivery. ``closing``: the read before
+    an answer leaves (``owner_mailbox.read_before_close``).
 
     ``defer_content_ack``: transcript content (including closure reasons) is ACKed once
     a saved state holds it (``working_checkpoint``: the next ``ready`` save, a
@@ -285,19 +285,17 @@ def _drain_incoming_messages(
         from ouroboros.owner_mailbox import (
             KIND_CARD_INPUT, KIND_FINALIZE_NOW, KIND_HURRY, KIND_OWNER_MODEL, KIND_OWNER_PAUSE, KIND_OWNER_TEXT,
             KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED, KIND_TASK_MESSAGE, PROVENANCE_AGENT_NOTE, acknowledge_transcript_entry,
-            asks_this_work, deliver_quiz_answer, drain_owner_entries,
+            asks_this_work, deliver_quiz_answer, drain_owner_entries, read_before_close,
         )
         from ouroboros.loop_messages import append_addressed_task_message
 
         if owner_ctx:
             owner_ctx._loop_mailbox_seen_ids = _owner_msg_seen
         attempt = getattr(owner_ctx, "task_attempt", None) or (1 if owner_ctx is not None else None)
-        for pause in (0, 0.05, 0.25, 1.0):  # a failed read is tried again: it may hide the words a ready answer waits for
-            time.sleep(pause)
-            entries = drain_owner_entries(drive_root, task_id, _owner_msg_seen, attempt, _read_status=(status := {}))
-            if not status.get("read_failed"):
-                break
-        else:
+        status = {}
+        entries = (read_before_close if closing else drain_owner_entries)(
+            drive_root, task_id, _owner_msg_seen, attempt, _read_status=status)
+        if status.get("read_failed"):
             controls["mailbox_read_failed"] = True
         for entry in entries:
             kind = entry.get("kind") or KIND_OWNER_TEXT

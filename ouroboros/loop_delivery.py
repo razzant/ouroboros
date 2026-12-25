@@ -351,6 +351,7 @@ def _publish_delivery_candidate(
         "degraded_reason": candidate.degraded_reason,
         "owner_source_sha256": candidate.owner_source_sha256,
         "owner_source_current": not delivery_seal.words_overtook(tools._ctx, candidate),
+        "overtaken": candidate.overtaken,
         "subject_sha256": subject,
         **({} if subject else {"evidence_status": "unavailable"}),
     }
@@ -452,6 +453,17 @@ def _live_delivery_candidate(ctx: _RoundLimitContext) -> Optional[DeliveryCandid
             return candidate
     candidate = getattr(ctx, "delivery_candidate", None)
     return candidate if isinstance(candidate, DeliveryCandidate) else None
+
+
+def unread_by_last_call(ctx: _RoundLimitContext, llm_trace: Dict[str, Any]) -> bool:
+    """A row or files reached the transcript during the very last call: what it wrote goes out without having read them,
+    and says so. True when this marks it."""
+    gone = _live_delivery_candidate(ctx)
+    if gone is None:
+        return False
+    marked, gone.overtaken = not gone.overtaken, True
+    _loop()._publish_delivery_candidate(ctx.tools, gone, llm_trace)
+    return marked
 
 
 def quoted_kept_answer(ctx: _RoundLimitContext) -> str:
@@ -1316,7 +1328,7 @@ def _no_tool_final_answer(
                     follow_loop_admission(tools._ctx, False)  # a remote Host's view closes before the drain reads
                 post_controls = _loop()._drain_incoming_messages(
                     messages, incoming_messages, limit_ctx.drive_root, limit_ctx.task_id,
-                    limit_ctx.event_queue, owner_msg_seen, owner_ctx=tools._ctx, defer_content_ack=True,
+                    limit_ctx.event_queue, owner_msg_seen, owner_ctx=tools._ctx, defer_content_ack=True, closing=True,
                 )
         if provisional_assistant is not None and messages[-1] is provisional_assistant:
             messages.pop()
@@ -1337,7 +1349,7 @@ def _no_tool_final_answer(
             solving_again(release_seal=sealed)
             if sealed:
                 emit_progress("An owner follow-up reopened the sealed task; Main decides about the retained answer.")
-            owe_revision(tools, limit_ctx, llm_trace, sealed=sealed)
+            owe_revision(tools, limit_ctx, llm_trace, sealed=sealed, last_call=bool(pressed))
             held("owner_followup", "" if grown else "owner_carried")
             if not pressed:
                 return None
@@ -1372,8 +1384,7 @@ def _no_tool_final_answer(
                 messages.append({"role": "assistant", "content": candidate.full_text})
             tell_held(tools, messages, *(
                 ("some of this work's evidence could no longer be read", " Choose it again, or restate it with the gap.")
-                if incomplete else ("this work's evidence changed (later work, a helper's result, a review, a stopped service)",
-                                    " Choose it again only if it still holds.")))
+                if incomplete else ("this work's evidence changed", " Choose it again only if it still holds.")))
             from ouroboros.delivery_facts import evidence_notice_control
             _loop()._arm_delivery_control(tools, limit_ctx, llm_trace,
                                           control=evidence_notice_control(evidence_revision, evidence_fingerprint))
@@ -1440,7 +1451,7 @@ def finish_completed_stop(tools: ToolRegistry, ctx: Any, emit_progress: Any,
     if request.get("action") != "stop":
         return None
     controls = _loop()._drain_incoming_messages(ctx.messages, ctx.incoming_messages, ctx.drive_root,
-        ctx.task_id, ctx.event_queue, ctx.owner_msg_seen, owner_ctx=tools._ctx, defer_content_ack=True)
+        ctx.task_id, ctx.event_queue, ctx.owner_msg_seen, owner_ctx=tools._ctx, defer_content_ack=True, closing=True)
     from ouroboros.deadline_utils import dispatch_window_remaining_sec
     from ouroboros.loop_completion_schema import hold_selection_for_context
     reason = str(controls.get("finalize_now") or "").splitlines()

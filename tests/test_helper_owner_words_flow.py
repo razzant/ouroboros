@@ -632,11 +632,13 @@ def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_
     assert not drain_owner_entries(tmp_path, "sealed")
 
 
-@pytest.mark.parametrize("rail", ["one_turn", "two_turns", "provider_outcome_unknown"])
+@pytest.mark.parametrize("rail", ["one_turn", "one_turn_asking_for_a_tool", "two_turns", "provider_outcome_unknown"])
 def test_the_forced_rail_never_replaces_a_helpers_final_with_the_fallback_for_a_carried_row(tmp_path, monkeypatch, rail):
     """A carried row read after the forced call is no directive: a one-turn rail keeps the forced final, a two-turn
     rail asks once more with the row in view, and a two-turn rail whose forced call left the provider outcome
-    unknown keeps its draft; none buys the resume or the no-resend fallback, and the corpus does not grow."""
+    unknown keeps its draft, as one does whose call still asked for a tool; none buys the resume or the no-resend
+    fallback, and the corpus does not grow. No program reads a number out of an answer that has not read the row."""
+    from ouroboros.outcomes import selected_final_answer
     from tests.test_delivery_forced_finalization import _forced_test_context
     incoming = queue.Queue()
     loop, registry, ctx, _trace = _forced_test_context(tmp_path, incoming=incoming)
@@ -654,18 +656,21 @@ def test_the_forced_rail_never_replaces_a_helpers_final_with_the_fallback_for_a_
         else:
             assert any(_carried_line(row, address) in str(m.get("content")) for m in messages)
             assert "[FORCED_OWNER_REFRESH]" in str(messages[-1]["content"])
-        return {"role": "assistant", "content": f"forced draft {calls}"}, 0.0
+        asks = {"tool_calls": [{"id": "more", "type": "function", "function": {"name": "chat_history", "arguments": "{}"}}]}
+        return {"role": "assistant", "content": f"forced draft {calls}\nFINAL ANSWER: 100",
+                **(asks if rail == "one_turn_asking_for_a_tool" else {})}, 0.0
 
     monkeypatch.setattr(loop, "call_llm_with_retry", forced_model)
     from ouroboros.loop_messages import owner_source_sha256
     corpus = owner_source_sha256(registry._ctx)
     text, usage, returned_trace = loop._forced_final_answer(
         ctx, prompt="finalize", fallback_text="fallback", reason_code="round_limit",
-        single_semantic_turn=rail == "one_turn")
+        single_semantic_turn=rail.startswith("one_turn"))
     read = rail == "two_turns"  # a reply that is the last one goes without the row, and says so to whoever gets it
     assert ("it has not read them" in str(usage.get("terminal_host_notice"))) is not read
     assert returned_trace["delivery_candidate"]["owner_source_current"] is read
-    assert calls == (2 if rail == "two_turns" else 1) and text == f"forced draft {calls}"
+    assert calls == (2 if rail == "two_turns" else 1) and text == f"forced draft {calls}\nFINAL ANSWER: 100"
+    assert selected_final_answer(text, returned_trace) == ("100" if read else "")
     assert "Resume the task" not in text and "blind resend" not in text
     assert returned_trace["forced_finalization"].get("source") not in {"late_owner_directive_requires_resume",
                                                                         "provider_outcome_unknown_no_resend"}

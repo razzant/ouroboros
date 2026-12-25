@@ -902,7 +902,6 @@ def test_restored_answer_observes_new_owner_clarification(tmp_path, monkeypatch,
     messages = _plan().messages_for("max") + [{"role": "user", "content": "Prepare a compact chart."}]
     trace = {"tool_calls": []}
     if tail == "candidate":
-        messages.append({"role": "assistant", "content": original})
         first._ctx._delivery_candidate = DeliveryCandidate(original, sha256(original.encode()).hexdigest(), 1, 0, "", {})
     else:
         arguments = {"action": "finish", "answer": original}
