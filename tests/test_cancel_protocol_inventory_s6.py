@@ -234,9 +234,9 @@ SETTLE_INTENT_CALLERS = {
 # each with the reason there is nothing to deliver.
 NO_DELIVERABLE_LANES = {
     'supervisor/task_lifecycle.py::_finish_captured_pending':
-        'cancelled before it ever started: no answer exists',
+        'no worker held it: what a parked one had saved rides on its result (prepare_stop), and one that never ran has no answer',
     'supervisor/workers.py::_settle_cancelled_pending_row':
-        'dropped before assignment; the salvage receipt belongs to custody',
+        'dropped before assignment, never started; a row that may have run is left to its Stop custody',
     'supervisor/queue_snapshot.py::_restore_retained':
         'restore-time reconciliation of a task cancelled while the server was down',
     'supervisor/queue_snapshot.py::_refuse_restore_invalid_fences':

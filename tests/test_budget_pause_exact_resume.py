@@ -1036,7 +1036,7 @@ def test_resume_consumes_grant_restores_cognition_and_never_reexecutes(tmp_path,
     # delegated run at Resume time, so the pause row's stale "run-1" must NOT resurface.
     assert "Delegated runs this task holds (re-observed at this Resume):\n- none" in notice
     assert "run-1" not in notice
-    assert "never start a second writer" in notice
+    assert "never start a second writer" not in notice, "nothing runs, so there is no writer to keep clear of"
     fresh = budget_pause.budget_pause_row(tmp_path, "loop-1")["external_runs"]
     assert fresh["custody_read"] == "ok" and fresh["runs"] == []
     consumed = budget_pause.budget_pause_row(tmp_path, "loop-1")
@@ -1075,8 +1075,8 @@ def test_resume_labels_a_pause_time_run_list_as_not_re_observed(tmp_path, monkey
                                    budget_remaining_usd=5.0)
     notice = messages[-1]["content"]
     assert "(as recorded at the pause, NOT re-observed)" in notice
-    assert "run-1: stop_requested" in notice
-    assert "never start a second writer" in notice
+    assert ("run-1: stop_requested (stop outcome: requested); it may still be running; never start a second writer over it"
+            in notice)
 
 
 def test_load_refuses_foreign_or_missing_grant(tmp_path, monkeypatch):

@@ -50,7 +50,10 @@ def _files_gateway(page, extra=()):
         "uploads": 0, "upload_error": "Upload refused.", "directories": [], "deleted": [],
         "hold_navigation": False, "pending_navigation": [],
         "hold_operation": "", "pending_operations": [], "transfers": [], "list_paths": [], "upload_paths": [],
+        "created": [],  # each upload's folder, name and text; a new file's Save is one
+        "taken": set(),  # names an upload finds in its folder and is refused for
         "content": {},  # a file's text as another client saved it meanwhile
+        "links": {},  # an entry that is a link, and the file it leads to: a read answers with that one
         "sizes": {},  # explicit byte counts for cases that exercise units
         "folders": {"docs": []},
         "truncated": False,  # the folder listed holds only part of its entries
@@ -83,6 +86,7 @@ def _files_gateway(page, extra=()):
             else:
                 route.fulfill(json=data)
         elif url.path.endswith("/read"):
+            path = fixture["links"].get(path, path)
             if path == "unreadable.txt":
                 route.fulfill(status=403, json={"error": "File is unavailable."})
                 return
@@ -120,15 +124,24 @@ def _files_gateway(page, extra=()):
         elif url.path.endswith("/upload"):
             fixture["uploads"] += 1
             body = route.request.post_data_buffer.decode("utf-8")
-            fixture["upload_paths"].append(re.search(r'name="path"\r\n\r\n([^\r]*)', body).group(1))
+            sent = dict(re.findall(r'name="(path|name)"\r\n\r\n([^\r]*)', body))
+            text = re.search(r'filename="[^\r]*\r\n(?:[^\r]+\r\n)*\r\n(.*?)\r\n--', body, re.S).group(1)
+            fixture["upload_paths"].append(sent["path"])
+            fixture["created"].append({**sent, "content": text})
             if fixture["conflict"]:
                 route.fulfill(status=409, json=fixture["conflict"])
             elif fixture["upload_error"]:
                 route.fulfill(status=400, json={"error": fixture["upload_error"]})
+            elif sent["name"] in fixture["taken"]:
+                route.fulfill(status=409, json={"error": f'File already exists: {sent["name"]}',
+                                                "code": "path_already_exists", "name": sent["name"]})
             else:
-                names.append("upload.txt")
-                data = {"path": "upload.txt", "name": "upload.txt", "size": 11}
-                if fixture["hold_operation"] == "upload":
+                landed = "upload.txt" if sent["name"] in names else sent["name"]  # one row more, whatever was dropped
+                names.append(landed)
+                data = {"path": landed, "name": landed, "size": len(text.encode("utf-8"))}
+                if fixture["hold_write"]:
+                    fixture["pending"].append(route)
+                elif fixture["hold_operation"] == "upload":
                     fixture["pending_operations"].append((route, data))
                 else:
                     route.fulfill(json=data)
@@ -199,7 +212,8 @@ MARKED = "Отчёт <b>x {name} {detail} $& $1.txt"
 LEAKS = ("Отчёт", "<b>", "$&", "$1")  # in no key and no context a page reports: a report names a template, never a name
 SENTINEL = "ПЕРЕПИСАНО ОВЕРЛЕЕМ"
 # Words of Files an install in Russian knows. Left out on purpose: "File already exists: {name}",
-# "Uploading {name} into {path}…" and "Opened {name} externally." (templates its memory lacks).
+# "Uploading {name} into {path}…" and COPY_OPENED (templates its memory lacks).
+COPY_OPENED = "Opened a copy of {name}, saved to {path}. Changes made there stay in that copy."
 RU = {
     "Request failed: {detail}": "Запрос не выполнен: {detail}",
     "Path already exists: {name}": "Путь уже существует: {name}",
@@ -271,6 +285,52 @@ FILES_WORDS = f"""() => [document.querySelector('#files-preview-status').textCon
     document.querySelector('#files-preview-meta').textContent, {SAMPLE_ROW}.querySelector('.files-entry-size').textContent]"""
 # An owner's or an import's pin for the status line alone: the sentence is fixed, the memory scopes its words to the line.
 SAVED_ON_ITS_LINE = 'Saved.\x1f#files-preview-status[data-tone="ok"]'
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_an_edit_saves_every_byte_it_did_not_touch(direct_server_with_data, engine):  # noqa: F811
+    """A table as Excel saves it: a mark at the start, rows that end in \\r\\n, a bare \\n inside a cell. A text field
+    keeps only \\n, and what is typed first would land before the mark: one cell changed, everything else as it was. The
+    row pressed is a link, and the text goes to the file it was read from."""
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as pw:
+        browser = _browser(pw, engine)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            fixture = _files_gateway(page)
+            fixture["links"]["sample.txt"] = "january.csv"
+            fixture["content"]["january.csv"] = '\ufeffid;note\r\n1;"two\nlines"\r\n2;"y"\r\n'
+            page.goto(direct_server_with_data["url"] + "/#files", wait_until="domcontentloaded")
+            page.locator(".files-entry").filter(has_text="sample.txt").click()
+            editor, save = page.locator(".files-editor"), page.locator("#files-save")
+            expect(editor).to_have_value('id;note\n1;"two\nlines"\n2;"y"\n')
+            editor.evaluate("el => { el.focus(); el.setSelectionRange(0, 0); }")
+            page.keyboard.type("#")
+            expect(save).to_be_enabled()
+            page.keyboard.press("Backspace")
+            expect(save).to_be_disabled()  # as it was: nothing to save
+            page.keyboard.type("n")
+            editor.evaluate("el => { const at = el.value.indexOf('lines'); el.setSelectionRange(at, at); }")
+            page.keyboard.type("more")
+            page.keyboard.press("Enter")
+            editor.evaluate("el => { const at = el.value.length; el.setSelectionRange(at, at); }")
+            page.keyboard.type("3")
+            page.keyboard.press("Enter")
+            # The cell with its own breaks deleted and brought back by the field's own undo, while the other edits stand.
+            whole = editor.input_value()
+            editor.evaluate("el => el.setSelectionRange(el.value.indexOf('two'), el.value.indexOf('lines') + 5)")
+            page.keyboard.press("Delete")
+            assert "two" not in editor.input_value()
+            editor.evaluate("() => document.execCommand('undo')")
+            expect(editor).to_have_value(whole)
+            save.click()
+            expect(page.locator("#files-preview-status")).to_have_text("Saved.")
+            assert [(write["path"], write["content"]) for write in fixture["writes"]] == [
+                ("january.csv", '\ufeffnid;note\r\n1;"two\nmore\nlines"\r\n2;"y"\r\n3\r\n')]
+        finally:
+            browser.close()
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -346,7 +406,7 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             page.locator("#files-download").click()
             expect(page.locator("#files-preview-status")).to_contain_text("saved to /Downloads/sample.txt")
             page.locator("#files-open-external").click()
-            expect(page.locator("#files-preview-status")).to_contain_text("Opened sample.txt externally")
+            expect(page.locator("#files-preview-status")).to_have_text(COPY_OPENED.format(name="sample.txt", path="/Downloads/sample.txt"))
             _same_draft(page, "Draft before save\nKeep this text.", [2, 8])
             assert page.evaluate("window.downloadCalls.map(call => call[2])") == [False, True]
 
@@ -381,16 +441,26 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             name.fill("missing/notes.txt")
             editor.fill("New file draft")
             editor.evaluate("el => { window.filesEditor = el; el.setSelectionRange(3, 6); }")
-            fixture["write_error"] = "Parent directory not found."
+            fixture["upload_error"] = "Path not found: ./missing"
             page.locator("#files-save").click()
-            expect(page.locator("#files-preview-status")).to_contain_text("Parent directory not found")
+            expect(page.locator("#files-preview-status")).to_contain_text("Path not found: ./missing")
             _same_draft(page, "New file draft", [3, 6])
+            text = "New file draft" if engine == "chromium" else ""  # WebKit shows a request held here without its file's bytes
+            assert fixture["created"][-1] == {"path": "./missing", "name": "notes.txt", "content": text}
             assert name.input_value() == "missing/notes.txt"
             expect(name).to_be_enabled()
             expect(page.locator("#files-save")).to_be_enabled()
             _capture(page, f"files-{engine}-failed-save")
 
-            fixture["write_error"] = ""
+            # A name another file has: said by its name, nothing written over it, the draft and its name kept.
+            fixture.update(upload_error="", taken={"other.txt"})
+            name.fill("other.txt")
+            page.locator("#files-save").click()
+            expect(page.locator("#files-preview-status")).to_have_text("File already exists: other.txt")
+            _same_draft(page, "New file draft")
+            assert (name.input_value(), fixture["writes"]) == ("other.txt", [])
+            _capture(page, f"files-{engine}-taken-name")
+
             fixture["hold_write"] = True
             name.fill("notes.txt")
             editor.focus()
@@ -400,9 +470,8 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             editor.press("Control+s")
             editor.evaluate("el => el.dispatchEvent(new KeyboardEvent('keydown', {key:'s', ctrlKey:true, repeat:true, bubbles:true, cancelable:true}))")
             editor.fill("Newer text typed while saving")
-            assert len(fixture["writes"]) == 2
             assert len(fixture["pending"]) == 1
-            assert fixture["writes"][-1] == {"path": "notes.txt", "content": "New file draft", "create": True}
+            assert fixture["created"][-1] == {"path": ".", "name": "notes.txt", "content": text}
             fixture["pending"].pop().fulfill(json={"path": "notes.txt", "name": "notes.txt", "size": 14})
             expect(page.locator("#files-preview-status")).to_contain_text("Newer edits are still unsaved")
             _same_draft(page, "Newer text typed while saving")
@@ -413,10 +482,9 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             editor.press("Meta+s")
             expect(page.locator("#files-preview-status")).to_have_text("Saved.")
             expect(page.locator("#files-save")).to_be_disabled()
-            assert len(fixture["writes"]) == 3
-            assert fixture["writes"][-1] == {"path": "notes.txt", "content": "Newer text typed while saving", "create": False}
+            assert fixture["writes"] == [{"path": "notes.txt", "content": "Newer text typed while saving"}]
             editor.press("Meta+s")
-            assert len(fixture["writes"]) == 3
+            assert len(fixture["writes"]) == 1
             _same_draft(page, "Newer text typed while saving")
 
             editor.fill("Draft survives list error")
@@ -449,7 +517,7 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             expect(page.locator("#files-preview-status")).to_contain_text("File deleted")
             expect(page.locator("#files-download")).to_be_hidden()
             expect(page.locator("#files-save")).to_be_hidden()
-            assert fixture["uploads"] == 2
+            assert [sent["name"] for sent in fixture["created"]] == ["upload.txt", "notes.txt", "other.txt", "notes.txt", "upload.txt"]
             assert fixture["deleted"] == ["upload.txt"]
 
             page.locator(".files-entry").filter(has_text="sample.txt").click()
@@ -600,7 +668,7 @@ def test_files_collisions_are_said_from_their_code_and_name_in_either_language(f
                           ("File already exists", lambda: _drop_file(page, MARKED))):
         collision(sentence)
         act()
-        expect(status).to_have_text(f"Request failed: {sentence}: {MARKED}")
+        expect(status).to_have_text(f"{sentence}: {MARKED}")
         assert status.locator("*").count() == 0, "markup in a name is text"
     assert (len(fixture["directories"]), len(fixture["transfers"]), fixture["uploads"]) == (1, 1, 1)
 
@@ -612,7 +680,7 @@ def test_files_collisions_are_said_from_their_code_and_name_in_either_language(f
     editor.fill(draft)
     collision("Path already exists")
     new_folder()
-    expect(status).to_have_text(f"Request failed: Path already exists: {MARKED}")
+    expect(status).to_have_text(f"Path already exists: {MARKED}")
     expect(meta).to_have_text("31 bytes · editable")
     editor.evaluate("el => { window.filesEditor = el; el.focus(); el.setSelectionRange(2, 8); }")
     page.evaluate(MARK_SAMPLE_ROW)
@@ -620,9 +688,9 @@ def test_files_collisions_are_said_from_their_code_and_name_in_either_language(f
     expect(sample_size).to_have_text("31 bytes")
     held = (len(fixture["list_paths"]), len(fixture["directories"]), len(fixture["writes"]))
     reads = list(files_asked)
-    typed, nested = f"Запрос не выполнен: Путь уже существует: {MARKED}", f"Запрос не выполнен: File already exists: {MARKED}"
+    typed, unknown = f"Путь уже существует: {MARKED}", f"File already exists: {MARKED}"
     # "31 байт" is a size cell's words too: an overlay that read a row's size again would paint the sentinel over it.
-    finals = [typed, nested, "31 байт · можно править", "31 байт"]
+    finals = [typed, unknown, "31 байт · можно править", "31 байт"]
 
     def stands_as_drawn():
         """A language change drew no row again and asked the Files API for nothing; the draft keeps its words, selection and focus."""
@@ -641,7 +709,7 @@ def test_files_collisions_are_said_from_their_code_and_name_in_either_language(f
     stands_as_drawn()
     # English and Russian again, each time over the same open draft: the same facts, said where they stand.
     _say_in(page, interface, "en")
-    expect(status).to_have_text(f"Request failed: Path already exists: {MARKED}")
+    expect(status).to_have_text(f"Path already exists: {MARKED}")
     expect(meta).to_have_text("31 bytes · editable")
     expect(sample_size).to_have_text("31 bytes")
     stands_as_drawn()
@@ -664,7 +732,7 @@ def test_files_collisions_are_said_from_their_code_and_name_in_either_language(f
     collision("File already exists")
     _drop_file(page, MARKED)
     page.get_by_role("button", name="Discard", exact=True).click()
-    expect(status).to_have_text(nested)
+    expect(status).to_have_text(unknown)
     reported = _reported(page, posted)
     asked = _asked_for(reported, leaks=LEAKS)
     assert {tag for tag, _, _ in reported} == {"ru"}
@@ -672,11 +740,11 @@ def test_files_collisions_are_said_from_their_code_and_name_in_either_language(f
 
     # Back in English the same facts read as they did, and nothing more is reported.
     _say_in(page, interface, "en")
-    expect(status).to_have_text(f"Request failed: File already exists: {MARKED}")
+    expect(status).to_have_text(f"File already exists: {MARKED}")
     expect(sample_size).to_have_text("31 bytes")
     collision("Path already exists")
     new_folder()
-    expect(status).to_have_text(f"Request failed: Path already exists: {MARKED}")
+    expect(status).to_have_text(f"Path already exists: {MARKED}")
     assert _reported(page, posted) == reported
 
 
@@ -759,9 +827,9 @@ def test_files_results_and_native_downloads_are_said_again_from_the_facts_they_h
     page.locator("#files-download").click()
     expect(status).to_have_text("sample.txt сохранён в Загрузки.")
     page.locator("#files-open-external").click()
-    expect(status).to_have_text("Opened sample.txt externally.")
+    expect(status).to_have_text(COPY_OPENED.format(name="sample.txt", path="Загрузки"))
     asked = _asked_for(_reported(page, posted), leaks=LEAKS + ("Мои файлы", "sample copy"))
-    assert asked["Opened {name} externally."] == {"source": "Opened {name} externally.", "params": ["name"]}
+    assert asked[COPY_OPENED] == {"source": COPY_OPENED, "params": ["name", "path"]}
 
 
 def test_files_refresh_says_the_mounted_note_and_mobile_back_preserves_the_folder_name(files_ui):

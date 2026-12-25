@@ -352,7 +352,7 @@ class _ListingMiss(_ListingFailure):
     expected) is what discovery IS, and colouring the whole task's execution
     axis for it made a later success on a differently-spelled path unable to
     credit the recovery. _list_files renders this as its own result with a
-    leading ⚠️ LIST_FILES_NOT_FOUND and warning severity — still an explicit,
+    leading ⚠️ LIST_FILES_NOT_FOUND and a warning code — still an explicit,
     marked refusal to list, never an error string inside an ok-shaped listing."""
 
 
@@ -1019,7 +1019,7 @@ def _list_files(
         items = _list_dir(binding.base_path, rel, max_entries, logical_virtual_path(ctx, binding, binding.base_path))
         return json.dumps(items, ensure_ascii=False, indent=2)
     except _ListingMiss as exc:
-        # A miss is discovery, not a failed tool: the same warning severity the
+        # A miss is discovery, not a failed tool: the same warning code the
         # absent-memory-file read already uses (DATA_NOT_YET_CREATED below).
         return _publish_tool_result(ctx, ToolResult(
             status="ok", code="LEGACY_WARNING", text=f"⚠️ LIST_FILES_NOT_FOUND: {exc}",

@@ -53,6 +53,10 @@ RECEIPTS_SCHEMA_VERSION = 1
 RECEIPT_BUCKETS = ("external", "ouroboroshub")  # a payload made or repaired on this installation
 _LANDING_BUCKETS = {"builtin": "native", "registry": "clawhub"}  # the folder a record of these sources lands
 REQUESTABLE_WHEN_ABSENT = frozenset({"TELEGRAM_BOT_TOKEN"})  # requested before Settings holds it
+# A built-in setting with the owner's own keys inside is asked for as such a key is: once Settings holds something under
+# it, and stopping no skill until a decision covers it. A setting that an update protects joins here, never
+# ``FORBIDDEN_SKILL_SETTINGS``, which would stop every installed skill that names it.
+REQUESTED_WHEN_HELD = frozenset({"MCP_SERVERS"})
 
 
 def requested_core_setting_keys(env_keys: List[str], settings: Optional[Dict[str, Any]] = None) -> List[str]:
@@ -69,7 +73,7 @@ def requested_core_setting_keys(env_keys: List[str], settings: Optional[Dict[str
         custom_secret_upper = {
             str(key).upper() for key in settings
             if str(key).upper() not in SETTINGS_DEFAULTS and str(key).upper().replace("_", "").isalnum()
-        }
+        } | {key for key in REQUESTED_WHEN_HELD if settings.get(key)}
     except Exception:
         custom_secret_upper = set()
     out: List[str] = []
@@ -804,7 +808,8 @@ def grant_view(content_hash: str, grants: Dict[str, Any], requested: List[str],
                requested_permissions: List[str], accepted: bool,
                held_permissions: List[str] | Tuple[str, ...] = ()) -> Dict[str, Any]:
     """Exact grants, missing items, and pending custom keys and held permissions for accepted current files
-    (``accepted``: ``files_accepted``)."""
+    (``accepted``: ``files_accepted``). A key of ``REQUESTED_WHEN_HELD`` is pending for any files: a skill that runs over
+    its review's findings, or under Cyber Pro, was reading it too."""
     decided_for = grants.get("content_hash")
     same_bytes = bool(content_hash) and content_hash == decided_for
     keys, permissions = set(grants.get("granted_keys") or []), set(grants.get("granted_permissions") or [])
@@ -819,7 +824,8 @@ def grant_view(content_hash: str, grants: Dict[str, Any], requested: List[str],
     always_requested = {key.upper() for key in FORBIDDEN_SKILL_SETTINGS} | REQUESTABLE_WHEN_ABSENT
     covered = set(grants.get("requested_keys") or []) | keys | form_keys
     accepted = bool(content_hash) and accepted
-    pending = [key for key in missing if key not in always_requested and key not in covered] if accepted else []
+    pending = [key for key in missing if key not in covered and (
+        key in REQUESTED_WHEN_HELD or accepted and key not in always_requested)]
     held = [perm for perm in missing_permissions if perm in held_permissions] if accepted else []
     return {"granted_keys": granted, "missing_keys": missing, "granted_permissions": granted_permissions,
             "missing_permissions": missing_permissions, "pending_keys": pending, "pending_permissions": held,
@@ -883,7 +889,7 @@ def grant_notes(status: Dict[str, Any]) -> List[str]:
 
 
 __all__ = [
-    "RECEIPTS_FILENAME", "REQUESTABLE_WHEN_ABSENT", "allow_installation", "blocking_items", "blocking_lists",
+    "RECEIPTS_FILENAME", "REQUESTABLE_WHEN_ABSENT", "REQUESTED_WHEN_HELD", "allow_installation", "blocking_items", "blocking_lists",
     "claim_consent", "consent_of", "consents_to_recover", "declared_catalog_settings", "end_receipt",
     "end_superseded_consent", "extend_verified_edit", "files_accepted", "finish_consent", "finish_local_edit_grants",
     "grant_notes", "grant_view", "held_use_permissions", "installation_of", "installation_token", "load_receipt",

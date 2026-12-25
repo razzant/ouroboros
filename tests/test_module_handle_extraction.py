@@ -57,7 +57,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_parent_delegation_budget", "get_max_subagent_depth",
     })),
     "supervisor/schedule_occurrence.py": ("supervisor/queue.py", "_queue", frozenset({
-        "DRIVE_ROOT", "RETURNS_NAMED",
+        "ADMISSION_RESERVATIONS", "DRIVE_ROOT", "RETURNS_NAMED",
     })),
     "supervisor/queue_schedules.py": ("supervisor/queue.py", "_queue", frozenset({
         "DRIVE_ROOT", "PENDING", "RUNNING", "SCHEDULED_TASKS_FILE", "_queue_lock",
@@ -122,7 +122,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "persist_queue_snapshot",
     })),
     "supervisor/worker_assignment.py": ("supervisor/workers.py", "_pool", frozenset({
-        "DRIVE_ROOT", "PENDING", "RUNNING", "WORKERS",
+        "DRIVE_ROOT", "PENDING", "RUNNING", "STOP_OWED", "WORKERS",
         "_assignment_depth_reservation_admits",
         "_drop_assignable_evolution_tasks", "_drop_cancelled_pending",
         "_emit_task_done_terminal",

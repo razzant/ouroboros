@@ -1324,7 +1324,7 @@ the mind wrote earlier for a later moment (a note left with
 signature line, `Reminder · Ouroboros · written <when> · for <when>` (plus
 `· delivered <when>` when downtime held it back), and keeps the words verbatim,
 never rewritten, summarized or re-timed; the next turn reads the row as a host
-fact (`📋 [reminder]`), so Ouroboros knows what the owner was shown. A skill
+fact (type `reminder`), so Ouroboros knows what the owner was shown. A skill
 holding the owner's `notify_owner` grant speaks the same way in its own name: a
 `skill_notice` System row signed `Notice · <skill>`; under `project_notice`, a `project_notice` System row in the open Project it names; memory reads its words only as that skill's data. The Safety Supervisor does too, once
 per work, destination and level: when Ouroboros's identical re-issue goes ahead over a DANGEROUS
@@ -1871,8 +1871,10 @@ reviews create child tasks or prove execution.
   n`), each with its state and a time · tally line; only an opened row takes the
   tray. A reviewer is two lines: model (else the requested one, `requested · not
   reported`), counted or adviser, outcome; then its critical finding (or that it
-  is only in the full answer), else a note, else the engine's own cause, with
-  Read. A review Ouroboros itself could not complete (owner 01.11, #2516 taken:
+  is only in the full answer), else a note, else the engine's own cause (a
+  reviewer's own first words, where no verdict could be read from its answer),
+  with Read. A verdict the Light model read from a reviewer's story says so, and
+  Read opens the story, then that reading. A review Ouroboros itself could not complete (owner 01.11, #2516 taken:
   the review reaches the parent with its cause) says so in one line before its
   reviewers, with Read of its saved note, secrets masked; a reviewer it never
   sent, or whose outcome it lost, then adds no cause line. A narrow card (its own

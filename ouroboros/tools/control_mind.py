@@ -599,24 +599,24 @@ def mind_tool_entries() -> list:
 
     return [ToolEntry("continue_in_background", {
         "name": "continue_in_background",
-        "description": "Continue THIS work, with the same id and card, in a pooled worker. "
-            "The handoff takes place after this tool batch completes; capacity, leases and holds may keep it queued. "
-            "Live services, delegated runs, running children or retained/unreadable custody refuse the handoff. "
-            + LOST_HANDLES + " From a pooled executor this is a no-op. Owner-question waits stay warm.",
+        "description": "Continue THIS work, same id and card, in a pooled worker after this tool batch; "
+            "capacity, leases and holds may keep it queued. "
+            "Running children go on by themselves; delegated runs go with it where their custody can be handed over. "
+            "A live service, an open question to my human, an owed task wait, or a run whose outcome or custody is "
+            "unknown keeps the work here, and the answer says which; in the pool already, nothing changes. "
+            + LOST_HANDLES,
         "parameters": {"type": "object", "properties": {"reason": {"type": "string"}},
                        "required": ["reason"]},
     }, _continue_in_background),
         ToolEntry("pause_task", _list_schema(_control_schema("pause_task",
              "Request Pause of a listed work through the owner's tree-pause control. "
-             "The owner reads your reason under the work's name: say plainly, in one short sentence without ids, "
-             "why you paused it, whose decision it was and what returns it: a time, an event, or only the word of "
-             "whoever decided it. Later foci that list live work, consciousness included, see that sentence "
-             "beside it; a press on work already paused keeps its first sentence. Started reviews may finish while "
-             "the task pauses. "
-             "Self-pause is refused: sleep with await_messages or escalate. To pause several roots at once (a "
-             "general word to pause everything, say), name them in task_ids: one sentence for all, one outcome per "
-             "root. A root already paused keeps its earlier Pause, author and sentence. "
-             "The outcome arrives in your task mailbox.")), _pause_task),
+             "My human reads my reason under the work's name: one short plain sentence without ids, why I paused it, "
+             "whose decision it was and what returns it: a time, an event, or only the word of whoever decided it. "
+             "Later foci that list live work, consciousness included, see that sentence beside it. The work's own agent "
+             "sessions are asked to stop and what they did is kept; started reviews may finish. Self-pause is refused: "
+             "I sleep with await_messages or escalate. To pause several roots at once, name them in task_ids: one "
+             "sentence for all, one outcome per root. A root already paused keeps its earlier Pause, author and "
+             "sentence. The outcome arrives in my task mailbox.")), _pause_task),
         ToolEntry("resume_task", _accepting_schema(_list_schema(_control_schema("resume_task",
              "Request Resume of listed paused work through the owner's existing grants. "
              "A technical pause waits for the named billing or control record to become readable. "

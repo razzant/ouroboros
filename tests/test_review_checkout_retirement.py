@@ -213,7 +213,7 @@ def test_prune_and_free_agree_on_the_source_of_an_occupied_seat(subject, monkeyp
         area = home / area_leaf
         area.mkdir()
         monkeypatch.setattr(current, "task_snapshot", lambda *_: {
-            "runs": {"run-active": SimpleNamespace(execution_root=str(area), terminal_state="")}, "pending": []})
+            "runs": {"run-active": SimpleNamespace(execution_root=str(area), terminal_state="", settled=False)}, "pending": []})
         causes = {}
         assert dict(rp.orphan_review_checkouts(subject.data, live, causes=causes))[entry] == "unreadable"
         assert causes == {entry: "review_state_unreadable"}
