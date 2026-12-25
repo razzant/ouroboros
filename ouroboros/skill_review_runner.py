@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, Optional
 
 from ouroboros import dialogue_store, skill_review_history
 from ouroboros.config import get_skills_repo_path, load_settings
+from ouroboros.settings_scales import saved_number
 from ouroboros.skill_install_record import ACTIVATION_UNSETTLED, activation_blocks_setup
 from ouroboros.skill_lifecycle_queue import (
     DuplicateLifecycleJobError,
@@ -76,7 +77,7 @@ from ouroboros.tool_access import (
 log = logging.getLogger(__name__)
 
 _HEARTBEAT_INTERVAL_SEC = 30.0
-_STALE_REVIEW_JOB_SEC = int(os.environ.get("OUROBOROS_SKILL_REVIEW_JOB_STALE_SEC", "7200"))
+_STALE_REVIEW_JOB_SEC = saved_number(os.environ.get("OUROBOROS_SKILL_REVIEW_JOB_STALE_SEC")) or 7200
 _REVIEW_PROGRESS_STALE_SEC = min(300, _STALE_REVIEW_JOB_SEC)
 
 

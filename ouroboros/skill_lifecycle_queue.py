@@ -28,13 +28,14 @@ from ouroboros.utils import utc_now_iso as _now_iso
 from ouroboros.config import runtime_setting
 import contextvars
 from ouroboros.settings_integrity import copy_task_settings_context
+from ouroboros.settings_scales import saved_number
 
 log = logging.getLogger(__name__)
 
 _MAX_EVENTS = 80
 _BACKGROUND: set = set()  # strong references to answered-pending owner actions still running
 JOB_ANSWER_WAIT_SEC = 10.0  # the transport bound install/update already use; a slow action answers its job
-_STALE_RUNNING_JOB_SEC = int(os.environ.get("OUROBOROS_SKILL_LIFECYCLE_STALE_SEC", "1800"))
+_STALE_RUNNING_JOB_SEC = saved_number(os.environ.get("OUROBOROS_SKILL_LIFECYCLE_STALE_SEC")) or 1800
 
 
 def _iso_age_seconds(value: str) -> int:
