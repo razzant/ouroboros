@@ -178,8 +178,10 @@ def test_every_enabled_standing_row_stands_with_its_last_run_and_only_that_runs_
 def test_a_switched_off_standing_row_with_an_outstanding_effect_stands_under_attention(fact):
     paused, withdrawn = _cron("paused", enabled=False, **fact), _cron("gone", enabled=False, delete_requested_at="then", **fact)
     view = digest([paused, withdrawn, _cron("idle", enabled=False)], NOW)
-    assert [entry["id"] for entry in view["attention"]] == ["paused", "gone"] and not view["standing"]
-    assert view["switched_off_count"] == 1  # the one with nothing outstanding
+    # Its withdrawal settled the old error, hold or wait; only a run still going keeps a withdrawn row in view.
+    runs = bool({"previous_run_open", "occurrence", "last_task_id"} & set(fact))
+    assert [entry["id"] for entry in view["attention"]] == ["paused", *["gone"] * runs] and not view["standing"]
+    assert view["switched_off_count"] == 2 - runs  # the one with nothing outstanding, and a settled withdrawal
     if "occurrence" in fact:
         assert view["attention"][0]["occurrence"] == {"phase": "admitted", "task_id": "run", "due_at": "then"}
     if "last_task_id" in fact:
@@ -189,8 +191,9 @@ def test_a_switched_off_standing_row_with_an_outstanding_effect_stands_under_att
     # A live one-shot stays among the live ones while only its run is in flight; switched off, it is attention too.
     group = "one_shots" if "occurrence" in fact or "last_task_id" in fact else "attention"
     assert [entry["id"] for entry in digest([row("once", **fact)], NOW)[group]] == ["once"]
-    for off in ({"enabled": False}, {"delete_requested_at": "then"}, {"delete_requested_at": "then", "completed_at": "done"}):
-        assert [entry["id"] for entry in digest([row("once", **off, **fact)], NOW)["attention"]] == ["once"]
+    assert [entry["id"] for entry in digest([row("once", enabled=False, **fact)], NOW)["attention"]] == ["once"]
+    for off in ({"delete_requested_at": "then"}, {"delete_requested_at": "then", "completed_at": "done"}):
+        assert [entry["id"] for entry in digest([row("once", **off, **fact)], NOW).get("attention", [])] == ["once"] * runs
 
 
 def test_nothing_to_show_is_no_digest():

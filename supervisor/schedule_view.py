@@ -368,9 +368,10 @@ def digest(rows: list[dict[str, Any]], now: datetime.datetime) -> dict[str, Any]
 
     ``standing``: each cron or watch row that is on, with its last run. ``one_shots``: each one-time row that is on and
     has not fired, or is switched off with its moment still ahead, nearest first. ``attention``: each other row with an
-    outstanding effect (``_OUTSTANDING``), or switched off or withdrawn while a run of it goes on (``_run_in_flight``):
-    owed work is never reduced to a count. Any other row switched off or withdrawn is counted, never in the way of a
-    live one: it starts only if someone turns it on again. History is neither, and nothing to show is no digest."""
+    outstanding effect (``_OUTSTANDING``; a withdrawn one owes only a run still open), or switched off or withdrawn
+    while a run of it goes on (``_run_in_flight``): owed work is never reduced to a count. Any other row switched off or
+    withdrawn is counted, never in the way of a live one: it starts only if someone turns it on again. History is
+    neither, and nothing to show is no digest."""
     groups: dict[str, list[dict[str, Any]]] = {"standing": [], "one_shots": [], "attention": []}
     switched_off = 0
     for row in rows:
@@ -381,7 +382,8 @@ def digest(rows: list[dict[str, Any]], now: datetime.datetime) -> dict[str, Any]
         on = row.get("enabled", True) and not withdrawn and not over
         if on and not once:
             groups["standing"].append(row)
-        elif any(row.get(key) for key in _OUTSTANDING) or (not on and (withdrawn or not over) and _run_in_flight(row)):
+        elif any(row.get(key) for key in (("previous_run_open",) if withdrawn else _OUTSTANDING)) or (
+                not on and (withdrawn or not over) and _run_in_flight(row)):
             groups["attention"].append(row)
         elif on or (once and not over and not withdrawn and (due := _due_once(row)) is not None and due > now):
             groups["one_shots"].append(row)
