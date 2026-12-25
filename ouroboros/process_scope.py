@@ -139,7 +139,7 @@ def installation_marker(data_dir: Any, *, create: bool = True) -> str:
     recorded one: minted once, stable across server generations, unique per (temporary) installation. ``""`` when
     absent and ``create`` is false."""
     path = installation_scope_path(data_dir)
-    marker = _PLANTED["marker"] if _PLANTED.get("record") == path else _install_marker((read_json_dict(path) or {}).get("marker"))
+    marker = _PLANTED["marker"] if path in _PLANTED.get("records", ()) else _install_marker((read_json_dict(path) or {}).get("marker"))
     if marker or not create:
         return marker
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -156,8 +156,7 @@ def plant_installation_scope(data_dir: Any, environ: Optional[Dict[str, str]] = 
     Idempotent: an exec-restarted generation already carries it. Remembers the
     launcher's pid (the parent at planting) so the Panic census can exclude it.
     A record that cannot be read stays and keeps no server from starting: this one goes on under a new
-    marker. One it inherited may be the outer installation's, whose processes its Panic must not reach.
-    """
+    marker. One it inherited may be the outer installation's, whose processes its Panic must not reach."""
     target = os.environ if environ is None else environ
     try:
         marker = installation_marker(data_dir, create=True)
@@ -166,7 +165,8 @@ def plant_installation_scope(data_dir: Any, environ: Optional[Dict[str, str]] = 
         log.warning("The installation record %s could not be read", installation_scope_path(data_dir), exc_info=True)
     target[marker] = SCOPE_VALUE
     if environ is None:
-        _PLANTED.update(marker=marker, record=installation_scope_path(data_dir), launcher_pid=os.getppid(), server_pid=os.getpid())
+        _PLANTED.update(marker=marker, launcher_pid=os.getppid(), server_pid=os.getpid(), records={
+            installation_scope_path(name) for name in (data_dir, os.path.realpath(data_dir))})  # Panic asks by the pinned one
     return marker
 
 

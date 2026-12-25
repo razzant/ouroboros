@@ -120,6 +120,24 @@ def test_a_server_whose_scope_record_cannot_be_read_starts_and_its_panic_still_f
     assert record.read_bytes() == whole
 
 
+def test_panic_finds_the_marker_a_server_planted_through_a_link_to_its_data_folder(tmp_path, monkeypatch):
+    """Panic asks by the folder's pinned real name, and the record could not be read at the start."""
+    folder, link = tmp_path / "volume", tmp_path / "data"
+    folder.mkdir()
+    try:
+        link.symlink_to(folder, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    ps.installation_marker(folder)
+    real = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                        if self.name == ps.INSTALLATION_SCOPE_FILE else real(self, *a, **k))
+    monkeypatch.setattr(ps, "_PLANTED", {})
+    monkeypatch.setattr(ps.os, "environ", {})
+    own = ps.plant_installation_scope(link)
+    assert own and ps.installation_marker(link, create=False) == own == ps.installation_marker(folder.resolve(), create=False)
+
+
 # --------------------------------------------------------------------------- census and reap
 
 def test_census_reads_pid_pgid_birth_and_visible_markers():
