@@ -128,9 +128,10 @@ def needs_local_model_autostart(settings: dict) -> bool:
 def start_settings(reader) -> tuple[dict, str]:
     """The settings a start goes by, and why no work may begin on them (``""``: it may), from one read. What a person
     chose in a document that is there and cannot be read (access, budget, model, rules, sources of messages) is unknown,
-    and no default is their choice: the defaults answered then only serve the pages. The reason names the cause and no
-    path: ``/api/health`` tells it to anybody. The path is in the log."""
+    and no default is their choice: the defaults answered then only serve the pages. The reason is plain words, then the
+    cause on its own line, and names no path: ``/api/health`` tells it to anybody. The path is in the log."""
     from ouroboros import config
+    from ouroboros.server_liveness import HELD_WORDS
     from ouroboros.settings_integrity import SettingsDocumentUnknown, skill_settings
 
     for _ in range(2):  # a passing refusal (a scanner, a full table of open files) is asked once more
@@ -138,19 +139,14 @@ def start_settings(reader) -> tuple[dict, str]:
             return skill_settings(reader, strict=True), ""
         except SettingsDocumentUnknown as exc:
             cause = exc.__cause__ or exc
-    without_a_copy = ""
-    if isinstance(cause, OSError):  # the file may be whole: nobody is told to replace it
-        why, help_with = cause.strerror or str(cause), "Make sure Ouroboros can read that file"
-    elif not str(getattr(cause, "doc", "?")).strip("\0 \r\n\t"):  # what a power loss leaves
-        why, help_with = "it is empty", "Restore a copy of it in the data folder"
-        # the only way on for whoever has none; what goes with the file is said where they decide
-        without_a_copy = (" Without a copy, delete the file and restart: your chats stay, and Ouroboros starts with default "
-                          "limits and no saved network password.")
+    if isinstance(cause, OSError):
+        code, why = "settings_unreadable", cause.strerror or str(cause)
+    elif not str(getattr(cause, "doc", "?")).strip("\0 \r\n\t"):
+        code, why = "settings_empty", ""
     else:
-        why, help_with = str(cause), "Repair it or restore a copy of it in the data folder"
-    said = (f"Ouroboros could not read settings.json ({why}), so it did not start to work: your limits, model and rules belong "
-            f"in that file. {help_with}, then restart Ouroboros.{without_a_copy}")
-    log.error("%s (%s)", said, config.SETTINGS_PATH)
+        code, why = "settings_damaged", str(cause)
+    log.error("%s (%s)", " ".join(filter(None, (HELD_WORDS[code], why))), config.SETTINGS_PATH)
+    said = "\n".join(filter(None, (HELD_WORDS[code], why)))
     return skill_settings(reader), said
 
 

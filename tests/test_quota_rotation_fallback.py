@@ -11,7 +11,6 @@ cooldown. A refusal before dispatch is the engine's own verdict, and only its
 
 from __future__ import annotations
 
-import asyncio
 import json
 import queue
 import time
@@ -80,13 +79,10 @@ def _waits(events):
 # -- account rotation (transport) ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_unpinned_vendor_quota_reasks_the_same_payload_and_the_engine_picks_the_next_account(setup, asynchronous):
+def test_unpinned_vendor_quota_reasks_the_same_payload_and_the_engine_picks_the_next_account(setup):
     root, gateway, client = setup
     gateway.results, gateway.dispatch = [_vendor_quota(), result(route=ROUTE_B)], ["response_received"] * 2
-    call = client.chat_async if asynchronous else client.chat
-    answer = call(_history(), MODEL, None, "high", model_role="main", cache_affinity="affinity")
-    message, usage = asyncio.run(answer) if asynchronous else answer
+    message, usage = client.chat(_history(), MODEL, None, "high", model_role="main", cache_affinity="affinity")
     assert message["content"] == result()["message"]["content"]
     assert usage["claudexor"]["route"]["credentialProfileId"] == "account-b"
     assert usage["claudexor"]["account_rotation"] == {"refused_accounts": ["account-a"]}
@@ -140,6 +136,10 @@ def test_an_engine_verdict_or_a_stream_level_refusal_is_never_asked_again(setup,
     with pytest.raises(transport.ClaudexorModelError) as refused:
         client.chat(_history(), MODEL, model_role="main")
     assert refused.value.account_rotation["stop"] == stop and len(gateway.accepted_operations) == 1
+    hint = provider_recovery_hint({"_last_llm_error_kind": "subscription_window_exhausted", RESOURCE_REFUSAL_KEY: {
+        "reason": "quota", "account_rotation": refused.value.account_rotation}})
+    assert ("every compatible account blocked." in hint if stop == "pool_exhausted" else
+            "This route asked no further account: the model may already have begun its answer," in hint)
 
 
 def test_an_unknown_outcome_is_never_rotated_or_resent(setup):
@@ -412,7 +412,10 @@ def test_presence_retains_a_fallback_only_quota_refusal(main_call, one_fallback,
     assert provider_no_call_source(usage, False)[0] == "resource_refusal_no_resend"
 
 
-def test_presence_keeps_intermediate_fallback_refusal_after_later_bad_request(main_call, monkeypatch):
+@pytest.mark.parametrize("sized", [False, True], ids=["refused", "too-large-to-send"])
+def test_presence_keeps_intermediate_fallback_refusal_after_later_bad_request(main_call, monkeypatch, sized):
+    from ouroboros import loop_transport
+
     ctx, _gateway, owner, _events, _decide, _observations = main_call
     tools = _loop_tools(ctx, owner)
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::one,openai::two")
@@ -433,6 +436,10 @@ def test_presence_keeps_intermediate_fallback_refusal_after_later_bad_request(ma
         return None, 0.0, "max"
 
     monkeypatch.setattr(loop, "_call_round_model", candidate)
+    if sized:
+        evidence = loop_transport.fallback_trial_evidence
+        monkeypatch.setattr(loop_transport, "fallback_trial_evidence", lambda *args, **kwargs: (
+            (False, {"size": {"model": "two"}}, {}) if seen[-1] == "openai::two" else evidence(*args, **kwargs)))
     usage = {"_last_llm_error_kind": "bad_request"}
     message, *_ = loop._run_cross_model_fallback_chain(
         llm=ctx.llm, ctx=tools._ctx, tools=tools, messages=ctx.messages, active_model=ctx.active_model,
@@ -441,7 +448,7 @@ def test_presence_keeps_intermediate_fallback_refusal_after_later_bad_request(ma
         accumulated_usage=usage, task_type="presence", emit_progress=lambda *_a, **_kw: None,
         context_fit_plan=ctx.context_fit_plan, active_context_mode="max")
     assert message is None and seen == ["openai::one", "openai::two"]
-    assert usage[RESOURCE_REFUSAL_KEY]["fallbacks_tried"] == seen
+    assert usage[RESOURCE_REFUSAL_KEY]["fallbacks_tried"] == (seen[:1] if sized else seen)
     assert provider_no_call_source(usage, False)[0] == "resource_refusal_no_resend"
 
 
@@ -1219,7 +1226,8 @@ def test_the_terminal_hint_claims_every_account_only_from_the_pool_verdict():
     unproven = provider_recovery_hint({**base, RESOURCE_REFUSAL_KEY: {
         "account_rotation": {"stop": "engine_reselected_refused_account", "pool_exhausted": False}}})
     assert "every compatible account blocked" in proven and FALLBACK in proven
-    assert "every compatible account" not in unproven and "unproven" in unproven
+    assert "This route asked no further account: the engine chose an account that had already refused." in unproven
+    assert "every compatible account" not in unproven
     assert "scheduled" not in proven + unproven and "nothing sleeps" in unproven
 
 

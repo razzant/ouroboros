@@ -82,9 +82,6 @@ def host(tmp_path, monkeypatch, request):
         model_attempts.append({"entry": "LLMClient", "kwargs_keys": sorted(kwargs)})
         raise ForbiddenModelEntry("No model call is permitted in the admission probe")
 
-    async def forbidden_model_async(*args, **kwargs):
-        return forbidden_model(*args, **kwargs)
-
     def forbidden_lane(*args, **kwargs):
         # The owner conversation's admission to the lane (its RUNNING row) is the model-owning turn's door.
         model_attempts.append({"entry": "admit_owner_turn", "text": args[1] if len(args) > 1 else None,
@@ -107,7 +104,6 @@ def host(tmp_path, monkeypatch, request):
     request.addfinalizer(close_loop)
 
     monkeypatch.setattr(LLMClient, "chat", forbidden_model)
-    monkeypatch.setattr(LLMClient, "chat_async", forbidden_model_async)
     monkeypatch.setattr(lane, "admit_owner_turn", forbidden_lane)
     monkeypatch.setattr(workers, "_get_chat_agent", forbidden_actor)
     monkeypatch.setattr("ouroboros.server_owner_routing._decision_turn_metadata",

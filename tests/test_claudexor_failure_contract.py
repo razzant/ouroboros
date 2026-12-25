@@ -4,7 +4,6 @@ cleanup (4A), and routing-evidence observations (2A)."""
 
 from __future__ import annotations
 
-import asyncio
 import email.utils
 import importlib
 import json
@@ -113,7 +112,7 @@ def test_inspect_route_distinguishes_paid_refusal_incomplete_reply_and_lost_send
                        result(outcome="incomplete"), dict(result(), message=None), result(outcome="unknown")]
     gateway.dispatch = ["response_received"] * 3 + ["unknown"]
     with pytest.raises(llm_claudexor.ClaudexorModelError):
-        asyncio.run(client.chat_async([], MODEL))
+        client.chat([], MODEL)
     client.chat([], MODEL)
     for _ in range(2):
         with pytest.raises(llm_claudexor.ClaudexorModelError):

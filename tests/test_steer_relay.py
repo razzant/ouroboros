@@ -227,7 +227,9 @@ def test_told_owner_words_reach_the_next_safety_reading(tmp_path, monkeypatch, s
            "client_message_id": "museum-owner-note", "text": words}
     dialogue_store.append(tmp_path, "chat", row)
     handle = format_address(row_address(row))
-    assert "QUOTE_NOT_HELD" in _tell_task(teller, target, "Catalog note", quote=[handle])
+    mine = {**row, "direction": "out", "client_message_id": "museum-own-note"}  # the same words said by me are no word of theirs
+    dialogue_store.append(tmp_path, "chat", mine)
+    assert "QUOTE_NOT_HELD" in _tell_task(teller, target, "Catalog note", quote=[format_address(row_address(mine))])
     assert not emitted and not drain_owner_entries(tmp_path, target)
     assert retain_owner_message(teller, row) is not None
 

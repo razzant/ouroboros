@@ -411,7 +411,9 @@ def claim_still_owns_effect(root: Any, claim: dict) -> bool:
     return False
 
 
-_EFFECT_WORDS = {"shell_process": "started process", "mcp_transport": "MCP request",
+_EFFECT_WORDS = {**dict.fromkeys(("shell_process", "workspace_process", "skill_process", "supervised_process",
+                                  "work_domain_process", "extension_process"), "started process"),
+                 "backend_service": "started service", "mcp_transport": "MCP request",
                  "promote_chat_to_task": "task promotion", "steer_task": "message to a task",
                  "tell_task": "message to a task", "ensure_project_scope": "project placement"}
 
@@ -563,8 +565,8 @@ def retire_process_invocations(root: Any, *, pid: int, process_birth: str, kerne
 def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
     """Strict read of existing canonical executor custody without backend I/O.
 
-    Kill identity (command hash/signalability) is not a completion predicate:
-    failed probes, access denial and exec must not hide a still-live process.
+    Kill identity (the recorded birth) is not a completion predicate: a failed
+    probe or a denied access must not hide a still-live process.
     Legacy unattributed records cannot prove a specific task's custody.
     """
     import pathlib

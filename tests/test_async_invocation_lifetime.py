@@ -10,8 +10,7 @@ from ouroboros import budget_pause, extension_loader, owner_pause, task_store
 from ouroboros.tools import extension_dispatch
 from tests._extension_loader_shared import _prepare_extension
 from tests._extension_loader_shared import _clear_loader_state  # noqa: F401 -- autouse isolation
-from tests.test_batch4_producer_custody import _registry
-from tests.test_invocation_ownership import claims, owner, run
+from tests._invocation_harness import _registry, claims, owner, run
 
 
 

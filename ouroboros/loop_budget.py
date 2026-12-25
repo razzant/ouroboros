@@ -138,7 +138,7 @@ def _check_budget_limits(
         if own_stop or lost:
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
             _loop()._finalize_forced_services(ctx, trace)
-            return no_call_answer(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback",
+            return no_call_answer(ctx, trace, _loop().with_kept_answer(ctx, finish_reason), "budget_exhausted", source="budget_host_fallback",
                                   **({"host_words": True} if own_stop else {}))
         return _loop()._forced_final_answer(
             ctx, prompt=("[BUDGET LIMIT] Total budget exhausted. Produce your best final answer NOW "
@@ -254,7 +254,8 @@ def _check_budget_limits(
                     reason_text=task_pacing.wrapup_unaffordable_text(deciding, cost_ceiling, global_remaining),
                     context_view=continuation_view)
                 return no_call_answer(
-                    ctx, trace, task_pacing.wrapup_unaffordable_text(deciding, cost_ceiling, global_remaining),
+                    ctx, trace, _loop().with_kept_answer(
+                        ctx, task_pacing.wrapup_unaffordable_text(deciding, cost_ceiling, global_remaining)),
                     "budget_exhausted", source="budget_wrapup_unaffordable",
                 )
             if wrapup_fits is True and _second_reservation_fits(
@@ -266,7 +267,7 @@ def _check_budget_limits(
                                            scope=pause_scope, reason_text=finish_reason, context_view=continuation_view)
                 if lost:
                     accumulated_usage.update(execution_status="failed", reason_code="budget_exhausted")
-                    return no_call_answer(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback")
+                    return no_call_answer(ctx, trace, _loop().with_kept_answer(ctx, finish_reason), "budget_exhausted", source="budget_host_fallback")
                 return _loop()._forced_final_answer(
                     ctx, prompt=priced_prompt, _prompt_prepared=True,
                     fallback_text=finish_reason, reason_code="budget_exhausted",
@@ -311,7 +312,7 @@ def _check_budget_limits(
             accumulated_usage.update(execution_status="cancelled" if own_stop else "failed", reason_code="budget_exhausted")
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
             _loop()._finalize_forced_services(ctx, trace)
-            return no_call_answer(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback",
+            return no_call_answer(ctx, trace, _loop().with_kept_answer(ctx, finish_reason), "budget_exhausted", source="budget_host_fallback",
                                   **({"host_words": True} if own_stop else {}))
         return _loop()._forced_final_answer(
             ctx,
@@ -319,6 +320,12 @@ def _check_budget_limits(
             fallback_text=finish_reason,
             reason_code="budget_exhausted",
         )
+    if own := getattr(ctx, "own_view", None):  # priced and never sent: the work goes on in its own view, with its own tools
+        from ouroboros.loop_model_call import publish_rebound_view
+
+        ctx.own_view, (plan, mode, ctx.tool_schemas) = None, own
+        left, shown, ctx.messages[:] = tool_ctx.active_context_mode, ctx.messages[0], plan.reproject_transcript(ctx.messages, mode)
+        publish_rebound_view(ctx.tools, plan, mode, ctx.messages, ctx.tool_schemas, left, shown)
     return None
 
 
@@ -479,7 +486,7 @@ def _soft_land_exhausted_ceiling(
     if task_pacing.wrapup_reservation_fits(request=request, **admission, allow_ordinary_lookup=True) is False:
         limit_ctx.accumulated_usage["cost_stop_rail"] = "wrapup_reservation_last_fit"
         return _loop()._forced_fallback_result(
-            limit_ctx, trace, soft_land_reason, "budget_exhausted",
+            limit_ctx, trace, _loop().with_kept_answer(limit_ctx, soft_land_reason), "budget_exhausted",
             source="budget_wrapup_unaffordable",
         )
     return _loop()._forced_final_answer(
@@ -546,6 +553,8 @@ def _handle_budget_exceeded(
     episode: Optional[TransportWaitEpisode] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Apply the physical-attempt dispatch rail without spending a wrap-up call."""
+    from ouroboros.outcomes import selected_final_answer
+
     physical_calls: Optional[int] = None
     try:
         from ouroboros.usage_accounting import usage_breakdown
@@ -640,13 +649,7 @@ def _handle_budget_exceeded(
             candidate_seen.degraded_reason = "budget_exhausted"
             candidate_seen.finalization_control = "budget_stale_rejected"
             _loop()._publish_delivery_candidate(ctx.tools, candidate_seen, ctx.llm_trace)
-    latched = str(ctx.llm_trace.get("best_valid_final_answer") or "").strip()
-    latched_is_current = (
-        latched
-        and len(ctx.llm_trace.get("tool_calls") or [])
-        <= int(ctx.llm_trace.get("best_valid_final_answer_tools") or 0)
-    )
-    if latched_is_current:
+    if latched := selected_final_answer("", ctx.llm_trace).strip():
         ctx.accumulated_usage["_best_effort_extracted"] = True
         if limit_ctx is not None:
             return no_call_answer(limit_ctx, ctx.llm_trace, latched, "budget_exhausted", source="budget_latched_fallback")

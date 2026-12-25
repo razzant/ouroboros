@@ -76,8 +76,11 @@ def test_interrupted_terminalization_retry_is_finalized_after_worker_boot(
     assert load_effective_task_result(tmp_path, "post-boot-interrupted")["status"] == "failed"
 
 
-def test_pending_cancel_retry_recovers_a_dead_claim_after_restart(tmp_path, monkeypatch):
-    """A retained cancellation marker can take over a claim from a dead server."""
+@pytest.mark.parametrize("dead_pid", [2 ** 22, os.getpid()], ids=["another-pid", "this-very-pid"])
+def test_pending_cancel_retry_recovers_a_dead_claim_after_restart(tmp_path, monkeypatch, dead_pid):
+    """A retained cancellation marker can take over a claim from a dead server, whose PID this one may bear again
+    (a container's is always 1): taken for its own, the claim stayed open to a second taker."""
+    from ouroboros import process_custody
     from ouroboros import cancel_intents as ci
     from ouroboros.task_results import STATUS_CANCELLED, write_task_result
     from supervisor import workers
@@ -88,10 +91,12 @@ def test_pending_cancel_retry_recovers_a_dead_claim_after_restart(tmp_path, monk
     monkeypatch.setattr(workers, "PENDING", pending)
     write_task_result(tmp_path, task_id, "scheduled")
     ci.request_cancel(tmp_path, task_id)
-    original_claim = ci.claim_intent(tmp_path, task_id, owner="pending_drop")
+    with monkeypatch.context() as earlier:
+        earlier.setattr(process_custody, "_SESSION_ID", "the-server-before")
+        original_claim = ci.claim_intent(tmp_path, task_id, owner="pending_drop")
     store = tmp_path / "state" / "cancel_intents.json"
     data = json.loads(store.read_text(encoding="utf-8"))
-    data["intents"][task_id]["claim_pid"] = 2 ** 22
+    data["intents"][task_id]["claim_pid"] = dead_pid
     store.write_text(json.dumps(data), encoding="utf-8")
     task = {
         "id": task_id,
@@ -105,7 +110,7 @@ def test_pending_cancel_retry_recovers_a_dead_claim_after_restart(tmp_path, monk
             "claim_request_id": original_claim["request_id"],
             "claim_owner": "pending_drop",
             "claim_generation": original_claim["generation"],
-            "claim_pid": 2 ** 22,
+            "claim_pid": dead_pid,
         },
     }
     pending.append(task)

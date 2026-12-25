@@ -18,7 +18,7 @@ import subprocess
 import threading  # noqa: F401
 import time
 import uuid
-from typing import Dict, List  # noqa: F401
+from typing import Any, Dict, List  # noqa: F401
 
 from ouroboros.owner_pause import OwnerPauseRefused
 from ouroboros.store import StoreError
@@ -37,7 +37,8 @@ from ouroboros.runtime_mode_policy import (
 from ouroboros.tools.commit_gate import _invalidate_advisory
 from ouroboros.shell_parse import POSIX_SHELL_HEADS, is_absolute_path_text, recover_stringified_argv  # noqa: F401
 from ouroboros.shell_parse import inline_operand_start
-from ouroboros.tools.tool_result import _publish_process_result
+from ouroboros.previous_versions import changed_by_command, keep_before_command
+from ouroboros.tools.tool_result import _publish_process_result, append_published_text
 from ouroboros.tools.verify import check_exit_masking  # noqa: F401 -- ONE exit-masking sensor shared with verify_and_record (pinned here); its disclosure lives in shell_audit
 from ouroboros.tools.registry import (
     ToolContext,
@@ -218,9 +219,17 @@ def _literal_argv_notes(cmd: List[str]) -> str:
 from ouroboros.tools.shell_effects import _pre_spawn_refusal  # the leaf owns it; the process leaf refuses through it too
 
 
-def _run_shell_impl(
+def _run_shell_impl(ctx: ToolContext, cmd, **kwargs) -> str:
+    """One command. However it ended, its result names what was kept of the documents it changed."""
+    kept: List[Dict[str, Any]] = []
+    result = _run_one_command(ctx, cmd, kept, **kwargs)
+    return append_published_text(ctx, result, "".join(f"\n{line}" for line in changed_by_command(kept)))
+
+
+def _run_one_command(
     ctx: ToolContext,
     cmd,
+    kept: List[Dict[str, Any]],
     cwd: str = "",
     outputs: List[str] | None = None,
     scratch: List[str] | None = None,
@@ -347,6 +356,7 @@ def _run_shell_impl(
     tool = kwargs.get("_tool") or "run_command"  # run_script reaches this check through its own command
     if refusal := command_start_refusal(ctx, tool, _timeout_override):  # last, beside the dispatch
         return _pre_spawn_refusal(ctx, refusal, tool=tool)
+    kept += keep_before_command(ctx, before_outputs, repo_root, baseline_problem)
     # Two clocks (D2-1): EPOCH feeds the st_mtime audit; MONOTONIC feeds durations.
     _command_start_epoch = time.time()
     _command_start_ts = time.monotonic()
@@ -404,7 +414,7 @@ def _run_shell_impl(
             # reach the spawn-error handler and overwrite its measured facts.
             undeclared_user_outputs, audit_error = [], type(exc).__name__
         undeclared_note = undeclared_outputs_note(undeclared_user_outputs)
-        registration: Dict[str, bool] = {}  # ``captured_as_found``, read by the finish door (Q10)
+        registration: dict = {}  # ``captured_as_found``, read by the finish door (Q10), and ``outputs_saved``
         artifact_note, artifact_failed, artifact_registered = _register_process_outputs(
             ctx,
             outputs,
@@ -417,7 +427,8 @@ def _run_shell_impl(
             facts=registration,
         )
         if after_changed != before_changed:  # its repository lists other paths as changed: not a registration only
-            registration.clear()
+            registration.pop("captured_as_found", None)
+        process_meta = {**process_meta, **registration}  # a call that failed to save one output tells which it saved
         artifact_note += f"\n- output baseline unavailable before the run ({baseline_problem}): a registered output may predate it" if baseline_problem and artifact_note else ""
         audit_note = ""
         if cwd_root == "user_files" and not outputs and not undeclared_note:  # one note about one fact
@@ -455,7 +466,7 @@ def _run_shell_impl(
                 + artifact_note
                 + executor_note
             )
-            result = _masked_green_disclosure(ctx, _publish_process_result(ctx, "ARTIFACT_OUTPUT_ERROR", text, exit_code=0, meta=process_meta), cmd)
+            result = _masked_green_disclosure(ctx, _publish_process_result(ctx, "ARTIFACT_OUTPUT_ERROR", text, exit_code=0, artifact_registered=artifact_registered, meta=process_meta), cmd)
             return _disclose_output_audit_failure(ctx, result, audit_error)
         text = launch_note + f"{_describe_returncode(0, cwd=work_dir, binding=binding)}\n{_format_process_output(res.stdout or '', res.stderr or '')}{artifact_note}{audit_note}{scratch_note}{executor_note}"
         text += f"\n\n{undeclared_note}" if undeclared_note else ""  # after its output and other notes: a cut view keeps a result's tail
@@ -707,7 +718,7 @@ def get_tools() -> List[ToolEntry]:
 	                    "type": "array",
 	                    "items": {"type": "string"},
 	                    "default": [],
-	                    "description": "Capture outputs=['report.txt'] in the task artifact_store. Success captures eligible paths even unchanged. Failure captures only files the run created or changed. Outside Cyber Pro system_repo files require uncommitted changes. The store is created lazily. Do not move files to an assumed store path. A refused location prevents launch. Only outputs accept relative '../', resolved like absolute paths. cwd and file-tool rules still apply.",
+	                    "description": "Capture outputs=['report.txt'] in the task artifact_store. Success captures eligible paths even unchanged. Failure captures only files the run created or changed. Outside Cyber Pro system_repo files require uncommitted changes. What a file outside the run's Git project held before is kept. Do not move files to an assumed store path. A refused location prevents launch. Only outputs accept relative '../', resolved like absolute paths. cwd and file-tool rules still apply.",
 	                },
 	                "scratch": {
 	                    "type": "array",

@@ -91,7 +91,7 @@ A check whose command could hide its exit code, for example behind a pipe, follo
 
 ### Anti-pattern: an open default behind a closed exception list
 
-Never rebuild producer classification in consumers with "on by default except these names" lists, which go stale silently. Derive presence from what the record holds (`web/modules/chat.js::blockVisible`), stamp special verbs from the owner table (`tool_capabilities.ROUTING_VERBS` → `routing_action`, `routing_tool_calls`, `typed_routing_action`) and render typed reasons verbatim (`project_dialogue.routing_refusal_cause`; ARCHITECTURE §3 "Chat and Projects"). Owner-side closed vocabularies (`tool_capabilities.OBSERVE_WORLD_MUTATION_TOOLS`) remain valid because new read tools default cleanly to Observe (ARCHITECTURE §6 "Background consciousness and Evolution").
+Never rebuild producer classification in consumers with "on by default except these names" lists, which go stale silently. Derive presence from what the record holds (`web/modules/chat.js::blockVisible`), stamp special verbs from the owner table (`tool_capabilities.ROUTING_VERBS` → `routing_action`, `routing_tool_calls`, `typed_routing_action`) and render typed reasons verbatim (`project_dialogue.routing_refusal_cause`; ARCHITECTURE §3.1 "Chat and Projects"). Owner-side closed vocabularies (`tool_capabilities.OBSERVE_WORLD_MUTATION_TOOLS`) remain valid because new read tools default cleanly to Observe (ARCHITECTURE §6 "Background consciousness and Evolution").
 
 ### Task-authored messages are never owner text
 
@@ -121,7 +121,7 @@ Guards: `tests/test_image_capability_contract.py` keeps images for unseen models
 
 Where to look under `ouroboros/`:
 
-- Requests: [image contracts](../IMAGE_GENERATION.md#direct-api-contracts) (`tools/imagegen.py`, `gateways/image_api.py`), DeepSeek Search query limits (`gateways/search_api.py`), schema ceilings (`provider_models.py`). A shared Go session ID mixes conversations (`opencode_go.py`); QwenCloud's region, token, effort and quota rules (`qwencloud.py`); Kimi Code membership and Open Platform Chat (`kimi_code.py`, `kimi_payg.py`).
+- Requests: [image contracts](../IMAGE_GENERATION.md#direct-api-contracts) (`tools/imagegen.py`, `gateways/image_api.py`), DeepSeek Search query limits (`gateways/search_api.py`), schema ceilings (`provider_models.py`). A shared Go session ID mixes conversations (`opencode_go.py`); QwenCloud's region, token, effort and quota rules (`qwencloud.py`); Kimi Code membership and Open Platform Chat (`kimi_code.py`, `kimi_payg.py`); Hopscotch's cache and GLM effort (`hopscotch.py`).
 - Cost and turn state: cache boundaries (`llm_attempt.py`), shared Codex prefixes with per-conversation turn state (`llm_claudexor.py`), live tariffs for cost and budget accounting (`pricing.py`, `llm_pricing.py`).
 - Effort/history: tiers (`provider_models.py`), forced calls vs thinking (`llm_openai_compatible.py`), signed prefixes (`transcript_prefix.py`), key-bound and sealed replay (`reasoning_artifacts.py`), Z.ai 1214 (docs, 2026-12-22: `request_wire_recovery.py`).
 - Routing and choices: filters can limit failover (`llm_route_options.py`); stale Ultra support can hide or send a tier (`transport_custody.py`). ID aliases and migration of retired defaults must preserve saved choices (`provider_models.py`, `server_runtime.py`).

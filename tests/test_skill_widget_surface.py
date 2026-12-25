@@ -88,6 +88,30 @@ def test_explicit_esm_preflight_parses_native_grammar_and_checks_declared_resour
     assert not result['ok']
 
 
+def test_a_folder_the_preflight_cannot_open_is_a_finding_and_not_a_crash(tmp_path, monkeypatch):
+    import os
+
+    from ouroboros.tools import skill_preflight as sp
+
+    skill_dir = _make_skill(tmp_path, monkeypatch, _extension_manifest(),
+        "def register(api):\n"
+        "    api.register_ui_tab('main', 'Main', render={'kind':'module', 'entry_type':'module', "
+        "'entry':'widget.js', 'assets':[]})\n")
+    (skill_dir / "widget.js").write_text("export const ready = true;", encoding="utf-8")
+    (skill_dir / "lib").mkdir()
+    real_scandir = os.scandir
+
+    def closed(path):
+        if pathlib.Path(path).name == "lib":
+            raise PermissionError(13, "fixture folder refused")
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", closed)
+    result = json.loads(sp._handle_skill_preflight(_make_ctx(tmp_path), skill="alpha", paths=["SKILL.md"]))
+    [assets] = [row for row in result["widgets"] if row["item"] == "widget_assets_exist"]
+    assert not result["ok"] and not assets["ok"] and "'lib' unreadable" in assets["detail"]
+
+
 def test_a_contributed_page_module_is_checked_in_the_grammar_the_page_imports_it_in(tmp_path, monkeypatch, pinned_path_node):
     """A plain ``node --check`` of an older Node refuses ``export`` in a .js file, though the page imports exactly that."""
     from ouroboros.tools import skill_preflight as sp

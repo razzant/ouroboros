@@ -198,7 +198,7 @@ def test_current_exceptions_stay_visible_and_history_waits_in_details(role_ui):
             roles.capture(page, "quiet-details-open")
         elif agent == "pinned":
             assert status.inner_text() == "codex · pinned account ghost currently unavailable"
-            # A marked Auto row reviews at the top of the owner's chat range (#1693; ARCHITECTURE §3 "Available subagents").
+            # A marked Auto row reviews at the top of the owner's chat range (#1693; ARCHITECTURE §3.2 "Available subagents").
             assert forms[agent].locator('[data-subagent-field="effort"] option[value=""]').inner_text() == (
                 "Auto (reviews at the top of the chat range)")
             forms[agent].locator("[data-subagent-details] > summary").click()

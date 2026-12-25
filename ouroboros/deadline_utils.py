@@ -28,8 +28,8 @@ def caller_deadline_scoped(function):
     """
     signature = inspect.signature(function)
 
-    @contextlib.contextmanager
-    def scope(args, kwargs):
+    @functools.wraps(function)
+    def scoped(*args, **kwargs):
         from ouroboros.model_wait import calendar_scope, execution_deadline_scope
 
         values = signature.bind(*args, **kwargs).arguments
@@ -46,20 +46,8 @@ def caller_deadline_scoped(function):
                         float(values[key]), timezone.utc).isoformat(), dispatch_only=dispatch_only))
             if execution is not None:
                 stack.enter_context(execution_deadline_scope(float(execution)))
-            yield
-
-    if inspect.iscoroutinefunction(function):
-        @functools.wraps(function)
-        async def asynchronous(*args, **kwargs):
-            with scope(args, kwargs):
-                return await function(*args, **kwargs)
-        return asynchronous
-
-    @functools.wraps(function)
-    def synchronous(*args, **kwargs):
-        with scope(args, kwargs):
             return function(*args, **kwargs)
-    return synchronous
+    return scoped
 
 
 def physical_dispatch_timeout(explicit: Any = None) -> Any:
@@ -696,7 +684,7 @@ def review_deadline_reserve_exhausted(ctx: Any) -> Optional[dict]:
 
 
 def arm_stream_watchdog(close_fn: Any) -> tuple[list[str], Any, Optional[str]]:
-    """Arm a context-preserving sync stream timer; returns ``(interrupted_reasons, cancel_all, initial_reason)``."""
+    """Arm a context-preserving stream timer; returns ``(interrupted_reasons, cancel_all, initial_reason)``."""
     import contextvars
     import threading
 
@@ -722,45 +710,3 @@ def arm_stream_watchdog(close_fn: Any) -> tuple[list[str], Any, Optional[str]]:
     if remaining is not None and not reason:
         _arm(remaining)
     return interrupted, (lambda: [t.cancel() for t in timers]), reason
-
-
-async def next_stream_chunk_async(aiter: Any) -> tuple[bool, bytes]:
-    """Read one async byte chunk under ``accepted_stream_window`` without cancelling on paused logical clocks."""
-    import asyncio
-    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
-
-    remaining, reason = accepted_stream_window()
-    if reason:
-        raise PhysicalDispatchInterrupted(reason)
-    if remaining is None:
-        try:
-            chunk = await aiter.__anext__()
-        except StopAsyncIteration:
-            return False, b""
-    else:
-        fut = asyncio.ensure_future(aiter.__anext__())
-        try:
-            while True:
-                done_set, _ = await asyncio.wait({fut}, timeout=max(0.001, remaining))
-                if done_set:
-                    break
-                remaining, reason = accepted_stream_window()
-                if reason:
-                    raise PhysicalDispatchInterrupted(reason)
-                if remaining is None:
-                    await asyncio.wait({fut})
-                    break
-            try:
-                chunk = fut.result()
-            except StopAsyncIteration:
-                return False, b""
-        except BaseException:
-            if not fut.done():
-                fut.cancel()
-                with contextlib.suppress(BaseException):
-                    await fut
-            raise
-    _rem, reason = accepted_stream_window()
-    if reason:
-        raise PhysicalDispatchInterrupted(reason)
-    return True, chunk

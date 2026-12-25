@@ -407,8 +407,8 @@ def source_unusable(settings: Dict[str, Any], source_id: str) -> bool:
 def sources_problem(unusable: List[Dict[str, str]]) -> str:
     """The sentence over ``unusable_sources`` for my human; '' when all of the saved list is in use."""
     if unusable and unusable[0]["id"] == WHOLE_LIST_ID:
-        return (f"Your saved list of sources can't be read, so none of its sources is connected. Repair {SOURCES_SETTING} in "
-                "settings.json, or remove the saved list to start from the default sources.")
+        return ("Your saved list of sources can't be read, so none of its sources is connected. Go back to the default sources, "
+                f"or repair {SOURCES_SETTING} in settings.json.")
     return ("Some saved sources can't be used by this version. They stay in your settings, and the others work."
             if unusable else "")
 

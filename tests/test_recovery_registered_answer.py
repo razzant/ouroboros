@@ -18,7 +18,7 @@ import pytest
 
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import terminal_delivery as td
-from tests._cancel_intents_shared import local_answer_host
+from tests._cancel_intents_shared import _CaptureQueue, local_answer_host
 from tests._cancel_intents_shared import qenv as _qenv
 
 # The fixture is requested by name as a test parameter, so it is re-bound through a
@@ -183,8 +183,13 @@ def test_dead_worker_recovery_keeps_a_first_direct_launchs_answer_on_its_own_att
     assert current_answer_delivery(qenv.drive, {**stored, "task_id": tid}) == {"state": state}
 
 
-def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qenv, monkeypatch):
-    """A registered answer with a store that refuses the write: no retry, no silent drop."""
+@pytest.mark.parametrize("refused", ["write", "read", "every read"])
+def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qenv, monkeypatch, refused):
+    """A registered answer with a store that refuses the write, or a registry that does not open just then: no retry, no
+    silent drop, and no ending for a work whose answer nobody could look up. The next look decides, by one read of the
+    registry. One that stays shut past the wait ends the work as an unreadable one: its slot and its person are free."""
+    from pathlib import Path
+
     from supervisor import task_reaper, worker_health as health, workers
 
     tid = "store-refuses"
@@ -202,13 +207,83 @@ def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qen
     def refuse(*_args, **_kwargs):
         raise OSError("store unavailable")
 
-    monkeypatch.setattr("ouroboros.task_results.write_task_result", refuse)
+    monkeypatch.setattr(task_reaper, "_finish_self_finalized_task", lambda *_a, **_k: None)
+    registry, real = qenv.drive / "state" / "terminal_deliveries.json", Path.read_text
     worker = SimpleNamespace(proc=SimpleNamespace(pid=4321, is_alive=lambda: False), active_capacity=True)
     job = {"worker": worker, "task_id": tid, "task": task, "meta": {"task": task, "attempt": 1},
            "worker_id": 0, "exitcode": 1, "drive_root": str(qenv.drive)}
-    with pytest.raises(task_reaper.TerminalFileRecoveryPending):
+    opens = []  # how many more reads of the registry the system allows
+
+    def read_text(self, *args, **kwargs):
+        if self == registry:
+            opens.pop() if opens else refuse()
+        return real(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if refused == "write":
+            patch.setattr("ouroboros.task_results.write_task_result", refuse)
+        else:
+            patch.setattr(Path, "read_text", read_text)
+        with pytest.raises(task_reaper.TerminalFileRecoveryPending):
+            health._recover_crashed_task_without_terminal(job, qenv.q)
+        assert load_task_result(qenv.drive, tid)["status"] == "running"
+        if refused == "read":
+            opens.append("once")
+            health._recover_crashed_task_without_terminal(job, qenv.q)
+        elif refused == "every read":
+            job["_outbox_retry_until"] = 0.0  # the wait has passed
+            health._recover_crashed_task_without_terminal(job, qenv.q)
+    if refused == "write":
         health._recover_crashed_task_without_terminal(job, qenv.q)
-    assert load_task_result(qenv.drive, tid)["status"] == "running"
+    stored = load_task_result(qenv.drive, tid)
+    assert (stored["status"], stored["finalization_recovery"]["answer"]) == (
+        "failed", "unreadable" if refused == "every read" else "owed")
+
+
+@pytest.mark.parametrize("refused", [1, 2, "every", "another row"])
+def test_a_restarts_stop_finds_the_answer_a_direct_turn_owes_by_one_read_asked_again(qenv, monkeypatch, refused):
+    """The turn had spoken and only its result was not saved. One refused look wrote "stopped" beside the answer owed;
+    a refused second look put a notice in the words' place. Another owed row that lost its contents hides no answer."""
+    from ouroboros import cancel_intents, terminal_outbox
+    from supervisor import cancel_publication
+
+    tid = "spoke-before-the-stop"
+    write_task_result(qenv.drive, tid, "running", task_attempt=1, execution_owner={"kind": "direct"}, chat_id=1, result="draft")
+    evt = _register(qenv.drive, tid, "owed")
+    cancel_intents.request_cancel(qenv.drive, tid, reason="server_shutdown", source="snapshot_restore")
+    bus = _CaptureQueue()
+    monkeypatch.setattr(qenv.workers, "get_event_q", lambda **_kw: bus)
+    monkeypatch.setattr(qenv.workers, "DRIVE_ROOT", qenv.drive)
+    looks, real = [], terminal_outbox._read_registry
+    if refused == "another row":
+        path = qenv.drive / "state" / "terminal_deliveries.json"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved["pending"][f"cancel:{tid}:earlier"] = None
+        path.write_text(json.dumps(saved), encoding="utf-8")
+
+    def read_registry(root):
+        looks.append(root)
+        if refused in (len(looks), "every"):
+            raise PermissionError(13, "refused just now")
+        return real(root)
+
+    with monkeypatch.context() as patch:
+        for owner in (terminal_outbox, td):
+            patch.setattr(owner, "_read_registry", read_registry)
+        first = qenv.tl.cancel_task_custody(tid)
+        if refused in (1, "every"):
+            assert first == qenv.q.CANCEL_FAILED and load_task_result(qenv.drive, tid)["status"] == "running"
+            assert cancel_intents.active_intent(qenv.drive, tid), "the Stop waits for its next look"
+            if refused == "every":  # and not for ever
+                cancel_publication._OUTBOX_WAITS[tid]["_outbox_retry_until"] = 0.0
+            qenv.tl.cancel_task_custody(tid)
+    stored = load_task_result(qenv.drive, tid)
+    assert not cancel_publication._OUTBOX_WAITS
+    if refused == "every":
+        assert stored["status"] == "cancelled"
+    else:
+        assert (stored["status"], stored["result"]) == ("failed", evt["text"])
+        assert [row["delivery_id"] for row in td.pending_deliveries(qenv.drive)] == [evt["delivery_id"]]
 
 
 def test_a_crashed_works_saved_rounds_wait_for_an_outbox_that_was_not_read(tmp_path, monkeypatch):

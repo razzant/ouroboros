@@ -4916,7 +4916,6 @@
 },
 "finish_task": {
 "params": [
-"acceptance_subject",
 "action",
 "answer",
 "answer_sha256",
@@ -5102,7 +5101,6 @@
 "narrowed_against_main": {
 "finish_task": {
 "params": [
-"acceptance_subject",
 "action",
 "answer",
 "answer_sha256",
@@ -5607,7 +5605,6 @@
 },
 "finish_task": {
 "params": [
-"acceptance_subject",
 "action",
 "answer",
 "answer_sha256",
@@ -6107,7 +6104,6 @@
 },
 "finish_task": {
 "params": [
-"acceptance_subject",
 "action",
 "answer",
 "answer_sha256",
@@ -6291,7 +6287,6 @@
 },
 "finish_task": {
 "params": [
-"acceptance_subject",
 "action",
 "answer",
 "answer_sha256",

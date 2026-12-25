@@ -733,6 +733,33 @@ def _retry_tree_owns_stop(root: pathlib.Path, task_id: str, current: Optional[di
         return isinstance(exc.__cause__, StoreBusy)  # a broken or superseded pair never holds a crash
 
 
+_OUTBOX_RETRY_SEC = 30.0  # how long one dead work's custody asks again for a registry the system does not open
+
+
+def outbox_read(job: dict, root: pathlib.Path) -> Any:
+    """The one read of the delivery registry a dead work is judged by, as ``registered_answer`` takes it; ``job`` keeps
+    the time from look to look. A read refused just now decides nothing: the caller asks again. A registry that stays
+    shut keeps neither the slot nor its person waiting: after ``_OUTBOX_RETRY_SEC`` it counts as unreadable, as a
+    damaged one does at once."""
+    from ouroboros.terminal_outbox import _read_registry
+    from ouroboros.utils import JsonDamaged
+    from supervisor.task_reaper import TerminalFileRecoveryPending
+
+    try:
+        document = _read_registry(root)
+    except Exception as exc:
+        failure = exc
+        if (isinstance(exc, OSError) and not isinstance(exc, JsonDamaged)
+                and time.monotonic() < job.setdefault("_outbox_retry_until", time.monotonic() + _OUTBOX_RETRY_SEC)):
+            raise TerminalFileRecoveryPending("the delivery registry could not be read") from exc
+
+        def unreadable():
+            raise failure
+        return unreadable
+    job.pop("_outbox_retry_until", None)
+    return lambda: document
+
+
 def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Optional[dict] = None) -> None:
     """The previous crash outcome/retry policy, running on the existing reaper."""
     from supervisor.worker_owner_wait import has_owner_wait_checkpoint
@@ -764,10 +791,12 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
 
     # Label the already-selected answer; the retry and checkpoint rails keep their queue ordinal.
     physical_attempt = captured_task_attempt(task, meta.get("attempt"))
+    registry_root = pathlib.Path(task.get("budget_drive_root") or root)
+    registry = outbox_read(job, registry_root)
     try:
         adopted = adopt_registered_answer(
             root, task, task_id, attempt=attempt if physical_attempt is None else physical_attempt, cause="worker_crash",
-            registry_root=pathlib.Path(task.get("budget_drive_root") or root),
+            registry_root=registry_root, registry=registry,
         )
     except Exception as exc:
         raise TerminalFileRecoveryPending("registered-answer finalization could not be stored") from exc

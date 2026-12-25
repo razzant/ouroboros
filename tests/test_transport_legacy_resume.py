@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import socket
 import time
@@ -741,8 +740,7 @@ def test_old_unresolved_record_does_not_fence_a_different_logical_round(tmp_path
     assert msg == OK_RESPONSE[0] and llm.calls == 2 and "_transport_deaths" not in usage
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_claudexor_claim_is_durable_before_create_and_blocks_replay(native_setup, monkeypatch, asynchronous):
+def test_claudexor_claim_is_durable_before_create_and_blocks_replay(native_setup, monkeypatch):
     root, gateway, client = native_setup
     root.mkdir(exist_ok=True)
     _fast_hold(monkeypatch, budget_pause)
@@ -769,8 +767,6 @@ def test_claudexor_claim_is_durable_before_create_and_blocks_replay(native_setup
         with working_checkpoint.model_call_scope(limit), single_physical_send(
             lambda reservation: claim_legacy_resume_send(record, ctx.task_id, ROUND, reservation)
         ):
-            if asynchronous:
-                return asyncio.run(client.chat_async(limit.messages[:1], _native_model_testing.MODEL))
             return client.chat(limit.messages[:1], _native_model_testing.MODEL)
 
     gateway.pending = True

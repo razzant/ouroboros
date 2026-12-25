@@ -452,10 +452,10 @@ def live_park(root: Any, task_id: str, attempt: Optional[int] = None, *, verify_
     return kind
 
 
-def registered_answer(root: Any, task_id: str, *, attempt: int | None = None) -> dict:
+def registered_answer(root: Any, task_id: str, *, attempt: int | None = None, registry: Any = None) -> dict:
     from ouroboros.terminal_outbox import registered_answer as read_registered_answer
 
-    return read_registered_answer(root, task_id, attempt=attempt)
+    return read_registered_answer(root, task_id, attempt=attempt, registry=registry)
 
 
 def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) -> bool:
@@ -464,11 +464,14 @@ def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) ->
     A legacy delivered id proves no exact answer bytes, but still prevents a
     second generation. An unreadable registry also cannot authorize a replay.
     """
+    from ouroboros.terminal_outbox import answered_registry
+    from ouroboros.utils import JsonDamaged
     from supervisor.terminal_delivery import terminal_answer_receipts
 
-    receipts = terminal_answer_receipts(root, task_id)
+    document = answered_registry(root) if strict else None
+    receipts = terminal_answer_receipts(root, task_id, registry=(lambda: document) if strict else None)
     if strict and receipts.get("registry") == "unreadable":
-        raise OSError("the terminal delivery registry cannot answer now")
+        raise JsonDamaged("the terminal delivery registry holds rows nobody can use")
     return (receipts.get("state") in {"delivered", "owed", "exhausted"}
             or bool(receipts.get("unverified_delivery_ids")) or receipts.get("registry") == "unreadable")
 
@@ -486,7 +489,7 @@ def delivered_answer_cause(record: Dict[str, Any], reason: str = REASON_FINALIZA
 
 
 def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, attempt: int, cause: str,
-                            registry_root: Any = None) -> Optional[Dict[str, Any]]:
+                            registry_root: Any = None, registry: Any = None) -> Optional[Dict[str, Any]]:
     """Finalize a dead attempt whose answer the host already holds, instead of running its prompt again.
 
     Reap and dead-worker recovery check this before retry, cancellation custody before a direct boot fence.
@@ -496,8 +499,10 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
     Returns the stored ending (possibly already settled by the monotonic writer), or None only for no registered
     answer. A failed store write propagates; once stored, binding its delivery is settlement's to retry, never a
     reason for a caller to write another ending. A registered answer cannot authorize a new model run.
+    ``registry``: the caller's own read of the outbox, which then is the only one the ending rests on.
     """
-    answer = registered_answer(registry_root if registry_root is not None else root, task_id, attempt=attempt)
+    answer = registered_answer(registry_root if registry_root is not None else root, task_id, attempt=attempt,
+                               registry=registry)
     if not answer:
         return None
     from ouroboros.outcomes import EXECUTION_INFRA_FAILED, terminal_outcome_axes
@@ -903,7 +908,7 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     restore_continuation_state(tools, state if same_id else {
         **state, "usage": {}, "delivery": {key: value for key, value in state.get("delivery", {}).items()
             if key in {"_delivery_candidate_revision", "_delivery_evidence_revision", "_delivery_evidence_fingerprint",
-                       "_delivery_effective_criteria", "_delivery_material_tool_indices", "_delivery_repair",
+                       "_delivery_effective_criteria", "_delivery_repair",
                        "_display_checked"}},  # the kept version already checked: its selection checks nothing again
         "acceptance": {}}, messages, trace, usage, seen, context_source_task_id=source_task)
     # A new ID inherits an armed Resume fence, never a grant. A timeout repeat keeps its remaining allowance, caption memo and failure owners, not old spend.

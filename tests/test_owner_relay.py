@@ -24,14 +24,14 @@ def source(tmp_path):
     return row, format_address(row_address(row))
 
 
-def test_only_held_rows_can_be_quoted_and_note_is_never_substituted(tmp_path, monkeypatch):
+def test_an_unknown_address_is_refused_and_note_is_never_substituted(tmp_path, monkeypatch):
     from ouroboros.tools.control_relay import _tell_task
     row, handle = source(tmp_path)
     ctx = context(tmp_path, row)
     events = []
     monkeypatch.setattr("ouroboros.tools.control_routing.send_act",
                         lambda ctx, evt, **_kw: events.append(evt) or {"status": "queued"})
-    assert "QUOTE_NOT_HELD" in _tell_task(ctx, "receiver", "note", [handle + "0"])
+    assert "no stored row" in _tell_task(ctx, "receiver", "note", [handle[:-1] + ("0" if handle[-1] != "0" else "1")])
     assert not events
     _tell_task(ctx, "receiver", "my own note", [handle])
     assert events[0]["message"] == "my own note"
@@ -46,7 +46,7 @@ def test_a_note_quoting_several_messages_keys_its_receipt_on_one_quote_s_own_roo
     from ouroboros.tools.control_relay import _tell_task
     quotes = [{"text": "Words without an id", "source": {"chat_id": 1, "client_message_id": "", "address": "first"}},
               {"text": "Words in the room", "source": {"chat_id": 42, "client_message_id": "owner-2", "address": "second"}}]
-    monkeypatch.setattr("ouroboros.owner_relay.quote_rows", lambda ctx, handles: (quotes, ""))
+    monkeypatch.setattr("ouroboros.owner_relay.quote_rows", lambda ctx, handles, **_kw: (quotes, ""))
     events = []
     monkeypatch.setattr("ouroboros.tools.control_routing.send_act",
                         lambda ctx, evt, **_kw: events.append(evt) or {"status": "queued"})
@@ -1141,29 +1141,34 @@ def test_a_hard_rail_met_at_the_stops_drain_keeps_its_forced_end_over_files_deci
 
 
 @pytest.mark.parametrize("slot, chosen, controls, pending, expect", [
-    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, False, ("selection", "awaiting_control")),
-    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, True, ("resume", "awaiting_control")),
+    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, False, ("selection", "agent_note")),
+    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, True, ("resume", "agent_note")),
     ("_completion_selected", {"action": "stop"}, {"agent_note": True}, False, None),
     ("_completion_selected", {"action": "stop"}, {"agent_note": True, "files_decided": True}, False,
-     ("selection", "awaiting_control")),
-    ("_completion_request", {"action": "finish"}, {"agent_note": True, "owner_carried_addressed": ["row"]}, False,
-     ("selection", "owner_revision_required")),
+     ("selection", "agent_note")),
+    ("_completion_selected", {"action": "finish"}, {"owner_carried_addressed": ["row"]}, False,
+     ("selection", "owner_followup", "owner_carried")),
+    ("_completion_selected", {"action": "stop"}, {"owner_carried_addressed": ["row"]}, False,
+     ("selection", "owner_followup", "owner_carried")),
+    ("_completion_selected", {"action": "finish"}, {"agent_note": True, "owner_carried_addressed": ["row"]}, False,
+     ("selection", "owner_followup", "owner_carried")),
     ("_completion_request", {"action": "finish", "reply_later": True}, {"agent_note": True}, False, None),
+    ("_completion_request", {"action": "finish", "reply_later": True}, {"owner_carried_addressed": ["row"]}, False, None),
     ("_completion_selected", {"action": "finish"}, {}, False, None),
-], ids=["finish-note", "resumed-finish-note", "stop-note", "stop-files", "staged-finish-note-and-row", "reply-later",
-        "nothing-shown"])
-def test_round_top_mail_holds_a_ready_selection_only_for_context_it_showed(tmp_path, monkeypatch, slot, chosen,
-                                                                          controls, pending, expect):
-    """The round-top drain's hold alone: context it showed (an agent's note, my human's files decided now) holds a
-    ready selection, selected or staged, once: both are cleared, a notice and a fresh selection control follow, one
-    ``agent_note`` hold is observed. A stop stands for an agent's note and waits for my human's files; my human's
-    carried row beside them asks the owner revision's control; a reply_later staging is not ready; nothing shown
-    holds nothing."""
+], ids=["finish-note", "resumed-finish-note", "stop-note", "stop-files", "finish-row", "stop-row",
+        "finish-note-and-row", "reply-later", "reply-later-row", "nothing-shown"])
+def test_round_top_mail_holds_a_ready_selection_only_for_what_it_showed(tmp_path, monkeypatch, slot, chosen,
+                                                                       controls, pending, expect):
+    """The round-top drain's hold alone: what it showed (my human's words carried to this work, their files decided now,
+    an agent's note) holds a ready selection once: it is cleared, a notice and a fresh selection control follow, one hold
+    names whose words it waits for. A stop stands for an agent's note and waits for my human's words and files; a
+    reply_later staging is not ready; nothing shown holds nothing. (A finish a restart left staged is taken before the
+    drain: ``test_completion_selection.test_a_saved_finish_is_taken_first_and_held_for_words_the_restart_brought``.)"""
     from ouroboros.loop_completion_schema import drain_before_completion
 
     held, armed = [], []
     monkeypatch.setattr("ouroboros.loop_delivery.observe_completion_hold",
-                        lambda _tools, _ctx, origin, reason, *_: held.append((origin, reason)))
+                        lambda _tools, _ctx, origin, *reason: held.append((origin, *reason)))
     monkeypatch.setattr("ouroboros.loop_delivery._arm_delivery_control",
                         lambda *_a, control="awaiting_control", **_k: armed.append(control))
     live = _helper(tmp_path)
@@ -1176,8 +1181,10 @@ def test_round_top_mail_holds_a_ready_selection_only_for_context_it_showed(tmp_p
         assert getattr(live, slot) is chosen and held == armed == [] and limit.messages == []
         return
     assert getattr(live, "_completion_selected", None) is None and getattr(live, "_completion_request", None) is None
-    assert held == [(expect[0], "agent_note")] and armed == [expect[1]]
-    assert limit.messages[-1]["content"].startswith("[SYSTEM NOTICE] Completion held: context arrived")
+    words = "owner_carried" in expect
+    assert held == [expect] and armed == ["owner_revision_required" if words else "awaiting_control"]
+    assert limit.messages[-1]["content"].startswith("[SYSTEM NOTICE] Completion held: " + (
+        "new words for this work arrived" if words else "context arrived"))
 
 
 @pytest.mark.parametrize("selection", ["none", "exact", "changed", "different-upload"])
@@ -1662,13 +1669,11 @@ def test_forwarded_rows_keep_each_source_through_pending_read_delivery_and_conti
     events = queue.Queue()
     _drain_incoming_messages([], queue.Queue(), final_root, "final", events, set(), owner_ctx=final)
     assert [r["content"] for r in getattr(final, "_owner_directives", [])] == [r[0]["text"] for r in expected]
+    assert not select_return(final, "forwarded")[0], "nobody in a place reads an answer left in its room"
     if expected:
-        kept_return, error = select_return(final, "forwarded")
-        assert not error
-        assert [q["source"]["address"] for q in kept_return["quotes"]] == handles[1 if revoked else 0:]
-        assert kept_return["source"]["address"] == handles[1 if revoked else 0]
-    else:
-        assert not select_return(final, "forwarded")[0]
+        saved_ack = events.get_nowait()["relay_ack"]
+        assert [q["source"]["address"] for q in saved_ack["quotes"]] == handles[1 if revoked else 0:]
+        assert saved_ack["source"]["address"] == handles[1 if revoked else 0]
     for index in range(1 if revoked else 0, source_count):
         delivered = final_root / "task_results/artifacts/final/attachments" / uploads[index]["upload"]
         assert delivered.read_bytes() == f"attachment {index}".encode()
@@ -1683,7 +1688,6 @@ def test_forwarded_rows_keep_each_source_through_pending_read_delivery_and_conti
         from ouroboros.owner_relay import publish_relay_ack
         for index, (root, _place) in enumerate(roots):
             assert chat_annotation_receipt(root, f"owner-{index}", "forwarded")["status"] == "read"
-        saved_ack = events.get_nowait()["relay_ack"]
         sent = []
         publish_relay_ack(final_root, "final", saved_ack, SimpleNamespace(send_routing_ack=lambda *a, **kw: sent.append(kw)))
         assert {row["client_message_id"] for row in sent} == {f"owner-{i}" for i in range(source_count)}
@@ -1746,7 +1750,7 @@ def test_relay_ack_and_return_name_only_owner_rows_that_entered_the_transcript(t
             assert "Peer note" in str(messages)
     else:
         assert [r["content"] for r in receiver._owner_directives] == [stored["text"]]
-        assert "revoke" in receiver._open_relays
+        assert ("revoke" in receiver._open_relays) is addressed, "a place's room is no way back but for a direct Reply"
         if addressed:  # a direct Reply owes a response, not a peer's routing annotation
             assert not annotation and receiver._open_relays["revoke"]["work_reply"] is True
         else:

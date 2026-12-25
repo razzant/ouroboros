@@ -80,11 +80,11 @@ D03 = ["docs/architecture/06-6-context-fitting-and-caching.md", "docs/architectu
 D04 = ["docs/architecture/06-1-loop-tools-and-safety.md"]
 D05 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-5-planning-memory-and-skills.md", "docs/code-navigation.md", "docs/VIDEO_GENERATION.md"]
 D06 = ["docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
-D07 = ["docs/architecture/06-3-delegation-and-subagents.md", "docs/DELEGATED_ADMISSION.md", "docs/PASSIVE_QUOTA_READ.md"]
+D07 = ["docs/architecture/06-3-delegation-and-subagents.md", "docs/architecture/06-9-delegated-runs.md", "docs/DELEGATED_ADMISSION.md", "docs/PASSIVE_QUOTA_READ.md"]
 D08 = ["docs/architecture/05-supervisor-loop.md"]
 D09 = ["docs/architecture/09-shutdown-and-process-cleanup.md", "docs/architecture/05-supervisor-loop.md"]
 D10 = ["docs/architecture/08-git-branching-ci-and-build.md", "docs/architecture/06-4-self-change-and-review.md"]
-D11 = ["docs/architecture/04-server-api-endpoints.md", "docs/architecture/03-web-ui-pages-and-buttons.md", "docs/CLIENT_CONTRACT.md"]
+D11 = ["docs/architecture/04-server-api-endpoints.md", "docs/architecture/04-socket.md", "docs/architecture/03-web-ui-pages-and-buttons.md", "docs/architecture/03-web-ui-rooms-and-chat.md", "docs/architecture/03-web-ui-settings-and-accounts.md", "docs/CLIENT_CONTRACT.md"]
 D12 = ["docs/architecture/07-configuration.md"]
 D13 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/10-key-invariants.md"]
 D14 = ["docs/architecture/13-external-skills-layer.md", "docs/CREATING_SKILLS.md", "docs/WIDGET_HOST_PROTOCOL.md"]
@@ -92,16 +92,16 @@ D15 = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architectur
 D16 = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/USAGE_STORE.md", "docs/MODEL_SEND_OBSERVABILITY.md", "docs/PERSISTENCE.md"]
 D17 = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-1-loop-tools-and-safety.md", "docs/PERSISTENCE.md"]
 D18 = ["docs/architecture/01-high-level-architecture.md", "docs/architecture/02-startup-onboarding-flow.md", "docs/DEPLOYMENT.md"]
-D19 = ["docs/architecture/11-frozen-contracts-v1.md", "docs/CLIENT_CONTRACT.md"]
-D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
+D19 = ["docs/architecture/11-frozen-contracts-v1.md", "docs/architecture/11-1-what-is-frozen.md", "docs/CLIENT_CONTRACT.md"]
+D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/architecture/12-places-links-and-meetings.md"]
 # A folder's row speaks for a file that has no domain yet: a plan can name one before it is written.
 "supervisor/" = ["docs/architecture/05-supervisor-loop.md"]
-"ouroboros/contracts/" = ["docs/architecture/11-frozen-contracts-v1.md", "docs/CLIENT_CONTRACT.md"]
+"ouroboros/contracts/" = ["docs/architecture/11-frozen-contracts-v1.md", "docs/architecture/11-1-what-is-frozen.md", "docs/CLIENT_CONTRACT.md"]
 "ouroboros/gateway/" = ["docs/architecture/04-server-api-endpoints.md", "docs/CLIENT_CONTRACT.md"]
-"ouroboros/gateways/" = ["docs/architecture/06-3-delegation-and-subagents.md"]
-"web/" = ["docs/architecture/03-web-ui-pages-and-buttons.md", "docs/DESIGN.md", "docs/CLIENT_CONTRACT.md"]
+"ouroboros/gateways/" = ["docs/architecture/06-9-delegated-runs.md", "docs/architecture/06-3-delegation-and-subagents.md"]
+"web/" = ["docs/architecture/03-web-ui-pages-and-buttons.md", "docs/architecture/03-web-ui-rooms-and-chat.md", "docs/architecture/03-web-ui-settings-and-accounts.md", "docs/DESIGN.md", "docs/CLIENT_CONTRACT.md"]
 "prompts/" = ["docs/development/02-naming-and-boundaries.md", "docs/development/04-core-governance-artifacts.md"]
-"skills/" = ["docs/architecture/13-external-skills-layer.md", "docs/CREATING_SKILLS.md"]
+"skills/" = ["docs/architecture/13-external-skills-layer.md", "docs/architecture/13-live-calls-and-built-in-skills.md", "docs/CREATING_SKILLS.md"]
 "android/" = ["docs/architecture/01-high-level-architecture.md", "docs/ANDROID_INSTALL.md", "docs/ANDROID_RECOVERY.md"]
 "scripts/" = ["docs/architecture/08-git-branching-ci-and-build.md", "docs/development/14-build-and-ci.md"]
 "devtools/" = ["docs/architecture/01-high-level-architecture.md"]
@@ -163,6 +163,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/place_reply.py" = "D20"
 "ouroboros/place_arrivals.py" = "D20"
 "ouroboros/place_intake.py" = "D20"
+"ouroboros/place_message_recent.py" = "D20"  # one message's versions and my own posts, read from its chat since it was sent
 "ouroboros/place_projection.py" = "D20"
 "ouroboros/gateway/places_api.py" = "D11"
 "ouroboros/gateway/peer_contracts.py" = "D11"
@@ -247,6 +248,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/launcher_context_menu.py" = "D18"
 "ouroboros/standalone_page.py" = "D18"  # a page served before any asset: the builtin theme.js and ui.css inlined
 "ouroboros/desktop_notifications.py" = "D18"
+"ouroboros/desktop_files.py" = "D18"
 "ouroboros/desktop_media.py" = "D18"
 "ouroboros/desktop_renderer.py" = "D18"  # a Linux window whose page renderer ended
 "ouroboros/desktop_autostart.py" = "D18"
@@ -279,6 +281,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/archive_reader.py" = "D05"
 "ouroboros/artifact_directories.py" = "D05"
 "ouroboros/artifact_storage.py" = "D05"
+"ouroboros/previous_versions.py" = "D05"  # what a person's file held before a file tool changed it
 "ouroboros/artifacts.py" = "D05"
 "ouroboros/chat_uploads.py" = "D05"
 "ouroboros/betterleaks_runtime.py" = "D14"
@@ -286,6 +289,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/chromium_runtime.py" = "D05"
 "ouroboros/cancel_intents.py" = "D09"
 "ouroboros/cancel_retry_lineage.py" = "D09"
+"ouroboros/cancel_stop_observation.py" = "D09"
 "ouroboros/model_wait.py" = "D09"
 "ouroboros/local_custody_repair.py" = "D09"
 "ouroboros/custody_owed.py" = "D09"  # local custody writes a process knows but could not yet land
@@ -793,6 +797,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/qwencloud.py" = "D02"  # QwenCloud pay-as-you-go profile of a named compatible key (#5018)
 "ouroboros/compatible_profiles.py" = "D02"  # Shared binding rules for named compatible provider profiles
 "ouroboros/kimi_code.py" = "D02"  # Membership endpoint and its Chat wire dialect
+"ouroboros/hopscotch.py" = "D02"  # Hopscotch endpoint, its cache tier and the Z.ai dialect of its GLM ids
 "ouroboros/kimi_payg.py" = "D02"  # Open Platform endpoint and its K3 Chat wire dialect
 "ouroboros/openai_responses_custody.py" = "D02"
 "ouroboros/openrouter_attribution.py" = "D02"
@@ -1246,6 +1251,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/review_checklist.py" = "D06"
 "ouroboros/tools/review_checkout.py" = "D06"
 "ouroboros/tools/governance_context.py" = "D06"
+"ouroboros/tools/book_matches.py" = "D06"  # which sections of the reference books speak about a set of files
 "ouroboros/tools/review_context_atlas.py" = "D06"
 "ouroboros/tools/review_helpers.py" = "D06"
 "ouroboros/tools/review_file_pack.py" = "D06"
@@ -1613,7 +1619,6 @@ allowed = [
   "D09->D17",
   "D09->D18",
   "D10->D04",
-  "D10->D05",
   "D10->D06",
   "D10->D08",
   "D10->D12",
@@ -1621,7 +1626,6 @@ allowed = [
   "D10->D16",
   "D10->D17",
   "D10->D18",
-  "D10->D19",
   "D11->D01",
   "D11->D02",
   "D11->D03",
@@ -1702,6 +1706,7 @@ allowed = [
   "D18->D10",
   "D18->D12",
   "D18->D13",
+  "D18->D17",
   "D19->D14",
   "D19->D18",
   "D20->D04",
@@ -1788,11 +1793,13 @@ lazy_only = [
   "D09->D20",
   "D10->D01",
   "D10->D03",
+  "D10->D05",
   "D10->D07",
   "D10->D09",
   "D10->D11",
   "D10->D14",
   "D10->D15",
+  "D10->D19",
   "D12->D01",
   "D12->D04",
   "D12->D05",
@@ -1851,7 +1858,6 @@ lazy_only = [
   "D18->D14",
   "D18->D15",
   "D18->D16",
-  "D18->D17",
   "D19->D04",
   "D19->D08",
   "D19->D20",

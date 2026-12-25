@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import posixpath
 from typing import Any, Dict, List
 
 SAFETY_HELD_STATUSES = frozenset({"safety_returned", "safety_unavailable"})  # a call Safety returned or could not read
@@ -313,12 +314,16 @@ def _video_recovered(item: Dict[str, Any], later: Dict[str, Any], pending_create
     return _video_request_id(item.get("args")) == attempt
 
 
+def _listed(value: Any) -> list | None:
+    """A list argument as the call gave it: None where the log cut it, or where a refused call gave something else."""
+    cut = not isinstance(value, list) or any(isinstance(item, dict) and "_truncated" in item for item in value)
+    return None if cut else value
+
+
 def _user_file_basenames(args: Dict[str, Any]) -> set[str]:
     """Lowercased file basenames declared in a write call's ``path`` and ``files[]``."""
     candidates = [args.get("path")]
-    candidates.extend(
-        (entry or {}).get("path") for entry in (args.get("files") or []) if isinstance(entry, dict)
-    )
+    candidates.extend(entry.get("path") for entry in _listed(args.get("files")) or [] if isinstance(entry, dict))
     return {
         pathlib.PurePath(str(candidate or "")).name.lower()
         for candidate in candidates
@@ -326,34 +331,118 @@ def _user_file_basenames(args: Dict[str, Any]) -> set[str]:
     }
 
 
-def _call_target_signature(args: Dict[str, Any]) -> tuple[str, set[str]]:
-    """One canonical (target_key, target_paths) signature of a tool call's target args —
-    shared by the failed call and the later-recovery scan so the two can never diverge."""
-    parts: List[tuple[str, Any]] = []
-    paths: set[str] = set()
-    for key in ("root", "path", "cwd", "cmd", "script", "name", "outputs"):
-        if key not in args:
-            continue
-        value = args.get(key)
-        parts.append((key, value))
-        if key in {"path", "cwd"} and value:
-            paths.add(str(value))
-        if key == "outputs" and isinstance(value, list):
-            paths.update(str(part) for part in value if str(part or "").strip())
-    return json.dumps(parts, sort_keys=True, default=str), paths
+# What a built-in call acts on, by argument name; the second row only tells two such things apart. A call addressed under
+# any other name has an address this record does not know, and unknown equals nothing.
+_ADDRESS_ARGS = ("path", "file_path", "cmd", "script", "name", "outputs", "target", "number", "pr_number", "branch",
+                 "sha", "shas", "task_id", "task_ids", "run_id", "place_id", "destination", "project_id", "topic", "skill",
+                 "id", "service_id", "schedule_id", "source_id", "server", "key")
+_PLACE_ARGS = ("root", "cwd", "repo", "bucket", "skill_name", "scope")
+_CREATED_ARGS = ("title", "objective")  # a call that makes a new thing goes nowhere yet: it is known by what it makes
+# What a retry may change and stay the same act: its words, its preconditions, its time. Whatever else differs at one
+# address, a field only one of the two names included, may be the correction or another act done there, and nobody can
+# tell which: no list of acts is kept.
+_RETRY_WORDS = frozenset({"text", "body", "message", "note", "content", "caption", "summary", "description", "reason", "context"})
+_RETRY_TERMS = frozenset({"expect", "expected_revision", "expected_head_sha", "timeout_sec"})
+
+
+def _same_act(call: Dict[str, Any], later: Dict[str, Any]) -> bool:
+    """Whether two calls of one tool to one address differ in nothing a retry may not change."""
+    one, two = (row["args"] if isinstance(row.get("args"), dict) else {} for row in (call, later))
+    return all(one.get(key) == two.get(key) or key in _RETRY_WORDS and key in one and key in two
+               for key in {*one, *two} - _RETRY_TERMS)
+
+
+def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
+    """What a call acts on, as its own record says it; empty when it does not. A skill's tool: the targets of the
+    declaration retained with this call. An MCP tool, or a gateway naming its target inside, declares none."""
+    from ouroboros.tool_effects import bound_declaration, effect_of, retained_descriptor, target_values
+
+    args, tool = call.get("args") if isinstance(call.get("args"), dict) else {}, str(call.get("tool") or "")
+    if (descriptor := retained_descriptor(call)) is not None:
+        effect = effect_of(tool, ext_tool=descriptor, args=args) if bound_declaration(descriptor) is not None else None
+        return dict(target_values(effect, args)) if effect is not None and not effect.problem else {}
+    if tool.startswith(("ext_", "mcp_")) or tool in {"place_reply", "call_tool", "call_mcp_tool"}:
+        return {}
+    named = next((found for keys in (_ADDRESS_ARGS, _CREATED_ARGS)
+                  if (found := {key: args[key] for key in keys if args.get(key) not in (None, "", [])})), {})
+    address = {**named, **{key: args[key] for key in _PLACE_ARGS if args.get(key) not in (None, "")}} if named else {}
+    return {} if any(isinstance(part, list) and _listed(part) is None for part in address.values()) else address
+
+
+def _call_files(call: Dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    """``(named, written)``: the files one call names for its effect and those its own receipt says stand as it left
+    them, each beside the root it was named under. An editor names them in ``path``, ``files[]``, ``edits[]`` or its
+    patch; a command, in its declared outputs, which stand in its own folder. A list the log cut names nothing, and so
+    does an argument of any other tool, whatever it is called."""
+    from ouroboros.tool_access_types import _ALL_ROOTS
+    from ouroboros.tools.edit_ops import patch_target_paths
+
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    meta = call.get("tool_result_meta") if isinstance(call.get("tool_result_meta"), dict) else {}
+    left: List[str] = []
+    folder, tool = None, str(call.get("tool") or "")
+    if tool not in {*_ROOT_WRITE_TOOLS, "run_command", "run_script"}:
+        return set(), set()
+    if tool in _ROOT_WRITE_TOOLS:
+        root = meta.get("logical_root") or args.get("root") or "active_workspace"
+        lists = [_listed(args[key]) for key in ("files", "edits") if args.get(key) is not None]
+        paths = [] if None in lists else [
+            args.get("path"), *(row.get("path") for rows in lists for row in rows or () if isinstance(row, dict)),
+            *patch_target_paths(str(args.get("patch") or ""))]
+        left = [str(rel) for key in ("changed_paths", "unchanged_paths") for rel in meta.get(key) or ()]
+        if left and meta.get("resolved_root"):  # however the other call spelled the file
+            left += [f"{meta['resolved_root']}/{rel}" for rel in left]
+    else:
+        folder = str(args.get("cwd") or "").replace("\\", "/").rstrip("/")
+        root, _, inside = folder.partition("/")
+        if root not in _ALL_ROOTS:
+            root, inside = "active_workspace", folder
+        paths = [posixpath.join(inside, path.strip().replace("\\", "/")) if isinstance(path, str) and path.strip() else ""
+                 for path in _listed(args.get("outputs")) or []]
+        left = [paths[at] for at in meta.get("outputs_saved") or () if at < len(paths)]
+    where = "/".join(str(part) for part in (root, args.get("bucket"), args.get("skill_name")) if part)
+
+    def key(path: str) -> tuple[str, str]:
+        # The bare word starts a command in the deliverables folder, where an editor's bare name lands too; every other
+        # spelling of ``user_files`` starts at home.
+        name = posixpath.normpath(path.strip().replace("\\", "/"))
+        shelf = root == "user_files" and ("/" not in name if folder is None else folder == root)
+        return "user_files: deliverables" if shelf else where, name
+
+    named, written = ({key(path) for path in listed if isinstance(path, str) and path.strip()} for listed in (paths, left))
+    return named, written
+
+
+def _landed_files(call: Dict[str, Any], named: set, written: set, *, registered: bool) -> set[tuple[str, str]]:
+    """The files a later call left standing: an editor's, also the part that landed before it failed, and a command's
+    declared outputs once registered, each by the command's own account where it kept one (``outputs_saved``).
+    ``registered``: only what became a file of the result counts."""
+    ok = not call.get("is_error") and str(call.get("status") or "ok") in _OK_TOOL_STATUSES
+    if str(call.get("tool") or "") in _ROOT_WRITE_TOOLS and not registered:
+        return named | written if ok else written
+    if "outputs_saved" in (call.get("tool_result_meta") or {}):
+        return written
+    return named | written if ok and call.get("artifact_registered") else set()
+
+
+def _whole_args(call: Dict[str, Any]) -> str | None:
+    """The call's recorded arguments, or None where the log cut or masked one: two such records may be two calls."""
+    from ouroboros.artifacts import SANITIZER_OMISSION_MARKERS
+
+    if not isinstance(call.get("args"), dict):
+        return None
+    recorded = json.dumps(call["args"], ensure_ascii=False, sort_keys=True, default=str)
+    return None if any(marker in recorded for marker in (
+        *SANITIZER_OMISSION_MARKERS, "***REDACTED", "*** REDACTED")) else recorded
 
 
 def _held_call_identity(call: Dict[str, Any]) -> tuple[str, str] | None:
     """A retrospective match needs a positive address and the whole recorded call (an MCP call's empty argument object
     included: it is its whole call); it grants no retry."""
-    from ouroboros.artifacts import SANITIZER_OMISSION_MARKERS
     from ouroboros.tool_effects import bound_declaration, effect_of, retained_descriptor, target_values, touched_addresses
 
     args, tool = call.get("args"), str(call.get("tool") or "")
-    if not isinstance(args, dict) or not (args or tool.startswith("mcp_")):
-        return None
-    recorded = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
-    if any(marker in recorded for marker in (*SANITIZER_OMISSION_MARKERS, "***REDACTED", "*** REDACTED")):
+    if not isinstance(args, dict) or not (args or tool.startswith("mcp_")) or (recorded := _whole_args(call)) is None:
         return None
     descriptor = retained_descriptor(call)
     if descriptor is not None:
@@ -384,11 +473,21 @@ def _held_call_identity(call: Dict[str, Any]) -> tuple[str, str] | None:
     if tool == "recover_video":
         return ("", recorded) if _video_request_id(args) else None
     # Enclosing root, cwd or repo alone never identifies an action. An integer GitHub target is an address too.
-    targets = (args.get(key) for key in ("path", "cmd", "script", "name", "outputs", "task_id", "target"))
+    targets = (args.get(key) for key in _ADDRESS_ARGS)
     if any(type(part) in (str, int) and str(part).strip() for target in targets
            for part in (target if isinstance(target, list) else [target])):
         return "", recorded
     return None
+
+
+def _declared_read(call: Dict[str, Any]) -> bool:
+    """A connector's own word that this tool only reads: a skill's declaration retained with the call, or the hint of
+    an MCP server. Without one the host does not know."""
+    from ouroboros.tool_effects import EFFECT_READ, bound_declaration, effect_of, retained_descriptor
+
+    tool, descriptor = str(call.get("tool") or ""), retained_descriptor(call)
+    return (tool.startswith("mcp_") or bound_declaration(descriptor) is not None) and effect_of(
+        tool, ext_tool=descriptor, args=call.get("args")).effect == EFFECT_READ
 
 
 def _tool_error_record(item: Dict[str, Any], *, recovered_by: int | None = None) -> Dict[str, Any]:
@@ -409,21 +508,22 @@ def _tool_error_record(item: Dict[str, Any], *, recovered_by: int | None = None)
         record["recovered_by_call_index"] = recovered_by
     from ouroboros.tool_capabilities import PURE_READ_TOOLS
 
-    if record["tool"] in PURE_READ_TOOLS:
+    if record["tool"] in PURE_READ_TOOLS or _declared_read(item):
         record["read_only"] = True  # a known pure read: its failure stays in the details
     return record
 
 
 # Owner 09.11 («Q1: A»): the badge means "look at this". Of the leftovers the record keeps, these are
 # `details_only` and stay in the card's details: a call the tool refused for its arguments or because it named no
-# tool (the mind saw the refusal at once; what it did next is its answer's to say), and a command that ran and
-# failed or timed out without being redone, which the host cannot tell from one the task went past. Loud, as
-# before: every other unrecovered error — an effect that did not land, an old record's send or command Safety
+# tool (the mind saw the refusal at once; what it did next is its answer's to say), a command that ran and
+# failed or timed out without being redone, which the host cannot tell from one the task went past, and a failed call
+# that names no address (an MCP tool, a browser step) where the same tool then succeeded without naming one either: a
+# corrected retry or another act, so it is not recovered and not a warning. Loud, as before: every other unrecovered error — an effect that did not land, an old record's send or command Safety
 # stopped, a tool of unknown kind that ran and failed (MCP and extension tools included), a declared output that never
 # registered — and a command killed by a signal
 # (D7: a kernel, OOM or external kill is the install acting; the 43-SIGKILL incident once hid as "cosmetic"; only a
-# directly spawned POSIX process reports one). A call Safety returned or could not read whose identical call (same
-# tool and target signature) never got past Safety is no error: only the open Done card names it, never as a
+# directly spawned POSIX process reports one). A call Safety returned or could not read whose identical call
+# (``_held_call_identity``) never got past Safety is no error: only the open Done card names it, never as a
 # warning (owner 11.11, A).
 _UNEXECUTED_STATUSES = frozenset({"argument_error", "unknown_tool"})
 _DETAILS_ONLY_COMMAND_STATUSES = frozenset({"non_zero_exit", "shell_error", "timeout"})
@@ -451,7 +551,7 @@ def warns_without_review(*bundles: Any) -> bool:
     """Owner 06.11 («A — изменения и команды») revised 09.11 («Q1: A»): with no review of the result, a leftover
     tool error turns Done into Done with warnings only when it is loud — neither a known pure read (``read_only``)
     nor a details-only leftover (``details_only``: a command that ran and failed or timed out, a call refused before
-    running), nor a call Safety held. A record written before the flags existed stays loud; the twin of this
+    running, one nobody can tell from the same tool's later success), nor a call Safety held. A record written before the flags existed stays loud; the twin of this
     predicate for the card's words is ``tool_error_words``."""
     return any(isinstance(error, dict) and not (error.get("read_only") or error.get("details_only")
                                                 or error.get("status") in SAFETY_HELD_STATUSES)
@@ -472,11 +572,13 @@ def safety_overridden(llm_trace: Dict[str, Any]) -> bool:
 
 def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
     calls = [item for item in (llm_trace.get("tool_calls") or []) if isinstance(item, dict)]
+    failed = any(item.get("is_error") for item in calls)  # a clean record compares nothing
     unresolved: List[Dict[str, Any]] = []
     recovered_items: List[Dict[str, Any]] = []
     cosmetic_items: List[Dict[str, Any]] = []
     ignored_items: List[Dict[str, Any]] = []
     policy_denials: List[Dict[str, Any]] = []
+    files, addresses, wholes = ([read(call) for call in calls if failed] for read in (_call_files, _call_address, _whole_args))
     for idx, item in enumerate(calls):
         if item.get("status") == HOST_INTERRUPTED:
             ignored_items.append(_tool_error_record(item))  # neither a tool failure nor evidence of success
@@ -538,8 +640,6 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
             else:
                 recovered_items.append(_tool_error_record(item))
             continue
-        args = item.get("args") if isinstance(item.get("args"), dict) else {}
-        target_key, target_paths = _call_target_signature(args)
         recovered_by: int | None = None
         held = status in SAFETY_HELD_STATUSES
         held_identity = _held_call_identity(item) if held else None
@@ -548,6 +648,12 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
         refusal_proven = video_error and _video_create_refusal_proven(item)
         pending_creates: set[str] = set()
         ended_create_waits: set[str] = set()
+        # What this call still owes: the files it named, less those its own receipt says landed; where an editor's file
+        # landed and only its registration failed, all of them.
+        registration = status in ("artifact_output_error", "artifact_output_undeclared")
+        named, written = files[idx]
+        owed, address = named if registration and tool in _ROOT_WRITE_TOOLS else named - written, addresses[idx]
+        names_files, indistinct = bool(owed), False
         for later_idx, later in enumerate(calls[idx + 1:], start=idx + 2):
             later_tool = str(later.get("tool") or "")
             later_status = str(later.get("status") or "ok")
@@ -564,6 +670,11 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
                 if later_tool == "generate_video" and later_status == "timeout":
                     if (invocation := _video_wait_ended_invocation(later)) is not None:
                         ended_create_waits.add(invocation)
+            if owed:
+                owed = owed - _landed_files(later, *files[later_idx - 1], registered=registration)
+                if not owed and not held and not video_error:  # by a call that itself failed on another file too
+                    recovered_by = later_idx
+                    break
             # The typed per-call fact that the mind's repeat let this call past Safety over a DANGEROUS reading
             # (``safety_overridden``) retires the hold whatever the tool then answered: a later failure or an unknown
             # delivery stays that call's own record. A SUSPICIOUS repeat carries no such fact.
@@ -582,24 +693,19 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
             if held and not admitted and later_status == "timeout" and not (
                     later.get("timed_out") is True or type(later.get("exit_code")) is int):
                 continue
-            later_args = later.get("args") if isinstance(later.get("args"), dict) else {}
-            later_key, later_paths = _call_target_signature(later_args)
-            same_target = later_tool == tool and target_key == later_key
-            same_path = bool(target_paths and later_paths and target_paths.intersection(later_paths))
-            # Read the TYPED artifact-registration flag captured from the full result at
-            # execution time (loop_tool_execution), not a substring of the (truncatable)
-            # trace preview — the same typed signal turn_has_reviewable_effects uses, so
-            # the marker is never re-derived from prose on this layer (C9.5).
-            artifact_registered = bool(later.get("artifact_registered"))
             if video_error:
                 # An empty path signature or a different take cannot clear a paid attempt's failure.
                 recovered = _video_recovered(item, later, pending_creates, ended_create_waits, refusal_proven)
-            elif status in ("artifact_output_error", "artifact_output_undeclared"):
-                recovered = artifact_registered and (same_path or not target_paths)
             elif held:
                 recovered = later_tool == tool and held_identity is not None and held_identity == _held_call_identity(later)
-            else:
-                recovered = same_target or (artifact_registered and same_path)
+            else:  # the same call again; the same act at the same address
+                later_address = addresses[later_idx - 1]
+                there = later_tool == tool and bool(address) and address == later_address
+                recovered = (there and _same_act(item, later) or later_tool == tool and wholes[idx] is not None
+                             and wholes[idx] == wholes[later_idx - 1]) and (
+                                 not registration or not names_files and bool(later.get("artifact_registered")))
+                indistinct = indistinct or later_tool == tool and not registration and (
+                    there or not (names_files or address or later_address))
             if recovered:
                 recovered_by = later_idx
                 break
@@ -624,9 +730,13 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
             policy_denials.append(_tool_error_record(item))
             continue
         unresolved.append(_tool_error_record(item))
+        if indistinct and tool not in _ROOT_WRITE_TOOLS:
+            unresolved[-1]["details_only"] = True  # a corrected retry or another act: the two calls do not say which
     for record in (*unresolved, *cosmetic_items):  # only the leftovers the badge reads carry the verdict
         if not record.get("read_only") and _is_details_only_leftover(record):
             record["details_only"] = True
+    if len(unresolved) > 20:  # a result keeps the first twenty (``outcomes``): the ones its card names go first
+        unresolved.sort(key=lambda record: not warns_without_review([record]))
     return {
         "unresolved": unresolved,
         "recovered": recovered_items,

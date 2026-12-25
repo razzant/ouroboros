@@ -9,7 +9,12 @@ import json
 
 from ouroboros.loop_tool_execution import _execute_with_timeout
 from ouroboros.model_wait import task_model_wait_scope
+from ouroboros.task_results import load_task_result
 from tests._budget_pause_exact_helpers import _install_queue
+
+
+def claims(root):
+    return load_task_result(root, "root", strict=True).get("launch_handoffs", {})
 
 
 def _running(root, workers, task_id="root"):

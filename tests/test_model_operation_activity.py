@@ -1,7 +1,6 @@
 """Model-operation observations reach existing Main/Project activity without new work."""
 from __future__ import annotations
 
-import asyncio
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -47,7 +46,7 @@ def _sequence(gateway, *, outage=False, fast=False, refuse=False):
     gateway.detail = detail
 
 
-@pytest.mark.parametrize("method", ["chat", "chat_async", "vision_query"])
+@pytest.mark.parametrize("method", ["chat", "vision_query"])
 def test_observed_phases_deduplicate_and_rejoin_one_generation(setup, method):
     root, gateway, client = setup
     _sequence(gateway, outage=True)
@@ -56,9 +55,7 @@ def test_observed_phases_deduplicate_and_rejoin_one_generation(setup, method):
     if method == "vision_query":
         client.vision_query("describe", [{"url": "data:image/png;base64,AAAA"}], **kwargs)
     else:
-        call = getattr(client, method)([], **kwargs)
-        if method == "chat_async":
-            asyncio.run(call)
+        client.chat([], **kwargs)
     activity = [row["model_activity"] for row in observations]
     assert [row["phase"] for row in activity] == [
         "preparing", "queued", "dispatching", "awaiting_response", "rejoining",

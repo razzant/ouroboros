@@ -17,7 +17,6 @@ import time
 import pytest
 
 from ouroboros.tools import edit_ops
-from ouroboros.tools.core import _str_match_replace
 from ouroboros.tools.edit_ops import _apply_hunks_to_text, _parse_patch, locate_edit_miss
 
 
@@ -128,15 +127,6 @@ def test_a_needle_longer_than_the_compared_window_is_not_explained_by_blank_line
 
 # --- the three editors --------------------------------------------------------------
 
-def test_edit_text_miss_carries_the_locator_and_previews_only_a_small_file_whole():
-    _new, err = _str_match_replace(_big_file(), "    def compute(x):\n        return x * 800", "X", "big.py", "EDIT_TEXT_ERROR")
-    assert err.startswith("⚠️ EDIT_TEXT_ERROR: old_str not found in big.py.\nold_str matches lines 800–801"), err
-    assert "File preview" not in err  # a head cut of a large file previews nothing about a miss
-    _new, small = _str_match_replace("alpha\nbeta\n", "zeta", "q", "runtime_data:notes.txt", "EDIT_TEXT_ERROR")
-    assert small.startswith("⚠️ EDIT_TEXT_ERROR: old_str not found in runtime_data:notes.txt.\nNearest region: line 2"), small
-    assert small.endswith("File preview (whole file, 11 chars):\nalpha\nbeta\n"), small
-
-
 class _FakeCtx:
     def __init__(self, repo: pathlib.Path):
         self.repo_dir = repo
@@ -170,12 +160,28 @@ def ws(tmp_path, monkeypatch):
     return ctx
 
 
+def test_edit_text_miss_carries_the_locator_and_previews_only_a_small_file_whole(ws):
+    def miss(path, old_str, tool="edit_text"):
+        return edit_ops._edit_batch(ws, [{"path": path, "old_str": old_str, "new_str": "X"}], source_tool=tool)
+
+    err = miss("m.py", "    def compute(x):\n        return x * 800")
+    assert err.startswith("⚠️ EDIT_TEXT_ERROR: active_workspace:m.py: old_str not found. Nothing was written.\n"
+                          "old_str matches lines 800–801"), err
+    assert "File preview" not in err  # a head cut of a large file previews nothing about a miss
+    (ws.repo_dir / "notes.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+    small = miss("notes.txt", "zeta")
+    assert small.startswith("⚠️ EDIT_TEXT_ERROR: active_workspace:notes.txt: old_str not found. Nothing was written.\n"
+                            "Nearest region: line 2"), small
+    assert small.endswith("File preview (whole file, 11 chars):\nalpha\nbeta\n"), small
+    assert miss("notes.txt", "zeta", "edit_batch") == small.replace("EDIT_TEXT", "EDIT_BATCH")  # one engine, its caller's name
+
+
 def test_edit_batch_miss_carries_the_locator_bounded_per_call(ws):
     misses = [{"path": "m.py", "old_str": f"    def compute(x):\n        return x * {800 + i}", "new_str": "X"}
               for i in range(5)]
     out = edit_ops._edit_batch(ws, misses)
     assert out.startswith("⚠️ EDIT_BATCH_ERROR: batch aborted, NOTHING was written (atomic)."), out
-    assert "edit 1 (m.py): old_str occurs 0 time(s), expected 1." in out
+    assert "edit 1 (active_workspace:m.py): old_str not found" in out
     assert "      old_str matches lines 800–801 ignoring whitespace (indentation differs" in out, out
     assert out.count("Re-read that region") == edit_ops._LOCATE_BATCH_MAX  # five misses, three located
     assert (ws.repo_dir / "m.py").read_text(encoding="utf-8") == _big_file()
