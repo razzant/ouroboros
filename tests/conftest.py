@@ -191,6 +191,15 @@ def _late_imports_keep_the_real_clock():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _this_process_knows_its_own_birth():
+    """A process keeps its own birth from the system's first answer, and on Windows its first lock asks. Each test starts
+    with the real answer known, so neither a guard that denies process calls nor a fake reader meets that question."""
+    from ouroboros.process_identity import own_kernel_birth
+
+    own_kernel_birth()
+
+
 # Product modules that bind, at their first import, a name some tests replace at its source: ``remote_engines``
 # names ``gateways.claudexor.ClaudexorGateway`` as a base in a class statement, and four Host Service door modules
 # import ``host_service._authenticated``; ``park_confirmation`` imports ``task_results.write_task_result``. A first
@@ -221,11 +230,6 @@ def _first_import_binders_bind_the_real_names():
     for name in binders:
         importlib.import_module(name)
     _work_gateway_class()
-    # A process keeps its own birth from the first answer (on Windows its first lock asks): the real system's answer,
-    # before a guard that denies process calls or a fake reader stands in its place.
-    from ouroboros.process_identity import own_kernel_birth
-
-    own_kernel_birth()
     yield binders
 
 
