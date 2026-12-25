@@ -885,7 +885,8 @@ def test_files_refresh_says_the_mounted_note_and_mobile_back_preserves_the_folde
 def test_files_put_away_keeps_its_words_and_says_them_once_on_return_in_the_language_then_in_force(files_ui):
     """The status line, the preview's meta line and each row's size are said from facts the page holds. A pin the memory
     scopes to the status line answers at a real save and at a language change; with Files put away a language change
-    writes none of its words, and Files shown again says them once, as they stand now, asking the Files API for nothing."""
+    writes none of its words, and Files shown again says them once, as they stand now, asking the Files API only for the
+    open file, which another program may have saved meanwhile."""
     from playwright.sync_api import expect
 
     page = files_ui["new_page"](viewport={"width": 1280, "height": 800})
@@ -950,7 +951,7 @@ def test_files_put_away_keeps_its_words_and_says_them_once_on_return_in_the_lang
         assert page.evaluate(FILES_WORDS) == in_russian, f"put away, after the change to {tag}"
     assert files_asked == away
 
-    # Shown again, it says them once, in the language now in force, from what it holds: the draft was saved, so nothing is read.
+    # Shown again, it says them once, in the language now in force, from what it holds; the open file read again is the same.
     go("files")
     expect(status).to_have_text("Saved.")
     expect(meta).to_have_text(f"{len(second)} bytes · editable")
@@ -958,7 +959,7 @@ def test_files_put_away_keeps_its_words_and_says_them_once_on_return_in_the_lang
     page.evaluate(FRAMES)
     assert page.evaluate(SAMPLE_ROW_KEPT), "the row is the one drawn before: nothing was drawn again"
     _same_draft(page, second)
-    assert files_asked == away, "shown again, Files asked its API for nothing"
+    assert files_asked == [*away, "GET /api/files/read"], "shown again, Files looked at the open file and at nothing else"
     assert (len(fixture["list_paths"]), len(fixture["writes"])) == held
     # The old memory's number-aware fallback and the row's more specific exact pin both still answer.
     other = page.locator('.files-entry[data-path="other.txt"]')
