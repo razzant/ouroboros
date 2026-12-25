@@ -125,8 +125,9 @@ _START_TASK_DESCRIPTION = (
         "request's work already exists. move_to_project places it with the same id. For an existing "
         'artifact, ground-truth its existence with one cheap probe (list_skills/list_files); memory of past '
         'work is not evidence it still exists. Use the exact project_id from list_projects for a chosen room, '
-        'especially one renamed or converted. workspace_root '
-        "selects its folder; workspace='none' opts out of the room's default "
+        'especially one renamed or converted. claim_note, only for a room project_name creates, is one active global '
+        'note this work starts with: the start records the room in its claims for you before the work begins. '
+        "workspace_root selects its folder; workspace='none' opts out of the room's default "
         "folder. A named model is this work's. With model_scope omitted or '' a room this start creates "
         "begins on it too, but not as your human's choice, even when you cite them; 'work' keeps it to this "
         "work; 'new_room' says the words you cite are about that room, which keeps it as their choice. An "
@@ -436,12 +437,14 @@ def get_tools() -> List[ToolEntry]:
                 "type": "object",
                 "properties": {
                     "objective": {"type": "string", "description": "What the task must accomplish."},
-                    "title": {"type": "string", "description": "Short task name the owner sees on its card and on the Main receipt, <=80 chars; also the Project name if the owner converts the task. The objective is not shown in its place."},
+                    "title": {"type": "string", "description": "Short name the owner sees on its card and the Main receipt, <=80 chars; also the Project name if they convert it. The objective is not shown in its place."},
                     "project_name": {"type": "string", "description": "A room at an id derived from this name: reuse an active title match or an unnamed legacy/source room there, else create one.", "default": ""},
                     "expected_output": {"type": "string", "description": "What done looks like.", "default": ""},
                     "project_id": {"type": "string", "description": "Exact id from list_projects.", "default": ""},
-                    "workspace_root": {"type": "string", "description": "Absolute ordinary folder or Git worktree root outside Ouroboros repo/data, validated at admission. File/process work supports ordinary folders; Git operations need a worktree. Omit for the Project's registered working_dir or, in Main, Ouroboros's own repo.", "default": ""},
-                    "workspace": {"type": "string", "description": "'none' opts out of the Project's default folder.", "default": ""},
+                    "claim_note": {"type": "object", "required": ["topic", "expected_revision"], "properties": {
+                        "topic": {"type": "string"}, "expected_revision": {"type": "string", "description": "From knowledge_read."}}},
+                    "workspace_root": {"type": "string", "description": "Absolute ordinary folder or Git worktree root outside Ouroboros repo/data, validated at admission; Git operations need a worktree. Omit for the Project's working_dir or, in Main, Ouroboros's own repo.", "default": ""},
+                    "workspace": {"type": "string", "description": "'none' or empty.", "default": ""},
                     "context_requires_self_body_docs": {"type": "boolean", "description": "True for work on Ouroboros code, UI design, mockups, or host-styled widgets, including copies elsewhere or projects in another folder: this task gets the design bible of docs/DESIGN.md from any folder, in every mode while it fits. It preloads no manual: read the chapters the body map names for what you touch, or set context_requires_development.", "default": False},
                     "context_requires_development": {"type": "boolean", "description": "true: all of docs/DEVELOPMENT.md in every mode; false: read on demand from the body map's addresses."},
                     "review_answer": {"type": "boolean", "default": False, "description": "true when your human asks that this work's answer itself be checked: under task review Required the host reviews its whole final answer before delivery even when no file was made."},
@@ -451,7 +454,7 @@ def get_tools() -> List[ToolEntry]:
                         "on a reused Project it can replace a recorded No folder."
                     ), "default": ""},
                     **_START_CHOICE_PARAMS,
-                    "model": {"type": "string", "description": "Model for this new work. Cite your human's words or their pressed choice in owner_words: it is then their choice for the work. An uncited choice is your own only in Cyber Pro; an owner choice still binds. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
+                    "model": {"type": "string", "description": "Cite your human's words or their pressed choice in owner_words: it is then their choice for the work. An uncited choice is your own only in Cyber Pro; an owner choice still binds. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
                     # No enum: '' is as good as none here, and Gemini refuses a whole catalogue over an empty enum member.
                     "model_scope": {"type": "string", "default": "", "description": (
                         "With model: '' (default), 'work' or 'new_room', as this tool's description says. Where you may not set a "
@@ -476,7 +479,7 @@ def get_tools() -> List[ToolEntry]:
                 "Its journal, knowledge tools and progress routing use the room immediately. "
                 "The current execution keeps its folder and writer lease until readmission "
                 "at the next execution boundary; knowledge is not automatically reloaded. "
-                "The result reports the recorded binding or refusal, else that the move is requested. "
+                "The result reports the recorded room:<chat_id> or refusal, else that the move is requested. "
                 "A task already bound to a room stays there; a requested name renames that room. "
             ),
             "parameters": {

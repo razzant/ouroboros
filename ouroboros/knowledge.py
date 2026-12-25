@@ -361,22 +361,26 @@ def _navigation_row(address: KnowledgeAddress, bodies: dict | None = None,
     return dict(row)
 
 
-def _shelf_addresses(address: KnowledgeAddress, *, after: str = "", limit: int | None = None,
-                     strict: bool = False) -> Iterator[tuple[KnowledgeAddress, str, Path]] | None:
-    """Admit shelf addresses in cursor order without opening notes; an absent shelf returns None."""
+def _shelf_addresses(address: KnowledgeAddress, *, after: str = "", limit: int | None = None, strict: bool = False,
+                     gaps: list | None = None) -> Iterator[tuple[KnowledgeAddress, str, Path]] | None:
+    """Admit shelf addresses in cursor order without opening notes; an absent shelf returns None. ``gaps``, a
+    caller's list: the ordinary listing, with the error of each folder it had to skip added there."""
     def fail(exc):
-        raise exc
+        if strict or not isinstance(exc, PermissionError):  # the one error the glob below skips
+            raise exc
+        gaps.append(exc)
 
     if strict:
         try:
             address.shelf.stat()
         except FileNotFoundError:
             return None
-        # pathlib glob can silently skip unreadable subdirectories. A complete measure cannot.
-        paths = (Path(folder) / name for folder, _, files in os.walk(address.shelf, onerror=fail)
-                 for name in files if Path(name).match("*.md"))
     elif not address.shelf.exists():
         return None
+    if strict or gaps is not None:
+        # pathlib glob can silently skip unreadable subdirectories. A complete measure cannot.
+        paths = (Path(folder) / name for folder, folders, files in os.walk(address.shelf, onerror=fail)
+                 for name in (files if strict else (*folders, *files)) if Path(name).match("*.md"))
     else:
         paths = address.shelf.rglob("*.md")
 
@@ -405,15 +409,15 @@ def _shelf_addresses(address: KnowledgeAddress, *, after: str = "", limit: int |
 
 def inventory_knowledge(address: KnowledgeAddress, *, navigation: bool = False,
                         known_note: KnowledgeNote | None = None, after: str = "",
-                        limit: int | None = None, bodies: dict | None = None,
-                        body_claims: tuple[str, ...] = (), strict: bool = False) -> tuple[dict[str, Any], ...]:
+                        limit: int | None = None, bodies: dict | None = None, body_claims: tuple[str, ...] = (),
+                        strict: bool = False, gaps: list | None = None) -> tuple[dict[str, Any], ...]:
     """Read one shelf page without writes; navigation omits source proofs.
 
     Reuse a note this operation already read, or a navigation descriptor while
     file identity holds. ``after`` (a topic) and ``limit`` select the page in
-    shelf-relative parts order; only those notes open.
+    shelf-relative parts order; only those notes open. ``gaps``: ``_shelf_addresses``.
     """
-    addresses = _shelf_addresses(address, after=after, limit=limit, strict=strict)
+    addresses = _shelf_addresses(address, after=after, limit=limit, strict=strict, gaps=gaps)
     if addresses is None:
         return ()
     rows, listed = [], set()
@@ -550,12 +554,13 @@ def _legacy_prose(address: KnowledgeAddress, view: str, overview: KnowledgeNote 
 
 
 def knowledge_index_view(address: KnowledgeAddress, view: str = "active", *,
-                         overview: KnowledgeNote | None = None, topics: tuple[str, ...] = ()) -> str:
+                         overview: KnowledgeNote | None = None, topics: tuple[str, ...] = (),
+                         inventory: tuple[dict[str, Any], ...] | None = None) -> str:
     """Read-only, current-source projection shared by context, list and index writers.
 
     ``topics`` narrows it to exact topics or groups (an entry ending with ``/``), summaries kept.
     """
-    rows = inventory_knowledge(address, navigation=True, known_note=overview)
+    rows = inventory_knowledge(address, navigation=True, known_note=overview) if inventory is None else inventory
     if topics:
         return render_knowledge_index(tuple(row for row in rows if _selected(str(row["topic"]), tuple(topics))),
                                       view=view, scope=address.scope, selection=topics)
@@ -652,8 +657,8 @@ def knowledge_write_lock(shelf: Path):
         os.close(fd)
 
 
-def rebuild_knowledge_index(address: KnowledgeAddress) -> None:
-    """Caller holds the shelf lock; all producers use the same inventory.
+def rebuild_knowledge_index(address: KnowledgeAddress) -> tuple[dict[str, Any], ...]:
+    """Caller holds the shelf lock; all producers use the same inventory. Returns it: the shelf as this write left it.
 
     The file is replaced only when the view's bytes differ from it, so a body-only edit leaves the
     index file, its bytes and its identity, untouched."""
@@ -669,9 +674,11 @@ def rebuild_knowledge_index(address: KnowledgeAddress) -> None:
         "old_sha256": hashlib.sha256(old).hexdigest(),
     }, ensure_record_boundary=True, require_lock=True):
         raise OSError("Previous knowledge index source could not be preserved")
-    view = knowledge_index_view(address).encode("utf-8")
+    rows = inventory_knowledge(address, navigation=True)
+    view = knowledge_index_view(address, inventory=rows).encode("utf-8")
     if view != old:
         write_bytes_atomic(path, view)
+    return rows
 
 
 def _link_path(destination: str) -> tuple[str, str]:
@@ -1028,6 +1035,8 @@ class KnowledgeWriteResult:
     show_source: bool = True  # a refused edit item or revert says why instead of resending the note
     claims: knowledge_versions.ClaimWrite | None = None
     source_links: tuple[dict[str, Any], ...] = ()  # the accepted write's projection, captured under the shelf lock
+    head_review: dict[str, Any] | None = None  # what this write recorded or counted: knowledge_versions.head_review
+    inventory: tuple[dict[str, Any], ...] | None = None  # the rows its index was rebuilt from; None: not rebuilt
 
 
 def _body_text(note: KnowledgeNote) -> str:
@@ -1048,8 +1057,8 @@ def write_knowledge_note(
     *, writer: str = "", route: Any = None, writer_input_ref: Any = None,
     summary: str | None = None, focus: Any = None,
     reason: str = "", capture_previous: Callable[[KnowledgeNote], dict[str, Any]] | None = None,
-    edits: Any = None, version: str | None = None,
-    precondition: Callable[[Any, Any], str] | None = None,
+    edits: Any = None, version: str | None = None, reviewed_against: Any = None,
+    precondition: Callable[[Any, Any], str] | None = None, expected_claims: list[str] | None = None,
 ) -> KnowledgeWriteResult:
     """Publish a note against the actual current source, with no inference lock.
 
@@ -1091,6 +1100,11 @@ def write_knowledge_note(
     version) and, for a stale revision one of its rows wrote, ``held`` (that version
     and what came since).
 
+    ``reviewed_against`` (``mode=edit`` of an active global note's body, or alone) makes the write a deliberate
+    review of the head: once the note and its index landed, it commits what was named, unchecked, with the head's
+    size before and after (``knowledge_versions.commit_head_review``, which for every other write of a reviewed
+    note counts whether its head changed). Alone it is ``reviewed``: no byte, revision or version author changes.
+
     ``archive``/``restore`` require an existing revision and own only the
     ``archive: {at, reason}`` field, never body bytes. The tool's optional
     ``capture_previous`` exports an actor-readable source under the same lock,
@@ -1098,11 +1112,14 @@ def write_knowledge_note(
     a failed index publication reports the observed source. Lifecycle no-ops
     rebuild the index so a retry cannot mistake equal note bytes for recovery.
 
-    ``precondition`` (the host's seed note) stands for ``expected_revision``: under the
-    lock it judges the source read there and this note's journal rows
-    (``NoteHistory(commits=True)``, newest first; ``None`` for a journal not read
-    whole). A reason refuses with it; ``""`` admits the write against that very
-    source, and the same rows give the claims their latest publication.
+    ``precondition`` (the host's seed note) stands for
+    ``expected_revision``: under the lock it judges the source read there and this note's
+    journal rows (``NoteHistory(commits=True)``, newest first; ``None`` for a journal not
+    read whole). A reason refuses with it; ``""`` admits the write against that very
+    source, and the same rows give the claims their latest publication. ``expected_claims``
+    (a start's ``claim_note``) are names the caller sends again as recorded ones: if the last
+    publication, read for this write anyway, lacks one, ``claims_conflict`` writes nothing,
+    even at the expected revision: its bytes can come back after a name was dropped.
     """
     lifecycle = mode in {"archive", "restore"}
     if mode not in {"overwrite", "append", "edit", "revert", "archive", "restore"} or not isinstance(content, str):
@@ -1122,6 +1139,13 @@ def write_knowledge_note(
     fields = yaml_fields(content) if mode == "edit" and old_str is None and edits is None and content else None
     if fields is None and mode == "edit" and old_str is None and edits is None and content:
         raise ValueError("content replaces old_str; an edit's content alone is a YAML block, which sets its fields")
+    if reviewed_against is not None and (mode != "edit" or summary is not None or fields is not None):
+        raise ValueError("reviewed_against goes with mode=edit of body text, or alone: revise summary or YAML in its own write")
+    if reviewed_against is not None and not (isinstance(reviewed_against, list) and reviewed_against and all(
+            isinstance(source, str) and source.strip() for source in reviewed_against)):
+        raise ValueError("reviewed_against is a list naming each source the head was reviewed against, none of them blank")
+    if reviewed_against is not None and address.scope != "global":
+        raise ValueError("reviewed_against records a review of a global note's head; no work holds a project note's head")
     if (mode == "revert") != (version is not None):
         raise ValueError("version is used with mode=revert, which requires it")
     if precondition is not None and expected_revision is not None:
@@ -1170,12 +1194,18 @@ def write_knowledge_note(
         # A refused revert says why; its caller holds the current revision (checked above), so no note is resent.
         if mode == "revert" and version != revision and isinstance(target, Exception):
             return KnowledgeWriteResult(False, f"version_unavailable: {target}", current, revision, show_source=False)
+        if reviewed_against is not None and (current.source is None or current.state != "active"):
+            why = "its metadata does not parse" if current.source is None else "it is archived"
+            return KnowledgeWriteResult(False, f"head_review_refused: only an active, readable note's head is reviewed; {why}",
+                                        current, revision, show_source=False)
         try:
             explicit_fields: frozenset = frozenset()
             if mode == "revert":
                 raw = current.raw if version == revision else target.encode("utf-8")
             elif lifecycle:
                 raw = _lifecycle_content(current, mode, reason)
+            elif reviewed_against is not None and old_str is None and items is None:
+                raw = current.raw  # reviewed, and nothing to change
             else:
                 raw, explicit_fields = _write_content(current, content, mode, old_str, summary, items, fields)
             if mode in {"append", "overwrite"} and summary is not None:  # the written note's summary-only edit
@@ -1210,26 +1240,40 @@ def write_knowledge_note(
             **({"publication": knowledge_versions.latest_publication(rows, address),
                 "restored": not knowledge_versions.publication_bound_to_source(rows, address, writer, writer_input_ref)}
                if rows is not None else {}))
+        if expected_claims and not set(expected_claims) <= set(claims.recorded if claims is not None else ()):
+            return KnowledgeWriteResult(False, "claims_conflict", current, revision, show_source=False, claims=claims)
+        head_before = knowledge_versions.head_review(address, revision or "")
+
+        def settle_head() -> dict[str, Any] | None:
+            return knowledge_versions.commit_head_review(address, head_before, current, updated, {
+                "ts": utc_now_iso(), "task_id": task_id, "writer": writer or UNKNOWN_STAMP, "route": route or UNKNOWN_STAMP,
+                "focus": focus or UNKNOWN_STAMP, **({"reason": reason} if reason.strip() else {})}, reviewed_against)
+
         unchanged = current is not None and raw == current.raw
-        if unchanged and not (claims and claims.changed):
-            source_links = ()
+        # Equal bytes are a version only where this write's own YAML changes what is recorded. A change left
+        # unpublished before it is finished below, unsigned: a review, a no-op or a revert never becomes its author.
+        if unchanged and not (claims and claims.adopts):
+            source_links, review, shelf_rows = (), None, None
             try:
-                if lifecycle or (claims and claims.needs_publication(revision)):
+                if lifecycle or reviewed_against is not None or (claims and claims.needs_publication(revision)):
                     # Equal note bytes are no proof a prior index publication landed.
-                    rebuild_knowledge_index(address)
+                    shelf_rows = rebuild_knowledge_index(address)
                 if claims is not None:
                     # A restored publication is committed for this very source, so this write's identity lands with it.
                     source_links = claims.publish(address, {key: value for key, value in (
                         ("task_id", task_id), ("mode", mode), ("writer", writer), ("focus", focus),
                         ("reason", reason), ("new_sha256", revision)) if value} if claims.restored else {}, revision)
+                if reviewed_against is not None:
+                    review = settle_head()
             except (OSError, UnicodeDecodeError):
                 return KnowledgeWriteResult(False, "publication_incomplete", current, revision)
-            return KnowledgeWriteResult(True, "unchanged", current, revision,
+            return KnowledgeWriteResult(True, "unchanged" if review is None else "reviewed", current, revision,
                                         {"old_chars": len(current.text), "new_chars": len(current.text),
                                          "old_body_chars": body_chars(current), "new_body_chars": body_chars(current),
                                          "change_chars": 0, "removed_chars": 0, "added_chars": 0, "removed_headings": [],
                                          "added_headings": [], "removed_sections": [], "body_changed": False,
-                                         "summary_changed": False}, claims=claims, source_links=source_links)
+                                         "summary_changed": False}, claims=claims, source_links=source_links,
+                                        head_review=review, inventory=shelf_rows)
         # A body edit keeps the preamble bytes; revised fields (a YAML-only edit's,
         # a summary beside an edit or append) may re-render them only if every other
         # field keeps its value (``type`` defaults, as the merge does), compared by exact YAML spelling.
@@ -1282,9 +1326,10 @@ def write_knowledge_note(
             if not unchanged:
                 address.path.parent.mkdir(parents=True, exist_ok=True)
                 write_bytes_atomic(address.path, raw)
-            rebuild_knowledge_index(address)
+            shelf_rows = rebuild_knowledge_index(address)
             source_links = claims.publish(address, history, updated.revision) if claims is not None else ()
             knowledge_versions.held_write(address, history)
+            review = settle_head()
         except (OSError, UnicodeDecodeError):
             try:
                 observed = read_knowledge_note(address)
@@ -1293,4 +1338,4 @@ def write_knowledge_note(
             return KnowledgeWriteResult(False, "publication_incomplete", observed, revision,
                                         delta if observed is not None and observed.raw == raw else None, history_ref)
         return KnowledgeWriteResult(True, "saved", updated, revision, delta, history_ref, previous, claims=claims,
-                                    source_links=source_links)
+                                    source_links=source_links, head_review=review, inventory=shelf_rows)

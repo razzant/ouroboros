@@ -35,7 +35,7 @@ REFUSAL_REASONS = (
     "admission_reservation_lost", "admission_reservation_failed", "admission_fence",
     "admission_rejected", "invalid_admission_reservation", "task_id_lookup_failed",
     "empty_objective", "project_routing_fence", "project_routing_fence_changed", "project_routing_fence_lookup_failed",
-    "project_binding_failed", "project_registration_failed", "project_source_error",
+    "project_binding_failed", "project_registration_failed", "project_source_error", "note_claim_unrecorded",
     "attachment_admission_rejected", "staging_unavailable",
     "queue_snapshot_persist_unavailable", "queue_snapshot_persist_failed",
     "invalid_skill_repair_constraint", "skill_repair_payload_missing",

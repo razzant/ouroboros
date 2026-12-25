@@ -126,7 +126,7 @@ def _navigation_views(address, overview, *, whole: bool, global_capture: Optiona
                                      inventory=rows if address.scope == "global" else None)
     held_notes.pin_publication(address, global_capture)
     rows = inventory_knowledge(address, navigation=True, known_note=overview, bodies=global_capture.get("bodies"),
-                               body_claims=global_capture.get("names", ()),
+                               body_claims=global_capture.get("names", ()), gaps=global_capture.get("gaps"),
                                **({"strict": True} if global_capture.get("read_only") else {}))
     if held_rows:
         # Keep the referenced rows alongside the current addresses, in shelf order.

@@ -276,14 +276,17 @@ def _emit_routing_receipt(
     reasoning_effort: str = "",
     source_row_address: str = "",
     bound_room: Optional[str] = None,
+    address: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Persist and publish one token-bound routing annotation receipt."""
+    """Persist and publish one token-bound routing annotation receipt. ``address``: where the act itself recorded that
+    it landed (a move's placement), stated as given and never replaced by a later lookup."""
     fields = _routing_receipt_fields(
         ctx, evt, action=action, target=target, target_label=target_label, status=status, reason=reason,
         options=options, attachment_manifest=attachment_manifest, reasoning_effort=reasoning_effort,
         bound_room=bound_room,
         **({"source_row_address": source_row_address} if source_row_address else {}),
     )
+    fields.update(address or {})
     client_message_id = str(evt.get("client_message_id") or "").strip()
     # An act that named a source (a reference of any shape, a selected owner source, the door's suppression) states
     # where it landed ONCE: the exact address, or `source_row_address: ""` for what the host cannot verify. Its row
@@ -498,6 +501,8 @@ def _persist_promote_rejection(
 
     never_admitted = bool(outcome.get("never_admitted") and status == "rejected")
     cleanup_manifest = outcome.pop("_admission_cleanup_manifest", None)
+    if never_admitted and not cleanup_manifest:  # refused before its admission took up the files it brought
+        cleanup_manifest = (evt.get("_staged_files") or {}).get("manifest")
     write_refusal = persist_never_admitted_refusal if never_admitted else write_task_result
     write_refusal(
         ctx.DRIVE_ROOT,
@@ -521,44 +526,35 @@ def _persist_promote_rejection(
         result=f"Promotion was not scheduled: {reason}. {outcome.get('detail') or ''}".strip(),
         _last_word=letter_with_refusal(ctx.DRIVE_ROOT, evt, outcome, reason, unknown=status == "unconfirmed"),
     )
-    if never_admitted:
+    if cleanup_manifest:
         from ouroboros.artifacts import remove_staged_attachments
+
+        remove_staged_attachments(cleanup_manifest)
+    if never_admitted:
         from ouroboros.headless import remove_subagent_task_drive
         from supervisor.queue import task_settlement_interlock, task_settlement_liveness
 
-        if cleanup_manifest:
-            remove_staged_attachments(cleanup_manifest)
         remove_subagent_task_drive(ctx.DRIVE_ROOT, task_id, live=task_settlement_liveness,
                                    guard=task_settlement_interlock, admission_rollback=True)
 
 
-def _prepare_promote_source_off_loop(evt: Dict[str, Any], ctx: Any) -> None:
-    """Resolve a potentially 900s clone away from the supervisor drain loop."""
-    continuation = dict(evt)
-    continuation["_source_prepared"] = True
-    try:
-        from ouroboros.project_admission import ProjectAdmissionError
-        from ouroboros.promotion_source import resolve_promote_source
+def _left_standing(evt: Dict[str, Any], detail: Any) -> str:
+    """The ``detail`` of a start that did not land, with what its chosen note's preparation left: the room, its claim."""
+    prepared = (evt.get("_source_error") or evt.get("_source_note")) if evt.get("claim_note") else ""
+    return "; ".join(filter(None, (str(detail or ""), prepared)))
 
-        source_basis = {}
-        folder, note, error, project_id, source_created = resolve_promote_source(
-            ctx,
-            str(evt.get("source") or ""),
-            str(evt.get("project_id") or ""),
-            project_name=str(evt.get("project_name") or ""), admission_basis_out=source_basis,
-            initial_choice=(evt.get("metadata") or {}).get("room_choice"), by_name=bool(evt.get("project_by_name")),
-        )
-        if source_basis:
-            continuation["_project_admission"] = source_basis
-        continuation["project_id"] = project_id
-        continuation["_source_note"] = note
-        continuation["_source_error"] = str(error)
-        continuation["_source_reason"] = error.reason if isinstance(error, ProjectAdmissionError) else ""
-        continuation["_source_created"] = bool(source_created)
-        if folder and not str(continuation.get("workspace_root") or "").strip():
-            continuation["workspace_root"] = folder
+
+def _prepare_promote_source_off_loop(evt: Dict[str, Any], ctx: Any) -> None:
+    """Resolve a potentially 900s clone, and a chosen note's claim, away from the supervisor drain loop: its files first."""
+    try:
+        from ouroboros.promotion_source import prepare_promotion
+        from supervisor.worker_promotion import stage_ahead
+
+        evt = stage_ahead(evt)  # from here on every refusal of this start knows which copies are its own
+        continuation = prepare_promotion(ctx, evt)
     except Exception as exc:
-        continuation["_source_error"] = f"{type(exc).__name__}: {exc}"
+        continuation = {**evt, "_source_prepared": True, "_source_error": f"{type(exc).__name__}: {exc}",
+                        **({"_source_reason": "note_claim_unrecorded"} if evt.get("claim_note") else {})}
     try:
         from supervisor.workers import get_event_q
 
@@ -575,7 +571,7 @@ def _prepare_promote_source_off_loop(evt: Dict[str, Any], ctx: Any) -> None:
         failed = {
             "status": "unconfirmed",
             "reason": "source_continuation_publish_failed",
-            "detail": f"{type(exc).__name__}: {exc}",
+            "detail": _left_standing(continuation, f"{type(exc).__name__}: {exc}"),
             "task_id": task_id,
         }
         try:
@@ -597,6 +593,7 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
     typed outcome to ``_handle_promote_chat_to_task``, the one publication
     boundary that tells the owner about a host-initiated refusal.
     """
+    from supervisor.queue_transitions import _broadcast_projects_changed
     from supervisor.workers import (
         _broadcast_task_named,
         promote_chat_to_task,
@@ -669,7 +666,8 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
         private_refusal = private_start_refusal(ctx.DRIVE_ROOT, evt)
         from supervisor.worker_promotion import _promotion_origin_error
         origin_error = _promotion_origin_error(evt)
-        if not (origin_error or private_refusal) and str(evt.get("source") or "").strip() and not evt.get("_source_prepared"):
+        prepares = bool(str(evt.get("source") or "").strip() or evt.get("claim_note")) and not evt.get("_source_prepared")
+        if prepares and not (origin_error or private_refusal):
             threading.Thread(target=_prepare_promote_source_off_loop, args=(dict(evt), ctx), daemon=True,
                              name=f"promote-source-{task_id[:12]}").start()
             return {"status": "preparing", "task_id": task_id}
@@ -696,6 +694,11 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
         elif outcome is None:
             outcome = promote_chat_to_task(evt, ctx)
         outcome = outcome if isinstance(outcome, dict) else {"status": "scheduled"}
+        if evt.get("claim_note") and not source_error and outcome.get("status") != "scheduled":
+            outcome["detail"] = _left_standing(evt, outcome.get("detail"))
+        if evt.get("_source_created") and outcome.get("status") != "scheduled":  # that room stands: tell the page of it
+            made = (evt.get("_project_admission") or {}).get("project") or {}
+            _broadcast_projects_changed(str(evt.get("project_id") or ""), made.get("chat_id"))
         admitted_task_contract = outcome.pop("_admitted_task_contract", None)
         admitted_metadata = outcome.pop("_admitted_metadata", None) or {}
         admitted_record = outcome.pop("_admitted_record", None) or {}
@@ -798,7 +801,8 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
             outcome["status"] = "unconfirmed"
             outcome["_routing_notice_carrier"] = _emit_start_receipt(
                 ctx, evt, "unconfirmed", room=outcome.get("project_id"), reason=str(outcome.get("reason") or ""),
-                detail="Admission persistence is unconfirmed; task resources were retained.")["routing_notice_carrier"]
+                detail=_left_standing(evt, "Admission persistence is unconfirmed; task resources were retained."),
+            )["routing_notice_carrier"]
             return outcome
         _rollback_promoted_pending(
             ctx,
@@ -846,13 +850,11 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
                         **{key: admission.get(key) for key in ("reason", "detail", "worker_pool_disabled_reason")}}
         except Exception:
             log.warning("Promotion receipt readback unavailable for %s", task_id, exc_info=True)
-        failed_outcome = {
-            "status": "unconfirmed", "reason": "promotion_persistence_failed", "task_id": task_id,
-            "detail": f"{type(exc).__name__}: {exc}",
-        }
+        failed_outcome = {"status": "unconfirmed", "reason": "promotion_persistence_failed", "task_id": task_id,
+                          "detail": _left_standing(evt, f"{type(exc).__name__}: {exc}")}
         failed_outcome["_routing_notice_carrier"] = _emit_start_receipt(
             ctx, evt, "unconfirmed", room=(outcome or {}).get("project_id"), reason="promotion_persistence_failed",
-            detail=f"{type(exc).__name__}: {exc}")["routing_notice_carrier"]
+            detail=failed_outcome["detail"])["routing_notice_carrier"]
         ctx.append_jsonl(
             ctx.DRIVE_ROOT / "logs" / "supervisor.jsonl",
             {
@@ -972,18 +974,19 @@ def _handle_ensure_project_scope(evt: Dict[str, Any], ctx: Any) -> None:
     if not isinstance(outcome, dict):
         outcome = {"status": "unconfirmed", "reason": "handler_returned_no_outcome"}
     target = str(outcome.get("project_id") or evt.get("project_id") or "")
-    label = ""
-    try:
-        from ouroboros.projects_registry import get_project
+    room = outcome.get("project")  # as the placement left it: a rename since is another act's
+    if not room and target:  # a move that did not land names the room it asked for, where one stands
+        try:
+            from ouroboros.projects_registry import get_project
 
-        label = str((get_project(ctx.DRIVE_ROOT, target) or {}).get("name") or "") if target else ""
-    except Exception:
-        log.debug("ensure_project_scope: project name lookup failed", exc_info=True)
+            room = get_project(ctx.DRIVE_ROOT, target)
+        except Exception:
+            log.debug("ensure_project_scope: project name lookup failed", exc_info=True)
     _emit_routing_receipt(
-        ctx, evt, action="ensure_project_scope", target=target, target_label=label or target,
+        ctx, evt, action="ensure_project_scope", target=target, target_label=str((room or {}).get("name") or target),
         status=str(outcome.get("status") or "unconfirmed"),
-        reason=str(outcome.get("reason") or ""), detail=str(outcome.get("detail") or ""),
-        publish=False,
+        reason=str(outcome.get("reason") or ""), detail=str(outcome.get("detail") or ""), publish=False,
+        address={"project_id": target, "project_chat_id": outcome["chat_id"]} if outcome.get("chat_id") else None,
     )
     try:
         ctx.append_jsonl(ctx.DRIVE_ROOT / "logs" / "supervisor.jsonl", {
