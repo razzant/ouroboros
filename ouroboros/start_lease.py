@@ -59,8 +59,7 @@ _KINDS = {**dict.fromkeys((
 #: What the record saves of the sent start, computed for it, which the kept start returns as saved (``_as_sent``): the
 #: identity of its capture, its receipt and measures, its witnesses, the handbook's place, the reports it shows, how far
 #: its marks were told, and what its capture noted on the work's context (``_count_from``).
-CARRIED = ("drawn_from", "memory_facts", "memory_line", "witnesses", "book_placement", "reports", "marks_at", "roster",
-           "reach", "skills")
+CARRIED = ("drawn_from", "memory_facts", "memory_line", "witnesses", "book_placement", "reports", "marks_at", "reach", "skills")
 #: The two sections that mix facts with authority, as a request shows them (a label of the capture may follow a heading).
 _MIXED = {"runtime": ("Runtime context", re.compile(r"## Runtime context\n\n(?=\{)")),
           "drive_state": ("Drive state", re.compile(r"## Drive state\n(?:_[^\n]*_\n)?\n(?=\{)"))}
@@ -198,7 +197,7 @@ def lease_record(ctx: Any, plan: Any) -> dict:
         shown = plan.projection(mode)
         placed = shown.book_placement
         record = {"run": current_custody_session_id(), "authority": stated_authority(core), "words": sorted(set(_words(core) or ())),
-                  "marks_at": core.memory_view_sequence, "roster": getattr(ctx, "_peer_roster_display", None),
+                  "marks_at": core.memory_view_sequence,
                   "reach": getattr(ctx, REACH_KEY, None), "skills": [getattr(ctx, "_skill_digests_at_start", None),
                                                                      sorted(getattr(ctx, "_skill_changes_observed", ()))],
                   "drawn_from": shown_core(plan, mode), "memory_facts": shown.memory_facts,
@@ -406,13 +405,11 @@ def rebind_kept(ctx: Any, state: Mapping[str, Any], sent: Sequence[dict], added:
 
 def _count_from(ctx: Any, record: Mapping[str, Any]) -> None:
     """A capture notes on the work's context what later changes are told from, and no request carries this process's
-    capture: the kept start takes back the roster its notes end at, how far its view reaches (``return_facts``) and the
-    skills' files as it first saw them (``skill_readiness``), of which this capture was a later look."""
+    capture: the kept start takes back how far its view reaches (``return_facts``) and the skills' files as it first saw
+    them (``skill_readiness``), of which this capture was a later look."""
     from ouroboros.return_facts import REACH_KEY
 
-    roster, (first, changed), now = record["roster"], record["skills"], getattr(ctx, "_skill_digests_at_start", None) or {}
-    if isinstance(roster, dict):  # its next note says what changed; without it, a whole snapshot
-        ctx._peer_roster_display = {**roster, "chain": tuple(roster.get("chain") or ())}
+    (first, changed), now = record["skills"], getattr(ctx, "_skill_digests_at_start", None) or {}
     setattr(ctx, REACH_KEY, record["reach"])
     if first is not None:
         ctx._skill_digests_at_start = first

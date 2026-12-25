@@ -343,7 +343,7 @@ def test_a_start_refreshed_where_it_stands_keeps_what_its_return_told(main_call,
     from ouroboros.live_works import live_works_present
     from tests.test_peer_roster_changes import _roster
 
-    roster, read = _roster(peer_roster.ROSTER_NOTE_CAP + 30), peer_roster.independent_roots
+    roster, read = _roster(70), peer_roster.independent_roots
     monkeypatch.setattr(peer_roster, "independent_roots", lambda root: {**read(root), **copy.deepcopy(roster)})
     monkeypatch.setattr(context_sections, "_live_works_if_readable",  # as a live Supervisor's queue snapshot answers
                         lambda root, exclude="": live_works_present(root, exclude=exclude))
@@ -810,14 +810,13 @@ def _news(rows):
 
 @pytest.mark.parametrize("shape,shorter", [(lambda work, plan: plan, False), (_narrowed, True)], ids=["whole", "shorter"])
 def test_the_start_and_the_row_after_it_say_what_a_new_start_would(main_call, monkeypatch, tmp_path, shape, shorter):
-    """What the host reports either binds the start or is told once it reads otherwise: a work on no page of the roster's
-    own note, a number that went away, an entry of the tree's shared notes, a warning."""
+    """What the host reports either binds the start or is told once it reads otherwise: a work's state, a number that went away, an entry of the tree's shared notes, a warning."""
     from ouroboros import context, context_sections, peer_roster
     from ouroboros.live_works import WORKS_LINES_HEADING
     from ouroboros.task_tree_ledger import tree_ledger_append
     from tests.test_peer_roster_changes import _roster
 
-    roster, read = _roster(peer_roster.ROSTER_NOTE_CAP + 5), peer_roster.independent_roots
+    roster, read = _roster(45), peer_roster.independent_roots
     other = [{"work_id": f"ended-{i}", "title": f"Ended {i}", "root_status": "completed", "helpers_running": 1, "tails": []}
              for i in range(3)]
     money = {"status": "available", "total_usd": 100.0, "remaining_usd": 60.0, "per_task_tree_room_usd": 4.0}
@@ -834,7 +833,7 @@ def test_the_start_and_the_row_after_it_say_what_a_new_start_would(main_call, mo
 
     note("EARLY_NOTE")
     work.sleeps(shape=shape)
-    far = max(roster["roots"], key=lambda row: row["title"])  # the note lists by title, and its page ends before this one
+    far = max(roster["roots"], key=lambda row: row["title"])
     far["status"] = "pending"
     ended = roster["roots"].pop(3)["task_id"]
     roster["roots"].append({**roster["roots"][0], "task_id": "peer-new", "title": "Begun meanwhile"})
@@ -858,7 +857,6 @@ def test_the_start_and_the_row_after_it_say_what_a_new_start_would(main_call, mo
     works = runtime["live_works_present"]["works"]
     assert set(works) == {far["task_id"], ended, "peer-new"}  # of the others not a word
     assert works[far["task_id"]] == {"state": "pending"} and works[ended] is None and works["peer-new"]["title"] == "Begun meanwhile"
-    assert far["task_id"] not in "".join(_text(row) for row in added if "[INDEPENDENT_ROOTS]" in _text(row))
     assert runtime["budget"] == {"total_usd": 120.0, "remaining_usd": 35.0, "per_task_tree_room_usd": None}
     assert "LATE_NOTE" in row and "EARLY_NOTE" in start and "EARLY_NOTE" not in row
     assert health[0] in start and f"## Health Invariants\n\n{health[1]}" in row
@@ -1468,6 +1466,6 @@ def test_only_a_chosen_cold_sleep_saves_the_record(main_call, monkeypatch, tmp_p
         assert bool(start_lease.lease_record(slot, plan)) is saved, sleep
     record = start_lease.lease_record(slot, plan)
     assert json.loads(json.dumps(record)) == record and set(record[start_lease.LEASE_KEY]) == {
-        "run", "authority", "words", "marks_at", "roster", "drawn_from", "memory_facts", "memory_line", "witnesses",
+        "run", "authority", "words", "marks_at", "drawn_from", "memory_facts", "memory_line", "witnesses",
         "book_placement", "reports", "reach", "skills"}
     assert start_lease.lease_record(slot, SimpleNamespace(core=SimpleNamespace())) == {}  # a sleep is never refused for it
