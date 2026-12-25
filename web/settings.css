@@ -1097,7 +1097,7 @@ a.settings-row-value { color: var(--accent); text-decoration: none; }
 /* A door row: the whole tray is the press. Its sign stands at its end (settings_controls.js doorSign, the shared door
    sign): the chevron opens a page of Settings, ↗ leaves it. */
 button.settings-row { width: 100%; color: inherit; font: inherit; text-align: start; cursor: pointer; transition: var(--motion-tone); }
-@media (hover: hover) { :is(button.settings-row, .settings-head):hover { background: var(--tone-quiet-hover); } }
+@media (hover: hover) { :is(button.settings-row, .settings-head):hover { background: var(--surface-tray-hover, var(--tone-quiet-hover)); } }
 button.settings-row:active { filter: var(--press); }
 button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 /* A row that leads with a mark (Costs' kinds of account): the mark stands beside both lines. Its value is a short
@@ -1226,7 +1226,7 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
     cursor: pointer;
     transition: var(--motion-tone);
 }
-@media (hover: hover) { .settings-choice:not(:disabled):not([aria-checked="true"], [aria-pressed="true"]):hover { background: var(--tone-quiet-hover); } }
+@media (hover: hover) { .settings-choice:not(:disabled):not([aria-checked="true"], [aria-pressed="true"]):hover { background: var(--surface-tray-hover, var(--tone-quiet-hover)); } }
 .settings-choice:not(:disabled):active { filter: var(--press); }
 .settings-choice:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .settings-choice:is([aria-checked="true"], [aria-pressed="true"]) { background: var(--tone-crimson-soft); color: var(--tone-crimson-soft-ink); }

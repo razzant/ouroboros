@@ -269,7 +269,8 @@ def test_relay_notes_stack_fans_out_and_folds(direct_server_with_data, browser_e
             assert cards.nth(5).evaluate("n => n.hidden") is False, 'a tucked note is never hidden: a jump still lands on it'
             dest = producer_evidence_dir(tmp_path, 'relay-note-deck')
             latest.screenshot(path=str(dest / f'{prefix}-card@2x.png'), animations='disabled')
-            # The stack as painted, in both themes: the layers' geometry and the material a step back from a reply's.
+            # The stack as painted, in both themes: the layers' geometry and the material, the reply's own garnet on dark
+            # and a step back from a reply's on light.
             for theme in ('dark', 'light'):
                 page.evaluate('theme => document.documentElement.dataset.theme = theme', theme)
                 latest.scroll_into_view_if_needed()
@@ -278,20 +279,20 @@ def test_relay_notes_stack_fans_out_and_folds(direct_server_with_data, browser_e
                 _check_stack_geometry(geometry, 2)
                 facts[f'{prefix}-{theme}-geometry'] = geometry
                 reply_fill = page.locator(f'{feed} .chat-bubble.assistant:not(.chat-relay-note)').first.evaluate('n => getComputedStyle(n).backgroundColor')
-                assert geometry['faceFill'] != reply_fill, (theme, geometry['faceFill'], reply_fill)
+                assert (geometry['faceFill'] == reply_fill) is (theme == 'dark'), (theme, geometry['faceFill'], reply_fill)
                 assert len(set(geometry['ledgeFills'] + [geometry['faceFill']])) == 3, 'each level is its own step'
                 _snapshot(page, tmp_path, f'{prefix}-{theme}-collapsed', feed, facts)
-            # In dark the work card keeps the voice's cherry: the note took a new token, not the card's.
+            # In dark the work card keeps the voice's garnet: the note took a new token, not the card's.
             card_fill = page.locator(feed).evaluate("""feed => { const card = document.createElement('div'); card.className = 'chat-live-card';
                 feed.append(card); const fill = getComputedStyle(card).backgroundColor; card.remove(); return fill; }""")
             page.evaluate("document.documentElement.dataset.theme = 'dark'")
             page.evaluate(_FRAMES)
             dark_reply = page.locator(f'{feed} .chat-bubble.assistant:not(.chat-relay-note)').first.evaluate('n => getComputedStyle(n).backgroundColor')
-            assert dark_reply == 'rgb(118, 22, 43)', dark_reply
+            assert dark_reply == 'rgb(92, 23, 42)', dark_reply
             dark_card = page.locator(feed).evaluate("""feed => { const card = document.createElement('div'); card.className = 'chat-live-card';
                 feed.append(card); const fill = getComputedStyle(card).backgroundColor; card.remove(); return fill; }""")
             assert dark_card == dark_reply, (dark_card, dark_reply)
-            assert card_fill != 'rgb(118, 22, 43)', 'the light card keeps its rose'
+            assert card_fill != 'rgb(92, 23, 42)', 'the light card keeps its rose'
             # A frame while the width moves (lazy rows) keeps the ledges painted: they lie inside the row's own box.
             eight.scroll_into_view_if_needed()
             page.evaluate(_FRAMES)

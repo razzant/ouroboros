@@ -44,7 +44,7 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    the composer's field floats instead, and focus gives it the field's ring. On a dark
    room a shadow barely shows, so each neutral height is also a lighter surface: a white
    veil over whatever lies under it (room, object, capsule). Room capsules use the neutral veil. Inside the dark
-   Ouroboros voice, trays and capsules use opaque lighter steps of that voice, with opaque readable ink. What floats
+   Ouroboros voice, trays and capsules are its one opaque lighter step, with opaque readable ink. What floats
    over moving content wears its own material, whatever its ARIA role or parent bar. The work list (owner 2A, 25.10),
    menus, popovers and the shared modal dialogs (confirmations, an import, a skill's details) have an opaque neutral
    backing so underlying words cannot bleed through. The rest keep their own paint: the composer field, a note over
@@ -56,7 +56,7 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    the receiving room's field.
 3. **Colour says who and what.** Each voice colours its own objects: the owner blue,
    Ouroboros rose (its answers, its work cards and its card in the sidebar alike), System amber (gold on dark), a
-   Project fuchsia. A role keeps its hue family in both themes and the theme gives it its
+   Project fuchsia (lilac on dark). A role keeps its hue family in both themes and the theme gives it its
    material: on white a pale
    tint of the hue, on a dark room a deep opaque colour of it, because a tint of the same
    hue over black turns brown or ash. Yellow, amber and orange turn olive or brown whenever
@@ -77,8 +77,8 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    or *tonal* (its hue's fill and that fill's ink, Material 3's filled and tonal steps:
    crimson for what is chosen and for a count, green for save, red for danger, amber for the
    owner's turn, which on a dark room are a neutral body with their hue's ink, principle 3). A chosen
-   thing is crimson, never a neutral, grey or black plate, in either theme: strong for where you are
-   and for the primary action, soft for every other choice (a sidebar section's open page, a tab, a
+   thing is crimson, never a neutral, grey or black plate, in either theme: strong for where you are,
+   on dark a section's open page too, and for the primary action, soft for every other choice (a tab, a
    segment, a filter, an option), the faint wash for a menu's chosen row and for the thumb of a composer
    capsule's open strip; a switch that is on is green because it reports a state, a settled answer and a
    level with its own colour keep theirs, and hover or open is never drawn as chosen. Where you are is
@@ -137,24 +137,24 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
 | Role | Light | Dark |
 | --- | --- | --- |
 | Room · sidebar | `#ffffff` · `#fafbfc` | `#0f0f11` · `#0f0f11` |
-| Object · tray | `#ffffff` · neutral 3 % | white 5.5 % · white 4.5 % |
+| Object · tray | `#ffffff` · neutral 3 % | cool white 7.5 % · 6 % |
 | Capsule (hover) · float · sheet | `#ffffff` (`#f5f6f8`) · `#ffffff` · `#ffffff` | white 9 % (13.5 %) · `rgb(32 32 34 / .92)` · white 9 % on `#0f0f11`, opaque |
 | Glass on controls and sheets over content | none | `blur(18px)` |
-| Owner · Ouroboros · task card | `#e9eef9` · `#fdf2f4` · `#fff8f9` | sapphire `#103e7f` · cherry `#76162b` · cherry `#76162b` |
-| Note between works (its ledges) | the work card's rose `#fff8f9` under its own token (the accent at 10 % · 14 % over the room) | the cherry mixed 74 % toward the room, hover 84 % (that mixed again, 84 % · 66 %) |
-| System, resting like every voice and without an edge | amber 12 %, name `#805000` | white 5.5 %, a gold name `#f7cb58` |
+| Owner · Ouroboros · task card | `#e9eef9` · `#fdf2f4` · `#fff8f9` | sapphire `#103364` · garnet `#5c172a` · the same |
+| Note between works (its ledges) | the work card's rose `#fff8f9` under its own token (the accent at 10 % · 14 % over the room) | the garnet (62 % · 40 % over the room) |
+| System, resting like every voice and without an edge | amber 12 %, name `#805000` | white 5.5 %, a gold name `#f4d078` (the owner's dot `#facb39`) |
 | Ink on every surface | dark (`#20232b`) | light (`#efeff2`) |
-| Crimson word · ink on its fill · without a fill | `#bf2f40` · `#b52b3b` · `#b52b3b` | `#fe7d85` · white · `#fe7d85` |
-| Crimson fill, strong · soft (hover) | solid crimson (`--tone-crimson`) with white ink · crimson `#c93545` 10 % (14 %) with ink `#b52b3b` | `#d32d43` (deeper, `#c32a3f`) · `#872236` with ink `#ffdfe1` |
+| Crimson word · ink on its fill · without a fill | `#bf2f40` · `#b52b3b` · `#b52b3b` | `#ffa3a8` · white · `#ffa3a8` |
+| Crimson fill, strong · soft (hover) | solid crimson (`--tone-crimson`) with white ink · crimson `#c93545` 10 % (14 %) with ink `#b52b3b` | `#d32d43` (deeper, `#c32a3f`) · `#8b2639` with ink `#ffdfe1` |
 | A warning or failure on a row whose body cannot show it | the row's tint, its words in their own ink | a neutral row, its words in the hue's ink |
-| Green, red, amber fills (hover) | the hue at 14/22, 10/16, 18/26 % | white 16/20 % (green), 9/13.5 % (red, amber), each with its hue's ink (red `#fe9498`, a step lighter than the crimson word) |
-| Success word · its dot, track and switch (thumb: opaque white) | `#176b49` · `#22c55e` | leaf `#83e499` · `#2fd359` |
-| Inside the Ouroboros voice: ink · secondary · meta · disabled | the room's inks (its prose `#35272c`) | `#fcf9f9` · `#ebd9da` · `#f2e4e5` · `#e1cbcc` |
-| Inside the Ouroboros voice: capsule (hover) · tray, also the bodies of its tones, status chips and Project capsules | the room's | opaque `#8f263a` (`#9e3044`) · `#832336` |
-| Inside the Ouroboros voice: crimson and failure word, link and focus · live word · Project ink · information ink | the room's | `#ffc2c6` · `#ffb3b7` · `#f6c4fc` · `#b6d4ff` |
-| Inside the owner's voice: link, focus and quiet words | the room's | the owner's blue `#a0c6ff` |
-| Chosen answer: fill · ink · detail · lift; its `Your choice` word | the green fill · its ink · meta · flat; in the accessible name only | sapphire `#235193` · white · `#dce9fc` · rest shadow; shown |
-| Recorded answer: `You answered` word · its dot; the recommendation | meta · green; `#176b49` | the owner's blue `#a0c6ff` · `#a0c6ff`; `#ffc2c6` |
+| Green, red, amber fills (hover) | the hue at 14/22, 10/16, 18/26 % | white 16/20 % (green), 9/13.5 % (red, amber), each with its hue's ink (red `#ff9f9f`) |
+| Success word · its dot, track and switch (thumb: opaque white) | `#176b49` · `#22c55e` | mint `#9ee8b8` · `#49de78` |
+| Inside the Ouroboros voice: ink · secondary · meta · disabled | the room's inks (its prose `#35272c`) | `#ffffff` · `#eedcde` · `#f6e9ea` · `#e2c9cc` |
+| Inside the Ouroboros voice: capsule (hover) · tray, also the bodies of its tones, status chips and Project capsules | the room's | opaque `#8b2639` (`#9a3445`) · the same |
+| Inside the Ouroboros voice: crimson and failure word, link and focus · live word · Project ink · information ink | the room's | `#ffc2c6` · white · `#e2d4ff` · `#c0e0ff` |
+| Inside the owner's voice: link, focus and quiet words | the room's | the owner's blue `#b8dcff` |
+| Chosen answer: fill · ink · detail · lift; its `Your choice` word | the green fill · its ink · meta · flat; in the accessible name only | sapphire `#2458a6` · white · `#dce9fc` · rest shadow; shown |
+| Recorded answer: `You answered` word · its dot; the recommendation | meta · green; `#176b49` | the owner's blue `#b8dcff`, both; `#ffd6d8` |
 | Controls held while an answer is sent · a message awaiting its echo | 75 % · 78 % opacity | full ink; their words carry the state |
 | Rest shadow | `0 1px 2px rgb(28 33 51 / .05), 0 6px 18px rgb(28 33 51 / .06)` | `0 1px 2px rgb(0 0 0 / .4), 0 6px 20px rgb(0 0 0 / .28)` |
 | Float shadow | `0 2px 6px rgb(28 33 51 / .06), 0 18px 44px rgb(28 33 51 / .11)` | `0 2px 8px rgb(0 0 0 / .45), 0 18px 44px rgb(0 0 0 / .5)` |
@@ -793,8 +793,8 @@ simultaneously harder to read and flatter in hierarchy.
 
 **De-emphasise the secondary rather than amplifying the primary.** When
 something needs to stand out, drop the ink around it, do not raise its own. All
-Primary (16.7:1), meta (9.6:1) and secondary (6.8:1) clear the 4.5:1 floor against
-`--bg-primary` with room to spare. `--text-disabled` only just clears it (4.7:1) and is
+Primary (16.7:1), meta (10.6:1) and secondary (8.6:1) clear the 4.5:1 floor against
+`--bg-primary` with room to spare. `--text-disabled` just clears it (5.3:1) and is
 therefore reserved for genuinely disabled or incidental content; it must never carry
 meaning a reader has to obtain.
 
@@ -1089,17 +1089,17 @@ and hue painted by `status_mark.js` and standing at rest too, §5).
   (`mark`, `ouroboros/gateway/work_status.py` `mark_of`); the client adds only the
   four facts it alone knows (Room work status).
   - *moving* — three 4 px dots 3 px apart in the 1.15 s typing wave (each lifts 4 px and a little larger,
-    150 ms after the one before, rising and falling continuously without a shared resting beat): work runs;
+    150 ms after the one before, rising and falling without a shared resting beat): work runs;
   - *still* — the same dots at 40 %: queued, or a wait that ends by itself;
   - *pause* — two 2 × 8 px bars at 70 %: paused, by the owner or by Ouroboros, until Resume;
-  - *ring* — a faint 7 px ring: not confirmed (an incomplete read, a closed socket), never a guess;
+  - *ring* — a 7 px ring at 55 %: not confirmed (an incomplete read, a closed socket), never a guess;
   - *dot* — a 7 px dot: one fact (the owner's move where nothing moves, new messages where nothing works, an outcome);
   - *none* — rest draws nothing.
-  The ring stands at 55 %; new messages lift the still dots and the ring to 60 % and the bars to
+  New messages lift the still dots and the ring to 60 % and the bars to
   full strength, so the crimson reads.
 - **The hue says whether there is something for the owner.** *Ink* is the
-  surface's own ink (`currentColor`), a chosen row's selection ink included, so a
-  mark follows the name it marks and never out-shouts it. *Amber* (`--amber`) is
+  surface's own ink (`currentColor`; on garnet a live chip's is the sender's),
+  a chosen row's selection ink included, so a mark follows the name it marks and never out-shouts it. *Amber* (`--amber`) is
   the owner's move: an unanswered question or an action only the owner can take; it
   outranks the other hues. It tints the moving dots, so one mark says that the work
   goes on and that something waits for the owner; where nothing moves it is the lone dot. *Crimson*
@@ -1123,7 +1123,7 @@ and hue painted by `status_mark.js` and standing at rest too, §5).
   dots then stand at full strength, apart from the still ones. A mark that changes
   shape on a live chip keeps the moving dots' width, so the word beside it never
   moves. A status sentence's own dot (`.ui-status`, Settings sentences) is drawn by
-  its CSS at the same 7 px in the same hues; a room at rest says `Online` beside the
+  its CSS at 7 px in the same hues; a room at rest says `Online` beside the
   shared mark's green dot (the amber dot while the room waits for the owner's move, defined next). Both speak only at rest.
 - **Amber is the owner's attention and nothing else:** (1) the owner's move — a
   question still unanswered (the ones Main's pill counts, whether its task stands on it, goes on under its
@@ -2349,8 +2349,8 @@ question’s other room in its head, with ↗.
 
 A relay is a note one work leaves another (`tell_task`), drawn so a reader sees at once
 that it is not a reply and which room wrote to which (`chat_relay_deck.js`):
-a card of Ouroboros's voice one quiet step back from a reply, on its own token in both
-themes (dark: the cherry mixed 74 % toward the room; light: the work card's rose as a
+a card of Ouroboros's voice on its own token in both
+themes (dark: the reply's garnet; light: a quiet step back, the work card's rose as a
 value, never that card's token), narrower than a reply (680 px, 72 % of a wide column,
 full width in a narrow panel and on a phone), the object radius, the rest shadow. Its head
 is an address: the sender (a Project's reference built by `project_reference.js`; `Main`
@@ -4030,8 +4030,8 @@ colours its name is underlined, a rail glyph edged), and pressing it opens it, n
 **A row that leads somewhere is one row everywhere**: a glyph, the destination's name over its current answer in
 the meta ink (two lines at most in a rail), and an end in one column for its mark and a chevron, or ↗ where the row leaves for another section
 (`.section-row`). It has no body of its own and the whole row is its door (Doors and containers); chosen, it takes
-the soft crimson, its glyph and words that tone's ink. The sidebar's Project rows, Settings' and Dashboard's lists
-are this row; a list groups it under a quiet group name, on a phone one card of rows per group.
+the soft crimson (dark: strong), glyph and words in its ink. The sidebar's Project rows, Settings' and Dashboard's lists
+are this row; a list groups it under a quiet group name, on a phone one card per group.
 
 ### A section with pages
 
@@ -4244,8 +4244,7 @@ or with reduced transparency, a stronger room-colour tint alone fades the edge. 
 under both. The newest line and time rest just above the measured composer. Reading history holds the passage in place, as it does in a shorter window, and the feed still scrolls.
 In a dark room the bar's capsules are the composer
 chips' glass (the capsule's veil over a blur of what passes under it), on the desk as on a phone; light keeps white
-capsules at the top as at the bottom. Panic keeps its ink above 4.5:1 on that glass over the reddest card: a lighter
-ink over a light veil, still glass beside its neighbours.
+capsules at the top as at the bottom. Panic keeps its ink above 4.5:1 on that glass over the reddest card by a light veil.
 
 ### A room's bar is the law of places
 

@@ -249,6 +249,42 @@ def _palette_values(css: str, selector: str) -> dict:
     return {name: clean(value) for name, value in values.items()}
 
 
+def test_on_dark_a_sections_open_page_is_where_you_are_and_every_other_choice_stays_soft():
+    """DESIGN principle 4: the open page of a section wears the strong crimson of the chosen chat on dark and the soft one
+    on light; a tab, a filter, a segment and a setting's choice are the soft one in both."""
+    ui, settings = _read("web/ui.css"), _read("web/settings.css")
+    page = ('.section-shell:is([data-section-view="page"], [data-section-view="auto"]) '
+            '.section-row:is([aria-current="page"], [aria-selected="true"])')
+    others = [(ui, ".app-tab.active, .app-tab.is-active"), (ui, ".filter-chip.active"), (ui, '.ui-segment:is(.active, [aria-checked="true"])'),
+              (settings, '.settings-choice:is([aria-checked="true"], [aria-pressed="true"])')]
+    dark = _palette_values(ui, ":root")
+    for theme, palette in (("dark", dark), ("light", {**dark, **_palette_values(ui, ':root[data-theme="light"]')})):
+        def pair(css, selector):
+            body = next(found for name, found in _rules(css) if name == selector)
+            return tuple(_resolved(re.search(rf"(?:^|[;\s]){prop}\s*:\s*([^;]+)", body).group(1), palette)
+                         for prop in ("background", "color"))
+        soft = (palette["--tone-crimson-soft"], palette["--tone-crimson-soft-ink"])
+        assert pair(ui, page) == ((palette["--tone-crimson"], palette["--tone-crimson-ink"]) if theme == "dark" else soft), theme
+        assert {pair(css, selector) for css, selector in others} == {soft}, theme
+
+
+def test_a_dark_rooms_neutral_heights_are_three_clear_greys_and_lights_object_stays_white():
+    """DESIGN principle 2: the object's veil over the room and the tray's over that object give the approved greys, and the
+    object's opaque copy (a chart's halo, a dot's ring) is that very grey. Light keeps its white object and pale tray."""
+    ui = _read("web/ui.css")
+    dark, light = _palette_values(ui, ":root"), _palette_values(ui, ':root[data-theme="light"]')
+
+    def over(veil, under):
+        *top, alpha = (float(part) for part in veil[len("rgba("):-1].split(","))
+        return "#" + bytes(round(a * alpha + b * (1 - alpha)) for a, b in zip(top, bytes.fromhex(under[1:]))).hex()
+
+    room = dark["--bg-primary"]
+    card = over(dark["--surface-object"], room)
+    assert [room, card, over(dark["--surface-tray"], card)] == ["#0f0f11", "#1f1f23", "#2b2b30"]
+    assert dark["--surface-object-opaque"] == card
+    assert (light["--surface-object"], light["--surface-tray"]) == ("#ffffff", "rgba(32,35,43,0.03)")
+
+
 def test_screens_before_the_interface_restate_exactly_the_palette():
     """The macOS window's first frame and the Telegram connecting page paint before ui.css can load, in code
     that cannot read it; they restate the palette's own room and ink, both themes."""

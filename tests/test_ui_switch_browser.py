@@ -5,7 +5,7 @@ engines and both themes: off is the neutral track and on is green with the thumb
 (disabled, or its label locked) keeps its size and loses its colour; one whose write is in flight (disabled with
 aria-busy) keeps the colour of the value it is writing, dimmed. Every switch is one size, and its reach is the whole
 label around the track. The thumb is an opaque white body in every state, in both themes and inside the Ouroboros
-voice, whose capsule is cherry: a translucent veil over the green track read as a green thumb (owner, 12.11).
+voice, whose capsule is red: a translucent veil over the green track read as a green thumb (owner, 12.11).
 """
 from __future__ import annotations
 

@@ -6,8 +6,7 @@ questions, a reply quote, the shared tones, a Done chip, an app card's frame and
 added by the product's own renderers into that page. Every word is measured as painted: its colour composited over each backing under it (alpha
 and group opacity; a press as the control's own --press brightness over its hovered state; a note's words over the
 face that carries the card's material), against WCAG's 4.5:1 for text, at rest, hovered and pressed. The approved
-seeds are checked as values too, so the old palette fails here on identity as well as on the words it left below
-4.5:1 (the queued owner's message and its time, settled alternatives, an app's error ink).
+seeds are checked as values too, so an old palette fails here on identity as well.
 """
 from __future__ import annotations
 
@@ -190,7 +189,7 @@ SCENE = r"""async ({ project, app, link }) => {
     // The stack of notes between works came from history: its front card is the one measured.
     const notes = [...feed.querySelectorAll('.chat-relay-note')];
     mark(notes[notes.length - 1], 'note');
-    // An app card's frame in an answer: it lies on the cherry.
+    // An app card's frame in an answer: it lies on the garnet.
     const message = document.createElement('div');
     const host = document.createElement('div');
     host.className = 'chat-card-frame-host';
@@ -259,7 +258,7 @@ WORDS = {
     "System name": ('.chat-bubble.system .sender', None),
     "System body": ('.chat-bubble.system .message', None),
     # A note between works: its address, its capsule (hovered, pressed), the teller's line, more, his blue mark and
-    # his quoted words, all on the note's own material a step back from the reply's.
+    # his quoted words, all on the note's own token.
     "note sender": ('[data-palette="note"] .chat-live-project-name',
                     '[data-palette="note"] .chat-live-project-card-btn', True),
     "note receiver": ('[data-palette="note"] .chat-relay-to', None),
@@ -277,18 +276,22 @@ WORDS = {
                           '[data-palette="owner-note"] [data-place-act="remove-note"]', True),
 }
 
-# The approved seeds as painted (rgb) on their objects; the old palette's garnet and yellow fail here.
+# The approved seeds as painted (rgb) on their objects: one garnet for every surface of Ouroboros's, one lighter step
+# for what stands on it, and the signal crimson only where a primary action stands.
 SEEDS = {
-    ".chat-bubble.assistant": ("backgroundColor", "rgb(118, 22, 43)"),
-    ".chat-live-card": ("backgroundColor", "rgb(118, 22, 43)"),
-    '[data-palette="owner"]': ("backgroundColor", "rgb(16, 62, 127)"),
-    '[data-palette="owner-note"]': ("backgroundColor", "rgb(16, 62, 127)"),
+    ".chat-bubble.assistant": ("backgroundColor", "rgb(92, 23, 42)"),
+    ".chat-live-card": ("backgroundColor", "rgb(92, 23, 42)"),
+    '[data-palette="owner"]': ("backgroundColor", "rgb(16, 51, 100)"),
+    '[data-palette="owner-note"]': ("backgroundColor", "rgb(16, 51, 100)"),
     ".chat-bubble.system": ("backgroundColor", "rgba(255, 255, 255, 0.055)"),
-    ".chat-bubble.system .sender": ("color", "rgb(247, 203, 88)"),
-    '[data-palette="quiz-answered"] .chosen': ("backgroundColor", "rgb(35, 81, 147)"),
-    '[data-palette="quiz-answered"] .chat-quiz-option:not(.chosen)': ("backgroundColor", "rgb(131, 35, 54)"),
-    '[data-palette="quiz-open"] .chat-quiz-option:nth-child(2)': ("backgroundColor", "rgb(143, 38, 58)"),
-    '[data-palette="quiz-answered"] .chat-quiz-status': ("color", "rgb(160, 198, 255)"),
+    ".chat-bubble.system .sender": ("color", "rgb(244, 208, 120)"),
+    '[data-palette="quiz-answered"] .chosen': ("backgroundColor", "rgb(36, 88, 166)"),
+    '[data-palette="quiz-answered"] .chat-quiz-option:not(.chosen)': ("backgroundColor", "rgb(139, 38, 57)"),
+    '[data-palette="quiz-open"] .chat-quiz-option:nth-child(2)': ("backgroundColor", "rgb(139, 38, 57)"),
+    '[data-palette="quiz-open"] .chat-quiz-send': ("backgroundColor", "rgb(211, 45, 67)"),
+    '[data-palette="quiz-answered"] .chat-quiz-status': ("color", "rgb(184, 220, 255)"),
+    '[data-palette="work"] [data-live-phase]': ("color", "rgb(255, 255, 255)"),
+    '[data-palette="work"] [data-live-phase] > .status-mark': ("color", "rgb(255, 163, 168)"),
 }
 
 
@@ -397,14 +400,14 @@ def test_every_word_on_the_dark_voices_keeps_its_contrast_at_rest_hovered_and_pr
     measured["app error ink"] = {"rest": page.evaluate("(part) => window.__contrast.finish(document.querySelector("
                                                        "'[data-palette=\"app\"] iframe'), part)", partial)}
     cue_shown = page.locator('[data-palette="quiz-answered"] .chosen .chat-quiz-option-chosen-cue').is_visible()
-    # The note's material as painted: the cherry mixed 74 % toward the room, a step the eye tells from a reply's.
+    # The note's material as painted: the reply's garnet, on a token of its own.
     face = page.evaluate("() => window.__contrast.of(document.querySelector('[data-palette=\"note\"] > .chat-relay-face'))")
     report = {"engine": room_ui["engine"], "seeds": seeds, "measured": measured, "cue_shown": cue_shown, "note_face": face}
     print(json.dumps({"dark_voice_contrast": report}))
     rw.evidence("dark-voice-contrast", report)
     rw.setup_browser.capture(page, "dark-voice-contrast")
     assert seeds == {selector: value for selector, (_, value) in SEEDS.items()}, seeds
-    assert all(abs(face["bg"][i] - [91, 20, 36][i]) <= 1 for i in range(3)) and not face["caveats"], face
+    assert all(abs(face["bg"][i] - [92, 23, 42][i]) <= 1 for i in range(3)) and not face["caveats"], face
     assert cue_shown, "the chosen answer shows `Your choice` on dark"
     low = {f"{name} {state}": values for name, states in measured.items() for state, values in states.items()
            if values["ratio"] < 4.5 or values["caveats"]}

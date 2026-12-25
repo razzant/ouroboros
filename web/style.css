@@ -734,16 +734,16 @@ html[data-layout="stack"] .resize-handle { display: none; }
     box-shadow: var(--elev-rest);
     color: var(--text-primary);
 }
-/* Inside that voice on a dark room its own materials apply (ui.css "The dark voices' materials"): opaque lighter
-   steps for capsules and trays, the voice's readable inks, its light crimson for a new message. A custom property
+/* Inside that voice on a dark room its own materials apply (ui.css "The dark voices' materials"): one opaque lighter
+   step for capsules and trays, the voice's readable inks, its light crimson for a new message. A custom property
    resolves where it is declared, so the roles the card uses are restated here, as that rule restates them. */
 :root:not([data-theme="light"]) .nav-ouro {
-    --text-primary: #fcf9f9;
-    --text-secondary: #ebd9da;
-    --text-meta: #f2e4e5;
-    --surface-capsule: #8f263a;
-    --surface-capsule-hover: #9e3044;
-    --surface-tray: #832336;
+    --text-primary: #ffffff;
+    --text-secondary: #eedcde;
+    --text-meta: #f6e9ea;
+    --surface-capsule: #8b2639;
+    --surface-capsule-hover: #9a3445;
+    --surface-tray: var(--surface-capsule);
     --tone-quiet-hover: var(--surface-capsule);
     --accent-light: #ffc2c6;
     --mark-unread: var(--accent-light);
@@ -849,8 +849,8 @@ html[data-layout="stack"] .resize-handle { display: none; }
 }
 .nav-ouro-work[hidden] { display: none; }
 .nav-ouro.active :is(.nav-ouro-name, .nav-row-label, .nav-ouro-work) { color: inherit; }
-/* Main's count on the cherry card is the voice's lighter step with its light crimson word, not the room's crimson
-   laid on cherry. */
+/* Main's count on the garnet card is the voice's lighter step with its light crimson word, not the room's crimson
+   laid on garnet. */
 :root:not([data-theme="light"]) .nav-ouro:not(.active) .unread-badge { background: var(--surface-capsule); color: var(--accent-light); }
 .nav-row-words {
     position: absolute;
@@ -1021,7 +1021,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
     .chat-live-project-card-btn:hover { --project-reference-fill: var(--project-12); }
 }
 .chat-live-project-card-btn:active { filter: var(--press); }
-.chat-live-project-icon { display: inline-flex; flex: none; line-height: 1; }
+.chat-live-project-icon { display: inline-flex; flex: none; color: var(--project-glyph); line-height: 1; }
 .chat-live-project-icon > svg { width: 1em; height: 1em; }
 .chat-live-project-name { min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-live-project-status { flex: none; display: inline-flex; }
@@ -3406,9 +3406,10 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 /* The task status chip (DESIGN "Status marks"): a flat tint with the shared status mark first and the chip's words,
-   in its explicit pair. Its body tone is the view's (task_phase_chip.js writes data-chip-tone): the live word crimson,
-   the owner's move amber, a known outcome in its tone (Done with warnings succeeds, Stopped is neutral), anything else
-   the neutral chip above. The mark takes the chip's ink; only its moving dots loop. */
+   in its explicit pair. Its body tone is the view's (task_phase_chip.js writes data-chip-tone): the live word crimson
+   (white on the garnet), the owner's move amber, a known outcome in its tone (Done with warnings succeeds, Stopped is
+   neutral), anything else the neutral chip above. The mark takes the chip's ink, a live one Ouroboros's; only its
+   moving dots loop. */
 .chat-live-phase {
     gap: calc(var(--space-1) * 1.5);
     padding-block: calc(var(--space-1) / 2);
@@ -3418,7 +3419,10 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 /* A live chip keeps the moving dots' width in any shape it draws, so its word never moves. */
-.chat-live-phase[data-chip-tone="live"] > .status-mark { min-width: calc(3 * var(--mark-dot) + 2 * var(--mark-gap)); }
+.chat-live-phase[data-chip-tone="live"] > .status-mark {
+    --mark-ink: var(--assistant-sender);
+    min-width: calc(3 * var(--mark-dot) + 2 * var(--mark-gap));
+}
 
 .chat-live-phase[data-chip-tone="live"] {
     color: var(--status-live-fg);
@@ -4131,6 +4135,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 @media (hover: hover) {
     .review-read:hover:not(:disabled) { background: var(--tone-quiet-hover); }
+    .review-check[data-open="1"] .review-read:hover:not(:disabled) { background: var(--surface-tray-hover, var(--tone-quiet-hover)); }  /* on its tray */
 }
 
 .review-read:active { filter: var(--press); }
@@ -14414,12 +14419,10 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
 }
 /* A room bar's capsules are the composer chips' glass in the dark theme (the capsule's veil over a blur of what passes
    under it), on the desk as on a phone; light keeps white capsules at the top as at the bottom. Panic keeps its ink
-   readable on the glass over the reddest card (about 5:1 measured): a lighter ink over the glass with a light veil
-   under it, still glass beside its neighbours. */
+   readable on the glass over the reddest card by a light veil under it, still glass beside its neighbours. */
 :root:not([data-theme="light"]) :is(.chat-page-header, .project-panel-bar) {
     --chip-float: var(--surface-capsule);
     --chip-float-hover: var(--surface-capsule-hover);
-    --panic-ink: #ff9aa2;
     --panic-fill: linear-gradient(var(--surface-capsule), var(--surface-capsule)), rgba(var(--shell-rgb), 0.4);
     --panic-fill-hover: linear-gradient(var(--surface-capsule-hover), var(--surface-capsule-hover)), rgba(var(--shell-rgb), 0.4);
 }

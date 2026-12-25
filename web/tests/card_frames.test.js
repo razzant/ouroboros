@@ -251,8 +251,8 @@ test('an app that navigates its frame away is removed at its second document', (
 // What getComputedStyle reads, per element and theme: the room's root values, and the darker voice's own material on
 // a card's host (ui.css "voice materials"); light has no voice material, so its host reads the root's values.
 const MATERIALS = {
-    dark: { root: { '--text-primary': '#efeff2', '--surface-tray': 'rgba(255, 255, 255, 0.045)', '--status-error-fg': '#fe9498' },
-        host: { '--text-primary': '#fcf9f9', '--surface-tray': '#832336', '--status-error-fg': '#ffc2c6' } },
+    dark: { root: { '--text-primary': '#efeff2', '--surface-tray': 'rgba(224, 224, 255, 0.06)', '--status-error-fg': '#ff9f9f' },
+        host: { '--text-primary': '#ffffff', '--surface-tray': '#8b2639', '--status-error-fg': '#ffc2c6' } },
     light: { root: { '--text-primary': '#20232b', '--surface-tray': 'rgba(32, 35, 43, 0.03)', '--status-error-fg': '#b42332' },
         host: { '--text-primary': '#20232b', '--surface-tray': 'rgba(32, 35, 43, 0.03)', '--status-error-fg': '#b42332' } },
 };
@@ -271,12 +271,12 @@ test('an app reads the material its frame lies on: the connected host at mount a
         const srcdocPacket = () => packetValues(host.querySelector('iframe').srcdoc.match(/<style id="ouro-card-theme">(.*?)<\/style>/)[1]);
         // A host outside the document has no material yet: the root's values stand in.
         const detached = mount();
-        assert.deepEqual(srcdocPacket(), { '--ouro-text': '#efeff2', '--ouro-tray': 'rgba(255, 255, 255, 0.045)', '--ouro-error': '#fe9498' });
+        assert.deepEqual(srcdocPacket(), { '--ouro-text': '#efeff2', '--ouro-tray': 'rgba(224, 224, 255, 0.06)', '--ouro-error': '#ff9f9f' });
         detached();
         host.isConnected = true;
         const dispose = mount();
         const frame = host.querySelector('iframe');
-        assert.deepEqual(srcdocPacket(), { '--ouro-text': '#fcf9f9', '--ouro-tray': '#832336', '--ouro-error': '#ffc2c6' },
+        assert.deepEqual(srcdocPacket(), { '--ouro-text': '#ffffff', '--ouro-tray': '#8b2639', '--ouro-error': '#ffc2c6' },
             'inside the dark voice the error ink is the voice\'s readable word on its own tray');
         const nonce = frame.srcdoc.match(/const nonce = "([^"]+)"/)[1];
         const posted = [];
@@ -288,16 +288,16 @@ test('an app reads the material its frame lies on: the connected host at mount a
         assert.equal(host.querySelector('iframe'), frame, 'a theme change repaints the same frame');
         assert.deepEqual(posted.map(([message, origin]) => [message.type, message.nonce, origin, message.theme.name, packetValues(message.theme.css)]), [
             ['ouro-card-theme', nonce, '*', 'light', { '--ouro-text': '#20232b', '--ouro-tray': 'rgba(32, 35, 43, 0.03)', '--ouro-error': '#b42332' }],
-            ['ouro-card-theme', nonce, '*', 'dark', { '--ouro-text': '#fcf9f9', '--ouro-tray': '#832336', '--ouro-error': '#ffc2c6' }],
+            ['ouro-card-theme', nonce, '*', 'dark', { '--ouro-text': '#ffffff', '--ouro-tray': '#8b2639', '--ouro-error': '#ffc2c6' }],
         ]);
         dispose();
         window.emit('ouro:theme-changed');
         assert.equal(posted.length, 2, 'a disposed frame hears no theme');
         assert.equal(window.listeners('ouro:theme-changed'), 0);
         // Without a material the packet is the document root's, as before.
-        assert.deepEqual(packetValues(cardThemeTokens().css), { '--ouro-text': '#efeff2', '--ouro-tray': 'rgba(255, 255, 255, 0.045)', '--ouro-error': '#fe9498' });
+        assert.deepEqual(packetValues(cardThemeTokens().css), { '--ouro-text': '#efeff2', '--ouro-tray': 'rgba(224, 224, 255, 0.06)', '--ouro-error': '#ff9f9f' });
         // The same palette as values, for a frame that applies them itself.
-        assert.deepEqual(cardThemeValues(), { name: 'dark', tokens: { '--ouro-text': '#efeff2', '--ouro-tray': 'rgba(255, 255, 255, 0.045)', '--ouro-error': '#fe9498' } });
+        assert.deepEqual(cardThemeValues(), { name: 'dark', tokens: { '--ouro-text': '#efeff2', '--ouro-tray': 'rgba(224, 224, 255, 0.06)', '--ouro-error': '#ff9f9f' } });
     } finally {
         if (prior) Object.defineProperty(globalThis, 'ouroTheme', prior); else delete globalThis.ouroTheme;
         dom.restore();

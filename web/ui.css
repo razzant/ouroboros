@@ -31,12 +31,12 @@
     --line-body: 1.5;
     --line-title: 1.3;
     --text-primary: #efeff2;
-    --text-secondary: rgba(var(--neutral-rgb), 0.58);
-    --text-meta: rgba(var(--neutral-rgb), 0.7);
-    --text-disabled: rgba(var(--neutral-rgb), 0.46);
+    --text-secondary: rgba(var(--neutral-rgb), 0.66);
+    --text-meta: rgba(var(--neutral-rgb), 0.74);
+    --text-disabled: rgba(var(--neutral-rgb), 0.5);
     --text-muted: var(--text-disabled);  /* legacy alias */
     --accent: #f45152;
-    --accent-light: #fe7d85;
+    --accent-light: #ffa3a8;
     /* Accent alpha tokens; keep future tweaks off hardcoded rgba literals. */
     --accent-08: rgba(201, 53, 69, 0.08);
     --accent-10: rgba(201, 53, 69, 0.10);
@@ -46,40 +46,38 @@
     --accent-22: rgba(201, 53, 69, 0.22);
     --accent-25: rgba(201, 53, 69, 0.25);
     --accent-55: rgba(201, 53, 69, 0.55);
-    /* Project identity (vivid fuchsia): a converted task card, its sidebar marker,
-       and the project panel header share this so "this is a project" reads as a
-       deliberate state — never the red task accent (looked like an error, P3) and
-       never the blue owner voice. The old calm-indigo sat next to the user-message
-       blue and the two blurred together; fuchsia is unmistakably its own role.
-       Base is a light fuchsia that reads on the room and under its veil on a garnet or sapphire voice; in light
-       every tint shares the SAME hue (C7.3), in dark the fills are neutral veils carrying the fuchsia ink (a dark
-       fuchsia tint reads as mauve). */
-    --project: #ee90fa;
+    /* Project identity: a converted task card, its sidebar marker, and the project panel header share this so "this is
+       a project" reads as a deliberate state — never the red task accent (looked like an error, P3) and never the blue
+       owner voice. In light a vivid fuchsia whose tints share its hue (C7.3); in dark a lilac beside the other category
+       words (done, the owner's move, a link), all of one lightness, on neutral veils (a dark tint reads as mauve), its
+       glyph the same hue at more strength. */
+    --project: #d9c6ff;
+    --project-glyph: #ceb5ff;
     --project-08: rgba(255, 255, 255, 0.07);
     --project-12: rgba(255, 255, 255, 0.1);
     --project-18: rgba(255, 255, 255, 0.14);
     /* User / owner voice: the owner's chat bubble + sender accents. Tokenized so
-       the hue lives in one place and stays clear of the project fuchsia (C7.2). */
+       the hue lives in one place and stays clear of the Project's (C7.2). */
     --user-bubble-from: rgba(71, 128, 210, 0.24);
-    --user-sender: #a0c6ff;
+    --user-sender: #b8dcff;
     --user-text: #efeff2;
     /* System / owner-control voice (system bubble + sender), tokenized so it tracks one source (C7.2): in dark a
        neutral body with a gold name, since gold goes olive as a dark fill; in light an amber tint. */
     --system-bubble-bg: rgba(255, 255, 255, 0.055);
-    --system-sender: #f7cb58;
+    --system-sender: #f4d078;
     --system-text: #efeff2;
     /* Assistant / agent voice: the assistant bubble's sender + body tints,
        tokenized like the user/system voices above (C7.2). */
-    --assistant-sender: #feaaae;
+    --assistant-sender: #ffa3a8;
     --assistant-text: #efeff2;
     /* A reply quote's author ink when Ouroboros is quoted: its sender colour, and the voice's readable word inside
        the dark Ouroboros voice (its material, after the light block). */
     --quote-assistant-ink: var(--assistant-sender);
     --blue: #3b82f6;
-    --amber: #f7cb58;
+    --amber: #facb39;
     --amber-dim: rgba(255, 255, 255, 0.07);
     /* The saturated ok hue of dots, tracks and switches (status text reads --status-ok-fg); light restates its own. */
-    --green: #2fd359;
+    --green: #49de78;
     --green-dim: rgba(255, 255, 255, 0.07);
     --red: #ef4444;
     --red-dim: rgba(255, 255, 255, 0.07);
@@ -114,17 +112,17 @@
        (docs/DESIGN.md "Status and chips"); success has no border, as nothing paints its edge. The fg tints are readable at 12px on the dark room, where a status body
        is a neutral veil carrying the hue's ink (a dark tint of green, amber or red goes olive or brown); inside the
        dark Ouroboros voice the body is that voice's opaque capsule step and the red ink its readable word (the
-       material, after the light block). The red ink is a step lighter than the crimson word; the saturated
-       --green/--amber/--red stay for dots, tracks and other large indicators. */
-    --status-ok-fg: #83e499;
+       material, after the light block). The saturated --green/--amber/--red stay for dots, tracks and other large
+       indicators. */
+    --status-ok-fg: #9ee8b8;
     --status-ok-bg: rgba(255, 255, 255, 0.08);
-    --status-warn-fg: #f7cb58;
+    --status-warn-fg: #f4d078;
     --status-warn-bg: rgba(255, 255, 255, 0.08);
     --status-warn-border: rgba(255, 255, 255, 0.1);
-    --status-error-fg: #fe9498;
+    --status-error-fg: #ff9f9f;
     --status-error-bg: rgba(255, 255, 255, 0.08);
     --status-error-border: rgba(255, 255, 255, 0.1);
-    --status-info-fg: #a0c6ff;
+    --status-info-fg: #abd6ff;
     /* A warning or a failure on a row whose body cannot show it: on dark the body stays a neutral veil, so the row's
        words (a field: its hairline) take the hue's ink. The light block unsets both: there the tinted body says it,
        and each reader falls back to its own ink. */
@@ -134,7 +132,7 @@
     --status-neutral-bg: rgba(var(--neutral-rgb), 0.06);
     --status-neutral-border: rgba(var(--neutral-rgb), 0.12);
     /* A work's live word and its chip body (the Working chip): the crimson word on its tint, and inside the dark
-       Ouroboros voice a pulse ink on the voice's capsule step. Panic's word: the crimson word on dark, the failure
+       Ouroboros voice white on the voice's capsule step. Panic's word: the crimson word on dark, the failure
        ink on light. */
     --status-live-fg: var(--accent-light);
     --status-live-bg: var(--accent-10);
@@ -170,7 +168,7 @@
     --chrome-inset: calc(var(--space-1) + 1px);
     /* Airy dopamine seed (DESIGN.md design bible): the dark values; the light theme's follow in its block. One set of
        recipes reads them in both themes. The dark theme draws the same roles its own way: a deep graphite room, each
-       neutral height a white veil over what lies under it, the voices as deep opaque sapphire and cherry at one
+       neutral height a white veil over what lies under it, the voices as deep opaque sapphire and garnet at one
        weight (a tint over black turns brown), gold only as a rail and a word, controls as glass over what scrolls
        under them; inside a voice its own opaque steps (the voice materials, after the light block). */
     --elev-rest: 0 1px 2px rgba(0, 0, 0, 0.4), 0 6px 20px rgba(0, 0, 0, 0.28);
@@ -186,10 +184,11 @@
     --radius-sheet: 24px;
     /* One inset for every card on the room (block, inline; the board picks 16/24 or 16/18). */
     --card-pad: 16px 24px;
-    --surface-object: rgba(255, 255, 255, 0.055);
+    /* The object and the tray are one faintly cool veil: #1f1f23 on the room, #2b2b30 on that. */
+    --surface-object: rgba(224, 224, 255, 0.075);
     /* The object's colour as one opaque paint (its veil over --bg-primary), for marks that must cover what they
        cross: a chart's label halos and dot rings. */
-    --surface-object-opaque: #1c1c1f;
+    --surface-object-opaque: #1f1f23;
     --surface-capsule: rgba(255, 255, 255, 0.09);
     --surface-capsule-hover: rgba(255, 255, 255, 0.135);
     /* The switch's thumb: an opaque body, white in both themes and in every voice (a veil would take the track's hue). */
@@ -202,7 +201,8 @@
     /* The popups' backing, the same way opaque: the float colour over the room's ink, for menus and dialogs. */
     --popup-float: linear-gradient(var(--surface-float), var(--surface-float)), rgb(var(--shell-rgb));
     --surface-float: rgba(32, 32, 34, 0.92);
-    --surface-tray: rgba(var(--neutral-rgb), 0.045);
+    --surface-tray: rgba(224, 224, 255, 0.06);
+    --surface-tray-hover: rgba(224, 224, 255, 0.11);  /* a pressable tray; light unsets it, and each reader keeps its veil */
     --surface-side: #0f0f11;
     --glass: blur(18px);
     /* The one edge of everything that scrolls (DESIGN "One edge"): its length, its curve (smoothstep, from opaque to
@@ -224,29 +224,34 @@
         transparent;
     --edge-blur-soft: blur(4px);
     --edge-blur-deep: blur(11.3px);  /* over the soft step it compounds to 12 px: sqrt(4² + 11.3²) */
-    --voice-owner: #103e7f;
-    --voice-ouroboros: #76162b;
-    --voice-ouroboros-card: #76162b;
-    /* A note between works (DESIGN "Replies"): the voice one quiet step back toward the room, its hover a step less;
-       the cards peeking below a stack's front card are that material flattened toward the room again, each level
-       more. Flat colours: the ledges carry the rest shadow, which an opacity would fade with them. Written as values
-       (the voice at 74 % / 84 % over the room; the note at 84 % / 66 %), since older WebKit has no color-mix(). */
-    --voice-ouroboros-note: #5b1424;
-    --voice-ouroboros-note-hover: #661527;
-    --relay-ledge-1: #4f1321;
-    --relay-ledge-2: #41121e;
+    --voice-owner: #103364;
+    --voice-ouroboros: #5c172a;
+    --voice-ouroboros-card: #5c172a;
+    /* A note between works (DESIGN "Replies"): the voice's own garnet, its hover short of the voice's one lighter step
+       (below), so its capsules still stand on it; the cards peeking below a stack's front card are that garnet
+       flattened toward the room, each level more. Flat colours: the ledges carry the rest shadow, which an opacity
+       would fade with them. Written as values, since older WebKit has no color-mix(). */
+    --voice-ouroboros-note: #5c172a;
+    --voice-ouroboros-note-hover: #6f1d30;
+    --relay-ledge-1: #3e1420;
+    --relay-ledge-2: #2d121a;
     --tone-crimson: #d32d43;
     --tone-crimson-hover: #c32a3f;
     /* The crimson tone's ink: white on the solid crimson. Its hover deepens rather than lightens, and so does its
        press (--press-solid), so the white keeps 4.5:1 at rest, on hover and pressed. */
     --tone-crimson-ink: #ffffff;
     /* The soft crimson: a chosen option or card (a filter, a segment, a switched-on capsule, the current step of
-       setup), Material 3's tonal step below the filled crimson of the primary action, the chosen place and a count. */
-    --tone-crimson-soft: #872236;
+       setup), Material 3's tonal step below the filled crimson of the primary action, the chosen place and a count; on
+       dark the Ouroboros voice's own lighter step, so the dark reds are three: the garnet, that step, the crimson. */
+    --tone-crimson-soft: #8b2639;
     --tone-crimson-soft-ink: #ffdfe1;
     /* The crimson tone without its fill, for a chosen control that has no body (Read aloud while it speaks, the
        Official mark): on dark that is the crimson word, since the tone's own ink is white. */
     --tone-crimson-word: var(--accent-light);
+    /* The open page's row in a section's list: on dark where you are, so the solid crimson; light keeps the soft one. */
+    --tone-chosen-page: var(--tone-crimson);
+    --tone-chosen-page-ink: var(--tone-crimson-ink);
+    --tone-chosen-page-press: var(--press-solid);
     --tone-green: rgba(255, 255, 255, 0.16);
     --tone-green-hover: rgba(255, 255, 255, 0.2);
     --tone-red: rgba(255, 255, 255, 0.09);
@@ -262,12 +267,12 @@
        recommendation is a word of its own. On dark the controls held while an answer is sent (--quiz-held-opacity)
        and a message still waiting for its echo (--message-pending-opacity) keep full ink: their words carry the
        state. */
-    --tone-chosen-answer: #235193;
+    --tone-chosen-answer: #2458a6;
     --tone-chosen-answer-ink: #ffffff;
     --tone-chosen-answer-detail: #dce9fc;
     --tone-chosen-answer-shadow: var(--elev-rest);
     --chosen-answer-cue-display: inline;
-    --tone-recommended: #ffc2c6;
+    --tone-recommended: #ffd6d8;
     --tone-recorded-answer: var(--user-sender);
     --tone-recorded-mark: var(--user-sender);
     --quiz-held-opacity: 1;
@@ -408,6 +413,7 @@
     --text-disabled: #89909b;
     --accent-light: #bf2f40;
     --project: #8f2499;
+    --project-glyph: var(--project);
     --user-sender: #24558d;
     --user-text: #233b58;
     --system-sender: #805000;
@@ -445,6 +451,7 @@
     --chip-float-hover: var(--surface-capsule-hover);
     --surface-float: #ffffff;
     --surface-tray: rgba(var(--neutral-rgb), 0.03);
+    --surface-tray-hover: initial;
     --surface-side: #fafbfc;
     --glass: none;
     --voice-owner: #e9eef9;
@@ -467,6 +474,9 @@
     --tone-crimson-soft: #f6dde1;
     --tone-crimson-soft-ink: #b52b3b;
     --tone-crimson-word: #b52b3b;
+    --tone-chosen-page: var(--tone-crimson-soft);
+    --tone-chosen-page-ink: var(--tone-crimson-soft-ink);
+    --tone-chosen-page-press: var(--press);
     --tone-green: rgba(34, 197, 94, 0.14);
     --tone-green-hover: rgba(34, 197, 94, 0.22);
     --tone-red: rgba(239, 68, 68, 0.10);
@@ -516,22 +526,23 @@
 }
 
 /* The dark voices' materials (DESIGN principle 2 and the seed table). Inside the Ouroboros voice (its answers, its
-   work cards, finished ones too, and its own card in Settings) trays and capsules are opaque lighter steps of that voice under opaque readable ink,
-   and the tones and status bodies take those steps, so a word keeps its contrast at rest, hover and press. A custom
-   property resolves where it is declared, so the aliases :root computed (the legacy muted ink, the card bodies, the
-   floating capsule of Back and the search field, the crimson word, the failure word) are restated here. Inside the
-   owner's voice its links, focus and quiet words take the owner's readable blue. A light document keeps every
-   inherited value. */
+   work cards, finished ones too, and its own card in Settings) trays and capsules are one opaque lighter step of that
+   voice under opaque readable ink, and the tones and status bodies take it, so a word keeps its contrast at rest, hover
+   and press. A custom property resolves where it is declared, so the aliases :root computed (the legacy muted ink, the
+   card bodies, the floating capsule of Back and the search field, the crimson word, the failure word) are restated
+   here. Inside the owner's voice its links, focus and quiet words take the owner's readable blue. A light document
+   keeps every inherited value. */
 :root:not([data-theme="light"]) :is(.chat-bubble.assistant, .chat-live-card, .settings-voice) {
-    --text-primary: #fcf9f9;
+    --text-primary: #ffffff;
     --assistant-text: var(--text-primary);
-    --text-secondary: #ebd9da;
-    --text-meta: #f2e4e5;
-    --text-disabled: #e1cbcc;
+    --text-secondary: #eedcde;
+    --text-meta: #f6e9ea;
+    --text-disabled: #e2c9cc;
     --text-muted: var(--text-disabled);
-    --surface-capsule: #8f263a;
-    --surface-capsule-hover: #9e3044;
-    --surface-tray: #832336;
+    --surface-capsule: #8b2639;
+    --surface-capsule-hover: #9a3445;
+    --surface-tray: var(--surface-capsule);
+    --surface-tray-hover: var(--surface-capsule-hover);
     --chip-float: var(--surface-capsule);
     --chip-float-hover: var(--surface-capsule-hover);
     --status-neutral-bg: var(--surface-capsule);
@@ -547,7 +558,7 @@
     --status-ok-bg: var(--surface-capsule);
     --status-warn-bg: var(--surface-capsule);
     --status-error-bg: var(--surface-capsule);
-    --status-live-fg: #ffb3b7;
+    --status-live-fg: var(--text-primary);
     --status-live-bg: var(--surface-capsule);
     --accent-light: #ffc2c6;
     --accent-08: var(--surface-capsule);
@@ -558,11 +569,11 @@
     --focus-accent-border: var(--accent-light);
     --status-error-fg: var(--accent-light);
     --status-error-word: var(--status-error-fg);
-    --project: #f6c4fc;
+    --project: #e2d4ff;
     --project-08: var(--surface-capsule);
     --project-12: var(--surface-capsule-hover);
     --project-18: var(--surface-capsule-hover);
-    --status-info-fg: #b6d4ff;
+    --status-info-fg: #c0e0ff;
 }
 :root:not([data-theme="light"]) .chat-bubble.user {
     --accent-light: var(--user-sender);
@@ -739,10 +750,10 @@
 }
 
 /* Tabs: the pages of a place, where they are few and fit whole in the header. Navigation has no body (bible, principle
-   4): a tab is its word in the meta ink; the chosen tab is the soft crimson with its ink, as the chosen row of a
-   place's list is (owner 13.11: a selection is always red, roles differ by the shade of red, never a grey or black
-   plate). The solid crimson stays the place's (the sidebar's chosen row) and the primary action's. One weight for
-   every tab, so choosing one moves no neighbour. The strip that holds them is the page's (style.css .app-tab-strip). */
+   4): a tab is its word in the meta ink; the chosen tab is the soft crimson with its ink (owner 13.11: a selection is
+   always red, roles differ by the shade of red, never a grey or black plate). The solid crimson stays the place's (the
+   sidebar's chosen row) and the primary action's. One weight for every tab, so choosing one moves no neighbour. The
+   strip that holds them is the page's (style.css .app-tab-strip). */
 .app-tab {
     --control-pad-x: var(--pill-padding-x);
     flex: 0 0 auto;
@@ -1069,7 +1080,7 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      .section-lead-rail .section-list .section-group .section-group-title .section-rows .section-row .section-row-glyph
      .section-row-words .section-row-title .section-row-answer .section-row-end — a place's own pages (Settings,
      Dashboard, Extensions): one list whose layout the place's box decides (one column below 40rem, from it the rail
-     beside the page, where the chosen row is the soft crimson). A page never measures or re-lays it.
+     beside the page, where the chosen row wears --tone-chosen-page). A page never measures or re-lays it.
    - .ui-chip .status-badge .mcp-server-status — a status chip, .ui-chip[data-tone]: the tone's full triple, for the
      chip is the status; it lies flat, since a shadow says pressable. The two older names keep their own geometry.
      One flat body carries targets, style.css's update notice (.update-notice): its tone fill is the shared surface
@@ -1506,13 +1517,13 @@ html[data-layout="stack"] .section-rail { padding-inline: 12px; }
    The rail draws no scrollbar (between the panes a bar reads as a rule line); its scroll-edge fade says that more
    waits. */
 @container sectionplace (min-width: 40rem) {
-    /* The chosen page of a place is the soft crimson with its ink (owner 13.11: a selection is always red; roles differ by
-       the shade, never a grey or black plate). The solid crimson marks the place itself (the sidebar's chosen row) and the
-       primary action; the soft crimson marks everything else that is chosen: the open page of a place, a tab, an option,
-       a segment, a filter. A list that stands alone (one column: a phone, a narrow window) marks no row: there is no page beside it
-       to be the chosen one. */
-    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row:is([aria-current="page"], [aria-selected="true"]) { background: var(--tone-crimson-soft); color: var(--tone-crimson-soft-ink); box-shadow: none; }
-    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row:is([aria-current="page"], [aria-selected="true"]) :is(.section-row-title, .section-row-answer, .section-row-end, .section-row-glyph) { color: var(--tone-crimson-soft-ink); }
+    /* The chosen page of a place is crimson with its ink (owner 13.11: a selection is always red; roles differ by the
+       shade, never a grey or black plate): on dark the solid crimson, which marks where you are (the sidebar's chosen
+       row) and the primary action; on light the soft one, which in either theme marks everything else that is chosen: a
+       tab, an option, a segment, a filter. A list that stands alone (one column: a phone, a narrow window) marks no row:
+       there is no page beside it to be the chosen one. */
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row:is([aria-current="page"], [aria-selected="true"]) { background: var(--tone-chosen-page); color: var(--tone-chosen-page-ink); box-shadow: none; --press: var(--tone-chosen-page-press); }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row:is([aria-current="page"], [aria-selected="true"]) :is(.section-row-title, .section-row-answer, .section-row-end, .section-row-glyph) { color: var(--tone-chosen-page-ink); }
 
     /* An automatic page yields to its list below this query, without waiting for JavaScript to hear the resize. */
     .section-shell[data-section-view="auto"] > .section-pane { display: grid; }

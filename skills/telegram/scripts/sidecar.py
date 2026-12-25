@@ -118,7 +118,7 @@ _BOOTSTRAP_HTML = """<!doctype html>
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <title>Ouroboros</title>
   <style>
-    html{color-scheme:dark;--bg-primary:#0f0f11;--text-secondary:rgba(255,255,255,.58)}
+    html{color-scheme:dark;--bg-primary:#0f0f11;--text-secondary:rgba(255,255,255,.66)}
     html[data-theme="light"]{color-scheme:light;--bg-primary:#ffffff;--text-secondary:#626977}
     html,body{height:100%;margin:0;background:var(--bg-primary);color:var(--text-secondary);
       font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}

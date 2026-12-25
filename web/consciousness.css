@@ -156,7 +156,7 @@ textarea.ui-control.consciousness-owner-words {
     cursor: pointer;
 }
 .consciousness-place-row:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
-@media (hover: hover) { .consciousness-place-row:hover { background: var(--menu-item-hover); } }
+@media (hover: hover) { .consciousness-place-row:hover { background: var(--surface-tray-hover, var(--menu-item-hover)); } }
 .consciousness-place-name { min-width: 0; font-size: var(--type-body); line-height: var(--line-body); font-weight: 600; overflow-wrap: anywhere; }
 .consciousness-place-facts { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); text-align: end; }
 
@@ -270,7 +270,7 @@ textarea.ui-control.consciousness-owner-words {
     cursor: pointer;
 }
 .place-row:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
-@media (hover: hover) { .place-row:hover { background: var(--menu-item-hover); } }
+@media (hover: hover) { .place-row:hover { background: var(--surface-tray-hover, var(--menu-item-hover)); } }
 .place-row-main { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--space-3); row-gap: 2px; min-width: 0; }
 .place-row-source { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .place-row-main > .consciousness-place-facts { flex: 0 0 auto; margin-inline-start: auto; white-space: nowrap; }
