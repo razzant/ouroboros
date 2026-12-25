@@ -33,7 +33,7 @@ export const SILENT_CARD = "Writes through this connector's declared tools and d
  *  Off / Outgoing / + Commands); stored off / light / full. The Settings rows restate these words as data
  *  (settings_rows.js); a test holds the two together. */
 export const SAFETY_LEVELS = Object.freeze([
-    { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
+    { value: 'off', label: 'Off', note: 'No model checks. What Ouroboros may edit is set by Access.' },
     { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
     { value: 'full', label: '+ Commands', note: 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.' },
 ]);
