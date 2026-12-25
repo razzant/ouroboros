@@ -6,6 +6,7 @@
 // was found with the one-time trust choice).
 import { openConfirmDialog } from './confirm_dialog.js';
 import { apiClient, skillSourcesApi } from './api_client.js';
+import { openModalDialogs } from './ui_helpers.js';
 import { bindDialogFocus, bindMenu } from './ui_interactions.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { saidMetaParts } from './harness_presentation.js';
@@ -35,9 +36,18 @@ function mountDialog({ title, bodyHtml = '', wide = false, onSettle }) {
     let settled = false;
     let disposeFocus = null;
     const dialog = backdrop.querySelector('[role="dialog"]');
+    // Over a sheet it lies in the sheet's top layer (confirm_dialog.js `host`): the system's Back ends it and leaves the
+    // sheet, and a sheet that closes takes it along.
+    const host = openModalDialogs(globalThis.document).at(-1);
+    const ends = (event) => {
+        if (event.target !== host) return;
+        if (event.type === 'cancel') { event.preventDefault(); event.stopImmediatePropagation(); }
+        cancel();
+    };
     const close = (value) => {
         if (settled) return;
         settled = true;
+        for (const type of ['cancel', 'close']) host?.removeEventListener(type, ends, true);
         if (activeClose === cancel) activeClose = null;
         disposeFocus?.();
         backdrop.remove();
@@ -47,7 +57,8 @@ function mountDialog({ title, bodyHtml = '', wide = false, onSettle }) {
     backdrop.addEventListener('click', (event) => {
         if (event.target === backdrop || event.target.closest('[data-dialog-cancel]')) cancel();
     });
-    document.body.appendChild(backdrop);
+    for (const type of ['cancel', 'close']) host?.addEventListener(type, ends, true);
+    (host || document.body).appendChild(backdrop);
     activeClose = cancel;
     return {
         backdrop, dialog, close, cancel,
@@ -140,23 +151,26 @@ export function openSkipReviewDialog({ name, sourceName = '', owner = '', permis
 }
 
 /**
- * Update a skill that was changed here, or whose installed original is unknown (B6,
+ * Update a skill that was changed here, or whose installed original or author is unknown (B6,
  * Astra A03): merge, replace or keep. `editedByOwner`: the host recorded the
- * owner's edit of these files. Resolves the mode or null.
+ * owner's edit of these files. `update.unsigned`: taking it chooses whose skill the copy is
+ * from then on. Resolves the mode or null.
  */
-export function openUpdateDialog({ name, sourceName = '', update = {}, installedVersion = '', currentVersion = '', baseKnown = true, editedByOwner = false }, { dialog = openConfirmDialog } = {}) {
+export function openUpdateDialog({ name, sourceName = '', update = {}, installedVersion = '', currentVersion = '', modified = true, baseKnown = true, editedByOwner = false }, { dialog = openConfirmDialog } = {}) {
     const version = versionText(update.version) || { own: 'the new version' };
     const differ = `differ from ${installedVersion ? '{installed}' : 'the version'} you installed${currentVersion && currentVersion !== installedVersion ? ' (your copy says {current})' : ''}`;
-    const lead = fmt(!baseKnown ? 'The original files of {name} aren’t known, so Ouroboros can’t tell whether this copy was changed here.'
+    const changed = baseKnown && modified;
+    const lead = (changed || !baseKnown) && fmt(!baseKnown ? 'The original files of {name} aren’t known, so Ouroboros can’t tell whether this copy was changed here.'
         : editedByOwner ? `You changed {name} on this computer: its files ${differ}.` : `{name} was changed on this computer: its files ${differ}.`,
         { name, installed: versionText(installedVersion), current: versionText(currentVersion) });
+    const whose = update.unsigned && fmt('The author of your copy of {name} isn’t recorded, and several authors can publish a skill of that name.', { name });
     const by = update.author ? ' by {author}' : '', author = update.author || '';
     const title = fmt(`Update {name} to {version}${by}?`, { name, version, author });
-    const replaced = fmt(`You get {version} exactly as published${by}${sourceName ? ' in {source}' : ''}. Your ${baseKnown ? 'changed version' : 'current copy'} is kept as a backup you can restore.`,
+    const replaced = fmt(`You get {version} exactly as published${by}${sourceName ? ' in {source}' : ''}${whose ? ', and later updates come from this author' : ''}. Your ${changed ? 'changed version' : 'current copy'} is kept until the next update; ask Ouroboros if you need anything from it.`,
         { version, author, source: sourceWords(sourceName) });
     // A registry's update (it names no digest) is taken whole or not at all: no merge, no release to skip.
     if (update.digest === '') {
-        return dialog({ title, body: saidMetaParts([lead, replaced], ' '), confirmLabel: baseKnown ? 'Replace my changes' : 'Replace this copy', danger: true }).then((ok) => (ok === true ? 'replace' : null));
+        return dialog({ title, body: saidMetaParts([lead, whose, replaced], ' '), confirmLabel: changed ? 'Replace my changes' : 'Replace this copy', danger: true }).then((ok) => (ok === true ? 'replace' : null));
     }
     return openChoiceDialog({
         title,

@@ -624,7 +624,7 @@ def test_a_shared_registry_name_opens_by_author_and_alone_answers_with_its_autho
         assert opened.status_code == 200 and opened.json()["item"]["registry_slug"] == "steipete/weather"
     asked = client.get("/api/skill-catalog/item/clawhub/weather")
     assert assert_bound("GET /api/skill-catalog/item/{source_id}/{name:path}", asked) == "ErrorResponse"
-    assert asked.status_code == 409 and "on ClawHub: steipete, lfengwa2." in asked.json()["error"]
+    assert asked.status_code == 409 and "on ClawHub: clawhub/steipete/weather, clawhub/lfengwa2/weather." in asked.json()["error"]
     asked = client.get("/api/marketplace/clawhub/info/weather")
     assert assert_bound("GET /api/marketplace/clawhub/info/{slug:path}", asked) == "ErrorResponse" and asked.status_code == 409
 
