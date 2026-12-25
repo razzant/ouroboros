@@ -787,7 +787,7 @@ passed parsing but is wrong in these ways fails from `plugin.py`:
 
 **If you read that last error, check the key for a missing `s` first.** An
 unrecognised frontmatter key is kept as an extra rather than refused —
-`install_specs` and the forward-compatible `presence:` block are both read that
+`install_specs` and the retired `presence:` block are both read that
 way — so `companion_process:` in the singular parses, declares no companions,
 and currently produces no warning from the parser, `validate()`, or
 `skill_preflight`. The eventual error names only the plural key.

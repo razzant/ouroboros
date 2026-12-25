@@ -8,7 +8,7 @@ A complete client needs this contract, [`WIDGET_HOST_PROTOCOL.md`](WIDGET_HOST_P
 
 - **Additive evolution.** New fields, routes and message types appear without notice inside an ABI version. Ignore unknown fields and unknown WebSocket message types. Never reject a response because it carries more than you expected.
 - **Absence means unknown.** An optional field that is missing is not `false`, `0` or empty. For example, a missing cost is not a free task, and a missing `served_ui` means the core is older than this contract.
-- **ABI version.** `GET /api/health` returns `abi_version` (currently `"7.0"`). It changes only when something incompatible changes. A core without `abi_version` and without `/api/contract` predates this contract. You can still talk to it, but none of the published facts below are guaranteed.
+- **ABI version.** `GET /api/health` returns `abi_version` (currently `"7.0"`). It is raised for an incompatible change, but some later retirements left it unchanged ([ARCHITECTURE §11.4](architecture/11-frozen-contracts-v1.md)), so go by the `GET /api/contract` of the core you talk to. A core without `abi_version` and without `/api/contract` predates this contract. You can still talk to it, but none of the published facts below are guaranteed.
 - **Feature detection.** Check that a route is listed in the contract before relying on it.
 - **Schemas** use a small, draft-agnostic JSON Schema subset:
   - `type`, `properties`, `required`, `enum`, `anyOf` and `items`, with nested objects written inline.
