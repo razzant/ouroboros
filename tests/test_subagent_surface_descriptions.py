@@ -6,11 +6,13 @@ from ouroboros.tools.control import get_tools as control_tools
 from ouroboros.tools.subagent_integration import get_tools as integration_tools
 from supervisor.events_subagent_admission import _compose_subagent_text
 
-# The lead names each surface, the tool that takes its result and the one folder rule that was refused most: the root of a
-# worktree. Which folder it is when I name none stands in the two fields that name one.
-_SURFACES = ("self_worktree: in a private copy of a Git folder, uncommitted files included, ignored ones not; "
+# The lead names each surface, the tool that takes its result and the folder rule whose breach was refused most. Small models
+# that were only told "never a subfolder" named one all the same, or cut the folder into repositories: it says what to do.
+# Which folder it is when I name none stands in the two fields that name one.
+_SURFACES = ("self_worktree: each helper apart, in a private copy of a Git folder, uncommitted files included, ignored ones not; "
              "I apply the result with integrate_subagent_patch",
-             "external_workspace: in a folder itself, which helpers can share; in Git the root of a worktree, never a subfolder",
+             "external_workspace: all together, straight in one folder",
+             "In Git both take the root of the worktree, and objective names the subfolder to work in",
              "genesis: in a new, empty Git repository of its own")
 
 
@@ -20,16 +22,15 @@ def test_schedule_and_integration_describe_the_three_write_surfaces():
     # The default child reads; a write_surface value is what makes it acting.
     assert description.index("By default a helper only reads") < description.index("With write_surface it changes files")
     assert all(surface in description for surface in _SURFACES)
-    assert ("What a helper's agent session writes in a private copy the helper takes over with integrate_delegated_patch"
-            in description)
     said = {name: field.get("description", "") for name, field in schedule["parameters"]["properties"].items()}
     assert "kept as evidence, with nothing to apply or reject" in said["access"]
-    for words in ("Omitted: my folder", "there it is the root of a Git worktree", "genesis takes none"):
+    assert "waits for the helper to apply or reject (integrate_delegated_patch)" in said["workspace"]
+    for words in ("For a reader: the folder it starts in", "For self_worktree: the Git folder to copy, always the root of its worktree",
+                  "Omitted: my folder", "genesis takes none"):
         assert words in said["workspace_root"], words
     # Two folders given must match (admit_child_start_folder refuses different ones, and says so).
     for words in ("Folder whose files an external_workspace child writes directly, shared",
-                  "in Git the root of a worktree; I name a subfolder in objective",
-                  "A relative name is read from my folder",
+                  "inside Git the root of the worktree (a subfolder is refused: name it in objective)",
                   "Omitted: workspace_root, else my own folder, else the work's one Git tree, made once"):
         assert words in said["write_root"], words
     integration = next(entry.schema for entry in integration_tools() if entry.name == "integrate_subagent_patch")

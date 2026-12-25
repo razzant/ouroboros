@@ -932,8 +932,8 @@ _DELEGATION_LEAD_WORDS = {
     # Runtime data as a write_surface is SYSTEM's, resident in every mode (tests/test_tool_description_schemas.py).
     "schedule_subagent": ["task_id", "may pay for its whole first request", "By default a helper only reads",
                           "knowledge notes, memory marks and chronicle drafts", "cannot commit", "in Cyber Pro only its contract",
-                          "self_worktree", "uncommitted files included", "external_workspace", "never a subfolder", "genesis",
-                          "integrate_subagent_patch", "integrate_delegated_patch", "other people's words included",
+                          "self_worktree", "uncommitted files included", "external_workspace", "objective names the subfolder",
+                          "genesis", "integrate_subagent_patch", "other people's words included",
                           "input_sources='declared'", "blind judge", "independent first position"],
     "delegate_start": ["schedule_subagent", "sends my whole view", "asks for my human's subscription",
                        "may still cost money", "other people's words included", "Every call starts a new run",

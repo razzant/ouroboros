@@ -104,14 +104,15 @@ def in_place_writers(root, task) -> dict:
     return pending
 
 
-def run_folder_parameters(whose: str, without_right: str = "") -> dict:
+def run_folder_parameters(whose: str, waits: str, without_right: str = "") -> dict:
     """``workspace``, ``directory_strategy`` and ``scope_paths`` as ``delegate_start`` and ``schedule_subagent`` share
-    them; ``whose`` opens each with the run it speaks of, ``without_right`` says what a task that may not write gets."""
+    them; ``whose`` opens each with the run it speaks of, ``waits`` says for whom the changes of a copy wait,
+    ``without_right`` what a task that may not write gets."""
     return {
         "workspace": {"type": "string", "enum": ["copy", IN_PLACE], "description": (
-            f"{whose} that writes in Git. copy (default): it works in a private copy, and what it brings waits to be applied "
-            "or rejected. in_place: it edits the folder its task may write; nothing waits, only Git takes the edits back, and "
-            "they mix with those of anyone else who writes there. The folder of a self_worktree helper is a private copy already.")},
+            f"{whose} that writes in Git. copy (default): it works in a private copy, and what it brings waits {waits}. in_place: "
+            "it edits the folder its task may write; nothing waits, only Git takes the edits back, and they mix with those of "
+            "anyone else who writes there. The folder of a self_worktree helper is a private copy already.")},
         "directory_strategy": {"type": "string", "enum": ["direct", "copy"], "description": (
             f"{whose} that writes in a folder without Git. direct (default): it edits the files themselves, and nothing takes "
             "that back whole. copy: it works on copies of the scope_paths, and what it brings waits to be applied." + without_right)},

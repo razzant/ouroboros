@@ -1271,8 +1271,9 @@ def get_tools() -> List[ToolEntry]:
                     "come with the program counts as external."},
                 "skill_name": {"type": "string", "description":
                     "With root='skill_payload': the exact skill name."},
-                **run_folder_parameters("For a run", " Where my task has no right to write, the run gets a copy all the same, of "
-                                        "everything unless scope_paths names less, kept as evidence."),
+                **run_folder_parameters("For a run", waits="to be applied or rejected", without_right=(
+                    " Where my task has no right to write, the run gets a copy all the same, of everything unless scope_paths "
+                    "names less, kept as evidence.")),
                 "max_seconds": {"type": "integer", "description":
                     "A time limit of the run's own, within my deadline and the time I have left. It cuts work off that is still "
                     "useful; checkpoint_after_sec of delegate_wait looks without ending anything. Omitted: none."},

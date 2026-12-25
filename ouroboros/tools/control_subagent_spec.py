@@ -101,7 +101,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                 "list of data sources and, outside a Project, knowledge. empty: none of them. It changes no view: what the "
                 "helper is shown is input_sources and memory_view."),
         },
-        "workspace_root": {"type": "string", "description": "An existing folder that I can read, for the helper to start in; a relative name is read from my folder. Omitted: my folder. It gives no right to write. self_worktree copies this folder, so there it is the root of a Git worktree; a reader may start in a subfolder. genesis takes none."},
+        "workspace_root": {"type": "string", "description": "For a reader: the folder it starts in, any that I can read. For self_worktree: the Git folder to copy, always the root of its worktree. Omitted: my folder. It gives no right to write, and genesis takes none."},
         "write_surface": {
             "type": "string",
             # No empty-string member: Google Gemini's function-calling validator
@@ -114,8 +114,9 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "enum": ["read_only", "self_worktree", "external_workspace", "genesis"],
             "description": "Omitted or read_only: the helper changes no file. Which of the others I may grant now for my own folder stands in Runtime context (mutative_subagent_surfaces); for another folder self_worktree can differ.",
         },
-        "write_root": {"type": "string", "description": "Folder whose files an external_workspace child writes directly, shared with whoever else works there: an ordinary folder, or in Git the root of a worktree; I name a subfolder in objective. A relative name is read from my folder. Omitted: workspace_root, else my own folder, else the work's one Git tree, made once. The other surfaces ignore it."},
-        **run_folder_parameters("With a write_surface, for an agent session"),
+        "write_root": {"type": "string", "description": "Folder whose files an external_workspace child writes directly, shared with whoever else works there: an ordinary folder, or inside Git the root of the worktree (a subfolder is refused: name it in objective). Omitted: workspace_root, else my own folder, else the work's one Git tree, made once. The other surfaces ignore it."},
+        **run_folder_parameters("With a write_surface, for an agent session",
+                                waits="for the helper to apply or reject (integrate_delegated_patch)"),
         **attachment_parameters(
             "Only for an agent session's first start; a later start names its own. Files of my human's later mail (owner_text) "
             "count too, and the order lists them all. Under declared input no other file comes with the assignment, but a "
