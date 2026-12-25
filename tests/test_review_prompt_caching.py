@@ -522,6 +522,7 @@ def test_global_ttl_docstrings_name_every_consumer():
     # admission fallback; ``usage_accounting._reservation_cost`` reaches it through that helper.
     assert consumers == [
         "ouroboros/_usage_cache_splits.py",
+        "ouroboros/claudexor_model_source.py",
         "ouroboros/effort_evidence.py",
         "ouroboros/llm_attempt.py",
         "ouroboros/tools/review_helpers.py",
@@ -539,6 +540,7 @@ def test_global_ttl_docstrings_name_every_consumer():
         "_normalize_payload_cache_ttl",
         "cached_prompt_blocks",
         "session_prompt_cache_ttl_request",
+        "cache_choices",
         "_reservation_cost",
     ):
         assert name in resolver_doc, f"config's docstring omits the {name} consumer"

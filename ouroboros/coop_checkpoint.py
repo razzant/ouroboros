@@ -17,7 +17,7 @@ import pathlib
 import subprocess
 from typing import Any, Dict, List, Sequence
 
-from ouroboros.headless import _sensitive_untracked_reason
+from ouroboros.workspace_patch_rules import _sensitive_untracked_reason
 from ouroboros.workspace_patch_capture import pem_capture_refusal
 
 def _run_git(cmd: Sequence[str], cwd: pathlib.Path) -> "subprocess.CompletedProcess[str]":
