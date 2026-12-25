@@ -239,6 +239,8 @@ def _manage_schedules(
         outcome.pop("schedule", None)
         outcome["schedule_omitted"] = True
         outcome["schedule_omitted_reason"] = f"{exc.status}: {exc}"
+    if needs := "" if "detail" in outcome else _restore_needs(outcome):
+        outcome["detail"] = needs
     if "detail" in outcome:
         detail = str(outcome["detail"])
         outcome["detail"] = detail[:500]
@@ -261,6 +263,23 @@ def _manage_schedules(
         "detail", "schedule action completed; full row omitted to fit the tool result limit")
     compact["schedule_omitted"] = True
     return json.dumps(compact, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _restore_needs(outcome: dict) -> str:
+    """What a refused restore of a held schedule still needs, else ``""``. It leads to what holds the schedule (my
+    human's Stop, say), which the answer's own row shows, and not to a ready repeat of the call."""
+    status = outcome.get("status")
+    if status in ("hold_not_observed", "stale_hold"):
+        return ("Nothing was released. schedule.followup_hold in this answer says what holds it now; its hold_id is the "
+                "expected_hold_id." if (outcome.get("schedule") or {}).get("followup_hold") else
+                "Nothing was released: this schedule has no hold. Without expected_hold_id, restore turns a paused or "
+                "withdrawn one on.")
+    return {
+        "relationship_required": "Nothing was released. How this schedule belongs to its origin was never recorded: pass "
+                                 "relation too. related keeps the original money limit and deadline, independent is "
+                                 "separate work.",
+        "origin_changed": "Nothing was released: the schedule's origin changed meanwhile. Read the schedule again.",
+    }.get(status, "")
 
 
 def _schedule_writer(ctx: ToolContext) -> tuple[str, dict]:
