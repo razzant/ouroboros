@@ -464,79 +464,74 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "schedule_followup",
                 "description": (
-                    "Schedule a named task or note: one-shot run_at, recurring cron, or watch for changes to a read "
-                    "my human asked to follow. Receipt: next due and this task's pending count. Fires only while "
-                    "Ouroboros runs; after downtime a missed occurrence catches up once, not per missed cron tick, "
-                    "unless its until has come. Tasks use ordinary root "
-                    "admission; objective becomes their text and can name the skill or knowledge with the procedure. "
-                    "With notify=true nothing wakes: objective appears verbatim as a System row in the owner's chat, "
-                    "with written/due times. Related tasks keep verified money/deadline and Stop controls. Either task "
-                    "relation can read named paths in this task's task_drive/artifact_store, read-only and one hop. "
-                    "Root tasks only; Presence cannot leave notes. From a Presence conversation or work acting for "
-                    "a place, independent work needs destination; elsewhere omit it. Use manage_schedules to manage it."
+                    "Schedule a later root task, or with notify=true a note to my human, by exactly one of run_at (once), "
+                    "cron (repeatedly) or watch (when a read my human asked to follow changes). It fires only while "
+                    "Ouroboros runs; after downtime what was missed is caught up once, not per missed cron tick, and not "
+                    "at all once its until has come. A later task can read files of this task's task_drive and "
+                    "artifact_store by the paths you name, not an earlier task's. manage_schedules changes or withdraws it."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "name": {"type": "string", "description": "Optional label for this promise, in your own words."},
                         "relation": {"type": "string", "enum": ["related", "independent"],
-                                     "description": "Explicit relationship to this work. Related preserves its original money and hard deadline; independent is separate work. Author/cron/text do not decide this. A note is always independent."},
+                                     "description": "related = this work continued: its money limit, hard deadline and Stop still hold. independent = separate work. The author, cron and text do not decide it. A note is always independent."},
                         "destination": {"type": "string", "enum": ["place", "owner"], "description": (
-                            "Presence callers' independent work only. 'place': this place's promise. 'owner' schedules "
+                            "Required for independent work from a Presence conversation or work acting for a place; "
+                            "refused elsewhere. 'place': this place's promise. 'owner' schedules "
                             "nothing: start the owner's private work with start_task(destination='owner', owner_quote=...) "
                             "and let that new root schedule its follow-up.")},
                         "run_at": {
                             "type": "string",
-                            "description": "One-shot ISO 8601 instant to fire at/after (naive = UTC); omit with cron or watch.",
+                            "description": "One-shot ISO 8601 instant to fire at/after (naive = UTC).",
                         },
                         "cron": {
                             "type": "string",
-                            "description": "Recurring 5-field cron expression; omit with run_at or watch.",
+                            "description": "Recurring 5-field cron expression.",
                         },
                         "watch": WATCH_SCHEMA,
                         "timezone": {
                             "type": "string",
-                            "description": "Optional IANA timezone for cron (blank = system local timezone). Not for run_at: put the UTC offset into run_at itself (a zone beside an offset-carrying run_at is ignored).",
+                            "description": "IANA timezone of cron (blank = system local timezone); run_at carries its own UTC offset.",
                         },
                         "until": {"type": "string", "description": (
                             "Exclusive end of a cron series: ISO 8601 with UTC offset (e.g. 2026-08-19T18:00:00+03:00). "
-                            "No new firings at or after it; admitted work may finish. Omit only for indefinite series.")},
+                            "No new firings at or after it; admitted work may finish. Omitted: until someone stops it.")},
                         "keep_awake": {"type": "boolean", "description": _KEEP_AWAKE_PARAM},
                         "objective": {
                             "type": "string",
                             "description": (
-                                "Plain-language objective for the future task (or the note's exact text), in your own words "
-                                f"(max {_MAX_OBJECTIVE_CHARS} chars; longer is a typed refusal, never truncated)."
+                                "The future task's assignment or the note's exact text, in your own words "
+                                f"(max {_MAX_OBJECTIVE_CHARS} chars; longer is refused, never cut). It can name the skill or "
+                                "knowledge that holds the procedure."
                             ),
                         },
                         "notify": {
                             "type": "boolean",
-                            "description": "true = an owner note at the trigger (objective only, no model call or context); false (default) = a wake-up task.",
+                            "description": "true = a note: at its time my human sees the objective verbatim as a System row in their chat, with when it was written and due; no model runs and it takes no context. false (default) = a task.",
                         },
                         "context": {
                             "type": "string",
                             "description": (
-                                "Optional context the future task should start from (facts, ids, paths; "
-                                f"max {_MAX_CONTEXT_CHARS} chars; longer is a typed refusal, never truncated)."
+                                "What the future task should start from: facts, ids, paths "
+                                f"(max {_MAX_CONTEXT_CHARS} chars; longer is refused, never cut)."
                             ),
                         },
                         "reasoning_effort": {
                             "type": "string", "enum": list(EFFORT_SCALE),
-                            "description": "Optional: the reasoning effort each future task starts on; applied in "
-                                           "Cyber Pro only — otherwise the task starts at my human's recommended "
-                                           "level and the result says so. Omit for that level.",
+                            "description": "The effort each future task starts on, in Cyber Pro only; otherwise, and when "
+                                           "omitted, my human's recommended level.",
                         },
                         "owner_words": {"type": "string", "description": (
-                            "Cite only a real request for this assignment. Your human's independent work does not wait "
-                            "for Consciousness to be on. " + _OWNER_WORDS_PARAM)},
+                            _OWNER_WORDS_PARAM + " Their independent work does not wait for Consciousness to be on.")},
                         "owner_choice": owner_choice,
                         "workspace": {"type": "string", "default": "", "description": (
                             "'none' starts the future task without this Project's folder, as start_task does, so it "
                             "never waits for another work writing there; empty keeps the folder. A note starts no task "
                             "and work for a place keeps its binding's choice: neither changes.")},
                         "mine": {"type": "boolean", "description": (
-                            "true: your own work waits while Consciousness is off. An uncited assignment you start "
-                            "from a wake or place waits too, even without mine.")},
+                            "true: this independent work is your own and waits while Consciousness is off. An uncited "
+                            "assignment you start from a wake or place waits too, even without mine.")},
                     },
                     "required": ["objective", "relation"],
                 },
@@ -547,43 +542,37 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("manage_schedules", {
             "name": "manage_schedules",
             "description": (
-                "Manage existing schedules. list: bounded previews by offset/limit, with total/next_offset. get: one full "
-                "authored definition and current lifecycle/outcome; oversized results have a persisted source. "
-                "update edits supplied fields in place; blank strings keep values. Task objective can name a skill or "
-                "knowledge procedure; notes show it verbatim without a model call. Changes require an audited reason. "
-                "Update keeps holds and pause; its receipt reports reconsidered unstarted claims. Timing and lifecycle "
-                "edits keep the author; taking over future firings is separate, in the owner's Schedules UI. "
-                "To re-arm: consumed one-shot needs new run_at, cron or watch; ended cron needs a later until or 'never'; "
-                "finished watch needs owner_words for more (checks in watch_status). disable/delete stop future dispatch; "
-                "admitted work may finish. delete withdraws the row, temporarily restorable and retained until work "
-                "settles and retention expires. Restore enables pauses and live withdrawals. Ended rows stay history. "
-                "Held restore needs hold_id and a resolved relation; exact hold release preserves "
-                "enabled/deleted state, pending task ID, money/deadline and other holds. Root changes only; delegates "
-                "list/get only; Observe cannot update. Presence conversations list/get/delete only this place's follow-ups "
-                "and those from owner work begun by answering its questions."
+                "See and change existing schedules; schedule_followup makes a new one. list = short rows; get = one whole, "
+                "with its state and last outcome; update = only the fields you give: a blank one keeps its value, a pause "
+                "or hold stays; disable = pause; delete = withdraw, which restore undoes until retention removes the row; "
+                "restore = turn a paused or withdrawn one on, or release a hold. disable and delete stop future starts; "
+                "work already started goes on. A schedule that has fired or ended starts again only with a new run_at, "
+                "cron or watch, or a later until. Only a root task changes schedules; a place sees and withdraws only its "
+                "own."
             ),
             "parameters": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["list", "get", "update", "disable", "delete", "restore"]},
-                "schedule_id": {"type": "string", "description": "Schedule id for get or a change."},
-                "reason": {"type": "string", "description": "Why this change is needed."},
+                "schedule_id": {"type": "string", "description": "The row's id in list; for get and every change."},
+                "reason": {"type": "string", "description": "Why; every change requires it, and the audit keeps it."},
                 "name": {"type": "string", "description": "Update: your schedule label."},
                 "objective": {"type": "string", "description": f"Update: task objective or exact note text (max {_MAX_OBJECTIVE_CHARS} chars)."},
                 "context": {"type": "string", "description": f"Update: task context (max {_MAX_CONTEXT_CHARS} chars); cannot clear it."},
-                "run_at": {"type": "string", "description": "Update: one-shot ISO 8601 instant (naive = UTC); omit with cron or watch."},
-                "cron": {"type": "string", "description": "Update: recurring 5-field cron; omit with run_at or watch."},
+                "run_at": {"type": "string", "description": "Update: one-shot ISO 8601 instant (naive = UTC); one of run_at, cron or watch."},
+                "cron": {"type": "string", "description": "Update: recurring 5-field cron."},
                 "watch": WATCH_SCHEMA,
                 "timezone": {"type": "string", "description": "Update: IANA timezone."},
                 "until": {"type": "string", "description": "Update only: exclusive cron end, ISO 8601 with UTC offset. 'never' removes it; omit or leave blank to keep the end."},
-                "keep_awake": {"type": "boolean", "description": "Update: the keep_awake of schedule_followup; omit it to keep the choice."},
-                "reasoning_effort": {"type": "string", "enum": [*EFFORT_SCALE], "description": "Update: starting effort for future tasks, applied in Cyber Pro only. Otherwise ignored with a disclosure. Omit it to leave the effort unchanged."},
+                "keep_awake": {"type": "boolean", "description": "Update: true keeps this computer awake until due, on mains only; omitted keeps the choice."},
+                "reasoning_effort": {"type": "string", "enum": [*EFFORT_SCALE], "description": "Update: the effort future tasks start on, in Cyber Pro only; omitted: unchanged."},
                 "expected_hold_id": {"type": "string", "description": "Exact hold_id from list, required to restore a held row. A stale identity refuses."},
                 "relation": {"type": "string", "enum": ["related", "independent"], "description": "Resolve a legacy unknown relationship on restore. Related must bind the existing origin; no fresh budget is inferred."},
                 "offset": {"type": "integer", "minimum": 0, "description": "Zero-based list offset."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Rows per list page (max 20; responses stay bounded)."},
                 "owner_words": {"type": "string", "description": (
-                    "Update: read the whole message; cite verbatim words, the complete pressed label or its row address for a new "
-                    "assignment or watch change. A message can give two requests. A spent press cannot authorize "
-                    "a new assignment. Ordinary edits keep the author; independent owner work does not wait for Consciousness.")},
+                    "Update: my human's request for a new objective, context or watch: their words verbatim, the complete "
+                    "label they pressed, or the row address of either. One message can hold two requests; a spent press "
+                    "authorizes no new one. Cited independent work does not wait for Consciousness. Other edits keep the "
+                    "author; my human takes a schedule over on the Schedules page.")},
                 "owner_choice": owner_choice,
                 "mine": {"type": "boolean", "description": (
                     "Update: the new objective or context is your own. Your own assignments, including an uncited "

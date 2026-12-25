@@ -209,7 +209,8 @@ def get_run(read) -> str:
     status = str(run.get("status") or "unknown")
     if not job_id and status != "completed":
         return _refuse(ctx, f"⚠️ TOOL_ERROR: run {run_id} attempt {attempt_read} in {owner}/{name} is {status}; GitHub "
-                            "serves the log of a completed run only, so no log was requested.", "TOOL_ERROR")
+                            "serves the log of a completed run only, so no log was requested. A completed job's own log "
+                            "can be read now with job_id; detail='full' without include lists the jobs.", "TOOL_ERROR")
 
     # Pinned to the attempt the metadata read observed: a re-run between the two reads cannot swap the bytes.
     # A queued or in-progress run has no CLI run log yet, so a completed job's own log is read from the
