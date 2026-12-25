@@ -815,8 +815,7 @@ def _skills_command(args: argparse.Namespace) -> int:
 
 
 def _marketplace_command(args: argparse.Namespace) -> int:
-    client = _client(args)
-    hub = args.hub
+    client, hub = _client(args), args.hub
     query, slug, name = (getattr(args, key, "") or "" for key in ("query", "slug", "name"))
     if hub == "clawhub":
         paths = {
@@ -848,8 +847,8 @@ def _marketplace_command(args: argparse.Namespace) -> int:
     body: dict = {}
     if args.marketplace_command == "install":
         body = {"slug": slug} if hub == "clawhub" else {"id": slug}
-    elif args.marketplace_command == "update" and hub != "clawhub":
-        body = {"mode": "replace"}
+    elif args.marketplace_command == "update":
+        body = {**({} if hub == "clawhub" else {"mode": "replace"}), **({"author": args.author} if args.author else {})}
     _print_json(client.request(method, paths[args.marketplace_command], body if method == "POST" else None))
     return 0
 
@@ -1083,6 +1082,7 @@ def _add_marketplace_parser(subparsers: argparse._SubParsersAction) -> None:
         sub.add_parser(verb).add_argument("slug")
     for verb in ("update", "uninstall"):
         sub.add_parser(verb).add_argument("name")
+    sub.choices["update"].add_argument("--author", default="", help="ClawHub: whose skill a copy without a recorded author follows")
 
 
 def _add_local_model_parser(subparsers: argparse._SubParsersAction) -> None:

@@ -137,7 +137,7 @@ def _compact(item: Dict[str, Any], drive: pathlib.Path) -> Dict[str, Any]:
     # take the id.
     keep = ("id", "name", "title", "widget_title", "search_names", "source_name", "source_key", "registry_slug",
             "trust", "official", "recommended", "category", "version", "withdrawn", "installed", "needs_keys",
-            "type", "pitch", "connects")
+            "type", "pitch", "connects", "registry_stats")
     out = {key: item.get(key) for key in keep if item.get(key) not in (None, "", [], False)}
     out["description"] = truncate_review_artifact(str(item.get("description") or ""), 240)
     when = str(item.get("when_to_use") or "").strip()
@@ -428,7 +428,7 @@ def _handle_skill_install(ctx: ToolContext, id: str = "", reason: str = "", repl
 
 def _handle_skill_update(ctx: ToolContext, name: str = "", mode: str = "", digest: str = "", local_digest: str = "",
                          check: str = "", check_notes: str = "", reviewers: List[str] | None = None, reason: str = "",
-                         candidate: Any = None, review_reference: Any = None, **_kw: Any) -> str:
+                         candidate: Any = None, review_reference: Any = None, author: str = "", **_kw: Any) -> str:
     from ouroboros.skill_source_install import SkillInstallError, run_in_lane, start_review, update_installed
 
     skill = str(name or "").strip()
@@ -451,7 +451,8 @@ def _handle_skill_update(ctx: ToolContext, name: str = "", mode: str = "", diges
     cyber_cap = {"cyber": False} if _cyber() and not _is_cyber(ctx) else {}
     try:
         result = run_in_lane(drive, "update", skill, lambda: update_installed(
-            drive, skill, mode=mode, digest=str(digest or ""), local_digest=str(local_digest or ""), actor="ouroboros",
+            drive, skill, mode=mode, digest=str(digest or ""), local_digest=str(local_digest or ""),
+            author=str(author or ""), actor="ouroboros",
             check=check, check_notes=check_notes, **cyber_cap,
             task_id=str(getattr(ctx, "task_id", "") or "")), message=f"Ouroboros updates {skill} ({mode})",
             chat_id=int(getattr(ctx, "current_chat_id", 0) or 0))
@@ -582,6 +583,8 @@ _SCHEMAS = {
             "digest": {"type": "string", "description": "The candidate release digest from skill_search "
                                                          "(activate: the reviewed content_hash)."},
             "local_digest": {"type": "string", "description": "The installed copy's local_digest from skill_search."},
+            "author": {"type": "string", "description": "ClawHub only: whose skill to follow from now on, for a copy installed "
+                                                         "before authors were recorded (skill_search shows each author's)."},
             "candidate": CANDIDATE_SCHEMA,
             "review_reference": CANDIDATE_REVIEW_REFERENCE_SCHEMA,
             **_CHECK_PROPERTIES,

@@ -50,7 +50,7 @@ export function updateRejectionSentence(release) {
         review_unfinished: "its review didn't finish",
         landing_failed: "it couldn't be installed",
     }[release.reason] || 'it did not complete';
-    return `Update to ${release.version}: ${cause}; the previous version runs.`;
+    return `Update to ${release.version}${release.author ? ` by ${release.author}` : ''}: ${cause}; the previous version runs.`;
 }
 
 /** With no catalog candidate (including registries), the host pins and checks the rejected release. */
