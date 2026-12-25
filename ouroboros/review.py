@@ -1025,7 +1025,7 @@ def validate_size_ratchet_transition_against_base(
 ) -> list[str]:
     """Pairwise (interval-form) shrink-only check of HEAD's manifest vs a base.
 
-    CI passes the event base (PR base.sha / push event.before) via
+    CI passes the base (a tag push's event.before; the check after a merge, its window's) via
     ``OURO_SIZE_RATCHET_BASE_REF``. Base semantics — every hole here is a
     laundering vector, so degradations are deliberate and narrow: all-zeros
     (new-branch/tag push) degrades to HEAD's parent, never skips; a resolvable

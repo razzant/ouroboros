@@ -117,9 +117,16 @@ case "$action" in
     fi
     # Attach to the already running install, including the initial source-mode
     # server. Never start a launcher that would reap a healthy current task.
-    if probe_core; then
-      echo running; exit 0
-    fi
+    # A core whose launcher is older than a standing Stop is no such task: it is being
+    # ended, so this newer Start waits for that (about eight seconds) and opens its own.
+    # A launcher takes its lock once: one younger than the Stop answered it at its Start.
+    tries=0
+    while probe_core; do
+      if [ "$tries" -ge 8 ] || [ "$base/rootfs/opt/ouroboros/ouroboros.pid" -nt "$flag" ] || ! panic_pending; then
+        echo running; exit 0
+      fi
+      tries=$((tries + 1)); sleep 1
+    done
     test -f "$base/rootfs/opt/ouroboros/launcher/current/launcher.py" || {
       echo 'Launcher payload is not installed yet.' >&2; exit 1;
     }

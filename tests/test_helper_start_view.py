@@ -173,13 +173,30 @@ def no_model_client(monkeypatch):
         LLMClient()
 
 
-@pytest.mark.parametrize("failure,reason", [
-    ({"kind": "import_pending", "reason": "legacy_memory_lock_busy"}, "legacy_memory_lock_busy"),
-    ({"kind": "import_refused", "reason": "invalid"}, "invalid"),
-    (OSError("journal io"), "OSError: journal io"),
+@pytest.mark.parametrize("path", ["BIBLE.md", "prompts/SYSTEM.md"])
+@pytest.mark.parametrize("state", ["missing", "blank", "not text"])
+def test_a_governing_text_that_was_not_loaded_is_said_in_its_place_and_in_a_helpers_list(tmp_path, path, state):
+    env, memory, _rooms = world(tmp_path)
+    child = _schedule(_root(env, memory, "bound", 1, ASKED), "Count shelf one")
+    first, _b, third, _cap = _start(env, child)
+    said = {"BIBLE.md": "## BIBLE.md\n\nI could not load BIBLE.md, my constitution, at this start",
+            "prompts/SYSTEM.md": "Your base prompt could not be loaded."}[path]
+    assert said not in first and "Loaded above: the Constitution and system prompt, " in third
+    text = env.repo_path(path)
+    text.unlink() if state == "missing" else text.write_bytes(b" \n" if state == "blank" else b"\xff\xfe")
+    first, _b, third, _cap = _start(env, child)
+    assert said in first
+    assert "Not loaded: the Constitution or the system prompt, as its place above says" in third
+    assert "the Constitution and system prompt" not in third
+
+
+@pytest.mark.parametrize("failure,reason,until", [
+    ({"kind": "import_pending", "reason": "legacy_memory_lock_busy"}, "legacy_memory_lock_busy", "until my memory is activated"),
+    ({"kind": "import_refused", "reason": "invalid"}, "invalid", "until my memory is activated"),
+    (OSError("journal io"), "OSError: journal io", "now"),
 ])
 def test_a_child_starts_with_a_visible_gap_when_its_chronicle_cannot_be_read(tmp_path, monkeypatch, no_model_client,
-                                                                            failure, reason):
+                                                                            failure, reason, until):
     env, memory, rooms = world(tmp_path)
     child = _schedule(_root(env, memory, "bound", 1, ASKED), "Count shelf one")
 
@@ -192,14 +209,15 @@ def test_a_child_starts_with_a_visible_gap_when_its_chronicle_cannot_be_read(tmp
     monkeypatch.setattr(ChronicleStore, "ensure_activated", unavailable)
     _a, b, c, cap = _start(env, child)
     assert f"## My story — unavailable now ({reason})" in b
-    assert "read_file(root='runtime_data', path='memory/dialogue_blocks.json')" in b
-    assert (f"## This room (Project Alpha [chat_id={rooms['alpha']}])\n\nOpen conversation unavailable until my "
-            f"memory is activated ({reason}); read it: chat_history(count=100)") in c
+    # The old files hold it only while the import into the journal has not ended.
+    assert ("read_file(root='runtime_data', path='memory/dialogue_blocks.json')" in b) is (until != "now")
+    assert (f"## This room (Project Alpha [chat_id={rooms['alpha']}])\n\nOpen conversation unavailable {until} "
+            f"({reason}); read it: chat_history(count=100)") in c
     assert "Alpha began." not in b + c and "## Marks I keep in view" not in c
     # What does not come from the chronicle is whole: the owner's words and the role line.
     assert "\n  Count the alpha inventory\n  and name what is missing" in section(c, WORDS)
     loaded, missing = section(c, "## Working sources").split("Loaded above: ", 1)[1].split(" Not loaded: ", 1)
-    assert f"(my memory is not activated yet: {reason})" in missing
+    assert f"({'it could not be read at this start' if until == 'now' else 'my memory is not activated yet'}: {reason})" in missing
     assert "my human's words for this work" in loaded
     assert cap["memory_view"]["store_status"]["state"] != "active"
     # The same child on a readable chronicle sees its story and its room page, and no gap (still no model).

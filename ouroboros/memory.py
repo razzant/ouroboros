@@ -329,7 +329,8 @@ class Memory:
         write_text(path, default)
         return default
 
-    def load_scratchpad_blocks(self) -> List[Dict[str, Any]]:
+    def load_scratchpad_blocks(self, *, strict: bool = False) -> List[Dict[str, Any]]:
+        """The active blocks; [] where there are none and, unless ``strict``, where they could not be read."""
         # Lock the STABLE sidecar (not the data fd): writers atomically replace
         # the data file via rename, so an fd-lock on the data inode would
         # synchronize against an orphaned inode after a swap.
@@ -340,8 +341,10 @@ class Memory:
         try:
             fd = os.open(str(bp) + ".lock", os.O_RDONLY | os.O_CREAT, 0o644)
             _lock_sh(fd)
-            return self._read_scratchpad_blocks_unlocked(bp)
+            return self._read_scratchpad_blocks_unlocked(bp, strict=strict)
         except Exception:
+            if strict:
+                raise
             log.debug("Failed to load scratchpad blocks", exc_info=True)
             return []
         finally:
@@ -353,12 +356,10 @@ class Memory:
                     pass
 
     def _refuse_retired_flat_scratchpad(self) -> None:
-        """A flat pre-block ``scratchpad.md`` without ``scratchpad_blocks.json`` is never written over."""
+        """A flat pre-block ``scratchpad.md`` without ``scratchpad_blocks.json`` is never written over, nor is one that
+        could not be read: that failure is raised."""
         sp, bp = self.scratchpad_path(), self.scratchpad_blocks_path()
-        try:
-            text = "" if bp.exists() or not sp.exists() else read_text(sp).strip()
-        except Exception:
-            text = ""
+        text = "" if bp.exists() or not sp.exists() else read_text(sp).strip()
         if not text or (text.startswith("# Scratchpad\n\nUpdatedAt:") and "(empty" in text):
             return
         append_jsonl(self.journal_path(), {
@@ -373,12 +374,12 @@ class Memory:
         """Append one block. Nothing leaves the active list here: no count, size or age rotation
         (#918); a block leaves only through ``fold_scratchpad_blocks``."""
         self.scratchpad_blocks_path().parent.mkdir(parents=True, exist_ok=True)
-        self._refuse_retired_flat_scratchpad()
         new_block = {"ts": utc_now_iso(), "source": source, "content": content}
         if metadata:
             new_block["metadata"] = dict(metadata)
         stale: Optional[ScratchpadProjectionStale] = None
         try:
+            self._refuse_retired_flat_scratchpad()
             self.mutate_scratchpad_blocks(lambda blocks: [*blocks, new_block])
         except ScratchpadProjectionStale as error:
             stale = error  # the block is in the canonical list; only its projection is behind
@@ -475,9 +476,10 @@ class Memory:
         except Exception as error:
             # The atomic canonical write leaves the complete old file when it raises.
             failure = f"{type(error).__name__}: {error}"
-            if state.get("preserved"):
-                append_jsonl(self.journal_path(), {"ts": utc_now_iso(), "type": "block_fold_failed",
-                                                   "entry_id": state["entry_id"], "error": failure})
+            if state.get("preserved") or not state:  # else the journal itself failed just now
+                append_jsonl(self.journal_path(), {
+                    "ts": utc_now_iso(), "type": "block_fold_failed", "error": failure,
+                    **({"entry_id": state["entry_id"]} if state else {"fold_block": fold})})
             raise ScratchpadFoldFailed("write_failed", failure) from error
         result = {"block": fold, **state}
         try:
@@ -503,7 +505,7 @@ class Memory:
         try:
             fd = os.open(str(bp) + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
             _lock_ex(fd)
-            blocks = self._read_scratchpad_blocks_unlocked(bp)
+            blocks = self._read_scratchpad_blocks_unlocked(bp, strict=True)  # another shape is not written over
             updated = mutator(blocks)
             if not isinstance(updated, list):
                 raise ValueError("scratchpad block mutator must return a list")
@@ -527,10 +529,18 @@ class Memory:
             data = bp.read_text(encoding="utf-8")
         except FileNotFoundError:
             return []
-        blocks = json.loads(data) if data.strip() else []
-        if strict and (not isinstance(blocks, list) or any(not isinstance(block, dict) for block in blocks)):
-            raise ValueError("Scratchpad block source is not a list of blocks")
-        return blocks if isinstance(blocks, list) else []
+        if not strict:
+            blocks = json.loads(data) if data.strip() else []
+            return blocks if isinstance(blocks, list) else []
+        try:  # a file emptied by a crash is no empty list: that one says []
+            blocks = json.loads(data)
+            if isinstance(blocks, list) and all(isinstance(block, dict) for block in blocks):
+                return blocks
+            why = "another value"
+        except ValueError as exc:
+            why = str(exc)
+        raise ValueError(f"memory/scratchpad_blocks.json holds no list of blocks ({why}) and is left as it is. Repair it, or "
+                         "write [] into it to begin with none; memory/scratchpad_journal.jsonl keeps each note")
 
     def _write_scratchpad_markdown(self, blocks: List[Dict[str, Any]]) -> None:
         if not blocks:

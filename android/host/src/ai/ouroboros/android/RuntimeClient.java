@@ -119,6 +119,17 @@ final class RuntimeClient {
         return "";
     }
 
+    /** How the script's status begins when the core has ended at a saved Stop. */
+    static final String ENDED = "Stopped with Panic";
+
+    /** What stands of a Stop, in the words of the script's status: empty when none stands, null when nobody could say. */
+    static String standingStop() {
+        try {
+            String said = control("status", "owner");
+            return said.startsWith("Recorded runtime endpoint") ? "" : said;  // so begins a status without a Stop
+        } catch (Exception unknown) { return null; }
+    }
+
     static String dnsConfiguration(List<InetAddress> servers) {
         LinkedHashSet<String> addresses = new LinkedHashSet<>();
         for (InetAddress server : servers) addresses.add(server.getHostAddress());
