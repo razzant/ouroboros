@@ -15,8 +15,7 @@ from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES, ChronicleStore, Chr
 from ouroboros.dialogue_provenance import quote_parts, quote_words, render_row_text, wordless_reaction
 from ouroboros.knowledge import focus_signature
 from ouroboros.mark_anchors import anchor_problem
-from ouroboros.memory_view_marks import named_marks, sources_read
-from ouroboros.store import StoreError
+from ouroboros.memory_view_marks import mark_sources, named_marks
 from ouroboros.tools.chronicle_coverage import (_NotActivated, _activated, _arg_error, _failure, _not_activated, _published,
                                                 _refused, _reply, _room, _root, _source_bytes, _unconfirmed_write)
 from ouroboros.tools.registry import ToolEntry
@@ -176,15 +175,15 @@ def _beside(root: Path, store: ChronicleStore, record: Dict[str, Any]) -> Dict[s
         focus, target = record["author"].get("focus") or {}, record["target_ref"]
         others = _also_standing(root, record, store.active_marks(  # a helper names those of its own room and the global ones
             focus.get("room_id") if focus.get("role") in DELEGATED_FOCUS_ROLES else None))
-        source = sources_read(root, [record]).get(str(target.get("row_sha256") or ""), {}) if target.get("kind") == "chat_row" else {}
+        source = mark_sources(root, [record]).get(str(target.get("row_sha256") or ""), {}) if target.get("kind") == "chat_row" else {}
         whole = ""
         if source.get("human") and (row := chat_chain.resolve_row(root, target)[0]) is not None:
             squeezed = ["".join(part.split()) for part in source["parts"]]
-            if source["pressed"] or ["".join(str(record.get("quote") or "").split())] != squeezed:
+            if not row.get("text_placeholder") and (source["pressed"] or ["".join(str(record.get("quote") or "").split())] != squeezed):
                 whole = render_row_text(row, root=root, addressed=True)
         return {**({"my_human_said_there": whole} if whole else {}),
                 "also_standing": {"what": ALSO, "marks": named_marks(root, others, "memory_mark")} if others else NONE_BESIDE}
-    except (OSError, TimeoutError, ValueError, KeyError, TypeError, StoreError) as exc:
+    except Exception as exc:
         return {"also_standing": f"the marks beside it could not be read ({type(exc).__name__})"}
 
 
@@ -200,6 +199,10 @@ def _also_standing(root: Path, placed: Dict[str, Any], marks: List[Dict[str, Any
     source), its whole anchor, or the address of a note of mine that both texts name. The host compares addresses, never
     meaning, and releases nothing."""
     from ouroboros.knowledge import resolve_knowledge_address
+    from ouroboros.projects_registry import project_of_room
+
+    project = project_of_room(root, placed.get("room_id")) if placed.get("scope") != "global" else None
+    shelves = ["global", *([f"project:{project['id']}"] if project else [])]
 
     def key(mark: Dict[str, Any]) -> Any:
         target = mark.get("target_ref") if isinstance(mark.get("target_ref"), dict) else {}
@@ -208,7 +211,7 @@ def _also_standing(root: Path, placed: Dict[str, Any], marks: List[Dict[str, Any
 
     def is_note(word: str) -> bool:
         try:
-            return resolve_knowledge_address(root, word, "global").path.is_file()
+            return any(resolve_knowledge_address(root, word, shelf).path.is_file() for shelf in shelves)
         except (ValueError, OSError):
             return False
 

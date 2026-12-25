@@ -194,11 +194,11 @@ def anchored_note(ctx: Any, tool: str, args: Any, call_id: str = "") -> str:
         if not met:
             return ""
         from ouroboros.memory_view import room_labeler
-        from ouroboros.memory_view_marks import mark_entry, mark_lines, sources_read
+        from ouroboros.memory_view_marks import mark_entry, mark_lines, mark_sources
         from ouroboros.tool_access import canonical_data_root
 
         root = canonical_data_root(ctx)
-        label, sources = room_labeler(root), sources_read(root, met)
+        label, sources = room_labeler(root), mark_sources(root, met)
         text = "\n".join(line for mark in met for line in (  # as my view draws it: their words first, at the very act
             f"⚠️ Mark I tied to {describe(mark['anchor'])} ({mark['id']}):", *mark_lines({**mark_entry(mark, label, sources), "anchor": ""})))
         delivered.update(str(mark["id"]) for mark in met)
@@ -301,7 +301,7 @@ def append_mark_changes(ctx: Any, messages: List[Dict[str, Any]]) -> bool:
         from ouroboros.context_budget import bound_host_row
         from ouroboros.context_view_facts import memory_snapshot
         from ouroboros.memory_view import room_labeler
-        from ouroboros.memory_view_marks import mark_in_view, sources_read
+        from ouroboros.memory_view_marks import mark_in_view, mark_sources
         from ouroboros.tool_access import canonical_data_root
 
         plan = getattr(ctx, "context_fit_plan", None)
@@ -343,7 +343,7 @@ def append_mark_changes(ctx: Any, messages: List[Dict[str, Any]]) -> bool:
                          key=lambda change: change["sequence"])
         if not missing:
             return False
-        label, sources = room_labeler(root), sources_read(root, [change["mark"] for change in missing])
+        label, sources = room_labeler(root), mark_sources(root, [change["mark"] for change in missing])
         text = "\n".join([_CHANGES_HEADER, *(line for change in missing for line in _change_lines(change, label, sources))])
         messages.append(bound_host_row(MARK_CHANGES_KIND, text))
         return True

@@ -264,7 +264,7 @@ def left_with_a_room(root: Any, room: str) -> List[str]:
     try:
         store = ChronicleStore(root)
         marks = [mark for mark in (store.active_marks(room, include_global=False) if store.log_path.exists() else ())
-                 if not is_late_review_mark(mark)]
+                 if mark.get("scope") != "global" and not is_late_review_mark(mark)]
         if marks:
             lines += ["Marks of this room still in my view (each stays until I release it):", *named_marks(root, marks, "close_project")]
         claims = active_claims(root)

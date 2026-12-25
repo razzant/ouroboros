@@ -90,9 +90,29 @@ def test_a_row_that_cannot_be_read_leaves_its_mark_standing_and_says_so(tmp_path
     chat(tmp_path, [row])
     ctx = ctx_for(tmp_path)
     _mark(ctx, address=addr(row), text="keep")
-    monkeypatch.setattr("ouroboros.memory_view_marks.mark_sources", lambda *a, **k: (_ for _ in ()).throw(OSError("busy")))
+    monkeypatch.setattr(chat_chain, "read_by_address", lambda *a, **k: (_ for _ in ()).throw(OSError("busy")))
     [entry] = mv._capture_marks(ChronicleStore(tmp_path), mv.ROLE_DEFAULTS["integrator"], mv.room_labeler(tmp_path))
     assert entry["on"] == f"[speaker not read; {addr(row)}]" and not entry["human"]
+
+
+def test_one_broken_target_costs_only_its_own_mark_its_speaker(tmp_path):
+    row = _row(1, "Keep the old cookie name")
+    chat(tmp_path, [row])
+    whole = {"kind": "chat_row", **chat_chain.row_address(row)}
+    marks = [{"id": "m1", "text": "good", "ts": ts(2), "target_ref": whole},
+             {"id": "m2", "text": "bad", "ts": ts(2), "target_ref": {**whole, "row_sha256": "abc"}}]
+    sources = mark_sources(tmp_path, marks)
+    assert [mark_entry(mark, str, sources)["human"] for mark in marks] == [True, False]
+
+
+def test_an_outside_person_is_named_without_the_ids_of_the_route(tmp_path):
+    from tests.test_chronicle_tools import _github_row
+
+    row = _github_row("org/repo", "7", 1, "Please merge it", sender_label="Evgeny")
+    chat(tmp_path, [row])
+    mark = {"id": "m1", "text": "asks", "ts": ts(2), "quote": "Please merge it", "target_ref": {"kind": "chat_row", **chat_chain.row_address(row)}}
+    entry = mark_entry(mark, str, mark_sources(tmp_path, [mark]))
+    assert not entry["human"] and entry["on"].endswith(f"; {addr(row)}]") and "conversation=" not in entry["on"] and "account=" not in entry["on"]
 
 
 def test_placing_a_mark_shows_the_message_whole_and_the_marks_beside_it(tmp_path):

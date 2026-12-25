@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping
 
 from ouroboros import chat_chain
@@ -84,31 +83,53 @@ def mark_sources(root: Any, marks: Iterable[Mapping[str, Any]], lineage: Mapping
     confirms later changes whose row it is. ``header`` heads the row as every view does (``memory_row_header``), with
     one name for my human whatever door they came by; ``human`` says the row is theirs; ``parts`` are the texts a quote
     may take as the speaker's own; ``pressed`` is the option they chose, the card's text. A row that cannot be read is
-    left out, and its mark says so."""
+    left out and costs only its own mark its speaker, which that mark says; the marks themselves always stand."""
     from ouroboros.chronicle_import import row_lineage
-    from ouroboros.dialogue_provenance import memory_row_header, owner_speech, quote_parts, row_author
+    from ouroboros.dialogue_provenance import label_under_route, memory_row_header, owner_speech, quote_parts, row_author, transport_facts
 
     targets = {str(target["row_sha256"]): dict(target) for target in (_mapping(mark.get("target_ref")) for mark in marks)
                if target.get("kind") == "chat_row" and target.get("row_sha256") and chat_chain.address_text(dict(target)) != "?"}
     found: Dict[str, Dict[str, Any]] = {}
     if not targets:
         return found
-    lineage = row_lineage(root) if lineage is None else lineage
-    for digest, row in chat_chain.read_by_address(root, targets.values()):
+    try:
+        lineage = row_lineage(root) if lineage is None else lineage
+        rows = _target_rows(root, targets)
+    except Exception:
+        log.warning("the rows my marks stand on could not be read", exc_info=True)
+        return found
+    for digest, row in rows.items():
         try:
             try:
                 author = row_author(row, pos=None, **lineage)
             except TypeError:  # an outgoing row from before the lineage epoch needs its place in the stream
                 author = row_author(row, pos=chat_chain.stream_position_of(root, targets[digest]), **lineage)
             human = owner_speech(row, author)
-            if human:
-                author = {**author, "label": _my_human(str(author.get("label") or ""), row)}
+            route = transport_facts(_mapping(row.get("transport")))  # its ids are the address's to tell, not the name's
+            label = label_under_route(row, author, route) if route else str(author.get("label") or "")
+            author = {**author, "label": _my_human(label, row) if human else label}
             found[digest] = {"header": memory_row_header(targets[digest], row, author=author), "human": human,
                              "parts": [part for part in quote_parts(row, root) if part.strip()],
                              "pressed": _pressed(row, root) if human else ""}
-        except (ValueError, KeyError, TypeError):
+        except Exception:
             log.warning("the row of a mark could not be named", exc_info=True)
     return found
+
+
+def _target_rows(root: Any, targets: Mapping[str, Mapping[str, Any]]) -> Dict[str, Mapping[str, Any]]:
+    """The rows at these addresses, read together; where one of them breaks that read, each by itself."""
+    try:
+        return dict(chat_chain.read_by_address(root, targets.values()))
+    except (ValueError, StoreError):  # a malformed digest, or one row of a history still being imported
+        rows = {}
+        for digest, target in targets.items():
+            try:
+                row = chat_chain.resolve_row(root, dict(target))[0]
+            except (ValueError, StoreError):
+                continue
+            if row is not None:
+                rows[digest] = row
+        return rows
 
 
 def _my_human(label: str, row: Mapping[str, Any]) -> str:
@@ -134,16 +155,6 @@ def _pressed(row: Mapping[str, Any], root: Any) -> str:
     quiz = _mapping(answered_card_source(row, root)[0])
     index, options = pressed_index(quiz), quiz.get("options")
     return str(options[index]) if index is not None and isinstance(options, list) and 0 <= index < len(options) else ""
-
-
-def sources_read(root: Any, marks: Iterable[Mapping[str, Any]], lineage: Mapping[str, Any] | None = None) -> Dict[str, Dict[str, Any]]:
-    """``mark_sources``, or none where the conversations cannot be read: the marks themselves stand all the same, each
-    saying that its speaker was not read."""
-    try:
-        return mark_sources(root, marks, lineage)
-    except (OSError, TimeoutError, ValueError, KeyError, TypeError, sqlite3.Error, StoreError):
-        log.warning("the rows my marks stand on could not be read", exc_info=True)
-        return {}
 
 
 def mark_entry(mark: Mapping[str, Any], label: Callable[..., str], sources: Mapping[str, Mapping[str, Any]] = {}) -> Dict[str, Any]:
@@ -190,11 +201,12 @@ def journal_alone(store: ChronicleStore, spec: ViewSpec, label: Callable[..., st
 
     acting = store.active_marks(None)
     waiting = ({} if spec.role in DELEGATED_FOCUS_ROLES else measure(acting, notes(store), None, store.waiting_drafts()))
-    return None, [], _capture_marks(store, spec, label, acting), waiting, acting, unread_dialogue(
+    return None, [], _capture_marks(store, spec, label, acting, sources={}), waiting, acting, unread_dialogue(
         exc, "marks", *(["story"] if story is not None else []))
 
 
-def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., str], marks=None, lineage=None) -> List[Dict[str, Any]]:
+def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., str], marks=None, lineage=None,
+                   sources=None) -> List[Dict[str, Any]]:
     """The acting marks a role keeps in view (``mark_in_view``).
 
     Late review feedback the host keeps in view belongs to the room of its work whatever the role's
@@ -206,7 +218,7 @@ def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., s
     if spec.marks == "none":
         return []
     marks = [mark for mark in (store.active_marks(None) if marks is None else marks) if mark_in_view(mark, spec)]
-    sources, entries = sources_read(store.data_root, marks, lineage), []
+    sources, entries = mark_sources(store.data_root, marks, lineage) if sources is None else sources, []
     for mark in marks:
         if is_late_review_mark(mark):
             if str(mark.get("room_id")) == spec.room_id:
@@ -270,7 +282,7 @@ def named_marks(root: Any, marks: List[Mapping[str, Any]], tool: str) -> List[st
 
     if not marks:
         return []
-    label, sources, space = room_labeler(root), sources_read(root, marks), tool_result_limit(tool) // 4
+    label, sources, space = room_labeler(root), mark_sources(root, marks), tool_result_limit(tool) // 4
     lines: List[str] = []
     for shown, mark in enumerate(marks):
         drawn = mark_lines(mark_entry(mark, label, sources))

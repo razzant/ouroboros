@@ -166,7 +166,8 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
     if not result.ok:
         return _published(ctx, result)
     statuses = Counter(entry["status"] or "unknown" for entry in stamp["tasks"])
-    return _published(ctx, result, rows=covers["count"], notes=len(covers["note_ids"]), coverage_facts=facts,
+    return _published(ctx, result, rows=covers["count"], notes=len(covers["note_ids"]),
+                      coverage_facts={key: value for key, value in facts.items() if key != "mark_ids"},  # drawn in the effect
                       through_gist=covers.get("through_gist"),
                       rooms=sorted(covers["rooms"]) if covers.get("rooms") else None,
                       first=chat_chain.format_address(covers["first"]) if covers["first"] else None,

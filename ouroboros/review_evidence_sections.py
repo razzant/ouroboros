@@ -248,7 +248,7 @@ def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
     from ouroboros.chronicle_store import ChronicleStore, draft_signer, is_late_review_mark
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.memory_view import view_role, view_room_id
-    from ouroboros.memory_view_marks import late_review_entry, mark_entry, sources_read
+    from ouroboros.memory_view_marks import late_review_entry, mark_entry, mark_sources
     from ouroboros.projects_registry import project_chat_for_task_tree
 
     meta, store = getattr(ctx, "task_metadata", None) or {}, ChronicleStore(ctx.drive_root)
@@ -256,7 +256,7 @@ def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
     project = project_chat_for_task_tree(ctx.drive_root, task_id, meta.get("parent_task_id"), meta.get("root_task_id"))
     room = str(project or view_room_id(task, ctx, ctx.drive_root, project_chat_ids=(), presence=view_role(task) == "presence"))
     marks, readings = store.active_marks(room) if store.log_path.exists() else [], []
-    sources = sources_read(ctx.drive_root, [mark for mark in marks if not is_late_review_mark(mark)])
+    sources = mark_sources(ctx.drive_root, [mark for mark in marks if not is_late_review_mark(mark)])
     for mark in marks:
         if is_late_review_mark(mark):  # its full source by the path a reading seat opens, not a reader it cannot call
             readings.append({**late_review_entry(mark, str), "path": _runtime_path(mark)})
