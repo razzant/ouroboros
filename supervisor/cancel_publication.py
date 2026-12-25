@@ -219,6 +219,8 @@ def _cancel_result_fields(
     payload: Dict[str, Any] = {**fields, "result": result, **queued_address(task, existing)}
     if not (_is_workspace_task_record(task) or _is_workspace_task_record(existing)):
         return payload
+    if (existing or {}).get("native_capture_pending"):
+        payload["native_capture_pending"] = {}  # a cancelled task's owed capture is never made: it only holds the copy
     try:
         from ouroboros.headless import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_MISSING
         from ouroboros.outcomes import artifact_bundle_from_result, normalize_outcome_axes
@@ -250,7 +252,6 @@ def _cancel_result_fields(
             if artifact_capture == "session_at_work":
                 capture_error = ("The end of a session in this folder was not confirmed when the task was stopped, so its "
                                  "changes are not in the result. They are still in the folder.")
-                payload["native_capture_pending"] = {}  # a cancelled task's owed capture is never made: it only holds the copy
         base: Dict[str, Any] = {}
         if isinstance(existing, dict):
             base.update(existing)

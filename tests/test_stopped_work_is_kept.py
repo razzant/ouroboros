@@ -119,11 +119,13 @@ def test_a_stop_lands_when_the_look_fails_and_says_the_files_failed(env, tmp_pat
     fields = _folder(tmp_path_factory)
     if place == "parked":
         _parked(env.root, env.monkeypatch, task_id=TASK, extra={**fields, "chat_id": 7, "admitted_dispatch": "possible"})
-    write_task_result(env.root, TASK, "scheduled" if place == "parked" else "running", root_task_id=TASK, chat_id=7, **fields)
+    write_task_result(env.root, TASK, "scheduled" if place == "parked" else "running", root_task_id=TASK, chat_id=7,
+                      native_capture_pending={"its-session": {"effect": "unknown"}}, **fields)
     _stop(env)
     env.q.drive_cancel_intent_scope(TASK)
     ended = load_task_result(env.root, TASK)
     assert (ended["status"], ended["artifact_status"]) == ("cancelled", "failed"), ended
+    assert not ended["native_capture_pending"]  # nobody captures for a cancelled task: the debt only held its copy on disk
     assert "could not be saved when it was stopped" in ended["artifact_error"] and not ci.active_intent(env.root, TASK)
 
 

@@ -469,7 +469,7 @@ def _capture_workspace(q: Any, task: Dict[str, Any], task_id: str, *, running: b
     """The workspace patch of a task that ran, before its cancelled write; raises when the capture is unresolved.
 
     Where the end of a session in the task's own copy is not observed nothing is captured (``session_at_work``): the
-    capture would only record a debt, no cancelled task ever pays it, and it would hold that copy on disk for good. The
+    capture would only fail and record a debt, which no cancelled task ever pays (``_cancel_result_fields`` drops it). The
     copy's own pass saves its work and frees it. A body stopped at work (``running``) keeps its failed capture (A4)."""
     from ouroboros.delegate_directory import in_place_writers
     from ouroboros.headless import (

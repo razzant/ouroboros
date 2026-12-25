@@ -360,12 +360,14 @@ def _same_act(call: Dict[str, Any], later: Dict[str, Any]) -> bool:
 def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
     """What a call acts on, as its own record says it; empty when it does not. A skill's tool: the kind of act and the
     targets of the declaration retained with this call. An MCP tool, or a gateway naming its target inside, declares none."""
-    from ouroboros.tool_effects import bound_declaration, effect_of, retained_descriptor, target_values
+    from ouroboros.tool_effects import bound_declaration, effect_of, retained_descriptor, target_values, unread_targets
 
     args, tool = call.get("args") if isinstance(call.get("args"), dict) else {}, str(call.get("tool") or "")
     if (descriptor := retained_descriptor(call)) is not None:
         effect = effect_of(tool, ext_tool=descriptor, args=args) if bound_declaration(descriptor) is not None else None
-        targets = target_values(effect, args) if effect is not None and not effect.problem else {}
+        if effect is None or effect.problem or unread_targets(effect, args):  # recipients the log cut are not known
+            return {}
+        targets = target_values(effect, args)
         return {"effect": effect.effect, **targets} if targets else {}
     if tool.startswith(("ext_", "mcp_")) or tool in {"place_reply", "call_tool", "call_mcp_tool"}:
         return {}
@@ -708,7 +710,7 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
                 later_address = addresses[later_idx - 1]
                 there = later_tool == tool and bool(address) and address == later_address
                 recovered = (there and _same_act(item, later) or later_tool == tool and wholes[idx] is not None
-                             and wholes[idx] == wholes[later_idx - 1]) and (
+                             and wholes[idx] == wholes[later_idx - 1] and address == later_address) and (
                                  not registration or not names_files and bool(later.get("artifact_registered")))
                 indistinct = indistinct or later_tool == tool and not registration and (
                     there or not (names_files or address or later_address))
