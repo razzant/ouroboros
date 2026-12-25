@@ -1508,7 +1508,7 @@ def _tried_words(refusal: Dict[str, Any]) -> str:
     why = ROTATION_STOP_WORDS.get(rotation.get("stop"))
     # Only the engine's own pool verdict proves every account; any other stop claims nothing of the rest.
     accounts = (" The engine reports every compatible account blocked." if rotation.get("pool_exhausted") else
-                f" No further account was asked{f': {why}' if why else ''}." if rotation else "")
+                f" This route asked no further account{f': {why}' if why else ''}." if rotation else "")
     return accounts + (f" Configured fallbacks tried without an answer: {tried}." if tried else "")
 
 

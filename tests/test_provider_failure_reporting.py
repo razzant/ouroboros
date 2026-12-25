@@ -1091,7 +1091,7 @@ def test_dispatched_unknown_outcome_is_not_retried(tmp_path):
 
 
 def test_explicit_terminal_5xx_remains_retryable():
-    """Whatever its words: "prefill" is a refusal of the request only under a status that refuses one."""
+    """The status decides before the words: "prefill" beside a 5xx is no refusal of the request."""
     for status in (500, 502, 503, 504, 599):
         exc = _ProviderError("not enough memory for prefill", status_code=status)
         exc.physical_attempt_capture = SimpleNamespace(
