@@ -209,7 +209,7 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for write_file alone: Python and JSON are checked on the repository roots only, and a person's former
     # version is kept by every file tool, not by this one (f67c17db... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "8a5ccc190707a5d0e0af942aa99fe3b9e52796d6f5e8bf04d275febac03a1d92"
+        "a59299f11c76bbdf7cf1598ad5608119b81c4fbf55386ad60d2adfa377fc992d"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

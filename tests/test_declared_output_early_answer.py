@@ -654,6 +654,17 @@ def test_a_failed_command_registers_only_the_outputs_it_demonstrably_made(projec
     row = _trace_item(tool, {"outputs": outputs}, result)
     assert row["is_error"] is True and row["artifact_registered"] is True, "still the failure, and observed"
 
+    # A read that failed once the command had ended proves no change either.
+    from ouroboros.tools import shell_outputs
+
+    measure = shell_outputs._fingerprint_output
+    with pytest.MonkeyPatch.context() as broken:
+        broken.setattr(shell_outputs, "_fingerprint_output", lambda source, *, strict=False, **kwargs: (
+            measure(source, strict=True, **kwargs) if strict else (False, -1, "")))
+        unread = _run(registry, tool, active, ["kept.txt"], "raise SystemExit(3)")
+    assert "could not be read after the failed command, not registered: kept.txt" in unread.text, unread.text
+    assert not unread.meta.get("artifact_registered")
+
     nothing = _run(registry, tool, active, ["absent.txt"], "raise SystemExit(4)")
     assert nothing.code == "SHELL_EXIT_ERROR" and not nothing.meta.get("artifact_registered")
     assert "not created by the failed command: absent.txt" in nothing.text

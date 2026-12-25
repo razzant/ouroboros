@@ -662,7 +662,7 @@ def get_tools() -> List[ToolEntry]:
                 "Create, overwrite or append UTF-8 files using path+content or files=[...]. "
                 "Canonical output uses root=artifact_store, created lazily. "
                 "On repo roots an overwrite returns a diff to check, and invalid Python/JSON needs force=true. "
-                "Use mode='append' for chunks. A person's own file is kept as it was before a task's first change by any file tool; "
+                "Use mode='append' for chunks. Before replacing a person's own bytes every file tool keeps them, unless Git has them; "
                 "the result names the copy."
             ),
             "parameters": {"type": "object", "properties": {

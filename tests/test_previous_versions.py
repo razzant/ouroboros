@@ -196,27 +196,27 @@ def test_a_version_that_cannot_be_kept_stops_the_change_or_is_said(place, monkey
     assert "could not be kept (OSError: [Errno 28] No space left on device)" in result, result
     if mode == "advanced" or cap:  # as a deletion that cannot keep the file: nothing is lost
         assert present == "first\nsecond\n" and result.startswith("⚠️ PREVIOUS_VERSION_ERROR: "), result
-        assert "so nothing was written" in result and work.execute_result(tool, call).status == "error", "a fault, no refusal of the call"
+        assert work.execute_result(tool, call).status == "error", "a fault, no refusal of the call"
+        assert result.lower().count("nothing was written") == 1, result
         assert f"Free space on the disk of {base / 'data'} (Dashboard → Storage → Free shows what can go)" in result, "what to free, and where"
-        assert result.endswith(", then repeat the call."), result
         if tool == "write_file":  # the whole call stops, before its first file
             both = work.execute(tool, {"root": "user_files", "files": [
                 {"path": "fresh.txt", "content": "new\n"}, {"path": "note.txt", "content": call["content"]}]})
-            assert "so nothing was written" in both and not (base / "home" / "fresh.txt").exists(), both
+            assert both.startswith("⚠️ PREVIOUS_VERSION_ERROR: ") and not (base / "home" / "fresh.txt").exists(), both
             (base / "home" / "first.txt").write_text("first\nsecond\n", encoding="utf-8")
             monkeypatch.setattr(artifacts, "copy_artifact_file", lambda source, destination, **kwargs: (
                 full if "note-" in str(destination) else real)(source, destination, **kwargs))
             both = work.execute(tool, {"root": "user_files", "files": [
                 {"path": name, "content": call["content"]} for name in ("first.txt", "note.txt")]})
             store = base / "data" / "task_results" / "artifacts" / "full" / "source_handles" / "previous_versions"
-            assert "so nothing was written" in both and not list(store.iterdir()), "a copy no answer names stayed"
+            assert both.startswith("⚠️ PREVIOUS_VERSION_ERROR: ") and not list(store.iterdir()), "a copy no answer names stayed"
 
             def no_place(source, destination, **kwargs):
                 raise PermissionError(13, "Permission denied", str(destination))
 
             monkeypatch.setattr(artifacts, "copy_artifact_file", no_place)
             closed = work.execute(tool, call)  # nothing is wrong with the person's file
-            assert "The file could be read; see that its copy can be written under " in closed and "aside" not in closed, closed
+            assert f"written under {base / 'data' / 'task_results' / 'artifacts'}" in closed and "aside" not in closed, closed
     else:  # there the work decides for itself, and reads what it did not keep
         assert present == "first\nsecond changed\n" and "PREVIOUS_VERSION_NOT_KEPT" in result, result
 
@@ -379,7 +379,7 @@ def test_a_document_a_command_changes_is_kept_before_it_runs(place, monkeypatch)
 
     def one_held(source, *, strict=False, **kwargs):
         if strict and source.name == "held.bin":
-            raise PermissionError(13, "locked by another program", str(source))
+            raise PermissionError("busy")  # an error that names no file
         return measure(source, strict=strict, **kwargs)
 
     for number, names in enumerate((["held.bin", "q3.bin"], ["q3.bin", "held.bin"])):
@@ -389,7 +389,8 @@ def test_a_document_a_command_changes_is_kept_before_it_runs(place, monkeypatch)
             said = work.execute_result("run_command", {"cwd": str(folder), "outputs": names, "cmd": [
                 sys.executable, "-c", f"open('q3.bin', 'wb').write(b'made {number}')"]})
         assert said.status == "ok" and kept(said) == [b"\x00the person's %d" % number], said.text
-        assert "PREVIOUS_VERSION_NOT_KEPT: a declared output could not be read" in said.text and "held.bin" in said.text
+        [gap] = [line for line in said.text.splitlines() if "PREVIOUS_VERSION_NOT_KEPT" in line]
+        assert "held.bin" in gap and "q3.bin" not in gap, gap
     real = artifacts.copy_artifact_file
 
     def full(source, destination, **kwargs):

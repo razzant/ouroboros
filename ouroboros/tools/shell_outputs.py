@@ -428,7 +428,7 @@ def _snapshot_declared_outputs(
     changed_paths: set[str] | None = None,
     binding: ResolvedResourceBinding | None = None,
     output_context: DockerOutputContext | None = None,
-    unread: List[Exception] | None = None,
+    unread: List[str] | None = None,
 ) -> Dict[str, tuple[bool, int, str]]:
     """What each declared output holds before the run. With ``unread`` one that cannot be read is told there and costs
     the others nothing; without it the first such failure raises."""
@@ -453,7 +453,8 @@ def _snapshot_declared_outputs(
         except Exception as exc:
             if unread is None:
                 raise
-            unread.append(exc)
+            named = "" if str(raw_item) in str(exc) else f" ({raw_item})"
+            unread.append(f"{type(exc).__name__}: {exc}{named}")
     return snapshots
 
 
@@ -471,7 +472,7 @@ def _declared_output_baseline(
 
     Without it registration cannot tell an unchanged existing output from a new one,
     so the problem also rides in the result; no baseline evidence is invented."""
-    unread: List[Exception] = []
+    unread: List[str] = []
     baseline: Dict[str, tuple[bool, int, str]] = {}
     try:
         baseline = _snapshot_declared_outputs(
@@ -479,8 +480,8 @@ def _declared_output_baseline(
             output_context=output_context, unread=unread,
         )
     except Exception as exc:  # noqa: BLE001 — disclosed, never a clean empty baseline
-        unread.append(exc)
-    problem = "; ".join(sanitize_tool_result_for_log(f"{type(exc).__name__}: {exc}")[:500] for exc in unread)
+        unread.append(f"{type(exc).__name__}: {exc}")
+    problem = "; ".join(sanitize_tool_result_for_log(reason)[:500] for reason in unread)
     if problem and getattr(ctx, "emit_progress_fn", None):
         # The owner's row states the fact; the exception text rides in the result only.
         ctx.emit_progress_fn("⚠️ Output baseline unavailable: an existing output may be registered "
@@ -648,8 +649,9 @@ def _register_process_outputs(
             continue
         before = (before_outputs or {}).get(str(source), (False, -1, ""))
         after = _fingerprint_output(source, resolved_output=resolved)
-        if changed_only and (str(source) not in (before_outputs or {}) or before == after):
-            notes.append(f"{'unchanged by' if str(source) in (before_outputs or {}) else 'no pre-run state for'} "
+        if changed_only and (str(source) not in (before_outputs or {}) or before == after or not after[0]):
+            known = "unchanged by" if before == after else "could not be read after"
+            notes.append(f"{known if str(source) in (before_outputs or {}) else 'no pre-run state for'} "
                          f"the failed command, not registered: {text}")
             continue
         # Present-but-unchanged is NOT a failure (a deterministic re-run, or a command that re-verifies

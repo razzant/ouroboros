@@ -17,7 +17,6 @@ else's from then on.
 from __future__ import annotations
 
 import contextlib
-import errno
 import hashlib
 import pathlib
 import stat
@@ -69,7 +68,7 @@ def keep(ctx: Any, changes: Iterable[Tuple[Any, str]]) -> Tuple[Dict[pathlib.Pat
 
     lines: Dict[pathlib.Path, str] = {}
     present: List[Tuple[Any, Dict[str, Any]]] = []
-    lost: Dict[pathlib.Path, Tuple[Exception, str]] = {}  # why, and what the refusal advises
+    lost: Dict[pathlib.Path, Tuple[Exception, bool]] = {}  # why, and whether the file itself had been read
     for binding, text in changes:
         target = pathlib.Path(binding.target_path)
         try:
@@ -77,7 +76,7 @@ def keep(ctx: Any, changes: Iterable[Tuple[Any, str]]) -> Tuple[Dict[pathlib.Pat
                 continue  # a link is left only on a container's path, whose writer goes through it
             measured = _measure(target)
         except Exception as exc:  # noqa: BLE001 - the person's bytes are still in place
-            lost[target] = exc, "Make the file readable or move it aside"
+            lost[target] = exc, False
             continue
         if measured["sha256"] == _own(ctx, target):
             continue
@@ -100,16 +99,12 @@ def keep(ctx: Any, changes: Iterable[Tuple[Any, str]]) -> Tuple[Dict[pathlib.Pat
             made += [copy] if new else []
             lines[target] = _kept(target, copy, measured["size"])
         except Exception as exc:  # noqa: BLE001 - the person's bytes are still in place
-            root = canonical_data_root(ctx)
-            lost[target] = exc, (
-                f"Free space on the disk of {root} (Dashboard → Storage → Free shows what can go)"
-                if getattr(exc, "errno", None) in (errno.ENOSPC, errno.EDQUOT) else
-                f"The file could be read; see that its copy can be written under {root / 'task_results' / 'artifacts'}")
-    for target, (exc, way) in lost.items():
+            lost[target] = exc, True
+    for target, (exc, read) in lost.items():
         if not mode_has_unrestricted_agency(task_runtime_mode(ctx)):
             _drop(made)
-            return {}, (f"⚠️ PREVIOUS_VERSION_ERROR: {_problem(target, exc)}, so nothing was written. {way}, then "
-                        "repeat the call.")
+            return {}, (f"⚠️ PREVIOUS_VERSION_ERROR: {_problem(target, exc)}, so nothing was written. "
+                        f"{_way(exc, canonical_data_root(ctx), read)}, then repeat the call.")
         lines[target] = f"⚠️ PREVIOUS_VERSION_NOT_KEPT: {_problem(target, exc)}"
     return lines, ""
 
@@ -180,6 +175,17 @@ def _drop(copies: Iterable[pathlib.Path]) -> None:
 
 def _kept(target: pathlib.Path, copy: pathlib.Path, size: int) -> str:
     return f"Previous version of {target} kept at {copy} ({size} bytes); copying it over the file puts it back"
+
+
+def _way(exc: Exception, root: pathlib.Path, read: bool) -> str:
+    """What the refusal advises: free the full disk, look at a file that could not even be read, or at both ends of a
+    copy that failed (another program may have saved the file meanwhile)."""
+    from ouroboros.artifact_storage import _NO_SPACE
+
+    if getattr(exc, "errno", None) in _NO_SPACE:
+        return f"Free space on the disk of {root} (Dashboard → Storage → Free shows what can go)"
+    return ("See that nothing else is writing the file and that its copy can be written under "
+            f"{root / 'task_results' / 'artifacts'}" if read else "Make the file readable or move it aside")
 
 
 def _problem(target: pathlib.Path, exc: Exception) -> str:
