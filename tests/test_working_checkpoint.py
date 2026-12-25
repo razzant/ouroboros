@@ -1120,6 +1120,8 @@ def test_restored_answer_observes_new_owner_clarification(tmp_path, monkeypatch,
         assert all(owner_held_state.OWNER_INPUT_STAMP_KEY not in row for row in send_copy)
     rendered = "\n".join(_extract_plain_text_from_content(message.get("content")) for message in projected)
     assert rendered.count(words) == 1
+    assert rendered.count("Completion held: new words for this work arrived after this answer was prepared (shown above). "
+                          "The answer was not sent.") == 1
     if mode == "mixed_presence":
         assert rendered.count("The legend is ready.") == rendered.count("[PRESENCE_FINISH_NOT_ACCEPTED]") == 1
         assert 'Sends confirmed for this task so far: "The draft chart was sent."' in rendered

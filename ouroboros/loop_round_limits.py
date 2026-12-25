@@ -292,11 +292,11 @@ def _drain_incoming_messages(
         if owner_ctx:
             owner_ctx._loop_mailbox_seen_ids = _owner_msg_seen
         attempt = getattr(owner_ctx, "task_attempt", None) or (1 if owner_ctx is not None else None)
-        for pause in (0.05, 0.25, 1.0):  # a failed read is tried again: it may hide the words a ready answer waits for
+        for pause in (0, 0.05, 0.25, 1.0):  # a failed read is tried again: it may hide the words a ready answer waits for
+            time.sleep(pause)
             entries = drain_owner_entries(drive_root, task_id, _owner_msg_seen, attempt, _read_status=(status := {}))
             if not status.get("read_failed"):
                 break
-            time.sleep(pause)
         else:
             controls["mailbox_read_failed"] = True
         for entry in entries:

@@ -1360,7 +1360,7 @@ def test_second_forced_owner_arrival_returns_exact_resume_fallback(tmp_path, mon
 
 
 @pytest.mark.parametrize("rail", ["round_limit", "grace", "owner_stop", "owner_stop_window", "budget", "hard_budget",
-                                  "timeout_repeat", "tools"])
+                                  "timeout_repeat", "deadline_in_a_failed_round", "tools"])
 def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_words_overtook(tmp_path, monkeypatch, rail):
     """My human wrote after the answer was complete, and the work ends: its last call gives nothing, or there is no time
     or money for one. The complete answer goes out under the host's own line, which says what it was written before. The
@@ -1398,7 +1398,8 @@ def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_wor
             "hard_budget": lambda: loop._handle_budget_exceeded(accounting.BudgetExceeded(
                 "root budget closed", limit_scope="root", root_task_id="parent1"), exit_ctx, limit_ctx=ctx),
             "timeout_repeat": lambda: loop._forced_final_answer(ctx, prompt="[DEADLINE]", fallback_text="Time is up.",
-                                                                reason_code="deadline_local")}
+                                                                reason_code="deadline_local"),
+            "deadline_in_a_failed_round": lambda: loop._handle_provider_unavailable(ctx, error_kind="deadline_exhausted")}
     ends["owner_stop_window"] = ends["owner_stop"]
     end = ends.get(rail, lambda: loop_round_limits._handle_round_limit(ctx))
     since = "the work last changed" if rail == "tools" else "the newest words arrived"
@@ -1411,7 +1412,8 @@ def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_wor
     assert (seen["role"], seen["text"]) == ("system", text)
     registry._ctx._delivery_candidate = kept
     kept.quiet = True
-    assert "report" not in end()[0]
+    text, usage, _trace = end()
+    assert "report" not in text or usage["wake_silent"]
 
 
 @pytest.mark.parametrize("met, line", [

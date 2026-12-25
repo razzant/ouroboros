@@ -313,8 +313,7 @@ def once(value, otherwise):
     return gate
 
 
-@pytest.mark.parametrize("reason", ["plan_gate", "focus_reply_refused",
-                                    "admission_seal"])
+@pytest.mark.parametrize("reason", ["plan_gate", "focus_reply_refused", "admission_seal", "owner_followup"])
 def test_each_delivery_gate_names_itself_in_its_hold(turn, monkeypatch, reason):
     """The gate's decision is scripted once (the owner follow-up is a real admission drain); the
     branch it takes, its host rows and the row it writes are the production ones."""
@@ -344,6 +343,10 @@ def test_each_delivery_gate_names_itself_in_its_hold(turn, monkeypatch, reason):
 
     assert text == answer and len(turn.calls) == len(script)
     assert [facts(row) for row in holds(turn.root)] == [(1, origin, reason, None, sha(answer))]
+    if reason == "owner_followup":  # nobody saw that answer: an author who is not told answers the new words alone
+        said = "\n".join(str(row.get("content")) for row in turn.calls[1])
+        assert (said.index("Answer") < said.index("One more thing.") < said.index("The answer was not sent. It is kept as "
+                f"answer_sha256={sha(answer)}. Your next answer needs no separate selection: write the whole answer."))
 
 
 def test_a_refused_stop_reply_waits_for_a_later_model_round(turn, monkeypatch):

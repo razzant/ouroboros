@@ -290,21 +290,45 @@ def _void_selection(live: Any, messages: list) -> None:
     _void_presence_completion(live, messages)
 
 
+def tell_held(tools: Any, messages: list, cause: str, then: str = "") -> None:
+    """Say to the author that the answer above did not go out, and why. An author nobody tells answers only what came
+    after it, and a finished answer is lost without anyone having seen it."""
+    from ouroboros.loop_messages import _append_or_merge_user_message
+
+    _append_or_merge_user_message(messages, f"[SYSTEM NOTICE] Completion held: {cause} after this answer was prepared "
+                                  f"(shown above). The answer was not sent.{then}", slot=tools._ctx)
+
+
+def owe_revision(tools: Any, ctx: Any, trace: dict, *, sealed: bool = False) -> None:
+    """New words for this work reached its kept answer: one round reads them before any answer leaves. Inside a control
+    episode, or at a root whose admission was sealed, that round selects; otherwise its plain prose is the next answer."""
+    from ouroboros.delivery_facts import FACTS_NOTED_LINE
+    from ouroboros.loop_delivery import DeliveryCandidate, _arm_delivery_control
+
+    candidate = getattr(tools._ctx, "_delivery_candidate", None)
+    if not isinstance(candidate, DeliveryCandidate):
+        return
+    candidate.finalization_control = "owner_revision_required"
+    tools._ctx._delivery_control_required = selects = bool(candidate.control_episode_seen or sealed)
+    if selects:
+        _arm_delivery_control(tools, ctx, trace, control="owner_revision_required")
+    else:
+        tell_held(tools, ctx.messages, "new words for this work arrived",
+                  f" It is kept as answer_sha256={candidate.content_sha256}. {FACTS_NOTED_LINE}")
+
+
 def hold_selection_for_context(tools: Any, ctx: Any, *, origin: str, words: tuple = (), arm: bool = True) -> None:
     """A ready answer meets what a drain just showed and no round has read: new words for this work (``words``: the
     hold's typed codes), an agent's note or my human's files decided now. One model round reads it before any final and
     answers again, as the closing drain's holds ask (``loop_delivery._no_tool_final_answer``). ``arm``: that answer is
     a selection; without it prose will do, and the kept answer is named for whoever still wants it."""
     from ouroboros.loop_delivery import _arm_delivery_control, observe_completion_hold
-    from ouroboros.loop_messages import _append_or_merge_user_message
 
     _void_selection(tools._ctx, ctx.messages)
-    arrived = "new words for this work" if words else "context"
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
     kept = getattr(candidate, "content_sha256", "")
-    _append_or_merge_user_message(ctx.messages, f"[SYSTEM NOTICE] Completion held: {arrived} arrived after this answer "
-                                  "was prepared (shown above). The answer was not sent."
-                                  + (f" It is kept as answer_sha256={kept}." if kept and not arm else ""), slot=tools._ctx)
+    tell_held(tools, ctx.messages, ("new words for this work" if words else "context") + " arrived",
+              f" It is kept as answer_sha256={kept}." if kept and not arm else "")
     if arm:
         _arm_delivery_control(tools, ctx, ctx.llm_trace, control="owner_revision_required" if words else "awaiting_control")
     elif candidate is not None:  # no selection was asked for, and a second restart asks for none either

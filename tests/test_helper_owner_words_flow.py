@@ -614,6 +614,7 @@ def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_
         assert (row_held["reason"], row_held["subreason"], row_held["answer_sha256"]) == (
             "owner_followup", "owner_carried", sha("Initial draft"))
         assert any(_carried_line(row, address) in str(m.get("content")) for m in turn.calls[1])
+        assert "The answer was not sent." in str(turn.calls[1])
     else:
         assert text == "Initial draft" and len(turn.calls) == 1 and not holds(tmp_path)
     assert not drain_owner_entries(tmp_path, "helper")  # read: the entry is acknowledged either way

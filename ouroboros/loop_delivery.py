@@ -15,7 +15,7 @@ in a returned request counts as seen."""
 from __future__ import annotations
 
 from ouroboros.loop_completion_schema import completion_schema as completion_schema, selected_completion_text as selected_completion_text
-from ouroboros.loop_completion_schema import record_stopped_completion
+from ouroboros.loop_completion_schema import owe_revision, record_stopped_completion, tell_held
 
 import hashlib
 import json
@@ -1299,13 +1299,6 @@ def _no_tool_final_answer(
                     admission_agent._accepting_owner_messages = True
                     follow_loop_admission(tools._ctx, True)
 
-    def mark_owner_revision(sealed: bool = False) -> None:  # the retained answer needs a revision round
-        if isinstance(candidate, DeliveryCandidate):
-            candidate.finalization_control = "owner_revision_required"
-            tools._ctx._delivery_control_required = bool(candidate.control_episode_seen or sealed)
-            if candidate.control_episode_seen or sealed:
-                _loop()._arm_delivery_control(tools, limit_ctx, llm_trace, control="owner_revision_required")
-
     admitted, mail_gap = admission_lock is not None and admission_agent is not None, ""
 
     def owner_input():  # close admission, drain once: False lets the answer go on, anything else is this exit's return
@@ -1344,7 +1337,7 @@ def _no_tool_final_answer(
             solving_again(release_seal=sealed)
             if sealed:
                 emit_progress("An owner follow-up reopened the sealed task; Main decides about the retained answer.")
-            mark_owner_revision(sealed)
+            owe_revision(tools, limit_ctx, llm_trace, sealed=sealed)
             held("owner_followup", "" if grown else "owner_carried")
             if not pressed:
                 return None
@@ -1377,11 +1370,10 @@ def _no_tool_final_answer(
             incomplete = not evidence_fingerprint or evidence_fingerprint.startswith(_PARTIAL_EVIDENCE_PREFIX)
             if candidate.full_text:
                 messages.append({"role": "assistant", "content": candidate.full_text})
-            _loop()._append_or_merge_user_message(messages, "[SYSTEM NOTICE] Completion held: " + (
-                "some of this work's evidence cannot be read now, so this answer (shown above) cannot be checked against it. "
-                "The answer was not sent. Choose it again, or restate it with the gap." if incomplete else
-                "this work's evidence changed after this answer was prepared (shown above): later work, a helper's result, a "
-                "review or a stopped service. The answer was not sent. Choose it again only if it still holds."), slot=tools._ctx)
+            tell_held(tools, messages, *(
+                ("some of this work's evidence could no longer be read", " Choose it again, or restate it with the gap.")
+                if incomplete else ("this work's evidence changed (later work, a helper's result, a review, a stopped service)",
+                                    " Choose it again only if it still holds.")))
             from ouroboros.delivery_facts import evidence_notice_control
             _loop()._arm_delivery_control(tools, limit_ctx, llm_trace,
                                           control=evidence_notice_control(evidence_revision, evidence_fingerprint))

@@ -1341,6 +1341,10 @@ def _forced_final_answer(
     llm_trace = live_trace if isinstance(live_trace, dict) else {}
     _close_forced_intake(ctx)
 
+    def without_a_reply(source: str) -> tuple:  # the rail's own line: its call gave nothing, or none can be made
+        return _loop()._forced_fallback_result(ctx, llm_trace, fallback_text, reason_code, source=source,
+                                               provider_terminal=provider_terminal, host_words=fallback_host_words)
+
     reprice = False
     tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     if not _prompt_prepared:
@@ -1368,9 +1372,7 @@ def _forced_final_answer(
     if (legacy_resume_send(ctx.accumulated_usage, ctx.round_idx) is not None
             or legacy_transport_round(ctx.accumulated_usage) is not None):
         ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
-        return _loop()._forced_fallback_result(
-            ctx, llm_trace, fallback_text, reason_code, source="legacy_resume_no_recap",
-            provider_terminal=provider_terminal, host_words=fallback_host_words)
+        return without_a_reply("legacy_resume_no_recap")
     from ouroboros.loop_output_exhaustion import no_recap, finish
     if no_recap(ctx.accumulated_usage):
         return finish(ctx, reason=reason_code)
@@ -1444,16 +1446,12 @@ def _forced_final_answer(
             # wrap-up neither reopens it nor buys a retry for a late owner directive.
             ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code,
                 forced_authority_unavailable={"kind": error.kind, "cause": error.cause, "detail": str(error)})
-            return _loop()._forced_fallback_result(ctx, llm_trace, fallback_text, reason_code,
-                source="forced_authority_unavailable", provider_terminal=provider_terminal,
-                host_words=fallback_host_words)
+            return without_a_reply("forced_authority_unavailable")
         except ForcedCandidateUnaffordable:
             _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
                 "checkpoint_kind": "forced_candidate_unaffordable", "reason_code": reason_code})
             ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
-            return _loop()._forced_fallback_result(
-                ctx, llm_trace, fallback_text, reason_code, source="budget_wrapup_unaffordable",
-                provider_terminal=provider_terminal, host_words=fallback_host_words)
+            return without_a_reply("budget_wrapup_unaffordable")
         except Exception:
             log.warning("Failed to get final response after %s", reason_code, exc_info=True)
             extracted = ""
