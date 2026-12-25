@@ -5,9 +5,7 @@ What one participant receives for one ask, in this order (DESIGN §3):
 1. the STABLE part (``build_stable_prompt``, the system prompt): its role in the
    council, the Plan Review Checklist section verbatim (the one home of what an
    objection is and what may hold), the reply contract, and — for a body plan — the
-   constitutional pack (BIBLE.md and ARCHITECTURE.md inline for a packet seat,
-   mandatory full reads for a retrieving seat, of their copies for a session on a managed
-   work engine: ``work_engine_prompt``) plus the DESIGN navigation map. A
+   constitutional pack (``plan_body_pack``) in the form that seat can use. A
    non-body plan carries no Ouroboros governance and no navigation maps (owner 4.3=A);
 2. the PARTICIPANT part (``participant_layout``, the user content): the task
    objective with its author (``owner_words.objective_author_line``), the owner's
@@ -30,13 +28,8 @@ the checklist section is delivered, not paraphrased.
 from __future__ import annotations
 
 import json
-import pathlib
 from itertools import accumulate
-from typing import Any, Callable, Mapping, Optional, Sequence
-
-
-class PlanPacketError(ValueError):
-    """Typed assembly failure: a body plan's pack without its governance documents."""
+from typing import Any, Mapping, Optional, Sequence
 
 
 PLAN_REPLY_CONTRACT = """\
@@ -99,115 +92,15 @@ _ROLE = (
 _PLAN_MARKER = "## THE PLAN"
 
 
-def body_governance(system_root: Any, read_text: Callable[[pathlib.Path, str], str]) -> dict:
-    """A body plan's pack sources from ONE capture, for packet and retrieving seats alike: BIBLE, the
-    composed Architecture with the paths of the very chapters it composed, and the DESIGN heading map with the
-    text it indexes (``design_text``: a managed work engine's copy, ``work_engine_books``; ``build_stable_prompt``
-    takes the rest). A book that cannot be assembled is a typed ``PlanPacketError``, never an empty or
-    entrypoint-only pack."""
-    from ouroboros.context_layout import design_navigation
-    from ouroboros.reference_books import compose_book, load_reference_book
-
-    root = pathlib.Path(system_root)
-    try:
-        book = load_reference_book(root, "architecture")
-    except (OSError, ValueError, KeyError) as exc:
-        raise PlanPacketError(f"a body plan's pack requires ARCHITECTURE.md; its book could not be assembled ({exc})"
-                              ) from exc
-    design = read_text(root, "docs/DESIGN.md") or None
-    return {"bible_text": read_text(root, "BIBLE.md") or None, "architecture_text": compose_book(book) or None,
-            "bible_locator": str(root / "BIBLE.md"), "architecture_locator": str(root / "docs" / "ARCHITECTURE.md"),
-            # The reader's own path form: native separators, so a Windows seat is handed a path it can open.
-            "architecture_chapter_locators": tuple(str(root.joinpath(*chapter.source_path.split("/")))
-                                                   for chapter in book.chapters),
-            "design_nav_map": design_navigation(design, source=str(root / "docs/DESIGN.md")), "design_text": design}
-
-
-def build_stable_prompt(
-    *,
-    checklist_section: str,
-    body: bool,
-    bible_text: Optional[str] = None,
-    architecture_text: Optional[str] = None,
-    bible_locator: str = "BIBLE.md",
-    architecture_locator: str = "docs/ARCHITECTURE.md",
-    architecture_chapter_locators: Sequence[str] = (),
-    governance_by_retrieval: bool = False,
-    managed_session: bool = False,
-    design_nav_map: Optional[str] = None,
-) -> str:
-    """The byte-stable part of every delivery of one plan (role, checklist, reply
-    contract, the body pack). A body plan without BIBLE.md or ARCHITECTURE.md text is a
-    typed ``PlanPacketError``: the pack is never silently incomplete."""
-    parts = [
-        _ROLE + "\n\n"
-        f"## Reply contract\n\n{PLAN_REPLY_CONTRACT}\n---\n",
-    ]
+def build_stable_prompt(*, checklist_section: str, governance: str = "") -> str:
+    """The byte-stable part of every delivery of one plan revision: role, reply contract, checklist and, for a body plan,
+    its ``governance`` (``plan_body_pack.BodyPack``, as this seat reads it)."""
+    parts = [_ROLE + f"\n\n## Reply contract\n\n{PLAN_REPLY_CONTRACT}\n---\n"]
     if checklist_section:
         parts.append(f"## Plan Review Checklist (verbatim from docs/CHECKLISTS.md)\n\n{checklist_section}\n\n---\n")
     else:
         parts.append("⚠️ OMISSION NOTE: Plan Review Checklist section not supplied by the host.\n\n---\n")
-    if body:
-        if not bible_text:
-            raise PlanPacketError("a body plan's pack requires BIBLE.md; none supplied")
-        if not architecture_text:
-            raise PlanPacketError("a body plan's pack requires ARCHITECTURE.md; none supplied")
-        if governance_by_retrieval and not managed_session:
-            # The entrypoint of a chaptered book is its map and membership list; the book is its chapters.
-            chapters = "".join(f"- `{locator}`\n" for locator in architecture_chapter_locators)
-            parts.append(
-                "## Governance pack (this plan touches Ouroboros's own body) — MANDATORY FULL READS\n\n"
-                "You are a retrieving participant: before judging, read BOTH documents in full with your own "
-                f"tools — the constitution `{str(bible_locator or 'BIBLE.md').strip()}` and the architecture "
-                f"reference `{str(architecture_locator or 'docs/ARCHITECTURE.md').strip()}`"
-                + (", whose text is its entrypoint plus every chapter listed below" if chapters else "")
-                + ". A packet participant receives them inline; you receive them by retrieval (same pack, same "
-                "authority).\n" + (f"\nArchitecture chapters, in book order:\n{chapters}" if chapters else "")
-                + "\n---\n"
-            )
-        else:
-            parts.append(f"## BIBLE.md (constitution — this plan touches Ouroboros's own body)\n\n{bible_text}\n\n---\n")
-            parts.append("## ARCHITECTURE.md (architecture and data flow — inline, in full, for a plan that changes "
-                         f"Ouroboros's own body)\n\n{architecture_text}\n\n---\n")
-        if design_nav_map:
-            parts.append("\n" + design_nav_map + "\n")
-            parts.append(
-                "The work engine cannot read the serving checkout. Use attached DESIGN sections and name any gaps.\n"
-                if managed_session else
-                "Read relevant original DESIGN sections with your own tools.\n" if governance_by_retrieval else
-                "This participant has no repository tools: relevant DESIGN text must be attached as evidence; "
-                "a heading map is not those excerpts.\n"
-            )
-    return "\n".join(parts)
-
-
-# A managed work engine never reads the serving checkout: a body plan's session seat there reads these copies of the
-# ask's own capture, placed with its other sources (``plan_dialogue.session_copies``).
-WORK_ENGINE_BOOKS = {"bible_text": "BIBLE.md", "architecture_text": "ARCHITECTURE.md", "design_text": "DESIGN.md"}
-
-
-def work_engine_books(capture: Mapping[str, Any]) -> dict:
-    """The capture's BIBLE, composed Architecture and DESIGN text, by the name of the file the work engine reads."""
-    return {name: str(capture[key]).encode("utf-8") for key, name in WORK_ENGINE_BOOKS.items() if capture.get(key)}
-
-
-def work_engine_prompt(capture: Mapping[str, Any], placed: Mapping[str, str]) -> str:
-    """A managed session seat's stable part from the ask's one capture (``plan_ask.stable_prompts``): a retrieving
-    seat's, naming the copies ``placed`` maps (``work_engine_books``'s names to where the engine reads them), whose
-    DESIGN map indexes its copy. While any book is unplaced (a preview, a failed copy), the books stay inline, which its
-    transport pages, and DESIGN is navigation only: no file of the serving checkout is named for reading."""
-    from ouroboros.context_layout import design_navigation
-
-    design, books = capture.get("design_text"), work_engine_books(capture)
-    fields = {key: value for key, value in capture.items() if key != "design_text"}
-    if books and all(placed.get(name) for name in books):
-        return build_stable_prompt(
-            **{**fields, "bible_locator": placed.get("BIBLE.md"), "architecture_locator": placed.get("ARCHITECTURE.md"),
-               "architecture_chapter_locators": (),
-               "design_nav_map": design_navigation(design, source=placed.get("DESIGN.md") or "docs/DESIGN.md")},
-            body=True, governance_by_retrieval=True)
-    navigation = design_navigation(design, source="docs/DESIGN.md", disclosure="Navigation only.")
-    return build_stable_prompt(**{**fields, "design_nav_map": navigation}, body=True, managed_session=True)
+    return "\n".join([*parts, governance] if governance else parts)
 
 
 def _cell(value: Any) -> str:
