@@ -795,3 +795,48 @@ def test_telegram_failed_media_keeps_exact_row_opening_and_busy_reply(tmp_path, 
     assert b_wire.startswith("[Host fact:") and f"size={b_size}" in b_wire and "Message from my human" not in b_wire
     assert a_address in quote_wire and a_words in quote_wire and "reason=too_large" in quote_wire
     assert "download_failed" not in quote_wire and str(b_size) not in quote_wire
+
+
+def _busy_once(monkeypatch, target, name, error):
+    real, calls = getattr(target, name), []
+
+    def read(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise error
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, read)
+
+
+@pytest.mark.parametrize("gap", ["busy at the door", "busy at the ingress", "rate", "in flight", "no chat yet"])
+def test_every_refusal_before_the_write_says_not_accepted_and_the_same_words_land_once(tmp_path, monkeypatch, gap):
+    """Plain words too, not an exact Reply alone: the bridge sends again only what carries this code, so a gap that
+    does not say it loses the owner's message."""
+    from ouroboros.gateway import host_service
+    from ouroboros.store import StoreBusy
+    from supervisor import message_ingress
+
+    bridge = message_bus.LocalChatBridge()
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    client = _client(tmp_path, bridge)
+    ctx = client.app.state.host_service_context
+    busy, status = StoreBusy("dialogue busy", reason="contention"), 503
+    if gap == "busy at the door":
+        _busy_once(monkeypatch, host_service, "_accepted_inbound", busy)
+    elif gap == "busy at the ingress":
+        _busy_once(monkeypatch, message_ingress, "accepted_chat_message", busy)
+    elif gap == "no chat yet":
+        _busy_once(monkeypatch, ctx, "bridge_getter", RuntimeError("message bridge is not initialized"))
+    else:
+        status = 429
+        answers = [False]
+        limiter = (ctx.rate_limiter, "allow") if gap == "rate" else (ctx, "_enter_inflight")
+        real = getattr(*limiter)
+        monkeypatch.setattr(*limiter, lambda *a, **k: answers.pop() if answers else real(*a, **k))
+    body = {"chat_id": CHAT, "client_message_id": MSG, "text": "one message"}
+    refused = client.post("/chat/inject", headers=_headers(), json=body)
+    assert (refused.status_code, refused.json()["code"]) == (status, "not_accepted"), refused.text
+    assert chat_rows(tmp_path) == [] and bridge._inbox.empty()
+    assert client.post("/chat/inject", headers=_headers(), json=body).status_code == 202
+    assert len(chat_rows(tmp_path)) == 1 and bridge._inbox.qsize() == 1

@@ -27,6 +27,7 @@ from ouroboros.artifacts import (
     stream_artifact_file,
 )
 from ouroboros.artifact_directories import current_directory_capture, iter_artifact_entries
+from ouroboros.previous_versions import remember_landed
 from ouroboros.runtime_mode_policy import (
     is_protected_runtime_path,
 )
@@ -647,6 +648,8 @@ def _register_process_outputs(
         # a blocking failure.
         unchanged = before[0] and before == after
         if source.is_file():
+            if str(source) in (before_outputs or {}) and not unchanged:
+                remember_landed(ctx, source, after[2])  # this work's own version from here on
             capture = _current_file_capture(ctx, source, after) if unchanged else None
             if capture:
                 report.update(status="saved", records=[capture])

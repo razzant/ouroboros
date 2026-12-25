@@ -419,11 +419,12 @@ def background_update_check(restarting: Callable[[], bool], *, repo: Optional[pa
     return ""
 
 
-async def serve_host_service(root: pathlib.Path, boot: Any) -> None:
+async def serve_host_service(root: pathlib.Path, boot: Any, *, startup_owner_command: Any = None) -> None:
     """Start the shared extension loop, then the companions' Host Service on the ASGI loop.
 
     Supervised tasks and async subscribers use the extension loop. The Host Service
     task, server and bound socket stay on this loop and land on ``boot`` for teardown.
+    ``startup_owner_command``: what a phone's Panic reaches before the chat opens.
     """
     from ouroboros.event_bus import init_global_event_bus
     from ouroboros.extension_companion import init_global_supervisor
@@ -432,6 +433,7 @@ async def serve_host_service(root: pathlib.Path, boot: Any) -> None:
     init_global_event_bus().start_loop()
     init_global_supervisor(root)
     host_service_app = create_host_service_app(root, managed_queue=True)
+    host_service_app.state.startup_owner_command = startup_owner_command
     host_port = host_service_port()
     # Bind before starting the asyncio task: uvicorn's bind-error SystemExit otherwise escapes
     # run_forever and kills the main server. Keep that socket, removing the former

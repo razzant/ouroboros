@@ -13,7 +13,7 @@ The second assertion is computed, not restated: a site that drifts away from the
 adapter fails here rather than in a differential run over a regenerated golden.
 
 v7next F3.1 adaptation, disclosed: the reference also typed the four IN-PLACE
-core.py producers (_data_write/_write_file/_edit_text/_forward_to_worker,
+core.py producers (_write_file/_edit_text/_forward_to_worker,
 MIGRATION rows 2083-2086 — same-file rows outside the D05/D10 relocation
 sets this lane was sanctioned to cut over). Their pins are NOT carried here;
 they return with those rows (ledger correction entry for this lane).
@@ -311,13 +311,13 @@ def test_owner_chat_delivery_terminals_are_native(tmp_path, label, tool, code, t
             "edit_text",
             {"path": "gone.txt", "root": "runtime_data", "old_str": "a", "new_str": "b"},
             "EDIT_TEXT_BLOCKED",
-            "⚠️ EDIT_TEXT_ERROR: file not found: runtime_data:gone.txt",
+            "⚠️ EDIT_TEXT_ERROR: runtime_data:gone.txt: file not found. Nothing was written.",
         ),
         (
             "edit_text",
             {"path": "notes.txt", "root": "runtime_data", "old_str": "zeta", "new_str": "q"},
             "EDIT_TEXT_BLOCKED",
-            "⚠️ EDIT_TEXT_ERROR: old_str not found in runtime_data:notes.txt.\n"
+            "⚠️ EDIT_TEXT_ERROR: runtime_data:notes.txt: old_str not found. Nothing was written.\n"
             "Nearest region: line 2 (0 of 1 old_str line(s) match ignoring whitespace):\n"
             "     2\tbeta\n"
             "first difference at line 2:\n"
