@@ -611,7 +611,9 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
             // The labelled heading is hidden with the chrome. Keep the dialog
             // named for assistive technology while the body remains focused.
             current.dialog.removeAttribute('aria-labelledby');
-            current.dialog.setAttribute('aria-label', current.file.title || current.file.filename || 'Image');
+            const name = current.file.title || current.file.filename;
+            if (name) current.dialog.dataset.i18nSkipAttrs = '';  // its label is the file's name; the words inside it translate
+            current.dialog.setAttribute('aria-label', name || 'Image');
             current.body.focus({ preventScroll: true });
         }
     }

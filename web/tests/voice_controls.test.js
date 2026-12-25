@@ -8,6 +8,7 @@ import { bindComposerPlus } from '../modules/composer_plus.js';
 import { createDictation } from '../modules/dictation.js';
 import { bindVoiceControls, clockText, spacedWords, startVoice } from '../modules/voice_controls.js';
 import { installDomDouble } from './dom_double.js';
+import { ENGLISH, RUSSIAN, speak } from './helpers/overlay_page.js';
 import { environment, stream } from './helpers/voice_env.js';
 
 const LIVE = { key: 'whisper-voice:stt', skill: 'whisper-voice', label: 'Whisper', runtime: 'server', available: true,
@@ -123,6 +124,15 @@ test('the mic stands in its slot only while the chosen engine can run here; its 
         dispose();
         assert.ok(fake.calls.some(([name]) => name === 'destroy'));
     } finally { r.restore(); }
+});
+
+test('the mic says where the audio goes in the interface language', () => {
+    const r = room();
+    try {
+        speak({ ...RUSSIAN, entries: { 'Dictate · {line}': { text: 'Диктовать · {line}' }, 'On this computer': { text: 'На этом компьютере' } } });
+        bindVoiceControls({ composer: r.composer, speech: speechHub([LIVE], LIVE.key), makeDictation: fakeDictation().make });
+        assert.equal(r.slot.children[0].title, 'Диктовать · На этом компьютере');
+    } finally { speak(ENGLISH); r.restore(); }
 });
 
 test('recording face, Stop, words at the saved caret or an Insert/Copy offer; nothing is sent', async () => {

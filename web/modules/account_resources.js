@@ -6,6 +6,7 @@ import { accountCapabilityMarks, accountName, applicableQuotaMeasurement, datedQ
     undatedTextQuotaBlock, quotaConstraintFact, quotaWindowCoversText, refusalOutdates, resourceCapabilitiesRead,
     resetRecoverable, READ_OK } from './claudexor_status_store.js';
 import { openConfirmDialog } from './confirm_dialog.js';
+import { fmt, tx } from './i18n.js';
 import { writeHtml } from './kept_rows.js';
 import { isRestoringFocus, restoreFocusWithoutReveal } from './scroll_fade.js';
 import { showToast } from './toast.js';
@@ -36,11 +37,18 @@ const dateText = value => {
     if (minutes < 1440) return `in ${Math.ceil(minutes / 60)}h`;
     return `on ${new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}`;
 };
+// Words of the engine, a provider or a person (`literal`): shown as written, never asked of the interface's translator.
+const said = literal => (literal ? `<span data-i18n-authored>${esc(literal)}</span>` : '');
+/** A line of facts, one of which is such words (`quoted`, after a dot): the others stay the interface's own. */
+export function quotedHtml(line, quoted = '') {
+    const words = ` \u00b7 ${quoted}`, at = quoted ? line.lastIndexOf(words) : -1;
+    return at < 0 ? esc(line) : esc(line.slice(0, at)) + said(words) + esc(line.slice(at + words.length));
+}
 function fact(label, value, key = '', literal = '') {
-    const source = literal ? `<span data-i18n-authored>${esc(literal)}</span>` : '';
-    return `<div class="resource-fact"${key}><dt>${esc(label)}</dt><dd>${esc(value)}${source}</dd></div>`;
+    return `<div class="resource-fact"${key}><dt>${esc(label)}</dt><dd>${esc(value)}${said(literal)}</dd></div>`;
 }
 const note = (value, key = '') => value ? `<div class="resource-age"${key}>${esc(value)}</div>` : '';
+const saidNote = (literal, key = '') => note(literal, `${key} data-i18n-authored`);
 const readingKey = (kind, ...ids) => ids.every(Boolean)
     ? ` data-resource-reading="${kind}:${esc(ids.length === 1 ? ids[0] : JSON.stringify(ids))}"` : '';
 // Window ids belong to one quota snapshot; older engines identify it by subject route and source.
@@ -53,8 +61,8 @@ export function capabilityMarkup(row, payload) {
         const brief = reason.length > 160 ? `${reason.slice(0, 159)}\u2026` : reason;
         const retry = Date.parse(mark.expires_at || '') > Date.now()
             ? `may be retried ${dateText(mark.expires_at)}` : 'the next request may recheck it';
-        return `<div data-model-capability>${esc(`Cannot serve ${mark.requested_model}${brief ? `: ${brief}` : ''}`
-            + ` \u00b7 temporary mark set ${dateText(mark.observed_at)}; ${retry}`)}</div>`;
+        return `<div data-model-capability>${esc(fmt('Cannot serve {model} \u00b7 temporary mark set {when}; {retry}', {
+            model: `${mark.requested_model}${brief ? `: ${brief}` : ''}`, when: { own: dateText(mark.observed_at) }, retry: { own: retry } }))}</div>`;
     }).join('');
 }
 
@@ -129,7 +137,7 @@ export function resetOutcome(action = {}) {
     };
     const labels = { nothing_to_reset: 'Nothing to reset', no_credit: 'No reset available',
         not_eligible: 'Reset is not eligible', cooldown: 'Reset is on cooldown', unavailable: 'Reset is unavailable' };
-    return { tone: 'warn', title: labels[receipt.outcome] || 'Reset result unavailable', body: receipt.detail || '' };
+    return { tone: 'warn', title: labels[receipt.outcome] || 'Reset result unavailable', body: receipt.detail || '', literal: true };
 }
 
 export function resourceSummary(row, payload, { known = true, action = {} } = {}) {
@@ -162,8 +170,8 @@ function usageMarkup(row, payload, { known, lastKnown, nowMs }) {
             return `<div class="resource-window" data-spent="${spent}"${readingKey('usage', usageScope(snap), window.id)}>
                 <dl>${fact(window.label || 'Included usage', `${stale ? 'Last known · ' : ''}${percent}`)}</dl>
                 ${knownNumber(used) ? `<div class="resource-track" aria-hidden="true"><div class="resource-fill" style="--resource-used:${Math.max(0, Math.min(100, used * 100))}%"></div></div>` : ''}
-                ${note([scope && `Applies to ${scope}`, !textDenied && window.resets_at ? `Renews ${dateText(window.resets_at)}` : '',
-                    window.cooldown_until ? `Cooldown until ${dateText(window.cooldown_until)}` : ''].filter(Boolean).join(' · '))}
+                ${note([scope && fmt('Applies to {models}', { models: scope }), !textDenied && window.resets_at ? tx(`Renews ${dateText(window.resets_at)}`) : '',
+                    window.cooldown_until ? tx(`Cooldown until ${dateText(window.cooldown_until)}`) : ''].filter(Boolean).join(' · '))}
                 ${note(resourceFacetNote({ ...snap, value: snap.constraints }, { known, lastKnown: stale }))}
             </div>`;
         }).join('');
@@ -173,10 +181,10 @@ function usageMarkup(row, payload, { known, lastKnown, nowMs }) {
     const absences = (payload?.quota_absences || []).filter(item => item.subject?.harness === row.harness
         && item.subject?.subject_id === row.profile_id && !(row.location_refusal && item.reason === 'refresh_failed'
             && String(item.detail || '').trim() === row.location_refusal));
-    const words = item => (refusalOutdates(row, item) ? `Usage check started ${formatRelativeAge(Date.parse(item.observed_at),
-        'just now')}, before Google's refusal: ` : '') + (item.detail || item.reason);
-    return (html || note('Usage not reported')) + absences.map(item => note(words(item),
-        readingKey('absence', item.subject?.credential_route, item.reason))).join('');
+    const lead = item => (refusalOutdates(row, item) ? `Usage check started ${formatRelativeAge(Date.parse(item.observed_at),
+        'just now')}, before Google's refusal: ` : '');
+    return (html || note('Usage not reported')) + absences.filter(item => item.detail || item.reason).map(item => `<div class="resource-age"${
+        readingKey('absence', item.subject?.credential_route, item.reason)}>${esc(lead(item))}${said(item.detail || item.reason)}</div>`).join('');
 }
 
 function balanceMarkup(resource, known) {
@@ -193,7 +201,7 @@ function balanceMarkup(resource, known) {
     const spent = (spending?.value || []).map(item => `<div${readingKey('spending', item.id)}><dl>${fact(item.label,
         item.enabled === true ? 'Enabled' : item.enabled === false ? 'Disabled' : 'State not reported')}
         ${fact('Spent', resourceAmount(item.used, item))}${fact('Limit', resourceAmount(item.limit, item))}</dl>
-        ${note(item.resets_at ? `Renews ${dateText(item.resets_at)}` : '')}${note(readableDetail(item.reason))}</div>`).join('');
+        ${note(item.resets_at ? `Renews ${dateText(item.resets_at)}` : '')}${saidNote(readableDetail(item.reason))}</div>`).join('');
     return `<dl>${values}</dl>${note(resourceFacetNote(balances, { known, label: 'Balance' }), readingKey('facet', 'balances'))}
         ${spent}${note(resourceFacetNote(spending, { known, label: 'Spending' }), readingKey('facet', 'spending'))}`;
 }
@@ -211,18 +219,19 @@ function provenanceMarkup(row, payload, resource, action, credits) {
     for (const snap of payload?.quota || []) {
         if (snap.subject?.harness === row.harness && snap.subject?.subject_id === row.profile_id) facets.unshift(['usage', snap]);
     }
-    const details = facets.filter(([, facet]) => facet).map(([name, facet]) => fact(name,
-        [facet.source, facet.observed_at, facet.last_error].filter(Boolean).join(' · ') || 'Not reported',
+    const raw = (label, literal, none, key) => fact(label, literal ? '' : none, key, literal);
+    const details = facets.filter(([, facet]) => facet).map(([name, facet]) => raw(name,
+        [facet.source, facet.observed_at, facet.last_error].filter(Boolean).join(' · '), 'Not reported',
         name === 'usage' ? readingKey('source', name, usageScope(facet)) : readingKey('source', name))).join('');
-    const diagnostics = (resource?.diagnostics?.value || []).map(item => fact(item.code, item.detail || 'Not reported',
+    const diagnostics = (resource?.diagnostics?.value || []).map(item => raw(item.code, item.detail, 'Not reported',
         readingKey('source-diagnostic', item.code))).join('');
     const clears = (resource?.resets?.value || []).flatMap(offer => (offer.grants || [])
-        .map(grant => fact(grant.label, grant.clears.join(', ') || 'Scope not reported',
+        .map(grant => raw(grant.label, grant.clears.join(', '), 'Scope not reported',
             readingKey('source-grant', offer.id, grant.id)))).join('');
     const receipt = [action.receipt?.detail, action.receipt?.readback?.detail].filter(Boolean).join(' · ');
-    const plan = row.identity?.plan ? fact('Plan id', String(row.identity.plan)) : '';
+    const plan = row.identity?.plan ? raw('Plan id', String(row.identity.plan)) : '';
     return `<details class="resource-provenance"><summary data-resource-provenance data-resource-reading="source">Source details</summary><dl>${plan}${details}${diagnostics}${clears}
-        ${receipt ? fact('Reset operation', receipt, readingKey('receipt', action.key)) : ''}</dl>
+        ${receipt ? raw('Reset operation', receipt, '', readingKey('receipt', action.key)) : ''}</dl>
         <dl data-credit-source>${creditSourceMarkup(row, credits)}</dl></details>`;
 }
 
@@ -241,9 +250,9 @@ function offersMarkup(resource, { known, lastKnown, canReset, action }) {
         const controls = grants.map(grant => {
             const unavailable = !stale && (offer.available_count === 0 || offer.usable_now === false
                 || offer.eligible === false || grant?.available_count === 0 || grant?.usable_now === false);
-            const reason = unavailable ? readableDetail(offer.reason)
-                || (offer.available_count === 0 || grant?.available_count === 0
-                    ? 'No resets available. Refresh to check again.' : 'Currently unavailable. Refresh to check again.') : '';
+            const reason = !unavailable ? '' : saidNote(readableDetail(offer.reason))
+                || note(offer.available_count === 0 || grant?.available_count === 0
+                    ? 'No resets available. Refresh to check again.' : 'Currently unavailable. Refresh to check again.');
             const detail = grant ? [grant.label,
                 knownNumber(grant.available_count) ? `${grant.available_count} available`
                     : grant.usable_now === true ? `${stale ? 'available' : 'Available now'} · count not reported`
@@ -253,12 +262,12 @@ function offersMarkup(resource, { known, lastKnown, canReset, action }) {
             const label = resetLabel(offer, action);
             return `<div class="resource-offer"${readingKey('grant', offer.id, grant?.id)}>
                 <div>${note(detail ? `${stale ? 'Last known · ' : ''}${detail}` : '')}
-                    <div class="resource-offer-copy">${esc(resetEffect(offer, grant))}</div>${note(reason)}</div>
+                    <div class="resource-offer-copy">${esc(resetEffect(offer, grant))}</div>${reason}</div>
                 ${canReset && offer.id ? `<button type="button" class="btn btn-default" data-resource-reset="${esc(offer.id)}"${grant ? ` data-resource-grant="${esc(grant.id)}"` : ''} aria-disabled="${Boolean(action.busy || unavailable)}"${unavailable ? ' disabled' : ''}>${esc(label)}</button>` : ''}
             </div>`;
         }).join('');
         return `<div class="resource-reset-offer"${readingKey('reset', offer.id)}><div class="resource-offer-title">${esc(offer.label)}</div>
-            ${note(availability)}${note(readableDetail(offer.reason))}${note(offer.resets_at ? `Available again ${dateText(offer.resets_at)}` : '')}
+            ${note(availability)}${saidNote(readableDetail(offer.reason))}${note(offer.resets_at ? `Available again ${dateText(offer.resets_at)}` : '')}
             ${controls}</div>`;
     }).join('');
     return offers + note(resourceFacetNote(facet, { known, lastKnown, label: 'Resets' }), readingKey('facet', 'resets'));
@@ -272,9 +281,9 @@ function resetMessage(action, busy, prefix = '') {
     const outcome = resetOutcome(action);
     if (!outcome) return '';
     return `<div class="resource-message ui-action-row" data-tone="${outcome.tone}" role="status"${readingKey('request', action.key)}>
-        <div class="settings-action-copy"><strong>${esc(prefix + outcome.title)}</strong><small>${esc(outcome.body)}</small>
-            ${note(readableDetail(action.receipt?.detail))}${note(readableDetail(action.receipt?.readback?.detail))}
-            ${prefix ? note(action.error) : ''}</div>
+        <div class="settings-action-copy"><strong>${esc(prefix + outcome.title)}</strong><small${outcome.literal ? ' data-i18n-authored' : ''}>${esc(outcome.body)}</small>
+            ${saidNote(readableDetail(action.receipt?.detail))}${saidNote(readableDetail(action.receipt?.readback?.detail))}
+            ${prefix ? saidNote(action.error) : ''}</div>
         ${resetRecoverable(action) ? `<button type="button" class="btn btn-default" data-recover-reset="${esc(action.key || '')}" aria-disabled="${Boolean(busy)}">${action.busy ? 'Checking…' : 'Check reset status'}</button>` : ''}</div>`;
 }
 
@@ -291,14 +300,14 @@ export function accountResourcesMarkup(row, payload, { quotaRead = READ_OK, acti
         ${resetMessage(action, action.busy)}
         ${earlier.length ? `<section class="resource-section"><h6>Earlier unresolved requests</h6>
             ${earlier.map((request, index) => resetMessage(request, action.busy, `Request ${index + 1}: `)).join('')}</section>` : ''}
-        ${action.error ? `<div class="resource-message" data-tone="warn" role="status">${esc(action.error)}${note('Showing last-known values. Other accounts are unchanged.')}</div>` : ''}
+        ${action.error ? `<div class="resource-message" data-tone="warn" role="status">${said(action.error)}${note('Showing last-known values. Other accounts are unchanged.')}</div>` : ''}
         ${action.refreshDone && !action.error ? note('Refresh completed. Each resource shows its own last successful observation.') : ''}
         ${row.enabled === false ? note('Disabled for automatic routing; account management remains available.') : ''}
         <div class="resource-columns"><section class="resource-section"><h6 data-resource-reading="included">Included usage</h6>${usageMarkup(row, payload, { known, lastKnown, nowMs })}</section>
             <section class="resource-section"><h6 data-resource-reading="balance">Balance and spending</h6>${balanceMarkup(resource, resourcesKnown)}</section></div>
         <section class="resource-reset-section"><h6 data-resource-reading="resets">Reset options</h6>${offersMarkup(resource, { known: resourcesKnown, lastKnown, canReset: capabilities.reset, action })}</section>
         <div data-account-credits>${accountCreditsMarkup(row, credits, { panelId: resourcePanelId(row) })}</div>
-        ${(resource?.diagnostics?.value || []).map(item => note(readableDetail(item.detail), readingKey('diagnostic', item.code))).join('')}
+        ${(resource?.diagnostics?.value || []).map(item => saidNote(readableDetail(item.detail), readingKey('diagnostic', item.code))).join('')}
         ${provenanceMarkup(row, payload, resource, action, credits)}
         ${!capabilitiesKnown ? note('Account resource capabilities could not be checked.')
             : !capabilities.read ? note('This engine does not expose account resources. Existing account actions remain available.') : ''}`;
@@ -311,13 +320,14 @@ export async function confirmAccountReset(row, offer, grant, {
     const target = targetFor(row);
     const prior = store.resourceAction(target);
     if (prior.busy) return false;
-    const previous = prior.request ? `${resetOutcome(prior).title}. This starts a separate request and may use an additional reset. ` : '';
+    const previous = prior.request ? `${tx(`${resetOutcome(prior).title}. This starts a separate request and may use an additional reset.`)} ` : '';
     const answer = await dialogImpl({
-        title: `${prior.request || offer.kind === 'session_refill' ? resetLabel(offer, prior) : offer.label} for ${accountName(row)}?`,
-        body: `${previous}${resetEffect(offer, grant)} This uses the selected reset resource and cannot be undone.`,
+        title: fmt('{action} for {account}?', { account: accountName(row),
+            action: { own: prior.request || offer.kind === 'session_refill' ? resetLabel(offer, prior) : offer.label } }),
+        body: fmt('{previous}{effect} This uses the selected reset resource and cannot be undone.', { previous, effect: { own: resetEffect(offer, grant) } }),
         confirmLabel: resetLabel(offer, prior),
         details: { summary: 'Selected account and resource', rows: [
-            { label: 'Account', value: `${row.harness} / ${row.profile_id}` },
+            { label: 'Account', value: `${row.harness} / ${row.profile_id}`, authored: true },
             { label: 'Reset', value: grant?.label || offer.label },
         ] },
     });

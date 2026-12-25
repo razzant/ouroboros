@@ -18,7 +18,7 @@
 import { writeText } from './kept_rows.js';
 import { RESTART_LABEL } from './claudexor_restart.js';
 import { CLAUDE_SOURCE_ID, mountClaudeModelSource } from './claude_model_source.js';
-import { revealAccountResources } from './account_resources.js';
+import { quotedHtml, revealAccountResources } from './account_resources.js';
 import { FACET_ACCOUNTS, FACET_CATALOG, FACET_QUOTA, READ_OK, accountRows, claudexorStatus, familyLabel,
     quotaWindowCoversText, quotaWindowIsGeneral } from './claudexor_status_store.js';
 import { accountGroups, daemonAnswered, destroyHarnessAccounts, familyAction, initHarnessAccounts, needsSignIn, quotaSummary,
@@ -131,7 +131,7 @@ export function providerRowFacts(group, { accountsRead = READ_OK, asked = true, 
     // or a family without accounts, says the press itself.
     if (press) return say(total && !group.programOnly && asked ? `${familyLine()} · ${press}` : press,
         total && !group.programOnly && asked ? signInChip() : null);
-    if (absence && !total) return say(absence);
+    if (absence && !total) return { ...say(absence), ...(reason ? { quoted: reason } : {}) };  // the engine's own words, never translated
     // Installed here, the program is found again by its version; where that reading no longer stands, the head
     // speaks what was read, in the past tense, instead of a state that refused or shortened reading cannot support.
     if (group.programOnly) return say(maintenanceVersionLine(program, { inspectionError: lastKnown }));
@@ -219,12 +219,12 @@ let pressed = null;
 function providerHeadHtml(group, facts) {
     // The press names its program for a reader who meets the button alone; its page does the work (familyAction).
     const act = facts.action ? `<button type="button" class="btn btn-default btn-sm" data-program-install="${escapeHtml(group.harness)}"${facts.action.connect ? ' data-connect' : ''}
-            aria-label="${escapeHtml(`${facts.action.label} ${group.label}`)}">${escapeHtml(facts.action.label)}</button>` : '';
+            aria-label="${escapeHtml(fmt(`${facts.action.label} {name}`, { name: group.label }))}">${escapeHtml(facts.action.label)}</button>` : '';
     return `<div class="ui-row settings-head" data-row-key="${escapeHtml(group.harness)}" data-entry-id="${escapeHtml(group.harness)}" data-open-path="accounts/${encodeURIComponent(group.harness)}">
         <span class="settings-head-glyph" aria-hidden="true">${providerMarkHtml(group.harness)}</span>
         <button type="button" class="settings-head-open ui-hit-area" data-entry-open>
             <span class="ui-row-title">${escapeHtml(group.label)}${chipHtml(facts.chip)}</span>
-            <span class="ui-row-meta">${escapeHtml(facts.meta)}</span>
+            <span class="ui-row-meta">${quotedHtml(facts.meta, facts.quoted)}</span>
         </button>
         <div class="ui-row-actions">${act}${CHEVRON}</div>
     </div>`;
@@ -232,7 +232,7 @@ function providerHeadHtml(group, facts) {
 
 // A key with a switch says where its press leads right after its title; a fixed key keeps its sign at the end.
 function keyHeadHtml(head) {
-    const use = head.fixed ? '' : `<label class="ui-switch"><input type="checkbox" role="switch" data-entry-switch aria-label="${escapeHtml(`Use ${head.title}`)}">`
+    const use = head.fixed ? '' : `<label class="ui-switch"><input type="checkbox" role="switch" data-entry-switch aria-label="${escapeHtml(fmt('Use {name}', { name: head.title }))}">`
         + '<span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>';
     return `<div class="ui-row settings-head" data-row-key="${escapeHtml(head.id)}" data-entry-id="${escapeHtml(head.id)}" data-open-path="${escapeHtml(head.path)}" data-edit-revision="${escapeHtml(head.revision || '')}">
         <span class="settings-head-glyph" aria-hidden="true">${providerIconHtml(head.card) || KEY_GLYPH}</span>
@@ -272,7 +272,8 @@ export function otherKeyRows(settings = {}, skills = []) {
         }
     }
     const asked = [...askers.keys()].sort((a, b) => a.localeCompare(b))
-        .map((key) => storedKeyRow(key, `Asked by ${askers.get(key).filter(Boolean).join(', ') || 'a skill'}`));
+        .map((key) => [key, askers.get(key).filter(Boolean).join(', ')])
+        .map(([key, names]) => storedKeyRow(key, names ? fmt('Asked by {names}', { names }) : 'Asked by a skill'));
     const own = (Array.isArray(settings?._meta?.custom_secret_keys) ? settings._meta.custom_secret_keys : [])
         .filter((key) => !askers.has(key) && !base.has(key)).map((key) => storedKeyRow(key, 'Your own key'));
     return [rowById('GITHUB_TOKEN'), rowById('GITHUB_REPO'), ...asked, ...own];
@@ -376,7 +377,7 @@ function mountList(container, { ctx = {} }) {
             if (gone) return;
             waking = false;
             if (!woke?.ok) {
-                findError = `Could not start the agent daemon: ${woke?.error || 'request failed'}`;
+                findError = fmt('Could not start the agent daemon: {error}', { error: woke?.error || { own: 'request failed' } });
                 finding = false; paintProviders();
                 return;
             }
@@ -579,7 +580,7 @@ function mountList(container, { ctx = {} }) {
         say(note, { added = '', other = false, warning = '' } = {}) {
             reveal = added;
             setResult(find(other ? '[data-other-result]' : '[data-entry-result]'),
-                warning ? { text: `${note} ${warning}`, tone: 'warn' } : { text: note, tone: 'ok' });
+                warning ? { text: fmt('{note} {warning}', { note, warning }), tone: 'warn' } : { text: note, tone: 'ok' });
         },
     };
     return { unmount() {
@@ -665,9 +666,12 @@ function mount(container, { path, row, ctx = {} }) {
     if (path === GITHUB_CODE_PATH) return mountGitHubOrigin(container, ctx);
     if (path === CUSTOM_KEY_PATH) return mountCustomKeyPage(container, { ctx, left: backToList(ctx, true) });
     if (path.startsWith('accounts/key/') || path === 'accounts/key') {
-        if (parseKeyPath(path)) {
+        const key = parseKeyPath(path);
+        if (key) {
+            const title = () => { if (key.name) ctx.setLiteralTitle?.(keyTitle(path)); };  // the owner's own label, never translated
+            title();
             const handle = mountKeyPage(container, { path, ctx, left: backToList(ctx) });
-            return handle.ready.then(() => handle);  // the shell titles the page once the read names its key
+            return handle.ready.then(() => { title(); return handle; });  // titled again once the read names its key
         }
         container.innerHTML = '<p class="settings-page-lead">No provider has this name.</p>';
         return null;

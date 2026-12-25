@@ -6,14 +6,14 @@
 // that is connected already shows its own notes, and only the changes ticked there are saved, under its revision.
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { withinRequestLifetime } from './api_client.js';
-import { tr, fmt } from './i18n.js';
+import { tr, tx, fmt } from './i18n.js';
 import { skillIconHtml } from './skill_presentation.js';
 import { PLACES_CHANGED_EVENT, connectPlace, connectorKey, connectorMatchesPlace, isOwnerBotPair, normalizePlace, readPlaceConnector, readPlaces, updatePlace } from './consciousness_api.js';
 import { authorWord } from './consciousness_words.js';
 import { openPlaceSheet, openSkillsFor, sheetShell, showSheet, statusLine } from './place_sheet.js';
 import {
     confirmedTelegramBot, createTelegramGroupsController, parseOwnerBotStatus, parseSeparateBotStatus,
-    parseTelegramGroupFeed, requestFailureText, telegramFacts, telegramGroupChoices, telegramGroupsEntryHtml, telegramGroupsHtml,
+    parseTelegramGroupFeed, requestFailure, requestFailureText, telegramFacts, telegramGroupChoices, telegramGroupsEntryHtml, telegramGroupsHtml,
     validatedTelegramInviteUrl,
 } from './telegram_groups_connect.js';
 
@@ -23,7 +23,7 @@ export {
 };
 
 // Where a new place lands, in the host's words for the switch as it stands (consciousness_view.connect_note).
-const silentCopy = (view) => (view?.connectNote ? tr(view.connectNote, view.connectNote)
+const silentCopy = (view) => (view?.connectNote ? tx(view.connectNote, view.connectNote)
     : tr('places.connect.silent', 'It starts Silent: it hears and thinks there and sends nothing until you make it Active.'));
 const wordsExample = () => tr('circles.words.example', 'A team chat: answer when asked; keep money and private matters out; bring me what matters.');
 /** The owner-words field of a circle or of a new place: the owner's voice, an example as its placeholder. */
@@ -139,7 +139,7 @@ function whereHtml(view) {
     return `<section class="place-sheet-section">
         <div class="place-sheet-actions">${button('back', tr('places.connect.back', 'Back'))}</div>
         <h3>${tr('places.where', 'Where')} · <span data-i18n-authored>${escapeHtml(connector.label)}</span></h3>
-        ${readiness ? statusLine(readiness.authored ? readiness : { ...readiness, text: tr(`places.readiness.${readiness.text}`, readiness.text) }) : ''}
+        ${readiness ? statusLine(readiness.authored ? readiness : { ...readiness, text: tx(readiness.text, `places.readiness.${readiness.text}`) }) : ''}
         <p class="place-sheet-note">${silentCopy(view)}</p>
         ${circlePickerHtml(view)}
         ${note ? `<p class="place-sheet-note" role="status">${escapeHtml(note)}</p>` : ''}
@@ -177,7 +177,7 @@ export function connectListHtml(view = {}) {
         ${circlePickerHtml(view)}
         <div class="place-accounts">${tgGroupsRowHtml}${ordinaryConnectors.map((connector) => {
             const n = places.filter((place) => connectorMatchesPlace(connector, place)).length;
-            const readiness = connector.readiness && connector.readiness.tone !== 'ok' ? tr(`places.readiness.${connector.readiness.text}`, connector.readiness.text) : '';
+            const readiness = connector.readiness && connector.readiness.tone !== 'ok' ? tx(connector.readiness.text, `places.readiness.${connector.readiness.text}`) : '';
             const state = offline(connector) ? (readiness || tr('places.connector.state.off', 'Off'))
                 : n ? fmt(n === 1 ? 'Connected · {n} place' : 'Connected · {n} places', { n }) : tr('places.connector.state.none', 'Not connected');
             const tone = offline(connector) ? (readiness ? connector.readiness.tone : 'muted') : n ? 'ok' : 'muted';
@@ -407,7 +407,7 @@ export function openConnectPlace({ returnFocus = document.activeElement, read = 
                 await checkTelegramConnect();
                 return;
             }
-            view.status = { text: requestFailureText(error), tone: 'error' };
+            view.status = requestFailure(error);
         } finally { view.busy = false; paint(); }
     };
     const tgController = createTelegramGroupsController({
@@ -466,7 +466,7 @@ export function openConnectPlace({ returnFocus = document.activeElement, read = 
                 await refreshCirclesForMissing(generation);
                 return;
             }
-            view.status = { text: requestFailureText(error), tone: 'error' };
+            view.status = requestFailure(error);
         } finally { view.busy = false; paint(); }
     };
     const loadChoices = async () => {

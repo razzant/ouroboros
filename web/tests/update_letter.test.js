@@ -733,7 +733,7 @@ test('the review history of the update on offer is one summary with its items, w
     assert.equal(described.over, line);
     assert.equal(described.overCounted, true);
     // Counted once by the summary, named once by its items: the summary names no commit, an item counts nothing.
-    assert.deepEqual(described.overItems, [{ label: 'mmmmmmmm', value: 'merge\nMerged over a review FAIL.' }]);
+    assert.deepEqual(described.overItems, [{ label: 'mmmmmmmm', value: 'merge\nMerged over a review FAIL.', commit: true }]);
     // No description yet: the section shows for the update on offer, and the summary with it.
     const bare = updateLetterView({ ...AVAILABLE, letter: { state: 'none', text: '', checked_key: range, qualification: facts } });
     assert.equal(bare.state, 'empty');
@@ -883,7 +883,7 @@ test('the description section keeps one compact action and a quiet Rewrite outsi
     // The body's one length control sits under it: the first part reads at once, Read all opens the rest.
     assert.match(card, /<button type="button" class="btn btn-ghost btn-sm ui-list-more" id="updates-letter-more" aria-expanded="false" aria-controls="updates-letter-body" hidden>Read all<\/button>/);
     // The note's words are the live region; the door to the running task's card sits beside it, outside it.
-    assert.match(card, /<div class="updates-letter-note" id="updates-letter-note-line" hidden><span id="updates-letter-note" role="status" aria-live="polite"><\/span> <span id="updates-letter-task"><\/span><\/div>/);
+    assert.match(card, /<div class="updates-letter-note" id="updates-letter-note-line" hidden><span id="updates-letter-note" data-i18n-skip role="status" aria-live="polite"><\/span> <span id="updates-letter-task"><\/span><\/div>/);
     // Which text this is and who writes are read before the text itself: the note line precedes the body.
     assert.ok(card.indexOf('id="updates-letter-note-line"') < card.indexOf('id="updates-letter-body"'));
     // Which notes draw it and where a press lands: tests/test_update_description_browser.py, through app.js.
