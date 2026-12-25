@@ -17,7 +17,9 @@ room or of a reader's page did. Two sections moved on 24.12.2026, compared line 
 until I tell them: the floor note says how theirs in other rooms leave (``alpha.fit.max.max``), and the listing of
 conversations no longer counts them among the words that await a page (``read.rooms``). With them, field by field against
 the development branch: the version of the forms and the order of the elements in each tight fit's receipt, and in Main's
-captured room the number of its last told reply (``replied``). No text of a view did.
+captured room the number of its last told reply (``replied``). No text of a view did. One section moved on 26.12.2026,
+compared line by line: where Low cuts for the window, my last reply stands whole in the room kept for the work instead of
+in a range line (``main.fit.low.max``).
 """
 from __future__ import annotations
 
@@ -54,7 +56,7 @@ DAY0 = {
     "main.at.story_openings": "a054f2e7e59c342a7dd6", "main.at.protected_replies": "c660b816ccd28d8b6a27",
     "main.at.story_count": "23169a9df237cad1b2b4", "main.at.room_ranges": "855617f258a0470bc425",
     "main.at.owner": "3e6688dffdf6a886a647", "main.fit.max.max": "764c8b8fa94276d89787",
-    "main.fit.low.max": "b0333c4bcc13d53f5f05", "main.fit.low.low": "f9c293ba278ff7b72886",
+    "main.fit.low.max": "83a81290c496ac94d966", "main.fit.low.low": "f9c293ba278ff7b72886",
     "main.fit.nano.nano": "76c498ab3effcad0e699", "alpha.elements": "708a1808cd9d06970009",
     "alpha.at.remote_told": "242010961b86880a1439", "alpha.at.remote_gists": "1587cfe054a74a5d60d4",
     "alpha.at.remote_all": "2cb4bc7233a30290dc72", "alpha.at.remote_last": "fc98fd3b1367278953fc",

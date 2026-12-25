@@ -427,6 +427,14 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
     return current
 
 
+def work_room_replies(snapshot, table):
+    """The forms of my replies here that may spend the work's room beside my human's words: one that passes those words
+    on, my last one, and each that their protected words answer."""
+    own = {r["address"] for r in (snapshot.room or {}).get("lane1", ()) if r.get("protected_reply") or r.get("owner_quoted")}
+    return {("F2", i) for i in table.ids.get("F2", ())
+            if i.removeprefix("bare:") in own or table.stages["F2", i] == "protected_replies"}
+
+
 def list_elements(snapshot):
     if not snapshot.holds("story"):  # a story whose conversations could not be read is drawn, so it gives way as ever
         return []

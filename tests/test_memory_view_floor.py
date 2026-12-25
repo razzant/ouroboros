@@ -173,6 +173,7 @@ def test_my_range_remembers_open_owner_words_but_not_unrelated_sealed_cuts():
 
 @pytest.mark.parametrize("lane1, owners", [
     ([{**syn.spoken(i, "human", 8_000), "owner_side": True} for i in range(3)], True),
+    ([{**syn.spoken(0, "ouroboros", 24_000), "protected_reply": True}], True),  # my last reply spends the same room
     ([syn.spoken(i, "ouroboros", 1_000) for i in range(400)], False),
 ])
 def test_the_start_room_notice_names_owner_words_only_when_they_keep_the_view_above_it(lane1, owners):

@@ -23,7 +23,7 @@ BREADTH = 40  # live rooms the breadth step adds at k=1, with a quarter as many 
 MORE_ROWS = 650  # open rows the rows step adds over the same rooms (B9's 650 -> 1,300, in the real turn)
 ARCHIVED = 40  # archived knowledge notes and old rescue snapshots the archive step adds at k=1
 RESCUE_AGE_SEC = 3 * 86_400.0  # an old restart's rescue snapshot: older than the health block's two hours
-CATALOGUE_WINDOW = 100_000  # tokens: tight for both root sizes, so a turn's start walks Max -> Low as a live install's does.
+CATALOGUE_WINDOW = 95_000  # tokens: tight for both root sizes, so a turn's start walks Max -> Low as a live install's does.
 WIDE_WINDOW = 1_000_000  # tokens: more than any view measured here fills, so a fit keeps Max (the stand's horizon)
 #                             Picked by hand: the tool schemas, the start's host sections and this fixture's history set the
 #                             band, and growth past it fails the Max -> Low precondition in test_cost_contract._build_work.
@@ -33,6 +33,9 @@ WIDE_WINDOW = 1_000_000  # tokens: more than any view measured here fills, so a 
 #                             Re-picked 04.12.2026 after #4818 cut the standing Low/Max schemas (~28K tokens): 126,000 then
 #                             kept Max at both sizes; Max still held at 109,000 and 112,000, 90,000 ran Nano, and both sizes
 #                             walked Max -> Low at 95,000, 100,000 and 106,000, so the middle of that band.
+#                             Re-picked 26.12.2026, before it failed: shorter tool texts had left Max's gate 596 tokens above
+#                             100,000 at both sizes. Max held at 101,500, 88,000 ran Nano, and both sizes walked Max -> Low at
+#                             every step from 89,000 to 100,500, so the middle of that band.
 
 
 def _author(task_id: str) -> Dict[str, Any]:
@@ -303,10 +306,11 @@ def grow_breadth(root: pathlib.Path, n: int) -> Dict[str, Any]:
 
 
 def grow_rows(root: pathlib.Path, n: int) -> Dict[str, Any]:
-    """n more open rows over the rooms already live; Main's newest of them is what its next turn must carry."""
+    """n more open rows over the rooms already live. Main holds the rows of every chat outside Projects
+    (``memory_inventory.rooms_of_row``), so the last row written here is the newest of its open conversation: what its
+    next turn must carry at any window. Chat 1's own rows come first and are the oldest of these, the first to yield."""
     rooms = [1] + [3000 + i for i in range(BREADTH)]
     rows = [row for i, chat_id in enumerate(rooms)
             for row in _rows(chat_id, n // len(rooms) + (i < n % len(rooms)), "more")]
     append_rows(root, rows)
-    main = [row["text"] for row in rows if row["chat_id"] == 1]
-    return {"rows": len(rows), "rooms": len(rooms), "main_newest": main[-1]}
+    return {"rows": len(rows), "rooms": len(rooms), "main_newest": rows[-1]["text"]}

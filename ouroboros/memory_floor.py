@@ -7,7 +7,7 @@ remote untold words, this room's final replies, remote last-gist counts and stor
 physical forms follow, with owner words last. The clean-start guard excludes emergencies
 when ordinary forms fit the same complete frame with the work room.
 After the start, automatic fitting narrows selected forms only for a physical deficit.
-This room's uncovered owner words may spend the work room.
+This room's uncovered owner words, and my replies they answer, may spend the work room.
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
                                     ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
-                                    take_last_forms)
+                                    take_last_forms, work_room_replies)
 from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
 from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
@@ -656,6 +656,9 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     # A Max view floored at my tellings keeps my human's words while the Body Map is whole: when the window cannot
     # hold it, the Map steps down to its parts first (the next frame), and only there may the window take them (4A).
     physical = None if floor is not None and floor_bound is None else allowances.get("physical")
+    if physical is not None and not saving and not (budget and floor is None):  # neither a refusal's deficit nor Nano's number
+        replies = work_room_replies(snapshot, table)  # "send this" needs its reply: the work's room alone never takes it
+        current = restore(snapshot, table, taken, [a for a in added if a[0] in replies], physical, current, level, measure, view_tokens)
     # A kept range may be mine: it cannot cover open owner words newly shortened by the window.
     # Sealed project words render separately; a range newly selected by the window may still grow.
     room = snapshot.room or {}
@@ -1170,8 +1173,8 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
                     if telling_floor or mode == "max" and (kept is None or start_work) else (None, frozenset()))
     size = lambda shown: tokens_of(mv.story_chars(snapshot, shown)) + tokens_of(mv.room_chars(snapshot, shown))
     room_bound = allowances["window"] if binds else allowances["margin"]  # a target's miss is its own fact, below
-    uncovered = uncovered_owner_rows(snapshot)
-    owned = {("F7", ident) for _step, ident, *_ in uncovered}  # level_with of every uncovered row, owner_note given
+    owned = {("F7", ident) for _step, ident, *_ in uncovered_owner_rows(snapshot)} | work_room_replies(
+        snapshot, _elements(snapshot))  # what may spend the work room: level_with of all of it, owner_note given
     def total(level, note):  # the whole request with this view and its receipt, as the target counts it
         return math.ceil((non_memory_tokens + measure_text(mv.story_chars(snapshot, level),
                                                            mv.room_chars(snapshot, level, floor_note=note))) * ratio) + (0 if binds else reserve)
@@ -1200,13 +1203,13 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
                      f"about {need:,}{telling}, "
                      f"{math.ceil(non_memory_tokens * ratio) + (0 if binds else reserve):,} with no memory at all.")
         if room_bound is not None and once(("size", id(snapshot), level), lambda: size(level)) > room_bound:
-            shown = set(dict(level.addressed).get("F7", ()))  # every uncovered owner row is an F7 element
-            held = [f"F7:{ident}" for _step, ident, *_ in uncovered if ident not in shown]
+            shown = {(step, ident) for step, ids in level.addressed for ident in ids}
+            held = [f"{step}:{ident}" for step, ident in sorted(owned - shown)]
             owners = held and once(("owners", id(snapshot), level), lambda: size(
                 level_with(snapshot, level, held, owner_note=True) if prices is None else once(  # from the last level's
                     ("owner levels", id(snapshot)), lambda: NormalizedLevels(_elements(snapshot), owned))(level))) <= room_bound
             note += "\nStart room is smaller than requested: " + (
-                "uncovered owner words remain in view; only physical pressure can turn their oldest rows into named addresses."
+                "uncovered owner words remain in view, and my replies they answer; only physical pressure can shorten them."
                 if owners else "what my memory shows even in its shortest forms exceeds it.")
         return note
     # The request owner measures JSON separators and rounding in the actual envelope, beside these two texts' characters.
