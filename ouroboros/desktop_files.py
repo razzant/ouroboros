@@ -95,7 +95,8 @@ def save_new(directory: pathlib.Path, filename: Any, write: Write) -> pathlib.Pa
 def open_copy(data_root: Any, filename: Any, write: Write) -> Dict[str, Any]:
     """The ``path`` of the one copy of this document to hand to another program, the copy opened before or a new one;
     whether the person has ``edited`` it, and what they saved ``beside`` it last under another name ("": nothing)."""
-    root, name = pathlib.Path(data_root) / OPENED_DIR, _leaf(filename)
+    name = _leaf(filename)
+    root = pathlib.Path(data_root) / OPENED_DIR
     with _whole(root, name, write) as staged:
         digest = _digest(staged)
         said = pathlib.PurePath(name)  # a leading dot would hide the folder

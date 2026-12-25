@@ -5,7 +5,6 @@ process effect); the window, renderer watch and indicator are stand-ins. No wind
 """
 from __future__ import annotations
 
-import ast
 import inspect
 import io
 import json
@@ -21,6 +20,7 @@ from ouroboros import launcher_background as lb
 from ouroboros import launcher_startup_failure
 from ouroboros.desktop_renderer import MAIN_FACE
 from ouroboros.launcher_startup_failure import CrashFuse, FailurePageApi, StartupFailure
+from tests._desktop_bridge import native_file_api
 from tests.test_launcher_handoff_stop import native_guard as native_guard
 
 URL = "http://127.0.0.1:8765"
@@ -440,15 +440,7 @@ def test_the_last_failed_start_keeps_its_exit_even_if_no_output_copy_started(tmp
 
 def test_the_main_windows_bridge_opens_the_one_fixed_logs_folder(tmp_path, monkeypatch):
     """The page's Open logs folder over the main window's bridge: no argument, so no target the page chooses."""
-    import launcher
-
-    node = next(node for node in ast.walk(ast.parse(inspect.getsource(launcher.main)))
-                if isinstance(node, ast.ClassDef) and node.name == "MainApi")
-    namespace = {"DesktopApi": launcher.DesktopApi, "FailurePageApi": FailurePageApi, "_log_dir": tmp_path,
-                 "_open_external_url": launcher._open_external_url, "_shell_facts": launcher._shell_facts,
-                 "background": None}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), "MainApi", "exec"), namespace)
-    api, opened = namespace["MainApi"](), []
+    (api, _digest), opened = native_file_api(1, FailurePageApi=FailurePageApi, _log_dir=tmp_path), []
     assert list(inspect.signature(api.open_logs_folder).parameters) == []
     monkeypatch.setattr(launcher_startup_failure, "open_path_external", opened.append)
     assert api.open_logs_folder() == {"ok": True} and opened == [tmp_path]
