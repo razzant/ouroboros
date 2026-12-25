@@ -658,6 +658,7 @@ def test_a_servers_own_failure_is_known_by_its_status_before_any_word(status, wo
     (403, {"error": {"message": "Forbidden"}}, "auth_error"),
     (403, {"error": {"message": "The model acme/billing-assistant-v2 needs access."}}, "auth_error"),
     (400, {"error": {"code": "unauthorized", "message": "The key was refused."}}, "auth_error"),
+    (400, {"error": {"code": "billing_not_active", "message": "Your account is not active."}}, "quota_exhausted"),
     (400, {"error": {"code": "billing_hard_limit_reached", "message": "Billing hard limit has been reached."}},
      "quota_exhausted"),
     (400, {"error": {"type": "invalid_request_error", "message": "Your credit balance is too low to access the API."}},

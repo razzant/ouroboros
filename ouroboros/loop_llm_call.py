@@ -496,7 +496,7 @@ _NON_RETRYABLE_PROVIDER_MARKERS = {
         "prefill", "unsupported", "invalid request", "400",
     ),
 }
-# Parts of names too (``billing_report``): in a sentence only the word itself counts, under a request's status only the whole code.
+# Parts of names too (``billing_report``): in a sentence only the word itself counts, and none beside a status of the request.
 _BARE_WORDS = frozenset({"billing", "unauthorized", "forbidden"})
 from ouroboros.failure_classification import (
     RECEIVED_SERVER_CODES,
@@ -645,7 +645,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         return LlmErrorClassification(kimi[0], transient, status_code, provider_code, reset_at=reset_at, said=kimi[1:],
                                       retry_after_sec=retry_after if transient else None)
     bare = _BARE_WORDS if status_code in (400, 404, 422) else ()
-    provider_kind = _fc_provider_code_kind(provider_code, _NON_RETRYABLE_PROVIDER_MARKERS, bare)
+    provider_kind = _provider_code_kind(provider_code)
     # Named codes and numeric auth/quota codes are typed authority. Only a
     # numeric code that maps to generic bad_request defers to the semantic body
     # classifiers below, which can distinguish output/context failures.
