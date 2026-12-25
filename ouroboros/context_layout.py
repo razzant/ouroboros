@@ -17,7 +17,7 @@ from __future__ import annotations
 import pathlib
 import posixpath
 import re
-from typing import Any, List, Mapping, Optional
+from typing import Any, Collection, List, Mapping, Optional
 
 from ouroboros.reference_books import ReferenceBook, overview_book
 
@@ -294,7 +294,8 @@ def task_design_navigation(ctx: Any, task: Mapping[str, Any]) -> str:
     return HostSection("design_bible", view, navigation)
 
 
-def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: str = "", lines: bool = True) -> str:
+def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: str = "",
+                    lines_of: Collection[str] | None = None) -> str:
     """The compact, CHAPTER-ADDRESSED view of one reference book.
 
     The authored introductions are the overview (there is no second editable
@@ -310,9 +311,10 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
     map for it. That is a fact about the revision, not a migration switch —
     callers declare the VIEW they want and both shapes answer.
 
-    ``lines`` false, for a reader who can neither open a file nor ask for lines (a change's packet): each chapter's
-    sections are named in one line (``PACKET_SECTIONS``, the packet says once that it is so). A plan's participant without tools names the lines he lacks
-    and the author attaches them, so his index keeps every range.
+    ``lines_of``, for a reader who can neither open a file nor ask for lines (a change's packet): only the chapters
+    at these paths, the ones the change touches, keep their headings with ranges, which place a hunk of the diff; of
+    the others one line names the sections (``PACKET_SECTIONS``). ``None`` keeps every range: a plan's participant
+    without tools names the lines he lacks, and the author attaches them.
     """
     if book.legacy:
         return generate_doc_nav_map(
@@ -322,7 +324,7 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
             instructions=instructions,
         )
     if not instructions and _plain_contents(book):
-        return _packet_book_index(book, inline=inline, lines=lines)
+        return _packet_book_index(book, inline=inline, lines_of=lines_of)
     return overview_book(
         book,
         lambda chapter: generate_doc_nav_map(
@@ -337,8 +339,8 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
 
 PACKET_INDEX = ("Indexes: `first-last title` per heading, inclusive lines of the file above; a heading within another's "
                 "range is its subheading. An introduction inlined above is not repeated.")
-# In a change's packet (``book_navigation``, ``lines`` false): said once, then one line for each chapter.
-PACKET_SECTIONS_ONLY = "Of a book's chapter the sections are named, without their lines and subheadings."
+# In a change's packet (``book_navigation``, ``lines_of``): said once, then one line for each chapter it does not touch.
+PACKET_SECTIONS_ONLY = "Of a chapter this change does not touch only the sections are named, without their lines."
 PACKET_SECTIONS = "Sections: {titles}"
 PACKET_CHAPTER_DIR = "Chapters in `{folder}/`:"
 PACKET_ATLAS = "Reference Atlas: not delivered in this packet; a seat without tools opens none of its documents."
@@ -362,16 +364,16 @@ def _plain_contents(book: ReferenceBook) -> bool:
         for item, link in zip(items, links))
 
 
-def _packet_book_index(book: ReferenceBook, *, inline: str = "", lines: bool = True) -> str:
+def _packet_book_index(book: ReferenceBook, *, inline: str = "", lines_of: Collection[str] | None = None) -> str:
     """The view a reader without tools gets: the same facts as the overview, each written once.
 
     The overview repeats each chapter's title and address (the contents list, the chapter heading, its source
     line, its map's heading) and spells the range convention on every heading. Here the contents list gives way
     to one line per chapter (title, the list's own wording where it differs, physical path); the entrypoint's
     other text, each authored introduction and every heading with its range stay verbatim, in the notation
-    ``PACKET_INDEX`` states once for the packet. ``lines`` false names a chapter's sections in one line instead: an
-    address nobody can follow would only take room from the change, and more of it with every heading of the books
-    (``book_navigation``). An introduction is skipped only when ``inline`` (the text the same
+    ``PACKET_INDEX`` states once for the packet. A chapter outside ``lines_of`` names in one line the headings that
+    stand under no other: an address nobody can follow would only take room from the change, and more of it with every
+    heading of the books (``book_navigation``). An introduction is skipped only when ``inline`` (the text the same
     packet already carries: a chapter inlined whole, a selected opening) holds it verbatim, so it is sent once.
     The entrypoint's Reference Atlas is one line here (``PACKET_ATLAS``): the resident Body Map carries it for a
     mind that can open its documents, and this reader can open none."""
@@ -397,8 +399,12 @@ def _packet_book_index(book: ReferenceBook, *, inline: str = "", lines: bool = T
         intro = [] if opening in inline else [opening]  # the packet already carries it (a whole or selected unit)
         address = chapter.source_path[len(folder) + 1:] if folder else chapter.source_path
         entries = _nav_entries(chapter.text)
-        titles = "; ".join(name for level, name, _first, _last in entries if level <= 3)
-        headings = _nav_lines(entries, compact=True) if lines else [PACKET_SECTIONS.format(titles=titles)] if titles else []
+        if lines_of is None or chapter.source_path in lines_of:
+            headings = _nav_lines(entries, compact=True)
+        else:
+            top = [name for _level, name, first, _last in entries
+                   if not any(other < first <= last for _l, _n, other, last in entries)]
+            headings = [PACKET_SECTIONS.format(titles="; ".join(top))] if top else []
         rows.append("\n".join([f"{title}{listed_as}: {address}", *intro, *headings]))
     return "\n".join(rows)
 

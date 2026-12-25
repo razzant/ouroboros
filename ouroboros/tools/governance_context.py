@@ -300,13 +300,13 @@ def _book_sources(book) -> tuple:
 
 
 def _book_navigation(repo_dir: Path, book_id: str, book, load_doc, *, instructions: bool = True,
-                     inline: str = "") -> str:
+                     inline: str = "", touched: Iterable[str] = ()) -> str:
     from ouroboros.context_layout import book_navigation, generate_doc_nav_map
     from ouroboros.reference_books import BOOK_ENTRYPOINTS
 
     entrypoint = BOOK_ENTRYPOINTS[book_id]
     if book is not None:
-        return book_navigation(book, instructions=instructions, inline=inline, lines=instructions)
+        return book_navigation(book, instructions=instructions, inline=inline, lines_of=frozenset(touched))
     # No book: map whatever the entrypoint reader returns, so the document stays
     # named and addressable even when its membership cannot be assembled.
     text = load_doc(repo_dir, entrypoint, on_missing="explicit")
@@ -849,7 +849,7 @@ def governance_context(
         f"{PACKET_INDEX} {PACKET_SECTIONS_ONLY}" if packet else "",
         _left_out_line(left_out, inline_texts) if packet else "",
         design_map,
-        *(_book_navigation(root, book_id, book, load_governance_doc, instructions=not packet,
+        *(_book_navigation(root, book_id, book, load_governance_doc, instructions=not packet, touched=touched,
                            inline="\n".join(text for _title, text in tier1 + selected)) for book_id, book in ((DEVELOPMENT_BOOK_ID, dev_book),
                                                                                   (ARCHITECTURE_BOOK_ID, arch_book))),
     ])
