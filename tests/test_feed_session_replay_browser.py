@@ -136,6 +136,24 @@ KEY_DONE = """() => {
         scrolls: run.scrolls.map(since), writes: run.writes.map(since), grownAt: since(run.grownAt),
         grown: run.above.getBoundingClientRect().height - run.aboveHeight};
 }"""
+# The app's own writes of the feed's scroll while a wheel turns: how many frames before each the wheel or the feed last
+# moved. A write between a trackpad's steps leaves WebKit's page and screen at different places (bug 262287).
+WHEEL_WRITES = """sel => {
+    const feed = document.querySelector(sel), run = window.__wheelWrites = {feed, still: Infinity, writes: []};
+    for (const type of ['wheel', 'scroll']) feed.addEventListener(type, () => { run.still = 0; }, {passive: true});
+    const frame = () => { run.still++; if (!run.done) requestAnimationFrame(frame); };
+    requestAnimationFrame(frame);
+    const slot = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    const noted = write => function (...rest) { run.writes.push(run.still); return write.apply(this, rest); };
+    for (const name of ['scrollBy', 'scrollTo', 'scroll']) feed[name] = noted(Element.prototype[name]);
+    Object.defineProperty(feed, 'scrollTop', {configurable: true, get: slot.get, set: noted(slot.set)});
+}"""
+WHEEL_WRITES_DONE = """() => {
+    const run = window.__wheelWrites;
+    run.done = true;
+    for (const name of ['scrollBy', 'scrollTo', 'scroll', 'scrollTop']) delete run.feed[name];
+    return run.writes;
+}"""
 # The reader's own scroll back to where a key started (a wheel's, so the app reads it as the reader's).
 BACK = """([sel, top]) => {
     const feed = document.querySelector(sel);
@@ -317,6 +335,8 @@ class Player:
         # step taken with its picture in (the reader requires one).
         photo, release, loaded = event.get('image'), event.get('at', 1), None
         src = [self.feed(self.reader.room), photo_url(photo)] if photo else None
+        if photo:
+            self.page.evaluate(WHEEL_WRITES, src[0])
         for step in range(1, steps + 1):
             if photo and step > release and loaded is None and self.page.evaluate(LOADED, src):
                 loaded = step
@@ -327,7 +347,7 @@ class Player:
         if photo:
             self.page.wait_for_function(LOADED, arg=src)
         self.rest(self.reader.room)
-        return {'loaded_at_step': loaded, 'steps': steps} if photo else None
+        return {'loaded_at_step': loaded, 'steps': steps, 'writes': self.page.evaluate(WHEEL_WRITES_DONE)} if photo else None
 
     def _swipe(self, event):
         dy = event['swipe']

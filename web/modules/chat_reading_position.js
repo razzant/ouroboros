@@ -28,7 +28,9 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         return result;
     };
     const put = (top) => scrollWrite(() => { feed.scrollTop = top; });
-    const shift = (by) => scrollWrite(() => feed.scrollBy(0, by));
+    // A position, never `scrollBy`: under a page zoom (the app's Interface size, Safari's own) WebKit scrolls the screen by
+    // the unzoomed way and the page by the zoomed one, and paints for the page's place while the screen shows another.
+    const shift = (by) => scrollWrite(() => feed.scrollTo({ top: feed.scrollTop + by }));
     const restore = (anchor, options) => scrollWrite(() => anchors.restore(anchor, options));
     // Where the feed is laid out in the page (its offsetTop up the offsetParent chain; a transform does not count): a
     // Project room's bar lies outside the feed's own offsetParent, so its offsetTop alone misses the bar entering the flow.
@@ -67,6 +69,10 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     const dragged = () => Boolean(grip) && Math.abs(reached() - grip.at) > 1;
     const drags = () => (dragging === 'held' || dragging === 'released') && dragged();  // that drag still moves the feed
     const flight = () => dragging === 'owed' && owedBy === 'home';  // Home on its way to the feed's start
+    // A gesture's motion, or a rubber band, moves the feed: what the owner takes back is drawn, not written (settle, mutate,
+    // reflow). `entering`: the gesture being heard now, whose first step the engine may have scrolled before the page hears it.
+    let entering = false;
+    const travels = () => dragging === 'owed' || entering || Boolean(pulled());
     // The feed reaches from 0 to `end`. While the reader moves it, an engine also draws it pulled past either (a phone's or
     // a trackpad's rubber band), its scrollTop outside that range as the feed's scrolls report, and springs it back by
     // itself: no place it is scrolled to (`reached`), and a write would cut the spring short. A position past a limit no
@@ -130,7 +136,14 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         requestAnimationFrame(frame);
     };
     // The reader moves, and what the engine animates after it; a motion begun counts the scrolls that report it (pulled).
-    const stir = () => { if (!moving) motion = scrolls; moving = true; quiet = 0; watch(); };
+    // Steps that turn on against the feed's top move nothing: room taken back but still drawn above it (an older page landed
+    // on the way there) is written as at any rest, and the next step goes on into it.
+    const stir = () => {
+        if (!moving) motion = scrolls;
+        moving = true;
+        if (!(owedShift > 0 && reached() <= 0)) quiet = 0;
+        watch();
+    };
     const rest = () => {
         moving = false;
         if (dragging !== 'held') dragging = '';
@@ -164,7 +177,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // feed's top edge, and none at all in an engine without it. `lastPlace` is where the line read stood in the feed's
     // content when the owner last placed it, and whatever moved it since, beyond the feed's own scrolling, is geometry,
     // taken back by as much (`settle`): in the frame it happens (`listen`), or before the next read or write. While an
-    // animation the engine runs for the reader (a key's page, a finger's drag and fling) still moves the feed, the
+    // animation the engine runs for the reader (a key's page, a finger's drag and fling, a wheel) still moves the feed, the
     // take-back moves the feed's content instead (`owedShift`, style.css `--feed-owed`: its rows in the flow, its end with
     // them), for a write would stop that animation where it is (WebKit stops a key's page scroll at once). Once the feed
     // rests it is written into the feed's scroll in the task the content is put back (`pay`), so nothing moves on screen
@@ -588,7 +601,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             lastPlace = null;
             const before = reached(), clampedIn = before < was.top && before >= end() - 1;
             if (scrollNoted) return false;
-            if ((Math.abs(before - was.top) > 0.5 && !clampedIn) || (dragging === 'owed' && owedBy !== 'wheel') || pulled()) {
+            if ((Math.abs(before - was.top) > 0.5 && !clampedIn) || travels()) {
                 state.remember(true);
                 return false;
             }
@@ -616,14 +629,15 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         // end still holds the line by (`held`), as far as the feed now reaches.
         const debt = was.rest + grown + clamped, hold = moved ? 0 : was.held, want = debt + hold;
         if (!Math.round(debt) && !clamped && !(hold > 0.5 && limit - before > 0.5)) { was.rest = debt; return false; }
-        // Under an animation a key or a finger still owes (a wheel's steps are none), or a rubber band, what moved the
-        // line is drawn (the feed's content moved, not its scroll) and written once the feed rests (pay), for a write
-        // would stop it.
-        const drawing = (dragging === 'owed' && owedBy !== 'wheel') || Boolean(pulled());
-        // By as much, never to a position: an engine scrolling off the main thread may have applied a step the page has
-        // not heard of yet, and a position written over it would take that step back. Taken back in the frame the growth
-        // is laid out, before it is painted, in whole pixels. No further than the feed reaches: a write that moves nothing
-        // still stops a scroll the engine animates (chat_render_batch.js), and what is drawn takes the end with it.
+        // While a gesture still moves the feed (a key's page, a finger's fling, a wheel's steps and a trackpad's glide,
+        // which arrives as them), or a rubber band, what moved the line is drawn (the feed's content moved, not its
+        // scroll) and written once the feed rests (pay). A write would stop the motion, or cross a step the engine has
+        // already scrolled and the page has not heard of: WebKit then keeps the page's place and the screen's apart, a
+        // blank band where nothing was painted, until the reader scrolls again (bugs.webkit.org 262287).
+        const drawing = travels();
+        // Taken back in the frame the growth is laid out, before it is painted, in whole pixels. No further than the feed
+        // reaches: a write that moves nothing still stops a scroll the engine animates (chat_render_batch.js), and what is
+        // drawn takes the end with it.
         const reach = drawing ? drawable(Math.round(want))
             : Math.round(Math.max(-before, Math.min(Math.round(want), limit - before)));
         if (reach && drawing) draw(owedShift + reach);
@@ -911,7 +925,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // The animation a gesture still owes scrolls to, and a rubber band, are the reader's: a resize neither
             // writes under them (a write stops it short) nor ends them, so its own last scroll still decides following.
             // The resize lays out once the feed rests, no part of the gesture.
-            if (dragging === 'owed' || pulled()) { relayout = true; watch(); return; }
+            if (travels()) { relayout = true; watch(); return; }
             if (dragging === 'released') dragging = ''; // a resize is no part of a released drag
             if (intent) { if (visible()) settledBox = feedBox(); state.position(); return; }
             if (!visible()) return;
@@ -1068,7 +1082,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                         draw(0);  // the end is the place
                         if (forceFollow || height !== feed.scrollHeight) put(feed.scrollHeight);
                         else if (reached() !== top) put(top);
-                    } else if (dragging === 'owed' || pulled()) {
+                    } else if (travels()) {
                         // Under an animation or a rubber band the write's shift is drawn, as geometry's (settle), and
                         // written once the feed rests; Home, landing on the feed's start, keeps nothing on its way.
                         const shift = flight() ? 0 : drawable(Number.isFinite(moved) ? moved : unappliedShift(anchor));
@@ -1162,10 +1176,8 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // (a link dragged, a Ctrl+click on macOS), so either lets every press go.
             const takeover = ['dragstart', 'contextmenu'];
             // What the engine animates after a gesture owes it the feed's scrolls, a write would stop it short: down until
-            // the feed's end, which then follows; up, a key's or a finger's while above the feed's top (a wheel's steps
-            // are no animation a write stops).
-            const owes = (type, direction) => end() > 0
-                && (direction > 0 ? !state.nearBottom() : type !== 'wheel' && reached() > 0);
+            // the feed's end, which then follows; up, while below the feed's top.
+            const owes = (direction) => end() > 0 && (direction > 0 ? !state.nearBottom() : reached() > 0);
             const gesture = event => {
                 if (event.type === 'pointerup' || event.type === 'pointercancel' || takeover.includes(event.type)) {
                     // Released, a press on the feed itself decides by where its drag leaves the feed, or keeps what it
@@ -1279,7 +1291,8 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     && owedLimit > 0 && !unplaced && !relayout && focusFrom === null
                     && settledBox === feedBox() && owedLimit === end() && reached() >= Math.max(edge, state.top) - 1
                     && !nestedScroller(origin, 0) ? owedLimit : null;
-                state.cancel(by !== 'home');
+                entering = by !== 'home' && owes(direction);
+                try { state.cancel(by !== 'home'); } finally { entering = false; }
                 // A gesture toward an end already followed never leaves it. A reply can move that end
                 // before the gesture's frame, even when the feed was too short to scroll at all.
                 state.stick = direction > 0 && follow && sticking && !leftEnd(continuingGlide);
@@ -1293,7 +1306,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     && (sticking || (end() > 0 && (kept || state.nearBottom()))) ? feedBox() : null;
                 standing = atEnd ? `${generation} ${atEnd}` : '';
                 state.ownMove = true;
-                if (owes(event.type, direction)) {
+                if (owes(direction)) {
                     dragging = 'owed'; owedBy = by; owedDir = direction; owedLimit = wheelLimit;
                 }
                 const token = generation, own = ++gestures, since = event.timeStamp;
@@ -1324,7 +1337,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     }
                     // A key, wheel or swipe the engine animates may still be moving the feed: like a released drag, its own
                     // later scrolls decide until the feed rests.
-                    if (owes(event.type, direction)) {
+                    if (owes(direction)) {
                         if (dragging !== 'owed') { dragging = 'owed'; owedBy = by; owedDir = direction; }
                         if (direction > 0 && !unplaced && feedBox() === settledBox) owedLimit = end();
                     } else if (dragging === 'owed') dragging = '';

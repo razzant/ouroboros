@@ -615,7 +615,7 @@ for (const minute of ['05', '15']) {
         const scale = 1.5, rowHeight = 40, edge = 50, at = min => `2026-12-15T10:${min}:00+00:00`;
         box.dataset.placeBody = ''; box.append(host); f.doc.body.append(box);
         Object.assign(box, { clientTop: 2, clientHeight: 65, offsetHeight: 70,
-            getBoundingClientRect: () => ({ top: edge, height: 70 * scale }), scrollBy: (_x, dy) => { box.scrollTop += dy; } });
+            getBoundingClientRect: () => ({ top: edge, height: 70 * scale }), scrollTo: ({ top }) => { box.scrollTop = top; } });
         const feed = () => host.querySelector('[data-history-messages]');
         const offset = () => 100 + (host.querySelector('[data-history-status]').textContent ? 12 : 0);
         Object.defineProperty(box, 'scrollHeight', { get: () => offset() + rowHeight * feed().children.length });
