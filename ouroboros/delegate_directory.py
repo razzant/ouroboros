@@ -116,12 +116,10 @@ def run_folder_parameters(whose: str, waits: str, without_right: str = "") -> di
     ``without_right`` what a task that may not write gets."""
     return {
         "workspace": {"type": "string", "enum": ["copy", IN_PLACE], "description": (
-            f"{whose} that writes in Git. copy: it works in a private copy, and what it brings waits {waits}. in_place: "
-            "it edits the folder its task may write; nothing waits, only Git takes the edits back, and they mix with those of "
-            "anyone else who writes there. Omitted: copy, except in the folder of a self_worktree helper, a private copy already: "
-            "there in_place, unless another run may still be writing in it, the continued run had a copy, or it is a copy of my "
-            "body and the helper may not change protected files. A copy there lets this one run be rejected whole, and two runs "
-            "write side by side.")},
+            f"{whose} that writes in Git. copy: in a private copy; what it brings waits {waits}. in_place: in the folder its task may "
+            "write; only Git takes the edits back, and they mix with anyone else's there. Omitted: copy, but in_place in a "
+            "self_worktree helper's private copy, unless another run may still write there, the continued run had a copy, or my "
+            "body's protected files are closed to the helper. A copy there keeps one run's work apart.")},
         "directory_strategy": {"type": "string", "enum": ["direct", "copy"], "description": (
             f"{whose} that writes in a folder without Git. direct (default): it edits the files themselves, and nothing takes "
             "that back whole. copy: it works on copies of the scope_paths, and what it brings waits to be applied." + without_right)},
