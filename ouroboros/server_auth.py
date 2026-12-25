@@ -644,8 +644,6 @@ async def authenticate_peer_scope(
     require a direct local connection (``require_direct``). ``door`` (one of ``PEER_DOORS``; by default the main
     port or the plain door) is stamped on the scope, and a link key counts only at a door its link uses.
     """
-    from ouroboros import peer_link_store, peer_links
-
     door = door or ("main" if not door_only else "win_plain" if require_direct else "uds_plain")
     scope[PEER_DOOR_KEY] = door
     headers = _headers_map(scope)
@@ -678,6 +676,8 @@ async def authenticate_peer_scope(
         scope["ouroboros_caller"] = {"kind": "invite", "door_only": bool(door_only), "door": door}
         await app(scope, receive, send)
         return True
+    from ouroboros import peer_link_store, peer_links  # here: every page's request, a Panic too, passes above
+
     try:
         caller = await asyncio.to_thread(peer_links.authenticate, root, presented)
     except peer_link_store.PeerLinkError as exc:

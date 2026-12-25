@@ -16,7 +16,8 @@ from starlette.background import BackgroundTask
 
 from ouroboros import deployment_policy as _deployment_policy, get_version
 from ouroboros.gateway._helpers import (boot_precondition, json_error, json_exception, request_drive_root,
-                                        request_json_or, request_repo_dir, run_sync_to_completion, unopened_error)
+                                        request_json_or, request_repo_dir, run_sync_to_completion, take_panic,
+                                        unopened_error)
 from ouroboros.gateway.ws import broadcast_ws_sync
 from ouroboros.gateway import update_progress
 from ouroboros.git_observation import local_git_objects
@@ -189,25 +190,26 @@ async def api_command(request: Request) -> JSONResponse:
     try:
         body = await request.json()
         cmd = body.get("cmd", "")
-        panic = read_command(cmd).name == "/panic"
-        # A real emergency stop outranks the note door: a body carrying an actual `/panic` command is handled as
-        # the command whatever else it names, while a note's own words (a `/panic` inside `text`) stay literal data.
-        if "author" in body and not panic:  # an agent's note: literal text, never a command (§15)
+        # A real emergency stop outranks the note door and every load: a body carrying an actual `/panic` command is handled
+        # as the command whatever else it names, while a note's own words (a `/panic` inside `text`) stay literal data.
+        if read_command(cmd).name == "/panic":
+            from ouroboros.server_control import PANIC_UNCONFIRMED
+            surface = body.get("client_surface")
+            saved = await take_panic(request, cmd, "web_ui_http" if isinstance(surface, dict) else "other_http", surface)
+            if saved:
+                return JSONResponse({"status": "ok", "persisted": True})
+            return (json_error("Panic emergency owner is unavailable.", 503) if saved is None
+                    else json_error(PANIC_UNCONFIRMED, 503, code="panic_unconfirmed"))  # it runs either way
+        if "author" in body:  # an agent's note: literal text, never a command (§15)
             from ouroboros.gateway.agent_note import api_agent_note
             return await api_agent_note(request, body)
-        if panic:
-            from ouroboros.panic_source import source_evidence
-            surface = body.get("client_surface")
-            kind = "web_ui_http" if isinstance(surface, dict) else "other_http"
-            panic_evidence = source_evidence(request, kind, client_surface=surface)
-        else:
-            from ouroboros.peer_letter_reply import is_selection as selects_letter_part
+        from ouroboros.peer_letter_reply import is_selection as selects_letter_part
 
-            target = body.get("reply_to", "")
-            if selects_letter_part(target):
-                return json_error("Commands cannot reply to a letter part.", 400, code="peer_letter_reply_command", accepted=False)
-            if not isinstance(target, str):
-                return json_error("reply_to must be an address string", 400, accepted=False)
+        target = body.get("reply_to", "")
+        if selects_letter_part(target):
+            return json_error("Commands cannot reply to a letter part.", 400, code="peer_letter_reply_command", accepted=False)
+        if not isinstance(target, str):
+            return json_error("reply_to must be an address string", 400, accepted=False)
         if "cmd" not in body:  # neither a command nor a note (the author branch above took a note); an explicitly present empty cmd stays the old 200 no-op
             return json_error("cmd is required (an agent's note sends text and author)", 400, accepted=False)
         if cmd:
@@ -217,13 +219,6 @@ async def api_command(request: Request) -> JSONResponse:
                 bridge = get_bridge()
             except AssertionError:
                 bridge = None
-            if panic:
-                from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
-                if request_panic(bridge, cmd, evidence=panic_evidence, data_dir=(root := request_drive_root(request)),
-                                 startup_owner_command=getattr(request.app.state, "startup_owner_command", None)):
-                    return (JSONResponse({"status": "ok", "persisted": True}) if await panic_input_confirmed(data_dir=root)
-                            else json_error(PANIC_UNCONFIRMED, 503, code="panic_unconfirmed"))  # it runs either way
-                return json_error("Panic emergency owner is unavailable.", 503)
             if (refused := boot_precondition(body)) is not None:
                 return refused
             from supervisor.message_ingress import ui_control_fact
