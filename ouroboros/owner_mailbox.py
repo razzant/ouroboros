@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import pathlib
+import time
 import uuid
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -1327,6 +1328,18 @@ def drain_owner_entries(
             _read_status["read_failed"] = True
         log.debug("Failed to read mailbox for task %s", task_id, exc_info=True)
         return []
+
+
+def read_before_close(drive_root: pathlib.Path, task_id: str, seen_ids: Optional[set] = None, attempt_key: Any = None,
+                      *, _read_status: Dict[str, bool]) -> List[dict]:
+    """``drain_owner_entries`` before an answer leaves: a read that failed may hide the very words that answer has to
+    wait for, so it is tried twice more. Brief: the conversation's admission is locked meanwhile."""
+    for pause in (0.05, 0.15, 0):
+        entries = drain_owner_entries(drive_root, task_id, seen_ids, attempt_key, _read_status=_read_status)
+        if not _read_status.get("read_failed"):
+            break
+        time.sleep(pause)
+    return entries
 
 
 class OwnerMailboxPeek:

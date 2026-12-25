@@ -533,8 +533,10 @@ def test_cli_discovery_accepts_the_execution_token_sources(tmp_path, monkeypatch
 
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GH_TOKEN", raising=False)
-    monkeypatch.setattr(config, "load_settings", lambda: {"GITHUB_TOKEN": "fixture"} if token == "settings" else {})
-    if token != "settings":
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    if token == "settings":
+        config.SETTINGS_PATH.write_text('{"GITHUB_TOKEN": "fixture"}', encoding="utf-8")
+    else:
         monkeypatch.setenv(token, "fixture")
     ctx, _ = _context(tmp_path, "queued")
     assert _builtin_tool_availability("github_read", ctx)[0] is True

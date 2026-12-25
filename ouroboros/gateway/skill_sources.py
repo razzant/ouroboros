@@ -375,7 +375,6 @@ async def api_skill_update(request: Request) -> JSONResponse:
     kwargs = {"mode": mode, "digest": str(body.get("digest") or ""),
               "local_digest": str(body.get("local_digest") or ""), "skip_review": skip_review,
               "author": str(body.get("author") or ""), "version": str(body.get("version") or ""),
-              "expected_source_key": str(body.get("expected_source_key") or ""),
               "actor": "owner", "repo_dir": repo_dir}
     if mode != "replace":
         try:

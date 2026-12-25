@@ -450,6 +450,46 @@ def test_a_namespaced_registry_offer_installs_beside_a_same_leaf_skill(skills_br
             skills.close(browser)
 
 
+@pytest.mark.parametrize("browser_name,width", [("chromium", 1280), ("webkit", 390)])
+def test_an_old_registry_copy_takes_an_author_only_by_an_answer_on_its_card_and_in_its_sheet(skills_browser, browser_name, width):
+    """The copy's record names no author, so every author's card offers to update it. The question lies over the detail
+    sheet too: the sheet is a native modal, and what is mounted outside it is drawn under it and takes no press."""
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_page(viewport={"width": width, "height": 900})
+        search_result, registry_key = fixture("skill_catalog_search.json"), "registry:" + "b" * 32
+        next(item for item in search_result["items"] if item["id"] == "clawhub/steipete/weather")["source_key"] = registry_key
+        old = {**_row("weather"), "source": "clawhub", "registry_slug": "weather", "source_key": registry_key, "version": "1.0.0",
+               "install": {"source": {"id": "clawhub", "kind": "registry", "name": "ClawHub"}, "base_known": True, "modified": False,
+                           "release": {"version": "1.0.0"}}}
+        skills = _open(page, listing=[old])
+        skills.answers.update({"/api/skill-catalog/search": search_result, "/api/skills/weather/update": {"ok": True}})
+        _tab(page, "browse")
+        search = page.locator("[data-browse-search]")
+        search.fill("weather")
+        search.press("Enter")
+        card, question = _card(page, "clawhub/steipete/weather"), page.locator(".confirm-dialog")
+        sheet = page.locator(".skills-detail-sheet")
+        for asked_in in ("card", "sheet"):
+            if asked_in == "sheet":
+                card.locator(".skills-card-name").click()
+            asker = card.locator('[data-browse-action="update"]') if asked_in == "card" else sheet.locator('[data-sheet-action="update"]')
+            asker.click()
+            assert "The author of your copy of weather isn’t recorded" in question.inner_text()
+            capture(page, browser_name, width, f"whose-copy-{asked_in}")
+            question.locator("[data-confirm-cancel]").click()
+            assert question.count() == 0 and skills.posted("/api/skills/weather/update") == []
+            assert sheet.count() == (asked_in == "sheet"), "the answer closes the question alone"
+        sheet.locator('[data-sheet-action="update"]').click()
+        question.locator("[data-confirm-ok]").click()
+        skills.wait_for_count(("POST", "/api/skills/weather/update"), 1)
+        assert skills.posted("/api/skills/weather/update")[0]["author"] == "steipete"
+    finally:
+        if skills:
+            skills.close(browser)
+
+
 @pytest.mark.parametrize("browser_name,width", [("webkit", 1280), ("webkit", 390)])
 def test_one_name_two_sources_compare_and_replace_is_one_install(skills_browser, browser_name, width):
     browser = getattr(skills_browser, browser_name).launch(headless=True)
@@ -832,8 +872,10 @@ def test_a_source_change_reads_the_installed_listing_again(skills_browser, brows
         assert "Installs without review while you trust the Ouroboros source." in text
         assert "Installed without review" not in text and "You have v" not in text
         assert "Installed folder" not in text and sheet.locator('[data-sheet-places]:not([hidden])').count() == 0
-        assert sheet.locator('[data-sheet-action="compare"]').count() == 1
         capture(page, browser_name, width, "other-view-detail")
+        sheet.locator('[data-sheet-action="compare"]').click()
+        page.locator(".skills-dialog .ui-modal-actions [data-dialog-cancel]").click()  # the question lies over the sheet
+        assert sheet.count() == 1 and page.locator(".skills-dialog").count() == 0
         page.locator("[data-sheet-close]").click()
         assert no_overflow(page)
     finally:
