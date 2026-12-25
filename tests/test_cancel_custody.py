@@ -1577,7 +1577,7 @@ def test_busy_running_retry_stop_yields_crash_recovery_to_the_watchdog(qenv, mon
     write_task_result(drive, logical, "interrupted", chat_id=77)
     write_task_result(drive, physical, STATUS_RUNNING, chat_id=77)
     write_task_result(drive, requester, STATUS_RUNNING, title="Inspect pending work")
-    task = {**_root_retry_task(logical), "id": physical, "chat_id": 77, "_attempt": 2}
+    task = {**_root_retry_task(logical), "id": physical, "chat_id": 77, "_attempt": 2, "_worker_crashes": 1}
     if case != "restored-envelope":
         task.update(original_task_id=logical, timeout_retry_from=logical)
     meta = {"task": task, "worker_id": 7, "attempt": 2}

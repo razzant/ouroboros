@@ -28,7 +28,7 @@ Before each start the launcher, under its own lock, also looks for servers that 
 
 After a crash the next server ends the recorded processes whose owner is gone (§9). It ends one only when its birth or the mark of its launch proves that it is the recorded one, never by the kind of command, so that a development copy can run beside an installed app. A process whose identity cannot be settled is spared and stays recorded. A companion that outlived its server ends too, before the next server starts its first one. The row `process_reaped` is written only once the end was seen.
 
-**When their parent dies,** the Python processes I start also end by themselves (`start_parent_lifeline()`). On macOS and Linux such a child takes along the process group it leads, if any; on Windows a Job usually does this. Children of `multiprocessing` watch their parent through a pipe.
+**When their parent dies,** the Python processes I start end too (`start_parent_lifeline()`). On macOS and Linux each of them watches its parent and takes along the process group it leads, if any. On Windows only the workers watch it; the others end with the Job that holds them. Children of `multiprocessing` watch their parent through a pipe.
 
 At its start a child also checks whether its parent is already gone (`_orphaned_at_start`). The difficult case is parent number 1. It can be the system's first process, which adopts orphans, or a container's main program, which really started the child. A child of `multiprocessing` takes process 1 for its parent only if process 1 itself created it by `spawn` or `fork`, whatever the environment says; under a fork server the number 1 means an orphan. Any other child takes process 1 for its parent only when `OUROBOROS_PARENT_PID` names process 1.
 
@@ -102,7 +102,7 @@ Browsers, the command line and other clients reach me only through `ouroboros/ga
 
 A handler calls the module responsible for the matter and repeats none of its rules about the queue, reviews, settings or lifecycles, so that all clients meet the same rules. For the same reason the interface imports none of my code, and my code uses no private protocol with a browser. `GET /api/contract` publishes the routes and the shapes of the data, and `docs/CLIENT_CONTRACT.md` says what they mean, so another interface can be written without reading the core. The shipped one speaks through `web/modules/api_client.js` and, for live messages, `web/modules/ws.js` (§3, §4.1, §11). A skill has its own routes under `/api/extensions/<skill>/…` and its own prefix for WebSocket messages (§4.1).
 
-My human's changes to the settings go through `gateway/owner_settings.py::_owner_update_settings`; the other writers of the file are in §7. If it does not get the lock in time, it refuses before it writes anything. Every answer says in `saved` whether the new values are stored. When a later step fails, such as carrying them into the running app, the answer is an error that still says that they are stored and names that step (`CommitBoundary`, §7): look at the step, do not send the change again.
+My human's changes to the settings go through `gateway/owner_settings.py::_owner_update_settings`; the other writers of the file are in §7.1. If it does not get the lock in time, it refuses before it writes anything. Every answer says in `saved` whether the new values are stored. When a later step fails, such as carrying them into the running app, the answer is an error that still says that they are stored and names that step (`CommitBoundary`, §7.1): look at the step, do not send the change again.
 
 ### CLI / Headless Boundary
 
@@ -112,7 +112,7 @@ The server reserves the id under the queue's lock, away from the thread that ser
 
 **Attachments** are copied into the task's data folder before the task is queued. If some are refused, the task starts without them unless the caller sent `allow_partial_attachments=false`. The answer lists every refused file with its reason in `attachment_manifest`; `run` prints only their names, on stderr as the task starts. The task's record keeps this list. Of more than 25 files it holds the first 25, and `attachment_manifest_ref` names the full list in the task's store; if that cannot be read, this is an error, and the 25 do not pass for the whole. A reference to an attached file opens it only in the task's own store, never at a path on the computer.
 
-**A new task names no earlier one.** Only Continue links one task to another (`predecessor_task_id`, empty for a new one, §6.2).
+**A new task names no earlier one.** Only Continue links one task to another (`predecessor_task_id`, empty for a new one, §6.8).
 
 **Relative names.** In `--prompt-file`, `--patch-out` and `--result-json-out` they always count from the folder the command was called from, although the packaged command itself works inside my checkout. In `--workspace` and `--attach` they do so only from source, once `run` has proved that the server is the one on this computer. For that `cli_local_http` talks straight to 127.0.0.1 on the recorded port, without a proxy or a redirect, also when the address says `localhost`. Without that proof they are paths on the server, and a command that has just started the server from source refuses them and sends no task. The packaged command never resolves relative names in these two, so give absolute paths there.
 
@@ -156,7 +156,7 @@ The data folder of a forked or an empty task is `state/headless_tasks/<task_id>/
 
 ### Data layout (`~/Ouroboros/`)
 
-The launcher uses this folder unless a setting names another one (§7). So does a server started from source without a launcher: only its code comes from its own checkout. The tree helps to find things and gives no right to delete them. `docs/PERSISTENCE.md` says of each lasting file in `data/` who writes it, in which form, how long it stays and what is lost when it is deleted while the server is stopped (the column "Reset").
+The launcher uses this folder unless a setting names another one (§7.1). So does a server started from source without a launcher: only its code comes from its own checkout. The tree helps to find things and gives no right to delete them. `docs/PERSISTENCE.md` says of each lasting file in `data/` who writes it, in which form, how long it stays and what is lost when it is deleted while the server is stopped (the column "Reset").
 
 ```
 ~/Ouroboros/
@@ -168,7 +168,7 @@ The launcher uses this folder unless a setting names another one (§7). So does 
 │   ├── docs/ ← books, CHECKLISTS.md, contracts, guides, inventories/
 │   └── prompts/ ← SYSTEM.md, SAFETY.md, CONSCIOUSNESS.md
 ├── data/ ← my memory, state, records and installed skills
-│   ├── settings.json ← my human's settings (§7)
+│   ├── settings.json ← my human's settings (§7.1)
 │   ├── task_results/ ← delivered files, and `<id>.json` for import and export; the results themselves are in current.sqlite
 │   │   ├── artifacts/<task_id>/ ← delivered files, their .artifact_manifest.json, inputs of delegated runs in source_handles/delegated_readonly_inputs/ (§6.9), and in source_handles/previous_versions/ my human's files as they were before a tool changed them (§6.14)
 │   │   └── artifact_versions/<task_id>/ ← the last five earlier versions of each delivered file, for recovery
@@ -234,12 +234,10 @@ The launcher uses this folder unless a setting names another one (§7). So does 
 │   │   ├── custody_trash/ ← folders of finished tasks, released files and older copies of skills, awaiting deletion
 │   │   ├── pycache.noindex/ ← compiled bytecode
 │   │   ├── python-userbase/ ← Python packages installed after the app
-│   │   ├── android_host.json ← the installed Android app
 │   │   ├── betterleaks/ ← scanner for secrets, if installed on request
 │   │   ├── cx/ ← builds of Claudexor in folders `<version>-<sha12>/` that never change, Node in `node/<version>-<platform>.g-*`, install.lock
 │   │   ├── skill_grant_receipts.json ← which grants follow a skill through its repair, and consents that wait for its files (§13); the grants themselves are in skills/<name>/
 │   │   └── skills/<name>/ ← state of one skill (PERSISTENCE.md)
-│   ├── android-builds/ ← Android apps built on the phone
 │   ├── claudexor/ ← home of the shared engine (`CLAUDEXOR_CONFIG_DIR`); its programs are in state/cx/
 │   ├── skills/<source>/<name>/ ← the installed skills; their state is in state/skills/<name>/ (§13)
 │   ├── memory/
@@ -276,7 +274,9 @@ The launcher uses this folder unless a setting names another one (§7). So does 
 └── ouroboros.pid ← lock of the running launcher; a crash releases it
 ```
 
-Whoever changes this tree: `scripts/regenerate_inventories.py --show data-layout` searches the repository and the text of my code for the last literal name in each line. That proves neither the whole path nor who owns it.
+The tree leaves out what only the Android app writes; that is named under **Updating the Android app** above.
+
+Whoever changes this tree: `scripts/regenerate_inventories.py --show data-layout` searches the names of all tracked files and the text of my running program, not that of `android/`, for the last literal name in each line. That proves neither the whole path nor who owns it.
 
 ### Code navigation
 

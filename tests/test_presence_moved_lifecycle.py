@@ -552,6 +552,9 @@ def test_saved_work_runs_in_its_carrier_after_taking_the_conversation_and_a_cras
                       result="Task is running.")
     _move(root, crashed, PROJECT)
     crash = {**built, "id": crashed, "_attempt": 2, "_working_recovery": {"cause": "worker_crash"}}
+    # Nor is one after a Restart whose newer state could not be frozen: the Restart's own source is still on the row.
+    kept = {**crash, "_attempt": 3, "_worker_crashes": 1, "_working_recovery": {"cause": "restart", "from_attempt": 1}}
+    assert not presence_carrier._authorized_continuation(kept)
     refused = presence_carrier.carry_presence_turn(dict(crash), out_q, root, root, worker_id=91)
     assert [event["type"] for event in refused] == ["task_done"]
     assert seen["built"] == 0 and frames[-1]["error"]["code"] == "presence_attempt_outcome_unknown"
@@ -681,7 +684,7 @@ def test_a_saved_turn_whose_row_cannot_be_read_ends_through_its_worker_failure_a
     tid = built["id"]
     _boot_window_row(root, tid, built)
     task = {**built, "drive_root": str(root), "_attempt": 2, "_working_recovery": {"cause": "owner_restart"},
-            "metadata": {**built["metadata"], "presence_request_waits": False}}
+            "_worker_crashes": 1, "metadata": {**built["metadata"], "presence_request_waits": False}}
     _mirror_assigned_running_status(task)
     assert load_task_result(root, tid)["execution_owner"]["kind"] == "pooled"
     slot = _slot(workers, 91, os.getpid(), tid, lane="project")
@@ -703,7 +706,7 @@ def test_a_saved_turn_whose_row_cannot_be_read_ends_through_its_worker_failure_a
     assert workers.RUNNING[tid] is meta and slot.busy_task_id == tid
     after_failure = load_task_result(root, tid)
     assert after_failure["status"] == ("failed" if own_terminal else "running")
-    # The exited worker's recovery: its own terminal published, else the crash policy's end of a second attempt.
+    # The exited worker's recovery: its own terminal published, else the crash policy's end at a second crash.
     events, respawned = stdqueue.Queue(), []
     slot.proc = SimpleNamespace(pid=4242, is_alive=lambda: False, exitcode=0)
     monkeypatch.setattr(workers, "QUEUE_MAX_RETRIES", 1)
@@ -985,9 +988,10 @@ def test_a_saved_record_is_the_turns_own_and_never_its_seed(root):
 
     seed, built = _seed_and_built(root)
     tid = built["id"]
-    seed.update(_attempt=1, _budget_pause={"exact_continuation": True})
+    seed.update(_attempt=1, _budget_pause={"exact_continuation": True}, _worker_crashes=1)
     carried = saved_turn_record(seed, root, carried={**built, "_execution_owner": {"kind": "presence"}})
     assert carried["task_contract"] == built["task_contract"] and carried["_budget_pause"] == seed["_budget_pause"]
+    assert carried["_worker_crashes"] == 1  # the queue's own count of its crashes
     assert "_execution_owner" not in carried and carried["metadata"]["presence_request_waits"] is False
     # A record of another event is never taken; with no durable record either, the row keeps a typed refusal on its
     # own pause point, so the chooser never dispatches it (``worker_assignment._candidate_ineligible``).

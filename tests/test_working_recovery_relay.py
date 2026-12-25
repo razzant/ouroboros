@@ -127,3 +127,7 @@ def test_a_relay_never_guesses_missing_prior_dispatch_or_replaces_a_newer_source
                                   cause="worker_crash", prior_task=prior)
     assert next_task["_working_recovery"] == prior["_working_recovery"]
     assert not wc.recovery_source_for_task(host.root, next_task)
+    # A conversation's retry meets no queue: its own start refuses the older source, and says that work was lost.
+    start = SimpleNamespace(task_id="held", task_attempt=3, drive_root=host.root, working_recovery=next_task["_working_recovery"])
+    with pytest.raises(ValueError, match="earlier attempt"):
+        wc.load_recovery(start)

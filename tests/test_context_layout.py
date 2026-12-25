@@ -132,17 +132,14 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
         "Vision and local image evidence",
         "Background consciousness and Evolution",
     )
-    planning_children = (
+    planning_sections = (
         "Plan construction and review",
         "Deep self-review",
         "Post-task work",
-        "Durable memory and project focus",
     )
-    context_children = ("Context fitting, retry, and compaction", "Prompt caching")
-    for title in core_sections:
+    context_sections = ("What stands in view at a start", "Prompt caching", "The memory view")
+    for title in (*core_sections, *planning_sections, *context_sections):
         assert f"  - {title} — lines " in m, title
-    for title in (*planning_children, *context_children):
-        assert f"    - {title} — lines " in m, title
 
     def _range(indent: str, title: str) -> tuple[int, int]:
         prefix = f"{indent}- {title} — lines "
@@ -151,7 +148,8 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
         return int(start), int(end)
 
     for parent_title, children in (
-        ("Planning, deep review, post-task work, memory", planning_children),
+        ("The three context modes", ("Temporary Low", "The two kinds of Nano")),
+        ("MCP and browser-facing external tools", ("MCP servers", "My own browser")),
     ):
         parent_start, parent_end = _range("  ", parent_title)
         child_ranges = [_range("    ", title) for title in children]
