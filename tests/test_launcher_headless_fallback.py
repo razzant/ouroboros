@@ -46,10 +46,10 @@ def test_external_ui_reopen_attaches_without_browser(external_launcher, monkeypa
     assert launcher._headless
 
 
-@pytest.mark.parametrize("ends", [True, False])
+@pytest.mark.parametrize("ends", [2, 20, 0])
 def test_a_start_beside_a_launcher_that_a_stop_is_ending_goes_on_once_it_has_ended(external_launcher, monkeypatch, ends, capsys):
-    """That launcher keeps the lock until its stop is over. A Start pressed meanwhile is the owner's newer word: it looks
-    once more, and only beside one that lives on does it say so and leave."""
+    """That launcher keeps the lock until its stop is over, up to a dozen seconds. A Start pressed meanwhile is the owner's
+    newer word: it asks for the lock about every second, and only beside one that lives on does it say so and leave."""
     launcher, tries, clock = external_launcher, [], itertools.count(0, 4)
 
     class ReachedBootstrap(Exception):
@@ -58,7 +58,7 @@ def test_a_start_beside_a_launcher_that_a_stop_is_ending_goes_on_once_it_has_end
     def bootstrap():
         raise ReachedBootstrap()
 
-    monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: tries.append(1) or ends and len(tries) == 2)
+    monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: tries.append(1) or len(tries) == ends)
     monkeypatch.setattr(launcher, "_wait_for_server", lambda *_a, **_kw: False)
     monkeypatch.setattr(launcher, "time", types.SimpleNamespace(time=lambda: next(clock), sleep=lambda _seconds: None))
     monkeypatch.setattr(launcher, "check_git", lambda: True)
@@ -68,7 +68,7 @@ def test_a_start_beside_a_launcher_that_a_stop_is_ending_goes_on_once_it_has_end
             launcher.main(["--no-ui"])
     else:
         launcher.main(["--no-ui"])
-    assert len(tries) == 2 and ("already running" in capsys.readouterr().err) is not ends
+    assert len(tries) == (ends or 21) and ("already running" in capsys.readouterr().err) is (not ends)
 
 
 @pytest.mark.parametrize("presentation,watches", [("android_app", True), ("web", False), ("", False)])
