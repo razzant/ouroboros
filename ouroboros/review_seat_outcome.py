@@ -14,7 +14,7 @@ import logging
 from dataclasses import asdict
 from typing import Any, Callable, List, Mapping, Optional
 
-from ouroboros.review_execution_projection import read_by_light
+from ouroboros.review_execution_projection import seat_marks
 from ouroboros.triad_review import (
     default_output_contract, parse_review_findings, parse_seat_answer, request_output_shape, uncounted_row,
 )
@@ -843,11 +843,12 @@ def room_seat_words(seat: dict[str, Any], saved: Optional[dict] = None) -> str:
         answers = parse_seat_answer({**seat, "text": raw}, parts).answers if parts else None
     if not any(answer.get("status") == "responded" for answer in (answers or {}).values()):  # no paid reading forms one here
         return "answered without a verdict read here; its full answer is in the retained source"
-    read = "; read by the Light model from its story" if read_by_light(
-        saved or {"effective": usage, "status": "responded"}) else ""
+    marks = seat_marks(saved or {"effective": usage, "status": "responded", "capability_delta": usage.get("capability_delta")})
+    told = "".join(said for mark, said in (("read_by_light", "; read by the Light model from its story"),
+                                           ("author_wrote_to_it", "; this work wrote to it while it was checking")) if mark in marks)
     return "; ".join(f"{part} {answer.get('verdict') or answer.get('status')}"
                      + (f" ({answer['critical']} critical)" if answer.get("critical") else "")
-                     for part, answer in answers.items()) + read + (f"; {kept}" if paired and kept else "")  # a final blocker's pair
+                     for part, answer in answers.items()) + told + (f"; {kept}" if paired and kept else "")  # a final blocker's pair
 
 
 def uncounted_said(seat: Any, words: str) -> str:

@@ -10,8 +10,13 @@ from ouroboros import review_ledger as ledger, review_pause, review_waiting, tri
 from ouroboros.review_projection import compact_review_projection
 from ouroboros.review_records import ReviewActorRecord, ReviewRequest, ReviewSlot
 from ouroboros.review_seat_outcome import finalize_seat_outcome
+from tests._review_session_route_shared import FakeLLM
+from tests._review_session_route_shared import _owned_gateway_uses_each_test_transport as __owned_gateway
+from tests._review_session_route_shared import fake_route as __fake_route
 from tests.test_review_ledger import _facts
 from tests.test_review_seat_outcome import _body, _produce
+
+_owned_gateway, fake_route = __owned_gateway, __fake_route  # fixtures requested by name (F811)
 
 
 def _parsed(actor):
@@ -20,6 +25,19 @@ def _parsed(actor):
 
 def _card(record):
     return compact_review_projection([], [record])["panels"][0]["actors"][0]
+
+
+def _told(root, record):
+    """What Ouroboros reads: its result's handback, a commit's seat rows, a skill's block, saved and live."""
+    from ouroboros.review_projection import seat_verdicts
+    from ouroboros.skill_review_history import _render_ledger_review_detail
+    from ouroboros.skill_review_output import render_skill_review_block
+    from ouroboros.tools.review_result import _findings_text
+    from ouroboros.tools.review_skill import legacy_actor_records
+
+    return [_findings_text(SimpleNamespace(task_id="task-1"), record), json.dumps(seat_verdicts(record)),
+            _render_ledger_review_detail(root, "demo", record)["markdown"],
+            render_skill_review_block({"skill_name": "demo", "status": "clean", "raw_actor_records": legacy_actor_records(record)})]
 
 
 @pytest.mark.parametrize("text,verdict,aggregate", [
@@ -131,23 +149,55 @@ def test_the_card_says_when_the_light_model_read_the_verdict_from_a_story(tmp_pa
     assert (card["semantic_verdict"], card["read_by_light"], [s["role"] for s in card["sources"]]) == ("PASS", True, ["response"])
     [source] = [s for s in record["rows"][0]["source_refs"] if s["role"] == "response"]
     assert ledger.read_source(tmp_path, "task-1", source).decode("utf-8") == story
-    from ouroboros.review_projection import seat_verdicts
-    from ouroboros.skill_review_history import _render_ledger_review_detail
-    from ouroboros.skill_review_output import render_skill_review_block
-    from ouroboros.tools.review_result import _findings_text
-    from ouroboros.tools.review_skill import legacy_actor_records
-
-    def told():  # what Ouroboros reads: its result's handback, a commit's seat rows, a skill's block, live and saved
-        return [_findings_text(SimpleNamespace(task_id="task-1"), record), json.dumps(seat_verdicts(record)),
-                _render_ledger_review_detail(tmp_path, "demo", record)["markdown"],
-                render_skill_review_block({"skill_name": "demo", "status": "clean", "raw_actor_records": legacy_actor_records(record)})]
     from ouroboros.review_seat_outcome import room_seat_words
 
-    assert [("Light model" in text or '"read_by_light": true' in text) for text in told()] == [True] * 4
+    assert [("Light model" in text or '"read_by_light": true' in text) for text in _told(tmp_path, record)] == [True] * 4
     late = {**record["rows"][0], "slot_id": "seat", "raw_text": "I found nothing."}  # an ended task's room line
     assert room_seat_words(late, record["rows"][0]) == "result PASS; read by the Light model from its story"
     record["rows"][0]["effective"]["verdict_method"] = "strict"
-    assert "read_by_light" not in _card(record) and not any("Light model" in text or "read_by_light" in text for text in told())
+    assert "read_by_light" not in _card(record) and not any(
+        "Light model" in text or "read_by_light" in text for text in _told(tmp_path, record))
+
+
+@pytest.mark.parametrize("outcome,known", [("delivered", True), ("delivery_unknown", True), ("rejected", False), ("", False)])
+def test_a_reviewer_its_author_wrote_to_while_it_worked_is_named_beside_its_verdict(tmp_path, monkeypatch, fake_route, outcome, known):
+    """Ouroboros writes into the running turn of a reviewer of its own work. The vote stays as it was; the record, the
+    card and each text that gives the verdict to Ouroboros say so. Words that never reached the reviewer change nothing."""
+    from ouroboros.delegate_interactions import _delegate_message
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_seat_outcome import room_seat_words
+    from ouroboros.review_substrate import ReviewCoordinator
+    from tests._delegate_start_shared import _OPS_WITH_ROUTE, _ctx
+
+    author, read, sent = _ctx(tmp_path, "task-1"), fake_route.get_run, []
+
+    def get_run(gateway, run_id, **kwargs):
+        if outcome and not sent:
+            sent.append(json.loads(_delegate_message(author, run_id, "Start with the lock.").text)["status"])
+            return {"summary": {"state": "running"}, "lastSeq": 1}
+        return read(gateway, run_id, **kwargs)
+
+    monkeypatch.setattr("ouroboros.review_execution._SESSION_POLL_SEC", 0)
+    monkeypatch.setattr(fake_route, "get_run", get_run)
+    monkeypatch.setattr(fake_route, "operations", lambda *_a, **_k: list(_OPS_WITH_ROUTE), raising=False)
+    monkeypatch.setattr(fake_route, "send_run_message", lambda *_a, **_k: {"outcome": outcome, "reason": ""}, raising=False)
+    monkeypatch.setattr(fake_route, "agent_capabilities",
+                        lambda *_a, **_k: {"harnesses": [{**fake_route.catalog_entry, "liveInput": "mid_turn"}]})
+    request = ReviewRequest(surface="result_review", task_id="task-1", goal="review", policy={"parts": ["result"]},
+                            session_root="/tmp/fake-repo", session_task="Review the result.")
+    slot = ReviewSlot("seat", "requested/model", route=ReviewRouteKind.AGENT_SESSION, timeout_sec=30)
+    [actor] = ReviewCoordinator(llm=FakeLLM(), drive_root=tmp_path, usage_ctx=author).run(request, [slot]).actors
+    raw = triad_review.parse_seat_answer({**actor, "text": actor["raw_text"]}, ["result"]).to_dict()
+    record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts(
+        [raw], surface="result", slot_executions=author._last_review_slot_executions), drive_root=tmp_path))
+    assert sent == ([outcome] if outcome else [])
+    assert record["verdict"]["per_row"]["seat"] == _card(record)["semantic_verdict"] == "PASS"
+    assert _card(record).get("author_wrote_to_it", False) is known
+    assert [("This work wrote to the reviewer while it was checking" in text or '"author_wrote_to_it": true' in text)
+            for text in _told(tmp_path, record)] == [known] * 4
+    late = {**actor, "slot_id": "seat", "raw_text": "I found nothing."}  # an ended task's room line, before and beside its row
+    said = "result PASS" + ("; this work wrote to it while it was checking" if known else "")
+    assert room_seat_words(late) == room_seat_words(late, record["rows"][0]) == said
 
 
 @pytest.mark.parametrize("part", ["result", "skill", "change"])

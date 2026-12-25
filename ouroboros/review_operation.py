@@ -1434,7 +1434,7 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
                  applied_access=str(summary.get("effectiveAccess") or ""))
     usage["capability_delta"] = session_identity_deltas(slot, {
         "model": usage["resolved_model"], "observed_attempt": observed, "route_id": requested_route,
-        "effective_route_ids": [usage["delegated_route"]] if usage["delegated_route"] else []})
+        "effective_route_ids": [usage["delegated_route"]] if usage["delegated_route"] else [], "runs": (root, [run_id])})
     binding = review_operation_binding(request, slot, operation_id)
     if invocation.get("invocation_id"):
         binding["pending_invocation_id"] = str(invocation["invocation_id"])

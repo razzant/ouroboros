@@ -1874,7 +1874,8 @@ reviews create child tasks or prove execution.
   is only in the full answer), else a note, else the engine's own cause (a
   reviewer's own first words, where no verdict could be read from its answer),
   with Read. A verdict the Light model read from a reviewer's story says so, and
-  Read opens the story, then that reading. A review Ouroboros itself could not complete (owner 01.11, #2516 taken:
+  Read opens the story, then that reading. A reviewer Ouroboros wrote to during
+  the review says that too. A review Ouroboros itself could not complete (owner 01.11, #2516 taken:
   the review reaches the parent with its cause) says so in one line before its
   reviewers, with Read of its saved note, secrets masked; a reviewer it never
   sent, or whose outcome it lost, then adds no cause line. A narrow card (its own

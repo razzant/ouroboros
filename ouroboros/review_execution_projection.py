@@ -352,18 +352,24 @@ def ledger_seat_for_read(seat: Dict[str, Any]) -> Dict[str, Any]:
                 "verdict_method": "", "source": "requested"}}
 
 
-def read_by_light(seat: Dict[str, Any]) -> Dict[str, bool]:
-    """``{"read_by_light": True}`` of a seat that answered and whose verdict is the Light model's reading of the reviewer's
-    story, not the reviewer's own form; nothing for any other seat."""
-    return {"read_by_light": True} if (seat.get("effective") or {}).get("verdict_method") == "light_model_extraction" and (
-        seat.get("status") in {"responded", "partial"}) else {}
+def seat_marks(seat: Dict[str, Any]) -> Dict[str, bool]:
+    """What a reader of a seat's verdict is told beside it, only when true. ``read_by_light``: it answered, and the verdict is
+    the Light model's reading of the reviewer's story, not the reviewer's own form. ``author_wrote_to_it``: the work it
+    checks wrote to the reviewer while it worked (``delegate_message_store.author_wrote_to``)."""
+    marks = {"read_by_light": (seat.get("effective") or {}).get("verdict_method") == "light_model_extraction"
+             and seat.get("status") in {"responded", "partial"},
+             "author_wrote_to_it": any(isinstance(delta, dict) and delta.get("author_wrote_to_it")
+                                       for delta in seat.get("capability_delta") or [])}
+    return {mark: True for mark, holds in marks.items() if holds}
 
 
-def light_reading_said(seats: Any) -> List[str]:
-    """The one line an author reads about those seats, a record's rows or their projection (``read_by_light``), or none."""
-    names = ", ".join(str(seat.get("seat_id") or seat.get("slot_id") or "?") for seat in seats
-                      if seat.get("read_by_light") or read_by_light(seat))
-    return [f"Verdict read by the Light model from the reviewer's own story, kept in the review record: {names}."] if names else []
+def seat_marks_said(seats: Any) -> List[str]:
+    """One line an author reads for each mark that seats carry, from a record's rows or their projection."""
+    seats = [{**seat, **seat_marks(seat)} for seat in seats]
+    return [f"{said}: {names}." for mark, said in (
+        ("read_by_light", "Verdict read by the Light model from the reviewer's own story, kept in the review record"),
+        ("author_wrote_to_it", "This work wrote to the reviewer while it was checking, so its answer is not independent of those words"),
+    ) if (names := ", ".join(str(seat.get("seat_id") or seat.get("slot_id") or "?") for seat in seats if seat.get(mark)))]
 
 
 def ledger_seat_executions(seat: Dict[str, Any]) -> List[Dict[str, str]]:

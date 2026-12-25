@@ -204,6 +204,26 @@ def test_proven_existing_run_is_read_attach_only_and_parsed_locally(tmp_path, fo
     assert actor["operation_state"] not in {"pending_dispatch", "in_flight"}
 
 
+@pytest.mark.parametrize("readable", [True, False])
+def test_the_pass_that_collects_a_run_says_its_author_wrote_into_it(tmp_path, forbid_effects, monkeypatch, readable):
+    """An answer read after its author's process died still names the words sent into the run (here prepared, so they
+    may have landed); a journal that cannot be read is said to be unknown and costs the answer nothing."""
+    from ouroboros import delegate_message_store as frames
+    from ouroboros.store import StoreBusy
+
+    _observe(monkeypatch, {"summary": {"state": "succeeded"}, "primaryOutput": {"text": PASS, "truncated": False}})
+    _started(tmp_path, run_id="run-live")
+    frames.prepare(_ctx(tmp_path), custody.lookup(tmp_path, TASK, "run-live")[1], "starter", "Start with the lock.", "", None)
+    if not readable:
+        def unreadable(*_args, **_kwargs):
+            raise StoreBusy("held", reason="contention")
+        monkeypatch.setattr(frames, "store", SimpleNamespace(open_store=unreadable))
+    actor, fact = _collect(_session_run(), tmp_path, _ctx(tmp_path))
+    assert _verdict(actor) == "PASS" and fact == "collected"
+    [said] = [row for row in actor["usage"]["capability_delta"] if row["reason"] in {"author_wrote_to_it", "messages_unread"}]
+    assert (said["reason"], said.get("author_wrote_to_it")) == (("author_wrote_to_it", 1) if readable else ("messages_unread", None))
+
+
 def test_a_stopped_run_with_unreadable_output_keeps_that_named_gap_through_its_cold_receipt_and_recollection(
         tmp_path, forbid_effects, monkeypatch):
     from ouroboros.observability import read_call_payload
