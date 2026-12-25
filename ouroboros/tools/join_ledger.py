@@ -937,12 +937,10 @@ def get_tools() -> list[ToolEntry]:
             "name": "cancel_task",
             "description": "Request cancellation of a running/scheduled task by ID (durable intent; "
                            "the supervisor confirms teardown and settles the outcome — the child shows "
-                           "cancel_state=pending until then). A child that already finished keeps its "
-                           "completed result: cancel means 'stop spending', not 'discard the result' "
-                           "(use discard_child_result for that). Helpers and external runs it started stop "
-                           "with it. Delegated children may target only "
-                           "their own children. Give a short reason: it is recorded on the shared "
-                           "task-tree ledger. An exact close_expired offer closes only that saved park of my own "
+                           "cancel_state=pending until then). A finished child keeps its result: cancel means "
+                           "'stop spending', not 'discard the result' (use discard_child_result for that). "
+                           "Helpers and external runs it started stop with it. Delegated children may target only "
+                           "their own children. Give a short reason. An exact close_expired offer closes only that saved park of my own "
                            "direct child; it never becomes an ordinary Stop if the offer changed.",
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string"},
