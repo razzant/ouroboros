@@ -924,6 +924,6 @@ def get_tools() -> List[ToolEntry]:
     for entry in tools:
         entry.schema["parameters"]["properties"]["repo"] = {
             "type": "string", "default": "",
-            "description": "Explicit [HOST/]OWNER/REPO. Omit for the active Project repository, on its own host; required for a Project without a repository folder. An omitted HOST follows GitHub CLI host configuration.",
+            "description": "[HOST/]OWNER/REPO; omitted, the active Project's repository. Required in a Project without a repository folder. Without HOST, gh's default.",
         }
     return tools
