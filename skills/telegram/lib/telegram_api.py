@@ -1329,12 +1329,13 @@ _MENU_TEXTS_EN = {
         "• `/status` — Request live system status (if allowed)\n"
         "• `/panic` — Emergency stop for the bound owner, in every mode\n"
         "• `/help` — Show this friendly usage guide\n\n"
-        "In Ouroboros, open the Telegram skill's settings to choose a command mode.\n"
-        "• **strict** — allow only `/menu`, `/help`, `/language` and owner `/panic`\n"
-        "• **safe_commands** — allow status monitoring\n"
-        "• **full_access** — allow status + background loop start/stop"
+        "In Ouroboros, open the Telegram skill's settings to choose a command mode. "
+        "`/menu`, `/language`, `/help` and the owner's `/panic` work in every mode.\n"
+        "• **strict** — no other commands\n"
+        "• **safe_commands** — `/status` and `/bg status` too\n"
+        "• **full_access** — also `/bg on`, `/bg off`, `/evolve`, `/review` and `/restart`"
     ),
-    "slash_blocked_strict": "⛔ Slash commands are not allowed in strict mode. Use `/menu` to see available options, or change the mode in the Telegram skill's settings.",
+    "slash_blocked_strict": "⛔ This command is not allowed in strict mode. Use `/menu` to see available options, or change the mode in the Telegram skill's settings.",
     "slash_blocked_mode": "⛔ This command is not allowed in the current mode. Use `/menu` to see available options.",
     "not_authorized": "Not authorized",
     "updating_status": "Updating status metrics...",
