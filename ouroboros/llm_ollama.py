@@ -262,8 +262,8 @@ def _metadata(target, path, body=None):
             error.kind = "transport_unavailable"
         else:
             error.kind = "provider_error"
-        error.probe_reason = ("Timed out" if isinstance(cause, httpx.TimeoutException)
-                              else "Could not reach provider" + through_proxy(target))
+        error.probe_reason = ("Timed out" if isinstance(cause, httpx.TimeoutException) else "Could not reach provider") + (
+            "" if isinstance(cause, (httpx.ReadTimeout, httpx.WriteTimeout)) else through_proxy(target))
         raise error from None
     try:
         return response.status_code, _document(response, method, path)

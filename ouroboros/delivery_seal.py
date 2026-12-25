@@ -215,6 +215,12 @@ def _owner_generation_changed(ctx: Any) -> bool:
     return bool(known_source) and known_source != owner_source_sha256(ctx)
 
 
+def words_overtook(ctx: Any, answer: Any) -> bool:
+    """Whether words for this work arrived that its kept ``answer`` has not read. My human's own move the hash; a row
+    carried to a helper and files decided move none, so the drain that showed them marks the answer."""
+    return answer.overtaken or _owner_generation_changed(ctx)
+
+
 def seal_author_stop(ctx: Any, task_id: str, llm_trace: Dict[str, Any]) -> bool:
     """Close the root's admission at an explicit author stop; True when its answer may be delivered.
 

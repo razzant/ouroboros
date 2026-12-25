@@ -118,7 +118,7 @@ Whether such a turn was moved is read once for each turn. Two more things are re
 
 **A telling** (`publish_telling`, `ouroboros/chronicle_store.py`) is one text that stands in place of what it retells: rows and notes of any rooms, and pages, parts, accounts, sections of the imported old memory and earlier tellings. Each page, part, account, section and telling among them is fixed at the version that the author of the new telling read. `cite` names records I read that keep their place, so the same write cannot also take them.
 
-**One holder at a time.** A row has one sealing record and a record has one holder (`held_by`, `folded`, or the selection of an account). `holder_of` looks for a telling first, then for a part, and then for the latest selection that shows an account in place of the record. If the record is itself an account that a still later selection shows again, that earlier selection no longer holds it.
+**One holder at a time.** A row has one sealing record, and a record stands under one holder in my story, even where both a part and the selection of an account name it (`held_by`, `folded`). `holder_of` looks for a telling first, then for a part, and then for the latest selection that shows an account in place of the record. If the record is itself an account that a still later selection shows again, that earlier selection no longer holds it.
 
 What a second claim meets depends on the write:
 

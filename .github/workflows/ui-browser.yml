@@ -16,8 +16,7 @@
 # in exactly the shard it belongs to. A node no shard executed is named there.
 #
 # This file is the COMPLETE lane and nothing else: it takes no input, so no caller
-# can select a part of it, and every job below runs whenever browsers are needed.
-# `ui-shard` and `ui-manifest` are skipped only for a documentation-only event.
+# can select a part of it, and every job below runs on every call.
 # The single-scenario PARTIAL DIAGNOSTIC lives in ui-browser-push.yml, its only selector.
 name: UI browser lane
 
@@ -28,37 +27,8 @@ permissions:
   contents: read
 
 jobs:
-  scope:
-    name: ui-scope
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      run_browser: ${{ steps.scope.outputs.run_browser }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-      # `github` here is the CALLING workflow's event, so one selection rule
-      # serves pull requests and pushes; manual runs and tags never compute one.
-      - name: Select browser coverage from the event diff
-        id: scope
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_REF: ${{ github.ref }}
-          EVENT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          EVENT_HEAD: ${{ github.sha }}
-        shell: bash
-        run: |
-          if [[ "$EVENT_NAME" == workflow_dispatch || "$EVENT_REF" == refs/tags/v* ]]; then
-            echo "run_browser=true" >> "$GITHUB_OUTPUT"
-          else
-            python3 -I -S scripts/browser_ci_scope.py --base "$EVENT_BASE" --head "$EVENT_HEAD" >> "$GITHUB_OUTPUT"
-          fi
-
   ui-shard:
     name: ui-shard (${{ matrix.shard }}/${{ strategy.job-total }})
-    needs: scope
-    if: ${{ needs.scope.outputs.run_browser == 'true' }}
     runs-on: ubuntu-latest
     # The shard plan is read from this run's artifacts; the accepted-failure check of
     # scripts/ci_retry.py reads issue label events.
@@ -273,8 +243,6 @@ jobs:
   # sees the shard option, under the environment the shards collect with.
   ui-manifest:
     name: ui-manifest
-    needs: scope
-    if: ${{ needs.scope.outputs.run_browser == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # The shard plan is read from this run's artifacts.
@@ -322,12 +290,11 @@ jobs:
           if-no-files-found: error
 
   # The lane's one verdict. `!cancelled()` lets it judge failed and skipped needs:
-  # an unknown coverage decision, a red shard, a missing manifest, a red session
-  # and an unexecuted node all end RED here; only a documentation-only event or a
-  # proven complete lane ends green.
+  # a red shard, a missing manifest, a red session and an unexecuted node all end
+  # RED here; only a proven complete lane ends green.
   ui-smoke:
     name: ui-smoke
-    needs: [scope, ui-shard, ui-manifest]
+    needs: [ui-shard, ui-manifest]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -336,8 +303,6 @@ jobs:
         id: verdict
         shell: bash
         env:
-          SCOPE_RESULT: ${{ needs.scope.result }}
-          RUN_BROWSER: ${{ needs.scope.outputs.run_browser }}
           SHARD_RESULT: ${{ needs.ui-shard.result }}
           MANIFEST_RESULT: ${{ needs.ui-manifest.result }}
         run: |
@@ -345,14 +310,6 @@ jobs:
             echo "::error title=UI browser lane::$1"
             echo "**UI browser lane RED** — $1" >> "$GITHUB_STEP_SUMMARY"
           }
-          if [[ "$SCOPE_RESULT" != success || ( "$RUN_BROWSER" != true && "$RUN_BROWSER" != false ) ]]; then
-            red "the coverage decision is unknown (scope job: ${SCOPE_RESULT:-none}, run_browser: ${RUN_BROWSER:-none})."
-            exit 1
-          fi
-          if [[ "$RUN_BROWSER" == false ]]; then
-            echo "Browser lane not run — event changes documentation only." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
           failed=0
           if [[ "$MANIFEST_RESULT" != success ]]; then
             red "the lane manifest job did not succeed (ui-manifest: ${MANIFEST_RESULT:-none})."
@@ -363,19 +320,19 @@ jobs:
             failed=1
           fi
           exit "$failed"
-      # Reconciliation runs whenever browsers are needed, after a red verdict too: it
+      # Reconciliation runs after a red verdict too: it
       # names the nodes that a failed, cancelled or silent shard left unexecuted, and it
       # refuses the proof of a red session whatever result GitHub reports for the jobs.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: ${{ !cancelled() && needs.scope.outputs.run_browser == 'true' }}
+        if: ${{ !cancelled() }}
       - name: Download the lane manifest
-        if: ${{ !cancelled() && needs.scope.outputs.run_browser == 'true' }}
+        if: ${{ !cancelled() }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: ui-ci-full-manifest-${{ github.sha }}-${{ github.run_id }}-*
           path: ${{ runner.temp }}/ui-proof/manifest
       - name: Download every shard's evidence
-        if: ${{ !cancelled() && needs.scope.outputs.run_browser == 'true' }}
+        if: ${{ !cancelled() }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: ui-ci-full-shard-*-${{ github.sha }}-${{ github.run_id }}-*
@@ -383,7 +340,7 @@ jobs:
       # Authoritative: a missing, foreign, incomplete or red proof fails the lane.
       - name: Reconcile executed shards against the lane manifest
         id: reconcile
-        if: ${{ !cancelled() && needs.scope.outputs.run_browser == 'true' }}
+        if: ${{ !cancelled() }}
         run: >-
           python3 -I -S tests/ci_evidence.py reconcile-shards
           --manifest "${{ runner.temp }}/ui-proof/manifest"

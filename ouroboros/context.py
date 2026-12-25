@@ -162,7 +162,8 @@ def build_user_content(task: Dict[str, Any], *, attachment_facts=None) -> Any:
                     content.append({"type": "text", "text": (prepared.note + original).strip()})
                 content.append({"type": "image_url", "image_url": {
                     "url": f"data:{prepared.mime};base64,{base64.b64encode(prepared.data).decode('ascii')}"},
-                    "_caption": str(image_caption or ""),
+                    # a label, never my human's words: those stand in the text above, and are no description of it
+                    "_caption": "[image: sent with this message" + (f"; original: {source_path}]" if source_path else "]"),
                     "_source_path": source_path})
     else:
         content = [{"type": "text", "text": text or "(empty message)"}]

@@ -258,14 +258,11 @@ def _refuse(ctx: ToolContext, text: str, code: str = "TOOL_ARG_ERROR", *, no_eff
 
 
 def github_token_from_env_or_settings() -> str:
-    from ouroboros.config import load_settings
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
-    if not token:
-        try:
-            token = load_settings().get("GITHUB_TOKEN", "")
-        except Exception:
-            token = ""
-    return str(token or "").strip()
+    """The saved token as it is now (``route_choice``: one replaced or removed while a task runs is gone from its next
+    call), else the operator's own variable."""
+    from ouroboros.config import runtime_setting
+
+    return str(runtime_setting("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
 
 
 def _gh_env(ctx: ToolContext) -> dict:
@@ -279,6 +276,7 @@ def _gh_env(ctx: ToolContext) -> dict:
     if extra := common_tool_directories(path):
         env["PATH"] = PATH_SEP.join([part for part in (path, *extra) if part])
     token = github_token_from_env_or_settings()
+    env.pop("GITHUB_TOKEN", None)  # this process may still hold the one the task started with
     if token:
         env["GH_TOKEN"] = token
         env["GITHUB_TOKEN"] = token
@@ -298,8 +296,8 @@ def _acting_credential(host: str) -> Tuple[str, str]:
         name = next((name for name in ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN") if os.environ.get(name)), "")
         return (os.environ[name], f"env {name}") if name else ("", "gh CLI host configuration")
     token = github_token_from_env_or_settings()
-    return token, ("env GITHUB_TOKEN" if os.environ.get("GITHUB_TOKEN") else "env GH_TOKEN" if os.environ.get("GH_TOKEN")
-                   else "settings GITHUB_TOKEN" if token else "gh CLI host configuration")
+    held = next((name for name in ("GITHUB_TOKEN", "GH_TOKEN") if token and os.environ.get(name, "").strip() == token), "")
+    return token, f"env {held}" if held else "settings GITHUB_TOKEN" if token else "gh CLI host configuration"
 
 
 def github_cli_configured() -> bool:

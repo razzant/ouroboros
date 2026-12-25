@@ -526,6 +526,34 @@ def test_a_request_whose_saved_preferences_were_not_read_does_not_leave(unread, 
     assert len(sent) == 1
 
 
+@pytest.mark.parametrize("rule", ['{"data_collection": "deny"', "{'data_collection': 'deny'}", "resiliance"])
+def test_nothing_leaves_for_openrouter_under_an_owner_rule_nobody_can_use(isolated_root, monkeypatch, rule):
+    """A brace lost in a launch variable was no rule at all, and the words went to any host. This route alone waits."""
+    from ouroboros.llm_attempt import ROUTING_REFUSED, RoutingRefusal
+    from ouroboros.llm_openai_compatible import openrouter_web_search_server_tool
+    from tests._openrouter_wire import _chat, _keepalive_wire, _peer
+
+    sent = []
+    _keepalive_wire(monkeypatch, _peer(sent))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+    monkeypatch.setattr(LLMClient, "_get_supported_parameters", lambda *a, **k: None)
+    monkeypatch.setenv("OUROBOROS_OR_PROVIDER", rule)
+    for send in (lambda: _chat("openrouter::vendor/model", "sync"),
+                 lambda: openrouter_web_search_server_tool(api_key="fixture", model="vendor/model", query="words",
+                                                           search_context_size="low", _recovery=lambda *a, **k: sent.append(a))):
+        with pytest.raises(RoutingRefusal) as refused:
+            send()
+        assert not sent and refused.value.code == ROUTING_REFUSED and "OUROBOROS_OR_PROVIDER" in refused.value.presend_guidance
+    monkeypatch.setenv("OUROBOROS_OR_PROVIDER", '{"data_collection": "deny"}')
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps(  # a row edited by hand holds its own requests alone
+        [{"kind": "openrouter", "name": "byok", "api_key": "fixture", "provider_routing": rule}]))
+    with pytest.raises(RoutingRefusal, match="provider_routing of this connection"):
+        _chat("openrouter@byok::vendor/model", "sync")
+    assert not sent
+    _chat("openrouter::vendor/model", "sync")
+    assert len(sent) == 1
+
+
 def test_a_running_process_does_not_go_by_a_choice_it_sees_replaced(isolated_root, monkeypatch):
     """Unchanged, the file is not opened again. Changed and not read, an earlier permission is no answer: my human may
     have just forbidden it. The next read that succeeds serves the new choice."""

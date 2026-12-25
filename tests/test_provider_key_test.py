@@ -685,27 +685,34 @@ def test_catalog_is_used_only_for_compatible_discovery(monkeypatch):
     assert probes[-1] == "openai-compatible::catalog-first"
 
 
-@pytest.mark.parametrize("model, host, exceptions, named", [
-    ("", "llm.example.com", "", True),  # no model chosen yet: its list is read first
-    ("openai-compatible::own", "llm.example.com", "", True),
-    ("openai-compatible::own", "192.168.1.5", "", True),  # a server at home is asked its name first
-    ("openai-compatible::own", "192.168.1.5", "192.168.1.5", False),
+@pytest.mark.parametrize("failure, reason, by_the_proxy", [
+    (httpx.ProxyError, "Could not reach provider", True),
+    (httpx.ConnectTimeout, "Timed out", True),  # a proxy of an old VPN is silent, it refuses nothing
+    (httpx.ReadTimeout, "Timed out", False),  # connected: the server itself is slow
+])
+@pytest.mark.parametrize("model, host, exceptions", [
+    ("", "llm.example.com", ""),  # no model chosen yet: its list is read first
+    ("openai-compatible::own", "llm.example.com", ""),
+    ("openai-compatible::own", "192.168.1.5", ""),  # a server at home is asked its name first
+    ("openai-compatible::own", "192.168.1.5", "192.168.1.5"),
 ], ids=["list", "send", "home", "excepted"])
-def test_a_failed_test_names_the_proxy_its_request_took(install_http, monkeypatch, model, host, exceptions, named):
-    """A proxy that does not carry the server: the Test said "Could not reach provider", and nothing named the proxy."""
+def test_a_failed_test_names_the_proxy_its_request_took(install_http, monkeypatch, model, host, exceptions, failure,
+                                                        reason, by_the_proxy):
+    """A proxy that does not carry the server: the Test said "Could not reach provider" or "Timed out", and nothing
+    named the proxy."""
     from tests._proxies import behind_a_proxy
 
     settings = {"OPENAI_COMPATIBLE_BASE_URL": f"http://{host}:8000/v1", "OPENAI_COMPATIBLE_API_KEY": "test-only",
                 "OUROBOROS_MODEL": model}
 
     def refused(request):
-        raise httpx.ProxyError("407 Proxy Authentication Required", request=request)
+        raise failure("the fixture's own words", request=request)
 
     install_http(refused)
     behind_a_proxy(monkeypatch, "http://anna:secret@proxy.example:8080", exceptions=exceptions, system=True)
     said = provider_api._run_provider_test_with_settings("openai-compatible", settings)
-    assert said == {"ok": False, "error": "Could not reach provider" + (
-        " through the proxy proxy.example:8080 set on this computer" if named else "")}
+    assert said == {"ok": False, "error": reason + (
+        " through the proxy proxy.example:8080 set on this computer" if by_the_proxy and not exceptions else "")}
 
 
 @pytest.mark.parametrize(

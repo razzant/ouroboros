@@ -8,6 +8,8 @@ from __future__ import annotations
 import ast
 import inspect
 import io
+import json
+import logging
 import sys
 import threading
 import types
@@ -24,9 +26,10 @@ from tests.test_launcher_handoff_stop import native_guard as native_guard
 URL = "http://127.0.0.1:8765"
 
 
-def _run_lifecycle(monkeypatch, tmp_path, generations, *, headless=False, endpoint_events=None):
+def _run_lifecycle(monkeypatch, tmp_path, generations, *, headless=False, endpoint_events=None, **real):
     """``generations``: (serves, exit code, output, then) per child; ``then`` is set before its ``wait`` returns
-    ("stop": the launcher's shutdown latch, "recycle": the launcher's own restart request)."""
+    ("stop": the launcher's shutdown latch, "recycle": the launcher's own restart request). ``real``: what a test
+    puts in place of a stand-in below."""
     import launcher
 
     repo = tmp_path / "repo"
@@ -74,7 +77,7 @@ def _run_lifecycle(monkeypatch, tmp_path, generations, *, headless=False, endpoi
         "_await_generation_endpoint": lambda proc, **kw: proc.port, "_update_server_process_record_port": lambda *a: None,
         "_wait_for_server": lambda port, **kw: kw["proc"].serves, "_retire_agent": lambda *a: None,
         "sync_existing_repo_from_bundle": lambda *a: None, "_bootstrap_context": lambda: None,
-        "install_deps": lambda *a: True, "launcher_sources_changed": lambda *a, **kw: False,
+        "install_deps": lambda *a: True, "launcher_sources_changed": lambda *a, **kw: False, **real,
     }.items():
         monkeypatch.setattr(launcher, name, value)
     monkeypatch.delenv("OUROBOROS_DEPLOYMENT_POLICY", raising=False)
@@ -107,6 +110,26 @@ def test_the_lifecycle_publishes_only_proven_endpoints_and_retires_them(native_g
     ], endpoint_events=events)
     assert fuse.failure is None
     assert events == [(8765, children[0]), None, (8767, children[2]), None]
+
+
+def test_a_restart_goes_on_after_the_apps_files_were_replaced(native_guard, tmp_path, monkeypatch, caplog):
+    """A Linux package updated while the app is open: the seed on disk names another version than this launcher, and the
+    real refresh refuses it. The checkout to start is there already, so the next server starts; the refusal used to end
+    the launcher's loop and leave the window on "Reconnecting…" for good."""
+    from ouroboros import launcher_bootstrap as boot
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / boot.BUNDLE_MANIFEST_NAME).write_text(json.dumps({
+        "schema_version": boot.MANIFEST_SCHEMA_VERSION, "app_version": "7.14.8", "source_sha": "a" * 40,
+        "bundle_file": "repo.bundle", "bundle_sha256": "b" * 64, "managed_remote_branch": "ouroboros"}), encoding="utf-8")
+    context = boot.BootstrapContext(seed, tmp_path / "repo", tmp_path, tmp_path / "settings.json", sys.executable, "7.14.7",
+                                    lambda *a, **kw: pytest.fail("no Git runs"), lambda settings: None, logging.getLogger("seed"))
+    _, fuse, spawned = _run_lifecycle(
+        monkeypatch, tmp_path, [(True, 42, b"restart\n", None), (True, 0, b"quit\n", "stop")],
+        sync_existing_repo_from_bundle=boot.sync_existing_repo_from_bundle, _bootstrap_context=lambda: context)
+    assert len(spawned) == 2 and fuse.failure is None
+    assert "does not match launcher app version" in caplog.text
 
 
 @pytest.mark.parametrize("case", ["never served", "headless", "restarts are not crashes"])

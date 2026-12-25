@@ -413,58 +413,53 @@ def test_the_profiles_fill_to_the_memory_their_measured_frame_leaves_up_to_the_p
     assert over["target"] == row["M_measured"] + 1_500 <= over["memory"]
 
 
-def test_the_overflow_control_grows_from_the_measured_at_limit_profile(monkeypatch):
-    """11.12: the control's target was priced on the probe's frame, but the profile it seeds runs with the Body Map
-    yielded under pressure — a smaller frame, a larger M(W) — so both models sent the "overflow" whole (Qwen 23 585
-    under its own M(W) 24 187) and the lane went red on a control that overflowed nothing. Priced on the measured
-    at-limit profile, over its own frame, the same yield leaves the target genuinely over the seeded profile's
-    M(W): the start refuses for its size, the control the lane accepts."""
+@pytest.mark.parametrize("gone", ["the map", "the design slice", "a memory part", "SYSTEM.md", "BIBLE.md", "a tool",
+                                  "nothing"])
+def test_a_control_the_frame_yielded_to_prices_the_next_one(monkeypatch, gone):
+    """Memory over M(W) can make a part of the frame yield; beside the smaller frame M(W) is larger, and the control
+    fits whole: it is over nothing, and the lane went red on itself (11.12 and 25.12). It is priced again on that
+    frame and overflows. A control that fits because the product cut a memory part, SYSTEM.md, BIBLE.md or a tool, or
+    that fits beside the very frame it was priced on, is a fault: it is judged as it is, never hidden behind another."""
     monkeypatch.setattr(reference, "abracadabra", lambda _label, lines: ("ф" * 299 + "\n") * lines)
+    runs = []
 
-    def tokens(text):
-        return len(text) // 3
-
-    def profile(label, counters, _text, _instruction, *, sizes, present=True, grow=False, again=False, dump=None):
+    def profile(_label, counters, _text, _instruction, *, sizes, again=False):
         memory = 1_000 + 100 * sizes["identity"]
-        frame = 3_400 if label.endswith("-probe") else 1_600  # the probe's small profile holds the fuller Body Map
-        row = {"F": frame, "memory": memory, "memory_outline": memory, "work": 15_058,
-               "W": frame + memory + 15_058, "index_form": "outline", "memory_parts_missing": [],
-               "max_tokens": 8_192}
+        lost = gone if 3_400 + memory + 15_058 + reference.REPLY_FLOOR > reference.WINDOW else ""
+        frame = 1_600 if lost and lost != "nothing" else 3_400
+        runs.append((frame, memory))
+        assert len(runs) < 4, "the control is asked for ever"
+        row = {"F": frame, "memory": memory, "memory_outline": memory, "work": 15_058, "index_form": "outline",
+               "W": (1_600 if lost else 3_400) + memory + 15_058, "max_tokens": 8_192,
+               "governance_parts": {"system": 300 if lost == "SYSTEM.md" else 500,
+                                    "bible": 700 if lost == "BIBLE.md" else 900,
+                                    "body_map": 1_900 if lost in ("", "the design slice", "nothing") else 100},
+               "tool_schemas": 12 if lost == "a tool" else 13,
+               "memory_parts_missing": ["marks"] if lost == "a memory part" else []}
         return {model: ({"refused": "context_overflow", "W": row["W"]}
                         if row["W"] + reference.REPLY_FLOOR > reference.WINDOW else row) for model in counters}
 
     monkeypatch.setattr(reference, "run_profile", profile)
-    counters = {"fixture": (None, tokens)}
-    mature, lines, search = reference.fill_to_limit(counters, "work", FIXTURE_SKILL, "fixture")
-    probe = search.pop("row")
-    assert lines is not None and mature["M_measured"] == 55_208  # 56 808 - the yielded frame 1 600
-    old, _, _ = reference.fill_to_limit(counters, "work", FIXTURE_SKILL, "fixture",
-                                        over=reference.OVERFLOW_MARGIN, probe=probe)
-    assert not old.get("refused") and old["memory"] <= old["M_measured"]  # sent whole, under its own M(W)
-    [error] = reference.overflow_problems(old, reference.fit_problems(old))
-    assert "nothing overflowed" in error and str(old["memory"]) in error  # the lane names its own control
-    new, _lines, new_search = reference.fill_to_limit(counters, "work", FIXTURE_SKILL, "fixture",
-                                                      over=reference.OVERFLOW_MARGIN, baseline=mature)
-    new_search.pop("row")
-    assert new["refused"] == "context_overflow" and new["W"] + reference.REPLY_FLOOR > reference.WINDOW
-    assert reference.fit_problems(new) and not reference.overflow_problems(new, reference.fit_problems(new))
-    assert new["target"] == mature["M_measured"] + reference.OVERFLOW_MARGIN
-    assert new_search == {"baseline": {"F": 1_600, "memory": 19_700, "memory_outline": 19_700,
-                                        "index_form": "outline", "W": 36_358},
-                          "baseline_lines": mature["identity_lines"], "baseline_M": 55_208}
-
-
-def test_a_sent_control_under_its_own_frames_limit_is_the_lanes_own_failure():
-    """11.12: both overflow controls were sent whole — Qwen 23 585 under its own M(W) 24 187 — and the lane called
-    that "memory over M(W) fit", as though the product had missed an overflow. A sent profile whose memory sits
-    under its own frame's measured M(W) never overflowed: the lane names its own mis-seeded control; genuinely
-    over its own limit, the product error stands."""
-    row = {"W": 71_264, "work": 15_058, "memory": 23_585, "M_measured": 24_187, "target": 23_537,
-           "memory_parts_missing": [], "index_form": "outline", "max_tokens": 8_736}
-    [error] = reference.overflow_problems(row, reference.fit_problems(row))
-    assert "nothing overflowed" in error and "23585" in error and "24187" in error
-    [error] = reference.overflow_problems({**row, "memory": 25_701}, reference.fit_problems({**row, "memory": 25_701}))
-    assert "the lane cannot see an overflow" in error and "nothing overflowed" not in error
+    counters = {"fixture": (None, lambda text: len(text) // 3)}
+    mature, _lines, search = reference.fill_to_limit(counters, "work", FIXTURE_SKILL, "fixture")
+    assert (mature["F"], mature["M_measured"]) == (3_400, 53_408)  # the frame still stands whole beside 20 000
+    del runs[:]
+    control, lines, priced = reference.fill_to_limit(counters, "work", FIXTURE_SKILL, "fixture",
+                                                     over=reference.OVERFLOW_MARGIN, probe=search["row"])
+    faults = reference.overflow_problems(control, reference.fit_problems(control))
+    if gone not in ("the map", "the design slice"):
+        frame, own = (3_400, 53_408) if gone == "nothing" else (1_600, 55_208)
+        assert runs == [(frame, 55_000)] and priced["probe_M"] == 53_408
+        [error] = faults
+        assert f"memory 55000 (target 54908; M(W) of the frame it ran with {own})" in error
+        assert ("memory parts not whole in the start: marks" if gone == "a memory part" else "fit whole") in error
+        return
+    assert runs == [(1_600, 55_000), (1_600, 56_800)]  # 55 000 is over 53 408 and under 55 208, its own frame's M(W)
+    assert control["refused"] == "context_overflow" and not faults
+    assert control["target"] == 55_208 + reference.OVERFLOW_MARGIN and lines == control["identity_lines"] == 558
+    priced.pop("row")
+    assert priced == {"probe": {"F": 1_600, "memory": 55_000, "memory_outline": 55_000, "index_form": "outline",
+                                "W": 71_658}, "probe_lines": 540, "probe_M": 55_208}
 
 
 def test_a_pinned_download_retries_once_then_names_what_it_could_not_fetch(monkeypatch, tmp_path, capsys):

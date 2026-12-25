@@ -1091,10 +1091,9 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
                      rows: Optional[List[Dict[str, Any]]] = None, repo_dir: Optional[pathlib.Path] = None,
                      progress: Optional[Callable[[str], None]] = None,
                      check: str = "review", check_notes: str = "", skip_review: bool = False, cyber: Optional[bool] = None,
-                     author: str = "", version: str = "", expected_source_key: str = "") -> Dict[str, Any]:
+                     author: str = "", version: str = "") -> Dict[str, Any]:
     """Apply one update choice (inside the lane): ``replace``, ``keep`` or ``merge``. ``author`` is whose ClawHub
-    skill a copy installed before authors were recorded follows from now on; ``version`` and ``expected_source_key``
-    are the release and the registry its card showed."""
+    skill a copy installed before authors were recorded follows from now on; ``version`` is the release its card showed."""
     from ouroboros.config import get_skills_repo_path
     from ouroboros.skill_loader import find_skill
     from ouroboros.skill_sources import load_sources
@@ -1122,7 +1121,7 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
                                 local_digest=current)
     if (record.get("source") or {}).get("kind") == "registry":
         return _update_registry(drive_root, name, mode=mode, digest=digest, author=author, version=version,
-                                expected_source_key=expected_source_key, repo_dir=repo_dir, progress=progress,
+                                repo_dir=repo_dir, progress=progress,
                                 acceptance_options={"check": check, "check_notes": check_notes, "cyber": cyber,
                                                     "skip_review": skip_review, "task_id": task_id})
     plan = _candidate_plan(drive_root, name, record, rows, repo_dir)
@@ -1157,7 +1156,7 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
     return result
 
 
-def _update_registry(drive_root: pathlib.Path, name: str, *, mode: str, digest: str, author: str, version: str, expected_source_key: str,
+def _update_registry(drive_root: pathlib.Path, name: str, *, mode: str, digest: str, author: str, version: str,
                      repo_dir: Optional[pathlib.Path], progress: Optional[Callable[[str], None]],
                      acceptance_options: Dict[str, Any]) -> Dict[str, Any]:
     if mode != "replace":
@@ -1171,7 +1170,6 @@ def _update_registry(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
     # The registry is the one the copy's own provenance pins (``update_skill``), never the record's address alone.
     result = update_skill(pathlib.Path(drive_root), pathlib.Path(repo_dir or REPO_DIR), sanitized_name=name,
                           version=version or None, expected_digest=digest, progress_callback=progress, author=author,
-                          expected_source_key=expected_source_key,
                           auto_review=False, acceptance_options=acceptance_options)
     if not result.ok:
         raise SkillInstallError(result.error_code or "registry_update_failed", result.error or "update failed",

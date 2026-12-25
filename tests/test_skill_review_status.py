@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ouroboros.contracts.skill_manifest import SkillManifest
 from ouroboros.skill_review_status import (
     EXTENSION_ONLY_ITEMS,
     HARD_CRITICAL_ITEMS,
@@ -192,8 +193,8 @@ def test_deterministic_preflight_persists_pending_and_is_non_executable(tmp_path
     granted = []
     monkeypatch.setattr(sr, "auto_grant_if_enabled", lambda drive_root, skill: granted.append(skill))
     monkeypatch.setattr(sr, "save_review_state", lambda *a, **k: None)
-    skill = SimpleNamespace(name="demo", review=None,
-                            manifest=SimpleNamespace(env_from_settings=["OPENROUTER_API_KEY"], permissions=[], subscribe_events=[]))
+    skill = SimpleNamespace(name="demo", review=None, manifest=SkillManifest(
+        name="demo", description="", version="1", type="script", env_from_settings=["OPENROUTER_API_KEY"]))
     outcome = sr._run_deterministic_preflight(SimpleNamespace(), tmp_path, skill, "hash123", persist=True)
     assert outcome is not None and outcome.status == sr.STATUS_PENDING
     assert skill_review_gate(outcome.status)["executable_review"] is False

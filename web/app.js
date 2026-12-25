@@ -54,6 +54,7 @@ import { initPagePlaces } from './modules/page_places.js';
 import { capturePagePlace, createPageNavigation, canLeavePage, openInitialPage } from './modules/page_navigation.js';
 import { setupResizablePanels } from './modules/panel_widths.js';
 import { createTelegramHost } from './modules/host_telegram.js';
+import { bindTelegramReopen } from './modules/telegram_reopen.js';
 import { DRAWER_DRAG, bindDrawerDrag } from './modules/drawer_drag.js';
 import { haptic } from './modules/haptics.js';
 
@@ -1531,6 +1532,7 @@ const fadedScrollers = Array.from(document.querySelectorAll('.scroll-fade-y'), (
 // Inside Telegram the host's chrome follows the shell (host_telegram.js); a no-op elsewhere.
 const telegramHost = createTelegramHost({ layers });
 telegramHost.bind();
+const telegramReopen = bindTelegramReopen({ ws });
 window.addEventListener('pagehide', (event) => {
     if (event.persisted) return;
     evolution.dispose();
@@ -1540,6 +1542,7 @@ window.addEventListener('pagehide', (event) => {
     disposeFiles?.();
     fadedScrollers.forEach((el) => replaceScrollFade(el));  // what is live on each, not the binding made at start (Files swaps its preview's)
     telegramHost.dispose();
+    telegramReopen.dispose();
     releaseMobileKeyboardForDrawer.dispose?.();
     disposeDrawerDrag();
     disposeProjectRowGesture();
