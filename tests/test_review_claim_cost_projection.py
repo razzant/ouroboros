@@ -13,6 +13,7 @@ from ouroboros.cost_projection import cost_display
 from ouroboros.delegate_invocation import CLAIM, HANDOFF_UNSENT, MODE, RECEIPT
 from ouroboros.gateways import claudexor_start_claims as wire
 from ouroboros.review_price import skill_result_usage, skill_review_progress
+from ouroboros.review_execution import ReviewRouteUnavailable
 from ouroboros.review_records import ReviewSlot
 from ouroboros.review_session_usage import incomplete_review_cash
 from ouroboros.task_results import write_task_result
@@ -267,6 +268,11 @@ def test_an_unclaimed_starts_end_says_only_what_it_proves(tmp_path, sealed):
            "operation_state": "in_flight", "status": "error", "usage": {"cost": 0.0}}
     seen = review_session_custody.pending_claim_observation(
         tmp_path, None, ReviewSlot(slot_id="slot", model="test"), row, "seat-op", record, decide=False, usage_ctx=None)
+    # A rejoin that would send, and one that only looks, are told the same.
+    with pytest.raises(ReviewRouteUnavailable) as told:
+        review_session_custody.recover_review_start(custody, tmp_path, "seat", "buyer", "multi_model_review",
+                                                    slot_id="slot", operation_id="seat-op")
+    assert told.value.engine_claim == ("refused" if sealed else "unsent") and told.value.code != "review_custody_lost"
     [repaired] = custody_closed_seats(tmp_path, SimpleNamespace(task_id="buyer", triad_raw_results=[row], scope_raw_result={}), {})
     own = reconstruct_task_cost("buyer", fields=True, drive_root=tmp_path)
     assert own["cost_final"] is not sealed

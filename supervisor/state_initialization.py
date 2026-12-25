@@ -421,8 +421,9 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
     (``stop_tree_runs``), and none may stay open. A pending start is held work until its own custody settles it:
     the custody owner's per-engine read binds what that start's own engine and store accepted for it
     (``reconcile_orphaned_runs`` with reads admitted: nothing is sent, replayed or replaced), which makes it an
-    open run to stop. A start that stays pending blocks, whatever engine answers: a miss, another store's answer
-    or a review panel's own start proves no absence of work (``delegate_accepted``).
+    open run to stop. A review's own start its store is first asked to decide (``observe_review_pending_starts``). One
+    that stays pending blocks, whatever engine answers: a miss or another store's answer proves no absence of work
+    (``delegate_accepted``).
 
     ``cleared``: an earlier pass of this same Reset began clearing ``state/``, so the store inside it is no
     authority at all; what still decides is the retained chain (``_retained_chain_blockers``), and its

@@ -1901,8 +1901,8 @@ def test_what_an_older_body_only_looked_up_is_asked_for_once_more(tmp_path, monk
     assert closed["action"] == "invocation_closed"
 
 
-REFUSED = {"claim_id": "sc-" + "1" * 32, "store_id": "store-a", "operation": "run.create", "thread_id": None,
-           "request_digest": "sha256:" + "a" * 64, "status": "refused", "decided_at": "2026-12-25T00:00:00Z"}
+LATE_RECEIPT = {"claim_id": "sc-" + "1" * 32, "store_id": "store-a", "operation": "run.create", "thread_id": None,
+                "request_digest": "sha256:" + "a" * 64, "status": "refused", "decided_at": "2026-12-25T00:00:00Z"}
 
 
 @pytest.mark.parametrize("change, bound", [
@@ -1924,7 +1924,7 @@ def test_only_the_recorded_stores_own_refusal_closes_an_unclaimed_start(tmp_path
                 txn.put_row(name, key, row)
     written = c.emit(tmp_path, c.START_FAILED, {
         "run_id": "", "invocation_id": "left", "task_id": "t-ended", "definite": True, "reason": "engine_claim_refused",
-        "engine_claim_receipt": {**REFUSED, **change}})
+        "engine_claim_receipt": {**LATE_RECEIPT, **change}})
     closes = not (change or bound)
     assert bool(written) is closes and len(c.pending_invocations(tmp_path)) == (0 if closes else 1)
 
@@ -1938,9 +1938,9 @@ def test_a_reservation_closes_only_as_unsent_and_a_sent_start_never_so(tmp_path,
     if entered:
         assert c.emit(tmp_path, c.START_HANDOFF, {"invocation_id": "left", "task_id": "t-ended"})
     record = {"invocation_id": "left", "task_id": "t-ended"}
-    wrong = {"receipt": REFUSED} if not entered else {"unsent": True}
+    wrong = {"receipt": LATE_RECEIPT} if not entered else {"unsent": True}
     assert close_unclaimed(tmp_path, None, record, "wrong", **wrong)["action"] == "invocation_retained"
-    right = {"receipt": REFUSED} if entered else {"unsent": True}
+    right = {"receipt": LATE_RECEIPT} if entered else {"unsent": True}
     assert close_unclaimed(tmp_path, None, record, "right", **right)["action"] == "invocation_closed"
     assert [row["reason"] for row in _rows(tmp_path, c.START_FAILED, "left")] == ["right"]
 
