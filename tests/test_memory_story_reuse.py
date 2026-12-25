@@ -241,8 +241,9 @@ def test_pinned_capture_shares_sealing_facts_without_changing_view(tmp_path, cap
         snapshot = view()
     assert len(calls) == 1  # this nested graph used to expand once per global interpretation
     assert snapshot.active and snapshot.room["facts"]["tellings"] == 1
-    assert [(fact["id"], fact["revision"], fact.get("kind")) for fact in snapshot.room["sealed_by"]] == [
-        (page, revision, None), (telling, telling, "telling")]
+    # The page's part stands under a telling homed in Beta: that telling is named for the page's row.
+    assert [(fact["id"], fact["revision"], fact["kind"]) for fact in snapshot.room["sealed_by"]] == [
+        (empty, empty, "telling"), (telling, telling, "telling")]
     if spec.story:
         story = {entry["id"]: entry for entry in snapshot.story}
         assert page not in story and story[empty]["holds"]["rooms"] == 0
@@ -316,7 +317,7 @@ def test_an_empty_sealing_capture_is_not_a_miss_or_a_future_answer(tmp_path, mon
 
     monkeypatch.setattr(ChronicleStore, "room_records", counted)
     with capture(tmp_path, tail="none"):
-        assert memory_sealing.room_seals(store, "1", str) == ({}, [])
+        assert memory_sealing.room_seals(store, "1") == ({}, [])
         assert memory_sealing.linked_rows(tmp_path, store, {}) == set()
         assert len(reads) == 1
     page = store.publish_page(room_id="1", text="A later page.", author=WRITER,
