@@ -35,7 +35,7 @@ import logging
 import os
 import pathlib
 import sqlite3
-from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
+from typing import Any, ContextManager, Dict, Iterator, List, Literal, Optional, Tuple
 
 try:  # Python 3.11+
     from typing import TypedDict  # type: ignore[attr-defined]
@@ -115,13 +115,28 @@ def kept_at(root: Any, task_id: str) -> str:
     return at if isinstance(at, str) else ""
 
 
+def claim_lock(root: Any, task_id: Any) -> ContextManager[bool]:
+    """Continue's claim on an ended work, against the acceptance of a deletion that would take its material (``hold_ended``).
+    Carrying a history home or compressing it takes custody alone, for hours at times, and delays no Continue. No waiting."""
+    from ouroboros.task_custody import _task_lock
+
+    return _task_lock(root, str(task_id), "claim", 0)
+
+
+def hold_ended(held: contextlib.ExitStack, root: Any, task_id: Any, *, timeout_sec: float = 0) -> bool:
+    """Hold in ``held`` what accepts a deletion of an ended work's material: its custody and Continue's claim on it."""
+    from ouroboros.task_custody import task_custody_lock
+
+    return (held.enter_context(task_custody_lock(root, str(task_id), timeout_sec=timeout_sec))
+            and held.enter_context(claim_lock(root, task_id)))
+
+
 @contextlib.contextmanager
 def gate(root: Any, task_id: Any, *, timeout_sec: float = 2.0) -> Iterator[str]:
     """Why this task's material may not go now (``owner_keep``, ``busy``), or ``""``, with the
-    task's custody lock held around the caller's effect. Bounded, so taking it under an object's own
+    task held (``hold_ended``) around the caller's effect. Bounded, so taking it under an object's own
     lock cannot deadlock; a material with no valid owning task has nothing to read."""
     from ouroboros.install_identity import StoreForeign, require_owned_root
-    from ouroboros.task_custody import task_custody_lock
 
     if not _valid(task_id):
         yield ""
@@ -131,8 +146,9 @@ def gate(root: Any, task_id: Any, *, timeout_sec: float = 2.0) -> Iterator[str]:
     except StoreForeign:  # another install's store: its keep cannot be read here, so nothing of it goes
         yield "busy"
         return
-    with task_custody_lock(root, str(task_id), timeout_sec=timeout_sec) as locked:
-        yield "busy" if not locked else OWNER_KEEP if is_kept(root, task_id) else ""
+    with contextlib.ExitStack() as held:
+        yield ("busy" if not hold_ended(held, root, task_id, timeout_sec=timeout_sec)
+               else OWNER_KEEP if is_kept(root, task_id) else "")
 
 
 def _json(path: pathlib.Path) -> Dict[str, Any]:

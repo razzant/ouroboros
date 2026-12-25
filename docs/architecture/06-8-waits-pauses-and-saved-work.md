@@ -1,6 +1,6 @@
 # 6.8 Agent Core — Waits, Pauses & Saved Work
 
-How I wait, pause, sleep and go on.
+How I wait (for quota or a sign-in too), pause, sleep and go on.
 
 The words used here are explained in §10 "Words used here". Which model answers, in which role and tier, where the limits are set and what a call costs is covered in §6.2, and the context modes Max, Low and Nano in §6.6. What the queue does with a waiting or paused task and how a Stop ends work is in §5.1, and a shutdown and Panic in §9. How my human's own server serves one call at a time is covered in §6.16. **Warm** means that a waiting task keeps its process, **cold** that it gives it up and goes on later from its saved state.
 
@@ -191,7 +191,7 @@ The words used here are explained in §10 "Words used here". Which model answers
 
 **After a refusal for quota** the ended work of an outside chat can be continued if the refusal was temporary, the work ran in its Project's worker and the record gives a proof (`task_finalization.quota_continue_cause`). The proof is that no request of the refused round was sent, that no answer is ready, and that no delegated run, request or tool call has an unknown outcome. Otherwise the successor could answer twice or repeat an act. Work whose place cannot be read gets no such Continue, and neither does a live call. A Max view that the host itself refused and released before the send does not spoil this proof, but it is not a refusal for quota either. Only routes through the engine can give this proof. The host never chooses Continue by itself. Starting a turn of an outside chat again for the same message is a mechanism of its own (`presence_retry_proof`, §12.1) and never applies to a moved turn. The successor keeps the id of the work that was first started in the Project (`promoted_project_work_id`), so a second refusal for quota can be continued too.
 
-**One request, one successor.** The successor's id is derived from the old task and the Continue request's nonce. Before the successor is created, a claim (`continued_by`) is written on the old task under its lock. For an old work without a record of who pays, the host first saves the paying group (§6.2). The same nonce always leads to the same successor and can finish an admission that a crash cut off, in the room the claim recorded. Another nonce is answered with `already_continued`.
+**One request, one successor.** The successor's id is derived from the old task and the Continue request's nonce. Before the successor is created, a claim (`continued_by`) is written on the old task under a lock of its own (`<id>.claim.lock`). Only whoever is about to delete something of that work takes this lock too, so a history that is still being saved or moved holds up no Continue. For an old work without a record of who pays, the host first saves the paying group (§6.2). The same nonce always leads to the same successor and can finish an admission that a crash cut off, in the room the claim recorded. Another nonce is answered with `already_continued`.
 
 ### What a Continue takes along, and what holds it
 

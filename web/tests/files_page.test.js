@@ -35,7 +35,7 @@ const win = Object.assign(doc.defaultView, {
         }
         if (what === 'delete' || what === 'transfer') {  // a big folder takes minutes: what the page says meanwhile
             const from = sent.path ?? sent.source_path, to = `copy of ${from}`;
-            during = status();
+            during = `${status()} ${pastes()}`;
             if (what === 'delete') delete disk[from]; else disk[to] = disk[from];
             return Response.json({ ok: true, path: to, display_path: `/me/${to}`, type: 'file' });
         }
@@ -60,6 +60,11 @@ const page = doc.getElementById('page-files');
 page.classList.add('active');
 const at = (selector) => page.querySelector(selector), status = () => at('#files-preview-status').textContent;
 const row = (name) => page.querySelectorAll('.files-entry').find((entry) => entry.dataset.path === name);
+/** How many of the two ways to paste are open: the button, and the menu over the folder's empty space. */
+const pastes = () => {
+    at('#files-list').emit('contextmenu', { clientX: 1, clientY: 1 });
+    return [!at('#files-paste').disabled, !doc.querySelectorAll('.files-context-item').find((item) => item.dataset.action === 'paste').hidden].filter(Boolean).length;
+};
 const press = async (node) => { node.click(); await settle(); };
 const type = (from, to, inputType = 'insertText') => {
     at('.files-editor').value = at('.files-editor').value.replace(from, to);
@@ -284,14 +289,19 @@ test('a delete, a copy and a move say that they are under way, and then what the
         row('big.txt').emit('contextmenu', { clientX: 1, clientY: 1 });
         await press(doc.querySelectorAll('.files-context-item').find((item) => item.dataset.action === action));
     };
-    for (const [action, meanwhile, done] of [['copy', 'Copying big.txt…', 'Copied /me/copy of big.txt.'], ['move', 'Moving big.txt…', 'Moved /me/copy of big.txt.']]) {
+    for (const [action, meanwhile, done] of [['copy', 'Copying big.txt… 0', 'Copied /me/copy of big.txt.'], ['move', 'Moving big.txt… 0', 'Moved /me/copy of big.txt.']]) {
         await choose(action);
         await press(at('#files-paste'));
-        assert.deepEqual([during, status()], [meanwhile, done]);
+        assert.deepEqual([during, status()], [meanwhile, done], 'a second press would meet the name that the first one is taking');
     }
+    gone = 'transfer';  // refused: what was copied can be pasted again
+    await choose('copy');
+    await press(at('#files-paste'));
+    assert.deepEqual([status(), pastes()], ['Request failed: The disk is gone', 2]);
+    gone = '';
     await choose('delete');
     await press(doc.body.querySelector('[data-confirm-ok]'));
-    assert.deepEqual([during, status(), 'big.txt' in disk], ['Deleting big.txt…', 'File deleted: big.txt.', false]);
+    assert.deepEqual([during, status(), 'big.txt' in disk], ['Deleting big.txt… 2', 'File deleted: big.txt.', false]);
 });
 
 test('a browser has no program to open a file in: Download stands alone', async () => {

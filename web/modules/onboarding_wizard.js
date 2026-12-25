@@ -12,7 +12,7 @@ import {
     createAgentsStep,
     followKeptFallback, heldModelPreview, keptLocalFallback, onboardingSettingsDraft,
     postCompletion, setupMainBinding,
-    readCompletionAttempt,
+    readCompletionAttempt, withoutUntouchedBlanks,
 } from './onboarding_agents_step.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindLanguageSettings, saveLanguageChoice } from './settings_language.js';
@@ -125,11 +125,11 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     const tierBase = tierMapKey(state.modelProcessingPreferences);
     const keptTier = () => state.retainedTier && { ...state.retainedTier,
         chosen: [...(state.retainedTier.chosen || []), ...state.tierChoices] };
-    const sentTiers = (draft) => setupTiers(draft, MODEL_SLOTS, localSlot, { token: state.role_tiers_if_unchanged,
+    const sentTiers = (draft) => setupTiers(withoutUntouchedBlanks(draft, savedSettings, starts), MODEL_SLOTS, localSlot, { token: state.role_tiers_if_unchanged,
         base: tierBase, retained: state.retainedTier, chosen: state.tierChoices });
     let localStatusPollStarted = false;
-    const savedSettings = onboardingSettingsDraft({ state: INITIAL_STATE, providerFields: PROVIDER_FIELDS, trim });
-    savedSettings.LOCAL_MODEL_PORT = INITIAL_STATE.localPort;
+    const savedSettings = { ...onboardingSettingsDraft({ state: INITIAL_STATE, providerFields: PROVIDER_FIELDS, trim }), LOCAL_MODEL_PORT: INITIAL_STATE.localPort };
+    const starts = [];  // what each Start of this page sent: a key typed for one and taken out before the next is still cleared
     let localHold = localCapabilityHold(), localChanges = 0;
     let localStatusSequence = 0;  // a Start's or Stop's generation: a read begun before either, or answered after the reply of one it began in, never shows
     let localStatusReads = 0, localStatusShown = 0;  // every status read's number, and the newest shown: an older one never
@@ -522,7 +522,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const supported = remote || (subscription
             ? modelSources.some((entry) => entry.id === source.slice(13) && state.modelsConnected.includes(entry.credentialHarness))
             : connection?.enabled && connection.configured);
-        if (!supported && !(hasLocalModel() && state.localRoutingMode === 'all')) {
+        if (!supported && !localSlot('main')) {
             // The unsupported source is named by the one visual answer every summary row draws (sourcePresentation
             // over the FULL sources read, held records included) — never its raw id's spelling.
             const name = subscription
@@ -1500,6 +1500,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         render();
         const attempt = completionAttemptId();
         const sent = completionPayload();
+        starts.push(sent);
         const draft = JSON.stringify(sent);
         const payload = { ...sent, ...agentsStep?.assignmentGuard, attempt_id: attempt, client_surface: startSurface(state.languageChoice) };  // not in `sent`: a re-read is no owner edit
         try {

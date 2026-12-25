@@ -414,7 +414,7 @@ def test_the_real_loop_continues_the_frozen_state_and_never_reruns_the_unknown_c
     assert "pre_effect" in notice and f"because {why}" in notice
     # The list is of the execution that held the runs; with none in it nothing is said of continuing them.
     assert f"\nDelegated runs of {'task t-wait' if new_id else 'this task'}:\n- none" in notice
-    assert "The host continues none of them" not in notice and "Files may have changed since." in notice
+    assert "The host continues none of them" not in notice and "Files may have changed since: what was read above tells what they held then." in notice
     assert ("new execution of task t-wait: rounds and working time go on, its own spend counts from here" in notice) is new_id
     assert ("Cumulative spend, rounds and elapsed execution time were NOT reset." in notice) is not new_id
     assert registry._ctx.working_recovery is None
