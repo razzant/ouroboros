@@ -126,6 +126,18 @@ test('the campaign object says one honest sentence per state', () => {
     assert.deepEqual([thinking.consciousness.text, thinking.consciousness.tone], ['Consciousness: thinking', 'ok']);
     const failed = campaignView({ bg_consciousness_enabled: true, bg_consciousness_state: { status: 'wake_failed' } });
     assert.equal(failed.consciousness.tone, 'error', 'a failure keeps its tone');
+    // The program paused it: its saved reason is said and Start continues it. While its own commit waits for a restart
+    // the note stays the host's, which names that wait. One its owner stopped is closed: its objective is the last one.
+    const held = (campaign, state = {}) => campaignView({ runtime_mode: 'advanced', evolution_state: { status: 'disabled', enabled: false, campaign: { objective: 'Fast history', ...campaign }, ...state } });
+    const reason = 'its restart was refused: dirty tree';
+    const paused = held({ status: 'paused', pause_reason: reason });
+    assert.deepEqual([paused.paused, paused.chip.text, paused.note, paused.lines],
+        [true, 'Paused', 'The campaign is paused. Start campaign continues it.', [`Paused: ${reason}`, 'Objective: Fast history']]);
+    const waits = held({ status: 'paused', pause_reason: reason }, { status: 'waiting_for_restart_verify', detail: 'Waiting for restart verification.' });
+    assert.deepEqual([waits.paused, waits.chip.text, waits.note, waits.lines[0]], [true, 'Restart verify', 'Waiting for restart verification.', `Paused: ${reason}`]);
+    const closed = held({ status: 'completed', pause_reason: 'old' });
+    assert.deepEqual([closed.paused, closed.chip.text, closed.note, closed.lines],
+        [false, 'Off', 'Improvement cycles run only during a campaign.', ['Last objective: Fast history']]);
     const light = campaignView({ runtime_mode: 'light', evolution_state: { status: 'disabled', enabled: false } });
     assert.equal(light.lightMode, true);
     assert.match(light.note, /Advanced or Pro/);
