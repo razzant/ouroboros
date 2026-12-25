@@ -25,7 +25,6 @@ from ouroboros.owner_pause import OwnerPauseRefused, run_operation
 from ouroboros.config import runtime_setting
 from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait, monotonic_now, operation_wait_scope
 
-import asyncio
 import json
 import logging
 import time
@@ -350,11 +349,10 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
         return send_with_frames(self, self._send)
 
     def _send(self) -> ReviewAttemptResult:
-        chat_kwargs = self._kwargs()
         chat = getattr(self.llm, "chat", None)
-        async_chat = getattr(self.llm, "chat_async", None)
-        if not callable(chat) and not callable(async_chat):
+        if not callable(chat):  # refused before anything is prepared or stamped as paid
             raise ReviewRouteUnavailable("api_chat client exposes no callable transport", code="api_chat_unavailable")
+        chat_kwargs = self._kwargs()
         deadline_at = str(getattr(self.assignment.request, "deadline_at", "") or "")
         if owner_deadline_exhausted(deadline_at=deadline_at, reserve_sec=get_finalization_grace_sec()):
             raise _deadline_exhausted_error()
@@ -362,10 +360,7 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
 
         with bind_api_review_paid_stamp(self.assignment.dispatch_stamp), seated_review(self.assignment.slot):
             try:
-                if callable(chat):
-                    msg, usage = chat(**chat_kwargs)
-                else:
-                    msg, usage = asyncio.run(async_chat(**chat_kwargs))
+                msg, usage = chat(**chat_kwargs)
             except BaseException as exc:
                 # A provider-ambiguous exception is positive evidence that the
                 # physical boundary was crossed even when a test adapter or old

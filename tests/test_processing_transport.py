@@ -1,6 +1,5 @@
 """Processing reaches the exact physical send without changing cognitive input."""
 
-import asyncio
 import copy
 import hashlib
 import json
@@ -18,9 +17,8 @@ from tests._usage_store_testing import ledger_rows
 
 
 @pytest.mark.parametrize("status", [307, 308])
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("restriction", ["single_send", "pinned_recipient"])
-def test_anthropic_restricted_send_stops_at_the_first_redirect(transport, monkeypatch, status, asynchronous, restriction):
+def test_anthropic_restricted_send_stops_at_the_first_redirect(transport, monkeypatch, status, restriction):
     import requests
     from ouroboros.transport_custody import is_pre_dispatch_transport_failure, single_physical_send
 
@@ -53,9 +51,8 @@ def test_anthropic_restricted_send_stops_at_the_first_redirect(transport, monkey
     monkeypatch.setattr("requests.post", lambda url, **kw: requests.api.request("POST", url, **kw))
 
     def call():
-        args = dict(messages=[{"role": "user", "content": "hello"}], model="anthropic::test-model",
-                    model_role="light", max_tokens=16)
-        return asyncio.run(client.chat_async(**args)) if asynchronous else client.chat(**args)
+        return client.chat(messages=[{"role": "user", "content": "hello"}], model="anthropic::test-model",
+                           model_role="light", max_tokens=16)
 
     scope = single_physical_send(lambda _reservation: None) if restriction == "single_send" else nullcontext()
     if restriction == "pinned_recipient":
@@ -75,21 +72,15 @@ def test_anthropic_restricted_send_stops_at_the_first_redirect(transport, monkey
     assert seen == [("POST", initial), ("POST", next_url)]
 
 
-@pytest.mark.parametrize(("preference", "provider", "asynchronous"), [
-    ("standard", "openai", False),
-    ("fast", "openrouter", False),
-    ("fast", "openrouter", True),
-    ("ultrafast", "openrouter", False),
-    ("ultrafast", "openrouter", True),
-    ("economy", "anthropic", False),
+@pytest.mark.parametrize(("preference", "provider"), [
+    ("standard", "openai"), ("fast", "openrouter"), ("ultrafast", "openrouter"), ("economy", "anthropic")
 ])
-def test_native_processing_is_in_the_exact_accounted_request(transport, provider, preference, asynchronous):
+def test_native_processing_is_in_the_exact_accounted_request(transport, provider, preference):
     root, client, sent = transport
     model = f"{provider}::test-model"
-    kwargs = dict(messages=[{"role": "user", "content": "unchanged input"}], model=model,
-                  model_role="light", processing_preference=preference, max_tokens=123,
-                  reasoning_effort="high")
-    message, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    message, usage = client.chat(messages=[{"role": "user", "content": "unchanged input"}], model=model,
+                                 model_role="light", processing_preference=preference, max_tokens=123,
+                                 reasoning_effort="high")
     assert message["content"] == "ok"
     assert len(sent) == 1
     expected = ({"standard": "standard", "fast": "fast", "economy": "standard"}
@@ -113,8 +104,7 @@ def test_native_processing_is_in_the_exact_accounted_request(transport, provider
     assert rows[-1]["candidate_raw_sha256"] == hashlib.sha256(_canonical_candidate_bytes(candidate)).hexdigest()
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_main_chat_api_tier_is_checked_against_the_actual_wire_target(transport, monkeypatch, asynchronous):
+def test_main_chat_api_tier_is_checked_against_the_actual_wire_target(transport, monkeypatch):
     root, client, sent = transport
     model = "openrouter::test-model"
     saved = client._resolve_remote_target(model)  # synthetic fixture, never makes a network call
@@ -127,7 +117,7 @@ def test_main_chat_api_tier_is_checked_against_the_actual_wire_target(transport,
     for account, preference, native in ((captured, "ultrafast", "ultrafast"),
                                         (replacement, "economy", "flex"), (None, "economy", "flex")):
         identity["dispatch_account"] = account
-        _, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+        _, usage = client.chat(**kwargs)
         assert sent[-1]["service_tier"] == native
         assert usage["processing"]["requested"] == preference
         assert "processing_connection" not in sent[-1]
@@ -366,8 +356,7 @@ def test_fast_headers_preserve_other_beta_intent():
                                        {"speed": "standard"}) == {"anthropic-beta": "another-beta"}
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_quota_reentry_keeps_captured_preference_and_same_owner(transport, monkeypatch, asynchronous):
+def test_quota_reentry_keeps_captured_preference_and_same_owner(transport, monkeypatch):
     from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
 
     root, _client, _sent = transport
@@ -382,11 +371,7 @@ def test_quota_reentry_keeps_captured_preference_and_same_owner(transport, monke
             raise error
         return {}, {}
 
-    async def invoke_async(self, *, model, model_role, processing_preference=None, model_poll_control=None):
-        return invoke(self, model=model, model_role=model_role, processing_preference=processing_preference,
-                      model_poll_control=model_poll_control)
-
-    wrapped = model_wait.model_waitable(invoke_async if asynchronous else invoke)
+    wrapped = model_wait.model_waitable(invoke)
     with model_wait.task_model_wait_scope(task={"id": "processing"}, drive_root=root,
             event_queue=None, worker_slot_held=False, owner_control=lambda: None) as owner:
         def wait(llm, error, values, *args):
@@ -395,15 +380,12 @@ def test_quota_reentry_keeps_captured_preference_and_same_owner(transport, monke
             return values
         monkeypatch.setattr(owner, "wait", wait)
         result = wrapped(object(), model="claudexor::codex/model", model_role="light")
-        if asynchronous:
-            result = asyncio.run(result)
     assert seen == ["fast", "fast"]
     assert result[1]["ledger_attempt_ids"] == ["attempt-one"]
 
 
-@pytest.mark.parametrize(("refusal", "asynchronous"), [
-    ("typed", False), ("capacity", False), ("capacity", True), ("unsupported", False), ("unsupported", True)])
-def test_typed_no_start_reprices_standard_without_changing_custom_tools(transport, monkeypatch, asynchronous, refusal):
+@pytest.mark.parametrize("refusal", ["typed", "capacity", "unsupported"])
+def test_typed_no_start_reprices_standard_without_changing_custom_tools(transport, monkeypatch, refusal):
     from ouroboros import send_clock
     from ouroboros._usage_money import cash_contribution
     from ouroboros._usage_rows import _physical_call_count
@@ -435,17 +417,11 @@ def test_typed_no_start_reprices_standard_without_changing_custom_tools(transpor
         return SimpleNamespace(model_dump=lambda: {"choices": [{"message": {
             "role": "assistant", "content": "ok"}}], "usage": {"cost": 0.04}})
 
-    async def create_async(**candidate):
-        return create(**candidate)
-
     from datetime import datetime, timedelta, timezone
     samples = iter(datetime(2026, 9, 26, tzinfo=timezone.utc) + timedelta(minutes=i) for i in range(10))
     monkeypatch.setattr(send_clock, "_now", lambda: next(samples))
     with send_clock.MainSendClock(send_clock.SendClockPolicy()).bound() as clock:
-        if asynchronous:
-            asyncio.run(client._create_chat_completion_with_retries_async(create_async, payload, target))
-        else:
-            client._create_chat_completion_with_retries(create, payload, target)
+        client._create_chat_completion_with_retries(create, payload, target)
         assert len(candidates) == 2 and len(clock.notes) == 2 and clock.notes[0] != clock.notes[1]
         first, second = [send_clock.split_clock_note(p)[1] for p in candidates]
     assert {**first, "service_tier": "default"} == second
@@ -521,7 +497,6 @@ _REFUSAL_STREAM_PRICES = {
 }
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("evidence", ["unpriced", "sdk_zero", "charged", "output", "upstream", "charged_with_cause",
                                       "sdk_price", "invalid_price", "stream_receipt", "returned_charge", "returned_unpriced",
                                       "returned_zero", "conflicting_totals", "returned_conflicting_totals",
@@ -531,7 +506,7 @@ _REFUSAL_STREAM_PRICES = {
                                       *_REFUSAL_STREAM_PRICES,
                                       "nested_under_bound", "nested_compatible", "sdk_price_under_bound",
                                       "alternate_under_bound", "stream_under_bound", "split_only", "split_under_bound"])
-def test_openrouter_ultrafast_retries_only_a_clean_refusal_at_standard(transport, monkeypatch, asynchronous, evidence):
+def test_openrouter_ultrafast_retries_only_a_clean_refusal_at_standard(transport, monkeypatch, evidence):
     import httpx
     from ouroboros.llm_attempt import ProcessingNotStarted, physical_attempt_headroom, single_physical_send
     from ouroboros.observability import read_blob_ref
@@ -615,18 +590,13 @@ def test_openrouter_ultrafast_retries_only_a_clean_refusal_at_standard(transport
             raise refusal
         return SimpleNamespace(model_dump=lambda: {"choices": [{"message": {"content": "ok"}}], "usage": {"cost": 0}})
 
-    async def async_create(**candidate):
-        return create(**candidate)
-
     monkeypatch.setattr(client, "_get_remote_client", lambda _: SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda _: SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=async_create))))
     kwargs = dict(messages=[{"role": "user", "content": "hello"}], model="openrouter::same-model",
                   processing_preference="ultrafast", cache_affinity="synthetic-session", max_tokens=123)
 
     def call():
-        return asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+        return client.chat(**kwargs)
 
     if evidence == "returned_answer":
         message, _ = call()
@@ -702,7 +672,6 @@ def test_openrouter_ultrafast_retries_only_a_clean_refusal_at_standard(transport
         "observed": "unknown", "observedNative": [], "source": "host_request", "reason": "submitted_mode_differs"}
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(("prior", "terminal", "cost"), [
     pytest.param([{"choices": [{"index": 0, "delta": {"role": "assistant"}}]}],
                  {"usage": {"cost": 0}}, 0.0, id="literal-zero-without-retry-proof"),
@@ -733,8 +702,7 @@ def test_openrouter_ultrafast_retries_only_a_clean_refusal_at_standard(transport
                  {"usage": {"is_byok": True, "cost_details": {"upstream_inference_cost": 0.25},
                             "total_cost": 0.375}}, None, id="terminal-total-below-labelled-wallets"),
 ])
-def test_chat_sse_tier_refusal_reads_prior_reports_before_settlement(transport, monkeypatch, asynchronous,
-                                                                    prior, terminal, cost):
+def test_chat_sse_tier_refusal_reads_prior_reports_before_settlement(transport, monkeypatch, prior, terminal, cost):
     from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.observability import read_blob_ref
     from tests.test_openrouter_transport_evidence import Wire
@@ -750,18 +718,13 @@ def test_chat_sse_tier_refusal_reads_prior_reports_before_settlement(transport, 
         assert len(sent) == 1
         return Wire([frame(body) for body in (*prior, error_body)])
 
-    async def create_async(**candidate):
-        return create(**candidate)
-
     monkeypatch.setattr(client, "_get_remote_client", lambda _: SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda _: SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create_async))))
     kwargs = dict(messages=[{"role": "user", "content": "once"}], model="openrouter::same-model",
                   stream=True, processing_preference="ultrafast")
 
     with pytest.raises(ProviderStreamError) as failed:
-        asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+        client.chat(**kwargs)
     assert failed.value.processing_refusal_conflict
     assert [p["service_tier"] for p in sent] == ["ultrafast"]
     [first] = ledger_rows(root)
@@ -813,8 +776,7 @@ def test_chat_sse_failure_does_not_revive_rejected_zero(
         "unresolved" if expected is None else "settled", expected, expected is not None)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_returned_error_finish_never_retries_partial_chat_or_projects_final_zero(transport, monkeypatch, asynchronous):
+def test_returned_error_finish_never_retries_partial_chat_or_projects_final_zero(transport, monkeypatch):
     from ouroboros._usage_response import UnusableReplyError
 
     root, client, sent = transport
@@ -827,17 +789,12 @@ def test_returned_error_finish_never_retries_partial_chat_or_projects_final_zero
         assert len(sent) == 1
         return SimpleNamespace(model_dump=lambda: copy.deepcopy(body))
 
-    async def create_async(**candidate):
-        return create(**candidate)
-
     monkeypatch.setattr(client, "_get_remote_client", lambda _: SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda _: SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create_async))))
     args = ([{"role": "user", "content": "once"}], "openrouter::same-model")
     kwargs = {"stream": False, "processing_preference": "standard"}
     with pytest.raises(UnusableReplyError) as failed:
-        asyncio.run(client.chat_async(*args, **kwargs)) if asynchronous else client.chat(*args, **kwargs)
+        client.chat(*args, **kwargs)
     usage = failed.value.usage
     assert len(sent) == 1 and usage["response_finish_reason"] == "error"
     assert failed.value.reply_message["content"] == "partial"

@@ -1019,8 +1019,7 @@ class TaskModelWait:
         with self.lock:
             return {str(row.get("_slot_id") or "") for row in self.waits.values() if row.get("state") == "waiting"}
 
-    def wait(self, llm: Any, error: Exception, kwargs: dict,
-             caller_cancel: threading.Event | None = None, *, after_fallback_walk: bool = False) -> dict:
+    def wait(self, llm: Any, error: Exception, kwargs: dict, *, after_fallback_walk: bool = False) -> dict:
         """Hold this call's live stack; metadata checks never generate an answer."""
         from ouroboros import config, failure_classification, kimi_code, kimi_payg, route_health
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -1104,8 +1103,7 @@ class TaskModelWait:
 
         def check_control():
             nonlocal resolution
-            control = ("caller_cancelled" if caller_cancel is not None and caller_cancel.is_set()
-                       else self.control_reason() or self.pre_dispatch_pause()
+            control = (self.control_reason() or self.pre_dispatch_pause()
                        or (waiting_wake(self) if owner_model_wake else None) or (callback() if callback else None))
             if control:
                 resolution = control
@@ -1184,7 +1182,7 @@ class TaskModelWait:
                                 role, owed["model"], owed["use_local"], owed["credential_profile_id"]),
                                 tuple(current.get("_saved_fallback_connection") or ()) or None)
                         continue
-                (caller_cancel.wait if caller_cancel is not None else time.sleep)(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
+                time.sleep(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
         finally:
             if row["state"] != "resolved" and self._publish(row, resolution=resolution) is not None:
                 self.quota_leave(wait_id, slot_id)  # custody was lost, but this call no longer waits
@@ -1484,11 +1482,10 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
             raise ModelWaitInterrupted(control, role=values["model_role"])
         return route
 
-    def begin_wait(context, receiver, error, values, attempts, quota_ids, *, check_api_key_refusal=False):
+    def begin_wait(context, receiver, error, values, attempts, quota_ids):
         error.model_role_route = route_projection(values)
         propagate_model_control(error)
-        if check_api_key_refusal:
-            api_key_refusal(values, error=error)
+        api_key_refusal(values, error=error)
         current_ids = getattr(error, "unstarted_quota_attempt_ids", None)
         quota_ids = (*quota_ids, *current_ids) if quota_ids is not None and current_ids else None
         error.unstarted_quota_attempt_ids = quota_ids
@@ -1511,41 +1508,8 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                     error.task_resource_wait_reason = reason
                     return error
 
-    if inspect.iscoroutinefunction(function):
-        @functools.wraps(function)
-        async def asynchronous(*args, **kwargs):
-            import asyncio
-
-            receiver, values = bind(args, kwargs)
-            context = current_model_wait()
-            if context is None:
-                return await function(**{client_parameter: receiver, **values})
-            attempts = []
-            quota_ids = ()
-            preparation = prepare(context, values)
-            while True:
-                try:
-                    with prepared_call_scope(preparation) as values:
-                        values = with_control(context, values)
-                        route = route_projection(values, before_send=True)
-                        result = await function(**{client_parameter: receiver, **values})
-                        result[1]["model_role_route"] = route
-                        return merged(result, attempts)
-                except Exception as error:
-                    quota_ids = begin_wait(context, receiver, error, values, attempts, quota_ids)
-                    cancelled = threading.Event()
-                    waiter = asyncio.create_task(asyncio.to_thread(context.wait, receiver, error, values, cancelled))
-                    try:
-                        values = await asyncio.shield(waiter)
-                    except asyncio.CancelledError:
-                        cancelled.set()
-                        waiter.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-                        raise
-                    preparation = context.reprepare(values["model_role"], values)
-        return asynchronous
-
     @functools.wraps(function)
-    def synchronous(*args, **kwargs):
+    def waitable(*args, **kwargs):
         receiver, values = bind(args, kwargs)
         context = current_model_wait()
         if context is None:
@@ -1564,10 +1528,10 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                     result[1]["model_role_route"] = route
                     return merged(result, attempts)
             except Exception as error:
-                quota_ids = begin_wait(context, receiver, error, values, attempts, quota_ids, check_api_key_refusal=True)
+                quota_ids = begin_wait(context, receiver, error, values, attempts, quota_ids)
                 values = context.wait(receiver, error, values)
                 preparation = context.reprepare(values["model_role"], values)
-    return synchronous
+    return waitable
 
 
 def monotonic_now(review_slot_id: str | None = None) -> float:

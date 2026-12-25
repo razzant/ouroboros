@@ -1,5 +1,4 @@
 """Elapsed bounds still apply to real storage contention."""
-import asyncio
 from contextlib import closing
 from types import SimpleNamespace
 
@@ -23,15 +22,8 @@ def clock(monkeypatch):
 def _sleep(monkeypatch, callback):
     monkeypatch.setattr(queue_observation, "_sleep", callback)
 
-    async def sleeping(seconds):
-        callback(seconds)
 
-    monkeypatch.setattr(_usage_wait.asyncio, "sleep", sleeping)
-
-
-def _retry(mode, callback, *, check=False):
-    if mode == "async":
-        return asyncio.run(_usage_wait.retry_presend_async(callback, check=check))
+def _retry(callback, *, check=False):
     return _usage_wait.retry_presend(callback, check=check)
 
 
@@ -47,12 +39,12 @@ def test_an_unowned_wait_keeps_its_own_elapsed_bound_during_storage_contention(m
 
     _sleep(monkeypatch, lambda _: pytest.fail("the existing elapsed bound must end this wait"))
     with pytest.raises(store.StoreBusy) as caught:
-        _retry("sync", probe)
+        _retry(probe)
     assert caught.value is error
 
 
-@pytest.mark.parametrize(("mode", "check"), [("sync", False), ("sync", True), ("async", True)])
-def test_released_money_store_admits_a_chat_turn_however_long_it_waited(tmp_path, monkeypatch, clock, mode, check):
+@pytest.mark.parametrize("check", [False, True])
+def test_released_money_store_admits_a_chat_turn_however_long_it_waited(tmp_path, monkeypatch, clock, check):
     """Real SQLite contention on the first probe; the store is free an hour later. A chat turn once lost its work here
     after the silence window, though queued work waited on."""
     now, owner = clock
@@ -77,6 +69,6 @@ def test_released_money_store_admits_a_chat_turn_however_long_it_waited(tmp_path
             now[0] += 3600.0
 
         _sleep(monkeypatch, release)
-        assert _retry(mode, probe, check=check) is False
+        assert _retry(probe, check=check) is False
         assert probes == [100.0, 3700.0]
         assert not holder.in_transaction and waits == [_usage_wait.ACQUISITION_SLICE_SEC]

@@ -243,11 +243,10 @@ def _forms(sent):
 @pytest.mark.parametrize(("provider", "effort", "switch"), [
     (OWN_SERVER, "none", True), (OWN_SERVER, "low", False), (CLOUD_GATEWAY, "none", False),
 ], ids=["own-server-none", "own-server-low", "cloud-gateway-none"])
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_none_carries_the_template_switch_beside_the_effort_only_to_a_local_server(
-        isolated, route, provider, effort, switch, asynchronous):
-    client, model, sent = route(provider, asynchronous=asynchronous)
-    _message, usage = _chat(client, model, effort, asynchronous=asynchronous)
+        isolated, route, provider, effort, switch):
+    client, model, sent = route(provider)
+    _message, usage = _chat(client, model, effort)
     assert len(sent) == 1 and sent[0]["reasoning_effort"] == effort  # llama.cpp's own field stays
     assert sent[0].get("chat_template_kwargs") == (SWITCH if switch else None)
     assert usage["effort"]["sent"] == {"reasoning_effort": effort,
@@ -475,14 +474,12 @@ def _completion(content):
     ("low", "fallback:0", "", None), ("medium", "fallback:1", "subagent:reader", None),
 ], ids=["none", "low-unnamed", "low-safety", "high-light", "none-main", "low-main", "high-lead", "medium-mains-fallback",
         "none-leads-fallback", "low-safetys-fallback", "medium-a-childs-fallback"])
-@pytest.mark.parametrize("entry", ["chat", "chat_async"])
 def test_the_built_in_model_counts_and_sends_one_template_switch(manager, monkeypatch, tmp_path, effort, model_role,
-                                                                 work_role, switch, entry):
+                                                                 work_role, switch):
     """The count (``/extras/measure_chat``) and the generation the SDK sends carry the same switch, and the
     count's fingerprint names it: off for ``none``; on for any other effort of Main's own work, on its fallback rows
     too (the loop names the work a ``fallback:N`` send serves; Safety's own chain names none); for any other call no
-    switch, the template's own default (Safety's 60 s and 2,000 tokens assume it). Both client entries alike (review
-    gtc-r3, Fable F: ``chat_async`` passes ``work_role`` on as ``chat`` does)."""
+    switch, the template's own default (Safety's 60 s and 2,000 tokens assume it)."""
     from ouroboros import usage_accounting
     from ouroboros.local_model_server import input_fingerprint
 
@@ -508,8 +505,7 @@ def test_the_built_in_model_counts_and_sends_one_template_switch(manager, monkey
                    reasoning_effort=effort, max_tokens=64, model_role=model_role,
                    **({"work_role": work_role} if work_role else {}))
     with usage_accounting.usage_scope(usage_accounting.UsageScope(drive_root=tmp_path, task_id="built-in-switch")):
-        message, usage = (asyncio.run(client.chat_async(**request)) if entry == "chat_async"
-                          else client.chat(**request))
+        message, usage = client.chat(**request)
     sdk.close()
     assert message["content"] == "Weekly totals" and len(counted) == len(wire) == 1
     assert (counted[0].get("extra_body") or {}).get("chat_template_kwargs") == switch  # the counted candidate
@@ -1078,11 +1074,9 @@ def test_the_slot_compared_is_the_one_the_turn_itself_runs_on(tmp_path, monkeypa
     assert stored["suggested_name"] == ("Weekly totals" if asked else project_naming.fallback_project_name(request))
 
 
-@pytest.mark.parametrize("entry", ["chat", "chat_async"])
-def test_a_positional_caller_keeps_every_parameter_in_its_place(monkeypatch, tmp_path, entry):
-    """Review gtc-r3, Astra: ``work_role`` follows every parameter the client's entries had, so a caller passing them
-    by position (``chat_async``'s ``response_format`` last among them) binds them as before, and the built-in lane
-    answers."""
+def test_a_positional_caller_keeps_every_parameter_in_its_place(monkeypatch, tmp_path):
+    """Review gtc-r3, Astra: ``work_role`` follows every parameter ``chat`` had, so a caller passing them by position
+    binds them as before, and the built-in lane answers."""
     import inspect
 
     from ouroboros import llm_local, local_model, usage_accounting
@@ -1092,15 +1086,14 @@ def test_a_positional_caller_keeps_every_parameter_in_its_place(monkeypatch, tmp
     monkeypatch.setattr(llm_local, "local_context_limits", lambda maximum, evidence=None: (0, maximum))
     monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
         completions=SimpleNamespace(create=lambda **_payload: SimpleNamespace(model_dump=lambda: _completion("OK"))))))
-    parameters = inspect.signature(getattr(LLMClient, entry)).parameters
+    parameters = inspect.signature(LLMClient.chat).parameters
     names = [name for name in parameters if name != "self"]
     given = {"messages": [{"role": "user", "content": "hi"}], "model": "local", "use_local": True, "max_tokens": 32,
              "response_format": {"type": "json_object"}}
     # The entry's parameters as they stood before ``work_role``, every one by position (keyword-only ones never are).
     positional = [given.get(name, parameters[name].default) for name in names
                   if name != "work_role" and parameters[name].kind is not parameters[name].KEYWORD_ONLY]
-    call = getattr(client, entry)
     with usage_accounting.usage_scope(usage_accounting.UsageScope(drive_root=tmp_path, task_id="positional")):
-        reply = asyncio.run(call(*positional)) if entry == "chat_async" else call(*positional)
+        reply = client.chat(*positional)
     assert reply[0]["content"] == "OK"
     assert [name for name in names if parameters[name].kind is not parameters[name].KEYWORD_ONLY][-1] == "work_role"

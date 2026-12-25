@@ -2590,9 +2590,6 @@
   "tests/test_openai_chat_custom_contract.py::test_actual_profile_catalogs_carry_every_tool_lead_whole": [
    502
   ],
-  "tests/test_openrouter_transport_evidence.py::test_async_first_binding_is_off_loop_joined_and_not_repeated": [
-   1933
-  ],
   "tests/test_optional_task_bounds.py::test_facts_line_round_without_a_round_limit_invents_no_remainder": [
    1748
   ],

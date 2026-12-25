@@ -27,6 +27,7 @@ This book keeps three layers current. **Structural**: the components, modules, e
 - [9. Shutdown & Process Cleanup](architecture/09-shutdown-and-process-cleanup.md)
 - [10. Key Invariants](architecture/10-key-invariants.md)
 - [11. Frozen Contracts v1 (`ouroboros/contracts/`)](architecture/11-frozen-contracts-v1.md)
+- [11.1 What is frozen](architecture/11-1-what-is-frozen.md)
 - [12. Host Service, Companion Processes, and Chat IDs](architecture/12-host-service-companions-and-chat-ids.md)
 - [12.1 Places, Linked Ouroboros and Meetings](architecture/12-places-links-and-meetings.md)
 - [13. External Skills Layer](architecture/13-external-skills-layer.md)

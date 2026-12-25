@@ -1321,9 +1321,9 @@ def seal_refused_retry(ctx: Any, disposition: Any) -> None:
     from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
     from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
     from ouroboros.transcript_prefix import ATTEMPT_PREFIX_KEY
-
+    from ouroboros.window_learning import NANO_STEP_KEY
     usage, measurement = ctx.accumulated_usage, getattr(disposition, "measurement", None)
-    if usage.get(CONTEXT_REFUSAL_ROUND_KEY) != ctx.round_idx:
+    if usage.get(CONTEXT_REFUSAL_ROUND_KEY) != ctx.round_idx and NANO_STEP_KEY not in usage:  # its last step is such a retry too
         return
     end, refusal = _unsent_facts_row(ctx.messages, usage, ctx.round_idx), size_refusal(usage, ctx.round_idx) or {}
     own = refusal.get("route_fp") and refusal["route_fp"] == getattr(measurement, "route_fp", None)

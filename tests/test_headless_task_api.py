@@ -120,7 +120,7 @@ def test_task_api_enqueue_workspace_creates_child_drive(tmp_path, monkeypatch):
     assert result["metadata"]["workspace_preflight"]["git"]["head"] == ""
     assert any(item["kind"] == "workspace_preflight" for item in result["artifacts"])
     text = captured[0]["text"]
-    assert "workspace_preflight:" in text and "come before the first edit" in text
+    assert "workspace_preflight:" in text and "Before editing, account for target-repo docs" in text
     # Written once, at admission: facts of this work's folder, never a choice a later setting would make wrong.
     assert "schedule_subagent" not in text
 

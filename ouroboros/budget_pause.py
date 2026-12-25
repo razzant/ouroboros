@@ -620,7 +620,7 @@ def _exact_continuation_row(limit_ctx: Any, ctx: Any, *, pause_id: str, rail: st
                                       "_best_effort_extracted", "budget_pause_hold", "_llm_round_started")}
     state = {
         **continuation_state(ctx, messages, trace, usage_for_state, pause_round(limit_ctx),
-                             list(limit_ctx.tool_schemas or []), set(limit_ctx.owner_msg_seen or ()), context_view=context_view),
+                             list((getattr(limit_ctx, "own_view", None) or (limit_ctx.tool_schemas,))[-1] or []), set(limit_ctx.owner_msg_seen or ()), context_view=context_view),
         "pause_id": pause_id, "reason": reason, "rail": rail, "scope": scope,
         "resume_point": point, "external_runs": external, "local_producers": local,
     }
@@ -863,7 +863,7 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
                         ctx._budget_pausing, ctx._model_sleep = False, None
                         usage.pop("budget_pause_hold", None)
                         limit_ctx.messages.append({"role": "user", "content": "[SYSTEM NOTICE]\nThe background "
-                            f"handoff was not taken: {exc}. You stay awake. Retry the handoff once the blockers clear."})
+                            f"handoff was not taken: {exc}. You stay awake."})
                         return
                 except ColdSleepWritersUnsettled as exc:
                     hold = _hold_row(HOLD_COLD_WRITERS_UNSETTLED, exc=exc)
