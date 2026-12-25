@@ -2,7 +2,7 @@
 
 This chapter keeps `docs/DESIGN.md` semantics in code; each rule names its test or review item.
 
-`web/index.html` and `web/onboarding_template.html` load `web/ui.css` before page sheets. Document roles and guardrails, not values. For loading and dialogs see ARCHITECTURE §3 "Navigation and shared UI contracts", for themes §3 "Theme, frames and alerts".
+`web/index.html` and `web/onboarding_template.html` load `web/ui.css` before page sheets. Document roles and guardrails, not values. For dialogs see ARCHITECTURE §3 "Navigation and shared UI contracts", for loading and themes §3 "Theme, frames and alerts".
 
 ### Tokens and primitives
 

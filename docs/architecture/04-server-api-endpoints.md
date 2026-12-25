@@ -139,11 +139,11 @@ The choices behind these routes belong to the installation, so every page and de
 | GET | `/api/extensions/{skill}/module/{entry:path}` | One reviewed `.js` or `.mjs` file of a live widget, as captured at registration. Any origin may load it (`Access-Control-Allow-Origin: *`). |
 | GET | `/api/extensions/{skill}/ui/{revision}/{path:path}` | One captured file of a skill's page module, for the live revision only |
 | GET | `/api/extensions/{skill}/settings_section` | The fields that a loaded skill adds to Settings. For a skill that is not loaded the list is empty. |
-| ANY | `/api/extensions/{skill}/{rest:path}` | The skill's own route (§13). The call first loads a skill that should be running. A page from an earlier load gets 409. |
+| ANY | `/api/extensions/{skill}/{rest:path}` | The skill's own route (§13). The call first loads a skill that should be running. A request that names another load of the skill than the one now serving (`X-Ouroboros-Extension-Generation`) gets 409; one that names none is served. |
 | GET | `/api/widgets` | Passive. The live widgets and the cards pinned beside them; never cached (`Cache-Control: no-store`) |
 | POST | `/api/widgets/fault` | A page reports that a widget failed. These reports are kept as rows, limited in size and number. |
 | GET | `/api/widget-bridge.js` | The script through which a widget's own page talks to the page around it. It is public and grants nothing. |
-| POST | `/api/widgets/asset-leases` | The parent page opens a lease: an address where the frame can only read the widget's files or its skill's routes. It needs no session of my human. It lasts two minutes unless renewed. Only a route lease can be reopened under its old token, until it is revoked or my human signs out. |
+| POST | `/api/widgets/asset-leases` | The parent page opens a lease: an address where the frame can only read the widget's files or its skill's routes. A read at that address needs no session of my human; opening the lease does. It lasts two minutes unless renewed. Only a route lease can be reopened under its old token, until it is revoked or my human signs out. |
 | POST | `/api/widgets/asset-leases/{op}` | Renews or revokes a lease, as `op` says |
 | GET | `/api/skills/daemons` | The companion processes of skills and their state |
 | GET | `/api/skills/lifecycle-queue` | What the queue is doing and what it did last since this server started. A job that is missing after a restart may have succeeded or failed. |
