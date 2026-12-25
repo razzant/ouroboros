@@ -906,7 +906,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         },
         remember(force = false, box = null) {
             viewportTop = null;
-            if (intent || !visible() || (!force && width !== feed.clientWidth)) return;
+            if (intent || !visible() || (!force && (width !== feed.clientWidth || (relayout && settledBox !== feedBox())))) return;
             const boxTop = box ? flowTop(box) : 0;
             if (box && !Number.isFinite(boxTop)) return;
             width = feed.clientWidth;
@@ -920,6 +920,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         reflow(writeGeometry) {
             catchUp();
             const previousRowsWidth = rowsWidth, from = reached();
+            const pulledIn = scrolledTo !== null && from < scrolledTo - 0.5 && from >= end() - 0.5;
             // The resize already changed layout. Apply reserves and any resulting composer remeasure before the one
             // restoration, not as a second capture/rebase over the same feed. This callback writes geometry only.
             if (writeGeometry) {
@@ -931,7 +932,12 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // The animation a gesture still owes scrolls to, and a rubber band, are the reader's: a resize neither
             // writes under them (a write stops it short) nor ends them, so its own last scroll still decides following.
             // The resize lays out once the feed rests, no part of the gesture.
-            if (travels()) { relayout = true; watch(); return; }
+            if (travels()) {
+                // The end a taller box brought nearer has pulled the feed in, and the room the composer takes past it then
+                // leaves the feed short of that end. No step of the reader's: their travel is measured from here (readScroll).
+                if (pulledIn) scrolledTo = reached();
+                relayout = true; watch(); return;
+            }
             if (dragging === 'released') dragging = ''; // a resize is no part of a released drag
             if (intent) { if (visible()) settledBox = feedBox(); state.position(); return; }
             if (!visible()) return;
@@ -1105,7 +1111,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     if (grip && dragging === 'released' && state.top !== top) grip.placed = state.top;
                     // A write (a state poll, a live frame) captures whatever line is passing. A box the reader scrolls
                     // stays the place, moved by as far as the write moved the box itself (not by a lift the feed's limit
-                    // may not have applied); so does a row the limit still holds back. A width not laid out yet (a resize
+                    // may not have applied); so does a row the limit still holds back. A box not laid out yet (a resize
                     // waiting on an animation) is read nowhere: the place read before it is the one its reflow puts back.
                     const boxKept = !dragging && box?.isConnected && feed.contains(box);
                     if (boxKept) viewportAnchor.offset += flowTop(box) - stood - unbanded;

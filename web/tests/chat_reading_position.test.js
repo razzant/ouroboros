@@ -1093,6 +1093,37 @@ test('a step a swipe took before the turn, read only after it, moves the place r
     assert.deepEqual(rested, wanted, 'at rest: the passage where the step left it, in the rows of the new width');
 });
 
+test('a keyboard that leaves while a gesture still owes its scrolls keeps the passage for its return: the end\'s pull is no step of the reader\'s, a step after it is', t => {
+    // A taller box brings the feed's end nearer: the engine pulls the feed in, and the composer then takes 18 px past
+    // that end. The pull's own scroll is read before the box is laid out, or after it, wherever a frame puts them, and a
+    // write that changes nothing here (a state poll) comes while the resize waits for the gesture to end.
+    // Far from the end nothing pulls: a step the engine has scrolled and the page not heard yet stays the reader's.
+    const kept = [], wanted = [];
+    for (const gesture of ['wheel', 'touch', 'key']) for (const order of ['laid out first', 'read first', 'unheard step']) for (const step of [0, -60]) {
+        const { feed, row, reading, frame, finger, wheel, key } = growthRoom(t, { scrollTop: order === 'unheard step' ? 2000 : 2700 });
+        endKept(feed);
+        const box = (by) => { feed.clientHeight += by; feed.offsetHeight += by; };
+        const layOut = (room) => reading.reflow(() => { feed.scrollHeight += room; });
+        const read = () => { reading.observe(); frame(); };
+        if (gesture === 'wheel') wheel(-20);
+        else if (gesture === 'key') key('PageUp');
+        else { finger('touchstart', 300); finger('touchmove', 340); finger('touchend'); }
+        frame();
+        feed.scrollTop -= 20; read();
+        if (order === 'unheard step') feed.scrollTop -= 100;
+        let at = row.getBoundingClientRect().top;
+        box(400);
+        if (order === 'read first') { read(); layOut(18); } else { layOut(18); read(); }
+        reading.mutate(() => true);
+        if (step) { feed.scrollTop += step; read(); at = row.getBoundingClientRect().top; }
+        for (let i = 0; i < GLIDE_FRAMES; i++) frame();
+        box(-400); layOut(-18);
+        kept.push([gesture, order, step, row.getBoundingClientRect().top]);
+        wanted.push([gesture, order, step, at]);
+    }
+    assert.deepEqual(kept, wanted, 'back in its box: the passage read before the keyboard left, or where the later step left it');
+});
+
 test('rows are lazy only while the width keeps moving; once it holds, every row is laid out and the place re-applied', t => {
     const previous = globalThis.requestAnimationFrame, frames = [];
     globalThis.requestAnimationFrame = callback => frames.push(callback);
