@@ -42,9 +42,6 @@ def test_get_returns_the_full_authored_definition_and_shared_facts_without_a_wri
     assert row["status"] == "disabled" and row["display_name"] == "Morning review"
     assert row["destination"] == {"chat_id": 42, "project_id": "reports"}
     assert row["timezone"] == "UTC" and row["kind"] == "task"
-    # The list calls the same value ``id``, so a call may too.
-    listed = json.loads(registry.execute("manage_schedules", {"action": "list"}))["tasks"][0]["id"]
-    assert registry.execute("manage_schedules", {"action": "get", "id": listed}) == result.text
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
 
 

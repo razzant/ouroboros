@@ -376,7 +376,6 @@ def _normalize_dispatch_path_args(ctx: Any, name: str, args: Dict[str, Any]) -> 
 
 _TOOL_ARG_ALIASES: dict[str, dict[str, str]] = {
     "*": {"max_entries": "max_results", "timeout": "timeout_sec"},
-    "manage_schedules": {"id": "schedule_id"},  # its own list calls it ``id``
 }
 
 
