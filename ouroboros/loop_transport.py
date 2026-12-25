@@ -1502,10 +1502,13 @@ def emit_route_notice(accumulated_usage: Dict[str, Any], emit_progress: Optional
 
 def _tried_words(refusal: Dict[str, Any]) -> str:
     """What a refusal's own record says of the other accounts and of the spare models."""
+    from ouroboros.failure_classification import ROTATION_STOP_WORDS
+
     rotation, tried = refusal.get("account_rotation") or {}, ", ".join(refusal.get("fallbacks_tried") or [])
-    # Only the engine's own pool verdict proves every account; any other stop claims nothing.
+    why = ROTATION_STOP_WORDS.get(rotation.get("stop"))
+    # Only the engine's own pool verdict proves every account; any other stop claims nothing of the rest.
     accounts = (" The engine reports every compatible account blocked." if rotation.get("pool_exhausted") else
-                f" Account rotation stopped ({rotation.get('stop')}); other accounts are unproven." if rotation else "")
+                f" This route asked no further account{f': {why}' if why else ''}." if rotation else "")
     return accounts + (f" Configured fallbacks tried without an answer: {tried}." if tried else "")
 
 
