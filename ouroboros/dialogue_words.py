@@ -217,6 +217,7 @@ def _receipt(quiz: Mapping[str, Any]) -> str:
 
 def _card_fields(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> List[Field]:
     from ouroboros.answer_facts import host_written_card
+    from ouroboros.quiz_input_facts import closing_words
 
     kind = row.get("type")
     if quiz.get("secret_request"):
@@ -232,8 +233,8 @@ def _card_fields(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> List[Field]
         if str(quiz.get("comment") or "").strip():
             fields.append(Field("comment", str(quiz["comment"]), "owner"))
     elif kind == "quiz_closed" and str(quiz.get("closed_reason") or "").strip():
-        fields.append(Field("closure", str(quiz["closed_reason"]),
-                            "host" if quiz.get("closed_actor") == "owner" else "closer"))
+        said = closing_words(row)
+        fields.append(Field("closure", str(quiz["closed_reason"]), "owner" if said else "closer" if said is None else "host"))
     return fields
 
 

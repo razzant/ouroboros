@@ -7,6 +7,7 @@ import pytest
 from ouroboros import dialogue_store as ds, memory_floor as mf, memory_view as mv, memory_view_conversation_forms as forms
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.dialogue_provenance import quote_parts, render_row_text
+from ouroboros.dialogue_words import fields_of
 from ouroboros.quiz_input_facts import OWNER_CLOSE_REASON, late_answer_message_id
 from ouroboros.tools.chronicle import _memory_read
 from tests import _memory_inventory_shared as shared
@@ -112,5 +113,6 @@ def test_a_read_of_one_answer_shows_its_question_whole(world):
 def test_the_hosts_sentence_for_a_card_closed_without_words_is_nobodys_quote(world):
     _root, rows, _chats = world
     assert quote_parts(rows["closed"]) == () and quote_parts(rows["closed with words"]) == ("I decided it myself.",)
+    assert [fields_of(rows[name])[-1].speaker for name in ("closed", "closed with words")] == ["host", "owner"]  # as search names them
 
 
