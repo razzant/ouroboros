@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -356,13 +357,116 @@ def test_no_read_transaction_spans_the_fetch_of_the_candidates(tmp_path, monkeyp
 
     monkeypatch.setattr(ds, "transaction", counted)
     monkeypatch.setattr(ds, "_page", page)
-    monkeypatch.setattr(dialogue_recall, "_CHUNK", 2)
+    monkeypatch.setattr(dialogue_recall, "_BODIES", 2)
     assert "total=5" in _read(tmp_path, words=["plum"])
     assert len(pages) == 3 and len(set(pages)) == 3  # five bodies, three pages, three short reads
     pages.clear()
-    monkeypatch.setattr(dialogue_recall, "_CHUNK", 500)
+    monkeypatch.setattr(dialogue_recall, "_BODIES", 200)
     assert "total=5" in _read(tmp_path, words=["plum"])
     assert len(pages) == 1  # a small set is one page, one read
+
+
+@needs_fts5
+def test_a_page_of_bodies_is_judged_and_let_go_before_the_next_is_read(tmp_path, monkeypatch):
+    for n in range(6):  # the postings keep 64 code points of a word: they propose all six, the predicate refuses them
+        _say(tmp_path, f"2026-11-0{n + 1}T00:00:00Z", f"{'x' * 70} {n}")
+    dwi.run(tmp_path, lambda: False)
+
+    class Body(dict):
+        """A row body a weak reference can watch."""
+
+    bodies, held, real_row, real_page = [], [], ds._row, ds._page
+
+    def row(record):
+        entry = real_row(record)
+        body = Body(entry.row)
+        bodies.append(weakref.ref(body))
+        return entry._replace(row=body)
+
+    def page(conn, where, params):
+        held.append(sum(body() is not None for body in bodies))
+        return real_page(conn, where, params)
+
+    monkeypatch.setattr(ds, "_row", row)
+    monkeypatch.setattr(ds, "_page", page)
+    monkeypatch.setattr(dialogue_recall, "_BODIES", 2)
+    answer = _read(tmp_path, words=["x" * 70 + "y"])
+    assert "Read by postings (6 posted" in answer and "total=0" in answer
+    assert len(bodies) == 6 and held == [0, 0, 0]  # no page waits in memory for the pages after it
+
+
+@needs_fts5
+def test_a_dated_read_takes_only_the_bodies_its_period_can_hold(tmp_path, monkeypatch):
+    from ouroboros.memory import chat_history_period
+
+    stamps = ["2026-11-17T12:00:00Z", "2026-11-17T23:30:00-05:00", "2026-11-18T03:00:00+05:00", "2026-11-17",
+              " 2026-11-17T08:00:00+00:00 ", "2026-11-17T08:00:00.250000", "2026-11-18T00:00:00Z", "", None, "yesterday",
+              20261117, {"at": "2026-11-17T12:00:00Z"}, "2026-10-01T00:00:00Z", "2026-12-01T00:00:00Z"]
+    dialogue_test.seed(tmp_path, live={"chat": [
+        {"ts": stamp, "direction": "in", "chat_id": chat, "text": f"plum {n} in {chat}"}
+        for n, stamp in enumerate(stamps) for chat in (1, 7)]})
+    dialogue_test.import_all(tmp_path)
+    reads = [{**room, **period, "count": 50} for room in ({}, {"room_id": "1"}, {"room_id": "7"}) for period in (
+        {"date_from": "2026-11-17T00:00:00Z", "date_to": "2026-11-18T00:00:00+00:00"},
+        {"date_from": "2026-11-17T03:00:00+03:00", "date_to": "2026-11-17T10:00:00-05:00"},
+        {"date_from": "2026-11-18"}, {"date_to": "2026-11-17T08:00:00.300Z"}, {"date_from": "2031-01-01"})]
+    scanned = [_read(tmp_path, words=["plum"], **read) for read in reads]
+    dwi.run(tmp_path, lambda: False)
+    stamp_of = {entry.seq: entry.row.get("ts") for entry in ds.iter_rows(tmp_path, "chat")}
+    fetched, real_row = set(), ds._row
+    monkeypatch.setattr(ds, "_row", lambda record: fetched.add(record["seq"]) or real_row(record))
+    for read, scan in zip(reads, scanned):
+        fetched.clear()
+        posted = _read(tmp_path, words=["plum"], **read)
+        assert "Read by postings" in posted and "Read by scan" in scan, read
+        assert (_total(posted), _lines(posted)) == (_total(scan), _lines(scan)), read
+        inside = chat_history_period(read)
+        assert all(inside(stamp_of[seq]) for seq in fetched), read
+        assert len(fetched) == int(re.search(r"total=(\d+)", posted).group(1)), read
+    # A time no zone conversion can hold is undecided by its stamp: the row's own check fails the read as the scan does.
+    _say(tmp_path, "0001-01-01T00:00:00+14:00", "plum before the calendar")
+    failed = _read(tmp_path, words=["plum"], **reads[0])
+    assert failed.startswith("⚠️ TOOL_ERROR (chat_history)")
+    monkeypatch.setattr(dialogue_recall, "RECHECK_BOUND", 0)
+    assert _read(tmp_path, words=["plum"], **reads[0]) == failed
+
+
+@needs_fts5
+@pytest.mark.parametrize("period", [{}, {"date_from": "2026-11-17", "date_to": "2026-11-18"}], ids=["undated", "dated"])
+def test_main_compares_stored_chats_and_probes_only_the_rows_outside_them(tmp_path, monkeypatch, period):
+    from ouroboros import room_appearances
+    from ouroboros.projects_registry import create_project
+
+    dialogue_test.confirm_first_use(tmp_path)
+    project = int(create_project(tmp_path, "orchard")["chat_id"])
+    rows = [{"chat_id": chat, "direction": "out", "text": f"plum in {chat}"} for chat in (1, None, 7, 8, 9, 0, -7, project)]
+    rows += [{"chat_id": project, "direction": "in", "source": "skill:telegram", "client_message_id": f"tg:{project}:1",
+              "text": "plum over the bridge"},
+             {"chat_id": project, "direction": "out", "logical_room_chat_id": 1, "text": "plum shown in Main"}]
+    dialogue_test.seed(tmp_path, live={"chat": [
+        {**row, "ts": f"2026-11-{day}T12:00:00Z"} for day in (16, 17, 19) for row in rows]})
+    dialogue_test.import_all(tmp_path)
+    assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+    read = {"words": ["plum"], "room_id": "1", "count": 50, **period}
+    scan = _read(tmp_path, **read)
+    dwi.run(tmp_path, lambda: False)
+    probed, real = [], ds._probe_seqs
+
+    def probe(conn, stream, keys, **bounds):
+        keys = list(keys)
+        if bounds.get("only") is not None:
+            probed.append({column for column, _value in keys})
+        return real(conn, stream, keys, **bounds)
+
+    monkeypatch.setattr(ds, "_probe_seqs", probe)
+    posted = _read(tmp_path, **read)
+    assert "Read by scan of room 1" in scan and "Read by postings" in posted
+    assert (_total(posted), _lines(posted)) == (_total(scan), _lines(scan))
+    days = 1 if period else 3
+    for text in ("plum in 1", "plum in None", "plum in 9", "plum over the bridge", "plum shown in Main"):
+        assert posted.count(text) == days, text
+    assert f"plum in {project}" not in posted and "plum in -7" not in posted
+    assert probed == [{"telegram_inbound_chat", "appearance"}]  # a chat is never probed for a candidate
 
 
 @needs_fts5
@@ -480,3 +584,27 @@ def test_collection_stops_one_past_the_bound(tmp_path):
         whole = dwi.candidates(conn, parse(["plum"]), upper=1 << 62, limit=9)
     assert capped.more and capped.seqs == [] and capped.posted == 5  # never more than bound + 1 ids
     assert not whole.more and len(whole.seqs) == 9 and whole.posted == 9
+
+
+@needs_fts5
+def test_edited_and_unposted_rows_stop_one_past_the_bound_too(tmp_path):
+    from ouroboros.dialogue_words import parse
+
+    said = [_say(tmp_path, f"2026-11-01T00:0{n}:00Z", f"plum {n}") for n in range(9)]
+    dwi.run(tmp_path, lambda: False)
+    for receipt in said[:6]:
+        ds.revise_text(tmp_path, "chat", receipt.seq, "quince")  # still posted under its old word
+    for n in range(7):
+        _say(tmp_path, f"2026-11-02T00:0{n}:00Z", f"pear {n}")
+
+    def found(word, limit):
+        with ds.transaction(tmp_path, write=False) as conn:
+            got = dwi.candidates(conn, parse([word]), upper=1 << 62, limit=limit)
+        return got.more, len(got.seqs), (got.posted, got.dirty, got.uncovered)
+
+    assert found("missing", 4) == (True, 0, (0, 5, 5))  # neither remainder is collected whole
+    assert found("missing", 6) == (True, 0, (0, 6, 7))
+    assert found("missing", 12) == (True, 0, (0, 6, 7))  # each within the bound, past it together
+    assert found("missing", 13) == (False, 13, (0, 6, 7)) == found("missing", None)
+    assert found("plum", 15) == (True, 0, (9, 6, 7))
+    assert found("plum", 16) == (False, 16, (9, 6, 7))  # an edited row still posted counts once
