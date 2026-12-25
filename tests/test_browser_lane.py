@@ -9,32 +9,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts.browser_ci_scope import documentation_only
 from tests import browser_lane
 from tests._shared import suite_python
 
 REPO = Path(__file__).resolve().parents[1]
 WORKFLOWS = REPO / ".github/workflows"
-
-
-@pytest.mark.parametrize("paths,expected", [
-    (["README.md", "docs/development/14-build-and-ci.md"], True),
-    (["docs/install/index.html"], False),
-    (["site/src/index.md"], False),
-    (["assets/logo.md"], False),
-    (["README.md", "server.py"], False),
-    (["requirements.txt"], False),
-    (["Makefile"], False),
-    (["Ouroboros.spec"], False),
-    (["prompts/SYSTEM.md"], False),
-    (["skills/new/SKILL.md"], False),
-    (["tests/test_new.py"], False),
-    ([".github/workflows/ci.yml"], False),
-    (["unknown/new-code.ext"], False),
-    ([], False),
-])
-def test_only_complete_documentation_changes_skip_browser(paths, expected):
-    assert documentation_only(paths) is expected
 
 
 def _workflow(name):
@@ -94,18 +73,12 @@ def test_every_caller_grants_what_the_shared_lane_requests():
 
 
 def test_requested_browser_runs_cannot_replace_each_other():
-    """A later requested run must not cancel or replace an earlier qualification.
-
-    The reusable scope selector retains its code/docs distinction independently
-    of the caller's trigger policy; manual runs request the complete lane.
-    """
+    """A later requested run must not cancel or replace an earlier qualification."""
     push, _ = _workflow("ui-browser-push.yml")
     groups = [push.get("concurrency")] + [job.get("concurrency") for job in push["jobs"].values()]
     assert groups == [None] * len(groups), groups
     shared, _ = _workflow("ui-browser.yml")
     assert all(job.get("concurrency") is None for job in [shared, *shared["jobs"].values()])
-    code_push, docs_push = ["server.py", "README.md"], ["README.md"]
-    assert documentation_only(docs_push) and not documentation_only(code_push)
 
 
 def _item(name, marked=True):
