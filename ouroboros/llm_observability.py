@@ -303,16 +303,16 @@ def retain_abandoned_response(request, response, capture) -> dict:
     """Keep a received physical response whose caller an owner Pause already released.
 
     Reuse private CAS and the ordinary call reader. This records the provider
-    object (model_dump for SDK responses), not a completed task/review verdict.
+    object (an SDK's or an HTTP response as its body), not a completed task/review verdict.
     Native transports continue to own any original wire-byte receipt separately.
     """
     from dataclasses import asdict
+    from ouroboros._usage_response import _plain
 
-    body = response.model_dump() if hasattr(response, "model_dump") else response
     return persist_call(
         request.drive_root, task_id=request.task_id or "llm",
         call_id=f"physical_{capture.attempt_id}_response", call_type="physical_response",
-        payload={"response": body, "physical_attempt_capture": asdict(capture)}, keep_raw=True,
+        payload={"response": _plain(response), "physical_attempt_capture": asdict(capture)}, keep_raw=True,
         manifest={"attempt_id": capture.attempt_id, "model": capture.model,
                   "provider": capture.provider, "state": capture.state,
                   "status": "received", "control_reason": "owner_pause_abandoned"},

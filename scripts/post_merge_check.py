@@ -34,7 +34,7 @@ if str(REPO_ROOT) not in sys.path:  # run as a script, only scripts/ is on sys.p
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.post_merge_routing import (  # noqa: E402
-    BRANCH, LINT_PREFIX, NODE_LANE, SIZE_PREFIX, SYSTEMS, GitHub, _reason, route,
+    BRANCH, LINT_PREFIX, NODE_LANE, SIZE_PREFIX, SYSTEMS, GitHub, _reason, growth_allowed, route,
 )
 from scripts.post_merge_bisect import (  # noqa: E402
     MAX_PROBES, PROTECTED, bisect, comparable, confirmed_node_exit, fresh_pytest_export, grep_names, node_blocker, probe_files, protected_projection,
@@ -51,8 +51,9 @@ LINT_ARGS = ("check", "--select", "F", "--output-format", "json", "--exit-zero")
 SIZE_DECLARATIONS = (r"^[[:space:]]*@pytest\.mark\.size_ratchet([^[:alnum:]_]|$)",
                      r"^[[:space:]]*pytestmark[[:space:]]*[:=].*pytest\.mark\.size_ratchet([^[:alnum:]_]|$)")
 ZERO_SHA = "0" * 40
-# Retry, probe and re-check sessions keep the per-test bound of the selected passes
-# (ouroboros/preflight_runner.py SERIAL_PASS_FLAGS). On Linux SIGALRM fails only the hung test;
+# Retry, probe and re-check sessions keep the per-test bound of the ordinary passes
+# (ouroboros/preflight_runner.py SERIAL_PASS_FLAGS; on Windows post-merge.yml gives the selected ones
+# more, which these steps have no time for). On Linux SIGALRM fails only the hung test;
 # on Windows the thread method ends the session, whose journal still names the test that was
 # running. Either way a hang ends as a named failure instead of the job's timeout, and a module
 # that does not import leaves the other ids running.
@@ -252,6 +253,13 @@ def _failure_phases(session: dict) -> dict[str, dict[str, str]]:
     for nodeid in session["running"]:
         found.setdefault(nodeid, {})["unfinished"] = "was running when the session ended"
     return found
+
+
+def _seen_failing(directory: Path) -> dict[str, dict[str, str]]:
+    """What a pass saw fail or crash before it broke off; a test that was only running then has run again since."""
+    seen = {nodeid: {phase: why for phase, why in phases.items() if phase != "unfinished"}
+            for nodeid, phases in _failure_phases(read_session(directory)).items()}
+    return {nodeid: phases for nodeid, phases in seen.items() if phases}
 
 
 def candidates(session: dict) -> dict[str, str]:
@@ -536,32 +544,22 @@ def command_base(args, environ=os.environ) -> int:
 
 # --- growth ----------------------------------------------------------------------------------
 
-def approved_merges(shas, environ, decide) -> list[str]:
-    """The merges whose pull request carries the owner's `book-growth` label.
-
-    `decide(environ)` is scripts/book_growth_mode.py's decision for one push to `ouroboros`, so each
-    merge of the window is judged exactly as its own push would have been; unreadable evidence
-    approves nothing there either.
-    """
-    keep = {key: environ[key] for key in ("REPO", "OWNER", "GH_TOKEN") if environ.get(key)}
-    return [sha for sha in shas if decide({**keep, "EVENT": "push", "REF": f"refs/heads/{BRANCH}", "SHA": sha}) == "approved"]
-
-
-def _book_growth_mode(environ) -> str:
-    from scripts import book_growth_mode
-
-    return book_growth_mode.main(environ)
-
-
-def command_growth(args, environ=os.environ, decide=_book_growth_mode) -> int:
-    """The book-growth mode the size check measures this window with: approved when the owner approved
-    one of its merges (a growth by another merge of the same window then passes too), else block."""
+def command_growth(args, environ=os.environ, github=None) -> int:
+    """The mode the size check measures this window with: approved when the owner's `book-growth` label stands on one of
+    its merges (a growth by another merge of the same window then passes too), else block."""
+    github = github or GitHub(environ.get("REPO", ""), environ.get("GH_TOKEN", ""))
     shas = [sha for sha, _subject in merges(args.base, args.head)]
-    approved = approved_merges(shas, environ, decide)
+    approved = []
+    for sha in shas:
+        try:
+            if growth_allowed(github, sha, environ.get("OWNER", "")):
+                approved.append(sha)
+        except Exception as exc:  # noqa: BLE001 -- unknown pull requests allow nothing
+            print(f"::warning::the pull requests of {sha[:12]} could not be read ({_reason(exc)}); they allow no growth")
     mode = "approved" if approved else "block"
     _write_json(Path(args.evidence_dir) / "growth.json", {"format": 1, "base": args.base, "head": args.head,
                                                           "mode": mode, "merges": shas, "approved": approved})
-    print(f"post-merge book growth: {mode} ({len(approved)} of {len(shas)} merge(s) approved by the owner)")
+    print(f"post-merge growth: {mode} ({len(approved)} of {len(shas)} merge(s) carry the owner's label)")
     return 0
 
 
@@ -717,6 +715,14 @@ def _selected_pass(outcome, inventory, session, red) -> tuple[int, str]:
     return calls, ""
 
 
+def unfinished(evidence: Path, label: str) -> str:
+    """Why this check could not count the pass `label` of the selected run recorded in `evidence`, "" when it could."""
+    selection = _read_json(Path(evidence) / "selection.json") or {}
+    inventory = (selection.get("inventory") or {}).get(label) or {}
+    session = read_session(Path(evidence) / label, session_id=inventory.get("session"))
+    return _selected_pass((selection.get("outcomes") or {}).get(label), inventory, session, _failure_phases(session))[1]
+
+
 def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, size=None,
              read_source=working_source, checkpoint=lambda record: None) -> dict:
     """FAILED and FLAKY of the selected run after exactly one more execution of each red.
@@ -737,7 +743,7 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
         return record
     record["base"] = selection.get("base")
     record["selection"] = {key: selection.get(key) for key in ("tier", "file_count", "available", "node", "outcome", "outcomes",
-                                                               "deferred_full", "node_tests")}  # None: the whole lane
+                                                               "deferred_full", "node_tests", "shared", "machines")}  # None: the whole lane
     outcomes_by_lane = selection["outcomes"] if isinstance(selection.get("outcomes"), dict) else {}
     inventories = selection["inventory"] if isinstance(selection.get("inventory"), dict) else {}
     found = {}  # id -> (pass, why)
@@ -768,6 +774,10 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
             calls[label] = count
         if not session["final"] and outcome in ("success", "failure"):
             record.setdefault("diagnostics_incomplete", []).append(label)
+    for folder, label in (selection.get("cut") or {}).items():  # a pass that broke off on another machine and ran again here
+        for nodeid, phases in _seen_failing(evidence / folder).items():
+            original_phases.setdefault(nodeid, set()).update(phases)
+            found.setdefault(nodeid, (label, ", ".join(phases.values()) + " on the machine that began this pass"))
     if problem := selection.get("node_problem"):
         record["problems"].append(problem)
     elif selection.get("node") == "failure":
@@ -1053,10 +1063,13 @@ def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: st
         broken = {node.split("::", 1)[0] for node in session["collection"]}
         spoiled.update(bad - expected, _shared(session), (node for node in wanted if node.split("::", 1)[0] in broken))
         reported |= names
+    ran = {node.split("::", 1)[0] for node in reported}
+    for folder in (selection.get("cut") or ()) if isinstance(selection, dict) else ():  # red once in this run: its row stays
+        spoiled.update(seen := _seen_failing(evidence / folder))
+        reported.update(seen)
     settled = {node: "passed" if node in passed else "xfailed" for node in sorted(wanted & (passed ^ xfailed) - spoiled)
                if node not in xfailed or ({"parallel", "serial", *outcome_by_pass} <= covered.keys() and seen_in_passes[node] == 1
                    and not any(_inside(node, scope) for skips in covered.values() for scope in skips))}
-    ran = {node.split("::", 1)[0] for node in reported}
     kept = [node for node in sorted(wanted - settled.keys()) if node in reported or (
         not recheck_unselected and (module := node.split("::", 1)[0]) not in ran and working_source(module) is not None)]
     return {**settled, **dict.fromkeys(kept, "kept")}
@@ -1270,6 +1283,11 @@ def render_summary(evidence: Path, merged=(), web: str = "", system: str = "linu
                  + (" A full escalation was deferred to the release matrix: this leg ran the contract floor and what the "
                     "other changes select."
                     if selection.get("deferred_full") else ""))
+    if shared := selection.get("shared"):
+        left = [f"{label} ({_cell(why)})" for label, why in shared.items() if why]
+        lines.append(f"The parallel pass was shared by {selection.get('machines')} machines in {len(shared)} parts, dealt out one "
+                     "by one: the first failure of a test is in the log of the machine that ran its part. "
+                     + (f"Left to this machine: {', '.join(left)}." if left else "They finished every part."))
     if calls := selection.get("calls"):
         lines.append("Pytest calls: " + ", ".join(f"{label} {count}" if count else f"{label} empty"
                                                  for label, count in calls.items()) + ".")
@@ -1347,7 +1365,7 @@ def _gates(classification: dict, web: str = "") -> str:
         mode = (f"approved by the owner at {', '.join(_commit(sha, web) for sha in sized['approved'])}"
                 if sized.get("approved") else sized.get("mode") if sized.get("decided")
                 else f"{sized.get('mode')}, as the merges' labels were not read")
-        named.append(f"the size check against {_commit(sized.get('base'), web)} (book growth: {mode}){unchecked['size']}")
+        named.append(f"the size check against {_commit(sized.get('base'), web)} (growth: {mode}){unchecked['size']}")
     return f"Gates: {', '.join(named)}."
 
 
@@ -1425,7 +1443,7 @@ def main(argv: list[str] | None = None) -> int:
     step = commands.add_parser("base", help="choose this check's base")
     step.add_argument("--evidence-dir", type=Path)
     step.add_argument("--head")
-    step = commands.add_parser("growth", help="decide the book-growth mode of the merges since the base")
+    step = commands.add_parser("growth", help="read the owner's book-growth label on the merges since the base")
     step.add_argument("--evidence-dir", type=Path, required=True)
     step.add_argument("--base", required=True)
     step.add_argument("--head", required=True)

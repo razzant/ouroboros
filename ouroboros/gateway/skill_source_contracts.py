@@ -294,8 +294,7 @@ class SkillUpdateRequest(TypedDict, total=False):
     the dialog showed, ``local_digest`` the local revision it showed (a change refuses).
     ``skip_review`` is the owner's Update without review, only for replace. ``author`` is whose ClawHub skill
     the copy follows from now on, when its record names none (``author_needed`` lists them); ``version`` is the
-    release a registry's card showed, which names no digest (absent: the newest), and ``expected_source_key`` its
-    ``source_key``: a copy that updates from another registry refuses (``another_registry``)."""
+    release a registry's card showed, which names no digest (absent: the newest)."""
 
     mode: Required[str]
     digest: str
@@ -303,7 +302,6 @@ class SkillUpdateRequest(TypedDict, total=False):
     skip_review: bool
     author: str
     version: str
-    expected_source_key: str
 
 
 class SkillUpdateResponse(TypedDict, total=False):

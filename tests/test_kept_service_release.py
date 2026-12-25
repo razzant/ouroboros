@@ -88,6 +88,7 @@ def test_service_receipt_failure_keeps_source_and_next_receipt_is_readable(tmp_p
 
     with monkeypatch.context() as patch:
         patch.setattr(utils, "_write_fd_fully", write_then_fail)
+        patch.setattr(utils, "_blank_half_row", lambda *_args: None)  # a power cut: nobody is left to blank it
         first, original, first_report = act("first")
     assert first.read_bytes() == original and events.read_bytes() == torn
     if action == "retire":
@@ -160,6 +161,7 @@ def test_kept_output_capture_and_unconfirmed_receipt_are_separate(tmp_path, monk
         fault.setattr(kept, "append_jsonl", lose_confirmation)
         if failure == "torn":
             fault.setattr(utils, "_write_fd_fully", tear_capture)
+            fault.setattr(utils, "_blank_half_row", lambda *_args: None)  # a power cut: nobody is left to blank it
         if failure == "contended":
             fault.setattr(platform_layer, "acquire_exclusive_file_lock", refuse_stop_lock)
         first = stop_kept_service(drive, launch, reason="save the ended service's report", actor="owner:test")

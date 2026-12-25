@@ -11,7 +11,7 @@ label makes the failure block again; nothing in code counts, expires or waives.
 
 Everything else fails closed: an unreadable or malformed file, a missing token and
 any API or parse error accept nothing. Stdlib only, since scripts/ci_retry.py loads
-it under `python -I -S`; the label history is read as scripts/book_growth_mode.py reads it.
+it under `python -I -S`.
 """
 from __future__ import annotations
 
@@ -68,11 +68,11 @@ def read_events(repo: str, number: int, token: str) -> list:
     return events
 
 
-def labelled_by_owner(events: list, owner: str) -> bool:
+def labelled_by_owner(events: list, owner: str, label: str = LABEL) -> bool:
     """The label's last `labeled`/`unlabeled` event is a `labeled` by the owner."""
     history = [event for event in events if isinstance(event, dict)
                and event.get("event") in ("labeled", "unlabeled")
-               and (event.get("label") or {}).get("name") == LABEL]
+               and (event.get("label") or {}).get("name") == label]
     return bool(history) and history[-1]["event"] == "labeled" and (
         (history[-1].get("actor") or {}).get("login") == owner)
 

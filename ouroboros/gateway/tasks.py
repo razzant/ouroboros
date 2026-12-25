@@ -1249,7 +1249,6 @@ async def _graceful_stop_acknowledgement(task_id: str, *, cascade: bool, stop_ac
     watchdog replay), and the caller gets the typed pending acknowledgement.
     Stop-now stays available throughout and HARDENS the same intent.
     """
-    import threading
     from supervisor.followup_policy import StopActionConflict
 
     from supervisor.queue import (
@@ -1295,16 +1294,9 @@ async def _graceful_stop_acknowledgement(task_id: str, *, cascade: bool, stop_ac
         )
     if intent.get("already_settled"):
         return json_error("task not found or not active", 404, task_id=task_id)
-    try:
-        from supervisor.owner_stop import begin_graceful_stop
+    from supervisor.owner_stop import kick_graceful_stop
 
-        physical_task_id = str(intent.get("task_id") or task_id)
-        threading.Thread(
-            target=begin_graceful_stop, args=(physical_task_id,),
-            name=f"owner-stop-{physical_task_id[:8]}", daemon=True,
-        ).start()
-    except Exception:
-        log.debug("owner-stop ingress thread failed for %s", task_id, exc_info=True)
+    kick_graceful_stop(str(intent.get("task_id") or task_id))
     return JSONResponse(
         {
             "ok": True,

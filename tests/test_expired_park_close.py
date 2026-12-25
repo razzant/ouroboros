@@ -274,7 +274,7 @@ def test_an_ordinary_stop_beside_a_reserved_close_wins_and_unrelated_intents_sta
     assert ci.active_intent(env.root, CHILD, include_close=True)["request_id"] == "ci_olderbody"
     assert ci.active_intent(env.root, "other-task", include_close=True)["request_id"] == other["request_id"]
     assert ci.cancel_pending(env.root, CHILD)
-    assert ci.mark_intent_scope(env.root, "other-task", ci.SCOPE_CASCADE)  # any next write drops the Close row
+    ci.request_cancel(env.root, "other-task", source="agent_tool", scope=ci.SCOPE_CASCADE)  # any next write drops the Close row
     assert set(json.loads(path.read_text())["intents"]) == {CHILD, "other-task"}
     assert asked["request_id"] not in path.read_text()
 

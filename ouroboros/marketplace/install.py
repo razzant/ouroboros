@@ -58,13 +58,15 @@ def _load_clawhub_payload(skill_dir: pathlib.Path, drive_root: pathlib.Path):
     return skill
 
 
-def _registry_refusal(exc: ClawHubClientError, step: str) -> Dict[str, Any]:
+def _registry_refusal(exc: ClawHubClientError, step: str, install_record: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """A registry error as ``InstallResult`` fields: ``error_status`` keeps a missing slug's 404 and a rate limit's 429
-    for the gateway (0: the route's own default), and a name several authors publish is a 409 that lists them."""
+    for the gateway (0: the route's own default), and a name several authors publish is a 409 that lists them, by their
+    catalog ids for an install or update of a listed source (``install_record``)."""
     from ouroboros.marketplace.clawhub import ClawHubAuthorNeeded, ClawHubNotFoundError, ClawHubRateLimitError
 
     if isinstance(exc, ClawHubAuthorNeeded):
-        return {"error": str(exc), "error_code": "author_needed", "error_status": 409}
+        source = (install_record or {}).get("source") or {}
+        return {"error": str(exc.under(str(source.get("id") or ""))), "error_code": "author_needed", "error_status": 409}
     status = 404 if isinstance(exc, ClawHubNotFoundError) else 429 if isinstance(exc, ClawHubRateLimitError) else 0
     return {"error": f"{step} failed: {exc}", "error_status": status}
 
@@ -483,6 +485,14 @@ def _run_skill_review(
     )
 
 
+def _sole_author(slug: str, registry_url: Optional[str]) -> bool:
+    """Whether nobody else publishes this name, so that a copy whose record names no author is this very skill."""
+    try:
+        return _registry_info(skill_name(slug), registry_url=registry_url).slug.lower() == slug.lower()
+    except ClawHubClientError:  # several authors, or no readable answer: the new one lands beside the copy
+        return False
+
+
 def dedupe_marketplace_skill_name(
     drive_root: pathlib.Path,
     target_root: pathlib.Path,
@@ -490,16 +500,18 @@ def dedupe_marketplace_skill_name(
     *,
     slug: str,
     asked: str = "",
+    registry_url: Optional[str] = None,
 ) -> str:
     """Return a skill identity that does not collide with another skill.
 
     Skill identity is the directory basename and every bucket shares
     ``data/state/skills/<name>/``; a cross-bucket basename clash (e.g. clawhub
     ``weather`` vs native ``weather``) makes BOTH skills fail to load. A copy of
-    this registry skill (its record names ``slug``, ``<author>/<name>``, or the bare
-    name that was ``asked`` for) keeps the folder it has; a skill of another bucket,
-    another author's of this name, or one whose author was never recorded, is dodged
-    by appending ``-<author>`` (then a numeric tail) until the identity is free.
+    this skill of ``registry_url`` (its record names ``slug``, ``<author>/<name>``, or
+    the bare name, when that was ``asked`` for or has no other author) keeps the folder
+    it has; a skill of another bucket or registry, another author's of this name, or
+    one whose author is not known, is dodged by appending ``-<author>`` (then a numeric
+    tail) until the identity is free.
     """
     from ouroboros.skill_install_record import read_install_record
     from ouroboros.skill_loader import _sanitize_skill_name, _skill_location_inventory
@@ -515,9 +527,11 @@ def dedupe_marketplace_skill_name(
             in_bucket = skill.skill_dir.resolve().parent == bucket_root
         except OSError:
             in_bucket = False
-        entry = str((read_install_record(drive_root, skill.name) or {}).get("entry") or
-                    (read_provenance(drive_root, skill.name) or {}).get("slug") or "") if in_bucket else ""
-        if entry.lower() in this:
+        record = (read_install_record(drive_root, skill.name) or {}) if in_bucket else {}
+        note = (read_provenance(drive_root, skill.name) or {}) if in_bucket else {}
+        entry = str(record.get("entry") or note.get("slug") or "")
+        if entry and _same_registry(_pinned_registry_origin(record, note), registry_url) and (
+                entry.lower() in this or (entry.lower() == skill_name(slug).lower() and _sole_author(slug, registry_url))):
             return skill.name
         if entry or not in_bucket:  # an interrupted copy of our bucket records no entry: the landing judges it
             taken.add(skill.name)
@@ -572,7 +586,7 @@ def _rewrite_staged_identity(staging_dir: pathlib.Path, new_name: str) -> Option
 
 
 def _resolve_install_target(drive_root: pathlib.Path, staged: StagedSkill, adapter: AdapterResult,
-                            name_override: Optional[str], *, slug: str, asked: str) -> pathlib.Path:
+                            name_override: Optional[str], *, slug: str, asked: str, registry_url: Optional[str]) -> pathlib.Path:
     """Choose the landed name and align the staged manifest and provenance with it."""
     target_root = _clawhub_skills_root(drive_root)
     from ouroboros.skill_loader import _sanitize_skill_name
@@ -584,7 +598,8 @@ def _resolve_install_target(drive_root: pathlib.Path, staged: StagedSkill, adapt
     if name_override:
         final_name = _sanitize_skill_name(name_override) or original_name
     else:
-        final_name = dedupe_marketplace_skill_name(drive_root, target_root, original_name, slug=slug, asked=asked)
+        final_name = dedupe_marketplace_skill_name(drive_root, target_root, original_name, slug=slug, asked=asked,
+                                                   registry_url=registry_url)
     if final_name != original_name:
         adapter.sanitized_name = final_name
         adapter.target_dirname = final_name
@@ -673,7 +688,7 @@ def install_skill(
     try:
         summary = _registry_info(cleaned_slug, registry_url=route_url)
     except ClawHubClientError as exc:
-        return fail(**_registry_refusal(exc, "Registry lookup"))
+        return fail(**_registry_refusal(exc, "Registry lookup", install_record))
     if "/" in summary.slug:
         cleaned_slug = summary.slug  # with its author: what the records keep and every later request asks for
 
@@ -691,7 +706,7 @@ def install_skill(
     try:
         archive = _registry_download(cleaned_slug, version=target_version, registry_url=route_url)
     except ClawHubClientError as exc:
-        return fail(summary=summary, **_registry_refusal(exc, "Download"))
+        return fail(summary=summary, **_registry_refusal(exc, "Download", install_record))
 
     try:
         # archive.sha256 is a local recomputation check, not a MITM anchor.
@@ -731,7 +746,8 @@ def install_skill(
         return reject_package("Adapter rejected the package: " + "; ".join(adapter_result.blockers))
 
     _progress("Landing into data plane…")
-    target_dir = _resolve_install_target(drive_root, staged, adapter_result, target_name_override, slug=cleaned_slug, asked=slug)
+    target_dir = _resolve_install_target(drive_root, staged, adapter_result, target_name_override, slug=cleaned_slug, asked=slug,
+                                         registry_url=route_url)
     starter = bool((install_record or {}).get("starter_reset_id"))
     if refusal := _landing_refusal(drive_root, adapter_result.sanitized_name, target_dir, require_empty=starter):
         return reject_package(**refusal)
@@ -811,8 +827,8 @@ def install_skill(
             return reject_package(**refusal)
         if not starter and target_dir.exists() and not (overwrite or repair_partial_existing):
             # Decline an occupied folder before taking a snapshot that could touch its files or state.
-            return reject_package(f"Could not land skill into data plane: Target {target_dir} already exists — use "
-                                  "overwrite=True to replace")
+            return reject_package(f"Could not land skill into data plane: Target {target_dir} already exists — update "
+                                  f"{adapter_result.sanitized_name}, or use overwrite=True to replace it")
         rollback_snapshot = snapshot_payload_state(drive_root, adapter_result.sanitized_name, target_dir,
                                                    include_state_provenance=True)
         if starter:
@@ -1149,7 +1165,6 @@ def update_skill(
     expected_digest: str = "",
     registry_url: Optional[str] = None,
     author: str = "",
-    expected_source_key: str = "",
 ) -> InstallResult:
     """Reinstall by resolving the original slug from persisted provenance.
 
@@ -1213,9 +1228,6 @@ def update_skill(
     from ouroboros.skill_sources import source_key
 
     origin = source_key({"kind": "registry", "url": registry_url})
-    if expected_source_key and expected_source_key != origin:
-        return InstallResult(False, sanitized_name, error_code="another_registry", error_status=409, error=(
-            f"{sanitized_name} came from another registry than this offer and updates from there; install the offered one beside it."))
     carried = {key: previous[key] for key in ("source", "official", "installed_by", "turn_on_when_ready",
                                                "reason", "task_id") if key in previous}
     if carried.get("source"):

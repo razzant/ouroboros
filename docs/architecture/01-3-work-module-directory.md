@@ -28,13 +28,13 @@ ouroboros/tools/shell_audit.py — names files a command seems to have written u
 ouroboros/tools/services.py — registers `start_service`, `service_status`, `service_logs` and `stop_service` for background processes (§9 "Process custody")
 ouroboros/tools/service_stop.py — reports how the stop of a service ended and what became of its declared outputs; stops nothing itself
 ouroboros/tools/kept_service_outputs.py — notes in `services/kept_outputs/` what a service that outlives its task still owes it (§9 "Process custody")
-ouroboros/tools/verify.py — registers `verify_and_record`: runs a check and writes its receipt to `verification_receipts.jsonl` (§6.1 "Tool capability and execution")
+ouroboros/tools/verify.py — registers `verify_and_record`: runs a check and writes its receipt to `verification_receipts.jsonl` (§6.7 "Checks that I run and record")
 ouroboros/artifacts.py — keeps a task's `artifact_store` (`task_results/artifacts/<task_id>/`): results, attachments, long texts, `.scratch_manifest.json` (§6.1)
 ouroboros/artifact_directories.py — saves a folder as a result of a task: a ZIP and a list of its files with hashes
 ouroboros/artifact_storage.py — copies files as clones where the disk allows, never as hard links; compresses old records in place (PERSISTENCE)
 ouroboros/previous_versions.py — keeps my human's file as it was before a tool changed it, in `source_handles/previous_versions/`, and names the copy (§6.14)
-ouroboros/tools/query_data.py — registers `query_data`: reads runtime records by kind, never by path (§6.1 "Tool capability and execution")
-ouroboros/query_data_sql.py — runs one read-only SQL query on the `current`, `money` or `packs` store
+ouroboros/tools/query_data.py — registers `query_data`: reads runtime records by kind, never by path (§6.14 "Reading runtime records")
+ouroboros/query_data_sql.py — runs one read-only SQL query on the `current`, `money` or `packs` store (§6.14 "Reading runtime records")
 ouroboros/tools/recent_tasks.py — registers `recent_tasks`, pages of past results, and `live_roots`, the works running now
 ouroboros/tools/owner_delivery.py — sends my messages, files and cards while I work, or from `pending_events` after a failed send
 ouroboros/tools/core_artifacts.py — carries out `send_photo`, `send_video`, `send_file`, `send_links` and `escalate`, a question to my human or a helper's parent
@@ -75,7 +75,7 @@ ouroboros/tools/video_tools.py — registers `list_video_models`, `generate_vide
 ouroboros/video_routes.py — resolves the connection and model I name for a video; never falls back (§6.2 "Configured routes and primary return")
 ouroboros/tools/vision.py — registers `view_image`, which puts a local image into my context, and `vlm_query` and `analyze_screenshot`, which ask a vision model separately (§6.14)
 ouroboros/tools/vision_process.py — runs a separate call to a vision model in a child process, which a deadline or a Stop can end
-ouroboros/tools/vision_media.py — sends a video, audio or PDF file unchanged, up to 20 MiB, in a `vlm_query` or my main request, only on the route my human chose (§6.2)
+ouroboros/tools/vision_media.py — sends a video, audio or PDF file unchanged, up to 20 MiB, in a `vlm_query` or my main request, only on the route my human chose (§6.14 "Original video, audio and PDF files")
 ouroboros/tools/media.py — registers `extract_pdf_text` (old name `ocr_pdf`; reads no scans), `youtube_transcript`, `extract_video_frames` and `read_archive`
 ouroboros/archive_reader.py — lists a ZIP or reads one file's text in it, extracts nothing; `byte_kind` names a file's type
 ```
@@ -102,8 +102,8 @@ ouroboros/tools/scope_required_sources.py — lists the files a reviewer must re
 ouroboros/tools/scope_review_contract.py — checks the answers to part 2 of a brief (`normalize_scope_items`, shared with `scripts/validate_scope_receipt.py`)
 ouroboros/tools/scope_window.py — gives the window that sizes a two-part brief; if unknown, 1,000,000 tokens for the default reviewer, 200,000 for others
 ouroboros/tools/review_context_atlas.py — builds the map of the repository in a brief: every tracked path, but no file bodies (`repository_index`)
-ouroboros/tools/review_file_pack.py — packs changed files whole for reviewers without tools; names what it leaves out, such as files over 1 MB
-ouroboros/tools/review_binary_context.py — captures the staged diff exactly and describes a binary file by hash, mode and size
+ouroboros/tools/review_file_pack.py — packs changed files whole for reviewers without tools; names what it leaves out, such as files over 1 MB (§6.10 "The coupling question")
+ouroboros/tools/review_binary_context.py — captures the staged diff exactly (§6.4 "Subject operation") and describes a binary file by hash, mode and size (§6.10 "The coupling question")
 ouroboros/review_words.py — lists the texts a change adds, alters or removes in Python, JavaScript and HTML
 ouroboros/tools/review_synthesis.py — computes each reviewer's input limit and the largest prompt a quorum can take; writes part 2 of a brief
 ouroboros/tools/review_response.py — turns one reviewer's raw reply into the row the round counts: verdict, error or pending, cost, run ids
@@ -138,7 +138,7 @@ ouroboros/review_live_join.py — lets a repeated review call wait for reviewers
 ouroboros/review_waiting.py — keeps what may wake me from waiting for a review (`wake_on`) and which answers I have been shown (§10 invariant 22)
 ouroboros/review_pause.py — lets me leave a running paid review; its answer waits for me and is not bought again
 ouroboros/review_slot_cancel.py — says whether a stopped delegated reviewer ended, may still run or is unreadable (`ReviewSessionSucceededResultUnavailable`)
-ouroboros/review_continuation.py — continues a stopped delegated reviewer that I name in `continue_seats`
+ouroboros/review_continuation.py — continues a stopped delegated reviewer that I name in `continue_seats` (§6.10 "Reading, leaving and resuming a review")
 ouroboros/review_source_closure.py — copies every source a review request names into the task's store before a reviewer is paid
 ouroboros/triad_review.py — sets the form of each review's answer (`review_output_shape`: array, two parts, report, plan reply); reads an array (`REVIEW_JSON_ARRAY_CONTRACT`), `[]` if clean, or two parts
 ouroboros/review_verdict_extraction.py — brings the answer of a reviewer that reads files itself into form; the Light model may copy it out, never judge
@@ -253,7 +253,7 @@ ouroboros/delegate_source_coverage.py — records which parts of a too long work
 ouroboros/delegate_terminal.py — writes into a task's saved result which delegated runs are open, ended or undecided
 ouroboros/delegate_result_taken.py — tells the engine once that a finished patch is saved here (`taken`)
 ouroboros/delegate_state_sweep.py — removes the wait and recovery files of ended tasks, such as those in `state/delegate_recovery/`
-ouroboros/review_thread_retention.py — saves a finished reviewer conversation whole before the engine may retire it (§6.7 "What a task changed: the capture")
+ouroboros/review_thread_retention.py — saves a finished reviewer conversation whole before the engine may retire it (§6.14 "What is kept after a task, and what can be deleted")
 ouroboros/historical_retirement.py — releases once per installation older reviewer conversations and folder registrations made for one use
 ouroboros/delegate_directory.py — prepares a delegated run on a plain folder and saves the files it changed
 ouroboros/delegate_folder_delivery.py — applies or discards a delegated run's folder copy; holds back what a failed apply may have left half done
@@ -499,7 +499,7 @@ ouroboros/outcome_ending.py — decides once, for every page and for me, how a w
 ouroboros/tool_error_words.py — puts in plain words which tool call failed or why a check did not pass (§3.1 "Task cards, errors and reason lines")
 ouroboros/terminal_projection.py — publishes the result of an ended root in its Project and in Main without a model (§3.1 "Main rows and host-stamped card rows")
 ouroboros/terminal_time.py — keeps when each attempt of a task ended, apart from its publication (§6.5 "Post-task work")
-ouroboros/pause_notices.py — words why a work pauses for a technical reason; keeps the notice owed until the chat has it (§5 "Bridge intake")
+ouroboros/pause_notices.py — words why a work pauses for a technical reason; keeps the notice owed until the chat has it (§5.1 "Waiting, holds and Resume")
 ouroboros/headless.py — prepares a task's own data folder, takes over the results of a helper, publishes the patch and files of an ended task (§6.7)
 ouroboros/headless_status.py — names the states of a task's files, from pending to ready or failed; constants only
 ouroboros/history_retention.py — separates what of a helper's work is taken over at once from the history that follows later (`memory_export.json`)
@@ -509,11 +509,11 @@ ouroboros/drive_pass.py — removes the data folders of finished works in a main
 ouroboros/drive_use.py — tells why a finished task's data folder must stay: related work, a pending Continue, a process or a fact it cannot read
 ouroboros/retention.py — turns the one age limit for disposable files, `OUROBOROS_GC_RETENTION_DAYS`, 7 by default, into a date (§9 "Restart and retention")
 ouroboros/payload_release_state.py — reads which files of a task my human released on the Storage page (PERSISTENCE)
-ouroboros/coop_checkpoint.py — commits what helpers left uncommitted in a host-made folder (`write_root`) once the tree is quiet (§5 "Maintenance and custody")
+ouroboros/coop_checkpoint.py — commits what helpers left uncommitted in a host-made folder (`write_root`) once the tree is quiet (§6.7 "What a task changed: the capture")
 ouroboros/workspace_admission.py — admits a task's folder, apart from my body and data; never replaces an unusable one by my checkout (§1 "A task in somebody's folder")
 ouroboros/workspace_preflight.py — reports a workspace's kind, tools and Git state; prepares scratch for a delegated session (§1 "A task in somebody's folder")
 ouroboros/workspace_executor.py — runs a task's commands and services on this computer or in its Docker container (§9 "Process custody")
-ouroboros/workspace_executor_paths.py — translates paths between this computer and a container (§6.1 "Resource roots and physical file identity")
+ouroboros/workspace_executor_paths.py — translates paths between this computer and a container (§6.14 "Outputs of commands and services")
 ouroboros/docker_process_observer.py — builds the shell check that tells inside a container whether a process still runs (§9 "Process custody")
 ouroboros/workspace_patch_capture.py — writes what a task changed as `workspace.patch` and `workspace_patch.json`; lists withheld credentials (`sensitive_blocked`, §6.7)
 ouroboros/workspace_patch_rules.py — says what stays out of a workspace patch, such as tools' own folders and `.env` files, and why; names it for a terminal (`left_out_line`)

@@ -546,8 +546,8 @@ export const skillSourcesApi = {
      * @param {'replace'|'keep'|'merge'} mode
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::SkillUpdateResponse`.
      */
-    updateSkill: (name, mode, digest, localDigest = '', { skipReview = false, author = '', version = '', sourceKey = '' } = {}) => jsonPost(`/api/skills/${encodeURIComponent(name)}/update`,
-        { mode, digest, ...(localDigest ? { local_digest: localDigest } : {}), ...(skipReview ? { skip_review: true } : {}), ...(author ? { author } : {}), ...(version ? { version } : {}), ...(sourceKey ? { expected_source_key: sourceKey } : {}) }, STRICT),
+    updateSkill: (name, mode, digest, localDigest = '', { skipReview = false, author = '', version = '' } = {}) => jsonPost(`/api/skills/${encodeURIComponent(name)}/update`,
+        { mode, digest, ...(localDigest ? { local_digest: localDigest } : {}), ...(skipReview ? { skip_review: true } : {}), ...(author ? { author } : {}), ...(version ? { version } : {}) }, STRICT),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::SkillUninstallResponse`. */
     uninstallSkill: (name) => jsonPost(`/api/skills/${encodeURIComponent(name)}/uninstall`, {}, STRICT),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::StarterSkillsResponse`. */

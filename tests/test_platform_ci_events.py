@@ -143,23 +143,21 @@ def test_additional_pre_tag_checks_require_manual_dispatch(name, event, ref, exp
     assert admitted is expected
 
 
-def test_dormant_pr_predicates_keep_checkout_and_base_evidence_secret_free():
+def test_quick_test_reads_its_checkout_and_its_size_base_without_secrets():
     triggers = WORKFLOW.get("on") or WORKFLOW[True]  # PyYAML's YAML 1.1 spelling of "on".
     assert "pull_request" not in triggers
     assert "pull_request_target" not in triggers
     assert WORKFLOW["permissions"] == {"contents": "read"}
     job = WORKFLOW["jobs"]["quick-test"]
     assert "secrets." not in json.dumps(job)
-    # The book-growth exception reads PR label events and the accepted-failure check reads
-    # issue label events, without any write grant.
-    assert job["permissions"] == {"contents": "read", "pull-requests": "read", "issues": "read"}
+    # The accepted-failure check reads issue label events, without any write grant.
+    assert job["permissions"] == {"contents": "read", "issues": "read"}
     checkout = job["steps"][0]
     assert checkout["uses"] == "actions/checkout@v4"
-    assert checkout["with"] == {"fetch-depth": 0}  # Default PR checkout tests the merge ref.
+    assert checkout["with"] == {"fetch-depth": 0}
     base = next(step["env"]["OURO_SIZE_RATCHET_BASE_REF"] for step in job["steps"]
                 if "OURO_SIZE_RATCHET_BASE_REF" in step.get("env", {}))
-    assert _value(base, event="pull_request", ref="refs/pull/42/merge", base="ouroboros") == "pr-base"
-    assert _value(base, event="push", ref="refs/heads/ouroboros-stable") == "previous-tip"
+    assert _value(base, event="push", ref="refs/tags/v7.7.0") == "previous-tip"
 
 
 # This workflow carries no schedule (owner, 2026-10-05): an event bearing any

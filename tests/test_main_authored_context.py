@@ -600,7 +600,9 @@ def test_explicit_recent_count_compacts_older_units_with_authored_note(main_loop
     assert [m["tool_call_id"] for m in checkpoint["messages"] if m.get("role") == "tool"] == [f"read-{i}" for i in range(4)]
 
 
-def test_inspected_ids_override_count_and_new_owner_tail_survives(main_loop):
+def test_a_fold_of_an_inspected_view_applies_and_keeps_the_words_that_came_meanwhile(main_loop):
+    """My human writes while the call that asks for the fold is out: the fold of the view it inspected applies all the
+    same, and their words stay after it whole."""
     f = main_loop
     pinned = {}
 
@@ -609,7 +611,7 @@ def test_inspected_ids_override_count_and_new_owner_tail_survives(main_loop):
         pinned.update(json.loads(inspected["content"]))
         f.incoming.put({"text": "Keep the new exact owner correction.", "msg_id": "correction"})
         return call("compact_context", {"working_note": "Retained finding.", "keep_unit_ids": [],
-                    "keep_last_n": 20, "expected_view_revision": pinned["view_revision"]}, "compact")
+                    "expected_view_revision": pinned["view_revision"]}, "compact")
 
     f.run([call("read_file", {"path": "evidence.txt"}, "read"),
            call("compact_context", {"inspect": True}, "inspect"), choose, {"content": "done"}])

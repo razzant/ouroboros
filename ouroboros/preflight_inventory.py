@@ -283,22 +283,24 @@ def pass_modules(admitted) -> int:
     return max(500, 1000 * (6 * admitted.room_bytes - (3 * workers + 15) * gib) // ((2 * workers + 9) * gib))
 
 
-def parts(files, admitted) -> dict:
+def parts(files, admitted, count=0) -> dict:
     """The modules of an xdist pass by the label each part of it runs under: all in one where the memory holds them, else
     as few parts as fit it. A part takes each n-th module, so their sizes differ by one at most. The one-process rollback
-    (``OUROBOROS_PREFLIGHT_SERIAL``) has no workers to fill and stays whole."""
+    (``OUROBOROS_PREFLIGHT_SERIAL``) has no workers to fill and stays whole. ``count``: so many, whatever the memory here, so
+    that every machine of a shared run finds the same modules under the same label (``run_tests.py --part``)."""
     from ouroboros import preflight_runner as pr
 
-    count = max(1, -(-len(files) // pass_modules(admitted))) if pr._preflight_pass_specs()[0].parallel else 1
+    count = min(count, len(files)) or max(1, -(-len(files) // pass_modules(admitted)))
+    count = count if pr._preflight_pass_specs()[0].parallel else 1
     return {f"parallel-{part + 1}" if part else "parallel": files[part::count] for part in range(count)}
 
 
-def in_parts(passes, files, admitted, *, temp_root, inventory_dir=None) -> list:
+def in_parts(passes, files, admitted, *, temp_root, inventory_dir=None, count=0) -> list:
     """``passes`` as a run carries them out: the xdist pass over ``files`` in its ``parts``, one after another, each in
     workers of its own and with a journal of its own; the others as they are."""
     from ouroboros import preflight_runner as pr
 
-    if len(divided := parts(files, admitted)) == 1:
+    if len(divided := parts(files, admitted, count)) == 1:
         return list(passes)
     flags = passes[0].args[passes[0].args.index("tests/") + 1:-2]  # what ``_placed`` put around them goes
     return [*(pr._make_pass(label, _placed(flags, modules, None, temp_root=temp_root, inventory_dir=inventory_dir, label=label))
