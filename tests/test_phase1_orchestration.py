@@ -190,14 +190,30 @@ def test_constraint_release_addresses_the_emitter_even_when_display_label_and_id
     assert ledger.open_delegation_constraints("root") == []
 
 
-def test_a_new_hold_on_a_lane_is_not_offered_and_a_saved_one_still_holds():
+def test_a_new_hold_on_a_lane_is_refused_and_a_saved_one_holds_and_is_released(tmp_path, monkeypatch):
     """No field of schedule_subagent picks a lane: a new such hold could only stop every helper until it is released."""
-    from ouroboros.task_tree_ledger import DELEGATION_CONSTRAINT_DIRECTIVES
-    from ouroboros.tools.task_tree import get_tools
+    from ouroboros import task_tree_ledger as ledger
+    from ouroboros.tools.control_delegation import effective_delegation_budget
+    from ouroboros.tools.join_ledger import _override_delegation_constraint
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.task_tree import _tree_note, get_tools
 
+    monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
+    root = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root", task_metadata={"root_task_id": "root"})
+    payload = {"constraint_id": "lane", "directive": "require_lane", "scope": {"lane": "heavy"}}
     [note] = [entry.schema for entry in get_tools() if entry.name == "tree_note"]
     offered = note["parameters"]["properties"]["payload"]["properties"]["directive"]["enum"]
-    assert {*DELEGATION_CONSTRAINT_DIRECTIVES} - {*offered} == {"require_lane"}
+    refused = _tree_note(root, "delegation_constraint", "Heavy only", payload=payload)
+    assert refused.startswith("⚠️ TOOL_ARG_ERROR (tree_note)") and "require_lane" not in [*offered, refused]
+    assert all(word in refused for word in offered) and ledger.open_delegation_constraints("root") == []
+    with monkeypatch.context() as older:  # a body before this one wrote it
+        older.setattr(ledger, "DELEGATION_CONSTRAINT_DIRECTIVES", (*offered, "require_lane"))
+        assert _tree_note(root, "delegation_constraint", "Heavy only", payload=payload).startswith("OK:")
+    held = ledger.open_delegation_constraints("root")
+    assert effective_delegation_budget({}, unresolved_constraints=held, intended_lane="main").reason_code == (
+        "delegation_constraint_require_lane")
+    assert _override_delegation_constraint(root, "lane", "nobody can pick a lane").startswith("OK:")
+    assert ledger.open_delegation_constraints("root") == []
 
 
 def test_effective_delegation_budget_honors_require_lane_and_scope():
