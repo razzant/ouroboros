@@ -626,7 +626,7 @@ export async function resetAllData({ onAccepted } = {}) {
         body: 'This clears saved conversations, memory, runtime state, task results, uploads and settings. Some diagnostic logs may remain.\n'
             + 'Earlier Project notes (knowledge, workpads and journals) are set aside in a separate folder inside the data folder. '
             + 'New Projects start empty, even with the same name.\n'
-            + 'Your code repository and working folders are not touched. You will need to re-enter your provider settings.\n'
+            + 'Your code repository, working folders and the files you opened from chat are not touched. You will need to re-enter your provider settings.\n'
             + 'Ouroboros restarts first: nothing is cleared until its running work has stopped.\n\nContinue?',
         confirmLabel: 'Delete and restart',
         danger: true,

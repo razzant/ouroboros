@@ -307,7 +307,6 @@ def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody:
     after its leader died, and a reused leader PID is not the launch. What could not be read leaves no launch settled.
     The writer census has already separated singleton helpers. Other rows keep their PID or group. A caller sharing
     ``read_spared_roots`` may use the result only to retain custody, not as proof of settlement."""
-    from ouroboros.platform_layer import pid_is_alive as alive  # the readers' own call-time lookup, as before
     from ouroboros.process_scope import observe_owned_processes
 
     launches = [entry for entry in entries if pc._owned_service_row(entry)]
@@ -322,7 +321,7 @@ def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody:
         if id(entry) in states:
             if states[id(entry)] != "settled":
                 found.append((entry, states[id(entry)]))
-        elif alive(int(entry.get("pid") or 0)) or pc._service_group_survives_leader(entry):
+        elif pc.recorded_alive(entry):  # a PID given to another process since is not this row's
             found.append((entry, "live"))
     return found
 

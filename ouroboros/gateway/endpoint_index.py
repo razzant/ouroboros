@@ -625,7 +625,7 @@ HTTP_SHAPES: dict[str, Shape] = {
                                     note="form fields file, path (target directory) and optionally name, the name to give it: a browser "
                                          "writes a quote in the file part's own as %22; an existing name answers 409"),
     "POST /api/files/mkdir": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS}", "FileMkdirRequest"),
-    "POST /api/files/write": Shape(f"200:FileChangeResponse {_FILE_ERRORS}", "FileWriteRequest"),
+    "POST /api/files/write": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS}", "FileWriteRequest"),
     "POST /api/files/delete": Shape(f"200:FileChangeResponse {_FILE_ERRORS}", "FilePathRequest"),
     "POST /api/files/transfer": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS}", "FileTransferRequest"),
     "GET /api/logs/{name}": Shape("200:LogTailResponse|CompactLogTailResponse 400,404,503:ErrorResponse", query="limit task_id view",

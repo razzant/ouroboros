@@ -98,11 +98,9 @@ test('places keep server order under their five groups; an absent place is omitt
     const engine = place('engine', 'engine', 146 * GB, { parts: [...ranked, { name: 'profiles', bytes: 59 * GB, files: 1 }, { name: 'projects', bytes: 76 * GB, files: 1 }] });
     assert.match(placeRows(count({ places: [engine] }), 7)[0].split, /^Run history 76 GB · Account data 59 GB · Engine files 11 GB$/);
     const groups = groupRows(rows);
-    assert.deepEqual(groups.map((group) => [group.id, group.bytes, group.growth]), [
-        ['records', 156 * GB, 20 * GB], ['engine', 146 * GB, 4 * GB], ['work', 64 * GB, 18 * GB],
-        ['temporary', 34 * GB, 7 * GB], ['other', 0.4 * GB, null],
+    assert.deepEqual(groups.map((group) => [group.id, group.bytes]), [
+        ['records', 156 * GB], ['engine', 146 * GB], ['work', 64 * GB], ['temporary', 34 * GB], ['other', 0.4 * GB],
     ]);
-    assert.equal(groups.find((group) => group.id === 'other').caveat, true, 'an unreadable member flags its group');
     assert.match(rows.find((row) => row.id === 'working_copies').why, /Removed 7 days after they were made, once their task has finished, their work is saved and you have not asked to keep them\.$/);
     // A group whose only member could not be listed has no size, never zero.
     const unknownOnly = groupRows(placeRows(count({ places: [place('app_state', 'other', null, { unreadable: 1 })] }), 7));

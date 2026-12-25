@@ -28,7 +28,10 @@ GENERATION = uuid.uuid4().hex
 def failure_retry(exc, *, first_directory_entry=None):
     """Retry typed read failures; permission repairs need new input or an explicit attempt."""
     from ouroboros.gateways.claudexor import ClaudexorUnavailable, DAEMON_BUSY_CODES
+    from ouroboros.skill_loader import SkillPayloadUnreadable
 
+    if isinstance(exc, SkillPayloadUnreadable):
+        exc = exc.err  # why the file or the folder of the skill did not open
     if isinstance(exc, ClaudexorUnavailable):
         if exc.status_code in (410, 413):
             return "changed_input"  # Reclaimed/over-cap bytes cannot heal with another generation.

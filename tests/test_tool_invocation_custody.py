@@ -100,8 +100,9 @@ def test_exception_after_spawn_keeps_live_process_then_releases_after_join(
         registry._ctx.drive_root.mkdir()
         registry._ctx.budget_drive_root = tmp_path
     from ouroboros import workspace_executor as executor
-    if command_probe != 'measured':
-        monkeypatch.setattr(executor, '_process_command_sha256', lambda _pid: 'recorded-command')
+    if command_probe != 'measured':  # the record holds no birth, or another process's
+        birth = {} if command_probe == 'missing' else executor._host_fingerprint(os.getpid())
+        monkeypatch.setattr(executor, '_host_fingerprint', lambda _pid: birth)
     original = subprocess.Popen
     owned, attempts = [], []
     stop_group = shell_process._kill_process_group
@@ -141,9 +142,6 @@ def test_exception_after_spawn_keeps_live_process_then_releases_after_join(
             assert owned[0] not in shell_process._active_subprocesses
         else:
             assert owned[0].poll() is None
-            if command_probe != 'measured':
-                monkeypatch.setattr(executor, '_process_command_sha256',
-                                    lambda _pid: '' if command_probe == 'missing' else 'changed-command')
             assert any(b['kind'] == 'workspace_executor' for b in cold_blockers(registry._ctx))
             owned[0].kill()
             owned[0].wait(timeout=5)

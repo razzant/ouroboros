@@ -11,6 +11,7 @@ import {
     installDesktopShellLinkInterceptor,
     openViaHostBridge,
     openExternalViaHostBridge,
+    openListedFile,
 } from '../modules/ui_helpers.js';
 import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { createLoginCardController } from '../modules/harness_login_cards.js';
@@ -33,6 +34,12 @@ test('classifyShellUrl routes loopback file forms to the bridge (path-only url)'
         classifyShellUrl('/api/extensions/skill/asset.png', BASE),
         { kind: 'file', url: '/api/extensions/skill/asset.png' },
     );
+    // A reviewer's report is a file of the task like any other, its selectors kept; the list of reviews is none, and
+    // the same path at another address is another site.
+    const report = '/api/tasks/t-1/reviews/record-1/sol?role=response&part=change&sha256=ab&domain=ledger';
+    assert.deepEqual(classifyShellUrl(report, BASE), { kind: 'file', url: report });
+    for (const other of ['/api/tasks/t-1/reviews', '/api/tasks/t-1/reviews/', '/api/tasks/t-1', `https://example.com${report}`])
+        assert.equal(classifyShellUrl(other, BASE).kind, 'external', other);
 });
 
 test('classifyShellUrl routes any other http(s) target to the external opener', () => {
@@ -282,6 +289,15 @@ test('loopback artifact link opens via the host bridge; download attr downloads 
     assert.deepEqual(hx.calls.downloadFile, [['/api/files/download?path=logs/run.txt', 'run.txt']]);
 });
 
+test('a file the desktop app saved is said by the name it took; a refusal that handed over the link says nothing more', async () => {
+    for (const [answer, said] of [[{ ok: true, native: true, path: '/home/o/Downloads/review-1.txt' }, ['Saved to Downloads: review-1.txt']],
+        [{ ok: false, native: false, degraded: 'copy-link' }, []]]) {
+        const hx = makeHarness({ api: FILE_API, downloadFileImpl: async () => answer });
+        await hx.click(makeAnchor({ href: '/api/tasks/t/reviews/r/seat?sha256=ab', download: 'review.txt' }));
+        assert.deepEqual(hx.calls.toasts.map((toast) => toast.message), said);
+    }
+});
+
 test('without ANY file bridge method the file class degrades to copy-link (no loop, no silence)', async () => {
     const hx = makeHarness({ api: {} });
     const event = await hx.click(makeAnchor({ href: '/api/files/download?path=a.txt', target: '_blank' }));
@@ -342,13 +358,14 @@ test('inside the framed wizard the file helpers reach the PARENT bridge (no wind
             open: () => { throw new Error('window.open must never be reached with a live parent bridge'); },
             parent: {
                 pywebview: { api: {
+                    show_file: async () => ({ ok: true }),
                     open_file_with_default_app: async (url, name) => { opened.push([url, name]); return { ok: true }; },
                     download_file_to_downloads: async (url, name, ext) => { downloads.push([url, name, ext]); return { ok: true }; },
                 } },
             },
         };
         globalThis.window = win;
-        const openResult = await openViaHostBridge('/api/tasks/t/artifacts/chat-media-aa.png', 'a.png');
+        const openResult = await openViaHostBridge('/api/tasks/t/artifacts/chat-media-aa.png', 'a.png', { toast() {} });
         assert.deepEqual(openResult, { ok: true, native: true });
         assert.deepEqual(opened, [['/api/tasks/t/artifacts/chat-media-aa.png', 'a.png']]);
         const downloadResult = await downloadViaHostBridge('/api/files/download?path=x.txt', 'x.txt');
@@ -372,6 +389,100 @@ test('the parent pywebviewready listener is released when the framed document un
     assert.equal(armed.options.signal.aborted, true, 'unloading the frame releases the parent listener');
 });
 
+// --- where an opened document's changes live ------------------------------
+
+test('Open is silent, an edited copy is said and leads to its folder; a shell that clears its copies saves to Downloads', async () => {
+    const prior = globalThis.window;
+    const calls = [], said = [];
+    const toast = (message, tone, options = {}) => { said.push([message, tone, options.action ?? null, options.ttl, options.replace, options.translate]); return `notice ${message}`; };
+    const bridge = (method, answer) => async (...args) => { calls.push([method, ...args]); return answer; };
+    const gate = '/api/files/download?path=r.docx', own = '/api/tasks/t/artifacts/r.docx', name = 'r {name}.docx';
+    const kept = '/data/opened_files/r-0123456789ab/r.docx';
+    const open = (api) => {
+        globalThis.window = { pywebview: { api } };
+        return openViaHostBridge(gate, name, { browserUrl: own, toast });
+    };
+    const older = { open_file_with_default_app: bridge('open', { ok: true, path: '/tmp/ouroboros-open-x/r.docx' }),
+        download_file_to_downloads: bridge('download', { ok: true, path: 'C:\\Users\\o\\Downloads\\r-1.docx' }) };
+    const keeping = (edited, shown = { ok: true }) => ({ ...older, open_file_with_default_app: bridge('open', { ok: true, path: kept, edited }),
+        show_file: bridge('show', shown) });
+    try {
+        // Asked at the document's own address: the other follows the Files folder and may lead nowhere by now.
+        assert.deepEqual(await open(keeping(false)), { ok: true, path: kept, edited: false, native: true });
+        assert.deepEqual([calls.splice(0), said], [[['open', own, name]], []], 'the document in its program is the answer');
+
+        await open(keeping(true));
+        const [message, tone, action, ttl, , translate] = said.pop();
+        const words = `Opened your edited copy of ${name}. Download gives the original.`;
+        assert.deepEqual([message, tone, action.label, ttl], [words, 'info', 'Show file', 0], 'it waits: another program is in front now');
+        assert.equal(translate, false, 'the name in it is never read as interface text');
+        await action.run();
+        assert.deepEqual([calls.splice(0), said], [[['open', own, name], ['show', kept]], []]);
+        await open(keeping(true, { ok: false, error: 'gone' }));
+        const [, , again, , replaced] = said.pop();
+        assert.equal(replaced, `notice ${words}`, 'one such notice at a time');
+        await again.run();
+        assert.deepEqual(said.pop().slice(0, 2), ['gone', 'error'], 'a folder that could not be shown is said');
+        // The document itself is untouched, what the person made of it stands beside it: named, with the same way there.
+        await open({ ...keeping(false), open_file_with_default_app: bridge('open', { ok: true, path: kept, edited: false, beside: 'r.pages' }) });
+        const [other, , there] = said.pop();
+        assert.deepEqual([other, there.label], [`Opened ${name}. You also saved r.pages beside it.`, 'Show file']);
+        calls.length = 0;
+
+        // An older launcher answers Open too, and erases that copy with its changes at its next start: never asked for it.
+        assert.equal((await open(older)).native, true);
+        assert.deepEqual(calls.splice(0), [['download', gate, name, true]]);
+        assert.deepEqual(said.pop().slice(0, 4), ['Saved to Downloads: r-1.docx', 'ok', null, 0], 'by the name the file took, and it waits as well');
+    } finally {
+        globalThis.window = prior;
+    }
+});
+
+test('the notice of earlier changes starts its time when the person is back at the window, and waits under the pointer', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const prior = globalThis.window;
+    try {
+        // An app older than the page has only one thing to say, where it saved the document: that waits as well.
+        for (const api of [{ show_file() {}, open_file_with_default_app: async () => ({ ok: true, edited: true, path: '/data/opened_files/r/r.docx' }) },
+            { open_file_with_default_app() {}, download_file_to_downloads: async () => ({ ok: true, path: '/me/Downloads/r.docx' }) }]) {
+            const heard = [];
+            let over = true, held = true, closed = 0;
+            const notice = { isConnected: true, matches: () => over, parentElement: { hasAttribute: (name) => name === 'data-held' && held }, querySelector: () => ({ click() { closed += 1; notice.isConnected = false; } }) };
+            globalThis.window = { addEventListener: (...args) => heard.push(args), pywebview: { api } };
+            await openViaHostBridge('/api/tasks/t/artifacts/r.docx', 'r.docx', { toast: () => notice });
+            t.mock.timers.tick(600000);
+            assert.deepEqual([closed, heard.map(([type, , options]) => [type, options])], [0, [['focus', { once: true }]]], 'the other program is in front');
+            heard[0][1]();
+            t.mock.timers.tick(6000);
+            assert.equal(closed, 0, 'the pointer is on it');
+            over = false;
+            t.mock.timers.tick(6000);
+            assert.equal(closed, 0, 'a dialog covers it');
+            held = false;
+            t.mock.timers.tick(6000);
+            assert.equal(closed, 1);
+        }
+    } finally {
+        globalThis.window = prior;
+    }
+});
+
+test('Open externally opens the listed file itself where the shell can; elsewhere the caller keeps its own way', async () => {
+    const prior = globalThis.window, asked = [];
+    try {
+        globalThis.window = { pywebview: { api: { open_listed_file: async (path) => { asked.push(path); return { ok: path !== 'gone' , error: 'Not a file: gone' }; } } } };
+        assert.equal(await openListedFile('Reports/a b.csv'), true);
+        await assert.rejects(openListedFile('gone'), /Not a file: gone/);
+        assert.deepEqual(asked, ['Reports/a b.csv', 'gone']);
+        for (const older of [{}, { pywebview: { api: { download_file_to_downloads() {} } } }]) {
+            globalThis.window = older;
+            assert.equal(await openListedFile('a'), false);
+        }
+    } finally {
+        globalThis.window = prior;
+    }
+});
+
 // --- bridge refusal degrades to copy-link ---------------------------------
 
 // Observe notices mounted in the document, not assignments to textContent.
@@ -388,15 +499,22 @@ function bridgeRefusalWindow(api, copied) {
     };
 }
 
-test('a refused open degrades to the copy-link handoff instead of a dead control', async () => {
+test('an open an older shell refuses degrades to the copy-link handoff; one that knows every address failed, and says so', async () => {
     const prior = { window: globalThis.window, document: globalThis.document };
     const copied = [];
     try {
-        globalThis.window = bridgeRefusalWindow({
-            open_file_with_default_app: async () => ({ ok: false, error: 'unsupported path' }),
-        }, copied);
         const host = toastDocument();
         globalThis.document = host.doc;
+        const failed = async () => ({ ok: false, error: 'the transfer stopped before the end, and nothing was saved' });
+        globalThis.window = bridgeRefusalWindow({ show_file() {}, open_file_with_default_app: failed, download_file_to_downloads: failed }, copied);
+        for (const ask of [openViaHostBridge, downloadViaHostBridge]) await assert.rejects(ask('/api/tasks/t/artifacts/a.png', 'a.png'), /nothing was saved/);
+        assert.deepEqual(copied, []);
+        // So it is asked at the document's own address: the other follows the Files folder and may lead nowhere by now.
+        const asked = [], answers = async (url) => { asked.push(url); return { ok: true }; };
+        globalThis.window = bridgeRefusalWindow({ show_file() {}, open_file_with_default_app: answers, download_file_to_downloads: answers }, copied);
+        for (const ask of [openViaHostBridge, downloadViaHostBridge]) await ask('/api/files/download?path=a.png', 'a.png', { browserUrl: '/api/tasks/t/artifacts/a.png' });
+        assert.deepEqual(asked, ['/api/tasks/t/artifacts/a.png', '/api/tasks/t/artifacts/a.png']);
+        globalThis.window = bridgeRefusalWindow({ download_file_to_downloads: async () => ({ ok: false, error: 'unsupported path' }) }, copied);
         const result = await openViaHostBridge('/api/tasks/t/artifacts/chat-media-aa.png', 'a.png');
         assert.deepEqual(result, { ok: false, native: false, degraded: 'copy-link' });
         assert.deepEqual(copied, [`${BASE}api/tasks/t/artifacts/chat-media-aa.png`]);
@@ -432,7 +550,7 @@ test('a refusal the owner cannot even copy still surfaces as an error to the cal
         globalThis.window = {
             location: { href: BASE },
             navigator: {},
-            pywebview: { api: { open_file_with_default_app: async () => ({ ok: false, error: 'gate refused' }) } },
+            pywebview: { api: { download_file_to_downloads: async () => ({ ok: false, error: 'gate refused' }) } },
         };
         globalThis.document = {
             createElement: () => ({ setAttribute() {}, select() {}, remove() {} }),

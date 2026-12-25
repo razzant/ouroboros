@@ -141,6 +141,7 @@ def work(tmp_path, monkeypatch, request):
                                          body="Its facts in detail. " * 48, ratio=1)
     f.ctx.task_id, f.ctx.task_attempt, f.ctx.budget_drive_root = TASK, 1, f.ctx.drive_root
     f.schemas, f.sent, f.refused, f.dispatch, f.rotate, f.handled = [], [], [], {}, {}, []
+    f.tokens = lambda _kwargs: 100  # the input an answer reports: by default no count of these bytes, so no anchor
 
     def plan_on(model, preferred="max"):  # a new capture: its start fit has seen no choice of mine
         return replace(build(WINDOWS[model], preferred=preferred, tool_schemas=[]), model=model, provider="openrouter",
@@ -217,11 +218,18 @@ def work(tmp_path, monkeypatch, request):
                                               profile=fit.profile, account=getattr(fit, "dispatch_account", ""),
                                               rows=rows, system=rows[0], text=json.dumps(rows[1:], ensure_ascii=False),
                                               told=told))
-                reply = next(replies)
-                message = reply(kwargs) if callable(reply) else deepcopy(reply)
-                ua.adopt_physical_attempt_capture(ua.PhysicalAttemptCapture(
-                    attempt, request.model, request.provider, "settled", "canonical_json_v1", **facts))
-                return message, {"prompt_tokens": 100, "completion_tokens": 10, "cost": 0.0, "provider": "openai"}
+                reply, state = next(replies), "settled"
+                try:
+                    message = reply(kwargs) if callable(reply) else deepcopy(reply)
+                except Exception as error:  # a request that never left, or whose answer was lost, says so itself
+                    state = getattr(error, "attempt_state", state)
+                    error.physical_attempt_capture = ua.PhysicalAttemptCapture(
+                        attempt, request.model, request.provider, state, "canonical_json_v1", **facts)
+                    raise
+                finally:  # an answer and a refusal both settle their attempt, as the ledger does
+                    ua.adopt_physical_attempt_capture(ua.PhysicalAttemptCapture(
+                        attempt, request.model, request.provider, state, "canonical_json_v1", **facts))
+                return message, {"prompt_tokens": f.tokens(kwargs), "completion_tokens": 10, "cost": 0.0, "provider": "openai"}
 
         loop.run_llm_loop(messages=messages, tools=registry, llm=Provider(), initial_effort="medium",
                           drive_logs=registry._ctx.drive_root / "logs", drive_root=registry._ctx.drive_root,

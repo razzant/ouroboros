@@ -53,9 +53,11 @@ export function revealNewRow(row, field) {
  * which no amount of retrying fixes. Throwing there leaves the owner with a
  * dead control and an error toast, so degrade to the same copy-link handoff the
  * no-bridge-at-all path already uses. The refusal is rethrown only when even
- * copying fails, so the caller's own error toast still gets its turn.
+ * copying fails, so the caller's own error toast still gets its turn. A shell that keeps the copies it opens knows
+ * every address this page uses: what it answers so has failed, and that is what the caller says.
  */
 async function bridgeRefusalFallback(url, error, browserUrl = '', toast = showToast) {
+    if (canShowOpenedFiles()) throw error;
     try {
         // Copy the canonical address when the caller carries both: the compat
         // form tracks the CURRENT file-browser root and may already dangle.
@@ -66,33 +68,66 @@ async function bridgeRefusalFallback(url, error, browserUrl = '', toast = showTo
     return { ok: false, native: false, degraded: 'copy-link' };
 }
 
+/** Show the folder of an opened document's copy in the system's file manager (of them all without `path`); only a
+ *  desktop shell that keeps those copies can. */
+export const canShowOpenedFiles = () => Boolean(globalThis.window && shellBridgeApi(window)?.show_file);
+export async function showOpenedFiles(path = '', toast = showToast) {
+    const shown = await shellBridgeApi(window).show_file(path);
+    if (!shown?.ok) toast(shown?.error || 'The folder could not be opened.', 'error');
+}
+
+/** Open a file of the Files page itself in the system's own program: the desktop app stands on the machine that lists it.
+ *  False where the shell cannot: a browser, or an app older than this, which opens a copy from Downloads instead. */
+export async function openListedFile(path) {
+    const open = shellBridgeApi(window)?.open_listed_file;
+    if (!open) return false;
+    const result = await open(path);
+    if (!result?.ok) throw new Error(result?.error || 'open failed');
+    return true;
+}
+
+/** What the desktop app saved, by the name the file really took (`report-1.docx` beside an older `report.docx`). */
+export function saySaved(result, filename, toast = showToast, options = {}) {
+    return result?.native ? toast(fmt('Saved to Downloads: {name}', { name: String(result.path || filename).split(/[\\/]/).pop() }), 'ok', { translate: false, ...options }) : null;
+}
+
+/** Another program came to the front as this was said: its time starts when the person is back at this window. */
+function leavesOnceSeen(notice, ms = 6000) {
+    const leave = () => setTimeout(() => {
+        if (notice?.matches?.(':hover, :focus-within') || notice?.parentElement?.hasAttribute('data-held')) leave();  // toast.js holds its own so
+        else if (notice?.isConnected) notice.querySelector('.toast-dismiss')?.click();
+    }, ms);
+    window.addEventListener?.('focus', leave, { once: true });
+    return notice;
+}
+
+let editedNotice = null;
 export async function openViaHostBridge(url, filename = 'file', { browserUrl = '', toast = showToast } = {}) {
     // Resolved through the shared shell resolver: in the framed onboarding
     // wizard the bridge lives on the PARENT window, and reading only our own
     // window here would silently fall through to the dead window.open path.
     const api = shellBridgeApi(window);
-    const openBridge = api?.open_file_with_default_app;
-    if (openBridge) {
-        const result = await openBridge(url, filename);
-        if (!result?.ok) return bridgeRefusalFallback(url, new Error(result?.error || 'open failed'), browserUrl, toast);
-        return { ...result, native: true };
+    if (api) {
+        // The page updates with the managed repo, the desktop app at its next start, an old package only with a new
+        // installation. One without `show_file` keeps an opened document in a temporary folder and clears it, changes
+        // included, at its next start: there the document goes to Downloads, which every launcher since v5.5.0 can save to
+        // and open from.
+        const keeps = Boolean(api.show_file && api.open_file_with_default_app);
+        // With neither method (a launcher older than both) window.open would only answer through the page.
+        const result = keeps ? await api.open_file_with_default_app(browserUrl || url, filename)
+            : await api.download_file_to_downloads?.(url, filename, true) ?? { error: tx('Desktop file opening is unavailable') };
+        if (!result.ok) return bridgeRefusalFallback(url, new Error(result.error || 'open failed'), browserUrl, toast);
+        // The document in its program is the answer to Open. What it does not show is said: that these are the person's
+        // own changes, not what the chat delivered; that what they saved under another name stands beside it; and that an
+        // older launcher left a file in Downloads.
+        const opened = { ...result, native: true };
+        const yours = result.edited ? fmt('Opened your edited copy of {name}. Download gives the original.', { name: filename })
+            : result.beside ? fmt('Opened {name}. You also saved {other} beside it.', { name: filename, other: result.beside }) : '';
+        if (yours) editedNotice = leavesOnceSeen(toast(yours, 'info',
+            { translate: false, ttl: 0, replace: editedNotice, action: { label: fmt('Show file'), run: () => showOpenedFiles(result.path, toast) } }));
+        else if (!keeps) leavesOnceSeen(saySaved(opened, filename, toast, { ttl: 0 }));
+        return opened;
     }
-    // Version-skew fallback: the served frontend auto-updates via the managed
-    // repo, but the outer desktop launcher only changes on a full app reinstall,
-    // so a packaged launcher can predate open_file_with_default_app (added
-    // v6.58.3) while still shipping download_file_to_downloads with an
-    // open_external flag (since v5.5.0). Reuse that long-shipped bridge — it
-    // saves to ~/Downloads AND opens externally — instead of window.open, which
-    // is a silent no-op in the desktop WKWebView.
-    const downloadBridge = api?.download_file_to_downloads;
-    if (downloadBridge) {
-        const result = await downloadBridge(url, filename, true);
-        if (!result?.ok) return bridgeRefusalFallback(url, new Error(result?.error || 'open failed'), browserUrl, toast);
-        return { ...result, native: true };
-    }
-    // A desktop shell with neither file method (a launcher older than both): the shell's interceptor would copy the link
-    // for window.open, answering through the page. The same handoff here answers through the caller's own notice.
-    if (api) return bridgeRefusalFallback(url, new Error(tx('Desktop file opening is unavailable')), browserUrl, toast);
     // True web / non-desktop: open in a new tab. This never navigates the app
     // itself; the browser previews (e.g. PDF) or downloads per its own handling.
     // A launcher-gate compat address is bridge-only — the browser gets the
@@ -105,7 +140,7 @@ export async function downloadViaHostBridge(url, filename = 'download', { openEx
     const api = shellBridgeApi(window);
     const bridge = api?.download_file_to_downloads;
     if (bridge) {
-        const result = await bridge(url, filename, Boolean(openExternal));
+        const result = await bridge(canShowOpenedFiles() ? browserUrl || url : url, filename, Boolean(openExternal));  // see openViaHostBridge
         if (!result?.ok) {
             return bridgeRefusalFallback(url, new Error(result?.error || 'desktop download failed'), browserUrl, toast);
         }
@@ -155,7 +190,8 @@ export async function downloadViaHostBridge(url, filename = 'download', { openEx
 // an explicit version-skew fallback (copy-link toast / honest "not available"
 // toast) instead of a silently dead control.
 
-const BRIDGE_ARTIFACTS_RE = /^\/api\/tasks\/[^/]+\/artifacts\//;
+// A task's files and its reviewers' reports; `/reviews` alone is a list the page reads, no file.
+const BRIDGE_TASK_FILES_RE = /^\/api\/tasks\/[^/]+\/(?:artifacts|reviews)\/./;
 
 /**
  * Resolve the pywebview bridge for a document. The onboarding wizard is its
@@ -188,7 +224,7 @@ export function classifyShellUrl(rawUrl, baseHref = '') {
     try { sameOrigin = Boolean(baseHref) && parsed.origin === new URL(baseHref).origin; } catch {}
     if (sameOrigin && (parsed.pathname === '/api/files/download'
         || parsed.pathname.startsWith('/api/extensions/')
-        || BRIDGE_ARTIFACTS_RE.test(parsed.pathname))) {
+        || BRIDGE_TASK_FILES_RE.test(parsed.pathname))) {
         // Path-only form: the launcher guard re-joins it onto the loopback
         // origin itself, exactly like the existing bridge callers pass it.
         return { kind: 'file', url: parsed.pathname + parsed.search };
@@ -444,7 +480,7 @@ async function routeShellUrl(kind, url, deps) {
             const name = filename || bridgeFilenameFromUrl(url);
             // A refusal from inside these helpers already handed the owner a
             // copy-link toast; only a genuine throw reaches the catch below.
-            if (wantsDownload) await downloadFile(url, name, { toast });
+            if (wantsDownload) saySaved(await downloadFile(url, name, { toast }), name, toast);
             else await openFile(url, name, { toast });
         } else if (kind === 'external') {
             await openExternalViaHostBridge(url, { api, win, doc, toast });

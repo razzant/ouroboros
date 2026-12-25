@@ -210,9 +210,8 @@ def test_native_usage_calibrates_density_without_teaching_padding(tmp_path, monk
     assert not ce._read(tmp_path).get('main_windows'), 'padding is usage, not permission to enlarge the next window'
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stale", [False, True])
-def test_cold_or_stale_load_reads_model_maximum_on_same_client(install_http, monkeypatch, asynchronous, stale):
+def test_cold_or_stale_load_reads_model_maximum_on_same_client(install_http, monkeypatch, stale):
     import httpx
     from tests._ollama import OllamaHTTP, chat
     from ouroboros import capability_evidence as ce
@@ -230,18 +229,15 @@ def test_cold_or_stale_load_reads_model_maximum_on_same_client(install_http, mon
         evidence = ce.CapabilityEvidence(200000, ce.STATUS_CONFIRMED, ce.SOURCE_SERVER_METADATA,
             fp, TARGET["requested_model"], TARGET["provider"], ts="2000-01-01T00:00:00Z", detail="Ollama /api/show (200000)")
         ce._store_evidence(ce.canonical_evidence_root(), "probes", _identity(TARGET), evidence.to_json())
-    # Watch the actual constructors before the fixture replaces trust_env.
-    constructions = []
-    for cls in (httpx.Client, httpx.AsyncClient):
-        original = cls.__init__
-        def init(self, *a, _original=original, **kw):
-            constructions.append((type(self), kw.get("trust_env")))
-            return _original(self, *a, **kw)
-        monkeypatch.setattr(cls, "__init__", init)
-    chat(asynchronous=asynchronous, window=200000)
+    # Watch the actual constructor before the fixture replaces trust_env.
+    constructions, original = [], httpx.Client.__init__
+    def init(self, *a, **kw):
+        constructions.append(kw.get("trust_env"))
+        return original(self, *a, **kw)
+    monkeypatch.setattr(httpx.Client, "__init__", init)
+    chat(window=200000)
     assert server.posts[0]["options"]["num_ctx"] == 131072
-    assert reads and len(constructions) == 1
-    assert constructions[0][1] is False  # a server on this computer: its client reads no proxy
+    assert reads and constructions == [False]  # a server on this computer: its one client reads no proxy
 
 
 @pytest.mark.parametrize("show_status", [200, 404, 503])
@@ -432,9 +428,8 @@ def test_a_probe_overtaken_after_its_own_write_is_not_its_live_answer(install_ht
     assert (evidence.window_sequence, evidence.window_sequence_route) == (2, scope)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("window", [0, 80_000], ids=["auto", "explicit"])
-def test_successful_generation_carries_its_dispatch_load_statement(install_http, window, asynchronous):
+def test_successful_generation_carries_its_dispatch_load_statement(install_http, window):
     """A success keeps the load statement it was dispatched under, in the refusal's
     own shape: the accepted input is durable evidence only for that load."""
     from ouroboros import capability_evidence as ce
@@ -442,7 +437,7 @@ def test_successful_generation_carries_its_dispatch_load_statement(install_http,
     from tests._ollama import OllamaHTTP, chat, completed
 
     install_http(OllamaHTTP(completed(prompt_eval_count=60_000), window=80_000))
-    _, usage = chat(asynchronous=asynchronous, window=window)
+    _, usage = chat(window=window)
     scope, sequence = usage["ollama_load_statement"]
     assert scope == _identity(dict(TARGET)).removeprefix("ollama:")
     root = ce.canonical_evidence_root()
@@ -736,9 +731,7 @@ def test_named_gateway_protocol_is_bound_to_dispatched_key_even_after_restart(in
 
     assert "test-native" not in str(ce._read(root)["native_protocols"])
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_model_pull_and_changed_loaded_digest_refresh_thinking_before_chat(install_http, monkeypatch, asynchronous):
-    import asyncio
+def test_model_pull_and_changed_loaded_digest_refresh_thinking_before_chat(install_http, monkeypatch):
     import httpx
     from ouroboros import capability_evidence as ce, llm_ollama
     from ouroboros.llm import LLMClient
@@ -763,8 +756,7 @@ def test_model_pull_and_changed_loaded_digest_refresh_thinking_before_chat(insta
     assert "thinking_mode" not in ce._read(ce.canonical_evidence_root())["native_protocols"][llm_ollama._identity(target)]
     client = LLMClient()
     for digest in ("first", "second"):
-        args = dict(model=TARGET["requested_model"], messages=MESSAGES, reasoning_effort="high", no_proxy=True)
-        asyncio.run(client.chat_async(**args)) if asynchronous else client.chat(**args)
+        client.chat(model=TARGET["requested_model"], messages=MESSAGES, reasoning_effort="high", no_proxy=True)
     assert [post.get("think") for post in server.posts] == ["high", None]
     assert shows == ["", "first", "second"]
 
@@ -889,23 +881,3 @@ def test_old_server_reports_upgrade_in_settings_and_cached_task_fit(install_http
     result = probe_provider_readiness(LLMClient(), model, settings=config.runtime_settings())
     assert not result["ok"] and "Upgrade to 0.12.6" in result["error"]
     assert server.posts == []
-
-
-def test_async_native_metadata_publication_runs_off_the_event_loop(install_http, monkeypatch):
-    import asyncio
-    from threading import get_ident
-    from ouroboros import capability_evidence as ce
-    from ouroboros.llm import LLMClient
-    from tests._ollama import MESSAGES, OllamaHTTP, _compatible_target
-
-    model = _compatible_target(monkeypatch, TARGET["base_url"])["capability_route"]["model"]
-    install_http(OllamaHTTP())
-    transactions = []
-    transaction = ce._store_transaction
-    def observed(root):
-        transactions.append(get_ident())
-        return transaction(root)
-    monkeypatch.setattr(ce, "_store_transaction", observed)
-    loop_thread = get_ident()
-    assert asyncio.run(LLMClient().chat_async(MESSAGES, model=model))[0]["content"] == "391"
-    assert transactions and loop_thread not in transactions

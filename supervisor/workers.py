@@ -22,6 +22,7 @@ from supervisor.message_bus import coerce_chat_identity  # noqa: F401 -- worker_
 from ouroboros.config import DATA_DIR, REPO_DIR as CONFIG_REPO_DIR, WORKER_SPAWN_GRACE_SEC
 from ouroboros.depth_evidence import parse_task_depth
 from ouroboros.model_wait import record_execution_close, stamp_execution_handoff
+from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.review_owner_custody import (
     reconcile_confirmed_dead_review_owners as _reconcile_review_owners,
 )
@@ -1449,7 +1450,10 @@ def _tear_down_slots(doomed: List[Worker]) -> None:
     """Kill, join and close the doomed slots' processes (an inline executor's pseudo-slot: a cooperative stop)."""
     for w in doomed:
         if w.proc.pid:
-            kill_worker_tree(w.proc.pid)
+            # A dead worker's number may be a stranger's by now. Windows gives it to nobody while its handle is
+            # held here, and there it still leads to what that worker left.
+            if IS_WINDOWS or w.proc.is_alive():
+                kill_worker_tree(w.proc.pid)
         elif w.proc.is_alive():
             w.proc.terminate()
     for w in doomed:

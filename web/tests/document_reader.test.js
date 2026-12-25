@@ -993,7 +993,7 @@ test('a delivered photo tile previews in the chat; Open stays explicit; the tile
     const outside = [];
     globalThis.window = {
         open: (...args) => outside.push(['window.open', ...args]),
-        pywebview: { api: { open_file_with_default_app: async (url, name) => { outside.push(['bridge', url, name]); return { ok: true }; } } },
+        pywebview: { api: { show_file() {}, open_file_with_default_app: async (url, name) => { outside.push(['bridge', url, name]); return { ok: true, edited: true, path: `/data/${name}` }; } } },
     };
     try {
         const photo = (second, extra = {}) => ({ type: 'photo', role: 'assistant', task_id: 'task-p', mime: 'image/png',
@@ -1018,6 +1018,7 @@ test('a delivered photo tile previews in the chat; Open stays explicit; the tile
         reader.querySelector('[data-reader-action="open"]').click();
         await settle();
         assert.deepEqual(outside, [['bridge', '/api/tasks/task-p/artifacts/chat-media-2.png', 'image.png']], "the reader's Open goes out on purpose");
+        assert.equal(reader.querySelector('.toast-action')?.textContent, 'Show file', 'its notice stands in the reader with the way to the copy');
         fx.media.release(bubbles[1]);
         assert.ok(fx.reader(), 'the emptied bubble that never reached the feed owns nothing');
         fx.media.release(wrapper);

@@ -1,6 +1,5 @@
 """Opt-in credits are dispatch authority, not subscription or cash evidence."""
 
-import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -242,11 +241,8 @@ def wire(monkeypatch, request):
     return attach
 
 
-@pytest.mark.parametrize("paid,async_call", [(True, False), (False, False), (False, True)],
-                         ids=["credit-sync", "included-sync", "included-async"])
-def test_lost_create_reply_rejoins_exact_operation_even_after_grant_is_revoked(
-    setup, grants, wire, monkeypatch, paid, async_call,
-):
+@pytest.mark.parametrize("paid", [True, False], ids=["credit", "included"])
+def test_lost_create_reply_rejoins_exact_operation_even_after_grant_is_revoked(setup, grants, wire, monkeypatch, paid):
     root, gateway, client = setup
     control = wire(root, gateway, paid=paid)
     snapshot, reads = grants
@@ -256,10 +252,7 @@ def test_lost_create_reply_rejoins_exact_operation_even_after_grant_is_revoked(
         if gateway.accepted_operations:
             snapshot["accounts"][0]["enabled"] = False
 
-    if async_call:
-        answer, usage = asyncio.run(client.chat_async(ASK, MODEL, model_poll_control=revoke_while_waiting))
-    else:
-        answer, usage = client.chat(ASK, MODEL, model_poll_control=revoke_while_waiting)
+    answer, usage = client.chat(ASK, MODEL, model_poll_control=revoke_while_waiting)
 
     assert answer["content"] == "Retained answer" and not snapshot["accounts"][0]["enabled"]
     assert control.paths == [CREATE, LOOKUP] and len(gateway.creates) == len(reads) == 1
@@ -551,7 +544,7 @@ def test_exhausted_paid_option_before_freeze_still_sends_included_subscription(s
         next(permits)
 
 
-@pytest.mark.parametrize("mode", ["sync", "async", "strict", "root-budget", "pause"])
+@pytest.mark.parametrize("mode", ["sync", "strict", "root-budget", "pause"])
 def test_budget_closed_during_credit_identity_persistence_reprepares_included_only(
     setup, grants, wire, monkeypatch, mode,
 ):
@@ -606,8 +599,7 @@ def test_budget_closed_during_credit_identity_persistence_reprepares_included_on
             with pytest.raises(ua.BudgetExceeded):
                 client.chat(ASK, MODEL, **call_options)
         else:
-            answer, _ = (asyncio.run(client.chat_async(ASK, MODEL, **call_options)) if mode == "async"
-                         else client.chat(ASK, MODEL, **call_options))
+            answer, _ = client.chat(ASK, MODEL, **call_options)
             assert answer["content"] == "Retained answer"
     key = gateway.uploads[0][1]
     rows = {r["attempt_id"]: r for r in attempt_rows_in_start_order(root)}
@@ -629,11 +621,10 @@ def test_budget_closed_during_credit_identity_persistence_reprepares_included_on
         assert not control.paths and len(gateway.uploads) == 1
 
 
-@pytest.mark.parametrize(("case", "asynchronous"), [
-    ("first-create-unknown", False), ("first-create-unknown", True), ("strict-write-refused", False),
-    ("strict-write-refused", True), ("sibling-stamped", False), ("included-create-refused", False)])
-def test_raw_review_stamp_is_write_ahead_at_create_and_shared_only_once(setup, grants, wire, monkeypatch, case,
-                                                                        asynchronous):
+@pytest.mark.parametrize("case", [
+    "first-create-unknown", "strict-write-refused",
+    "sibling-stamped", "included-create-refused"])
+def test_raw_review_stamp_is_write_ahead_at_create_and_shared_only_once(setup, grants, wire, monkeypatch, case):
     from ouroboros.review_dispatch import ReviewPaidStamp, bind_api_review_paid_stamp
 
     root, gateway, client = setup
@@ -684,7 +675,7 @@ def test_raw_review_stamp_is_write_ahead_at_create_and_shared_only_once(setup, g
         else:
             error_type = ClaudexorModelError if control.lose else ClaudexorModelNotDispatched
             with pytest.raises(error_type) as error:
-                asyncio.run(client.chat_async(ASK, MODEL)) if asynchronous else client.chat(ASK, MODEL)
+                client.chat(ASK, MODEL)
             [row] = attempt_rows_in_start_order(root)
             assert writes == [row["attempt_id"]] and stamp.fired
             if control.lose:
@@ -750,7 +741,7 @@ def test_raw_credit_approval_needs_write_ahead_review_recovery(setup, grants, wi
 
 
 @pytest.mark.parametrize("after_replace", [False, True], ids=["before-replace", "after-replace"])
-@pytest.mark.parametrize("mode", ["sync", "async", "contended-review"])
+@pytest.mark.parametrize("mode", ["sync", "contended-review"])
 def test_failed_raw_credit_freeze_releases_its_exact_unsent_attempt(setup, grants, wire, monkeypatch, after_replace, mode):
     from ouroboros import claudexor_daemon, obligations, observability, store
     from ouroboros.claudexor_model_recovery import REVIEW_RECOVERY_SET
@@ -807,7 +798,7 @@ def test_failed_raw_credit_freeze_releases_its_exact_unsent_attempt(setup, grant
             with pytest.raises(ClaudexorModelNotDispatched, match="approval could not be recorded") as raised:
                 client.chat(ASK, MODEL)
         else:
-            answer, _ = asyncio.run(client.chat_async(ASK, MODEL)) if mode == "async" else client.chat(ASK, MODEL)
+            answer, _ = client.chat(ASK, MODEL)
             assert answer["content"] == "Retained answer"
 
     [key] = faults

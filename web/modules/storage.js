@@ -19,6 +19,7 @@ import { DOTS, durationLabel, formatBytes, freePhaseWords, freeStopResult, isSiz
 import { DELETED_ROWS, deletedProjectsHtml } from './storage_deleted.js';
 import { removerLine } from './storage_removers.js';
 import { mountTabSettings, setDashboardAnswerText } from './dashboard.js';
+import { canShowOpenedFiles, showOpenedFiles } from './ui_helpers.js';
 import { livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
 import { EMPTY_LIST, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, attemptSentences, confirmCopy, countProgress, doorOffered, excludedCount, heldFlow, lostNotice, manualConfirmCopy, manualFacts, manualKnown, manualOf, namesPending, notStarted, payloadConfirmCopy, payloadFacts, payloadOf, listRows, resultSentences, savedGroups, trayHtml, trayState, uncounted } from './storage_free.js';
 
@@ -52,6 +53,7 @@ const PLACE_WORDS = {
     memory_skills: { label: 'Memory, notes and skills', why: 'Kept until you delete that project or skill.' },
     project_folders: { label: 'Project folders', why: 'Your project files. Not deleted here.' },
     deliverables: { label: 'Deliverables', why: 'Files Ouroboros made for you. Not deleted here.' },
+    opened_files: { label: 'Files opened from chat', why: 'A file opened from chat in the desktop app gets a copy here. A copy you changed stays until you delete it. An unchanged one is removed by the app’s own cleanup {term} after you last opened it.', parts: true },
     work_folders: { label: 'Task work folders', why: 'Removed by the app’s own cleanup {days} days after a task finishes.' },
     working_copies: { label: 'Worktrees', why: 'Worktrees subagents work in. Removed {days} days after they were made, once their task has finished, their work is saved and you have not asked to keep them.' },
     session_scratch: { label: 'Session scratch', why: 'Short-lived folders coding sessions write test files and package caches into, outside the data folder. Released by the app once their task or reviewer seat is over; the Storage line says what still holds them.' },
@@ -83,14 +85,15 @@ function engineSplit(place) {
 export function placeRows(count, days = 7, removers = {}, now = new Date()) {
     return (Array.isArray(count?.places) ? count.places : []).filter((place) => place && place.present !== false).map((place) => {
         const said = words(place);
-        const parts = Array.isArray(place.parts) ? place.parts : [];
+        // A folder of `opened_files` is the file's name and the start of its digest, which says nothing to a reader.
+        const parts = (Array.isArray(place.parts) ? place.parts : []).map((row) => (place.id === 'opened_files' ? { ...row, name: row.name.replace(/-[0-9a-f]{12}$/, '') } : row));
         return {
             id: String(place.id),
             group: STORAGE_GROUPS.some((group) => group.id === place.group) ? place.group : 'other',
             label: fmt(said.label),
-            why: said.why ? fmt(said.why, { days }) : '',
+            why: said.why ? fmt(said.why, { days, term: plural(days, '{n} day', '{count} days') }) : '',
             bytes: isSize(place.bytes) ? place.bytes : null,
-            unreadable: isSize(place.unreadable) ? place.unreadable : 0,
+            unmeasured: place.unmeasured === true,
             growth: isSize(place.growth_bytes) ? place.growth_bytes : null,
             caveat: place.growth_flag === 'unreadable',
             undecided: typeof place.undecided === 'string' ? place.undecided : '',
@@ -104,7 +107,7 @@ export function placeRows(count, days = 7, removers = {}, now = new Date()) {
 }
 
 /** The groups with members, in display order: bytes summed over the known members (unknown when none is
- *  known: never zero), growth summed only when every sized member has one. */
+ *  known: never zero). */
 export function groupRows(rows) {
     return STORAGE_GROUPS.map((group) => {
         const members = rows.filter((row) => row.group === group.id);
@@ -114,8 +117,6 @@ export function groupRows(rows) {
             label: fmt(group.label),
             members,
             bytes: sized.length ? sized.reduce((sum, row) => sum + row.bytes, 0) : null,
-            growth: sized.length && sized.every((row) => row.growth !== null) ? sized.reduce((sum, row) => sum + row.growth, 0) : null,
-            caveat: members.some((row) => row.caveat),
         };
     }).filter((group) => group.members.length);
 }
@@ -310,13 +311,12 @@ function sizeCells(row) {
  *  sentence naming the setting), on another disk, a growth some items escaped. */
 function whyLine(row) {
     const notes = [row.why];
-    if (row.bytes === null) notes.push(row.undecided ? fmt('Not counted: {reason}', { reason: row.undecided }) : fmt('Could not be read.'));
+    if (row.bytes === null) notes.push(row.unmeasured ? fmt('Not measured yet.') : row.undecided ? fmt('Not counted: {reason}', { reason: row.undecided }) : fmt('Could not be read.'));
     if (row.otherDisk) notes.push(fmt('on another disk'));
     if (row.caveat && row.growth) notes.push(fmt('(some items could not be read)'));
+    if (row.id === 'opened_files' && !canShowOpenedFiles()) notes.push('data/opened_files');  // no button leads there from here
     return `<span class="storage-place-why" data-i18n-fmt="storage.why">${text(notes.filter(Boolean).join(' · '))}</span>`;
 }
-
-const partsHtml = (row) => largestPartsHtml(row.parts, row.rest, `parts-${row.id}`, `parts-${row.id}-open`);
 
 const removerHtml = (row) => (row.remover
     ? `<span class="storage-place-remover" data-i18n-fmt="storage.remover">${text(row.remover)}</span>` : '');
@@ -324,7 +324,7 @@ const removerHtml = (row) => (row.remover
 function memberHtml(row) {
     return `<li class="storage-folder" data-storage-place="${attr(row.id)}"><details class="ui-disclosure storage-folder-fold" data-key="place-${attr(row.id)}">
         <summary data-key="place-${attr(row.id)}-open"><span class="storage-key" data-group="${attr(row.group)}"></span><span class="storage-place-label">${text(row.label)}</span>${sizeCells(row)}</summary>
-        <div class="storage-folder-open">${whyLine(row)}${row.split ? `<span class="storage-place-split" data-i18n-fmt="storage.split">${text(row.split)}</span>` : ''}${removerHtml(row)}${partsHtml(row)}</div>
+        <div class="storage-folder-open">${whyLine(row)}${row.split ? `<span class="storage-place-split" data-i18n-fmt="storage.split">${text(row.split)}</span>` : ''}${removerHtml(row)}${largestPartsHtml(row.parts, row.rest, `parts-${row.id}`, `parts-${row.id}-open`)}${row.id === 'opened_files' && canShowOpenedFiles() ? '<button type="button" class="btn btn-default btn-sm" data-opened-files data-key="opened-files">Show files</button>' : ''}</div>
     </details></li>`;
 }
 
@@ -339,13 +339,15 @@ function barHtml(response, now) {
 }
 
 function placesHtml(response, now, deletedShown = {}) {
-    const count = response?.count;
-    if (!count) return '';
-    const groups = groupRows(placeRows(count, response.retention_days ?? 7, response.removers, now));
-    const rows = groups.flatMap((group) => [...group.members].sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1)));
+    const rowsOf = (places) => placeRows({ places }, response.retention_days ?? 7, response.removers, now);
+    // Files opened since this count, or before any, have their row all the same; with the last of them it goes.
+    const count = response?.count, counted = (count ? rowsOf(count.places) : []).filter((row) => row.id !== 'opened_files' || response.opened_files !== false);
+    if (response?.opened_files && !counted.some((row) => row.id === 'opened_files')) counted.push(...rowsOf([{ id: 'opened_files', group: 'work', bytes: null, unmeasured: true }]));
+    if (!counted.length && !count) return '';
+    const rows = groupRows(counted).flatMap((group) => [...group.members].sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1)));
     const middle = Math.ceil(rows.length / 2);
     const deleted = deletedProjectsHtml(count, { placeLabel: (id) => fmt(words({ id }).label), shown: deletedShown, now });
-    return `<div class="storage-folders">${[rows.slice(0, middle), rows.slice(middle)].map((half) => `<ul>${half.map(memberHtml).join('')}</ul>`).join('')}</div>${deleted}${diskHtml(response, now)}`;
+    return `<div class="storage-folders">${[rows.slice(0, middle), rows.slice(middle)].filter((half) => half.length).map((half) => `<ul>${half.map(memberHtml).join('')}</ul>`).join('')}</div>${deleted}${count ? diskHtml(response, now) : ''}`;
 }
 
 export const freeOf = (response) => response?.free || { state: 'idle', groups: [], run: null, error: null, done: 0, total: 0, pool: null };
@@ -532,7 +534,7 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
         // The copies drawn now hold their places through a fresh read (`manualEntries`) until the screen is opened anew.
         const drawn = [...regions.tray.querySelectorAll('[data-free-manual-item]')].map((row) => row.getAttribute('data-free-manual-item'));
         if (drawn.length) ui.manualDrawn = drawn;
-        panel.hidden = !response?.count;
+        panel.hidden = !view.places;
         door.hidden = !view.door;
         door.parentElement.parentElement.classList.toggle('has-door', view.door);
         door.textContent = freeOf(response).run ? fmt('Check again') : fmt('Check for files to remove');
@@ -963,10 +965,10 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
         if (which === 'left' && excludedCount(freeOf(response).pool) > 0) wantList('excluded');
         else if (which === 'each') wantList('outcomes');
     };
-    /** Show more on a list of deleted projects' folders: draws the next rows, and focus lands on the first of them, where the button was. */
+    /** Show files, or Show more on a list of deleted projects' folders: draws the next rows, focus on the first of them, where the button was. */
     const onPlacesClick = (event) => {
         const key = event.target?.closest?.('[data-deleted-more]')?.dataset.deletedMore;
-        if (!key) return;
+        if (!key) return void (event.target?.closest?.('[data-opened-files]') && showOpenedFiles());
         const from = deletedShown[key] || DELETED_ROWS;
         deletedShown[key] = from + DELETED_ROWS;
         paint();
