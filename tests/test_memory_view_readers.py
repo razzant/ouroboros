@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from ouroboros import chat_chain, dialogue_store as ds, memory_forms as forms, memory_view as mv
+from ouroboros import chat_chain, dialogue_store as ds, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_view_conversation_forms import _fold_line
 from tests import _memory_inventory_shared as shared
@@ -89,12 +89,7 @@ def test_folded_line_reads_all_related_rows_and_no_unrelated_room_words(tmp_path
     assert reader == {'room_id': str(room_id), 'from': fold['from'], 'to': fold['to']}
     assert all(row['text'] in returned for row in rows)
     assert owner['text'] not in returned and 'Unrelated Main answer.' not in returned
-    snap = replace(captured, story=[], room=None, conversations=[group])
-    assert owner['text'] in mv.render_room(snap)
-    held = forms.holding_room(snap, mv.FULL_VIEW)
-    unit = next(text for _tokens, text in held['largest'] if text.startswith('read and folded,'))
-    held_text, held_reader = _read_unit(tmp_path, unit)
-    assert held_reader == reader and held_text == returned
+    assert owner['text'] in mv.render_room(replace(captured, story=[], room=None, conversations=[group]))
 
 
 def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_the_sentence(tmp_path):
@@ -128,9 +123,6 @@ def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_
     printed = next(line for line in mv.render_room(remote).splitlines()
                    if '«Both replies settled.»: 2 words read and folded' in line)
     assert f"[memory_read(room_id='{room}', rows=true, from='{first_reply}', to='{last_reply}')]" in printed
-    held = forms.holding_room(replace(remote, story=[], room=None), mv.FULL_VIEW)
-    held_fold = next(text for _tokens, text in held['largest'] if text.startswith('read and folded,'))
-    assert f"from='{first_reply}', to='{last_reply}'" in held_fold
     parts = memory_composition(remote, mv.FULL_VIEW)['blocks']['room']['parts']
     fold = next(s for p in parts if p['kind'] == 'conversation_fold' for s in p['sources'] if s['room_id'] == str(room))
     assert (fold['from'], fold['to'], fold['count']) == (last_reply, first_reply, 2)
@@ -139,8 +131,7 @@ def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_
     ctx = _ctx(tmp_path, 'reader01')
     bounded = _memory_read(ctx, **args)
     assert all(text in bounded for text in ('First stored reply.', 'Second stored reply.', 'Keep these owner words whole.'))
-    assert _read_unit(tmp_path, held_fold) == (bounded, {k: v for k, v in args.items() if k != 'rows'})
-    assert _read_unit(tmp_path, printed) == _read_unit(tmp_path, held_fold)
+    assert _read_unit(tmp_path, printed) == (bounded, {k: v for k, v in args.items() if k != 'rows'})
     assert 'excluding owner speech' in fold['selection'] and fold['row_membership_gap']
     gist = fold['gist_source']['read']['arguments']
     assert gist == {'room_id': str(room), 'rows': True, 'from': finish, 'to': finish}
@@ -179,9 +170,6 @@ def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_
     observed = _memory_read(ctx, room_id=str(room), rows=True, **{'from': start, 'to': end})
     assert observed.index('First stored reply.') < observed.index('Second stored reply.')
     assert 'Terminal row.' not in observed and 'Imported arrival.' not in observed
-    held = forms.holding_room(replace(local, story=[], conversations=[]), work_level)
-    unit = next(text for _tokens, text in held['largest'] if text.startswith('work gists,'))
-    assert _read_unit(tmp_path, unit) == (observed, {'room_id': str(room), 'from': start, 'to': end})
     assert f'{first_task}..{finish}' in shown and f'{finish}..{first_task}' not in shown
 
     # Finishes sort by presentation time here. The earlier task facts must still read their enclosing stored range.

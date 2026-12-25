@@ -278,18 +278,27 @@ def test_a_host_charts_default_series_are_the_approved_tokens_of_each_theme():
 
 
 def test_windows_before_the_server_wear_the_interface_not_a_fixed_palette():
-    """Every launcher window whose page is a string is built by ``standalone_page.window_page`` (theme.js and
-    ui.css inlined) and opens in the room colour of macOS (``paint_room``); no colour is written into those pages.
+    """Every launcher page that is a string is built by ``standalone_page.window_page`` (theme.js and ui.css
+    inlined), and each window showing one opens in the room colour of macOS (``paint_room``); no colour is written
+    into those pages.
     The terminal setup notice's HTML is checked at ``create_window`` in ``test_onboarding_host``."""
     def calls(tree, name):
         return [node for node in ast.walk(tree) if isinstance(node, ast.Call)
                 and (getattr(node.func, "attr", None) or getattr(node.func, "id", None)) == name]
 
     launch, onboarding, failure = [ast.parse(_read(rel)) for rel in WEBVIEW_HOSTS]
-    for tree, renderer, count in ((launch, "_window_page", 1), (onboarding, "window_page", 1),
-                                  (failure, "window_page", 2)):
-        assert sum(any(arg.arg == "html" for arg in call.keywords) for call in calls(tree, "create_window")) == count
-        assert len(calls(tree, renderer)) == count
+    for tree, renderer, windows, pages in ((launch, "_window_page", 1, 1), (onboarding, "window_page", 1, 1),
+                                           (failure, "window_page", 2, 3)):
+        assert sum(any(arg.arg == "html" for arg in call.keywords) for call in calls(tree, "create_window")) == windows
+        assert len(calls(tree, renderer)) == pages
+    # The third page there, a server's other address (#5995), has no window of its own: the main window shows the
+    # crash fuse's document, and that window's chrome paints its room (``test_launcher_window_chrome``).
+    [content] = [arg.value for call in calls(launch, "create_window") for arg in call.keywords if arg.arg is None]
+    assert ast.unparse(content) == "_crash_fuse.document(url)"
+    assert "background.attach(window)" in map(ast.unparse, calls(launch, "attach"))
+    [attach] = [node for node in ast.walk(ast.parse(_read("ouroboros/launcher_background.py")))
+                if isinstance(node, ast.FunctionDef) and node.name == "attach"]
+    assert "self.chrome.attach(window)" in map(ast.unparse, calls(attach, "attach"))
 
     # Wizard and two-404 notice both take the one painter in their window loop helper.
     show = next(node for node in ast.walk(onboarding) if isinstance(node, ast.FunctionDef) and node.name == "show")

@@ -576,9 +576,9 @@ def test_a_childs_inherited_forms_are_its_roles_slice_never_the_windows_cut():
 
 def test_a_childs_floor_note_files_only_its_own_cuts_as_the_windows_and_as_emergencies():
     """Openings a child starts with from its parent's level of my story are that level, never an emergency of its own:
-    a roomy start names the level and its forms apart, with no emergency wording and no sources said to hold a room
-    nothing presses. A cut its own walk takes on top (one more page's opening) is the window's, named as an emergency
-    with what holds the room. A first send's soft ask whose start held only the parent's level names no window."""
+    a roomy start names the level and its forms apart, with no emergency wording. A cut its own walk takes on top (one
+    more page's opening) is the window's, named as an emergency. A first send's soft ask whose start held only the
+    parent's level names no window."""
     import dataclasses
 
     story, _parent, level, carried = _held_story(30, 3_000, [("F5", n) for n in range(10)])
@@ -586,12 +586,12 @@ def test_a_childs_floor_note_files_only_its_own_cuts_as_the_windows_and_as_emerg
     roomy = mf.render_view_for_mode(seeded, mode="max", owner_mode="max", window_tokens=10**7, known_window=True,
                                     output_reserve=0, ratio=1.0, non_memory_tokens=0).note
     assert f"for {mf.PARENT_LEVEL}. Reduced forms — sent by my parent: story pointers: 10 lines/10 sources;" in roomy
-    assert "emergency without my telling: none" in roomy and "Holding the room" not in roomy, roomy
+    assert "emergency without my telling: none" in roomy, roomy
     more = mf._elements(seeded).level({*((step, ident) for step, ids in level.addressed for ident in ids),
                                        ("F5", story[10]["id"])})
     cut = mf.floor_note(more, window_tokens=200_000, mode="max", snapshot=seeded)
     assert f"for {mf.PARENT_LEVEL} and the window (200000 tokens)" in cut
-    assert "emergency without my telling: story pointers: 1 lines/1 sources" in cut and "Holding the room" in cut, cut
+    assert "emergency without my telling: story pointers: 1 lines/1 sources" in cut, cut
     soft = mf.floor_note(more, window_tokens=200_000, mode="max", snapshot=seeded, preference=dict(level.steps))
     assert "the window" not in soft and "this first send's smaller view" in soft, soft  # the window took none of mine
     assert "the window (200000 tokens)" in mf.floor_note(more, window_tokens=200_000, mode="max", snapshot=seeded,

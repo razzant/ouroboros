@@ -8,10 +8,10 @@ from ouroboros import memory_view_work as work
 from tests import _memory_view_synthetic as syn
 from tests._chronicle_pages import read_everything
 
+HOLDER = "What holds the room: compact_context(inspect=true)."
+
 
 def test_remote_work_ranges_stay_in_their_source_rooms_and_read_those_replies(tmp_path):
-    import re
-    from dataclasses import replace
     from ouroboros import chat_chain, dialogue_store as ds
     from ouroboros import memory_view_conversation_forms as conv
     from tests import _memory_inventory_shared as shared
@@ -30,16 +30,6 @@ def test_remote_work_ranges_stay_in_their_source_rooms_and_read_those_replies(tm
     group = _event_group(captured)
     address = lambda row: chat_chain.format_address(chat_chain.row_address(row))
     expected = [work.row_range(address(rows[0]), address(rows[2])), address(rows[1])]
-    # The gist line's Holding units read each range in the room showing it, one reader per room, and only its rows.
-    held = forms.holding_room(replace(captured, story=[], room=None, conversations=[group]),
-                              mv.FloorLevel((("F6g", (group["key"],)),)))
-    units = sorted((dict(re.findall(r"(\w+)='([^']*)'", text.split(": memory_read(", 1)[1]))
-                    for _n, text in held["largest"] if text.startswith("work gists,")), key=lambda args: args["from"])
-    assert units == sorted(({"room_id": str(first["chat_id"]), "from": address(first), "to": address(last)}
-                            for first, last in ((rows[0], rows[2]), (rows[1], rows[1]))), key=lambda args: args["from"])
-    for args in units:
-        text = _memory_read(_ctx(tmp_path, "root0001"), rows=True, **args)
-        assert [row["text"] in text for row in rows] == [str(row["chat_id"]) == args["room_id"] for row in rows]
     # Membership in another room must not change the address's room or add another range.
     original = next(w for r in group["rooms"] for w in r["words"] if w["address"] == address(rows[0]))
     other = next(r for r in group["rooms"] if r["room_id"] != str(rows[0]["chat_id"]))
@@ -126,17 +116,12 @@ def test_compact_remote_readers_follow_coordinates_while_unread_sample_follows_o
             assert f"[{address(first)} → {address(last)}] «Both replies were delivered.»" in rendered
             gist = next(line for line in rendered.splitlines() if "«Both replies were delivered.»" in line)
             expected["work gists"] = (first, last, gist)
-        sizes = forms.holding_room(snap, level)
-        for kind, (begin, end, displayed) in expected.items():
-            unit = next(text for _tokens, text in sizes["largest"] if text.startswith(kind + ","))
-            args = dict(re.findall(r"(\w+)='([^']*)'", unit.split(": memory_read(", 1)[1]))
-            assert args == {"room_id": room_id, "from": address(begin), "to": address(end)}
-            contents = _memory_read(_ctx(tmp_path, "root0001"), rows=True, **args)
-            assert begin["text"] in contents and end["text"] in contents and finish["text"] not in contents
+        for begin, end, displayed in expected.values():
             match = re.search(r"\[(row:[^ ]+) → (row:[^ ;\]]+)", displayed)
-            assert match is not None
-            assert _memory_read(_ctx(tmp_path, "root0001"), room_id=room_id, rows=True,
-                                **dict(zip(("from", "to"), match.groups()))) == contents
+            assert match is not None and match.groups() == (address(begin), address(end))
+            contents = _memory_read(_ctx(tmp_path, "root0001"), room_id=room_id, rows=True,
+                                    **dict(zip(("from", "to"), match.groups())))
+            assert begin["text"] in contents and end["text"] in contents and finish["text"] not in contents
 
 
 @pytest.mark.parametrize("short", ["F5l", "F5", "F5a"])
@@ -397,7 +382,6 @@ def test_room_range_is_physical_and_returns_surviving_task_tellings():
     counts = forms.form_counts(snap, aggregate)
     assert counts["retold"]["task gists"] == {"lines": 1, "sources": 1}
     assert "works" not in counts["retold"]
-    assert forms.holding_room(snap, aggregate)["tokens"]["task gists"] > 0
     facts = mf.view_facts(snap, aggregate, window_tokens=200000, mode="low", allowances={})["floor"]
     assert facts["forms"] == counts
     assert "task gists" in mf.floor_note(aggregate, window_tokens=200000, mode="low", snapshot=snap)
@@ -634,7 +618,7 @@ def test_no_empty_unread_element_and_one_window_line_for_many_rooms():
     assert ("F6a", "unread") not in {(s, i) for s, i, *_ in mf.floor_elements(dry)}
 
 
-def test_final_counts_and_holding_cover_sources_without_counting_swallowed_forms():
+def test_final_counts_cover_sources_without_counting_swallowed_forms():
     room = syn.room(lane1=[syn.spoken(i, "ouroboros", 3000) for i in range(8)], notes=1, legacy=1, legacy_chars=500)
     pages = syn.pages(3, 3000)
     pages[0].update(kind="account", selection="selected-account", sources=[])
@@ -644,155 +628,44 @@ def test_final_counts_and_holding_cover_sources_without_counting_swallowed_forms
     counts = forms.form_counts(snap, level)
     assert "room openings" not in counts["emergency"]
     assert counts["emergency"]["room ranges"] == {"lines": 1, "sources": 8}
-    held = forms.holding_room(snap, mv.FULL_VIEW)
-    assert {"accounts", "parts", "pages without part", "untold in this room",
-            "owner words in other rooms", "notes", "room records"} <= held["tokens"].keys()
-    assert "records without lead" not in held["tokens"] and held["without_lead"]
-    assert len(held["largest"]) == 3 and all(": memory_read(" in reader for _tokens, reader in held["largest"])
     facts = mf.view_facts(snap, level, window_tokens=200000, mode="low", allowances={})["floor"]
-    assert facts["forms"] == counts and facts["holding"] == forms.holding_room(snap, level)
+    assert facts["forms"] == counts and "holding" not in facts
     note = mf.floor_note(level, window_tokens=200000, mode="low", snapshot=snap)
-    assert all(x in note for x in ("my telling", "host facts", "emergency without", "Holding the room"))
+    assert all(x in note for x in ("my telling", "host facts", "emergency without", HOLDER))
 
 
-def test_holding_counts_hidden_untold_words_and_ranks_units_with_readers():
-    from ouroboros.memory_form_facts import holding_lines
-    remote = syn.conversation(1, words=2, word_chars=50000)
-    for word in remote["rooms"][0]["words"]:
-        word["rank"] = 1
-    owner = syn.conversation(2, words=1, word_chars=20000, owner=True)
-    room = syn.room(lane1=[syn.spoken(1, "ouroboros", 60000)])
-    snap = syn.snapshot(room_facts=room, story=syn.pages(3, 500), conversations=[remote, owner])
-    expected = mf.view_tokens("\n".join(w["line"] for w in remote["rooms"][0]["words"]))
-    for level in (mv.FULL_VIEW, mv.FloorLevel((("F6g", ("all:" + remote["key"],)),)),
-                  mv.FloorLevel((("F6a", (remote["key"],)),))):
-        held = forms.holding_room(snap, level)
-        assert held["tokens"]["untold in other conversations"] == expected
-        assert held["counts"]["untold in other conversations"] == {"conversations": 1, "counted_rows": 2 if level.addressed else 0}
-        # The number is what folding them would tell, the whole text, though most may stand by count (rev_fable 7).
-        rows = "; 2 rows by count" if level.addressed else ""
-        for line in (holding_lines(held)[0], holding_lines(held, short=True)[0]):
-            assert f"untold in other conversations {expected:,} at whole-text size" in line
-            assert line.count("at whole-text size") == 1
-        assert f"at whole-text size (1 conversations{rows})" in holding_lines(held)[0]
-        assert list(held["tokens"].values()) == sorted(held["tokens"].values(), reverse=True)
-        largest = held["largest"]
-        assert [text.split(", ", 1)[0] for _n, text in largest] == [
-            "untold in other conversations", "untold in this room", "owner words in other rooms"]
-        assert f"{remote['label']}: memory_read(room_id='2001', rows=true, from='{remote['rooms'][0]['words'][0]['address']}'" in largest[0][1]
-        assert f"from='{room['lane1'][0]['address']}'" in largest[1][1]
-        assert f"{owner['label']}: memory_read(room_id='2002', rows=true, from='{owner['rooms'][0]['words'][0]['address']}'" in largest[2][1]
-
-
-@pytest.mark.parametrize("mode,physical", [("low", ""), ("nano", ""), ("low", "F7"), ("low", "F6a")])
-def test_holding_note_keeps_unit_readers_only_above_the_physical_floor(mode, physical):
-    page = syn.pages(1, 4000)[0]
-    remote = syn.conversation(1, words=2, word_chars=5000)
-    for word in remote["rooms"][0]["words"]:
-        word["rank"] = 1
-    room = syn.room(lane1=[syn.spoken(1, "human", 1000)])
-    snap = syn.snapshot(story=[page], room_facts=room, conversations=[remote])
-    cuts = [("F5", (page["id"],))]
-    if physical == "F7":
-        cuts.append(("F7", (room["lane1"][0]["address"],)))
-    elif physical == "F6a":
-        cuts.append(("F6a", (remote["key"],)))
-    note = mf.floor_note(mv.FloorLevel(tuple(cuts)), mode=mode, snapshot=snap,
-                         window_tokens=200000, tool_names=["enable_tools"])
-    holding = note[note.index("Holding the room (tokens):"):].splitlines()
-    assert "untold in other conversations" in holding[0]
-    compact = mode == "nano" or bool(physical)
-    assert any("tokens, " in line and "memory_read(" in line for line in holding) is not compact
-    assert ("(" in holding[0].removeprefix("Holding the room (tokens):")) is not compact
-    if mode == "nano":
-        assert "(enable_tools loads memory_read if permitted)" in note
-
-
-def test_holding_records_have_one_kind_and_one_reader_even_when_present_in_both_blocks():
-    page = syn.pages(1, 4000)[0]
-    room = syn.room(under=1)
-    room["under_parts"] = [dict(page, part="part1", standing=False)]
-    snap = syn.snapshot(story=[page], room_facts=room)
-    held = forms.holding_room(snap, mv.FULL_VIEW)
-    assert "records without lead" not in held["tokens"]
-    assert held["without_lead"] == {"pages without part": 1}
-    assert len(held["largest"]) == 1
-    assert held["largest"][0][0] == held["tokens"]["pages without part"]
-    assert "memory_read(node_id='page-000')" in held["largest"][0][1]
-
-
-def test_holding_largest_units_merge_kinds_with_the_same_reader():
-    from dataclasses import replace
-    snap, _gist = completed_room()
-    room = snap.room
-    room["lane1"].append(syn.spoken(5, "human", 4000))
-    room["lane2"] = []
-    snap = replace(snap, conversations=[], story=syn.pages(2, 1500))
-    held = forms.holding_room(snap, mv.FULL_VIEW)
-    units = held["largest"]
-    readers = [description.split(": memory_read(", 1)[1] for _n, description in units]
-    assert len(readers) == len(set(readers)) == 3
-    own = next((tokens, description) for tokens, description in units if "rows=true" in description)
-    assert "replies of completed works" in own[1] and "untold in this room" in own[1]
-    assert own[0] == held["tokens"]["replies of completed works"] + held["tokens"]["untold in this room"]
-    assert all(any(f"memory_read(node_id='page-{i:03d}')" in description for _n, description in units[1:]) for i in range(2))
-    # Different readers remain separate even if their source kind is identical.
-    assert units[1][1] != units[2][1] and all("pages without part" in unit[1] for unit in units[1:])
-
-
-def test_holding_includes_whole_remote_replies_until_their_gist_replaces_them():
-    snap, _gist = completed_room()
-    snap.room["lane1"] = []
-    group = snap.conversations[0]
-    whole = forms.holding_room(snap, mv.FULL_VIEW)
-    expected = mf.view_tokens("\n".join(w["line"] for w in group["rooms"][0]["words"]))
-    assert whole["tokens"]["replies of completed works"] == expected
-    line = mv.FloorLevel((("F6g", (group["key"],)),))
-    reduced = forms.holding_room(snap, line)
-    assert "replies of completed works" not in reduced["tokens"]
-    assert reduced["tokens"]["work gists"] > 0
-
-
-def test_holding_note_names_a_sole_task_gist_lost_even_without_another_cut():
+def test_the_floor_note_names_a_sole_task_gist_lost_even_without_another_cut():
     snap, _gist = completed_room()
     snap.room["lane1"] = []
     task = snap.room["lane2"][0]
     level = mv.FloorLevel((("F1", (task["first"],)),))
     for chosen in (mv.FULL_VIEW, level):
         note = mf.floor_note(chosen, snapshot=snap, mode="low", window_tokens=200000)
-        assert ("Holding the room" in note) is bool(chosen.addressed)
+        assert note == ("" if not chosen.addressed else "### Physical floor\nLow cuts for the window (200000 tokens). Reduced forms — "
+                        "my telling: none; host facts: none; emergency without my telling: sole task gists: 1 lines/1 sources. "
+                        f"Read sources with memory_read. {HOLDER}")
+    # The same line where the work's replies here still carry its gist lost nothing: there is no cut to name.
+    snap, _gist = completed_room()
+    told = mv.FloorLevel((("F1", (snap.room["lane2"][0]["first"],)),))
+    assert mf.floor_note(told, snapshot=snap, mode="low", window_tokens=200000) == ""
 
 
 @pytest.mark.parametrize("cause", ["crowded", "route", "held"])
-def test_holding_note_also_names_memory_lowering_without_any_replacement(cause):
+def test_a_start_memory_lowered_without_a_cut_names_its_measure_and_no_forms(cause):
     from tests.test_memory_low_start import _room
     snap = syn.snapshot(story=syn.pages(1, 500))
     text = mf.floor_note(mv.FULL_VIEW, snapshot=snap, window_tokens=1000000, mode="low",
                          lowered_from="max", max_room=_room(cause))
-    assert ("Holding the room" in text) is (cause == "crowded")
-    assert "Reduced forms" not in text
+    assert "The host's measure of this start: " in text and "Reduced forms" not in text and HOLDER not in text
+
+
+def test_unread_words_by_count_are_the_windows_emergency_and_no_failure_of_my_telling():
     group = syn.conversation(1, words=2)
     snap = syn.snapshot(conversations=[group])
     unread = mv.FloorLevel((("F6a", (group["key"], "unread")),))
     text = mf.floor_note(unread, snapshot=snap, window_tokens=200000, mode="low")
-    assert "Window emergency over unread words" in text and "Holding the room" not in text
-
-
-@pytest.mark.parametrize("source,needs_telling", [("unread", False), ("repeat", False), ("place_fact", False), ("considered", True)])
-def test_a_conversation_count_keeps_its_category_but_only_telling_loss_names_holding(source, needs_telling):
-    group = syn.conversation(1, words=2)
-    for word in group["rooms"][0]["words"]:
-        if source == "repeat":
-            word["again"] = True
-        elif source == "place_fact":
-            word["kind"] = "place_fact"
-        elif source == "considered":
-            word["rank"] = 1
-    snap = syn.snapshot(conversations=[group])
-    level = mv.FloorLevel((("F6a", (group["key"],)),))
-    assert "conversation count" in forms.form_counts(snap, level)["emergency"]
-    note = mf.floor_note(level, snapshot=snap, mode="low", window_tokens=200000)
-    assert ("Holding the room" in note) is needs_telling
+    assert "conversation count" in forms.form_counts(snap, unread)["emergency"]
+    assert "Window emergency over unread words: unread count: 1 lines/2 sources; not a failure of my telling." in text
 
 
 def test_view_facts_do_not_publish_working_parts_and_keep_the_note_bytes(tmp_path):
@@ -804,11 +677,7 @@ def test_view_facts_do_not_publish_working_parts_and_keep_the_note_bytes(tmp_pat
     note = (
         "### Physical floor\n"
         "Low cuts for the window (200000 tokens). Reduced forms — my telling: none; host facts: none; "
-        "emergency without my telling: story openings: 2 lines/1 sources. Read sources with memory_read.\n"
-        "Holding the room (tokens): pages without part 91 (3 records without lead).\n"
-        "31 tokens, pages without part, Main page-000: memory_read(node_id='page-000')\n"
-        "30 tokens, pages without part, Main page-001: memory_read(node_id='page-001')\n"
-        "30 tokens, pages without part, Main page-002: memory_read(node_id='page-002')"
+        f"emergency without my telling: story openings: 2 lines/1 sources. Read sources with memory_read. {HOLDER}"
     )
     assert mf.floor_note(level, window_tokens=200000, mode="low", snapshot=snap).encode() == note.encode()
     ctx = SimpleNamespace(drive_root=tmp_path, task_id="receipt", task_attempt=1)
@@ -819,7 +688,7 @@ def test_view_facts_do_not_publish_working_parts_and_keep_the_note_bytes(tmp_pat
         facts = mf.view_facts(snap, candidate, window_tokens=200000, mode="low", allowances={})
         state["trace"]["memory_view"] = facts
         _data, _whole, written = working_checkpoint_encoding.encode_working(ctx, tmp_path, state, encode)
-        assert written == 0, "view facts (including forms, holding and counts) must stay inline"
+        assert written == 0, "view facts (including forms and counts) must stay inline"
 
 
 @pytest.mark.parametrize("row,author,task", [
@@ -1131,30 +1000,6 @@ def test_task_gist_reader_names_the_room_that_shows_its_telling_when_that_is_ano
         elsewhere.split('\n')) == 2
 
 
-def test_holding_formats_only_the_three_units_it_shows(monkeypatch):
-    from ouroboros import memory_form_facts as facts
-
-    formatted = []
-    class Reader(str):
-        def __format__(self, spec):
-            formatted.append(str(self))
-            return super().__format__(spec)
-
-    original = facts._hold_conversations
-    def observe(snapshot, gone, hold, price, counts):
-        def tracked(kind, text, reader, **kwargs):
-            return hold(kind, text, Reader(reader), **kwargs)
-        return original(snapshot, gone, tracked, price, counts)
-    monkeypatch.setattr(facts, "_hold_conversations", observe)
-    snapshot = syn.snapshot(room_facts=syn.room(), conversations=[
-        syn.conversation(i, words=1, word_chars=500+i) for i in range(30)])
-    held = facts.holding_room(snapshot, mv.FULL_VIEW)
-    assert len(held["largest"]) == len(formatted) == 3
-    assert len(set(formatted)) == 3
-    assert all(reader in description for reader, (_tokens, description) in zip(formatted, held["largest"]))
-    assert list(held["tokens"].values()) == sorted(held["tokens"].values(), reverse=True)
-
-
 @pytest.mark.parametrize("source", ["capture", "shared"])
 @pytest.mark.parametrize("shortest", [False, True])
 def test_repeated_fits_and_renders_keep_the_captured_payload_and_borrowed_rows(tmp_path, source, shortest):
@@ -1182,7 +1027,6 @@ def test_repeated_fits_and_renders_keep_the_captured_payload_and_borrowed_rows(t
         assert aliases == before
         assert all(getattr(snapshot, name) is value for name, value in aliases.items())
     assert views[0] == views[1]
-    assert "_holding_conversations" in snapshot.__dict__
     if source == "shared":
         assert snapshot.__dict__["_story_quotes"]
         assert "carried" not in snapshot.story[0]["quotes"][0]

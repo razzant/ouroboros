@@ -27,10 +27,9 @@ from ouroboros import memory_view as mv
 from ouroboros import memory_view_conversations as conversations
 from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
-                                    form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
-                                    ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
+                                    form_counts, NormalizedLevels, Selection, supersedes, WorkPrices, restore, ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
                                     take_last_forms, work_room_replies)
-from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
+from ouroboros.memory_form_facts import forms_text
 from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
@@ -1054,11 +1053,12 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
     route states no window."""
     names = None if tool_names is None else tuple(tool_names)
     counts = dict(level.steps)
-    asked = set(counts) - set(_COLLAPSING)
     own, forms = floor_forms(snapshot, level) if snapshot else (level, {})  # my walk's cuts, never my parent's level
-    holding = snapshot and (telling_emergency(snapshot, own) or lowered_from and crowded_by_memory(max_room))
+    # Collapsed lines alone are no cut to name, except where a task's line was all that told its work.
+    quiet = set() if "sole task gists" in forms.get("emergency", {}) else set(_COLLAPSING)
+    asked = set(counts) - quiet
     path = memory_read_path(names) if mode == "nano" else ""
-    if not asked and not lowered_from and not holding:
+    if not asked and not lowered_from:
         return f"### Memory check\nAddresses this view shows read with memory_read.\n{path}" if path else ""
     lines, name = ["### Physical floor"], mode.capitalize()  # a Low the window took from Max is Low (21.11)
     if asked:
@@ -1066,17 +1066,16 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
             step: count - sum(kind == step for kind, _ident in inherited_pairs(snapshot)) for step, count in preference.items()}
         frame = f"the window ({window_tokens} tokens)" if limit_tokens is None else f"the {PREPARATION_LIMIT} of {limit_tokens} tokens"
         bounds = ([PARENT_LEVEL] if "sent" in forms else []) + ([frame] if (window_tokens, limit_tokens) != (None, None)
-                  and {s for s, n in took.items() if n > 0} - set(_COLLAPSING) else []) + (
+                  and {s for s, n in took.items() if n > 0} - quiet else []) + (
             [f"the {(budget_mode or mode).capitalize()} mode budget ({target_tokens} tokens)"] if level.by_budget else []) + (
             ["this first send's smaller view, preferred after a comparable request was refused"]
             if preference is not None else [])
         subject = " and ".join(bounds)
         shown = forms_text(forms) if forms else addressed_text(counts)
-        lines.append(f"{name} cuts{' for ' + subject if subject else ''}. Reduced forms — {shown}. Read sources with memory_read.")
+        lines.append(f"{name} cuts{' for ' + subject if subject else ''}. Reduced forms — {shown}. Read sources with memory_read."
+                     + (" What holds the room: compact_context(inspect=true)." if forms.get("emergency") else ""))
         if forms.get("window"):
             lines.append(f"{forms_text(forms, ('window',))}; not a failure of my telling.")
-    if holding:
-        lines.extend(holding_lines(holding_room(snapshot, level), short=physical_floor(snapshot, own, mode)))
     if lowered_from:
         lines.append(lowered_line(mode, lowered_from, max_room))
     return "\n".join(lines + [path] if path else lines)
@@ -1110,7 +1109,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
                       "allowance_tokens": allowances.get("margin"), "physical_allowance_tokens": allowances.get("physical"),
                       "target_tokens": target_tokens, "budget_allowance_tokens": allowances.get("budget"),
                       "by_budget": level.by_budget, "mode_switch": {"from": lowered_from, "to": mode} if lowered_from else None,
-                      "forms": form_counts(snapshot, level), "holding": holding_room(snapshot, level),
+                      "forms": form_counts(snapshot, level),
                       **({"note_forms": noted} if "sent" in noted else {}),  # a child's, as its floor note counts
                       "newest_addressed_row": parse_address(max(rows)[1]) if rows else None,
                       "folded_rooms": conversations.folded_rooms(snapshot.conversations, gone),

@@ -8,7 +8,7 @@ from itertools import groupby
 
 from ouroboros import memory_view as mv, memory_view_conversations as conversations, memory_view_legacy as legacy
 from ouroboros.memory_view_work import works, work_line, task_gist_line, task_line, told_by_count
-from ouroboros.memory_form_facts import form_counts as form_counts, holding_room as holding_room
+from ouroboros.memory_form_facts import form_counts as form_counts
 
 LADDER = ("F1", "F6w", "F6g", "F3", "F2", "F4", "F7p", "F5l", "F5", "F5a", "F7", "F7a", "F8", "F8a", "F6a")
 # The owner's order A keeps work_final before remote_last.
