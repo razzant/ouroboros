@@ -194,7 +194,7 @@ def host_reach_hint(ctx: Any, root: str, operation: str, target: pathlib.Path | 
 
 def _under_runtime_or_serving(ctx: Any, text: str) -> bool:
     from ouroboros.body_candidate import serving_alias_root
-    from ouroboros.tool_access_user_files import runtime_owned_roots
+    from ouroboros.tool_access_user_files import ouroboros_owns
     from ouroboros.tools.tool_resolution import active_repo_dir_for
 
     access = _access()
@@ -210,9 +210,7 @@ def _under_runtime_or_serving(ctx: Any, text: str) -> bool:
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         pass
     try:
-        rt_bases = [access.canonical_data_root(ctx), *runtime_owned_roots(ctx)]
-        return any(access.path_is_relative_to(target, base) or access._path_is_relative_to_casefold(target, base)
-                   for base in rt_bases)
+        return ouroboros_owns(ctx, target)
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         return False
 

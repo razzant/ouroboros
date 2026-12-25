@@ -784,11 +784,11 @@ def format_status_section(state: AdvisoryReviewState, repo_dir: Optional[pathlib
     last_attempt = state.latest_attempt_for(repo_key=repo_key) if repo_key is not None else state.latest_attempt()
 
     if last_attempt is None:
-        return "## Advisory Pre-Review Status\n\nNo reviewed attempts recorded yet."
+        return "### Historical review ledger\n\nNo reviewed attempts recorded yet."
 
     lines = [
-        "## Advisory Pre-Review Status",
-        "(Historical — run `review_status` for gate-accurate live freshness)",
+        "### Historical review ledger",
+        "(`review_status` reads the live state)",
     ]
 
     # Cap the historical ledger with EXPLICIT omission notes (the continuation
@@ -817,7 +817,7 @@ def format_status_section(state: AdvisoryReviewState, repo_dir: Optional[pathlib
             facts = [f"status={item.status}", f"phase={phase}", f"blocked={'yes' if item.blocked else 'no'}"]
             if item.commit_message:
                 facts.append(
-                    "commit="
+                    "subject="
                     + _truncate_review_artifact(str(item.commit_message or ""), limit=_COMMIT_MSG_CAP).replace("\n", " ")
                 )
             if item.late_result_pending:
@@ -838,9 +838,9 @@ def format_status_section(state: AdvisoryReviewState, repo_dir: Optional[pathlib
     ca = last_attempt
     if ca and ca.status in ("blocked", "failed"):
         icon = "🚫" if ca.status == "blocked" else "❌"
-        lines.append(f"\n{icon} **Last commit {ca.status.upper()}** | {ca.ts}")
+        lines.append(f"\n{icon} **Last {attempt_kind(ca)} {ca.status.upper()}** | {ca.ts}")
         lines.append(
-            "   Commit: "
+            "   Subject: "
             + _truncate_review_artifact(str(ca.commit_message or ""), limit=_COMMIT_MSG_CAP).replace("\n", " ")
         )
         lines.append(f"   Tool: {ca.tool_name or _DEFAULT_TOOL_NAME}")
@@ -942,6 +942,7 @@ from ouroboros.review_state_records import (  # noqa: E402, F401 -- intentional 
     _normalize_findings,
     _parse_iso_ts,
     _utc_now,
+    attempt_kind,
     infer_review_phase,
 )
 

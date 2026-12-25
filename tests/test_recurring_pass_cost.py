@@ -48,7 +48,7 @@ def _pending(tmp_path, monkeypatch, name: str, rows: int):
     for index in range(rows):
         task_id = f"{name}-{index}"
         write_task_result(root, task_id, "scheduled", chat_id=0, text="queued work " * 2000)
-        workers.PENDING.append({"id": task_id, "type": "task", "chat_id": 0, "_attempt": 1})
+        workers.PENDING.append({"id": task_id, "type": "task", "chat_id": 0, "_attempt": 1, "admitted_dispatch": "none"})
     return root, queue, workers
 
 

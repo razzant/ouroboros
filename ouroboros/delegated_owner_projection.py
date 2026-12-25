@@ -32,7 +32,9 @@ AUTHORED_SOURCE = "authored_source"
 PEER_CAPTURE = "peer_letter_capture"  # context alone: accepted words bound to the exact letter part
 PEER_REFERENCE = "peer_letter_reference"
 PEER_BODY_POINTER = "_peer_body_pointer"  # ephemeral render fact: another block in this request holds the exact body
-REPLY_FACTS = (REPLY_ADDRESS, "reply_beside", CARD_FACTS, AUTHORED_SOURCE, PEER_CAPTURE, PEER_REFERENCE)
+SPOKEN = "recognized_speech"  # which recognition of speech in a call the words are (``owner_source.SPEECH``); presentation only
+# What a row keeps wherever it is carried by value, and a twin of it supplies: no part of its identity.
+REPLY_FACTS = (REPLY_ADDRESS, "reply_beside", CARD_FACTS, AUTHORED_SOURCE, PEER_CAPTURE, PEER_REFERENCE, SPOKEN)
 _CARD_TEXT = "answered_card_text"  # a card's text before its answer's facts (``with_card_facts``); presentation only
 _ATTACHMENTS = ("[ATTACHMENTS]\n", "\n[END_ATTACHMENTS]")  # candidate suffix of a door note, not attachment evidence
 _PLAIN = {"origin_message", "initial_user", "owner_mailbox", "direct_incoming", "room_message", "marked_message"}

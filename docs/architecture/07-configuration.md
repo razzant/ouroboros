@@ -2,7 +2,7 @@
 
 I configure provider routes, model roles, context mode, budgets and paths. Each has one home and default, projected here from `config.SETTINGS_DEFAULTS`. Owner edits commit through `gateway/owner_settings.py`. Environment, defaults and policy normalization determine the effective value from stored settings.
 
-`ouroboros/config.py` re-exports paths, settings/env I/O, normalization, runtime mode, skills location and PID lock; leaves own defaults and vocabularies (§10 invariant 3). `settings_scales.setting_effect` owns UI timing (§3, outside actor snapshots); `update_channels.py` owns update defaults.
+`ouroboros/config.py` is the public face of the settings. It re-exports paths, reading and writing of settings and environment, normalization, the runtime mode, the skills location and the PID lock. The modules behind it, `settings_defaults`, `settings_scales`, `model_slots`, `review_model_routes`, `runtime_limits` and `settings_integrity`, each own one kind of value (§10 invariant 3). `settings_scales.setting_effect` owns UI timing (§3, outside actor snapshots); `update_channels.py` owns update defaults.
 
 Paths use `OUROBOROS_*` overrides or `launch_roots`' pre-import `APP_ROOT` (`~/Ouroboros`). A direct server defaults `REPO_DIR` to its checkout; with only `APP_ROOT`, it refuses (`AmbiguousDataRoot`) if `~/Ouroboros/data` may contain memory. `resolve_port_file` relocates only the hosting root's port file. Unset work roots follow the initialization witness basis (`home` = `~/Ouroboros`, `app_root` = `APP_ROOT`); an `unknown` basis refuses (`WorkRootUnavailable`) while the two candidates differ. `settings.json` under the data root requires its lock for writes. `secret_masking.py` repairs only disk-recognized placeholders before env precedence, never real env credentials. Under `OUROBOROS_SETTINGS_SHA256`, `settings_integrity.py` treats the isolated child's seeded snapshot as an owner-authored trust root: reads verify every byte without a sibling lock and all writers refuse.
 
@@ -230,7 +230,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_HELPER_INPUT_RESERVE_BYTES | unset | Env-only: local helper input copy floor, bytes (0 off; DELEGATED_ADMISSION §3b) |
 | OUROBOROS_BG_WAKEUP_MIN | 900 | Min `set_next_wakeup` step (s), re-read per alarm |
 | OUROBOROS_BG_WAKEUP_MAX | "" | The owner's longest wait (s; blank: none, the mind chooses; a named time beyond it kept). A wake that did not happen is retried within `runtime_limits.WAKE_RETRY_MAX_SEC`; `WAKE_DEFAULT_SEC` warms prefix cache |
-| OUROBOROS_CONSCIOUSNESS_AUTONOMY | act | `observe`/`act`/`full`: `act` excludes own code/prompts, evolution, restart and settings; `full` adds evolution (`consciousness_authority.py`) |
+| OUROBOROS_CONSCIOUSNESS_AUTONOMY | act | `observe`/`act`/`full`: with `act` its tools change no own code, prompts or settings and start no evolution or restart (a command it runs is not bound by this); `full` adds evolution (`consciousness_authority.py`) |
 | OUROBOROS_CONSCIOUSNESS_DAILY_USD | 15.0 | Rolling-24h ceiling on wakes + started tasks (§6; `0` = no spend) |
 | OUROBOROS_CONSCIOUSNESS_MAX_TASKS | 2 | Concurrent consciousness-started tasks (`0` = none) |
 | OUROBOROS_POST_TASK_EVOLUTION | false | Post-task evolution toggle; guards block self-enablement (§6) |

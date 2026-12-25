@@ -22,26 +22,11 @@ from .telegram_state import _load_runtime_state
 _STATUS_PATH = "/api/consciousness"
 _START = {"bg_start": "on", "bg_stop": "off"}
 _TURN = {"bg_confirm_on": "on", "bg_confirm_off": "off"}
-_SWITCH_PRESS = frozenset((*_START, *_TURN, "bg_keep"))
-ACTIONS = _SWITCH_PRESS | {"bg_thoughts"}
+ACTIONS = frozenset((*_START, *_TURN, "bg_keep", "bg_thoughts"))
 _PLACE_NAME_UNITS = 128  # up to three names in the host line and three in the people rows
 # Keep the existing short readback delay. Host queue acceptance is not confirmation of a change.
 _READBACK_DELAY_SEC = 0.8
 _DELIVERY_PENDING = object()  # current offer; transport has not confirmed its message yet
-
-
-def is_switch_press(update: dict, owner: str) -> bool:
-    """Identify this owner's switch controls without pairing, sending or changing state."""
-    callback = update.get("callback_query")
-    if not isinstance(callback, dict) or not callback.get("id"):
-        return False
-    message, sender = callback.get("message"), callback.get("from")
-    chat = message.get("chat") if isinstance(message, dict) else None
-    if not (owner and isinstance(chat, dict) and isinstance(sender, dict)
-            and str(chat.get("id")) == str(sender.get("id")) == owner):
-        return False
-    prefix, _, action = str(callback.get("data") or "").strip().partition(":")
-    return prefix == "cmd_act" and action.partition(":")[0] in _SWITCH_PRESS
 
 
 def _gloss_line(state: dict, t) -> str:
@@ -302,7 +287,7 @@ def _present_offer(panels, api, client, to, nonce, chat_id, message_id, panel, l
 
 
 async def handle(panels, api, client, action, *, callback_id, chat_id, message_id, command_mode, lang,
-                 inject_turn, confirm, panic_ahead=None):
+                 inject_turn, confirm):
     action, sep, nonce = action.partition(":")
     t = _LOCALIZED_TEXTS[lang]
     if action == "bg_thoughts" and not sep:  # Legacy Thoughts just refreshes.
@@ -311,10 +296,6 @@ async def handle(panels, api, client, action, *, callback_id, chat_id, message_i
     if command_mode != _COMMAND_MODE_FULL:
         panels.submit(api, client, callback_id=callback_id, toast=t["restricted_safe"])
         return
-    if (action in _START or action in _TURN) and panic_ahead is not None and await panic_ahead():
-        panels.pending = None
-        panels.submit(api, client, callback_id=callback_id, toast=t["mind_switch_expired"])
-        return  # Do not read, turn, or defer an older switch press across the owner's stop.
     taken = None
     if action in _START and not sep:
         to = _START[action]

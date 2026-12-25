@@ -48,13 +48,13 @@ def in_worker_process() -> bool:
     return os.environ.get(WORKER_PROCESS_ENV) == "1"
 
 
-# The spawner's transport policy for a child: "1" forbids OS proxy resolution (``trust_env=False`` /
-# ``ProxyHandler({})``) on every HTTP client the child creates. It is the fork-safety rule — the macOS
-# ``_scproxy.get_proxies`` -> ``SCDynamicStoreCopyProxies`` lookup crashes (SIGSEGV) on the child side
-# of a multi-threaded fork — stated by the parent for the start method it used; a spawned or
-# forkserver child keeps the server's own policy, so a conversation carried by a worker reaches the
-# model the way the server would (owner decision 1A, trap 1).
-TRANSPORT_NO_PROXY_ENV = "OUROBOROS_TRANSPORT_NO_PROXY"
+# The spawner's transport policy for a child: "1" forbids asking the OS for proxies, on every HTTP client the child
+# creates; it takes the environment's alone. It is the fork-safety rule — the macOS
+# ``_scproxy.get_proxies`` -> ``SCDynamicStoreCopyProxies`` lookup crashes (SIGSEGV) on the child side of a
+# multi-threaded fork — stated by the parent for a child it forked on macOS; every other child keeps the server's own
+# policy, so a conversation carried by a worker reaches the model the way the server would (owner decision 1A, trap 1).
+# Its name must not end in ``_PROXY``: Python takes such a variable for a proxy and then never asks the system for one.
+TRANSPORT_NO_PROXY_ENV = "OUROBOROS_PROXY_LOOKUP_FORBIDDEN"
 
 
 def transport_no_proxy() -> bool:
@@ -506,9 +506,10 @@ def json_snapshot(path: pathlib.Path, *, strict: bool = False) -> Optional[Dict[
     """The JSON object at ``path``, parsed once per file identity and shared: no reader mutates it.
 
     For read-mostly state its writers replace by rename (``atomic_write_json``); a writer reads
-    its own fresh copy (``read_json_dict``). ``None`` when absent. A malformed or non-object
+    its own fresh copy (``read_json_strict``). ``None`` when absent. A malformed or non-object
     document is ``None``, with ``strict`` a ``ValueError`` (also once a lenient read remembered
-    it); an unreadable file is ``None``, with ``strict`` its ``OSError``, never remembered.
+    it); an unreadable file, a link whose volume is away among them, is ``None``, with ``strict``
+    its ``OSError``, never remembered.
     A file changed within ``_RACY_NS`` of its read is read again and parsed only if its bytes moved.
     """
     key = str(path)
@@ -532,6 +533,10 @@ def json_snapshot(path: pathlib.Path, *, strict: bool = False) -> Optional[Dict[
             racy = max(info.st_mtime_ns, info.st_ctime_ns) >= started - _RACY_NS
             held = _JSON_SNAPSHOTS[key] = (file_identity(info), data, error, raw if racy else None)
     except FileNotFoundError:
+        if strict:
+            from ouroboros.installation_stop import confirm_absent
+
+            confirm_absent(path)
         return None
     except OSError:
         if strict:
@@ -1103,10 +1108,10 @@ def truncate_for_log(s: str, max_chars: int = 4000) -> str:
     return s[: max_chars // 2] + "\n...\n" + s[-max_chars // 2:]
 
 
-def error_fields(exc: Any, tb: str, max_chars: int = 2000) -> Dict[str, str]:
-    """``error`` and ``traceback`` of a log row about ``exc``: masked as the text logs mask it, before the cut."""
+def error_fields(exc: Any, tb: str = "", max_chars: int = 2000) -> Dict[str, str]:
+    """``error``, and ``traceback`` where one is given, of a log row about ``exc``: masked before the cut."""
     return {"error": sanitize_tool_result_for_log(repr(exc)),
-            "traceback": truncate_for_log(sanitize_tool_result_for_log(tb), max_chars)}
+            **({"traceback": truncate_for_log(sanitize_tool_result_for_log(tb), max_chars)} if tb else {})}
 
 
 def short(s: Any, n: int = 120) -> str:

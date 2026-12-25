@@ -1515,7 +1515,7 @@ def test_another_task_on_the_same_round_never_removes_a_pending_tasks_checkout(t
 
 def test_a_failed_custody_read_keeps_the_retained_checkout_and_the_next_rerun_rejoins(tmp_path, monkeypatch):
     """The rerun of a pending round cannot read its custody (the review state lock
-    times out): it fails before any dispatch, and the checkout the earlier wave
+    times out): it says so before any dispatch, and the checkout the earlier wave
     retained stays, because its reviewer still reads it. The next rerun rejoins the
     exact invocation there. A FIRST wave failing the same way leaves no checkout."""
     from ouroboros.tools import review_change_custody
@@ -1536,7 +1536,7 @@ def test_a_failed_custody_read_keeps_the_retained_checkout_and_the_next_rerun_re
     checkout = Path(first["subject"]["checkout"])
     with monkeypatch.context() as failing:
         failing.setattr(review_change_custody, "pending_round_attempt", unreadable)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(review_change.ReviewChangeArgumentError, match="review state is busy; no review was sent"):
             run_review_change(ctx, **ask)
     assert checkout.is_dir() and len(sends) == 3  # nothing dispatched; the reviewer's checkout kept
 
@@ -1550,7 +1550,7 @@ def test_a_failed_custody_read_keeps_the_retained_checkout_and_the_next_rerun_re
     checkouts = Path(ctx.drive_root) / "state" / CHECKOUT_SUBDIR
     with monkeypatch.context() as failing:
         failing.setattr(review_change_custody, "pending_round_attempt", unreadable)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(review_change.ReviewChangeArgumentError, match="review state is busy; no review was sent"):
             run_review_change(ctx, **{**ask, "goal": "Another brief"})
     assert len(sends) == 4 and not [path for path in checkouts.iterdir()]  # a fresh checkout is not kept
 

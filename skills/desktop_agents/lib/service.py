@@ -367,9 +367,8 @@ class Service(Notices, Authority):
             if not codex_inbox.inbox.supported():
                 return _result(c.CURRENT_TURN_UNAVAILABLE, codex.PEER_RECEIVER_PLATFORM)
         corr_id = new_corr_id()
-        workspace = _workspace(program, target)
         text = c.signed_text(message, room=origin["room"], corr_id=corr_id, hop=hop, program=program,
-                             session_id=session_id, workspace=workspace, installation=self.installation)
+                             session_id=session_id, return_to=origin["return_to"], installation=self.installation)
         if program == "codex":
             if "\x00" in text:
                 return _result(c.FAILED, codex.NUL_LETTER)
@@ -382,8 +381,8 @@ class Service(Notices, Authority):
         held = self.outbox.begin(
             check_queue=program in ("codex", "cursor"),
             corr_id=corr_id, program=program, session_id=session_id, session_title=_masked_title(program, target),
-            workspace_path=workspace, return_to=origin["return_to"], origin_task_id=origin["task_id"],
-            room=origin["room"], hop=hop, delivery=delivery,
+            workspace_path=_workspace(program, target), return_to=origin["return_to"],
+            origin_task_id=origin["task_id"], room=origin["room"], hop=hop, delivery=delivery,
             pre_send_watermark={**self._watermark(program, target), "letter_sha256": c.letter_digest(text),
                                 **({"steer_turn_id": steer_turn} if steer_turn else {})},
             expires_at=(datetime.now(timezone.utc) + timedelta(seconds=ttl)).isoformat(timespec="seconds"),

@@ -17,6 +17,7 @@ transcribes or interprets the file.
 from __future__ import annotations
 
 import base64
+import contextlib
 import mimetypes
 import pathlib
 import uuid
@@ -215,17 +216,38 @@ def unsupported_text(lang: str) -> str:
 
 
 @dataclass
-class ParkedFile:
-    """A downloaded file waiting in this skill's state dir for the host to copy."""
+class Received:
+    """One media item in hand: its ``/chat/inject`` fields and, for a file, the copy parked in this skill's state dir for
+    the host to copy; an inline photo has none."""
 
-    path: pathlib.Path
-    spec: Dict[str, str]
+    file_id: str
+    fields: Dict[str, Any]
+    path: Optional[pathlib.Path] = None
 
     def cleanup(self) -> None:
-        try:
-            self.path.unlink()
-        except OSError:
-            pass
+        if self.path is not None:
+            with contextlib.suppress(OSError):
+                self.path.unlink()
+
+
+_waiting: Dict[str, Received] = {}  # the media of the message the host has not taken yet
+
+
+@contextlib.contextmanager
+def handed_over(received: Optional[Received]):
+    """While the host is given a message and its media: it copies a file as it takes them. What it has not taken yet
+    (``InjectNotAccepted``) waits for the next delivery: received again each time, it would cost its size, or fail."""
+    waits = False
+    try:
+        yield
+    except InjectNotAccepted:
+        waits = True
+        raise
+    finally:
+        if received is not None and waits:
+            _waiting[received.file_id] = received
+        elif received is not None:
+            received.cleanup()
 
 
 def _unavailable(info: Dict[str, Any], reason: str) -> Dict[str, Any]:
@@ -236,12 +258,16 @@ def _unavailable(info: Dict[str, Any], reason: str) -> Dict[str, Any]:
 
 
 async def receive_media(api, client, info: Dict[str, Any], *, park_photo: bool = False,
-                        ) -> tuple[Dict[str, Any], Optional[ParkedFile]]:
+                        ) -> tuple[Dict[str, Any], Optional[Received]]:
     """``/chat/inject`` fields for one media item: the inline photo, the parked file's spec, or the fact of why
     nothing was received. Only a failed fetch is such a fact: a changed token still ends the update, and a
     failure to park or hand over the received bytes stays a delivery error. Bytes count only when complete:
     a body shorter or longer than Telegram's announced size is a failed download; an announced 0 is a true
     empty file. ``park_photo``: a photo is parked as a file too, for ``/chat/decision``, which takes no inline image."""
+    for kept in [_waiting.pop(key) for key in list(_waiting)]:
+        if kept.file_id == info["file_id"] and (kept.path.exists() if kept.path else not park_photo):
+            return kept.fields, kept
+        kept.cleanup()  # its message was given up meanwhile
     size = info["size"]
     fetch = client.download_photo if info["kind"] == "photo" else client.download_file
     try:
@@ -258,11 +284,13 @@ async def receive_media(api, client, info: Dict[str, Any], *, park_photo: bool =
     if size is not None and len(content) != size:
         return {"attachments": [_unavailable(info, "download_failed")]}, None
     if info["kind"] == "photo" and not park_photo:
-        return {"image_base64": received[0], "image_mime": received[1]}, None
+        photo = Received(info["file_id"], {"image_base64": received[0], "image_mime": received[1]})
+        return photo.fields, photo
     inbox = pathlib.Path(api.get_state_dir()) / "inbox"
     inbox.mkdir(parents=True, exist_ok=True)
     # Display names are transport metadata, never native filesystem paths.
     path = inbox / uuid.uuid4().hex
     path.write_bytes(content)
-    parked = ParkedFile(path, {"path": str(path), "name": str(info["name"]), "mime": str(info.get("mime") or "")})
-    return {"attachments": [parked.spec]}, parked
+    spec = {"path": str(path), "name": str(info["name"]), "mime": str(info.get("mime") or "")}
+    parked = Received(info["file_id"], {"attachments": [spec]}, path)
+    return parked.fields, parked

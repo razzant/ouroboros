@@ -7,9 +7,7 @@ advisory lane's archived rows claim nothing there (``tests/test_advisory_run_arc
 
 from __future__ import annotations
 
-
-
-
+import pytest
 
 
 class TestAdvisoryReviewStatusInContext:
@@ -199,7 +197,34 @@ class TestAdvisoryReviewStatusInContext:
         shown = dynamic_text({"state_version": 3, "attempts": [], "open_obligations": [row], "next_obligation_seq": 4})
         assert "earlier_open_obligations=1" in shown and "[obl-0003] tests_affected" in shown
         quiet = dynamic_text({"state_version": 3, "attempts": []})
-        assert "Advisory Pre-Review Status" not in quiet and "earlier_open_obligations" not in quiet
+        assert "Historical review ledger" not in quiet and "earlier_open_obligations" not in quiet
+
+    @pytest.mark.parametrize("builder", [True, False], ids=["review-continuity", "context-fallback"])
+    def test_the_history_names_a_failed_change_review_as_one_never_as_a_commit(self, tmp_path, builder):
+        """One ledger holds commit attempts and every other kind of review: the last failed one is named by its own
+        kind, under one heading, whichever builder carries the history."""
+        import json
+
+        from ouroboros.agent_task_pipeline import build_review_context
+        from ouroboros.context import build_llm_messages
+        from ouroboros.memory import Memory
+        from ouroboros.review_state import make_repo_key
+
+        env = self._make_env(tmp_path)
+        (tmp_path / "repo" / ".git").mkdir(parents=True, exist_ok=True)
+        row = {"ts": "2026-04-07T10:00:00+00:00", "commit_message": "Invoice totals in cents", "status": "failed",
+               "tool_name": "review_change", "attempt": 1, "phase": "infra", "block_reason": "infra_failure",
+               "block_details": "the review service closed the wave", "repo_key": make_repo_key(tmp_path / "repo")}
+        for tool, kind in (("review_change", "change review"), ("commit_reviewed", "commit attempt")):
+            (tmp_path / "state" / "advisory_review.json").write_text(
+                json.dumps({"state_version": 3, "attempts": [{**row, "tool_name": tool}]}), encoding="utf-8")
+            messages, _ = build_llm_messages(env=env, memory=Memory(drive_root=tmp_path),
+                                             task={"id": "task-new", "type": "task", "text": "continue"},
+                                             review_context_builder=(lambda: build_review_context(env)) if builder else None)
+            text = messages[0]["content"][-1]["text"]
+            assert f"**Last {kind} FAILED**" in text and "Subject: Invoice totals in cents" in text, text[-1500:]
+            assert text.count("### Historical review ledger") == 1 and text.count("## Review Continuity") == 1
+            assert "Advisory Pre-Review Status" not in text and "**Last commit FAILED**" not in text
 
     def test_review_continuity_shows_earlier_obligations_until_a_commit_lands_never_as_current(self, tmp_path):
         """An open obligation this checkout recorded before obligations retired shows once in each

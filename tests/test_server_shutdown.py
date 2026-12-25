@@ -1048,8 +1048,8 @@ def test_the_fault_door_texts_say_its_kept_works_runs_end():
     kept work's own delegated runs end, which a Close does not do, while the shared engine stays."""
     docs = pathlib.Path(__file__).resolve().parents[1] / "docs"
     rows = (docs / "architecture" / "09-shutdown-and-process-cleanup.md").read_text(encoding="utf-8").splitlines()
-    row = next(line for line in rows if line.startswith("| Fault ("))
-    assert row.split(" | ")[1] == "as Close; kept work's delegated runs end"
+    row = next(line for line in rows if line.startswith("| **Fault**"))
+    assert row.split(" | ")[1] == "as on Close, and the delegated runs of the work that is kept"
     deployment = " ".join((docs / "DEPLOYMENT.md").read_text(encoding="utf-8").split())
     assert "daemon is untouched, while the kept tasks' own delegated runs end." in deployment
 

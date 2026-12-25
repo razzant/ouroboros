@@ -8,8 +8,8 @@ minutes instead of hanging until the transport read timeout. Linux and
 Darwin both get the idle/interval/count tuning where CPython exports the
 constants, with values from ``config.py`` and Darwin's idle threshold set via
 ``TCP_KEEPALIVE`` (``platform_layer.tcp_keepalive_socket_options``); proxy-routed
-installs (the cached and web-search clients skip the explicit transport, because
-httpx env-proxy mounts require it absent), the Anthropic-native ``requests`` lane and
+sends (their clients skip the explicit transport, because httpx env-proxy mounts
+require it absent), the Anthropic-native ``requests`` lane and
 every other platform, Windows included (``SO_KEEPALIVE`` only), keep their
 current behaviour — a disclosed residual.
 
@@ -27,7 +27,7 @@ And the cut of a send to the person's own model (``SendCut``, ``cuttable_transpo
 send opened, shut from another thread when that send must stop (``model_concurrency``: a background
 call gives a local engine to the owner's turn; on Windows, where a shutdown wakes no read, a sync read
 checks its cut between slices and an async connection is closed on its own loop). Every client of a
-route to such a server records them (``local_http_client``, the no-proxy clients, ``llm_ollama``),
+route to such a server records them (``local_http_client``, the one-call clients, ``llm_ollama``),
 whether or not its server stated itself yet.
 """
 from __future__ import annotations
@@ -227,17 +227,15 @@ def requests_verify_kwargs() -> Dict[str, Any]:
 def remote_httpx_transport(
     async_client: bool = False,
     *,
-    trust_env: bool = True,
     limits: Optional[Any] = None,
     extra_ca: bool = True,
 ):
     """Build the shared keepalive (Async)HTTPTransport.
 
     Socket options live on the transport (httpx ignores ``socket_options``
-    on the Client itself). ``trust_env`` must be forwarded here too: httpx
-    uses an explicit transport as-is, so ``Client(trust_env=False)`` alone
-    never reaches ``create_ssl_context`` — the no-proxy clients pass
-    ``trust_env=False`` to keep SSL_CERT_FILE/SSL_CERT_DIR env isolation.
+    on the Client itself). An explicit transport reads no proxy, in any
+    process, and trusts the certificates the environment names
+    (SSL_CERT_FILE, SSL_CERT_DIR) whatever its client's ``trust_env``.
     ``extra_ca=False``: no owner's bundle (``verify_kwargs``) for a client that speaks plain http only (the built-in
     server on loopback), so an unreadable bundle cannot stop it; its default verification stays as it is.
     """
@@ -247,7 +245,6 @@ def remote_httpx_transport(
 
     kwargs: Dict[str, Any] = {
         "socket_options": tcp_keepalive_socket_options(),
-        "trust_env": trust_env,
     }
     if extra_ca:
         kwargs.update(verify_kwargs())
@@ -510,7 +507,7 @@ class _RecordingAsyncBackend(_RecordingBackend):
         return _RecordedAsyncStream(stream, cut, loop_close)
 
 
-def cuttable_transport(async_client: bool = False, *, trust_env: bool = True, extra_ca: bool = True):
+def cuttable_transport(async_client: bool = False, *, extra_ca: bool = True):
     """The (Async)HTTPTransport of a client that talks to a model on this computer: every request on a fresh
     connection (a pooled one would carry no record; a loopback handshake costs nothing beside a model call), each
     connection's socket recorded in the ``SendCut`` bound where it opens (``send_cut_scope``) and again where TLS
@@ -519,8 +516,8 @@ def cuttable_transport(async_client: bool = False, *, trust_env: bool = True, ex
     plain one and its sends cannot be cut, which ``tests/test_model_concurrency.py`` pins."""
     import httpx
 
-    transport = remote_httpx_transport(async_client, trust_env=trust_env,
-                                       limits=httpx.Limits(max_keepalive_connections=0), extra_ca=extra_ca)
+    transport = remote_httpx_transport(async_client, limits=httpx.Limits(max_keepalive_connections=0),
+                                       extra_ca=extra_ca)
     pool = getattr(transport, "_pool", None)
     inner = getattr(pool, "_network_backend", None)
     if inner is not None:
@@ -528,57 +525,56 @@ def cuttable_transport(async_client: bool = False, *, trust_env: bool = True, ex
     return transport
 
 
-def local_http_client(async_client: bool = False, *, follow_redirects: bool = True, trust_env: bool = True,
-                      extra_ca: bool = True):
+def local_http_client(async_client: bool = False, *, follow_redirects: bool = True, extra_ca: bool = True):
     """The openai SDK's Default(Async)HttpxClient on a ``cuttable_transport``, for a route to the person's own model
     (the built-in server, ``llm_openai_compatible.local_server_route``); None for an SDK without that class, whose
     default client then serves uncut. ``follow_redirects=False`` is held by the client itself (openai<2 has no
-    per-request redirect option); ``trust_env`` reaches the transport's TLS context, as ``keepalive_http_client``'s
-    does, and ``extra_ca`` whether the owner's bundle joins it (``remote_httpx_transport``). With an explicit transport
-    httpx mounts no environment proxy."""
+    per-request redirect option); ``extra_ca`` says whether the owner's bundle joins the transport's trust
+    (``remote_httpx_transport``). With an explicit transport httpx mounts no environment proxy."""
     import openai
 
     cls = getattr(openai, "DefaultAsyncHttpxClient" if async_client else "DefaultHttpxClient", None)
     if cls is None:
         return None
     try:
-        return cls(transport=cuttable_transport(async_client, trust_env=trust_env, extra_ca=extra_ca),
+        return cls(transport=cuttable_transport(async_client, extra_ca=extra_ca),
                    **({} if follow_redirects else {"follow_redirects": False}))
     except TypeError:  # an SDK generation whose Default client rejects a transport: its default construction
         return None
 
 
-def reaches_directly(target: Mapping[str, Any], no_proxy: bool = False) -> bool:
-    """Whether this process reaches ``target``'s server itself, through no proxy: by the send's own no-proxy setting
-    (``utils.transport_no_proxy``, or its caller's) unless the launcher requires the proxy (``model_proxy_required``),
-    at a loopback address, or with no proxy configured that a client would honor (its mounts need the default
-    transport). Only such a client of the person's own server records its connections, so only there can a send be
+#: httpx ``mounts`` of a client that asks several servers: this computer's own past any proxy (``None``: directly).
+LOOPBACK_MOUNTS = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None}
+
+
+def reaches_directly(target: Mapping[str, Any]) -> bool:
+    """Whether a send from this process, or a read about its server, reaches ``target`` through no proxy, whoever asks:
+    at a loopback address; where no proxy is configured (``env_proxies_configured``) or none for the address's scheme;
+    and at an exception, ``NO_PROXY``'s (a network such as 10.0.0.0/8 too) or the system's own list, neither of which
+    httpx itself reads whole.
+    Only such a client of the person's own server records its connections, so only there can a send be
     cut, and only there does a blank limit queue it (``model_concurrency``)."""
     from ouroboros.loopback_http import is_loopback_base_url
 
     url = target.get("base_url")
-    if not model_proxy_required():
-        return bool(no_proxy) or is_loopback_base_url(url) or not env_proxies_configured()
-    if is_loopback_base_url(url):
+    if is_loopback_base_url(url) or not env_proxies_configured():
         return True
     if not url:
-        return not env_proxies_configured()
-    # Match the client's actual scheme and NO_PROXY mounts, without building a client/TLS pool for a queue decision.
+        return False
+    import urllib.request
+
     from httpx import URL
-    from httpx._utils import URLPattern, get_environment_proxies
+    from requests.utils import should_bypass_proxies
 
-    target_url = URL(str(url))
-    mounts = {URLPattern(pattern): proxy for pattern, proxy in get_environment_proxies().items()}
-    return next((mounts[p] is None for p in sorted(mounts) if p.matches(target_url)), True)
+    address, proxies = URL(str(url)), configured_proxies()
+    return (not (proxies.get(address.scheme) or proxies.get("all")) or should_bypass_proxies(str(url), None)
+            or bool(urllib.request.proxy_bypass(address.netloc.decode("ascii"))))
 
 
-def proxy_may_answer(client: Any, url: str) -> bool:
-    """A forward proxy can originate a plaintext reply. Let httpx select its mount, including NO_PROXY;
-    an HTTPS tunnel still has to complete the client's verified TLS handshake with the origin."""
-    import httpx
-
-    target = httpx.URL(url)
-    return target.scheme != "https" and client._transport_for_url(target) is not client._transport
+def way_out(target: Mapping[str, Any]) -> tuple:
+    """The way a send to ``target`` takes now, as part of a kept client's identity: a client keeps the way it was built
+    for, while a person switches the system's proxy on and off under a living process."""
+    return () if reaches_directly(target) else tuple(sorted(configured_proxies().items()))
 
 
 def sdk_http_client(target: Mapping[str, Any], async_client: bool = False, *, follow_redirects: bool = True):
@@ -588,12 +584,14 @@ def sdk_http_client(target: Mapping[str, Any], async_client: bool = False, *, fo
     serves."""
     from ouroboros.llm_openai_compatible import local_server_route
 
-    build = local_http_client if local_server_route(target) and reaches_directly(target) else keepalive_http_client
-    return build(async_client=async_client, follow_redirects=follow_redirects)
+    if local_server_route(target) and reaches_directly(target):
+        return local_http_client(async_client=async_client, follow_redirects=follow_redirects)
+    return keepalive_http_client(async_client=async_client, follow_redirects=follow_redirects, target=target)
 
 
-def env_proxies_configured() -> bool:
-    """True when any proxy httpx would honor is configured.
+def configured_proxies() -> Dict[str, str]:
+    """Every proxy httpx would honor, by scheme, as it is set now. A child forked on macOS reads the environment alone:
+    asking the system kills it (``utils.transport_no_proxy``, the spawner's word).
 
     Mirrors httpx (``get_environment_proxies`` builds its mounts from
     ``urllib.request.getproxies()``): that includes not only the
@@ -606,8 +604,17 @@ def env_proxies_configured() -> bool:
     """
     import urllib.request
 
-    proxies = urllib.request.getproxies()
-    return any(scheme in ("http", "https", "all") for scheme in proxies)
+    from ouroboros.utils import transport_no_proxy
+
+    proxies = (urllib.request.getproxies_environment if transport_no_proxy() else urllib.request.getproxies)()
+    # Windows makes ``socks4://`` of a SOCKS-only setting; httpx knows no SOCKS4 and fails where a client is built.
+    return {scheme: url for scheme, url in proxies.items()
+            if scheme in ("http", "https", "all") and not str(url).lower().startswith("socks4")}
+
+
+def env_proxies_configured() -> bool:
+    """Whether any proxy is configured (``configured_proxies``)."""
+    return bool(configured_proxies())
 
 
 def redirect_free_sdk_client() -> bool:
@@ -618,9 +625,10 @@ def redirect_free_sdk_client() -> bool:
     return all(getattr(openai, name, None) is not None for name in ("DefaultHttpxClient", "DefaultAsyncHttpxClient"))
 
 
-def keepalive_http_client(async_client: bool = False, *, follow_redirects: bool = True):
+def keepalive_http_client(async_client: bool = False, *, follow_redirects: bool = True, target: Any = None):
     """openai Default(Async)HttpxClient on the keepalive transport, or None.
 
+    ``target`` is what it sends to; one reached directly (``reaches_directly``) takes that transport on any install.
     None on proxy-routed installs without a trust bundle: they keep the SDK
     default construction so httpx env-proxy mounts survive (disclosed residual:
     no TCP-keepalive tuning there); with a bundle the Default client carries it
@@ -628,7 +636,7 @@ def keepalive_http_client(async_client: bool = False, *, follow_redirects: bool 
     held by the client itself (openai<2 has no per-request redirect option), so a
     proxy-routed install then gets the Default client without a transport, not None.
     """
-    proxied = env_proxies_configured()
+    proxied = not reaches_directly(target or {})
     bundle = extra_ca_bundle()
     if proxied and bundle is None and follow_redirects:
         return None
@@ -886,50 +894,34 @@ def _keyless_client_class(base, async_client: bool):
     return client
 
 
-MODEL_PROXY_REQUIRED_ENV = "OUROBOROS_MODEL_PROXY_REQUIRED"
-
-
-def model_proxy_required() -> bool:
-    """Honor the launcher's proxy in compatible model clients and HTTP recovery probes."""
-    return os.environ.get(MODEL_PROXY_REQUIRED_ENV) == "1"
-
-
 def _one_shot_model_transport(target: Mapping[str, Any], *, async_client: bool = False) -> dict[str, Any]:
     """Keep direct local sends cancellable; leave proxy mounts to httpx for a proxied send."""
     from ouroboros.llm_openai_compatible import local_server_route
 
-    if model_proxy_required() and not reaches_directly(target):
-        # Explicit transports disable httpx's environment proxy mounts.
-        return {"trust_env": True, **verify_kwargs()}
-
-    # With the flag, trust the launcher's certificate paths even when the destination is direct.
-    return {
-        "trust_env": False,
-        "mounts": {},
-        "transport": (cuttable_transport if local_server_route(target) else remote_httpx_transport)(
-            async_client, trust_env=model_proxy_required()),
-    }
+    if not reaches_directly(target):
+        return {"trust_env": True, **verify_kwargs()}  # an explicit transport would disable httpx's proxy mounts
+    build = cuttable_transport if local_server_route(target) else remote_httpx_transport
+    return {"trust_env": False, "mounts": {}, "transport": build(async_client)}
 
 
 def model_read_client_options(target: Mapping[str, Any]) -> dict[str, Any]:
-    """Share the send's route and trust under the flag. Otherwise keep the recovery probe direct."""
-    return _one_shot_model_transport(target) if model_proxy_required() else {"trust_env": False, **verify_kwargs()}
+    """A read about ``target``'s server: a send's way there and the certificates it trusts."""
+    import httpx
+
+    return {"trust_env": not reaches_directly(target), "verify": trust_ssl_context() or httpx.create_ssl_context()}
 
 
 def model_read_get(url: str, **request: Any) -> Any:
-    """Read model metadata. Only an opted-in launch supplies its own HTTP client transport."""
+    """Read model metadata at ``url`` (``model_read_client_options``)."""
     import httpx
 
-    if not model_proxy_required():
-        return httpx.get(url, **request, **verify_kwargs())
-    with httpx.Client(**model_read_client_options({"base_url": url})) as client:
-        return client.get(url, **request)
+    return httpx.get(url, **request, **model_read_client_options({"base_url": url}))
 
 
 def make_no_proxy_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any]:
-    """Per-call OpenAI client isolated from the proxy/SSL environment unless the launcher requires a proxy
-    (``model_proxy_required``); a route to the person's own model sends on a ``cuttable_transport`` (a forked macOS
-    worker's sends take this client: ``utils.transport_no_proxy``).
+    """An OpenAI client of one call, closed by its caller after it, on the way ``reaches_directly`` names; a direct one
+    sends to the person's own model on a ``cuttable_transport``. Every send of a child forked on macOS takes this
+    client (``utils.transport_no_proxy``).
 
     ``timeout`` is the caller's explicit per-call bound (an ``httpx.Timeout``
     or a float); no default is applied here.
@@ -989,7 +981,7 @@ def web_search_openai_client(
         kwargs["timeout"] = float(timeout)
     if default_headers:
         kwargs["default_headers"] = dict(default_headers)
-    http_client = keepalive_http_client(follow_redirects=follow_redirects)
+    http_client = keepalive_http_client(follow_redirects=follow_redirects, target={"base_url": base_url})
     if http_client is None and not follow_redirects:
         raise RuntimeError("this openai SDK cannot build a web search client that refuses redirects")
     if http_client is not None:

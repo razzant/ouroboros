@@ -388,6 +388,9 @@ class ReviewRequest:
     call_type: str = ""
     max_tokens: int | None = None
     temperature: float | None = None
+    # Each of its sends takes a client of its own, closed after it, with no live catalogue or tariff read beside it
+    # (``LLMClient.chat``); it chooses no way to the provider. Stored requests carry it, and it is part of a review's
+    # identity without a retry key (``review_custody._attempt_key``).
     no_proxy: bool = False
     # RETRIEVING deliveries own a compact task and repository root: the session
     # route AND native API-route rows (`session_root`, `slot_session_tasks`).
@@ -539,9 +542,9 @@ def unvoted_words(usage: Any) -> str:
 def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
     """A short reason a failed seat's durable row keeps before its raw evidence can be pruned.
 
-    Codes come from producers or structural status, never error-text matching; the cause is the
-    producer's own words (redacted and bounded), never an invented sentence. Existing typed facts
-    win; a seat that answered, or whose answer may still arrive, gains nothing.
+    Codes come from producers or structural status, never error-text matching; the cause is the producer's
+    own words (redacted and bounded), or the fact that its answer came back empty, never an invented
+    sentence. Existing typed facts win; a seat that answered, or whose answer may still arrive, gains nothing.
     """
     code, cause = str(row.get("failure_code") or ""), str(row.get("reported_cause") or "")
     status, state = str(row.get("status") or ""), str(row.get("operation_state") or "")
