@@ -1438,7 +1438,10 @@ def process_tool_results(
     # What the host adds to a call (``delivery_notes``) trails what the mind sees of it: a delivery
     # note measured with the batch; a mark's note keeps the clean producer payload beside it, so the
     # host readers below (acknowledgements, receipts, result review) parse the result without it.
-    notes = delivery_notes(ctx, results)
+    from ouroboros.tool_connections import server_guides
+    guides = server_guides(ctx, tools, results, messages, tool_schemas, fit_candidate)  # before the notes take what it opened
+    notes = [note._replace(retained="\n\n".join(filter(None, (note.retained, guides.get(index)))))
+             for index, note in enumerate(delivery_notes(ctx, results))]
     results = prepare_producer_sources(with_knowledge_index(ctx, results), getattr(ctx, "drive_root", None),
                                        task_id_for_artifacts(ctx) if ctx is not None else "", notes)
     from ouroboros.tools.owner_delivery import pending_owner_dialogue, acknowledge_owner_dialogue
