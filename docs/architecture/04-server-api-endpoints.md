@@ -222,7 +222,7 @@ The engine, Claudexor, carries delegated runs and owns the accounts they use. A 
 
 ### Routes: places, letters and linked installations
 
-§12.1 explains places, circles, connectors and links. The routes under `/api/letters` are for a linked Ouroboros, which shows the key of its link, and `POST /api/peer-links/introduce` is opened by the token of an invitation. Every other route here is for my human, and a link's key does not open it. The handlers are in `ouroboros/gateway/places_api.py` and `peer_letters_api.py`.
+§12.1 explains places, circles, connectors and links. The routes under `/api/letters` are for a linked Ouroboros, which shows the key of its link, and `POST /api/peer-links/introduce` is opened by the token of an invitation. The letters door, a listener of its own ("Who is let in"), serves them too. Only there is `POST /api/letters/channel`, by which the other installation announces the session of its connection or checks it; this server refuses that address. Every other route here is for my human, and a link's key does not open it. The handlers are in `ouroboros/gateway/places_api.py` and `peer_letters_api.py`.
 
 | Method | Path | What it does |
 |---|---|---|
