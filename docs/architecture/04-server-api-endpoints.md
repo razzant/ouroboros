@@ -78,12 +78,12 @@ A **passive** call starts nothing, changes nothing and asks no outside service. 
 
 ### Routes: settings and my human's choices
 
-One writer saves settings, whichever route asks (§7). With `POST /api/settings`, `/api/owner/safety-model` and `/api/model-routing` a page can send the tokens of the values it showed. If one of those values has changed since, the save is refused with 409 and nothing is saved. Two other routes compare one choice each: `chat-model` compares the choice of the rules (`routing_revision`), and `chat-processing` compares the choice of Ultrafast for Main (`confirmed`). Everywhere else the last save wins. After an error, `saved` tells whether the change is on disk: `true` means that only a later step failed, and `null` that the save may still land, so the settings have to be read again before the save is repeated. Each route under `/api/owner/` saves one choice of my human. Where a route takes `project_id`, the choice holds for that Project; without `project_id` it holds for Main. Only `chat-model` and `chat-processing` must be told that Main is meant, with `scope: "main_chat"`. The handlers are in `ouroboros/gateway/settings.py`, `owner_effort.py`, `safety_settings.py`, `settings_secrets.py`, `github_origin.py`, `models.py`, `model_routing.py` and `route_preferences_api.py`.
+One writer saves settings, whichever route asks (§7.1). With `POST /api/settings`, `/api/owner/safety-model` and `/api/model-routing` a page can send the tokens of the values it showed. If one of those values has changed since, the save is refused with 409 and nothing is saved. Two other routes compare one choice each: `chat-model` compares the choice of the rules (`routing_revision`), and `chat-processing` compares the choice of Ultrafast for Main (`confirmed`). Everywhere else the last save wins. After an error, `saved` tells whether the change is on disk: `true` means that only a later step failed, and `null` that the save may still land, so the settings have to be read again before the save is repeated. Each route under `/api/owner/` saves one choice of my human. Where a route takes `project_id`, the choice holds for that Project; without `project_id` it holds for Main. Only `chat-model` and `chat-processing` must be told that Main is meant, with `scope: "main_chat"`. The handlers are in `ouroboros/gateway/settings.py`, `owner_effort.py`, `safety_settings.py`, `settings_secrets.py`, `github_origin.py`, `models.py`, `model_routing.py` and `route_preferences_api.py`.
 
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/settings` | The current settings, when a change of each takes effect (`effects`), the tokens for a safe edit (CLIENT_CONTRACT §9) and the sources web search can use (`websearch_sources`). A secret reads back as a placeholder, and a placeholder sent back keeps the stored value. With `websearch_preview=1` the reply says instead which route a search would take now and which skill, if any, would answer it (`extension_source`). |
-| POST | `/api/settings` | Saves the keys it names, except those that have a route of their own. These are skipped and the answer is still 200, but `ignored_keys` names the right route. The reply is a receipt: old and new values, where each came from, what waits for a restart, and the revision for the next edit (§7). A request that makes a skill the search source must repeat the `websearch_confirmation_token` of the preview, which ties the choice to the exact address that was shown. |
+| POST | `/api/settings` | Saves the keys it names, except those that have a route of their own. These are skipped and the answer is still 200, but `ignored_keys` names the right route. The reply is a receipt: old and new values, where each came from, what waits for a restart, and the revision for the next edit (§7.1). A request that makes a skill the search source must repeat the `websearch_confirmation_token` of the preview, which ties the choice to the exact address that was shown. |
 | POST | `/api/settings/secret` | Returns one stored secret in clear text to anyone who may use the app (§3.2). Writes nothing. |
 | GET | `/api/settings/github-origin` | Passive. Where the local copy of my code points, and the saved choice; `HEAD` gives the status without a body |
 | POST | `/api/settings/github-origin` | Connects or creates the GitHub copy of my code after a preview and a confirmation of that destination, or keeps my code local. It pushes nothing. After a timeout the outcome is unknown: GitHub and the local copy have to be looked at before trying again (CLIENT_CONTRACT §9). |
@@ -96,7 +96,7 @@ One writer saves settings, whichever route asks (§7). With `POST /api/settings`
 | POST | `/api/owner/auto-grant` | Whether a reviewed skill gets what its manifest asks for without a question each time (§13) |
 | POST | `/api/owner/context-mode` | How much context I work with, for Main or a Project |
 | POST | `/api/owner/effort-range` | My reasoning effort and the lowest and highest effort of my helpers, for Main or a Project |
-| POST | `/api/owner/subagents-mode` | How freely I use helpers: `off`, `auto` or `swarm`, for Main or a Project. The reply names the mode and the other live choices of that room (`cognition`) (§7). |
+| POST | `/api/owner/subagents-mode` | How freely I use helpers: `off`, `auto` or `swarm`, for Main or a Project. The reply names the mode and the other live choices of that room (`cognition`) (§7.1). |
 | POST | `/api/owner/chat-model` | The model for new work in Main's chat or a Project |
 | POST | `/api/owner/chat-processing` | The processing tier, that is the speed class, for new work in Main's chat or a Project |
 | POST | `/api/owner/safety-mode` | The Safety check level; `kind` picks my human's work (the default) or my own wakes. |
@@ -333,7 +333,7 @@ The Files page and its routes work inside one chosen folder, the root. A symboli
 
 A file sent into a chat is different: it is stored in `data/uploads` and opened by its stored name (`?upload=<id>`, `chat_uploads.open_upload`), even if the root changes or disappears.
 
-The handlers are in `ouroboros/gateway/files.py`. `tests/test_gateway_parity.py` keeps these routes (`file_browser_routes()`) equal to their entries in `endpoint_index.py`.
+The handlers are in `ouroboros/gateway/files.py`. They do their disk work in threads, so the rest of the program goes on while a big folder is being deleted or copied or a drive does not answer. Changes to files still go one after another. `tests/test_gateway_parity.py` keeps these routes (`file_browser_routes()`) equal to their entries in `endpoint_index.py`.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -343,7 +343,7 @@ The handlers are in `ouroboros/gateway/files.py`. `tests/test_gateway_parity.py`
 | GET | `/api/files/download` | A file to save, or with `upload` a chat file. |
 | POST | `/api/files/upload` | Uploads a file into a folder; a name that is taken gives 409 |
 | POST | `/api/files/mkdir` | Makes a folder |
-| POST | `/api/files/write` | Overwrites the whole text file with the text as sent, even if the file changed after it was read; its mode stays, and so does a link to it. It makes a new file only with `create`. |
+| POST | `/api/files/write` | Overwrites the whole text file with the text as sent; its mode stays, and so does a link to it. With `expected`, the text that the edit began from, a file that holds another text by now stays as it is (409). Without it the file is overwritten even if it changed after it was read. It makes a new file only with `create`. |
 | POST | `/api/files/delete` | Deletes a file, or a folder with everything in it, for good. If the request names the kind that the list showed (`type`) and another kind stands there now, nothing is deleted (409). |
 | POST | `/api/files/transfer` | Copies or moves a file or folder, as `mode` says; a name that is taken at the destination gives 409 |
 | POST | `/api/chat/upload` | Takes a file that a message is about to carry |

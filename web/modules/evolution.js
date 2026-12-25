@@ -1,6 +1,6 @@
 /**
  * Dashboard → Evolution: how Ouroboros changed, on one time line (docs/DESIGN.md §5; ARCHITECTURE §3 "Dashboard").
- * Three independent reads. `/api/state` paints the campaign object (Start and Pause through `/api/command`, consciousness
+ * Three independent reads. `/api/state` paints the campaign object (Start and Stop through `/api/command`, consciousness
  * as one status sentence); it is read through the page's one state clock when there is one, whose every answer (its
  * periodic read included) reaches this page too, so a command the runtime applies late shows up without a poll of its
  * own. The cycles' settings cards read `/api/settings` (dashboard.js). `/api/evolution-data` answers at once with the
@@ -74,6 +74,9 @@ export function campaignView(runtime, now = new Date()) {
     // Evolution is self-modification work, so it is hard-blocked in light mode.
     const lightMode = String(runtime.runtime_mode || '') === 'light';
     const off = status === 'disabled';
+    // The program paused it (its own restart was refused, Access is Light): the next Start continues it. One its owner
+    // stopped is closed, and what stands of it is its last.
+    const paused = enabled === false && campaign.status === 'paused', last = off && !paused;
     const budget = evolution.budget_remaining_usd;
     const facts = off ? [] : [
         evolution.cycle ? fmt('Cycle {n}', { n: evolution.cycle }) : '',
@@ -86,13 +89,14 @@ export function campaignView(runtime, now = new Date()) {
     const wakeAt = new Date(bgStatus === 'sleeping' && consciousness.next_wake_at || NaN);  // today's by its clock alone
     const wake = wakeAt.toDateString() === now.toDateString() ? wakeAt.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : whenLabel(wakeAt, now);
     return {
-        status, enabled, lightMode,
-        chip: { text: capital(shortStatusLabel(status, 'off')), tone: runtimeTone(status) },
+        status, enabled, lightMode, paused,
+        chip: { text: capital(shortStatusLabel(off && paused ? 'paused' : status, 'off')), tone: runtimeTone(status) },
         note: off ? (lightMode ? 'Campaigns need runtime mode Advanced or Pro; this install runs Light.'
-            : 'Improvement cycles run only during a campaign.') : String(evolution.detail || ''),
+            : paused ? 'The campaign is paused. Start campaign continues it.' : 'Improvement cycles run only during a campaign.') : String(evolution.detail || ''),
         authored: Boolean(evolution.detail) && evolution.detail === campaign.active_transaction?.restart_guidance,  // it names a task and a commit
-        lines: [campaign.objective ? fmt('Objective: {text}', { text: campaign.objective }) : '',
-            campaign.progress_notes ? fmt('Progress: {text}', { text: campaign.progress_notes }) : '', facts.join(' · ')].filter(Boolean),
+        lines: [paused && campaign.pause_reason ? fmt('Paused: {reason}', { reason: campaign.pause_reason }) : '',
+            campaign.objective ? fmt(last ? 'Last objective: {text}' : 'Objective: {text}', { text: campaign.objective }) : '',
+            campaign.progress_notes ? fmt(last ? 'Last progress: {text}' : 'Progress: {text}', { text: campaign.progress_notes }) : '', facts.join(' · ')].filter(Boolean),
         // One pointer to the Consciousness tab, which says the rest (its detail and allowance are that tab's facts):
         // the neutral tone unless it works right now, or something there needs the owner or failed.
         consciousness: {
@@ -109,15 +113,17 @@ export function campaignView(runtime, now = new Date()) {
  * PAID launch with a hidden-empty objective and no way to cancel. Semantics (owner-approved Б1-8): cancel/Escape/backdrop
  * = do NOT start; confirmed-empty = start with the default autonomous objective downstream (evolution_lifecycle.py);
  * confirmed-text = start with that objective. `running`: the same `/evolve on` gives a running campaign the typed
- * objective in place, and an empty one keeps the campaign's own.
+ * objective in place, and an empty one keeps the campaign's own; `paused`: it continues the paused one alike, whose
+ * next cycle may still wait for a restart (`waits`).
  */
-export async function promptCampaignObjective({ dialogImpl = openConfirmDialog, running = false } = {}) {
+export async function promptCampaignObjective({ dialogImpl = openConfirmDialog, running = false, paused = false, waits = false } = {}) {
     const answer = await dialogImpl(running ? {
         title: 'New campaign objective', input: true, confirmLabel: 'Set objective',
         body: 'The running campaign continues with this objective. Leave it empty to keep the current one.',
     } : {
         title: 'Start evolution campaign', input: true, confirmLabel: 'Start campaign',
-        body: 'Evolution campaign objective (optional). Leave empty to let Ouroboros pick its own autonomous objective.',
+        body: paused ? `The paused campaign continues with this objective. Leave it empty to keep the current one.${waits ? ' Its next cycle waits for a restart of Ouroboros.' : ''}`
+            : 'Evolution campaign objective (optional). Leave empty to let Ouroboros pick its own autonomous objective.',
     });
     if (!answer?.confirmed) return { confirmed: false, objective: '', entered: '' };
     // `entered` keeps the owner's words byte for byte; `objective` is the command's trimmed form.
@@ -557,9 +563,9 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     side.append(mind);
     const actions = element('div', 'evo-campaign-actions');
     const startBtn = element('button', 'btn btn-primary', { id: 'evo-start', type: 'button' }, 'Start campaign…');
-    // Pause keeps its place: offered while a campaign runs (or may), present and inactive while there is nothing to
-    // pause, so a state change never moves its neighbours (DESIGN principle 6).
-    const stopBtn = element('button', 'btn btn-default', { id: 'evo-stop', type: 'button' }, 'Pause');
+    // Stop closes the campaign (`/evolve off`; the next Start opens a new one). It keeps its place: offered while a
+    // campaign runs (or may), present and inactive otherwise, so a state change never moves its neighbours (DESIGN principle 6).
+    const stopBtn = element('button', 'btn btn-default', { id: 'evo-stop', type: 'button' }, 'Stop campaign');
     // A deep self-review beside the campaign (owner 25.10, 5A): the one reviewer picker `/review` uses.
     const reviewBtn = element('button', 'btn btn-default', { id: 'evo-review', type: 'button' }, 'Run review…');
     actions.append(startBtn, stopBtn, reviewBtn);
@@ -627,8 +633,8 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     let disposed = false;
     let commandPending = false;
     // A Start the gateway queued (or may have queued) that no state answer has shown applied yet: /api/command only
-    // queues it, so the answer read right after can still say off. Pause stays offered until the campaign is seen on,
-    // a Pause is queued after it, or a read taken START_WINDOW_MS after the Start still shows it off: the runtime
+    // queues it, so the answer read right after can still say off. Stop stays offered until the campaign is seen on,
+    // a Stop is queued after it, or a read taken START_WINDOW_MS after the Start still shows it off: the runtime
     // refused it (its reason is in chat), and the chip says the state again with Start offered. The time it was sent.
     const START_WINDOW_MS = 10000;
     let startUnconfirmed = 0;
@@ -645,12 +651,12 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
         freshness.hidden = !(facts && runtimeError);
         freshness.textContent = facts && runtimeError
             ? fmt('Couldn’t read the runtime state again; this is the answer from {when}.', { when: whenLabel(runtimeAt) }) : '';
-        // Off offers Start; on, Pause and a new objective (the same command re-targets a running campaign in place); an
-        // unknown control both Start and Pause: the owner may need either. So does off while a Start is unconfirmed,
-        // and then the chip says the Start, never "Off" beside an offered Pause (U072); Start stays pressable, since a
+        // Off offers Start; on, Stop and a new objective (the same command re-targets a running campaign in place); an
+        // unknown control both Start and Stop: the owner may need either. So does off while a Start is unconfirmed,
+        // and then the chip says the Start, never "Off" beside an offered Stop (U072); Start stays pressable, since a
         // Start that never applies must stay retryable.
         const starting = Boolean(facts) && startUnconfirmed > 0 && facts.enabled !== true;
-        const pausable = Boolean(facts) && (facts.enabled !== false || startUnconfirmed > 0);
+        const stoppable = Boolean(facts) && (facts.enabled !== false || facts.paused || startUnconfirmed > 0);  // a paused one can be closed too
         note.toggleAttribute('data-i18n-authored', Boolean(facts?.authored));
         if (!facts) {
             chip.hidden = true;
@@ -671,7 +677,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
         const lightMode = Boolean(facts?.lightMode);
         // A paid start waits for a current answer: not while the state is loading or its latest read failed.
         startBtn.disabled = lightMode || commandPending || !facts || runtimeError;
-        stopBtn.disabled = commandPending || !pausable;
+        stopBtn.disabled = commandPending || !stoppable;
         startBtn.title = lightMode ? "Evolution campaigns need runtime mode 'advanced' or 'pro' (currently 'light')." : '';
     }
 
@@ -709,7 +715,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
         if (request === runtimeSeq) hydrateStateSnapshot(answer);
     }
 
-    // One command at a time: Start and Pause stay disabled until the gateway answers (the objective dialog is modal, so
+    // One command at a time: Start and Stop stay disabled until the gateway answers (the objective dialog is modal, so
     // it needs no extra gate). The command's own outcome arrives in chat: a refusal here means only that it was never sent.
     async function sendCommand(cmd, button, control) {
         commandPending = true;
@@ -727,7 +733,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
                 const answer = await resp.json().catch(() => ({}));
                 throw new Error(answer?.error || `HTTP ${resp.status}`);
             }
-            startUnconfirmed = start ? Date.now() : 0;  // queued: a Start waits to be seen applied; a queued Pause supersedes it
+            startUnconfirmed = start ? Date.now() : 0;  // queued: a Start waits to be seen applied; a queued Stop supersedes it
         } catch (error) {
             // A refused command was never queued; without an answer the gateway may still have queued a Start.
             if (start && !refused) startUnconfirmed = Date.now();
@@ -748,8 +754,8 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     }
     startBtn.addEventListener('click', async () => {
         if (commandPending) return;
-        const running = campaignView(runtime)?.enabled === true;
-        const asked = await promptCampaignObjective({ dialogImpl: dialog, running });
+        const facts = campaignView(runtime), running = facts?.enabled === true;
+        const asked = await promptCampaignObjective({ dialogImpl: dialog, running, paused: facts?.paused === true, waits: facts?.status === 'waiting_for_restart_verify' });
         // Cancel = no campaign start (semantic fix, owner-approved Б1-8: the
         // old `prompt() || ''` started a paid campaign even on Cancel/null).
         // A running campaign asked for nothing new keeps its objective: nothing to send.

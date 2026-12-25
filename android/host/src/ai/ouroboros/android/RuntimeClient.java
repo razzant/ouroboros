@@ -101,6 +101,24 @@ final class RuntimeClient {
         return output;
     }
 
+    /** Stop, saved where the launcher of a core that is starting, or hangs, ends it. The same root call says the port
+     *  to ask, when it can read one. */
+    static void saveStop() throws Exception {
+        String[] said = rootCommand(CONTROL + " panic owner", null).trim().split(" ");
+        if (!said[0].equals("saved")) throw new java.io.IOException("Stop was not saved: " + said[0]);
+        if (said.length > 1) port = Integer.parseInt(said[1]);
+    }
+
+    /** What stands at Panic's name, as Start's last argument: digits or one word. Empty when nobody could say (an older
+     *  script takes no such question): the start then looks itself. */
+    static String stood() {
+        try {
+            String said = control("stood", "owner");
+            if (said.matches("none|[0-9]+ [0-9]+")) return " '" + said + "'";
+        } catch (Exception unknown) { /* Start asks root again, and says what is wrong with it. */ }
+        return "";
+    }
+
     static String dnsConfiguration(List<InetAddress> servers) {
         LinkedHashSet<String> addresses = new LinkedHashSet<>();
         for (InetAddress server : servers) addresses.add(server.getHostAddress());

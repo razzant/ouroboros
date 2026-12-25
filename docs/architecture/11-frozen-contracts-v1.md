@@ -55,7 +55,7 @@ Each name below has a row in [§11.1](11-1-what-is-frozen.md).
 
 ### 11.4 Recent ABI Retirements
 
-Old installations, stored rows and skills still carry names that I no longer write. Here is what became of them, so that nobody revives one or misreads old data. Older ones are in the README's Git history.
+Old installations, stored rows and skills still carry names that I no longer write. Here is what became of them, so that nobody revives one or misreads old data. Older ones are in the version history of the README and, beyond it, in Git.
 
 - **ABI 7.0** put its breaks into one upgrade. Before it, `scripts/rc_audit.py`, run on the data folder of an older installation, writes nothing and names what will break, in six classes. Later retirements, not all listed here, left `GATEWAY_ABI_VERSION` at `7.0`, against the rule of §11.3, so a client goes by the `GET /api/contract` of its installation.
 - **Token counts in the logs.** In rows of model calls, `llm_round` and `llm_usage`, with `record_contract_version: 2`, null in `prompt_tokens`, `completion_tokens`, `cached_tokens` or `cache_write_tokens` means unknown and `0` a reported zero. In older rows a zero may mean either (`record_contract.LEGACY_RULE`). An unknown count makes every sum and cache hit rate that needs it unknown; the known part is a lower bound. If a provider's adapter gives `usage.reported_tokens`, all four come from there, gaps included, because the counts for billing may hold an invented zero.
