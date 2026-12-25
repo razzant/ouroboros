@@ -249,15 +249,22 @@ def _unseen(line, messages):
 
 
 def registry_fact(snapshot):
-    """What my other conversations may lack when this capture read them without the Project registry
-    (``store_status["project_registry"]``): a running work bound only to its Project is not placed by it
-    (``memory_room_activity.running_by_room``) and a closed Project's closure notice is not linked to its closure
-    (``memory_sealing.linked_rows``). A fact of the capture, never a waiting class; "" when the registry was read or
-    this view reads no other conversations."""
-    error = snapshot.store_status.get("project_registry")
-    return (f"; my other conversations were read without the Project registry ({error}): a running work bound only "
-            "to a Project may be missing or misplaced there, and a closed Project's closure notice may show as an open "
-            "row") if error else ""
+    """What this capture could not read (``store_status``), each with its error: my conversations whole; the Project
+    registry, without which a running work bound only to its Project is not placed (``memory_room_activity.running_by_room``)
+    and a closed Project's closure notice is not linked to its closure (``memory_sealing.linked_rows``); which works run.
+    A fact of the capture, never a waiting class; "" when all of it was read or this view does not read it."""
+    status, said = snapshot.store_status, ""
+    if status.get("state") == "dialogue_unreadable":
+        said += (f"; my conversations could not be read at this start ({status.get('reason')}): what was said there and what "
+                 "waits is unknown here, not absent; chat_history reads them")
+    if error := status.get("project_registry"):
+        said += (f"; my other conversations were read without the Project registry ({error}): a running work bound only "
+                 "to a Project may be missing or misplaced there, and a closed Project's closure notice may show as an open "
+                 "row")
+    if error := status.get("running_works"):
+        said += (f"; which works run now could not be read whole ({error}): one of them, or its focus, may be missing from my "
+                 "other conversations")
+    return said
 
 
 def held_heads_fact(core, receipt):
@@ -445,7 +452,8 @@ def low_start_episode(root, plan, mode, task_id, send):
     still name Low and its cause."""
     receipt = (plan.projection(mode).memory_facts or {}) if plan is not None else {}
     room = receipt.get("max_room") or {}
-    held = room.get("cause") == "held" and mode == "max" and receipt.get("role") not in DELEGATED_FOCUS_ROLES
+    held = (room.get("cause") == "held" and mode == "max" and receipt.get("role") not in DELEGATED_FOCUS_ROLES
+            and getattr(memory_snapshot(plan), "active", True))  # a view a failed read made short proves no room
     levels = int(room.get("levels") or 0)  # the start's work room in eighths of its window; 0: no Max room
     place = room["room_id"] if "room_id" in room else receipt.get("room_id")
     line, meta = _low_start_notice(receipt, mode, task_id, str(getattr(plan, "model", "") or ""))

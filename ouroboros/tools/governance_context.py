@@ -275,6 +275,16 @@ def _row(path: str, tier: int, disposition: str, chars: int, reason: str) -> dic
             "chars": int(chars), "reason": reason}
 
 
+def _omitted(text: str) -> bool:
+    return text.startswith("[⚠️ OMISSION") or not text.strip()
+
+
+def _tier_one_row(path: str, text: str, reason: str) -> dict:
+    """A document every reviewer carries whole, unless it could not be loaded: the brief says so in its place."""
+    return (_row(path, 1, "navigation", 0, "it could not be loaded, as its place in the brief says") if _omitted(text)
+            else _row(path, 1, "inline", len(text), reason))
+
+
 def _render(title: str, text: str) -> str:
     return f"## {title}\n\n{text}"
 
@@ -497,7 +507,7 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
     bible = load_governance_doc(root, BIBLE_PATH, on_missing="explicit")
     tier1.append((BIBLE_PATH, bible))
     inline_texts[BIBLE_PATH] = bible
-    rows.append(_row(BIBLE_PATH, 1, "inline", len(bible), "tier 1: every reviewer carries it"))
+    rows.append(_tier_one_row(BIBLE_PATH, bible, "tier 1: every reviewer carries it"))
     rows.append(_row(CHECKLISTS_ARCHIVE_PATH, 1, NOT_APPLICABLE_DISPOSITION, 0,
                      "standing disclosures of the body's own changes; not a skill rule"))
     plugin_facts = sorted(declares & set(SKILL_PLUGIN_API_FACTS))
@@ -661,12 +671,12 @@ def governance_context(
     for path in (BIBLE_PATH, CHECKLISTS_ARCHIVE_PATH):
         if path in carried:
             already = load_governance_doc(root, path, on_missing="silent")
-            rows.append(_row(path, 1, "inline", len(already), carried[path]))
+            rows.append(_tier_one_row(path, already, carried[path]))
             continue
         text = load_governance_doc(root, path, on_missing="explicit")
         tier1.append((path, text))
         inline_texts[path] = text
-        rows.append(_row(path, 1, "inline", len(text), "tier 1: every reviewer carries it"))
+        rows.append(_tier_one_row(path, text, "tier 1: every reviewer carries it"))
     packet = str(delivery or PACKET_DELIVERY) == PACKET_DELIVERY
     # Read alone, not through the book: a broken sibling chapter must not take the invariants with it. Exact
     # bytes, as book sources keep them, so a caller suppressing a duplicate compares like with like.
@@ -748,7 +758,7 @@ def governance_context(
     chapter_text = {chapter.source_path: chapter.text for chapter in dev_chapters}
     chapter_text.update((address, text) for _order, address, text, _reason in dev_units)
     chapter_text[DESIGN_PATH] = design_text
-    design_missing = design_text.startswith("[⚠️ OMISSION") or not design_text.strip()
+    design_missing = _omitted(design_text)
     bible_path, principles_path = _DESIGN_BIBLE_PATH, _DESIGN_PRINCIPLES_PATH
     bible_title, principles = (None, None) if design_missing else _design_excerpts(design_text, chapter_text)
     bible_absent = "design bible excerpt unavailable; the source has no design bible section"

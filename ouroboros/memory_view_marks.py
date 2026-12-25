@@ -10,6 +10,7 @@ review's full source travels as the reader this actor can resolve (``source_read
 from __future__ import annotations
 
 import json
+import logging
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping
 
 from ouroboros import chat_chain
@@ -86,6 +87,28 @@ def mark_entry(mark: Mapping[str, Any], label: Callable[..., str]) -> Dict[str, 
             "date": _minute(mark.get("ts")).split(" ")[0], "target": _mark_target(mark.get("target_ref")),
             "quote": str(mark.get("quote") or "") if mark.get("visibility", "full") == "full" else "",
             "anchor": describe_anchor(mark["anchor"]) if isinstance(mark.get("anchor"), dict) else ""}
+
+
+log = logging.getLogger(__name__)
+
+
+def unread(snapshot: Any) -> bool:
+    """A read that failed at this start, where every other inactive state is an import that has not ended."""
+    return str(snapshot.store_status.get("state")).endswith("_unreadable")
+
+
+def journal_alone(store: ChronicleStore, spec: ViewSpec, label: Callable[..., str], story: Any, notes: Callable[..., Any],
+                  exc: Exception) -> tuple:
+    """``memory_view._capture_live``'s answer where the dialogue or task store failed after my journal answered: its marks
+    and what waits in it, no conversations and no count of them. A journal that fails here too says so itself."""
+    from ouroboros.memory_waiting import measure
+
+    log.warning("memory view: the open conversations could not be read", exc_info=True)
+    acting = store.active_marks(None)
+    waiting = ({} if spec.role in DELEGATED_FOCUS_ROLES else measure(acting, notes(store), None, store.waiting_drafts()))
+    return None, [], _capture_marks(store, spec, label, acting), waiting, acting, {
+        "state": "dialogue_unreadable", "reason": f"{type(exc).__name__}: {exc}",
+        "held": ["marks", *(["story"] if story is not None else [])]}
 
 
 def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., str], marks=None) -> List[Dict[str, Any]]:

@@ -775,17 +775,23 @@ def _scratchpad_for_context(memory: "Memory", ctx: Any = None, *, read_only: boo
     block for age or size (#918); a window too small for the core is ``memory_floor``'s
     measured fact. Blocks render through the writer's own ``render_scratchpad_markdown``, so a
     projection a failed regeneration left stale never hides an active block. With no blocks
-    (none yet, or a flat pre-block scratchpad) the file itself is the section. The fold
-    journal's reader is qualified for ``ctx``, the focus reading this section.
+    (none yet, or a flat pre-block scratchpad) the file itself is the section; blocks that could
+    not be read leave their last rendering, named as that. The fold journal's reader is
+    qualified for ``ctx``, the focus reading this section.
     """
-    # A plain read of the atomically replaced canonical file does not create the writer's lock sidecar.
-    if read_only:
-        blocks = memory._read_scratchpad_blocks_unlocked(memory.scratchpad_blocks_path(), strict=True)
-    else:
-        blocks = memory.load_scratchpad_blocks()
+    gap = ""
+    try:  # a plain read of the atomically replaced canonical file does not create the writer's lock sidecar
+        blocks = (memory._read_scratchpad_blocks_unlocked(memory.scratchpad_blocks_path(), strict=True) if read_only
+                  else memory.load_scratchpad_blocks(strict=True))
+    except (OSError, ValueError) as exc:
+        if read_only:
+            raise
+        log.warning("The scratchpad's blocks could not be read; its last rendering stands in", exc_info=True)
+        blocks, gap = [], (f"⚠️ memory/scratchpad_blocks.json could not be read at this start ({type(exc).__name__}). Below is "
+                           "its last rendered copy, which may be behind it; memory/scratchpad_journal.jsonl keeps each note.\n\n")
     if not blocks:
         flat = read_text(memory.scratchpad_path()) if read_only else memory.load_scratchpad()
-        return "memory/scratchpad.md", flat
+        return "memory/scratchpad.md", gap + flat
     return "memory/scratchpad_blocks.json", render_scratchpad_markdown(
         blocks, journal_pointer=memory.journal_path().exists(), journal_reader=memory.scratchpad_journal_reader(ctx))
 
@@ -942,25 +948,28 @@ def _connections(tool_registry: Any, task: Dict[str, Any], voice: bool = False) 
 
 
 _BASE_PROMPT_PATH = "prompts/SYSTEM.md"
-_BASE_PROMPT_FALLBACK = "You are Ouroboros. Your base prompt could not be loaded."
+_NOT_LOADED = {  # what stands in the place of a governing text that is missing, blank or not read
+    _BASE_PROMPT_PATH: "You are Ouroboros. Your base prompt could not be loaded.",
+    "BIBLE.md": "I could not load BIBLE.md, my constitution, at this start: its rules hold, they are only not before me here. "
+                "read_file(root='system_repo', path='BIBLE.md') reads it where I have that tool."}
 
 
-def _read_governance_source(env: Any, path: str, fallback: str = "") -> Tuple[str, Optional[Tuple[str, str, int, str]]]:
+def _read_governance_source(env: Any, path: str) -> Tuple[str, Optional[Tuple[str, str, int, str]]]:
     """Read a governance file once, keeping the witness of that exact capture for the send seal.
 
     The witness is ``(path, file SHA-256, normalized length, normalized SHA-256)``
-    (``model_send_seal._file_trace``). An empty prompt has none; one that cannot be
-    read or decoded has none and the capture uses the fallback text.
+    (``model_send_seal._file_trace``). One that is missing, blank or cannot be read or
+    decoded has none, and the capture says so in its place (``_NOT_LOADED``).
     """
     try:
         raw = env.repo_path(path).read_bytes()
         text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except (OSError, UnicodeError) as exc:
-        if not isinstance(exc, FileNotFoundError):  # a missing prompt stays quiet, as ``safe_read`` left it
-            log.warning("Governance source %s could not be read (%s); using fallback", path, type(exc).__name__)
-        return fallback, None
-    if not text:
-        return text, None
+        log.warning("Governance source %s could not be read (%s)", path, type(exc).__name__)
+        return _NOT_LOADED[path], None
+    if not text.strip():
+        log.warning("Governance source %s is blank", path)
+        return _NOT_LOADED[path], None
     return text, (path, hashlib.sha256(raw).hexdigest(), len(text),
                   hashlib.sha256(text.encode("utf-8")).hexdigest())
 
@@ -1002,7 +1011,7 @@ def _capture_context_core(
         _validate_declared_input_task(task)
     captured_at = utc_now_iso()  # one capture instant for the runtime fact and every snapshot label
     supplementary_messages: List[Dict[str, Any]] = []
-    base_prompt, base_prompt_source = _read_governance_source(env, _BASE_PROMPT_PATH, _BASE_PROMPT_FALLBACK)
+    base_prompt, base_prompt_source = _read_governance_source(env, _BASE_PROMPT_PATH)
     bible_md, bible_source = _read_governance_source(env, "BIBLE.md")
     from ouroboros import reference_books
 
@@ -1234,7 +1243,7 @@ def _capture_context_core(
         if not declared:  # the role line lists what this child's view loaded; a declared request has its receipt
             from ouroboros.memory_view import working_sources_line
 
-            dynamic_parts.append(working_sources_line(view_spec, view))
+            dynamic_parts.append(working_sources_line(view_spec, view, governed=bool(base_prompt_source and bible_source)))
         # A child keeps its own process memory too (owner decision 2026-09-22):
         # its execution drive holds exactly its worker rows, progress is canonical.
         own_drive = memory if context_memory is not memory else None
@@ -1395,7 +1404,7 @@ def _start_frame_texts(env: Any, memory: Memory, ctx: Any, spec: Any, connection
     from ouroboros.knowledge import OVERVIEW_TOPIC, resolve_knowledge_address
 
     root = memory.drive_root
-    texts = [("system prompt", _read_governance_source(env, _BASE_PROMPT_PATH, _BASE_PROMPT_FALLBACK)[0]),
+    texts = [("system prompt", _read_governance_source(env, _BASE_PROMPT_PATH)[0]),
              ("constitution", "## BIBLE.md\n\n" + _read_governance_source(env, "BIBLE.md")[0])]
     sections = [*build_memory_sections(memory, partition="stable", ctx=ctx, runtime_reader=True),  # as sent
                 *build_memory_sections(memory, partition="volatile", ctx=ctx)]

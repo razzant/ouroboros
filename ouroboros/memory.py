@@ -329,7 +329,8 @@ class Memory:
         write_text(path, default)
         return default
 
-    def load_scratchpad_blocks(self) -> List[Dict[str, Any]]:
+    def load_scratchpad_blocks(self, *, strict: bool = False) -> List[Dict[str, Any]]:
+        """The active blocks; [] where there are none and, unless ``strict``, where they could not be read."""
         # Lock the STABLE sidecar (not the data fd): writers atomically replace
         # the data file via rename, so an fd-lock on the data inode would
         # synchronize against an orphaned inode after a swap.
@@ -340,8 +341,10 @@ class Memory:
         try:
             fd = os.open(str(bp) + ".lock", os.O_RDONLY | os.O_CREAT, 0o644)
             _lock_sh(fd)
-            return self._read_scratchpad_blocks_unlocked(bp)
+            return self._read_scratchpad_blocks_unlocked(bp, strict=strict)
         except Exception:
+            if strict:
+                raise
             log.debug("Failed to load scratchpad blocks", exc_info=True)
             return []
         finally:
@@ -353,13 +356,13 @@ class Memory:
                     pass
 
     def _refuse_retired_flat_scratchpad(self) -> None:
-        """A flat pre-block ``scratchpad.md`` without ``scratchpad_blocks.json`` is never written over."""
+        """A flat ``scratchpad.md`` beside no blocks (``scratchpad_blocks.json`` absent, or emptied by a power loss) is never
+        written over: its notes stand there alone. One that cannot be read is no empty one: the failure is raised."""
         sp, bp = self.scratchpad_path(), self.scratchpad_blocks_path()
-        try:
-            text = "" if bp.exists() or not sp.exists() else read_text(sp).strip()
-        except Exception:
-            text = ""
-        if not text or (text.startswith("# Scratchpad\n\nUpdatedAt:") and "(empty" in text):
+        if not sp.exists() or bp.exists() and read_text(bp).strip():
+            return
+        text = read_text(sp).strip()
+        if not text or re.fullmatch(r"# Scratchpad\n\nUpdatedAt:[^\n]*\n\n\(empty[^\n]*\)", text):  # the untouched starter
             return
         append_jsonl(self.journal_path(), {
             "ts": utc_now_iso(), "type": "legacy_scratchpad_requires_manual_upgrade", "path": str(sp)})
@@ -503,7 +506,7 @@ class Memory:
         try:
             fd = os.open(str(bp) + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
             _lock_ex(fd)
-            blocks = self._read_scratchpad_blocks_unlocked(bp)
+            blocks = self._read_scratchpad_blocks_unlocked(bp, strict=True)  # another shape is not written over
             updated = mutator(blocks)
             if not isinstance(updated, list):
                 raise ValueError("scratchpad block mutator must return a list")
@@ -529,7 +532,8 @@ class Memory:
             return []
         blocks = json.loads(data) if data.strip() else []
         if strict and (not isinstance(blocks, list) or any(not isinstance(block, dict) for block in blocks)):
-            raise ValueError("Scratchpad block source is not a list of blocks")
+            raise ValueError("memory/scratchpad_blocks.json holds no list of blocks: it is left as it is until it is repaired "
+                             "(memory/scratchpad_journal.jsonl keeps each note)")
         return blocks if isinstance(blocks, list) else []
 
     def _write_scratchpad_markdown(self, blocks: List[Dict[str, Any]]) -> None:
