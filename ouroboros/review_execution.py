@@ -523,7 +523,7 @@ class SessionInvocation:
     retry_state: Optional[Dict[str, Any]] = None
     reconcile_only: bool = False
     use_thread: bool = False
-    thread_id: str = ""
+    thread_id: Optional[str] = None  # None: the checking copy's marker chooses; "" or an id: the caller's exact choice
     dispatch_stamp: Any = None
     operation_id: str = ""
     pending_invocation_checkpoint: Optional[Callable[[str], None]] = None
@@ -708,7 +708,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             if shape.investigation:  # a thread advances its own clone; a run gets a copy per operation
                 checking = session_checking(gateway, facts=checking, custody_drive=custody_drive, task_id=task_id, root=root,
                     operation_id=str(invocation.operation_id or ""), source=invocation.checking_source, shape=shape, route_id=route.route_id,
-                    thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=thread_id, delivery_facts=delivery_facts)
+                    thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=invocation.thread_id, delivery_facts=delivery_facts)
             invocation_id = custody.new_invocation_id()
             schema_asked = bool(output_schema) and effective_route_carries_schema(gateway, route.route_id)
             key = custody.idempotency_key(

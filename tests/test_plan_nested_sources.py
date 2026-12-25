@@ -1,13 +1,13 @@
 """Plan readings over genuine Git projects (#4195); no model is called and the engine is a double at its boundary."""
 from __future__ import annotations
 
-from dataclasses import replace
-from hashlib import sha256
 import json
-from pathlib import Path
 import re
 import subprocess
 import time
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -22,7 +22,7 @@ from ouroboros.tools import plan_ask
 from ouroboros.tools.plan_delivery import reading_seats
 from tests._review_session_route_shared import FakeGateway, _terminal_detail
 from tests._review_session_route_shared import fake_route as _fake_route
-from tests.test_plan_task_tool import CLEAN, _call, _own_store, _record, _slots, _user_text, _write
+from tests.test_plan_task_tool import CLEAN, _call, _own_store, _record, _reply, _slots, _user_text, _write
 from tests.test_plan_task_tool import harness as _harness
 
 harness, fake_route = _harness, _fake_route
@@ -153,34 +153,39 @@ def test_first_reading_copies_outer_tree_and_delivers_only_exact_attachment_scop
 
 
 class _Engine(FakeGateway):
-    """The engine's thread API at its boundary, scripted: a turn keeps its request and the files its copy holds when
-    the seat starts reading; every run succeeds with a clean reply."""
+    """The engine's thread API at its boundary, scripted: every seat has its own thread, a turn keeps its request and
+    the files its copy holds when the seat starts reading; a run succeeds with a clean reply unless ``details`` scripts
+    another detail or the error its read raises."""
 
     def __init__(self):
         super().__init__()
         self.engine_version = DELEGATED_REVIEW_THREAD_MIN_VERSION
-        self.threads, self.turns, self.keys = [], [], {}
+        self.threads, self.turns, self.keys, self.details = [], [], {}, {}
 
     def ask_input_limits(self):  # a 20,000-character transport text budget: the long first prompt is paged
         return {"fake-review": {"prompt_budget": 20_000}}
 
     def create_thread(self, request, *, idempotency_key):
         self.threads.append(dict(request))
-        return {"id": "thread-1"}
+        return {"id": f"thread-{len(self.threads)}"}
 
     def start_thread_turn(self, thread_id, request, *, idempotency_key):
-        area = Path(self.threads[0]["workspaceRoot"])
+        area = Path(self.threads[int(thread_id.removeprefix("thread-")) - 1]["workspaceRoot"])
         files = {path.relative_to(area).as_posix(): path.read_bytes() for path in area.rglob("*")
                  if path.is_file() and path.relative_to(area).parts[0] != ".git"}
-        self.turns.append({"request": dict(request), "area": area, "files": files})
         run_id = self.keys.setdefault(str(idempotency_key), f"run-{len(self.keys) + 1}")
+        self.turns.append({"thread": thread_id, "run": run_id, "request": dict(request), "area": area, "files": files})
         return {"runId": run_id, "turnId": f"turn-{run_id}"}
 
     def get_thread(self, thread_id):
-        return {"id": thread_id, "turns": [{"id": f"turn-{run}", "runId": run} for run in self.keys.values()]}
+        return {"id": thread_id, "turns": [{"id": f"turn-{turn['run']}", "runId": turn["run"]} for turn in self.turns
+                                           if turn["thread"] == thread_id]}
 
     def get_run(self, run_id, **_kw):
-        return _terminal_detail(CLEAN)
+        detail = self.details.get(run_id) or _terminal_detail(CLEAN)
+        if isinstance(detail, Exception):
+            raise detail
+        return detail
 
 
 @pytest.fixture
@@ -250,6 +255,88 @@ def test_a_first_ask_reaches_a_writable_thread_seat_through_the_coordinator(harn
     assert _author_state(p, project.app) == project.before and not (p / ".review-drive").exists()
 
 
+@pytest.mark.parametrize(("planned", "third"), [(False, "running"), (True, "unreadable")],
+                         ids=["reading-third-still-runs", "write-and-ask-third-cannot-be-read"])
+def test_the_next_ask_links_replies_finished_after_their_sender_died(harness, engine, monkeypatch, planned, third):
+    """#5387: three writable seats were started and their process died before its barrier, so their rows hold the
+    addresses of the starts and no run; two of the runs have finished since. With no read in between, the next ask links
+    both replies at $0 before it is composed: both seats are called on their own threads and each reads the other's
+    words, while the third stays owed and sits out until the ask after its run ends, where both read its words too.
+    Doubled: the engine at its boundary, each worker's death at its first read, the restarted body's custody session
+    and the later asks' transport."""
+    from ouroboros import process_custody, review_custody, review_execution
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.review_operation import controller_state
+
+    class WorkerLost(BaseException):
+        pass
+
+    def lose_worker(*_args, **_kw):
+        raise WorkerLost
+
+    def lose_before_barrier(*, slots, run_slot, **_kw):
+        for slot in slots:  # the real worker records, sends and binds its start, then dies at its first read of the run
+            with pytest.raises(WorkerLost):
+                run_slot(slot, f"started-{slot.slot_id}", {}, None, None)
+        raise WorkerLost
+
+    def seats(ask):
+        return {row["seat_id"]: row for row in _record(harness)["asks"][ask]["participants"]}
+
+    _repo(harness.workspace, "outer.txt", b"outer\n")
+    harness.state["slots"] = [
+        replace(slot, session_target="fake-review=fake-small", session_access="workspace_write")
+        for slot in _slots(*((seat, "fake-review=fake-small", "session") for seat in ("w1", "w2", "w3")))]
+    with monkeypatch.context() as death:
+        death.setattr(review_custody, "run_custodied_review_slots", lose_before_barrier)
+        death.setattr(review_execution, "_poll_session_terminal", lose_worker)
+        with pytest.raises(WorkerLost):
+            (_write if planned else _call)(harness.make_ctx(), ask="council", message="Which option?")
+    monkeypatch.setattr(process_custody, "current_custody_session_id", lambda: "the restarted body")
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: engine)
+    for seat, row in seats(0).items():
+        assert (row["status"], row["operation_id"]) == ("pending", f"started-{seat}"), row
+        assert row["pending_invocation_id"] and not row.get("delegated_run_id"), row
+        assert not row.get("recovery_binding"), row  # only the original prompt and START bind this pre-barrier seat
+        assert controller_state(row["review_controller"]) == "dead"
+    assert [turn["thread"] for turn in engine.turns] == ["thread-1", "thread-2", "thread-3"]
+
+    engine.details = {
+        "run-1": _terminal_detail(_reply("W1 would keep the title.")),
+        "run-2": _terminal_detail(_reply("W2 would drop the title.")),
+        "run-3": {"running": {"summary": {"state": "running"}, "lastSeq": 1},
+                  "unreadable": ClaudexorUnavailable("claudexor_unavailable", "the engine gave no answer")}[third]}
+    decisions, collect = [], plan_ask.collect_plan_participant
+    monkeypatch.setattr(plan_ask, "collect_plan_participant",
+                        lambda *args, **kw: decisions.append(kw["decide_claim"]) or collect(*args, **kw))
+    transport, cold = harness.install({}), harness.make_ctx()
+    cold.task_attempt = 2
+    text, _result = _call(cold, ask="council", message="Second look.",
+                          **({"plan": "Outline first, then add a closing slide."} if planned else {}))
+    first = seats(0)
+    assert [first[seat]["status"] for seat in ("w1", "w2", "w3")] == ["answered", "answered", "pending"], first
+    assert first["w3"]["delegated_run_id"] == "run-3" and not first["w3"].get("unresolved"), first["w3"]
+    assert "w1 in ask a1 (answered)" in text and "w2 in ask a1 (answered)" in text
+    request = transport.calls[0]["request"]
+    assert [slot.slot_id for slot in transport.calls[0]["slots"]] == ["w1", "w2"]
+    assert request.session_threads == {"w1": "thread-1", "w2": "thread-2"}
+    assert "W2 would drop the title." in request.slot_session_tasks["w1"]
+    assert "W1 would keep the title." in request.slot_session_tasks["w2"]
+    held = seats(1)["w3"]
+    assert held["status"] == "not_dispatched" and "may still be reading a1" in held["not_dispatched_reason"], held
+    assert text.count("no finished reply read yet") == 1
+
+    engine.details["run-3"] = _terminal_detail(_reply("W3 would add a chart."))
+    _call(cold, ask="council", message="Third look.")
+    assert seats(0)["w3"]["status"] == "answered"  # linked by the run id its row already held
+    assert [slot.slot_id for slot in transport.calls[1]["slots"]] == ["w1", "w2", "w3"]
+    third_ask = transport.calls[1]["request"]
+    assert third_ask.session_threads["w3"] == "thread-3"
+    assert all("W3 would add a chart." in third_ask.slot_session_tasks[seat] for seat in ("w1", "w2"))
+    assert decisions == [False] * 4  # three seats observed for the second ask, one for the third; no start was decided
+    assert (len(engine.turns), engine.start_requests, engine.cancels) == (3, [], [])  # nothing sent or stopped again
+
+
 @pytest.mark.parametrize("has_ours", [True, False], ids=["stage-2", "no-stage-2"])
 def test_an_unmerged_gitlink_freezes_at_our_side_and_leaves_the_authors_conflict(tmp_path, has_ours):
     """The copy takes stage 2 when present, otherwise it omits that path. The author's conflict and resolved link stay."""
@@ -310,6 +397,11 @@ def test_a_writable_seat_still_reading_an_earlier_ask_sits_the_next_one_out(harn
     why = reading_seats(unknown, [SimpleNamespace(seat_id="w1", slot=writer)])["w1"]
     assert "a1" in why and "outcome unknown" in why
     assert not reading_seats(unknown, [SimpleNamespace(seat_id="w1", slot=reader)])
+    # Its reply came back and only the link failed: the seat reads nothing, and the reason says so.
+    returned = {"asks": [{"ask_id": "a1", "participants": [
+        {"seat_id": "w1", "status": "pending", "settlement_deferred": True}]}]}
+    why = reading_seats(returned, [SimpleNamespace(seat_id="w1", slot=writer)])["w1"]
+    assert "its reply to a1 returned but was not linked yet" in why and "still be reading" not in why
 
     # Read-only configuration alone isn't proof of an in-place read if the turn retained the same checking thread.
     old = {"seat_id": "w1", "status": "answered", "slot": plan_ask.frozen_seat(writer), "review_thread_id": "copy-thread"}
@@ -322,9 +414,9 @@ def test_a_writable_seat_still_reading_an_earlier_ask_sits_the_next_one_out(harn
 
 
 def test_a_continued_read_only_turn_holds_the_copy_by_the_thread_its_ask_chose(harness):
-    """#4195: a read-only turn that continues the checking copy's thread still reads that copy. Its row keeps the
-    thread chosen when its ask was prepared, apart from the one a reply reports, so neither a later answer to an
-    earlier ask nor an empty pending echo moves it: the writable seat sits out until that turn settles. Rewritten
+    """#4195: a read-only turn that an earlier version sent into the checking copy's thread still reads that copy. Its
+    row keeps the thread chosen when its ask was prepared, apart from the one a reply reports, so neither a later answer
+    to an earlier ask nor an empty pending echo moves it: the writable seat sits out until that turn settles. Rewritten
     copies of the row: another thread holds nothing, and a continued row recorded before the field may still read."""
     from ouroboros.tools.plan_review_runtime import _plan_row_from_actor
 
@@ -339,8 +431,10 @@ def test_a_continued_read_only_turn_holds_the_copy_by_the_thread_its_ask_chose(h
     _call(ctx, ask="council", message="a writable turn binds its copy's thread")
     harness.state["slots"] = [reader]
     sub.answers["w1"] = {"operation_state": "in_flight"}
-    _call(ctx, ask="council", message="read-only, still reading")
-    _call(ctx, ask="council", message="read-only again")
+    with harness.monkeypatch.context() as earlier:  # it continued the thread the last answer named, whoever wrote there
+        earlier.setattr(rc, "next_turn_thread", lambda *_args: ("copy-thread", {}))
+        _call(ctx, ask="council", message="read-only, still reading")
+        _call(ctx, ask="council", message="read-only again")
     assert [call["request"].session_threads for call in sub.calls] == [{}, {"w1": "copy-thread"}, {"w1": "copy-thread"}]
     rows = [ask["participants"][0] for ask in _record(harness)["asks"]]
     assert [(row["status"], row["continued_thread"], row["review_thread_id"]) for row in rows] == [

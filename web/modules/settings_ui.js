@@ -651,7 +651,7 @@ export async function resetAllData({ onAccepted } = {}) {
             await openConfirmDialog({
                 title: res.ok ? 'Reset could not be confirmed' : 'Reset did not start',
                 body: data.error ? '{error}' : 'Check the result in Settings → Host computer → About before trying again.',
-                bodyParams: data.error ? { error: data.error } : null,  // the server's own words, never a label
+                bodyParams: data.error ? { error: { own: data.error, said: 'server' } } : null,
                 alert: true,
             });
         }

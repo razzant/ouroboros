@@ -574,7 +574,7 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
         } catch (error) {
             const conflict = error?.status === 409 && error?.body?.code === 'place_revision_conflict';
             say(slot, conflict ? { text: tr('places.conflict', 'Changed elsewhere; your text is kept.'), tone: 'warn' }
-                : refused(error) || errorWords(error, { authored: true }));
+                : refused(error) || errorWords(error, { authored: 'server' }));
         }
         try {
             await refresh();

@@ -360,11 +360,11 @@ def _dispatch_tool_batch(limit: _RoundLimitContext, tools: ToolRegistry, tool_ca
             fit_candidate=functools.partial(_measure_tool_result_batch, tools._ctx, next_send=limit, trial_money={},
                 round_id=f"{limit.accumulated_usage.setdefault('execution_id', new_execution_id())}:round:{limit.round_idx}"),
             **({"ended_by": ended_by} if ended_by is not None else {}))  # an ordinary batch's call stays as it was
-    except BudgetExceeded:
-        working_checkpoint.save_or_log(limit, "post_batch")  # its pause may wait for what still runs: a death there keeps them
-        raise
-    except ModelWaitInterrupted as error:
-        if not pause_control_kind(error):
+    except (BudgetExceeded, BillingAuthorityUnavailable, ControlAuthorityUnavailable, ModelWaitInterrupted) as error:
+        pause = "money" if isinstance(error, BudgetExceeded) else pause_control_kind(error)
+        if pause in ("money", "authority"):  # it may wait for what still runs: a death there keeps the closed results
+            working_checkpoint.save_or_log(limit, "post_batch")
+        if not pause or not isinstance(error, ModelWaitInterrupted):
             raise
         # Call IDs are closed. Save this batch on the selected rail, never retry
         # a tool's work as if Main were still before its own model send.
@@ -859,6 +859,7 @@ def _load_working_recovery(ctx: Any, messages: List[Dict[str, Any]]) -> Dict[str
     replaces retires once restored (``run_llm_loop``), never before."""
     from ouroboros.working_checkpoint import load_recovery
 
+    kept, ctx._start_recovery = getattr(ctx, "_start_recovery", None) or {}, None  # this worker's read before the build
     try:
         state = load_recovery(ctx)
         if not state and getattr(ctx, "working_recovery", None) is not None:
@@ -866,6 +867,8 @@ def _load_working_recovery(ctx: Any, messages: List[Dict[str, Any]]) -> Dict[str
         return state
     except Exception as exc:
         log.warning("Working recovery source unusable for %s", getattr(ctx, "task_id", ""), exc_info=True)
+        if kept.get("_working_handoff") and kept["_working_handoff"] == getattr(ctx, "working_recovery", None):
+            return kept  # verified then, from the same source: a read that fails now takes nothing from it
         ctx.working_recovery = None  # a lost source still precedes this start
         from ouroboros.external_runs import ANY_MAY_STILL_RUN  # this door can name no run of the lost work
         messages.append({"role": "user", "content": (

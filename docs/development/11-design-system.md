@@ -83,6 +83,7 @@ The overlay (`i18n.js`) translates the English words of the page where they stan
 - **A phrase that holds a value** goes through `fmt('Use {name} in rotation', { name })`, and you escape the result as usual. Its template is what gets translated, wherever the phrase stands. When the language changes, the phrase is said again in place if it stands whole: alone, between ` · `, or inside another `fmt`. If the value is itself a word of the page, pass it as `{ date: { own: '3 Nov' } }`, or it stays English inside the phrase.
 - **A phrase next to other words** is joined to them by ` · `, as a sentence of its own or inside one more `fmt`. Joined in any other way, the whole line counts as a new label. A sentence of the page that stands beside a phrase as a sentence of its own goes through `tx`; inside another `fmt` pass it as `{ own: … }`, and between ` · ` leave it as it is.
 - **A bare name, path, id or error text** stands in an element marked `data-i18n-authored`, because its text alone does not tell it from a label. `setResult` takes `authored` for this, and `showToast` takes `translate: false`. A name in a link or in bold type inside a sentence gets the mark too. Put no unmarked phrase made by `fmt` there, or the overlay never asks for the words around it.
+- **An answer of the server** stands in an element marked `data-i18n-server`. `setResult` takes `authored: 'server'` for this, `errorWords` hands it on, and `showToast` takes `translate: 'server'`. Inside a phrase it is the value `{ own: text, said: 'server' }`, which `failureValue` makes of an error. The page asks for such a sentence as the server's, and the server gives it to the translator only if the host's own files spell the whole of it. So a fixed refusal is translated, and one with a name in it stays as it came. An answer of a skill keeps the mark of the item above.
 - **A name in the `title`, `aria-label` or `placeholder`** of an element whose own words are translated is left alone if you mark that element `data-i18n-skip-attrs`, which covers all three at once.
 - **Words that a screen composes itself** and says again when the language changes stand in an element marked `data-i18n-skip`. The `title` and `aria-label` of that element are still translated.
 
@@ -108,7 +109,7 @@ The words for a question's state are kept once in the browser, `STATUS` in `ques
 
 **The host decides what waits for the owner.** It stamps `requires_owner_action` on a wait for model access, such as an account needing a new sign-in. Read this field, never the displayed reason. `main_waiting.js` owns the amber pill and the System rows of works that cannot go on without the owner. A wait that ends by itself gets no such row. On the host, ask `current_stop` and `stop_presentation` in `ouroboros/work_stop.py` whether stopped work can be resumed and why it stopped. If saved work cannot go on for a technical reason, record that in `continuation_refusal` and never as a stop.
 
-The tests are `tests/test_main_decisions.py`, `tests/test_main_question_lifecycle.py`, `web/tests/main_decisions.test.js`, `web/tests/question_mirrors.test.js` and, in Chromium and WebKit, `tests/test_main_shared_state_browser.py` and `tests/test_main_answer_census_first_browser.py`.
+The tests are `tests/test_main_decisions.py`, `tests/test_main_question_lifecycle.py`, `web/tests/main_decisions.test.js`, `web/tests/question_mirrors.test.js` and, in Chromium and WebKit, `tests/test_main_shared_state_browser.py` and `tests/test_main_answer_census_first_browser.py`. No CI job runs the last one, so run it yourself (chapter 14, "Pytest marker lanes").
 
 **A Project's result in Main.** When a root task in a Project ends and the Project still has its room, Main gets a row about it in two cases: the work ran in the worker pool, or it began in Main as a direct turn, an answer given in the chat itself, and moved to the Project. A copy that is already owed is delivered even if the Project is deleted meanwhile. An ordinary reply in the Project's own room stays there, and a run that finished without a message tells nobody (DESIGN "Project completion mirror").
 
@@ -116,7 +117,7 @@ If the mind wrote a final answer, the row carries it whole in `completion_answer
 
 On the server three rules keep such a message from being lost or shown in the wrong room (ARCHITECTURE §3.1 "Main rows and host-stamped card rows"). Save the destination room of a question or result before anybody sees it, and keep that room if the work later moves to a Project. Count delivery as done only once its row is stored in chat history; until then the task record keeps the complete message, because the bounded list of retries may drop it. If nobody can tell whether the first sending succeeded, record that and do not send again.
 
-The tests are `tests/test_project_completion_mirror.py`, `tests/test_quiz_delivery_recovery.py`, `tests/test_main_terminal_delivery.py`, `web/tests/chat_plain_system_rows.test.js` and, for the way from Main into the Project, `tests/test_main_materials_browser.py`.
+The tests are `tests/test_project_completion_mirror.py`, `tests/test_quiz_delivery_recovery.py`, `tests/test_main_terminal_delivery.py`, `web/tests/chat_plain_system_rows.test.js` and, for the way from Main into the Project, `tests/test_main_materials_browser.py`, which no CI job runs.
 
 **The reader for files and pictures.** `document_reader.js` opens a text file or a picture over the chat (DESIGN "Document reading"). It never reads a path on the disk, only the message's own copy: the content sent with it live, a saved artifact of the task, the owner's upload as it is stored now, without a new hash, or the source that a picture's tile shows.
 
@@ -200,7 +201,7 @@ Keep the question and the effect of a critical action in one function that recei
 - Close a menu before its action opens a dialog, so the dialog can return focus to the control that opened the menu.
 - Bind a message field to its Send button with `bindEnterSubmit`, and add no second way to send and no handler for all text fields. The checks behind the button then decide what goes out, and a held key sends once. The composer passes its own send function so `/panic` goes out even while the button is disabled. Multiline fields that are not messages keep Enter for a new line (DESIGN §3 "Controls and editable choices").
 
-`web/tests/ui_interactions.test.js` pins keys, focus, geometry and cleanup, and `tests/test_ui_quiz_comment_only_browser.py` types into real fields.
+`web/tests/ui_interactions.test.js` pins keys, focus, geometry and cleanup, and `tests/test_ui_quiz_comment_only_browser.py`, which no CI job runs, types into real fields.
 
 ### Declarative widgets
 

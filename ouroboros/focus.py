@@ -22,7 +22,7 @@ def normalize_focus(text: Any, source_ref: Any = None, *, task_id: str = "", aut
     if not body:
         raise ValueError("focus text is required")
     if len(body) > _MAX_TEXT:
-        raise ValueError(f"focus text exceeds {_MAX_TEXT} characters")
+        raise ValueError(f"text has {len(body)} characters, {len(body) - _MAX_TEXT} more than the {_MAX_TEXT} of a focus")
     row = {
         "text": body,
         "authored_at": str(authored_at or utc_now_iso()),

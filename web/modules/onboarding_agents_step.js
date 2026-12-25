@@ -143,8 +143,8 @@ export function onboardingSettingsDraft({
         // The saved legacy address, so readiness and discovery read the pair the runtime reads;
         // no wizard field edits it, and completion keeps the saved value.
         ...(clean(state.legacyCompatibleBaseUrl) ? { OPENAI_BASE_URL: clean(state.legacyCompatibleBaseUrl) } : {}),
-        ...Object.fromEntries(budgetFields.filter((field) => state[field.stateKey] !== '').map(
-            (field) => [field.settingKey, Number(state[field.stateKey] || 0)],
+        ...Object.fromEntries(budgetFields.map(  // a limit blanked here asks for the default; one left out keeps the saved
+            (field) => [field.settingKey, state[field.stateKey] === '' ? '' : Number(state[field.stateKey] || 0)],
         )),
         OUROBOROS_SKILLS_REPO_PATH: clean(state.skillsRepoPath),
         LOCAL_MODEL_SOURCE: clean(state.localSource),
@@ -164,14 +164,18 @@ export function onboardingSettingsDraft({
     };
 }
 
-/** The draft as setup sends it. The blank fields of a provider that neither it nor an earlier Start of this page changed
- *  from the form as it `opened` are left out: they say nothing of a key saved meanwhile in another window, and the
- *  server keeps what is saved for a field the body does not name. */
-export function withoutUntouchedBlanks(draft, opened, starts) {
+const RIGHTS_AND_LIMITS = ['OUROBOROS_RUNTIME_MODE', 'TOTAL_BUDGET', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_SKILLS_REPO_PATH'];
+
+/** The draft as setup sends it, without what neither it nor an earlier Start of this page changed from the form as it
+ *  `opened`: that says nothing of a choice saved meanwhile in another window, and the server keeps what is saved for a
+ *  field the body does not name. So go the access level, the limits, the skills folder and a provider's blank fields. */
+export function ownChanges(draft, opened, starts) {
     const text = (form, key) => String(form[key] ?? '').trim();
-    const untouched = PROVIDER_CARDS.map((card) => [...card.fields, card.consent].flatMap((field) => field?.settingKey ?? []))
-        .filter((keys) => keys.every((key) => [draft, ...starts].every((form) => text(form, key) === text(opened, key)))).flat();
-    return Object.fromEntries(Object.entries(draft).filter(([key]) => text(draft, key) || !untouched.includes(key)));
+    const untouched = (keys) => keys.every((key) => [draft, ...starts].every((form) => !(key in form) || text(form, key) === text(opened, key)));
+    const left = [...RIGHTS_AND_LIMITS.filter((key) => untouched([key])),
+        ...PROVIDER_CARDS.map((card) => [...card.fields, card.consent].flatMap((field) => field?.settingKey ?? []))
+            .filter(untouched).flat().filter((key) => !text(draft, key))];
+    return Object.fromEntries(Object.entries(draft).filter(([key]) => !left.includes(key)));
 }
 
 /** Settings' local-only Fallback (`initialState.localFallbackOnly`) reads as Main's local label, which is no saved chain:

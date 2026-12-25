@@ -446,8 +446,8 @@ test('a line that names a thing among the page\'s words asks for the words one b
 test('a failure quoted in a phrase says the page\'s own reason in the interface\'s language and the server\'s as it came', () => {
     const server = Object.assign(new Error('409'), { status: 409, body: { error: 'quill refused it' } });
     assert.deepEqual([failureSentence(new TypeError('x')), failureSentence(server)], ["Couldn't reach Ouroboros.", 'Quill refused it.']);
-    const { page, asked } = overlaid(() => [new TypeError('x'), server].map((error) => `<p>${fmt('Not read: {reason}', { reason: failureSentence(error) })}</p>`).join(''),
+    const { page, asked, server: said } = overlaid(() => [new TypeError('x'), server].map((error) => `<p>${fmt('Not read: {reason}', { reason: failureSentence(error) })}</p>`).join(''),
         { ...RUSSIAN, entries: { "Couldn't reach Ouroboros.": { text: 'Ouroboros не отвечает.' } } });
     assert.deepEqual(page.querySelectorAll('p').map((line) => line.textContent), ['Not read: Ouroboros не отвечает.', 'Not read: Quill refused it.']);
-    assert.deepEqual(asked, ['Not read: {reason}']);
+    assert.deepEqual([asked, said], [['Not read: {reason}'], ['Quill refused it.']], 'whose words they are goes with them');
 });

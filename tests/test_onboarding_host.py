@@ -213,7 +213,7 @@ def test_first_run_onboarding_is_presented_only_after_the_gateway_is_healthy():
     # Presented against the AUTHORITATIVE bound port, and only once healthy.
     call_at = src.index("_present_first_run_onboarding(")
     call = src[call_at:call_at + 160]
-    assert "onboarding_settings, actual_port" in call
+    assert "onboarding_settings, at[1]" in call
     assert "headless=_headless" in call
     assert "if server_ready and onboarding_required" in src
     # The pre-server wizard window is gone for good.
@@ -399,7 +399,7 @@ def test_a_ready_setup_endpoint_keeps_the_process_identity_and_excludes_stop(mon
     process = types.SimpleNamespace(poll=lambda: None)
     shutdown = threading.Event()
     monkeypatch.setattr(launcher, "_agent_proc", process)
-    monkeypatch.setattr(launcher, "_generation_port", 8765)
+    monkeypatch.setattr(launcher, "_generation_at", ("127.0.0.1", 8765))
     monkeypatch.setattr(launcher, "_agent_stopping", None)
     monkeypatch.setattr(launcher, "_agent_start", None)
     monkeypatch.setattr(launcher, "_shutdown_event", shutdown)

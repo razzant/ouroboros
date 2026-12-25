@@ -454,7 +454,7 @@ class TestReviewEnforcementModes:
         result = review._run_unified_review(ctx, "version update", repo_dir=ctx.repo_dir)
         assert result is None
         assert any(
-            isinstance(w, str) and "preflight warning (it does not stop the commit)" in w.lower()
+            isinstance(w, str) and w.startswith("Preflight warning (commit_reviewed refuses until this check passes): ")
             for w in ctx._review_advisory
         )
 

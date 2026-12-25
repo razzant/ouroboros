@@ -244,7 +244,8 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
         return ({"lead": {"source": "main"}}, "That Project's model runs on a server engine not confirmed or not available for work "
                 "from a messenger: this work runs on Main's model.") if own else ({}, "")
     if not basis and not cyber_pro(ctx):
-        raise ValueError("A model requires your human's verified owner_words: their exact words, the label they pressed or its row address.")
+        raise ValueError("Nothing was scheduled: outside Cyber Pro a model is your human's choice. Cite them in owner_words (their "
+                         "exact words, the label they pressed or its row address), or leave model out: the work then takes the room's.")
     choice, note = resolve_model(model, model_as_typed=model_as_typed)
     if refusal := work_choice_refusal(canonical_data_root(ctx), "", choice["model"], choice["use_local"],
                                       project_id=eff_pid, consciousness=is_cons, place=place, main_chat=not place):

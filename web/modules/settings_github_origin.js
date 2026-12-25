@@ -6,9 +6,9 @@ import { setResult } from './ui_primitives.js';
 
 export const GITHUB_CODE_PATH = 'accounts/github-code';
 
-// What went wrong: a server's or the browser's words as they came (marked), the page's own as its words.
+// What went wrong: the server's sentence or the browser's words (marked), the page's own as its words.
 const failureOf = (error, otherwise) => ({ text: error?.body?.error || error?.message || otherwise,
-    authored: error?.status !== undefined || error instanceof TypeError });
+    authored: error?.status !== undefined ? 'server' : error instanceof TypeError });
 
 // Only a whole GitHubOriginStatus can distinguish an unreadable status from no code copy.
 function isWholeStatus(state) {

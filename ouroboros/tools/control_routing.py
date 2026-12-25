@@ -599,7 +599,7 @@ def _start_task(
         return effort_error
     goal = str(objective or "").strip()
     if not goal:
-        return "⚠️ TOOL_ARG_ERROR (start_task): objective is required"
+        return "⚠️ TOOL_ARG_ERROR (start_task): objective is empty: say there what the work must accomplish. Nothing was scheduled."
     if refused := _start_refusal(ctx, mine, owner_words=owner_words, owner_source=owner_source, destination=destination):
         return refused
     model_basis, cite_error = cited_owner_basis(ctx, owner_words, call_speech=bool(model))
