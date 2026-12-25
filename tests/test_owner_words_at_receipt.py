@@ -33,8 +33,8 @@ def _fresh_custody_memo():
 
 def _tree(tmp_path):
     """A running root with a nanny, a scheduled grandchild not yet started and a settled helper; the nanny's live
-    session, its session on a route with no live input, a review's session, the root's own session and a foreign
-    tree's session; my human's row accepted in Main. Returns ``(row, address)``."""
+    session, its session on a route with no live input, a review's session and the system review's it asked for, the
+    root's own session and a foreign tree's session; my human's row accepted in Main. Returns ``(row, address)``."""
     row = {"chat_id": 1, "direction": "in", "ts": "2026-11-09T10:00:00+00:00", "text": "Add the charts too",
            "client_message_id": "m-1"}
     dialogue_store.append(tmp_path, "chat", row)
@@ -46,6 +46,7 @@ def _tree(tmp_path):
     _open_run(tmp_path, "run-live")
     _open_run(tmp_path, "run-deaf", route_id="deaf-route")
     _open_run(tmp_path, "run-review", source="review_substrate")
+    _open_run(tmp_path, "run-system", source="deep_self_review")
     _open_run(tmp_path, "run-root", task_id="t-root")
     _open_run(tmp_path, "run-foreign", task_id="t-other", root_task_id="t-other")
     return row, format_address(row_address(row))
