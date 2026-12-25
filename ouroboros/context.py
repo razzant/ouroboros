@@ -593,7 +593,6 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
                 s for s in VALID_WRITE_SURFACES
                 if s not in refused and get_allow_mutative_subagents(s, source_is_system_repo=copy_source_is_system)
             ),
-            "write_surfaces": sorted(VALID_WRITE_SURFACES),
             "web_search_backend": runtime_setting("OUROBOROS_WEBSEARCH_BACKEND", "auto"),
             "web_search_route": resolve_web_search_route(),
             "main_web_search": {
@@ -601,8 +600,8 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
                 "engine": runtime_setting("OUROBOROS_MAIN_WEB_SEARCH_ENGINE", "auto"),
             },
             "note": (
-                "mutative_subagent_surfaces lists acting write_surface values this work may schedule, "
-                "by its own rights and the settings; a start still checks target, limits and room. "
+                "mutative_subagent_surfaces: what this work may schedule of self_worktree (another folder can differ), "
+                "external_workspace, genesis; a start still checks target, limits and room. "
                 "Check it before declining acting subagents."
             ),
         }

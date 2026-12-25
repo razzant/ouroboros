@@ -28,10 +28,10 @@ promotion_host = _promotion_host
 
 _MAP_ROWS = (
     "## Body map", "The map of my body.",
-    "### Section A\nSource: `docs/architecture/01-section-a.md`\nWhat section A gives me.",
-    "### Section B\nSource: `docs/architecture/02-section-b.md`\nWhat section B gives me.",
+    "### Section A\n`docs/architecture/01-section-a.md`\nWhat section A gives me.",
+    "### Section B\n`docs/architecture/02-section-b.md`\nWhat section B gives me.",
     "### Reference Atlas\n- `docs/DEVELOPMENT.md` — how a change is made.",
-    "### Development handbook chapters\n`docs/development/<name>.md`:\n01-review: Review",
+    "### Development handbook chapters\n`docs/development/<name>.md`:\n01-review",
 )
 HANDBOOK = "## DEVELOPMENT.md\n\n"
 REQUIRED = {"task_contract": {"context_requires_development": True}}
@@ -466,7 +466,7 @@ def test_promoted_self_body_requirement_reaches_the_contract_and_context_without
         content = messages[0]["content"]
         first = first or content[0]
         # One governance block for every task: the Map names the handbook's chapters, the flag preloads none.
-        assert content[0] == first and "`docs/development/<name>.md`:\n01-review: Review" in content[0]["text"]
+        assert content[0] == first and "`docs/development/<name>.md`:\n01-review" in content[0]["text"]
         assert "## Body map" in content[0]["text"] and "Read every source before committing." not in content[0]["text"]
         handbook = [block for block in content if block["text"].startswith("## DEVELOPMENT.md\n")]
         assert len(handbook) == int(required)
@@ -485,7 +485,7 @@ def test_promoted_self_body_requirement_reaches_the_contract_and_context_without
         assert child["task_contract"][field] is bool(flag)
         child_messages, _cap = build_llm_messages(env=env, memory=memory, task=child)
         child_content = child_messages[0]["content"]
-        assert "## Body map" in child_content[0]["text"] and "`docs/development/<name>.md`:\n01-review: Review" in child_content[0]["text"]
+        assert "## Body map" in child_content[0]["text"] and "`docs/development/<name>.md`:\n01-review" in child_content[0]["text"]
         assert "context_requires_development" not in child["task_contract"]  # no descendant inherits the requirement
         assert not any(block["text"].startswith("## DEVELOPMENT.md\n") for block in child_content)
     assert len(events) == len(host.pending) == 4 and not host.attempts
