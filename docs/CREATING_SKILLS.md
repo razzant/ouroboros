@@ -506,13 +506,11 @@ flowchart LR
   rebuilds it; until then the skill's Python is refused, never swapped for another interpreter. Creating or replacing a
   host venv invalidates its old dependency fingerprint before changing the venv, so a retry still installs the packages
   if interrupted after creation or pip seeding.
-  In-process extension scopes are non-reentrant: no-dependency handlers of
-  DIFFERENT skills share a read lease and overlap, the handlers of ONE skill
-  run one at a time (your callbacks stay sequential, as under the old
-  exclusive lock), and a dependency-bearing handler owns an exclusive lease
-  through import, handler waits and cleanup. The async form polls
-  cooperatively, so it never blocks the ASGI loop; nested scopes and
-  unwrapped child work remain unsupported rather than inheriting a lease.
+  Within one process the handlers of ONE skill run one at a time (your callbacks
+  stay sequential); handlers of different skills overlap. A skill with packages of
+  its own gets a process per call, and such calls can overlap: guard the files they
+  share. The async form polls cooperatively, so it never blocks the ASGI loop. The
+  turn is not re-entrant, and work a handler leaves running behind it holds none.
   A live conversation session (`register_live_conversation`) lasts minutes and, like a
   supervised task, is not one of these handlers: your routes answer while it runs, and
   a second call can run beside it, so guard state that both sessions write.
@@ -674,7 +672,10 @@ returned zero. Manual dependencies do not acquire a new universal probe gate.
 
 For `type: extension`, any reviewed isolated dependency env is kept out of
 `server.py`: `plugin.py` cataloging and tool/route/WS handlers run in a
-short-lived child process with the skill's payload and isolated env. Child
+short-lived child process with the skill's payload and isolated env. Its packages
+are loaded once and stay for that call: what one of them remembers in `register()` is
+still there in the handler, a streamed answer and `on_unload`. Libraries the program
+itself loaded before your plugin (`starlette`, `anyio`, `yaml`) stay the program's. Child
 crashes surface as tool errors, HTTP 502 responses, or WebSocket log messages;
 the server and WebSocket stay alive. Opaque native files shipped directly in the
 payload are still review-sensitive; if such a marker exists, the runtime also
@@ -1008,7 +1009,7 @@ calls and runtime behaviours:
 | `supervised_task` | The skill may register an in-process host-supervised async task. It runs on the shared host extension loop, not the HTTP loop. |
 | `companion_process` | The skill may register a manifest-declared companion subprocess supervised by the host. |
 | `subscribe_event` | The skill may subscribe to manifest-declared host event topics such as `chat.outbound` or `skill.lifecycle`. An async subscriber runs on the shared host extension loop; a synchronous subscriber runs on the publisher's thread. Chat topics require owner permission grants; `skill.lifecycle` does not. |
-| `inject_chat` | With the owner's `inject_chat` grant, `POST /chat/inject` accepts text, an inline image or `attachments` (`[{path, name?, mime?}]`: up to 25 regular files confined to the skill's state root, copied without the former 50 MiB cap to `data/uploads` and staged for the task; file-only messages need no text). `chat_id` is the chat's own number, never one of 2^40 to 2^41 - 1: those are place rooms, which Main does not show. The bundled Telegram owner bridge may send a failed download as `{name, mime?, size?, unavailable, limit_bytes?}` instead of a file (`unavailable` is `too_large` or `download_failed`), without a path or bytes and with an optional caption. Optional `reply_to` names a row or `task:<task_id>` as a reference (routing only for the bundled [Telegram bridge](../skills/telegram/SKILL.md)'s Project Reply). For one authored row, sibling `reply_excerpt: {text, start_utf16}` is the sender’s rendered citation (CLIENT_CONTRACT §5). Optional `ui_control` (`{name}`) marks text one of the skill's controls composed (an inline button's command): the press is the owner's and the words are not, so the host writes no owner message for it (it takes no `client_message_id`; `owner_text`, malformed or combined: `400`). The same grant lets the skill relay the owner's decision-card answer through `POST /chat/decision` (`{request_id, decision_id, option_index?, comment?}`, the `POST /api/decisions` contract); only the bundled Telegram bridge may add `surface` (`{kind: "telegram", conversation_id, bot_id}`) to retain the reply address of a late answer (other skills: 400; malformed: ignored), and `attachments` (one `/chat/inject` item: its parked file or failed-download fact) so a Reply answers with its file and verbatim caption, or the file alone (other skills: 400). The host stores it like any owner upload and records it only with that request's own winner: a replayed request or a losing one keeps no copy, and the answer reaches the asking work with the file staged or the reason it never arrived. The bridge's `{request_id, decision_id, rejoin: true}` reads, writing and delivering nothing, whether that very request is the recorded answer (200 with the receipt a replay returns, else 404 `request_not_recorded`; 503 when unreadable): the first lookup of an ordinary Reply to a question is the read that decides receiving, and only an authoritative `request_not_recorded` for an open question lets the bridge receive the file — an unreadable or unreachable read downloads and submits nothing, sends one notice that the receipt could not be confirmed and never replays that question by itself, while ordinary polling goes on; a redelivered update rejoins its answer without receiving it again, a known answered or closed card is final before any download, and an unknown outcome is settled by request, never by equal words or bytes. A message that carries a `client_message_id` becomes an addressable operation: the host answers with its `operation_ref` (`<chat_id>:<client_message_id>`) on 202, 200 and 504; a repeated delivery of the same message — matching words, ordered attachments (byte identity or delivery failure facts), Reply address, and excerpt text and UTF-16 offset — rejoins it instead of enqueueing again (a different message under a reused id is refused with 409; a `reply_excerpt` with no readable authored source with 400, named or not); `503` with `code: "not_accepted"` allows the same delivery to retry, not a delivery with unknown outcome; an inline image and the attachments also appear in the owner's chat bubble from the host's stored copy, while the image still reaches the model as before (inline bytes that are not a proven image are kept as an ordinary file and never sent as an image; base64 over 50 MiB decoded is refused with 413); `GET /chat/operations/{operation_ref}` reports the skill's own accepted message (`pending`, `running` with its task or turn, the durable answer (a host notice's is its phrase, with its `notice`: code, step, raw details and line), a terminal task status, or `lost` after a host restart or when the host's own acceptance write failed); and `POST /chat/cancel` (`{operation_ref, reason?}`) runs the existing cancellation owner on work that message started, answering `cancelled`, `already_terminal`, `unresolved` or `cancel_unsupported` — never a cancellation that did not happen. |
+| `inject_chat` | With the owner's `inject_chat` grant, `POST /chat/inject` accepts text, an inline image or `attachments` (`[{path, name?, mime?}]`: up to 25 regular files confined to the skill's state root, copied without the former 50 MiB cap to `data/uploads` and staged for the task; file-only messages need no text). `chat_id` is the chat's own number, never one of 2^40 to 2^41 - 1: those are place rooms, which Main does not show. The bundled Telegram owner bridge may send a failed download as `{name, mime?, size?, unavailable, limit_bytes?}` instead of a file (`unavailable` is `too_large` or `download_failed`), without a path or bytes and with an optional caption. Optional `reply_to` names a row or `task:<task_id>` as a reference (routing only for the bundled [Telegram bridge](../skills/telegram/SKILL.md)'s Project Reply). For one authored row, sibling `reply_excerpt: {text, start_utf16}` is the sender’s rendered citation (CLIENT_CONTRACT §5). Optional `ui_control` (`{name}`) marks text one of the skill's controls composed (an inline button's command): the press is the owner's and the words are not, so the host writes no owner message for it (it takes no `client_message_id`; `owner_text`, malformed or combined: `400`). The same grant lets the skill relay the owner's decision-card answer through `POST /chat/decision` (`{request_id, decision_id, option_index?, comment?}`, the `POST /api/decisions` contract); only the bundled Telegram bridge may add `surface` (`{kind: "telegram", conversation_id, bot_id}`) to retain the reply address of a late answer (other skills: 400; malformed: ignored), and `attachments` (one `/chat/inject` item: its parked file or failed-download fact) so a Reply answers with its file and verbatim caption, or the file alone (other skills: 400). The host stores it like any owner upload and records it only with that request's own winner: a replayed request or a losing one keeps no copy, and the answer reaches the asking work with the file staged or the reason it never arrived. The bridge's `{request_id, decision_id, rejoin: true}` reads, writing and delivering nothing, whether that very request is the recorded answer (200 with the receipt a replay returns, else 404 `request_not_recorded`; 503 when unreadable): the first lookup of an ordinary Reply to a question is the read that decides receiving, and only an authoritative `request_not_recorded` for an open question lets the bridge receive the file — an unreadable or unreachable read downloads and submits nothing, sends one notice that the receipt could not be confirmed and never replays that question by itself, while ordinary polling goes on; a redelivered update rejoins its answer without receiving it again, a known answered or closed card is final before any download, and an unknown outcome is settled by request, never by equal words or bytes. A message that carries a `client_message_id` becomes an addressable operation: the host answers with its `operation_ref` (`<chat_id>:<client_message_id>`) on 202, 200 and 504; a repeated delivery of the same message — matching words, ordered attachments (byte identity or delivery failure facts), Reply address, and excerpt text and UTF-16 offset — rejoins it instead of enqueueing again (a different message under a reused id is refused with 409; a `reply_excerpt` with no readable authored source with 400, named or not); `code: "not_accepted"` (`503` before the chat opens or while the store is busy, `429` past a rate or in-flight limit) wrote and started nothing: the same delivery may be sent again, unlike one with an unknown outcome; an inline image and the attachments also appear in the owner's chat bubble from the host's stored copy, while the image still reaches the model as before (inline bytes that are not a proven image are kept as an ordinary file and never sent as an image; base64 over 50 MiB decoded is refused with 413); `GET /chat/operations/{operation_ref}` reports the skill's own accepted message (`pending`, `running` with its task or turn, the durable answer (a host notice's is its phrase, with its `notice`: code, step, raw details and line), a terminal task status, or `lost` after a host restart or when the host's own acceptance write failed); and `POST /chat/cancel` (`{operation_ref, reason?}`) runs the existing cancellation owner on work that message started, answering `cancelled`, `already_terminal`, `unresolved` or `cancel_unsupported` — never a cancellation that did not happen. |
 | `presence` | A reviewed transport skill may submit authenticated non-owner conversation events to the Host Service Presence boundary and poll only their correlated late work. Requires an explicit content-hash-bound owner grant. |
 | `notify_owner` | The skill may tell the owner one thing through `POST /notify` after an explicit owner permission grant (see "Telling the owner something" below): one bounded plain sentence the host shows in the owner's chat as a System row signed with the skill's name. It wakes no model; narrower than `inject_chat`. |
 | `project_notice` | With the owner's grant, the skill may leave one signed line in an open Project it names through `POST /project-notice` (see "Leaving a note in a Project" below). It wakes no model and is not mirrored. |
@@ -1132,10 +1133,12 @@ stays an ordinary row.
 Some settings keys are protected: the provider, GitHub and network keys of `FORBIDDEN_SKILL_SETTINGS`
 (`ouroboros/contracts/plugin_api.py`) and `TELEGRAM_BOT_TOKEN`. These keys are NEVER
 forwarded to a skill by default, even when listed in
-`env_from_settings`. Custom secret keys stored in Settings → Accounts and keys
+`env_from_settings`. Custom secret keys stored in Settings → Accounts and keys, and `MCP_SERVERS`, whose rows hold
+the owner's tokens and sign-in headers,
 are treated the same way; such a key joins a skill's request once it is saved, so a newly saved key is missing
 until the owner grants it, while the skill keeps its other approvals for the same bytes. If the current files are
-accepted, a custom key the last grant decision did not cover is not passed and does not block by itself. Readiness
+accepted, such a key the last grant decision did not cover is not passed and does not block by itself; `MCP_SERVERS`
+does not then block whatever the state of the files. Readiness
 names it in `notes`, shown in Installed Skills and `list_skills` without the value. A key the
 decision covered and did not grant still stops it, and so does a new key of a version awaiting its check (a built-in
 re-seed, an update before its review or Skip). A granted key is read as currently saved: each
@@ -1178,10 +1181,11 @@ polling and justified owner-event mirroring. Their review and runtime obligation
 name such as `/panic-report.txt`) as emergency intent. Only the positively bound owner/chat pair can stop, or, while no
 pair is bound yet (a slot read as positively free), a positive private sender: the bridge decides who that is.
 Unavailable or unauthorized Panic returns `503 {ok:false,error}` and never falls through to ordinary
-chat; this refusal of command-looking text is intentional. `503` with `code: "panic_unconfirmed"` (up to 1.5 s) means
+chat; this refusal of command-looking text is intentional. While the owner is not known yet (early in a start, an
+unreadable state) it carries `code: "not_accepted"`: ask again. `503` with `code: "panic_unconfirmed"` (up to 1.5 s) means
 the stop already runs, its saved stop unconfirmed (durability unknown: it may still be saved): never resend it. Accepted Panic returns `202 {ok:true,status:"accepted"}`,
 without a correlated operation or delivery replay, even with `client_message_id`. Telegram exposes owner
-Panic in every command mode, including strict; it sends once. Its clock-dependent rejection of old messages
+Panic in every command mode, including strict; `skills/telegram/SKILL.md` says when it asks again. Its clock-dependent rejection of old messages
 and boundary-second limits are defined in `CLIENT_CONTRACT.md` §15. A rejected message's previous outcome
 is unknown, not definitely undelivered.
 
@@ -2183,8 +2187,9 @@ skill mirrors it (in `telegram_only` mode too, to the pinned Chat ID), a running
 client with notifications on rings it under "Messages Ouroboros sends you while it
 works, its reminders, and skill notices" (titled `Notice from <skill>`, the
 sentence only with message text on), and
-Ouroboros reads it on its next turn as `📋 [skill_notice]`, so it
-knows what you told the owner. No model turn starts.
+Ouroboros reads it on its next turn as a host row of type `skill_notice`,
+signature line included, so it knows what you told the owner. No model turn
+starts.
 
 `text` is required, plain, at most 400 characters. `200 {ok, ts, chat_id}`: the
 row is written. `400`: not one plain sentence. `403`: no live grant (a disabled
@@ -3663,7 +3668,10 @@ scanner output.
 ClawHub is the broader OpenClaw registry. Publishing requires an
 OpenClaw publisher account; once your skill is on the registry, a search in
 Browse finds it and installs it via the `adapt_openclaw_skill`
-translation pipeline. The adapter
+translation pipeline. Several authors can publish one name there, so an
+install keeps yours beside it (`<author>/<name>`), and updates follow only
+that author. The folder is the name alone; where another skill holds it,
+`<name>-<author>`. The adapter
 preserves the original `SKILL.openclaw.md` next to the translated
 `SKILL.md` so reviewers can cross-check both manifests.
 

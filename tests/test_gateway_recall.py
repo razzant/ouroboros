@@ -314,6 +314,20 @@ def _answered_card(root, ts="2026-11-01T12:00:00Z"):
                  "answered_index": 1, "comment": "archive it now"}})
 
 
+def test_a_place_room_is_named_by_the_rows_own_facts(tmp_path):
+    """A conversation in which only I have written has no inbound row to name it: the row served names its room itself."""
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import presence_chat_id
+    from tests.test_place_owner_author import _place_row
+
+    row = {**_place_row("p1"), "direction": "out", "task_id": "t1", "text": "The invoice is sent.",
+           "chat_id": presence_chat_id(conversation_key("chat", "qa", "design"))}
+    ds.append(tmp_path, "chat", row)
+    [found] = _search(tmp_path, "invoice")["rows"]
+    assert found["room_id"] == str(row["chat_id"]) and found["room"].endswith(f"[chat_id={row['chat_id']}]")
+    assert "Unknown room" not in found["room"]
+
+
 def test_outward_field_speakers_name_the_owner_never_my_human(tmp_path):
     _answered_card(tmp_path)
     from ouroboros.memory import Memory
@@ -394,6 +408,12 @@ def test_a_row_from_before_the_lineage_epoch_reopens_with_the_author_its_search_
         reopened = _ok(tmp_path, *_run(found["reopen"]))["row"]
         assert found["speaker"] == "outgoing, author not recorded"
         assert reopened["speaker"] == found["speaker"] and reopened["fields"] == found["fields"]
+    from ouroboros.memory import Memory
+
+    _say(tmp_path, ts, "Archive my own memo.", direction="out", task_id="root0001")  # the same time, written after the epoch
+    for page in (Memory(tmp_path).chat_history(count=2), Memory(tmp_path).chat_history(count=2, search="memo.")):
+        heads = [line for line in page.splitlines() if line.startswith("row:1@")]
+        assert [head.rpartition(" · ")[2] for head in heads] == ["outgoing, author not recorded", "Ouroboros (task root0001)"], page
 
 
 def test_unreadable_owner_accounts_are_noted_on_search_and_reopen(tmp_path, monkeypatch):

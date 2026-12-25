@@ -438,7 +438,7 @@ def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> Any:
             omitted_tail = f" {omitted} incomplete or ambiguous tool-call {noun} omitted from working history{ref_part}."
         base_notice = (
             f"[HOST NOTICE] NOT STARTED: the provider ended this reply {_unfinished_cause(finish)}, so none of its "
-            "tool calls ran. Split or shorten the requests to fit, then repeat what is still needed."
+            "tool calls ran. Fewer or shorter calls fit into one reply."
         )
         append_ordinary_tool_reply(ctx.tools._ctx, ctx.messages, dict(msg, tool_calls=whole))
         for index, call in enumerate(whole):

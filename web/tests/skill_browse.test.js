@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
-    CONNECTORS, browseCardState, categoryCounts, createSkillBrowse, installPolicy, isConnector, matchesQuery, recommendedMissing, renderBrowseCard,
+    CONNECTORS, browseCardState, categoryCounts, createSkillBrowse, installPolicy, isConnector, matchesQuery, offeredUpdate, recommendedMissing, renderBrowseCard,
     shelfItems, sortCatalogItems,
 } from '../modules/skill_browse.js';
 import { domDouble } from './dom_double.js';
@@ -835,7 +835,7 @@ test('a refresh drops the registry answer it no longer describes, and one still 
     } finally { browse.destroy(); restore(); }
 });
 
-test('a legacy registry copy of unknown origin tied by its source row and full slug only opens Installed', async (t) => {
+test('a registry copy of unknown origin only opens Installed, and one of unknown author learns it on the card', async (t) => {
     const { pane, chrome, restore } = browseDom();
     t.mock.method(globalThis, 'fetch', () => assert.fail('This display test has no network'));
     const registry = { id: 'clawhub', name: 'ClawHub', kind: 'registry', trust: 'review', confirmed: true };
@@ -845,9 +845,11 @@ test('a legacy registry copy of unknown origin tied by its source row and full s
     let listing = new Map([[legacy.name, legacy]]);
     const jumps = [];
     const installs = [];
+    const actions = [];
     const browse = createSkillBrowse({ pane, chrome, host: {
         installedByName: () => listing, sources: async () => {}, sourceSnapshot: () => ({ rows: [registry] }),
         catalog: async () => ({ items: [], sources: [registry] }), showInstalled: (name) => jumps.push(name),
+        runInstalledAction: (name, action, { browseItem }) => actions.push([name, action, browseItem]),
     }, api: { search: async () => ({ items: [hit] }), install: async (id) => { installs.push(id); return {}; }, item: () => new Promise(() => {}) } });
     try {
         await browse.show();
@@ -862,5 +864,37 @@ test('a legacy registry copy of unknown origin tied by its source row and full s
         listing = new Map([[legacy.name, { ...legacy, install: { source: { id: 'other-registry', kind: 'registry' } } }]]);
         browse.repaintStates();
         assert.equal(pane.querySelector('[data-browse-action="installed"]'), null, 'another source row is no tie');
+        // A copy installed before authors were recorded may be this author's: it is never offered as a second one, and
+        // the card is where its author is chosen, by updating it to this one (a changed copy is asked about first).
+        const offered = (row) => {
+            listing = new Map([[row.name, row]]);
+            browse.repaintStates();
+            return [...pane.querySelectorAll('.skills-card-actions-end [data-browse-action]')].map((node) => node.dataset.browseAction).join();
+        };
+        const facts = { source: { id: 'clawhub', kind: 'registry' }, base_known: true, modified: false, release: { version: '2.0.0' } };
+        const unsigned = { ...legacy, name: 'notes', source_key: hit.source_key, registry_slug: 'notes', install: facts };
+        assert.equal(offered(unsigned), 'update');
+        assert.match(pane.querySelector('.marketplace-card').textContent, /Installed · author not recorded/);
+        pane.querySelector('[data-browse-action="update"]').click();
+        assert.deepEqual(actions, [['notes', 'update', hit]]);
+        hit.version = '';  // the registry named no version this time: the choice stands, and takes the newest
+        assert.equal(offered(unsigned), 'update');
+        hit.version = '2.0.0';
+        for (const own of [{ modified: { by: 'owner' } }, { base_known: false, modified: null }]) {
+            assert.equal(offered({ ...unsigned, install: { ...facts, ...own } }), 'update');
+        }
+        assert.equal(offered({ ...unsigned, source_key: 'registry:other' }), 'install', 'another registry under the same id is no tie');
+        assert.equal(offered({ ...unsigned, lifecycle_pending: true, lifecycle_kind: 'update' }), '');
+        // With its author recorded it is that author's: a newer version is offered there, and another author's skill of
+        // that name installs beside it.
+        const signed = { ...unsigned, registry_slug: 'acme/notes', review_status: 'clean', version: '2.0.0' };
+        assert.equal(offered(signed), 'turn_on');
+        assert.equal(offered({ ...signed, version: '1.0.0', install: { ...facts, release: { version: '1.0.0' } } }), 'update');
+        assert.equal(offered({ ...signed, version: '1.0.0', install: { ...facts, modified: { by: 'owner' }, release: { version: '1.0.0' } } }), 'update');
+        assert.equal(offered({ ...signed, install: { ...facts, modified: { by: 'owner' } } }), 'open', 'changed here, and nothing newer');
+        assert.equal(offered({ ...signed, registry_slug: 'someone/notes', install: { ...facts, release: { version: '1.0.0' } } }), 'install');
+        assert.equal(offered({ ...signed, registry_slug: 'Acme/notes' }), 'turn_on', 'the same author in another letter case');
+        assert.deepEqual(offeredUpdate({ ...hit, registry_slug: 'notes' }, { ...unsigned, install: { ...facts, release: { version: '1.0.0' } } }),
+            { version: '2.0.0', digest: '', source_key: 'registry:k', author: '' }, 'a registry without authors is asked for none');
     } finally { browse.destroy(); restore(); }
 });
