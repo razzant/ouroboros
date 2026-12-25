@@ -352,8 +352,7 @@ def _finish_tool_tail(limit_ctx, tools, emit_progress, *budget):
 def _dispatch_tool_batch(limit: _RoundLimitContext, tools: ToolRegistry, tool_calls: list,
                          executor: StatefulToolExecutor, transport_wait: Any, ended_by: Any = None) -> None:
     """Run the batch (``ended_by``: a control met before it closes it unstarted); a typed park keeps its closed
-    results, and a warm return rejoins the tail. A request to finish that a call met leaves the closed batch to the
-    round's own boundary."""
+    results, and a warm return rejoins the tail."""
     try:
         handle_tool_calls(
             tool_calls, tools, limit.drive_logs, limit.task_id, executor,
@@ -362,8 +361,6 @@ def _dispatch_tool_batch(limit: _RoundLimitContext, tools: ToolRegistry, tool_ca
                 round_id=f"{limit.accumulated_usage.setdefault('execution_id', new_execution_id())}:round:{limit.round_idx}"),
             **({"ended_by": ended_by} if ended_by is not None else {}))  # an ordinary batch's call stays as it was
     except (BudgetExceeded, BillingAuthorityUnavailable, ControlAuthorityUnavailable, ModelWaitInterrupted) as error:
-        if ended_by is None and getattr(error, "control_reason", "") == "finalize_requested":
-            return  # read there with the mail: one last answer that knows this batch, or the next round if withdrawn
         pause = "money" if isinstance(error, BudgetExceeded) else pause_control_kind(error)
         if pause in ("money", "authority"):  # it may wait for what still runs: a death there keeps the closed results
             working_checkpoint.save_or_log(limit, "post_batch")

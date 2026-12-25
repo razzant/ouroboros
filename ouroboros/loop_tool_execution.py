@@ -1145,6 +1145,12 @@ def handle_tool_calls(
 
         log.warning("A batch was not fully recorded; what ended it still does", exc_info=True)
         close_unanswered_calls(messages, "interruption")
+    if ended_by is None and getattr(control, "control_reason", "") == "finalize_requested":
+        # What the tool itself had sent is its row's to tell. As after a diagram's repair, its attempts stay named and are
+        # never taken for a lost answer of the author's, which would forbid the last one.
+        own, capture = getattr(control, "ledger_attempt_ids", None) or (), getattr(control, "physical_attempt_capture", None)
+        control = ModelWaitInterrupted("finalize_requested", role=control.model_role)
+        control.ledger_attempt_ids = [*own, *([capture.attempt_id] if capture is not None else [])]
     if control is not None:  # Either Pause rail now saves the closed batch in its own continuation.
         raise control
     return errors

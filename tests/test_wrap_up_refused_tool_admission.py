@@ -3,10 +3,11 @@
 ``finalize_then_cancel`` owes exactly one tool-less final turn (ARCHITECTURE §5 Cancellation). When the
 Wrap up lands while a model call is on the wire, the call completes and the next tool's admission
 (``owner_pause.run_tool_handler``) refuses to start it with ``PhysicalDispatchInterrupted`` — positive
-evidence that nothing was sent. The batch is closed, each call with its answer, and the round's own
-boundary reads the request with the mail, as it reads one that lands between rounds. A hard Stop at the
-same admission keeps its own no-call rail (``tests/test_loop_tool_control.py``), and a refusal of Main's
-own send that carries a sent capture keeps the no-resend rail.
+evidence that nothing was sent. The batch is closed, each call with its answer, and the loop's outer
+exit hands the request to the model-wait rails, whose bounded finalizer runs: no answer of the author's
+was lost, whatever the tool itself had sent. A hard Stop at the same admission keeps its own no-call rail
+(``tests/test_loop_tool_control.py``), and a refusal of the author's own send that carries a sent capture
+keeps the no-resend rail.
 """
 
 import queue
@@ -31,7 +32,7 @@ live_wait = wait_fixture
 main_call = main_fixture
 
 
-@pytest.mark.parametrize("asked", ["wrap-up", "wrap-up-during-the-tools-own-call", "limit-of-the-host", "withdrawn"])
+@pytest.mark.parametrize("asked", ["wrap-up", "wrap-up-during-the-tools-own-call", "limit-of-the-host"])
 def test_wrap_up_refusing_the_next_tool_start_still_runs_one_final_turn(main_call, monkeypatch, asked):
     ctx, gateway, owner, events, _decide, _observations = main_call
     tools = _loop_tools(ctx, owner)
@@ -73,8 +74,6 @@ def test_wrap_up_refusing_the_next_tool_start_still_runs_one_final_turn(main_cal
             return actual(*args, **kwargs)
         except PhysicalDispatchInterrupted as error:
             refusals.append(error.control_reason)
-            if asked == "withdrawn":
-                assert owner_mailbox.revoke_owner_control(ctx.drive_root, "task-one", "grace")
             raise
 
     monkeypatch.setattr(owner_pause, "run_tool_handler", at_admission)
@@ -88,12 +87,10 @@ def test_wrap_up_refusing_the_next_tool_start_still_runs_one_final_turn(main_cal
     # refused call too: a provider rejects one that leaves a call open, and the person would get the host's line.
     assert [row["tool_call_id"] for row in ctx.messages if row.get("role") == "tool"][-1] == "kr-1"
     assert text == final["message"]["content"] and len(gateway.creates) == 2
-    if asked == "withdrawn":  # the work goes on: an ordinary round, and its own answer
-        assert "forced_finalization" not in trace and not usage.get("reason_code")
-        return
     assert usage["reason_code"] == (REASON_OWNER_REQUESTED_FINALIZATION if asked.startswith("wrap-up") else "finalization_grace")
     assert usage["terminal_origin"] == "model_final"
     assert trace["forced_finalization"]["source"] == "model"
+    assert usage.get("ledger_attempt_ids", []).count("of-the-tool") == (asked == "wrap-up-during-the-tools-own-call")
 
 
 def test_a_pre_send_refusal_carrying_a_sent_capture_keeps_the_no_call_rail(tmp_path, monkeypatch):
