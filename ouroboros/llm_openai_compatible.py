@@ -142,6 +142,17 @@ def resolve_service_effort(effort: Any, model: str, use_local: bool) -> Any:
     return service_call_effort(model, use_local) if effort == SERVICE_EFFORT else effort
 
 
+def _local_copy_route(target: Dict[str, Any]) -> bool:
+    """Whether a request goes out as a local server's copy (``local_server_route``). A Claude model at the person's own
+    address is a gateway's (LiteLLM and such): Anthropic caches no further than a mark, so it keeps its blocks and marks
+    there, unless that server stated itself a local engine (a distilled model may carry the name)."""
+    if not local_server_route(target) or "claude" not in str(target.get("resolved_model") or "").lower():
+        return local_server_route(target)
+    from ouroboros.model_concurrency import stated_local_engine
+
+    return stated_local_engine(target, include_capacity=False)
+
+
 def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]], *,
                          layered: bool = False) -> List[Dict[str, Any]]:
     """This route's send copy of a declared leading system message, for its builder and its fit alike.
@@ -170,7 +181,7 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]],
         if moved_blocks:
             target["wire_layout"] = {"closed_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice}
         return projected
-    if not local_server_route(target):
+    if not _local_copy_route(target):
         return _project_openai_family_system(target, messages)
     projected, moved_blocks, notice = project_local_system_prefix(messages, layered=layered)
     layout = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice} if moved_blocks else {}
@@ -329,7 +340,7 @@ class _OpenAICompatibleLaneMixin:
             # which a template printing ``content|string`` prints as text (#4691); the
             # marks those rows' text carried keep their slots and hours where the send-time
             # finalizer decides a schema's mark, the cap and the hour, as their list form did.
-            compatible, local = provider == "openai-compatible", local_server_route(target)
+            compatible, local = provider == "openai-compatible", _local_copy_route(target)
             hopscotch_glm = zai_dialect(target)
             cache_hints = compatible and not hopscotch_glm
             if provider == "deepseek" and (spans := system_spans(messages[0] if messages else None, STRING_ROLE_JOIN)):
@@ -372,8 +383,9 @@ class _OpenAICompatibleLaneMixin:
                             _msg["reasoning_content"] = ""
             from ouroboros.local_role_order import alternating_route
 
-            if local and alternating_route(target, "/v1"):  # a strict template's turn order (``local_role_order``), joined
-                # on these rows as its first repair joins them, so a turn already answered keeps its bytes
+            # A strict template's turn order (``local_role_order``: learned of any server at the person's own address),
+            # joined on these rows as its first repair joins them, so a turn already answered keeps its bytes.
+            if local_server_route(target) and alternating_route(target, "/v1"):
                 clean_messages, fact = alternating_turns(clean_messages)
                 target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: fact}
             requested_effort = target["requested_reasoning_effort"]

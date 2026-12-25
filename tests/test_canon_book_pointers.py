@@ -63,5 +63,5 @@ def test_relocated_release_and_map_rules_have_concrete_destinations():
     pointed = [int(number) for number in re.findall(r"\((\d+), (?:see|DEVELOPMENT|§)", rules[2])]
     assert sorted(opened + pointed) == list(range(1, 34)), (opened, pointed)
     assert "Release Invariant names (BIBLE)" not in invariant
-    fitting = read_book_section(book, "Context fitting, retry, and compaction").text
+    fitting = read_book_section(book, "The three context modes").text
     assert "owner_nano" in fitting and "rendered_mode=nano" in fitting

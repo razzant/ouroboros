@@ -23,6 +23,23 @@ export function resourceCapabilitiesRead(payload) {
     return payload?.resource_capabilities_read ?? (payload?.resource_capabilities ? 'ok' : 'not_read');
 }
 
+/** What the reads of one answer say of the engine: an answered account or quota read, that it 'serves'; else the engine's
+ *  typed refusal of any, that it still 'recovers'; else an answered catalog, that it 'serves'; '' where none tells. The
+ *  code is compared whole, never searched for. */
+const admission = (reads, code) => ['accounts', 'quota'].some(key => reads?.[key] === 'ok') ? 'serves'
+    : Object.keys(facets).some(key => code(key) === 'daemon_recovery_only') ? 'recovers'
+        : reads?.catalog === 'ok' ? 'serves' : '';
+
+/** What a full answer says of the engine: it 'serves', it 'recovers' (answers, and admits nothing but its own recovery
+ *  yet), it is 'down', or '' where the answer does not say. The mode is a read of its own: an engine that names none and
+ *  one whose mode was not read look alike, so the reads beside it tell. An older host stamps none, and then it serves. */
+export function lifecycleVerdict(status) {
+    const { daemon, reads, facets: read } = status || {};
+    if (daemon?.state !== 'running') return 'down';
+    if (daemon.servingMode) return daemon.servingMode === 'recovery_only' ? 'recovers' : 'serves';
+    return reads ? admission(reads, key => read?.[key]?.error) : 'serves';
+}
+
 export function createObservationReads({ fetchImpl = apiFetch, getSnapshot, commit, changed, quotaObserved = () => {},
     lifetimeMs } = {}) {
     let sequence = 0, flight = null, follow = null, disposed = false;
@@ -32,9 +49,10 @@ export function createObservationReads({ fetchImpl = apiFetch, getSnapshot, comm
     // answered a facet; only it outranks a lost status request (store.facet), so a fence dates nothing.
     const fences = { catalog: 0, accounts: 0, quota: 0, resources: 0 };
     const observed = { catalog: 0, accounts: 0, quota: 0 };
-    // Whether the engine serves, by dispatch order: a passive answer says so by an answered
-    // account or quota read, a lifecycle read (full status, wake) by `running`. Each side keeps
-    // when its verdict last changed, so one disagreement asks for one lifecycle read.
+    // Whether the engine serves, recovers or is down, by dispatch order: a passive answer says so by an answered
+    // account or quota read or by the engine's typed refusal while it recovers, a lifecycle read (full status, wake) by
+    // its daemon facts, then by its reads. Each side keeps when its verdict last changed, so one disagreement asks for
+    // one lifecycle read.
     let served = null, servedSince = 0, passiveStamp = 0, lifecycle = null, lifecycleSince = 0, lifecycleStamp = 0;
     const actions = new Map();
     const keyFor = (harness, profile) => JSON.stringify([harness, profile]);
@@ -49,18 +67,20 @@ export function createObservationReads({ fetchImpl = apiFetch, getSnapshot, comm
     function merge(payload, stamp, { passive = false } = {}) {
         const held = getSnapshot();
         if (!passive) {
-            const serves = payload.daemon?.state === 'running';
-            if (serves !== lifecycle) [lifecycle, lifecycleSince] = [serves, stamp];
+            // An answer that does not say is no end of a known recovery: only a read answered since then is.
+            const known = served !== 'down' && passiveStamp > lifecycleStamp ? served : lifecycle;
+            const verdict = lifecycleVerdict(payload) || (known === 'recovers' ? known : 'serves');
+            if (verdict !== lifecycle) [lifecycle, lifecycleSince] = [verdict, stamp];
             lifecycleStamp = stamp;
         } else if (payload.view === 'quota') { // a lost request is no evidence about the engine
-            const serves = ['accounts', 'quota'].some(key => payload.reads?.[key] === 'ok');
-            if (serves !== served) [served, servedSince] = [serves, stamp];
+            const verdict = admission(payload.reads, key => payload.read_errors?.[key]?.code) || 'down';
+            if (verdict !== served) [served, servedSince] = [verdict, stamp];
             passiveStamp = stamp;
         }
         // Beside a held lifecycle that does not serve, a passive answer that served nothing is
         // that same fact again: a facet that read left unread keeps speaking (its banner line
         // leads). One held as answered does not: there the failure is news.
-        const quiet = passive && payload.view === 'quota' && lifecycle === false && !served;
+        const quiet = passive && payload.view === 'quota' && lifecycle === 'down' && served !== 'serves';
         // A confirmed row action can commit directly between reads. Keep its
         // corrected visible rows while retaining raw, not-yet-eligible rows.
         if (roster && projected && held?.profiles !== projected) {
@@ -95,6 +115,8 @@ export function createObservationReads({ fetchImpl = apiFetch, getSnapshot, comm
             ...(held || {}), ...(passive ? {} : payload),
             reads: { ...(held?.reads || {}), ...(passive ? {} : payload.reads) },
             facets: { ...(held?.facets || {}), ...(passive ? {} : payload.facets) } };
+        // A recovery that stands where this answer did not read the mode is held as that mode: every surface says one thing.
+        if (!passive && lifecycle === 'recovers') out.daemon = { ...payload.daemon, servingMode: 'recovery_only' };
         for (const [name, fields] of Object.entries(facets)) {
             const pending = name === 'accounts' && [...actions.values()].some(action => action.busy);
             const state = payload.reads?.[name];
@@ -144,7 +166,7 @@ export function createObservationReads({ fetchImpl = apiFetch, getSnapshot, comm
             }
             if (name === 'accounts') {
                 roster = out.profiles;
-                rosterAnswered = state === 'ok' || (!payload.reads && lifecycle === true);
+                rosterAnswered = state === 'ok' || (!payload.reads && lifecycle === 'serves');
             }
         }
         // Resources keep their own order, decided here alone. An explicit list (empty too) observes

@@ -33,7 +33,7 @@ export const SILENT_CARD = "Writes through this connector's declared tools and d
  *  Off / Outgoing / + Commands); stored off / light / full. The Settings rows restate these words as data
  *  (settings_rows.js); a test holds the two together. */
 export const SAFETY_LEVELS = Object.freeze([
-    { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
+    { value: 'off', label: 'Off', note: 'No model checks. What Ouroboros may edit is set by Access.' },
     { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
     { value: 'full', label: '+ Commands', note: 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.' },
 ]);
@@ -110,7 +110,7 @@ export function heardFactWord(fact, labels = null) {
 export const signalLabels = (facts) => Object.fromEntries((Array.isArray(facts) ? facts : [])
     .filter((item) => item && typeof item === 'object' && item.id && item.label).map((item) => [item.id, item.label]));
 
-export const authorWord = (author) => AUTHOR_WORDS[author] || (author ? `added by ${author}` : '');
+export const authorWord = (author) => AUTHOR_WORDS[author] || (author ? fmt('added by {author}', { author }) : '');
 
 /** The row's status word for a stored state; an unknown state says so instead of guessing. */
 export const placeStateWord = (state) => placeStateOf(state)?.word || tr('places.state.unknown', 'state unknown');

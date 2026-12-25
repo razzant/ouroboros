@@ -543,7 +543,22 @@ def task_model_binding(task: dict, *, context_fit_plan: object = None,
                                             model=model, use_local=local) or "")
         else:
             pin = str((cognitive or route).get("credential_profile_id") or "")
+            if pin and send_route is not None:
+                _check_frozen_pin(*send_route, cognitive, route)
     return role, pin
+
+
+def _check_frozen_pin(model: str, use_local: bool, cognitive: dict, route: dict) -> None:
+    """A captured pin names an account of the subscription it was captured with. A switch check or send on another
+    subscription source or engine refuses as a Settings pin does; it never becomes Auto. Other routes take no account."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.provider_models import parse_model_route, subscription_binding_mismatch
+
+    actual = parse_model_route(model, use_local=use_local)
+    captured = (parse_model_route(cognitive["model"], use_local=cognitive["use_local_model"]) if cognitive
+                else parse_model_route(str(route.get("target_id") or "")))
+    if actual.kind == "claudexor" and (reason := subscription_binding_mismatch(actual, captured)):
+        raise ConnectionUnavailable(model[:120], reason)
 
 
 def route_binding(model: str, use_local: bool, role: str, *,
@@ -642,7 +657,7 @@ def send_processing_options(task_metadata: object, model: str, use_local: bool, 
     """Request options for one send. The API condition is checked on the exact target, not one resolved earlier.
 
     A fallback row's send (``fallback:N``) also names the role whose work it serves (``work_role``: the work's own
-    binding, as its tier is), for the built-in lane's template switch (``llm_local.MAIN_WORK_ROLES``)."""
+    binding, as its tier is), for the built-in lane's template switch (``llm_local.work_of_the_mind``)."""
     from ouroboros.route_choice import PROCESSING_KEY, processing_snapshot
 
     tier = send_processing_preference(task_metadata, model, use_local, role, overrides=overrides)

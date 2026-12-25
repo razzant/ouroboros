@@ -25,6 +25,7 @@ import {
 } from '../modules/settings_connections.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
 import { buttonsIn } from './helpers/button_html.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
 const entry = (kind, name, { label = '', enabled = true, configured = true, source = 'settings' } = {}) => ({
@@ -118,9 +119,9 @@ test('compact Source choices put the Kimi plan before the intact key name in Age
     ];
     const ids = rows.map((row) => `${row.kind}@${row.name}`);
     const expected = [
-        { value: `api:${ids[0]}`, label: `Kimi Membership · ${label}` },
-        { value: `api:${ids[1]}`, label: `Kimi Pay as you go · ${label}` },
-        { value: `api:${ids[2]}`, label: `OpenAI-compatible endpoint · ${label}` },
+        { value: `api:${ids[0]}`, label: `Kimi Membership · ${label}`, authored: true },
+        { value: `api:${ids[1]}`, label: `Kimi Pay as you go · ${label}`, authored: true },
+        { value: `api:${ids[2]}`, label: `OpenAI-compatible endpoint · ${label}`, authored: true },
     ];
     const args = (doc) => ({ providers: configuredApiProviders(doc), connections: apiConnections(doc) });
     const draft = { OUROBOROS_CONNECTIONS: rows };
@@ -133,7 +134,7 @@ test('compact Source choices put the Kimi plan before the intact key name in Age
     }
     const off = args({ ...saved, OUROBOROS_CONNECTIONS: [rows[0], { ...rows[1], enabled: false }, rows[2]] });
     assert.ok(!apiGroup(routeChoiceGroups(off)).some((option) => option.value === expected[1].value));
-    const held = { ...expected[1], label: `${expected[1].label} (off)` };
+    const held = { value: expected[1].value, label: `${expected[1].label} (off)` };
     assert.deepEqual(apiGroup(routeChoiceGroups({ ...off, currentChoice: held.value })).find((option) => option.value === held.value), held);
     assert.deepEqual(apiGroup(modelSourceGroups({ ...off, current: ids[1] })).find((option) => option.value === held.value), held);
 });
@@ -269,6 +270,19 @@ test('setup renders one card per provider with its Default row, and an added row
     }
 });
 
+test('a key\'s own label and an unknown stored word are never asked of the translator; the field\'s name and the sentence are', () => {
+    const openai = PROVIDER_CARDS.find((card) => card.kind === 'openai');
+    const { page, asked } = overlaid(() => connectionRowHtml(openai, { uid: 'a', name: 'quill', label: 'Quill', values: { api_surface: 'quill-api' } })
+        + connectionRowHtml(openai, { uid: 'b', name: 'settings', label: 'Settings' }) + connectionRowHtml(openai));
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    const names = (field) => page.querySelectorAll(`[data-connection-field="${field}"]`).map((node) => node.getAttribute('aria-label'));
+    assert.deepEqual(names('api_key'), ['OpenAI Quill API key', 'OpenAI Settings API key', 'OpenAI API key']);
+    assert.deepEqual(page.querySelectorAll('.ui-segment-group').map((node) => node.getAttribute('aria-label')), ['OpenAI Quill API', 'OpenAI Settings API']);
+    assert.deepEqual(page.querySelectorAll('[data-connection-title]').map((node) => node.textContent), ['Quill', 'Settings', 'Default']);
+    assert.match(page.querySelector('[data-connection-choice-note]').textContent, /^Saved value “quill-api” is none of these\. Choose one\.$/);
+    for (const key of ['API key', 'API', 'OpenAI API key', 'Saved value “{value}” is none of these. Choose one.']) assert.ok(asked.includes(key), `${key} is asked for`);
+});
+
 test('a row says what is true of its key now: status, use, and who provides it', () => {
     assert.deepEqual(connectionRowFacts({ enabled: true, configured: true, source: 'settings', usedBy: ['Main', 'Fallback 2'] }),
         { tone: 'ok', label: 'Ready', meta: 'Enabled · used by Main, Fallback 2' });
@@ -319,6 +333,16 @@ test('Accounts names a saved Second check using its API key, and skips the local
     assert.equal(meta(`${id}::checker`), 'Second check');
     assert.equal(meta(`${id}::checker (local)`), 'No role uses it');
     assert.equal(meta(''), 'No role uses it');
+});
+
+test('the model of a key\'s last test stands in its head and is never asked of the translator', (t) => {
+    t.after(() => adoptConnectionLabels([]));
+    const id = 'openai-compatible@local-vllm';
+    const settings = { ...SETTINGS, _meta: { connections: CONNECTIONS.map((row) => ({ ...row, edit_revision: `r-${row.id}` })) } };
+    const tests = new Map([[id, { text: 'Works', tone: 'ok', revision: `r-${id}`, model: 'quill/glm-9' }]]);
+    const { page, asked } = overlaid(() => `<p>${keyHeads(settings, { tests }).keys.find((key) => key.id === id).meta}</p>`);
+    assert.match(page.textContent, /^Last Test model: quill\/glm-9 · /);
+    assert.deepEqual([asked.includes('Last Test model: {model}'), asked.filter((key) => /quill/.test(key))], [true, []]);
 });
 
 test('a new key takes a stored name from its label once; the setting reads safely', () => {

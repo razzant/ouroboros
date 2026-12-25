@@ -581,10 +581,10 @@ def test_a_real_pool_lets_running_siblings_finish_and_records_them(host_world, m
 # --- the ordinary loop keeps its semantics ------------------------------------------------------------
 
 
-def ordinary_batch(host, calls):
+def ordinary_batch(host, calls, messages=None):
     from ouroboros.loop_tool_execution import handle_tool_calls
     return handle_tool_calls(calls, host.tools.copy_for(host.ctx), host.ctx.drive_root / 'logs', host.ctx.task_id,
-                             host.executor, [], host.trace, lambda _: None)
+                             host.executor, [] if messages is None else messages, host.trace, lambda _: None)
 
 
 def test_the_ordinary_sequential_loop_still_raises_at_once_and_starts_nothing_after(host_world, monkeypatch):
@@ -697,8 +697,32 @@ def test_a_control_in_a_group_lets_started_members_finish_and_starts_nothing_aft
     assert rows['done'] == 'Member finished after the control.', 'a started member keeps its exact result'
     assert 'may' in rows['cut'] and 'NOT STARTED' not in rows['cut']
     assert 'NOT STARTED' in rows['left']
+    messages = []
     with pytest.raises(type(control)):
-        ordinary_batch(host, calls)
+        ordinary_batch(host, calls, messages)
+    # A spent limit pauses the work: after Resume it reads what was finished, and pays for it once. A Stop ends it.
+    kept = {row['tool_call_id']: row['content'] for row in messages}
+    assert kept == (rows if isinstance(control, BudgetExceeded) else {})
+
+
+def test_a_spent_limit_saves_the_finished_batch_before_its_pause_waits(monkeypatch):
+    """The pause waits for whatever still runs before it writes its own source. The worker can die in that wait, and what
+    it saved last must already hold the results that were paid for."""
+    from types import SimpleNamespace
+
+    from ouroboros import loop
+    spent, saved = BudgetExceeded('Synthetic spend limit reached'), []
+    limit = SimpleNamespace(messages=[], tool_schemas=[], drive_logs=None, task_id='t', llm_trace={}, emit_progress=None,
+                            accumulated_usage={}, round_idx=1)
+
+    def batch(*_args, **_kwargs):
+        limit.messages.append({'role': 'tool', 'tool_call_id': 'done', 'content': 'Paid answer.'})
+        raise spent
+    monkeypatch.setattr(loop, 'handle_tool_calls', batch)
+    monkeypatch.setattr(loop.working_checkpoint, 'save_or_log', lambda ctx, boundary: saved.append((boundary, len(ctx.messages))))
+    with pytest.raises(BudgetExceeded) as raised:
+        loop._dispatch_tool_batch(limit, SimpleNamespace(_ctx=SimpleNamespace()), [], None, None)
+    assert raised.value is spent and saved == [('post_batch', 1)]
 
 
 @pytest.mark.parametrize('shape', ['mixed', 'older-reads', 'old-new', 'new-new'])

@@ -58,20 +58,6 @@ from ouroboros.drive_pruning import (  # noqa: F401
 )
 
 
-# Pure patch rules keep their original identities on this facade; file I/O and
-# untracked_capture_veto_reason remain owned by workspace_patch_capture.
-from ouroboros.workspace_patch_rules import (  # noqa: F401
-    _ANY_SEGMENT_EXCLUDE_DIRS,
-    _LOCKFILE_MANIFESTS,
-    _PATCH_EXCLUDE_RULES_VERSION,
-    _PATCH_MAX_UNTRACKED_FILE_BYTES,
-    _incidental_lockfile_excludes,
-    _lockfile_manifest_for,
-    _patch_exclude_reason,
-    _sensitive_untracked_reason,
-)
-
-
 def task_state_dir(drive_root: pathlib.Path, task_id: str) -> pathlib.Path:
     return pathlib.Path(drive_root) / HEADLESS_TASKS_DIR / validate_task_id(task_id)
 

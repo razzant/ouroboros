@@ -4,6 +4,7 @@
 // page. Copy follows docs/DESIGN.md: facts in words, unknown is said (never 0),
 // a status chip is a flat tint, a status sentence is dot + text, and only the
 // three-dot loop moves.
+import { fmt, tx } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { EXTERNAL_LINK_MARK, doorNameHtml, fluentIcon } from './page_icons.js';
 import * as pageIcons from './page_icons.js';
@@ -17,6 +18,21 @@ export const OFFICIAL_GLYPH = fluentIcon('checkmark-starburst', 14);
 export const WARNING_GLYPH = fluentIcon('warning', 14);
 
 export const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+
+/** Someone's words (a name, an address, a key, an error) as HTML beside the page's own: shown as written, never asked of the translator. */
+export const authored = (text) => `<span data-i18n-authored>${escapeHtml(text)}</span>`;
+
+/** An English line that may quote someone's words (the host's message, a repository): the page's words translate, those stand as written. */
+export const quotingWords = (text, quoted = '', slot = 'message') => (quoted && text.includes(quoted)
+    ? fmt(text.replace(quoted, () => `{${slot}}`), { [slot]: quoted }) : tx(text));
+
+// The page's own words for where a skill comes from: they translate, while any other source is called by a name someone gave it.
+const OWN_SOURCES = new Set(['Built in', 'Made here', 'Your skills folder']);
+export const isOwnSource = (name) => OWN_SOURCES.has(name);
+/** A source as a phrase (`fmt`) names it. */
+export const sourceWords = (name) => (isOwnSource(name) ? tx(name) : String(name || ''));
+/** A source's name as HTML. */
+export const sourceHtml = (name) => (isOwnSource(name) ? escapeHtml(name) : authored(name));
 
 /**
  * The title opens a sheet for an installed row or an install still queued or running; a failed or name-level attempt
@@ -50,7 +66,7 @@ export function updateRejectionSentence(release) {
         review_unfinished: "its review didn't finish",
         landing_failed: "it couldn't be installed",
     }[release.reason] || 'it did not complete';
-    return `Update to ${release.version}${release.author ? ` by ${release.author}` : ''}: ${cause}; the previous version runs.`;
+    return fmt(`Update to {version}${release.author ? ' by {author}' : ''}: ${cause}; the previous version runs.`, { version: release.version, author: release.author || '' });
 }
 
 /** With no catalog candidate (including registries), the host pins and checks the rejected release. */
@@ -59,10 +75,11 @@ export function canUpdateWithoutReview(install) {
         && (!install.update_available || install.update_available.digest === install.update_rejected.digest));
 }
 
-/** Saved sources have no visibility fact; only the public hub is known by its address. */
+/** Saved sources have no visibility fact; only the public hub is known by its address. English, since the publish task quotes
+ *  it to the agent; a page says it through `quotingWords`. */
 export function publicationDisclosure(privateRepository, repository = '') {
     if (privateRepository === true) return "Everything in the skill's folder goes to your private repository.";
-    const target = repoLabel(repository).replace(/\.git$/i, '');
+    const target = repositoryName(repository);
     if (privateRepository === false || target.toLowerCase() === 'razzant/ouroboroshub') {
         return "Everything in the skill's folder becomes public.";
     }
@@ -147,14 +164,15 @@ export function officialMarkHtml({ control = true, sourceId = '' } = {}) {
  * The condition every sentence about a new install carries. What a card, a sheet or a popup shows is a source's
  * setting as it was read; the host reads the source again when Install is pressed and installs by what it finds
  * then. «You trust» is the owner's confirmed choice only; an unconfirmed setting is said as the suggested one.
+ * This and `sourceNamed` are pieces of a template: `fmt` fills the source's name.
  */
-function whileSet(policy, name) {
-    if (policy.trust === 'trusted' && policy.confirmed === true) return `while you trust ${name}`;
-    return `while that is the${policy.confirmed === false ? ' suggested' : ''} setting for ${name}`;
+function whileSet(policy, named) {
+    if (policy.trust === 'trusted' && policy.confirmed === true) return `while you trust ${named}`;
+    return `while that is the${policy.confirmed === false ? ' suggested' : ''} setting for ${named}`;
 }
 
 /** A source as a sentence names it: bare on a card, whose who line says what it is; else «the X source». */
-const sourceNamed = (policy, bare = false) => (!policy.name ? 'its source' : bare ? policy.name : `the ${policy.name} source`);
+const sourceNamed = (policy, bare = false) => (!policy.name ? 'its source' : bare ? '{source}' : 'the {source} source');
 
 /**
  * The promise behind the mark. Official vouches for exact bytes; how a new install goes is the setting of the source
@@ -168,7 +186,8 @@ export function officialPromise(source = null) {
     }
     const named = sourceNamed(source);
     const address = displayAddress(source.url || '');
-    return `${lead} It comes from ${named}${address ? ` (${address})` : ''}. A new install ${source.trust === 'trusted' ? 'skips the review' : 'is still reviewed'} ${whileSet(source, named)}.`;
+    return fmt(`${lead} It comes from ${named}${address ? ' ({address})' : ''}. A new install ${source.trust === 'trusted' ? 'skips the review' : 'is still reviewed'} ${whileSet(source, named)}.`,
+        { source: sourceWords(source.name), address });
 }
 
 /** An address as people read it: no scheme, no trailing slash. */
@@ -180,20 +199,22 @@ export function displayAddress(value) {
 export function sourceAddressText(source = {}) {
     const address = displayAddress(source.url || source.path || '');
     if (!source.url) return address;
-    const at = source.commit ? `commit ${String(source.commit).slice(0, 7)}` : String(source.ref || '');
-    return [`${address}${at ? ` at ${at}` : ''}`, source.path ? `folder ${source.path}` : ''].filter(Boolean).join(' · ');
+    const at = source.commit ? ' at commit {commit}' : source.ref ? ' at {ref}' : '';
+    return [fmt(`{address}${at}`, { address, commit: String(source.commit || '').slice(0, 7), ref: source.ref }), source.path ? fmt('folder {path}', { path: source.path }) : ''].filter(Boolean).join(' · ');
 }
 
 /** A repository address as its short name: «CrossRead/scholion» for a GitHub address. */
 export function repoLabel(value) {
     return displayAddress(value).replace(/^github\.com\//i, '');
 }
+export const repositoryName = (value) => repoLabel(value).replace(/\.git$/i, '');
 
-/** An external link the page routes through the host bridge (desktop shell, Telegram, browser). */
-export function externalLinkHtml(url, label) {
+/** An external link the page routes through the host bridge (desktop shell, Telegram, browser). `written`: its words are a
+ *  name, or a phrase already said with one, which the page's translator leaves as they are. */
+export function externalLinkHtml(url, label, written = false) {
     const target = safeExternalUrl(url);
-    if (target === '#') return escapeHtml(label);
-    return `<a class="skills-link" href="${escapeHtml(target)}" target="_blank" rel="noopener noreferrer" data-skill-external>${escapeHtml(label)} ${EXTERNAL_LINK_MARK}</a>`;
+    if (target === '#') return written ? authored(label) : escapeHtml(label);
+    return `<a class="skills-link" href="${escapeHtml(target)}" target="_blank" rel="noopener noreferrer" data-skill-external${written ? ' data-i18n-authored' : ''}>${escapeHtml(label)} ${EXTERNAL_LINK_MARK}</a>`;
 }
 
 /** Route a press on a `[data-skill-external]` link through the host while the gesture is live; its answer stands where
@@ -284,7 +305,7 @@ const KEYED_SETTINGS = Object.freeze({
 // exact name, unlike the card's summary of permissions.
 export function grantItemLabel(id) {
     const phrase = Object.hasOwn(KEYED_SETTINGS, id) ? KEYED_SETTINGS[id] : grantPhrases([id])[0];
-    return phrase && phrase !== id ? `${phrase} (${id})` : id;
+    return phrase && phrase !== id ? fmt('{meaning} ({name})', { meaning: { own: phrase }, name: id }) : id;
 }
 
 /** One popularity fact with its noun; unknown is said, never a bare 0 (UX §2.4). */
@@ -324,10 +345,11 @@ export function factsText(item = {}) {
 /** «Ouroboros Community · by l1nkberry · CrossRead/scholion ↗ · updated 2 days ago». */
 export function catalogWhoHtml(item = {}, { version = false, now = Date.now() } = {}) {
     if (item.source_id === 'builtin') return 'Comes with the app · updates with Ouroboros';
-    const parts = [escapeHtml(item.source_name || item.source_id || '')];
-    if (item.owner) parts.push(`by ${escapeHtml(item.owner)}`);
+    const name = item.source_name || item.source_id;
+    const parts = [name ? sourceHtml(name) : ''];
+    if (item.owner) parts.push(escapeHtml(fmt('by {owner}', { owner: item.owner })));
     // A pointer entry lives in its author's repository (SPEC §3.1): the who line links it.
-    if (item.author_repo) parts.push(externalLinkHtml(item.author_repo, repoLabel(item.author_repo)));
+    if (item.author_repo) parts.push(externalLinkHtml(item.author_repo, repoLabel(item.author_repo), true));
     if (version && item.version) parts.push(escapeHtml(versionText(item.version)));
     const updated = relativeAge(item.updated_at, now);
     if (updated) parts.push(`updated ${escapeHtml(updated)}`);
@@ -344,8 +366,9 @@ export function trustSentence(policy, { detail = false } = {}) {
         return detail ? 'Whether Ouroboros reviews it before it runs is its source’s setting in Sources.' : 'Its source’s setting decides the review';
     }
     const set = whileSet(policy, sourceNamed(policy, !detail));
-    if (policy.trust === 'trusted') return `Installs without review ${set}${detail ? '.' : ''}`;
-    return detail ? `Ouroboros reviews it on this computer before it runs ${set}. You can skip the review.` : `Reviewed before it runs ${set}`;
+    const said = policy.trust === 'trusted' ? `Installs without review ${set}${detail ? '.' : ''}`
+        : detail ? `Ouroboros reviews it on this computer before it runs ${set}. You can skip the review.` : `Reviewed before it runs ${set}`;
+    return fmt(said, { source: sourceWords(policy.name) });
 }
 
 /** The one-line «about» of a source row: the source's kind in words. */
@@ -384,7 +407,7 @@ export function connectsServices(item) {
 /** «Connects Slack» for a connector, else ''. */
 export function connectsText(item) {
     const services = connectsServices(item);
-    return services.length ? `Connects ${services.join(', ')}` : '';
+    return services.length ? fmt('Connects {services}', { services: services.join(', ') }) : '';
 }
 
 /** A skill that writes into the owner's chat without a place of its own: what arrives from it is the owner's. */
