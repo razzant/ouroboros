@@ -140,7 +140,7 @@ S30_WAKE_WATCH_SEC = 10.0
 #     REFRESHED_NOTICE_MARKER, followed by the refreshed ceiling.
 FORCED_WRAPUP_MARKER = "[BUDGET LIMIT]"
 RESUME_NOTICE_MARKER = "This task continued from its budget pause after"
-REFRESH_SOURCE_LITERAL = "'refreshed to $%.2f'"
+REFRESH_SOURCE_LITERAL = '"refreshed to $%.2f"'
 REFRESHED_NOTICE_MARKER = "planning threshold refreshed to $"
 LITERAL_SOURCES = {
     FORCED_WRAPUP_MARKER: "ouroboros/loop_budget.py",
