@@ -465,11 +465,17 @@ def connection_references(settings: Mapping[str, Any]) -> list[dict]:
     return out
 
 
+def routing_rule_error(what: str, value: Any) -> str:
+    """Why this value of ``what`` is not saved as an OpenRouter provider rule: it would be none, and nobody would say so."""
+    from ouroboros.llm_route_options import ROUTING_RULE_SHAPE, routing_rule
+
+    return f"{what} {ROUTING_RULE_SHAPE}" if routing_rule(value) is None else ""
+
+
 def normalize_connections(raw: Any) -> tuple[list[dict], str]:
     """``(rows, error)`` for a saved ``OUROBOROS_CONNECTIONS``: the shape every reader
     relies on, or the first problem as one owner-facing sentence (nothing saved)."""
     from ouroboros.llm_ollama_guard import CONSENT_FIELD, consent_token
-    from ouroboros.llm_route_options import ROUTING_RULE_SHAPE, routing_rule
 
     if isinstance(raw, str):
         try:
@@ -507,8 +513,8 @@ def normalize_connections(raw: Any) -> tuple[list[dict], str]:
                 return [], f"{where}: {field} must be text."
             if error := choice_error(kind, field, row.get(field)):
                 return [], f"{where}: {field} {error}."
-        if routing_rule(row.get("provider_routing")) is None:
-            return [], f"{where}: provider_routing {ROUTING_RULE_SHAPE}"
+        if error := routing_rule_error(f"{where}: provider_routing", row.get("provider_routing")):
+            return [], error
         if "profile" in row and (error := row_error({**row, "kind": kind})):
             return [], f"{where}: {error}."
         # A consent is saved as the id of the endpoint it names, never that URL.

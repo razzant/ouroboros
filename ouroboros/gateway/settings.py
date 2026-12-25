@@ -51,7 +51,7 @@ from ouroboros.onboarding_wizard import render_onboarding_html
 from ouroboros.platform_layer import is_container_env
 from ouroboros.provider_connections import (
     canonical_builtin_consent, connection_references, connections_meta, launch_connection_ids,
-    seed_new_api_surfaces,
+    routing_rule_error, seed_new_api_surfaces,
 )
 from ouroboros.remote_placement import PLACEMENT_KEYS, carry_legacy_computers, placement_save_error
 from ouroboros.provider_models import CONNECTIONS_KEY, normalize_builtin_choices
@@ -1189,13 +1189,6 @@ def _network_settings_error(request: Request, current: dict, old_settings: dict,
     return None
 
 
-def _routing_rule_error(body: dict) -> str:
-    """Why this value of ``OUROBOROS_OR_PROVIDER`` is not saved: it would be no rule, and nobody would say so."""
-    from ouroboros.llm_route_options import ROUTING_RULE_SHAPE, routing_rule
-
-    return f"OUROBOROS_OR_PROVIDER {ROUTING_RULE_SHAPE}" if routing_rule(body.get("OUROBOROS_OR_PROVIDER")) is None else ""
-
-
 def _effort_range_tiers(body: Dict[str, Any]) -> tuple[Dict[str, Any], str]:
     """Lower-case each supplied effort-range key (benchmarks and Cyber write TASK here) and
     name the first non-tier; order is not judged on this path, the read is tolerant
@@ -1369,7 +1362,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 return unsaved_error(f"{bound_key} must be a positive integer or 'unlimited'.", 400)
             body[bound_key] = UNLIMITED if bound is None else bound
         body, effort_error = _effort_range_tiers(body)
-        if refused := effort_error or _routing_rule_error(body):
+        if refused := effort_error or routing_rule_error("OUROBOROS_OR_PROVIDER", body.get("OUROBOROS_OR_PROVIDER")):
             return unsaved_error(refused, 400)
         old_settings, document = settings_read_view(strict=True)
         if role_options:
