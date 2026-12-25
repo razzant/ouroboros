@@ -193,8 +193,8 @@ def _plan_review_note(env: Any, task_id: str) -> str:
         if pending:
             seats = [str(p.get("seat_id") or "?") for ask in pending for p in ask.get("participants") or [] if p.get("status") == "pending"]
             return (f"PLAN ASK OPEN: {', '.join(str(a.get('ask_id') or '?') for a in pending)} — "
-                    f"{len(seats)} participant(s) have not answered yet ({', '.join(seats)}); silence holds nothing. "
-                    "Answers arrive in the mailbox; plan_task() reads them.")
+                    f"{len(seats)} participant(s) without a recorded answer ({', '.join(seats)}); "
+                    "silence holds nothing. plan_task() collects ready answers free.")
         if plan_record.engaged(record):
             return ""
         wave = current_plan_review_wave(load_plan_review_state(root, task_id)) or {}

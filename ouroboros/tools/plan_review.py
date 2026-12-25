@@ -7,23 +7,25 @@
 * ASK: ``ask="council"`` or ``ask=[participant ids]`` is the ONLY paid act; it sends
   the current revision (the one this call wrote, or the latest) to exactly the named
   participants (``plan_ask``); before any revision it is a reading of the request
-  (``revision: None``), whose replies never move an objection. Answers settle into the
-  record and wake the mailbox; a body plan's first ask outside Cyber Pro names a counted
-  reviewer and a reason when it narrows the pool.
+  (``revision: None``), whose replies never move an objection. Replies that earlier asks
+  already have are collected first ($0, observing only: no start is decided). Answers settle
+  into the record and wake the mailbox while the process that sent the ask lives; a body
+  plan's first ask outside Cyber Pro names a counted reviewer and a reason when it narrows
+  the pool.
 * READ: no arguments → the free state: the current revision, every participant's open
   objections (``not_adjudicated`` flagged), who last saw which revision, the latest
   contributions and the pending asks; pending seats whose producer finished while
-  nobody listened are collected first. This addressed read can resolve the original start
-  after its sender's proven return or exit, without sending it again. Each ask lists
-  the evidence it attached (whole or in part) apart from what it did not, each locator with
-  every recorded reason (``plan_record.ask_evidence``); an older ask's unrecorded field reads
-  as not recorded.
+  nobody listened are collected first, and one that cannot be is named. This addressed
+  read can resolve the original start after its sender's proven return or exit, without
+  sending it again. Each ask lists the evidence it attached (whole or in part) apart from
+  what it did not, each locator with every recorded reason (``plan_record.ask_evidence``);
+  an older ask's unrecorded field reads as not recorded.
 
 Every refusal — a schema error, an old-form call (``spec``, ``review_disposition``,
 ``author_action``, …: a typed $0 refusal naming the new form, no shim), a missing first
 ``affected_paths``, an unknown participant, the budget or deadline rail — writes nothing
-and engages no gate; an ask no route could take keeps the revision it carried and its
-typed attempt. There is no cycle counter, no verdict, no quorum and no fingerprint
+of its own and engages no gate; an ask no route could take keeps the revision it carried and
+its typed attempt. There is no cycle counter, no verdict, no quorum and no fingerprint
 routing; the only hold is the finalization gate's (``owner_hurry.plan_gate_decision``
 over ``plan_record.gate_projection``).
 """
@@ -100,7 +102,7 @@ _SCHEMA = {
         'message, no plan, and say how they read the request; what they raise then is advice. Participants answer in '
         "parallel the first time and see each other's answers on later asks; each receives the plan or its delta, the "
         'council so far, its own open objections, your message and what you attach. You go on working while they '
-        'answer; neither a pending ask nor an open objection holds your ending. READ (no arguments, free) shows the current revision, every open '
+        'answer; neither a pending ask nor an open objection holds your ending. READ (no arguments, free) collects ready replies and shows the current revision, every open '
         'objection with who raised it, who saw which revision, the latest contributions and the pending asks. An '
         'objection stands until the participant who raised it withdraws it (ask that participant again after you revise '
         'or argue); nobody votes and there is no verdict.'
@@ -187,10 +189,55 @@ def collect_legacy_contributions(ctx: Any, legacy: Mapping[str, Any], *, state_r
     return out
 
 
+def _collect_owed_replies(ctx: ToolContext, record: Dict[str, Any], deferred: set, *, state_root: Any, task_id: str,
+                          decide_claim: bool = False) -> tuple[Dict[str, Any], List[str], List[str], List[str]]:
+    """Link at $0 the replies earlier asks already have, in one pass of the shared collector
+    (``plan_ask.collect_pending``: nothing is sent; a seat that cannot be read or linked now stays owed and hides no
+    other seat's reply). An ask only observes; ``decide_claim`` is the bare read's. Returns the record they settled
+    into, the seats that settled, those that could not, and the settled ones whose ledger write is still owed, now or
+    again, each named with its ask."""
+    owed, failures = list(plan_record.owed_participants(record)), {}
+    if not owed:
+        return plan_ask.settlement_view(record, deferred), [], [], []
+    record = plan_ask.collect_pending(ctx, record, state_root=state_root, task_id=task_id, deferred=deferred,
+                                      failures=failures, decide_claim=decide_claim)
+    # Match all owed seats in one pass. As in _own_ask, an ask number alone can name a different dispatch.
+    wanted = {(ask["ask_id"], str(ask.get("record_id") or "")) for ask, _ in owed}
+    rows = {}
+    for ask in record.get("asks") or ():
+        key = (ask["ask_id"], str(ask.get("record_id") or ""))
+        if key in wanted:
+            for row in ask.get("participants") or ():
+                rows.setdefault((*key, row["seat_id"]), row)
+    settled, gaps, unrecorded = [], [], []
+    for ask, seat in owed:
+        ask_id, seat_id = ask["ask_id"], seat["seat_id"]
+        name, failure = f"{seat_id} in ask {ask_id}", failures.get((ask_id, seat_id))
+        now = rows.get((ask_id, str(ask.get("record_id") or ""), seat_id), seat)
+        if seat["status"] != "pending":  # its outcome already stood; this pass owed only the ledger write
+            unrecorded += [f"{name} ({failure})"] if failure else []
+        elif now["status"] != "pending":
+            settled.append(f"{name} ({'not sent' if now['status'] == 'not_dispatched' else now['status']})")
+            unrecorded += [name] if now.get("ledger_owed") else []  # linked, though the ledger refused it just now
+        elif failure:
+            gaps.append(f"{name} ({failure})")
+    return plan_ask.settlement_view(record, deferred), settled, gaps, unrecorded
+
+
+def _collection_gaps(gaps: List[str], unrecorded: List[str]) -> List[str]:
+    lines = [f"Could not be read or linked now: {'; '.join(gaps)}. Still pending; plan_task() tries again at $0."] if gaps else []
+    return lines + ([f"Still owed to the review ledger: {'; '.join(unrecorded)}. The plan keeps these outcomes; plan_task() "
+                     "repeats only that write, at $0."] if unrecorded else [])
+
+
 # ------------------------------------------------------------------ refusals
 
 def _refuse(ctx: ToolContext, code: str, text: str, meta: Optional[Dict[str, Any]] = None) -> str:
     return _publish_tool_result(ctx, ToolResult(status=TOOL_CODE_SPECS[code].status, code=code, text=text, meta=dict(meta or {})))
+
+
+# An ask refused once earlier replies were collected: those links stay, so it speaks for its own revision and ask alone.
+_NOT_ASKED = "No new revision or ask was recorded and nobody was called."
 
 
 def _arg_error(ctx: ToolContext, text: str) -> str:
@@ -279,8 +326,16 @@ def _handle_plan_task(ctx: ToolContext, **params) -> str:
         except ValueError as exc:
             return _refuse(ctx, "TOOL_ERROR", f"ERROR: PLAN_SUBJECT_ROOT_INVALID: {exc}. Nothing was written.")
         body, body_note = plan_ask.plan_is_body(ctx, revision_fields["affected_paths"], system_root=system_root, active_root=active_root)
+    notes: List[str] = []
+    deferred: set = set()
     prepared = None
     if asks:
+        # What earlier asks already have decides who is free to be asked, which threads continue and what the
+        # participants read of each other, so it joins the record before any of that is prepared.
+        owed = any(plan_record.owed_participants(record))
+        record, settled, gaps, unrecorded = _collect_owed_replies(ctx, record, deferred, state_root=state_root, task_id=task_id)
+        notes += ([f"Settled before this ask, at $0: {', '.join(settled)}."] if settled else []) + _collection_gaps(gaps, unrecorded)
+        latest = plan_record.latest_revision(record)
         # Before any revision the ask is a reading of the request: no plan travels (``revision=None``).
         candidate = dict(latest) if latest is not None else None
         if revision_fields is not None and (latest is None or latest.get("content_sha256") != revision_fields["content_sha256"]):
@@ -293,20 +348,22 @@ def _handle_plan_task(ctx: ToolContext, **params) -> str:
                 reason=str(given.get("reason") or ""),
                 state_root=state_root, task_id=task_id, legacy=legacy)
         except plan_ask.PlanAskRefused as exc:
+            if owed:
+                exc.text = " ".join([exc.text.replace("Nothing was written.", _NOT_ASKED), *notes])
             if exc.attempt is None:
                 return _refuse(ctx, exc.code, exc.text)
             return _refuse_unroutable(ctx, exc, revision_fields=revision_fields, body=body, body_note=body_note,
                                       state_root=state_root, task_id=task_id)
         except Exception as exc:
             log.error("plan_task ask preparation failed: %s", exc, exc_info=True)
-            return _refuse(ctx, "TOOL_ERROR", f"ERROR: PLAN_ASK_FAILED: {exc}. Nothing was written and nobody was called.")
-    notes: List[str] = []
+            return _refuse(ctx, "TOOL_ERROR", " ".join([f"ERROR: PLAN_ASK_FAILED: {exc}. {_NOT_ASKED}", *notes]))
     created = False
     if revision_fields is not None:
         try:
             record, latest, created = plan_record.append_revision(state_root, task_id, revision_fields, body=body, body_note=body_note)
         except (plan_record.PlanRecordInvalid, OSError, ValueError) as exc:
-            return _refuse(ctx, "TOOL_ERROR", f"ERROR: PLAN_RECORD_WRITE_FAILED: {exc}.")
+            unsent = ["The new ask was not recorded and nobody was called."] if asks else []
+            return _refuse(ctx, "TOOL_ERROR", " ".join([f"ERROR: PLAN_RECORD_WRITE_FAILED: {exc}.", *unsent, *notes]))
         if created:
             plan_ask._progress(ctx, f"📐 Plan: revision {latest.get('n')} recorded" + (" (body plan)" if body else "") + ".")
             notes.append(f"Revision {latest.get('n')} recorded" + (f" — {body_note}" if body_note else "") + ".")
@@ -315,20 +372,20 @@ def _handle_plan_task(ctx: ToolContext, **params) -> str:
         plan_ask._reference(ctx, task_id, record, state_root)
     effect = "write+ask" if (writes and asks) else "ask" if asks else "write" if writes else "read"
     ask_record = ""
-    deferred: set = set()
     if prepared is not None:
         record, ask_record = plan_ask.dispatch_ask(ctx, prepared, revision=latest, state_root=state_root, task_id=task_id,
                                                    deferred=deferred)
         record = plan_ask.settlement_view(record, deferred)
         notes.append(_ask_summary(prepared, record, ask_record))
     if effect == "read":
+        record, _settled, gaps, unrecorded = _collect_owed_replies(ctx, record, deferred, state_root=state_root, task_id=task_id,
+                                                                   decide_claim=True)
         try:
-            record = plan_ask.collect_pending(ctx, record, state_root=state_root, task_id=task_id,
-                                              deferred=deferred, decide_claim=True)
             legacy = collect_legacy_contributions(ctx, legacy, state_root=state_root, task_id=task_id)
-        except Exception:
-            log.warning("plan_task read: pending seats could not be collected", exc_info=True)
-        record = plan_ask.settlement_view(record, deferred)
+        except Exception as exc:
+            log.warning("plan_task read: the earlier plan review's wave could not be collected", exc_info=True)
+            gaps.append(f"the earlier plan review's wave ({type(exc).__name__})")
+        notes += _collection_gaps(gaps, unrecorded)
     return _publish(ctx, record, effect=effect, notes=notes, legacy=legacy, legacy_error=legacy_error,
                     ask_id=prepared.ask_id if prepared is not None else None, ask_record=ask_record)
 
@@ -385,7 +442,7 @@ def _continue(ctx: ToolContext, record: Mapping[str, Any], selections: Any, *, s
     unsent = ", ".join(item["seat_id"] for item in outcome["continued"] if item["not_sent"] and item["seat_id"] not in refused)
     notes = [f"Continued in ask {ask_id}: {names}. Same ask, revision and seat."] if names else []
     if live:
-        notes.append(f"Still working: {', '.join(live)}. Read plan_task() for the reply.")
+        notes.append(f"Started, reply not collected yet: {', '.join(live)}. Read plan_task() for the reply.")
     if deferred:
         notes.append(_deferred_summary(deferred))
     notes += [f"Not sent in ask {outcome['ask_id']}: {spent}. The original review window ended first; no reply will arrive."] if spent else []
@@ -418,7 +475,7 @@ def _refuse_unroutable(ctx: ToolContext, exc: Any, *, revision_fields: Optional[
                 plan_ask._progress(ctx, f"📐 Plan: revision {revision.get('n')} recorded" + (" (body plan)" if body else "") + ".")
         record = plan_record.append_attempt(state_root, task_id, {**exc.attempt, "revision": (revision or {}).get("n")})
     except (plan_record.PlanRecordInvalid, OSError, ValueError) as err:
-        return _refuse(ctx, "TOOL_ERROR", f"ERROR: PLAN_RECORD_WRITE_FAILED: {err}.")
+        return _refuse(ctx, "TOOL_ERROR", f"ERROR: PLAN_RECORD_WRITE_FAILED: {err}. {exc.text}{written}")
     plan_ask._progress(ctx, f"📐 Plan: ask on {plan_record.ask_subject((revision or {}).get('n'))} reached nobody — "
                             + "; ".join(f"{sid}: {why}" for sid, why in (exc.attempt.get("not_sendable") or {}).items()) + ".")
     plan_ask._reference(ctx, task_id, record, state_root)
@@ -472,12 +529,12 @@ def _ask_summary(prepared: Any, record: Mapping[str, Any], record_id: str) -> st
     if awaiting:
         lines.append(f"Awaiting dispatch confirmation: {', '.join(awaiting)}.")
     if running:
-        lines.append(f"Still working: {', '.join(running)}.")
+        lines.append(f"Started, reply not collected yet: {', '.join(running)}.")
     if awaiting or running:
-        lines.append("Answers settle in the background and reach you at your next step while this task runs; plan_task() reads "
-                     "them, and one mailbox message comes when every counted participant has settled, answered or not. A "
-                     "pending ask holds no ending, and a reply after the task ends is kept in its plan record and "
-                     "shows as late feedback in this room when the room is known.")
+        lines.append("While this process lives, answers reach you at your next step, and one mailbox message comes when every "
+                      "counted participant has settled, answered or not; after a restart plan_task() or the next ask "
+                      "collects them free; a pending ask holds no ending; a reply after the task ends is kept in its plan "
+                      "record and shows as late feedback in this room when the room is known.")
     return "\n".join(lines)
 
 
@@ -598,6 +655,8 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
                 tag = "pending — dispatch not confirmed" + (f" ({p['error']})" if p.get("error") else "")
             elif p.get("settlement_deferred"):
                 tag = "returned — settlement deferred; plan_task() collects at $0"
+            elif p["status"] == "pending":  # its run is known; the collector does not say which of the two it met
+                tag = "pending — started; no finished reply read yet: still working, or its engine could not be read"
             tag += (p.get("earlier_report_hint") or "") + ("; the work under review wrote to it meanwhile" if p.get("author_wrote_to_it") else "")
             parts.append(f"{plan_reply_name(p)}{'' if p.get('owner_marked') else ' [added]'}: {tag}{_room_facts(p)}{_books_facts(p)}")
         lines.append(f"- ask {ask['ask_id']} on {plan_record.ask_subject(ask['revision'])}"
@@ -636,11 +695,16 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
     if view.get("unknown_withdrawals"):
         lines.append("ignored withdrawals of objections the seat never raised: "
                      + "; ".join(f"{w['seat_id']}/{w['id']} in ask {w['ask_id']}" for w in view["unknown_withdrawals"]))
-    contributions = [(sid, v["latest_prose"]) for sid, v in view["participants"].items() if v.get("latest_prose")]
+    contributions = [(sid, v) for sid, v in view["participants"].items() if v["latest_prose"] or not v["prose_inline"]]
     if contributions:
         lines.append("")
         lines.append("## Latest contributions")
-        for sid, prose in contributions:
+        for sid, v in contributions:
+            prose = v["latest_prose"]
+            if not v["prose_inline"]:  # the index moved it out: its address, never a read of it
+                path = ((v["reply_ref"] or {}).get("ref") or {}).get("path")
+                prose = f"[ask {v['last_answered_ask']}: prose moved " + (
+                    f"to its exact source: read_file(root='artifact_store', path='{path}')]" if path else "out; no source was retained]")
             lines.append(f"### {sid}\n{prose}")
     legacy_rows = (legacy or {}).get("legacy_contributions") or []
     if legacy_rows:  # read-only history from the earlier plan review's wave: never approval of this revision

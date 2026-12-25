@@ -253,7 +253,7 @@ def test_a_restart_with_a_failed_dependency_install_pauses_and_discloses(
     )
     monkeypatch.setattr(launcher, "_update_server_process_record_port", lambda pid, port: None)
     monkeypatch.setattr(launcher, "_await_generation_endpoint", lambda *a, **kw: 52123)
-    monkeypatch.setattr(launcher, "_wait_for_server", lambda port, timeout=45, abort_event=None, proc=None: True)
+    monkeypatch.setattr(launcher, "_wait_for_server", lambda port, **kw: True)
     monkeypatch.setattr(launcher, "PORT_FILE", tmp_path / "port")
     monkeypatch.setattr(launcher, "sync_existing_repo_from_bundle", lambda ctx: None)
     monkeypatch.setattr("time.sleep", lambda seconds: None)

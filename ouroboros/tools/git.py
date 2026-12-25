@@ -471,6 +471,12 @@ def _preflight_and_tests_gate(
     ctx._commit_preflight = {"status": "skipped" if skip_advisory_pre_review else "not_performed", "record_id": ""}
     named = bool(preflight_reviewer) and not skip_advisory_pre_review
     message = deterministic_preflight(ctx, commit_message, classification_paths or None, review_only=review_only)
+    if not (message or review_only or cyber_review_authority() or getattr(ctx, "_author_commit_source", None)
+            or getattr(ctx, "_review_reconcile_only", False)):
+        # A first call: the author's second one refuses the commit for this, so say it before the tests and the panel.
+        from ouroboros.tools.review import _build_preflight_staged, _preflight_check
+
+        message = _preflight_check(commit_message, _build_preflight_staged(ctx.repo_dir), ctx.repo_dir) or ""
     reason = "infra_failure" if preflight_evidence_unavailable(message) else "preflight"
     _managed_needs_proof = _managed_candidate_needs_proof(ctx)
     # The retired advisory's own tests rule, for every commit: the suite runs unless the author

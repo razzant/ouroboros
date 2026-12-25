@@ -791,20 +791,20 @@ def _directory_direct_artifacts(
             or (constraint and constraint.base_sha) or _preflight_head_from_task(task)
             or has_git_metadata(root)):
         return None
-    from ouroboros.artifacts import (
-        _ARTIFACT_MANIFEST, artifact_record, collect_task_artifact_records, merge_artifact_records, task_artifact_dir_path,
-    )
+    from ouroboros.artifacts import _ARTIFACT_MANIFEST, artifact_record, merge_artifact_records, task_artifact_dir_path
+    from ouroboros.store import is_wal_index
 
     # A registration names a top-level store file and carries its own facts: a nested file (an earlier capture's
     # version, held copies or evidence) is never an output, so no capture is hashed or looked up again here. A list that
-    # cannot be read, or is damaged, fails this capture: it does not say that the task registered nothing.
-    drive, task_id = Path(drive_root), str(task["id"])
-    listed = read_json_strict(task_artifact_dir_path(drive, task_id, create=False) / _ARTIFACT_MANIFEST) or {}
+    # cannot be read, or is damaged, fails this capture: it does not say that the task registered nothing. A file there
+    # is taken unopened: one that cannot be read now stays named, and its held copy says why it failed.
+    store = task_artifact_dir_path(Path(drive_root), str(task["id"]), create=False)
+    listed = read_json_strict(store / _ARTIFACT_MANIFEST) or {}
     registered = listed.get("artifacts") if isinstance(listed.get("artifacts"), dict) else {}
+    there = {entry.name for entry in (os.scandir(store) if registered else ())
+             if entry.is_file(follow_symlinks=False) and not is_wal_index(entry.path)}
     records = merge_artifact_records(existing.get("artifacts") or [], [
-        registered.get(item["name"]) or item
-        for item in collect_task_artifact_records(drive, task_id, measure=False) if "relpath" not in item
-    ])
+        row for name, row in registered.items() if name in there])
     outputs = []
     for item in records:  # a capture's own copies (held, or history now) are no outputs of the folder
         source = str(item.get("source_path") or "")

@@ -1327,6 +1327,7 @@ def test_a_witness_that_cannot_vouch_is_unknown_at_once(registry, monkeypatch, u
     with monkeypatch.context() as at_creation:
         if unknown.startswith("birth"):
             at_creation.setattr(shell_process, "process_kernel_birth", lambda pid: None)
+            at_creation.setattr(shell_process, "_proc_start_ticks", lambda pid: 0)  # on Linux the ticks alone would do
         child = shell_process.contained_popen(subprocess.Popen, [sys.executable, "-c", "pass"], **subprocess_new_group_kwargs())
     shell_process._active_subprocesses.add(child)
     try:

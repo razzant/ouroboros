@@ -30,11 +30,13 @@ WINDOW_CADENCE_NOTE = "Window watches may make extra checks around an opening or
 WATCH_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "description": (
-        "Instead of run_at or cron, repeat an available read without a model between checks. Verify read-only use and "
-        "cost; show the setup. Cite the owner's request in owner_words. The first answer is the baseline; an already "
-        "due window fires. The task sees counts/times or window keys in schedule_occurrence.watch, never the value; "
-        "leave a private pointer to the arguments. Update changed fields only. A different read, faster checks, more "
-        "runs or reopening needs a request covering the change. A spent press cannot authorize it again."),
+        "A read repeated without a model between checks, on my human's request cited in owner_words; a change in its "
+        "answer starts the task. Every check costs what that tool costs, day and night; the host knows no price and asks "
+        "nobody again, so my human hears the price and the interval only from me. It takes only a tool that declares "
+        "itself a read. The first answer is the baseline; an already due window fires. The task sees counts/times or "
+        "window keys in schedule_occurrence.watch, never the value or the arguments: its text needs a private pointer to "
+        "them. An update gives the changed fields only. A different read, faster checks, more runs or reopening needs a "
+        "request covering the change; a spent press cannot authorize it again."),
     "properties": {
         "tool": {"type": "string", "description": (
             "Exact name, as list_available_tools shows it, of a read published by an installed skill or of an MCP "
@@ -163,7 +165,7 @@ def creation_trigger(ctx: Any, params: Dict[str, Any], *, notify: bool) -> Tuple
     if sum((bool(run_at_raw), bool(cron), watch is not None)) != 1:
         return {}, _refused(ctx, "TOOL_ARG_ERROR", (
             "ERROR: FOLLOWUP_TRIGGER_REQUIRED: supply exactly one of run_at (one-shot), cron (recurring) or watch "
-            "(when a read's answer changes)."))
+            "(when a read's answer changes). Nothing was scheduled."))
     timezone = str(params.get("timezone") or "").strip()
     note = ""
     try:
@@ -194,9 +196,9 @@ def creation_trigger(ctx: Any, params: Dict[str, Any], *, notify: bool) -> Tuple
         from ouroboros.schedule_contract import cron_error, timezone_error
 
         if error := cron_error(cron):
-            return {}, _refused(ctx, "TOOL_ARG_ERROR", f"ERROR: FOLLOWUP_CRON_INVALID: {error}")
+            return {}, _refused(ctx, "TOOL_ARG_ERROR", f"ERROR: FOLLOWUP_CRON_INVALID: {error}. Nothing was scheduled.")
         if error := timezone_error(timezone):
-            return {}, _refused(ctx, "TOOL_ARG_ERROR", f"ERROR: FOLLOWUP_TIMEZONE_INVALID: {error}")
+            return {}, _refused(ctx, "TOOL_ARG_ERROR", f"ERROR: FOLLOWUP_TIMEZONE_INVALID: {error}. Nothing was scheduled.")
         trigger = {"type": "cron", "expr": cron}
         if until:
             from supervisor.queue_schedules import ScheduleRefused
@@ -223,7 +225,7 @@ def creation_trigger(ctx: Any, params: Dict[str, Any], *, notify: bool) -> Tuple
     if instant is None:
         return {}, _refused(ctx, "TOOL_ARG_ERROR", (
             f"ERROR: FOLLOWUP_RUN_AT_INVALID: {run_at_raw!r} is not a parseable ISO 8601 instant. "
-            "Example: 2026-08-19T12:20:00+03:00 (naive times read as UTC)."))
+            "Example: 2026-08-19T12:20:00+03:00 (naive times read as UTC). Nothing was scheduled."))
     return {"trigger": {"type": "once", "run_at": instant.isoformat()}, "timezone": timezone, "until": "", "note": note,
             "watch": None}, ""
 

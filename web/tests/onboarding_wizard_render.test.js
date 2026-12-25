@@ -491,7 +491,7 @@ test('wizard renders and submits the edited owner draft on Finish', { timeout: 3
             OUROBOROS_MODEL_FALLBACKS: 'test/owner-fallback',
             TOTAL_BUDGET: 15.5,
             OUROBOROS_PER_TASK_COST_USD: 5.25,
-            OUROBOROS_RUNTIME_MODE: 'advanced',
+            OUROBOROS_RUNTIME_MODE: undefined,  // shown and not changed here: the server keeps what is saved
             subscriptionsConnected: false,
             skipSubscriptionPresets: false,
             consciousness: true,  // the step's position rides the one completion request (owner decision 2026-11-20)
@@ -2551,7 +2551,7 @@ test('an unsupported subscription Main is named by its record, never by its raw 
     }, { fetch });
 });
 
-test('the server\'s sentence about a failed preview is marked as written in the error line; the page\'s own is not', async () => {
+test('the server\'s sentence about a failed preview is marked as its own in the error line; the page\'s is not', async () => {
     const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
     const setup = keptSetup((draft) => offeredFor(draft, TEST_MODEL));
     const refused = { ok: false, error: 'quill is not prepared', code: 'preview_failed', detail: 'quill is not prepared' };
@@ -2563,10 +2563,10 @@ test('the server\'s sentence about a failed preview is marked as written in the 
         await settle();
         doc.getElementById('quick-start-btn').fire('click');
         await settle();
-        assert.deepEqual([line.textContent, marks.at(-1)], ['quill is not prepared', ['data-i18n-authored', true]]);
+        assert.deepEqual([line.textContent, marks.at(-1)], ['quill is not prepared', ['data-i18n-server', true]]);
         doc.getElementById('next-btn').fire('click');
         await settle();
-        assert.deepEqual(marks.at(-1), ['data-i18n-authored', false]);
+        assert.deepEqual(marks.at(-1), ['data-i18n-server', false]);
     }, { fetch, location: setup.location });
 });
 
@@ -2693,6 +2693,8 @@ test('Start leaves out the blank fields of a provider this page did not change; 
         .filter((key) => key in body).map((key) => [key, body[key]])));
     const first = { OPENROUTER_API_KEY: saved, OPENAI_API_SURFACE: 'responses', ANTHROPIC_API_KEY: '', ZAI_API_KEY: ZAI_KEY, ZAI_PLAN: '' };
     assert.deepEqual(sent, [first, { ...first, ZAI_API_KEY: '' }]);
+    const others = ['OUROBOROS_RUNTIME_MODE', 'TOTAL_BUDGET', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_SKILLS_REPO_PATH'];
+    assert.deepEqual(bodies.map((body) => others.filter((key) => key in body)), [[], []], 'nor the access and the limits it only showed');
 });
 
 test('the Z.ai Vision default stays inside a Z.ai-only setup', async () => {

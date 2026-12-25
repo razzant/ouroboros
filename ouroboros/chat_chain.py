@@ -116,7 +116,8 @@ def address_text(address: Any) -> str:
 def parse_address(text: str) -> Dict[str, Any]:
     match = _TEXT_ADDRESS.fullmatch(str(text or "").strip())
     if match is None:
-        raise ValueError("a chat row address reads row:<chat_id>@<ts>#<first 12 hex of row_sha256>")
+        raise ValueError("a chat row address reads row:<chat_id>@<ts>#<first 12 hex of row_sha256>, copied whole as "
+                         "memory_read or owner_quote_handles prints it")
     return {"kind": "chat_row", "chat_id": int(match[1]), "ts": match[2], "row_sha256": match[3], "hint": {}}
 
 

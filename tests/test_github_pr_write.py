@@ -343,8 +343,9 @@ def test_a_null_body_is_a_valid_empty_body_but_a_missing_body_key_never_confirms
 
 def test_writer_descriptions_disclose_prechecks_and_the_same_name_fork_assumption():
     entry = next(entry for entry in github.get_tools() if entry.name == "github_write")
-    assert "not a server-side compare-and-swap" in entry.schema["description"]
-    assert "same repository name" in entry.schema["parameters"]["properties"]["head"]["description"]
+    fields = entry.schema["parameters"]["properties"]
+    assert "not a server-side compare-and-swap" in fields["expect"]["description"]
+    assert "same repository name" in fields["head"]["description"]
 
 
 def test_update_base_requires_its_expected_commit_and_checks_it(fake, ctx):

@@ -959,10 +959,13 @@ def test_revoked_link_stops_body_polling_without_equating_observation_loss_to_re
     from ouroboros import delegate_collection as collection
     from ouroboros import delegate_supervision
     from ouroboros.tools import delegate as delegate_tools
+    from tests._run_wait_shared import publish
 
     marked = []
     monkeypatch.setattr(peer_links, "mark_remote_unknown", lambda drive, lid: marked.append((str(drive), lid)))
     run_id = _call(ctx, place_id=PLACE_ID, text="watch then revoke")["run_id"]
+    healthy = publish(ctx, run_id).text
+    assert json.loads(healthy)["run_id"] == run_id and "observation_lost" not in json.loads(healthy)
 
     # Receiver revokes the link
     receiver.hooks.append(lambda req: httpx.Response(401, json={"error": "link_unknown", "refusal_code": "link_unknown"})
@@ -986,10 +989,32 @@ def test_revoked_link_stops_body_polling_without_equating_observation_loss_to_re
     finally:
         body.close(wait=True)
 
-    # A sleeping delegate_wait wakes on observation loss and reports unknown remote state (not death)
-    assert delegate_supervision.run_wait_reason(ctx, [run_id]) == f"run_observation_lost:{run_id}"
+    # The current loss was committed while the old whole wake was still awaiting its delivery ACK.
+    assert delegate_supervision.acknowledge_pending_wake(ctx, healthy)
+    reason = f"run_observation_lost:{run_id}"
+    assert delegate_supervision.run_wait_reason(ctx, [run_id]) == reason
+    outsider = type(ctx)(repo_dir=tmp_path, drive_root=tmp_path)
+    outsider.task_id = "other"
+    assert delegate_supervision.run_wait_reason(outsider, [run_id]) == ""
+
     read = json.loads(delegate_tools._read_run(ctx, run_id, 0))
     assert read["reason"] == "peer_observation_lost" and read["remote_work_state"] == "unknown_may_still_be_running", read
+    first_loss = publish(ctx, run_id, woke_by=reason).text
+    disclosed = json.loads(first_loss)["observation_lost"]
+    assert disclosed["episode"] and disclosed["episode"] == reloaded.containment_fault["event_id"]
+    assert disclosed["remote_work_state"] == "unknown_may_still_be_running"
+    assert delegate_supervision.run_wait_reason(ctx, [run_id]) == reason, "publication alone is not acknowledgement"
+    assert delegate_supervision.acknowledge_pending_wake(ctx, first_loss)
+    assert delegate_supervision.run_wait_reason(ctx, [run_id]) == ""
+
+    custody.resolve_containment_fault(tmp_path, reloaded, "link restored", expected_reason="peer_observation_lost")
+    assert custody.record_containment_fault(tmp_path, current.run(tmp_path, run_id), "peer_observation_lost",
+                                            yields=True, remote_work_state="unknown_may_still_be_running")
+    assert delegate_supervision.run_wait_reason(ctx, [run_id]) == reason
+    next_loss = publish(ctx, run_id, woke_by=reason).text
+    assert json.loads(next_loss)["observation_lost"]["episode"] != disclosed["episode"]
+    assert delegate_supervision.acknowledge_pending_wake(ctx, next_loss)
+    assert delegate_supervision.run_wait_reason(ctx, [run_id]) == ""
 
     # Local revocation on delegate_cancel also refuses honestly with run_may_still_be_live=True
     monkeypatch.setattr(peer_links, "outgoing_link", lambda place_id, drive_root=None: None)
@@ -1775,24 +1800,10 @@ def test_a_sweep_does_not_cancel_a_lookup_only_start_for_a_pause_alone(tmp_path,
     assert stopped["action"] == "cancelled" and cancels == ["letter-plain"], stopped
 
 
-def test_observation_loss_wakes_once_per_episode_and_never_over_another_fault(tmp_path, monkeypatch):
-    """A lost observation wakes a wait on that run once per episode (a later wait sleeps until something happens),
-    and a new episode wakes again; it is never recorded over another fault of the run."""
+def test_observation_loss_never_replaces_another_fault(tmp_path, monkeypatch):
     import threading
     from types import SimpleNamespace
-    from ouroboros import delegate_collection, delegate_supervision, model_sleep
-
-    fault = {"reason": "peer_observation_lost", "ts": "2026-11-25T10:00:00+00:00", "event_id": "e1"}
-    run = SimpleNamespace(settled=False, containment_fault=dict(fault))
-    states: dict = {"r1": {}}
-    monkeypatch.setattr(model_sleep, "_owned_runs", lambda ctx, held_only=False: {"r1": run})
-    monkeypatch.setattr(delegate_supervision, "_load_state", lambda ctx, run_id: states[run_id])
-    waiter = SimpleNamespace(task_id="t-a")
-    assert delegate_collection.peer_observation_lost_wake(waiter, ["r1"]) == "run_observation_lost:r1"
-    states["r1"] = {"last_acknowledged_wake": {"acknowledged_at": "2026-11-25T10:00:05+00:00"}}
-    assert delegate_collection.peer_observation_lost_wake(waiter, ["r1"]) == "", "shown once: the next wait sleeps"
-    run.containment_fault = {**fault, "ts": "2026-11-25T10:10:00+00:00", "event_id": "e2"}
-    assert delegate_collection.peer_observation_lost_wake(waiter, ["r1"]) == "run_observation_lost:r1"
+    from ouroboros import delegate_collection
 
     recorded: list = []
     stronger = SimpleNamespace(run_id="r1", containment_fault={"reason": "cancel_unreachable"})

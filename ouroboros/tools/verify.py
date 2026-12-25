@@ -378,30 +378,11 @@ _OBSERVABLE_EXTRA_ROOTS = ("subagent_projects", "deliverables", "artifact_store"
 
 
 def _within_readonly_orchestrator_root(ctx: ToolContext, candidate: pathlib.Path) -> bool:
-    """True when ``candidate`` resolves inside an observation-sanctioned resource
-    root beyond the active workspace: the read-only orchestrator roots
-    (``subagent_projects`` = the durable genesis/coop projects tree,
-    ``deliverables`` = the unnamed-deliverables container) plus — derived from the
-    ONE ``_POLICY`` matrix, not a private list (wave3 r24: verify refused the very
-    ``artifact_store`` path the agent had just registered, forcing a Deliverables
-    copy-shuffle) — the task's own ``artifact_store``/``task_drive``. Each root
-    counts ONLY when the active profile can already read it per the matrix
-    (``profile_readable_root_paths``), so this widens observation to nothing the
-    profile cannot already ``read_file``. DISCLOSED NARROWING (capability delta,
-    v6.91 scope S2): the pre-matrix version trusted ``subagent_projects``/
-    ``deliverables`` UNCONDITIONALLY for every profile; the matrix drops them for
-    profiles carrying no read verb on those roots — ``acting_subagent``,
-    ``local_readonly_subagent``, ``skill_repair`` — so a child observing a
-    sibling's coop-tree deliverable now falls through to the user_files guards
-    (the projects tree overlaps the soft-protected workspace parent) and records
-    REFUSED_OUT_OF_SCOPE where it previously recorded OBSERVED. Accepted: the
-    refusal is a non-failure policy receipt, and sibling-deliverable observation
-    rides the ORCHESTRATING parent (workspace_task / external_workspace_task /
-    self_modification / operator_control keep the verbs), not the child.
-    Deliberately NOT widened to
-    ``system_repo``/``runtime_data``: existence-observation of the control plane
-    stays out of scope (anti-cheat boundary). An existence/size observation only,
-    never a content read."""
+    """True when ``candidate`` lies in a root, beyond the active workspace, where an observation may look: the task's own
+    ``artifact_store`` and ``task_drive``, and the trees that hold helpers' work, ``subagent_projects`` and
+    ``deliverables``. A root counts only when the active profile can already read it by the one ``_POLICY`` matrix
+    (``profile_readable_root_paths``), so an observation reaches nothing ``read_file`` could not. ``system_repo`` and
+    ``runtime_data`` stay out on purpose: looking for files of the control plane is no check of a result."""
     from ouroboros.tool_access import path_is_relative_to, profile_readable_root_paths
 
     for label, root in profile_readable_root_paths(ctx):
@@ -1155,27 +1136,27 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("verify_and_record", {
             "name": "verify_and_record",
             "description": (
-                "Run a verification check or observe deliverable paths and record the observed result as a receipt. "
+                "Run a check, or look whether named files exist, and save the observed result as a receipt. "
                 "Run kinds (require check): visible_verifier/explicit_command (exit 0 plus any expected match), "
                 "explicit_metric (requires expected unless expected_match='bytes_equal'). "
                 "Other kinds: artifact_observation (confirms artifact_paths exist), "
-                "no_visible_machine_contract (records your best proxy and risk for review when no machine check exists), "
-                "delegation_zero_run (incomplete/unknown decision for configured session actors whose physical leaf never "
-                "started; requires zero_run_decision + zero_run_basis). "
-                "Verify against the task's own statement and materials, your human's words, installed oracles and your "
+                "no_visible_machine_contract (records my best proxy and the remaining risk for review when no machine check exists), "
+                "delegation_zero_run (for a helper sent out to supervise an agent session whose run never started; once, "
+                "with zero_run_decision + zero_run_basis). "
+                "I verify against the task's own statement and materials, my human's words, installed oracles and my "
                 "independent checks. A passing receipt attests only this check, not an outcome the check could have passed without."
             ),
             "parameters": {"type": "object", "properties": {
                 "contract_kind": {"type": "string", "enum": list(_CONTRACT_KINDS), "description": "Declare how the deliverable is verifiable; the host never guesses."},
                 "criterion_id": {"type": "string", "default": "", "description": "Supported claim id from task_contract.acceptance_claims, when present."},
-                "criterion_source": {"type": "string", "enum": ["task_stated", "agent_defined"], "default": "agent_defined", "description": "task_stated: stated in task/instructions; agent_defined: synthesized by you. Flag only: double-check an agent_defined criterion matches the actual requirement."},
+                "criterion_source": {"type": "string", "enum": ["task_stated", "agent_defined"], "default": "agent_defined", "description": "Whose criterion it is: stated by the task or its instructions, or defined by me. It changes no verdict; the reviewer of the result sees it."},
                 "criterion_basis": {"type": "string", "default": "", "description": "Optional: which plausible failure this check or observation would tell apart from success, and what remains unchecked."},
-                "zero_run_decision": {"type": "string", "enum": list(_ZERO_RUN_DECISIONS), "description": "delegation_zero_run only: actor's typed decision when no selected physical leaf started."},
-                "zero_run_basis": {"type": "string", "description": "Required for delegation_zero_run: concise host-visible evidence/blocker, never inferred from final prose."},
-                "check": {"description": "Command as argv (['pytest','-q']) or shell one-liner (required for run kinds).", "type": ["array", "string"], "items": {"type": "string"}},
-                "expected": {"type": "string", "default": "", "description": "Expected output of run kinds (explicit_metric needs it unless bytes_equal); empty exact: none."},
+                "zero_run_decision": {"type": "string", "enum": list(_ZERO_RUN_DECISIONS), "description": "delegation_zero_run only."},
+                "zero_run_basis": {"type": "string", "description": "delegation_zero_run only: in short, the evidence or blocker the host can see, never inferred from final prose."},
+                "check": {"description": "Command as argv (['pytest','-q']) or shell one-liner. With no_visible_machine_contract, in words: what I have already done to check it, and the remaining risk.", "type": ["array", "string"], "items": {"type": "string"}},
+                "expected": {"type": "string", "default": "", "description": "Run kinds: the expected output. Empty with expected_match=exact: the check prints nothing."},
                 "expected_match": {"type": "string", "enum": list(_EXPECTED_MATCH_KINDS), "default": "substring", "description": "Compare expected as substring (default), exact stripped output, exact_line (any trimmed line equals expected), or json_equals (strict parsed JSON: bool != int, key-order agnostic). bytes_equal compares artifact_paths=[a,b] after check, records a bounded first-divergence hexdump for golden/migration parity, and takes no expected. Prefer strict matching for exact outputs and worked examples."},
-                "artifact_paths": {"type": "array", "items": {"type": "string"}, "description": "artifact_observation checks existence/size only in active_workspace and this profile's readable roots (orchestrating parents can confirm subagent_projects/deliverables; child/readonly profiles lack these roots; outside returns non-fatal refused_out_of_scope). On run kinds, also checks cwd-relative paths still exist (advisory artifact_lifecycle identifies checks that deleted deliverables)."},
+                "artifact_paths": {"type": "array", "items": {"type": "string"}, "description": "artifact_observation: files whose existence it confirms, never their content, in active_workspace, artifact_store, task_drive, subagent_projects, deliverables or user_files that hold no secrets; elsewhere the answer is REFUSED_OUT_OF_SCOPE, no failed check. Run kinds (relative names count from cwd): the answer names those the check left missing; no verdict changes."},
                 "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Run kinds: env var → saved setting key; existing Settings-selection authority and secret masking apply."},
                 SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
                 "cwd": {

@@ -323,7 +323,7 @@ test('Reconnect refused: Panic, an unreadable switch, a removed link and one the
     const page = blockPage(t, () => [broken], { reconnectLink: async () => { throw refusal(502, 'other', { error: 'Quill 7 did not answer' }); } });
     await page.press('[data-own-act="reconnect"]');
     const [said] = page.said('p-velm:channel').children;
-    assert.deepEqual([said.textContent, said.dataset.i18nAuthored], ['Quill 7 did not answer.', '']);
+    assert.deepEqual([said.textContent, said.dataset.i18nServer], ['Quill 7 did not answer.', '']);
 });
 
 test('the translator is asked for a linked row\'s and the introduction\'s words, never for a name, an SSH name or an answer', (t) => {

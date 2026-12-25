@@ -24,6 +24,7 @@ from ouroboros.delegate_shared import _fail, delegate_result
 from ouroboros.delegate_supervision import read_unknown_hold, write_unknown_hold
 from ouroboros.loop import run_llm_loop
 from ouroboros.tools.registry import ToolRegistry
+from tests._run_wait_shared import reads as reads  # noqa: F401
 from tests.test_subscription_main_wait import _without_context_facts
 
 
@@ -767,3 +768,421 @@ def test_an_unreadable_spilled_wake_source_takes_the_no_resend_exit_and_acknowle
     assert trace.get("forced_finalization", {}).get("source") == "provider_outcome_unknown_no_resend"
     assert "wake_source_unreadable" in [row.get("detail") for row in _read_hold_events(tmp_path) if row["phase"] == "ended"]
     assert _hold_wake_facts(tmp_path, registry) == (True, ["owner-mail"])
+
+
+# --- #2992: a wake the lost round had read, replayed or copied after a worker crash, is no new input ----------
+
+
+def _look(ctx, run_id, **answer):
+    """The inspection wake ``ctx``'s attempt publishes from one read of its leaf, quiet unless ``answer`` says more."""
+    from tests._run_wait_shared import wake_now
+
+    return json.loads(wake_now(ctx, run_id, lambda *_a: json.dumps({
+        "status": "no_progress", "run_id": run_id, "last_seq": 1, **answer}),
+        woke_by="timeout", checkpoint_reason="look").text)
+
+
+def _saved_look(ctx, run_id):
+    from ouroboros import delegate_supervision as ds
+
+    assert ds.acknowledge_pending_wake(ctx, _look(ctx, run_id))
+
+
+def _unsaved_look(monkeypatch, ctx, run_id, *, partial=False, **answer):
+    """A look the next request held (whole, a spilled one from its exact source, or only in part), while the one save
+    of its acknowledgement failed."""
+    from ouroboros import delegate_supervision as ds
+    from ouroboros import delegate_supervision_state as checkpoints
+    from ouroboros.working_checkpoint import flush_content_acks
+    from tests._run_wait_shared import disk_full
+
+    look = delegate_hold._whole_wake(ctx, _look(ctx, run_id, **answer))
+    ds.deliver_wake(ctx, {"result_meta": {"tool_result_meta": {"supervision_wake_id": look["supervision_wake_id"]}}},
+                    {"result_partial": partial}, json.dumps(look))
+    with monkeypatch.context() as full:
+        full.setattr(checkpoints, "atomic_write_json", disk_full)
+        flush_content_acks(ctx)
+
+
+def _question_closes(root, run_id):
+    """The body's next look at a live run lists no question any more: answered or expired, custody does not say."""
+    from ouroboros import delegate_custody_current as current
+    from ouroboros.delegate_collection import observe_run
+
+    assert observe_run(root, current.run(root, run_id), {
+        "summary": {"runId": run_id, "state": "running"}, "lastSeq": 5, "pendingInteractions": []})
+
+
+def _latched_hold(tmp_path, monkeypatch, *runs, read=_saved_look):
+    """The nanny read one look at each leaf (``read``), then its next paid round was lost and the hold latched: its
+    task, context, loop and round top."""
+    from ouroboros import delegate_supervision as ds
+    from tests._run_wait_shared import _nanny
+    from tests.test_delegate_plural_recovery import add_holder, task_and_context
+
+    monkeypatch.setattr(ds, "_loop_gateway", lambda _entry: None)
+    (task, _ctx), (ctx, limit) = task_and_context(tmp_path), _nanny(tmp_path, "root")
+    task["_working_recovery"] = {}
+    ctx.exact_model_route, ctx.task_metadata["configured_subagent"] = True, {"config_fingerprint": "fp"}
+    limit.messages, limit.drive_logs, limit.task_id = [], tmp_path, "root"
+    for run_id in runs:
+        add_holder(tmp_path, task, run_id)
+        read(ctx, run_id)
+    assert delegate_hold.latch_after_unknown(limit.tools, error_kind="provider_outcome_unknown", drive_logs=tmp_path,
+                                             task_id="root", emit_progress=lambda *_a: None)
+
+    def top(new_input=False):
+        return delegate_hold.round_top(limit.tools, limit, {}, lambda *_a: None, new_input=new_input)
+
+    return task, ctx, limit, top
+
+
+def _crashed_hold(tmp_path, monkeypatch, *runs, before_exit=lambda _ctx: None, read=_saved_look):
+    """``_latched_hold`` whose worker exited 1 before the hold could park. The real reservation, adoption and startup
+    receipt give the successor: its context, its loop and its round top."""
+    from ouroboros.subagent_bootstrap import _adopt_recovery_handoff, append_startup_receipt
+    from tests.test_delegate_plural_recovery import reserve
+
+    task, ctx, limit, top = _latched_hold(tmp_path, monkeypatch, *runs, read=read)
+    before_exit(ctx)
+    assert reserve(tmp_path, task, worker_id=11, exitcode=1)
+    ctx.task_attempt = 2
+    append_startup_receipt(ctx, limit.messages, _adopt_recovery_handoff(ctx, task))
+    return ctx, limit, top
+
+
+@pytest.mark.parametrize("told,worker,latch", [
+    ("quiet", "lives", "saves"), ("a_childs_end", "lives", "saves"), ("quiet", "dies", "saves"),
+    ("a_childs_end", "lives", "fails")])
+def test_a_look_the_lost_round_had_read_buys_no_round_when_its_acknowledgement_was_not_saved(
+        tmp_path, monkeypatch, reads, told, worker, latch):
+    """The lost request held the look whole and the one save of its acknowledgement failed. The latch saves it, or
+    each of its attempts fails too and the look stays owed; the hold names it as read either way. So neither the look,
+    a child's end it told nor its copy after a worker crash ends the hold; the leaf's own end does."""
+    from ouroboros import delegate_supervision as ds
+    from ouroboros import delegate_supervision_state as checkpoints
+    from ouroboros.task_results import write_task_result
+    from tests._run_wait_shared import _ended, acknowledged_wakes, disk_full, supervision_rows
+
+    if told == "a_childs_end":
+        write_task_result(tmp_path, "child", "completed", result="done", root_task_id="root", parent_task_id="root",
+                          delegation_role="subagent")
+    real_write, failed, attempts = checkpoints.atomic_write_json, [], delegate_hold._ACK_ATTEMPTS
+
+    def write(path, data):  # full for every attempt of the latch, then with room for the hold, the same file's next save
+        if latch == "fails" and len(failed) < attempts:
+            failed.append(path)
+            disk_full()
+        return real_write(path, data)
+
+    def read(ctx, run_id):
+        _unsaved_look(monkeypatch, ctx, run_id)
+        full.setattr(checkpoints, "atomic_write_json", write)
+        full.setattr(delegate_hold.time, "sleep", lambda _sec: None)
+
+    build = _latched_hold if worker == "lives" else _crashed_hold
+    with monkeypatch.context() as full:
+        *_, ctx, limit, top = build(tmp_path, monkeypatch, "leaf", read=read)
+    unsaved, *again = [row["wake_id"] for row in supervision_rows(tmp_path, "wake_ack_refused")]
+    assert again == ([unsaved] * attempts if latch == "fails" else [])
+    assert (ds._load_state(ctx, "leaf")["pending_wake"].get("wake_id") == unsaved) == (latch == "fails"), "still owed"
+    assert read_unknown_hold(ctx)["read_wakes"] == {"leaf": unsaved}
+
+    def park(_ctx, _checkpoint):  # the leaf ends while the hold sleeps
+        _ended(tmp_path, "leaf")
+        return "run:leaf"
+
+    ctx.owner_wait_callback = park
+    assert top() == "park" and reads == []
+    assert top() == "redrain"
+    receipt = limit.messages[-1]["content"]
+    assert '"status": "terminal"' in receipt and unsaved not in receipt and "child_terminal" not in receipt
+    assert (unsaved in acknowledged_wakes(tmp_path)) == (latch == "saves"), "no row claims the owed acknowledgement"
+
+
+@pytest.mark.parametrize("case", ["read_whole", "shown_in_part", "older_state", "another_task"])
+def test_a_look_read_before_a_cold_sleep_buys_no_round_after_it(tmp_path, monkeypatch, case):
+    """The one save of the look's acknowledgement failed, then the nanny slept cold while its leaf ran on. Its saved
+    state names the look beside the transcript that holds it, so the round lost after the return had read it too. A
+    look shown only in part, a state an older body saved and another task's state name nothing: the look replays."""
+    from ouroboros import budget_pause as bp, delegate_supervision as ds, owner_wait
+    from ouroboros.owner_mailbox import write_owner_message
+    from supervisor.sleep_wake import wake_ready_sleepers
+    from tests._budget_pause_exact_helpers import _loop_ctx
+    from tests.test_cold_external_custody import _park, _setup
+
+    monkeypatch.setattr(ds, "_loop_gateway", lambda _entry: None)
+    env = _setup(tmp_path, monkeypatch)
+    _unsaved_look(monkeypatch, env.ctx, "run-one", partial=case == "shown_in_part")
+    _park(env, tmp_path, monkeypatch)
+    assert write_owner_message(tmp_path, "come back", "sleeper", msg_id="owner-wake")
+    [woken] = wake_ready_sleepers(env.q)
+    assert woken["ok"], woken
+
+    ctx, limit = _loop_ctx(tmp_path, "sleeper")  # a new process holds only what the pause saved
+    ctx.budget_pause_resume = env.workers.PENDING[0]["_budget_pause_resume"]
+    saved = bp.load_budget_pause(ctx)
+    if case == "older_state":
+        saved.pop("shown_wakes", None)
+    elif case == "another_task":
+        saved["task_id"] = "another"
+    monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a: (None, "max"))
+    bp.resume_paused_loop(limit.tools, saved, limit.messages, {}, {}, {"owner-wake"}, budget_remaining_usd=5.0)
+    owed = ds._load_state(ctx, "run-one")["pending_wake"]["wake_id"]  # neither the sleep nor the return settled it
+    ctx.exact_model_route, ctx.task_metadata = True, {"configured_subagent": {"config_fingerprint": "fp"}}
+    assert delegate_hold.latch_after_unknown(limit.tools, error_kind="provider_outcome_unknown", drive_logs=tmp_path,
+                                             task_id="sleeper", emit_progress=lambda *_a: None)
+    read = case == "read_whole"
+    assert read_unknown_hold(ctx)["read_wakes"] == {"run-one": owed if read else ""}
+    replay = ds.hold_wake(ctx, ["run-one"])
+    assert replay is None if read else owed in replay.text
+
+
+@pytest.mark.parametrize("asker", ["leaf", "another"])
+def test_a_question_that_closed_after_the_lost_round_read_it_buys_no_round(tmp_path, monkeypatch, reads, asker):
+    """The lost request held the question whole and its acknowledgement was not saved; custody's next look at the run
+    that asked (the leaf, or another run its look lists) shows it closed. The ids the wake kept are history: the hold
+    names it as read, and the leaf's own end, a new event, ends the hold."""
+    from tests._run_wait_shared import _asks, _ended, supervision_rows
+
+    def read(ctx, run_id):
+        if run_id == asker:
+            _asks(tmp_path, asker)
+        if run_id == "leaf":
+            _unsaved_look(monkeypatch, ctx, run_id, **({} if asker == "another" else {
+                "status": "waiting_on_user", "last_seq": 3, "pending_interactions": [{"interaction_id": "q1"}]}))
+            _question_closes(tmp_path, asker)
+
+    *_, ctx, limit, top = _latched_hold(tmp_path, monkeypatch, *dict.fromkeys((asker, "leaf")), read=read)
+    [look] = [row["wake_id"] for row in supervision_rows(tmp_path, "wake_ack_refused")]
+    assert read_unknown_hold(ctx)["read_wakes"]["leaf"] == look
+
+    def park(_ctx, _checkpoint):  # the leaf ends while the hold sleeps
+        _ended(tmp_path, "leaf")
+        return "run:leaf"
+
+    ctx.owner_wait_callback = park
+    assert top() == "park" and reads == []
+    assert top() == "redrain"
+    receipt = limit.messages[-1]["content"]
+    assert '"status": "terminal"' in receipt and look not in receipt
+
+
+@pytest.mark.parametrize("left", [
+    "shown_in_part", "a_question", "a_question_custody_lists", "a_question_since_custody_looked"])
+def test_a_wake_the_latch_may_not_settle_stays_pending_and_ends_the_hold(tmp_path, monkeypatch, left):
+    """A look the request held only in part and one whose leaf may still wait for an answer (custody never saw the
+    question, lists it, or last looked before it was asked) both replay. Only the whole read is named by the hold."""
+    from ouroboros import delegate_supervision as ds
+    from tests._run_wait_shared import _asks
+
+    question = {"status": "waiting_on_user", "last_seq": 6, "pending_interactions": [{"interaction_id": "q"}]}
+
+    def read(ctx, run_id):
+        if left == "a_question_custody_lists":
+            _asks(tmp_path, run_id, "q")
+        elif left == "a_question_since_custody_looked":
+            _asks(tmp_path, run_id, "earlier")
+            _question_closes(tmp_path, run_id)
+        _unsaved_look(monkeypatch, ctx, run_id, partial=left == "shown_in_part",
+                      **({} if left == "shown_in_part" else question))
+
+    _task, ctx, limit, top = _latched_hold(tmp_path, monkeypatch, "leaf", read=read)
+    owed = ds._load_state(ctx, "leaf")["pending_wake"]["wake_id"]
+    assert read_unknown_hold(ctx)["read_wakes"] == {"leaf": "" if left == "shown_in_part" else owed}
+    assert top() == "redrain" and owed in limit.messages[-1]["content"]
+    assert ds._load_state(ctx, "leaf")["last_acknowledged_wake"]["wake_id"] == owed
+
+
+def _asking(seq, ids, pick="pick"):
+    """The leaf's run detail at ``seq``: running, with one open question per id."""
+    return {"summary": {"runId": "leaf", "state": "running", "waitingOnUser": bool(ids)}, "lastSeq": seq,
+            "timeline": [], "pendingInteractions": [{"interactionId": iid, "questions": [
+                {"id": pick, "question": f"Which port for {iid}?"}]} for iid in ids]}
+
+
+def _capped(detail):
+    """What the one read answers of questions already shown: the real bounded rows in the real result budget."""
+    from ouroboros.delegate_interactions import _bounded_interactions
+    from ouroboros.delegate_progress import present_payload
+    from ouroboros.gateways.claudexor import pending_interactions
+    from ouroboros.tool_capabilities import tool_result_limit
+
+    answer = present_payload(
+        run_id="leaf", state="running", last_seq=detail["lastSeq"], moved=False, elapsed_seconds=None,
+        max_seconds=None, waiting_on_user=True, detail=detail, budget=tool_result_limit("delegate_wait"),
+        pending_interactions=_bounded_interactions(pending_interactions(detail)))
+    del answer["run_id"]  # ``_look`` names it
+    return answer
+
+
+@pytest.mark.parametrize("since", ["the_cut_one_is_open", "no_look_and_every_row_cut", "all_closed"])
+def test_a_question_the_look_had_no_room_for_is_settled_only_once_its_run_lists_none(
+        tmp_path, monkeypatch, reads, since):
+    """The nanny had been told every question, so no source wakes it for them again; then its look showed the first
+    rows and only a count of the rest. That every shown id closed proves nothing of the cut ones: while the leaf lists
+    any question, or custody has not looked since, the look is owed and its replay resumes the nanny. Once a later
+    look lists none, the look is read and only the leaf's own end ends the hold."""
+    from ouroboros import delegate_custody_current as current, delegate_supervision as ds
+    from ouroboros.delegate_collection import observe_run
+    from tests._run_wait_shared import _ended, supervision_rows
+
+    ids, unseen = [f"int-{i}" for i in range(60)], since == "no_look_and_every_row_cut"
+
+    def look_again(seq, still_open):
+        assert observe_run(tmp_path, current.run(tmp_path, "leaf"), _asking(seq, still_open))
+
+    def read(ctx, run_id):
+        if unseen:  # one question whose answer key alone overflows the result: no row, no id, a count
+            _unsaved_look(monkeypatch, ctx, run_id, **_capped(_asking(6, ids[-1:], pick="p" * 20_000)))
+        else:
+            look_again(3, ids)
+            _saved_look(ctx, run_id)  # custody's whole list, seen and acknowledged
+            _unsaved_look(monkeypatch, ctx, run_id, **_capped(_asking(6, ids)))
+        pending = ds._load_state(ctx, run_id)["pending_wake"]
+        shown, asked = pending["interaction_ids"], 1 if unseen else len(ids)
+        assert pending["payload"]["interactions_omitted"] == asked - len(shown) > 0, "premise: rows were cut"
+        assert ids[-1] not in shown and bool(shown) != unseen and "questions" not in pending["payload"], "premise"
+        if not unseen:
+            look_again(7, ids[-1:] if since == "the_cut_one_is_open" else [])
+
+    *_, ctx, limit, top = _latched_hold(tmp_path, monkeypatch, "leaf", read=read)
+    [look] = [row["wake_id"] for row in supervision_rows(tmp_path, "wake_ack_refused")]
+    settled = since == "all_closed"
+    assert read_unknown_hold(ctx)["read_wakes"]["leaf"] == look
+    assert (ds._load_state(ctx, "leaf")["pending_wake"].get("wake_id") == look) == (not settled)
+
+    def park(_ctx, _checkpoint):  # the leaf ends while the hold sleeps
+        _ended(tmp_path, "leaf")
+        return "run:leaf"
+
+    ctx.owner_wait_callback = park
+    if settled:
+        assert top() == "park" and reads == []
+    assert top() == "redrain"
+    receipt = limit.messages[-1]["content"]
+    assert (look in receipt) == (not settled) and ('"status": "terminal"' in receipt) == settled
+
+
+@pytest.mark.parametrize("saved_by", ["this_body", "older_body"])
+def test_a_crash_copy_of_a_wake_the_lost_round_had_read_buys_no_round(tmp_path, monkeypatch, reads, saved_by):
+    """The successor's record owes a copy of the look the lost round had already read. Its startup receipt shows that
+    copy and the park acknowledges it, while the hold goes on until the leaf ends. A hold an older body saved names no
+    wake it had read, so no copy proves itself new there either."""
+    from ouroboros import delegate_supervision as ds
+    from tests._run_wait_shared import _ended
+
+    def before_exit(ctx):
+        if saved_by == "older_body":
+            hold = read_unknown_hold(ctx)
+            del hold["read_wakes"]
+            write_unknown_hold(ctx, hold["run_id"], hold)
+
+    ctx, limit, top = _crashed_hold(tmp_path, monkeypatch, "leaf", before_exit=before_exit)
+    copy, parks = ds._load_state(ctx, "leaf")["pending_wake"]["wake_id"], []
+    [startup] = [row["content"] for row in limit.messages]
+    assert startup.count(copy) == 1 and '"replayed_after_worker_loss": true' in startup, "still disclosed"
+
+    def park(_ctx, checkpoint):  # the leaf ends while the hold sleeps
+        state = ds._load_state(ctx, "leaf")
+        parks.append((checkpoint["reason"], state["pending_wake"], state["last_acknowledged_wake"]["wake_id"]))
+        _ended(tmp_path, "leaf")
+        return "run:leaf"
+
+    ctx.owner_wait_callback = park
+    assert top() == "park" and reads == [] and parks == [("sleep", {}, copy)]
+    assert read_unknown_hold(ctx)["run_id"] == "leaf"
+    assert [row["phase"] for row in _read_hold_events(tmp_path)] == ["entered"]
+    assert top() == "redrain" and len(parks) == 1
+    receipt = limit.messages[-1]["content"]
+    assert receipt.startswith("[DELEGATED LEAF WAKE / UNKNOWN-HOLD RESUME]")
+    assert '"status": "terminal"' in receipt and copy not in receipt
+    assert not read_unknown_hold(ctx).get("run_id")
+
+
+@pytest.mark.parametrize("seen,settled", [
+    ("still_open", False), ("stale_close", False), ("later_close", True), ("after_latch_close", True),
+])
+def test_a_crashed_hold_replays_a_read_question_until_its_close_is_proved(tmp_path, monkeypatch, reads, seen, settled):
+    """A question acknowledged before the crash can still need the successor's attention. A nested source naming the
+    same question does not weaken the read's own sequence; only a later observation can prove it closed."""
+    from ouroboros import delegate_supervision as ds
+    from tests._run_wait_shared import _asks, _ended
+
+    def read(ctx, run_id):
+        _asks(tmp_path, run_id, "q")
+        seq = 6 if seen == "stale_close" else 4
+        looked = _look(ctx, run_id, status="waiting_on_user", last_seq=seq, pending_interactions=[{"interaction_id": "q"}])
+        assert looked["questions"][0]["pending_interaction_ids"] == ["q"]
+        assert ds.acknowledge_pending_wake(ctx, looked)
+        if seen in {"stale_close", "later_close"}:
+            _question_closes(tmp_path, run_id)
+
+    def before_exit(_ctx):
+        if seen == "after_latch_close":
+            _question_closes(tmp_path, "leaf")
+
+    ctx, limit, top = _crashed_hold(tmp_path, monkeypatch, "leaf", read=read, before_exit=before_exit)
+    replay = ds._load_state(ctx, "leaf")["pending_wake"]
+
+    def park(_ctx, _checkpoint):
+        _ended(tmp_path, "leaf")
+        return "run:leaf"
+
+    ctx.owner_wait_callback = park
+    if settled:
+        assert top() == "park" and reads == []
+    assert top() == "redrain"
+    receipt = limit.messages[-1]["content"]
+    assert (replay["wake_id"] in receipt) == (not settled)
+    assert ('"status": "terminal"' in receipt) == settled
+
+
+@pytest.mark.parametrize("comes,step,detail", [
+    ("owner_words", "resume", "owner_input"), ("stop", "terminal", "control_wake"),
+    ("leaf_end", "redrain", "terminal"), ("later_wake", "redrain", "inspection_checkpoint")])
+def test_what_is_new_since_the_lost_round_ends_a_hold_that_outlived_its_worker(
+        tmp_path, monkeypatch, reads, comes, step, detail):
+    """The owner's words, a Stop, the leaf's own end, and a wake taken only after the latch (the worker died before its
+    tombstone) each end the hold at the successor's first round top; only that last copy is itself the new input."""
+    from ouroboros import delegate_supervision as ds
+    from ouroboros.cancel_intents import request_cancel
+    from tests._run_wait_shared import _ended
+
+    def before_exit(ctx):
+        if comes == "later_wake":
+            assert ds.acknowledge_pending_wake(ctx, _look(ctx, "leaf"))
+
+    ctx, limit, top = _crashed_hold(tmp_path, monkeypatch, "leaf", before_exit=before_exit)
+    copy = ds._load_state(ctx, "leaf")["pending_wake"]["wake_id"]
+    if comes == "stop":
+        assert request_cancel(tmp_path, "root", reason="Stop", source="test")
+        took = delegate_hold.hold_step(limit.tools, controls={}, messages=limit.messages, drive_logs=tmp_path,
+                                       task_id="root", emit_progress=lambda *_a: None)
+    else:
+        if comes == "leaf_end":
+            _ended(tmp_path, "leaf")
+        took = top(new_input=comes == "owner_words")
+    assert took == step and _read_hold_events(tmp_path)[-1]["detail"] == detail
+    assert [copy in row["content"] for row in limit.messages[1:]] == (
+        [comes == "later_wake"] if step == "redrain" else [])
+    assert not read_unknown_hold(ctx).get("run_id")
+
+
+def test_a_hold_over_several_leaves_resumes_on_the_one_wake_nobody_had_read(tmp_path, monkeypatch):
+    """The copy of a read look is passed over and another leaf's unread wake behind it resumes the hold; the startup
+    receipt showed both, so its acknowledgement then retires the copy."""
+    from ouroboros import delegate_supervision as ds
+    from ouroboros.working_checkpoint import flush_content_acks
+
+    ctx, limit, top = _crashed_hold(tmp_path, monkeypatch, "read", "unread",
+                                    before_exit=lambda old: _look(old, "unread"))
+    assert read_unknown_hold(ctx)["run_ids"] == ["read", "unread"], "premise: the copy stands first"
+    copy, owed = (ds._load_state(ctx, run_id)["pending_wake"]["wake_id"] for run_id in ("read", "unread"))
+    assert copy in limit.messages[0]["content"] and owed in limit.messages[0]["content"]
+    assert top() == "redrain"
+    receipt = limit.messages[-1]["content"]
+    assert owed in receipt and copy not in receipt
+    flush_content_acks(ctx)
+    state = ds._load_state(ctx, "read")
+    assert (state["pending_wake"], state["last_acknowledged_wake"]["wake_id"]) == ({}, copy)

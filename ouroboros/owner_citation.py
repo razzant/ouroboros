@@ -77,7 +77,7 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any], cache=None) -> 
     try:
         room = str(parse_address(address)["chat_id"])
     except ValueError as exc:
-        return None, False, f"{exc}, as memory_read shows it"
+        return None, False, str(exc)
     read = {"room_id": room, "rows": True, "from": address, "to": address}
     if tool_restriction(ctx, "memory_read", read) != (read, ""):
         return None, False, "this work may not read that row with memory_read"

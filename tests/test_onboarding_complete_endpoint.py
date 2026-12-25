@@ -2660,7 +2660,7 @@ def test_start_without_the_read_token_keeps_a_newer_manual_key(onboarding, monke
     ({}, "fixture-newer-api-key"), ({"DEEPSEEK_API_KEY": ""}, ""), ({"DEEPSEEK_API_KEY": "fixture-typed-api-key"}, "fixture-typed-api-key"),
 ], ids=["left-out", "cleared", "typed"])
 def test_start_keeps_a_built_in_key_the_page_never_showed(onboarding, sent, key):
-    """A page opened before a key existed leaves that blank field out (``withoutUntouchedBlanks``), so the key saved since
+    """A page opened before a key existed leaves that blank field out (``ownChanges``), so the key saved since
     in another window stays, and an address with all that goes with it. A field the body names still clears or replaces."""
     newer = {"DEEPSEEK_API_KEY": "fixture-newer-api-key", "OPENAI_COMPATIBLE_BASE_URL": "https://lab.example.invalid/v1",
              "OPENAI_COMPATIBLE_API_KEY": "fixture-lab-key", "OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE": "15m"}
@@ -2673,6 +2673,24 @@ def test_start_keeps_a_built_in_key_the_page_never_showed(onboarding, sent, key)
     older = {"OPENAI_COMPATIBLE_BASE_URL": "https://older.example.invalid/v1"}
     assert onboarding.client.post("/api/onboarding/complete", json={**WIZARD_PAYLOAD, **older}).status_code == 200
     assert {**older, "OPENAI_COMPATIBLE_API_KEY": ""}.items() <= onboarding.saved().items()
+
+
+@pytest.mark.parametrize("limit,kept", [(5.0, 5.0), (0, 200.0)], ids=["lowered", "none-shown-as-the-default"])
+def test_start_keeps_the_access_and_the_limits_chosen_in_another_window(onboarding, limit, kept):
+    """The page opened with Advanced and other limits. Chosen since in another window, they are money and rights, so a
+    page that did not change them does not name them (``ownChanges``) and Start leaves them; a limit cleared there is an
+    answer. The page cannot show "no limit" (0) and shows the default: Start saves the ceiling the person saw."""
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+
+    lowered = {"OUROBOROS_RUNTIME_MODE": "light", "TOTAL_BUDGET": limit, "OUROBOROS_PER_TASK_COST_USD": 2.0,
+               "OUROBOROS_SKILLS_REPO_PATH": "/fixture/skills"}
+    onboarding.settings_path.write_text(json.dumps({**WIZARD_PAYLOAD, **lowered}), encoding="utf-8")
+    body = {key: value for key, value in WIZARD_PAYLOAD.items() if key not in lowered}
+    response = onboarding.client.post("/api/onboarding/complete", json=body)
+    assert response.status_code == 200, response.text
+    assert {**lowered, "TOTAL_BUDGET": kept}.items() <= onboarding.saved().items()
+    assert onboarding.client.post("/api/onboarding/complete", json={**body, "TOTAL_BUDGET": ""}).status_code == 200
+    assert {**lowered, "TOTAL_BUDGET": SETTINGS_DEFAULTS["TOTAL_BUDGET"]}.items() <= onboarding.saved().items()
 
 
 @pytest.mark.parametrize("profile,launched", [
