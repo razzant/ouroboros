@@ -238,7 +238,7 @@ ouroboros/gateway/chat_archive.py — sends saved rooms read-only while the list
 ouroboros/gateway/recall.py — lets a program on this computer search the saved conversation (`/api/recall`, §4)
 ouroboros/gateway/logs.py — sends the tail of the chat, progress, events, tools and supervisor logs, or one row in full (§4)
 ouroboros/gateway/projects.py — answers `/api/projects*` and `/api/fs/dirs`: opens, changes and deletes Projects (§6.15 "Project registry and lease")
-ouroboros/gateway/files.py — answers `/api/files/*`, up to 100 MB a file, and stores attachments of any size in `data/uploads` (§3 "Files", §4)
+ouroboros/gateway/files.py — answers `/api/files/*`, up to 100 MiB a file, and stores attachments of any size in `data/uploads` (§3 "Files", §4)
 ouroboros/gateway/schedules.py — answers `/api/schedules`: lists, saves, restores, deletes (§5 "Schedules and follow-ups")
 ouroboros/gateway/cost_breakdown.py — adds up the usage ledger by model, key and category (§6.2 "Monetary authority and projections")
 ouroboros/gateway/cost_period.py — adds up the usage ledger for 24 hours, 7 or 30 days, and a room's by day (§6.2 "Monetary authority and projections")

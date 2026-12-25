@@ -1,4 +1,4 @@
-// The one agents catalog; a row marked Reviewer is in the review pool. A card is a head and a form: setup draws both
+// The one agents catalog; a switched-on row marked Reviewer is in the review pool. A card is a head and a form: setup draws both
 // for every row and saves them with its Finish; Settings draws the heads as a list and one form on an agent's page,
 // where every change is one write of the roster (settings_controls.js writeEntry).
 

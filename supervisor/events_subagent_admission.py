@@ -382,7 +382,7 @@ def _compose_subagent_text(
         flags = []
         if may_delegate:
             flags.append("you MAY delegate further")
-            if budget.get("may_mutate"):
+            if budget.get("may_mutate") and str(tc.get("mode") or "") == ACTING_SUBAGENT_MODE:  # a reader starts readers only
                 flags.append("mutating descendants permitted")
             # The cap counts every child ever admitted: a second one asked for later spends it too.
             most = budget.get("max_children") if budget.get("may_fan_out", True) else 1

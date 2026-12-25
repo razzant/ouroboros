@@ -704,7 +704,8 @@ export function taskCostProjection(payload = {}, rawTs = '') {
 }
 
 /**
- * Sticky per-card cost precedence (v6.82 P1). Rank unavailable < pending < final:
+ * Sticky per-card cost precedence (v6.82 P1). The wider scope wins first: the root tree, a rollup, the task's own.
+ * Within one scope rank unavailable < pending < final:
  * an honest reading always outranks an unknown (one transient ledger-read failure
  * must not pin the card for the whole run) and a settled value outranks both.
  * Among equal rank the newer raw source timestamp wins, so an older history replay

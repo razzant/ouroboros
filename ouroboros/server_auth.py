@@ -790,7 +790,7 @@ class NetworkAuthGate:
             # The route lease is this request's whole authority: no session, boundary or password applies.
             await widget_resource_response(scope, receive, send, self.widget_assets, self.app)
             return
-        # The browser boundary comes before every handler, the login form and the password check.
+        # For everything else the browser boundary comes first: before any handler, the login form and the password check.
         if browser_request_refused(scope):
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 4403})
