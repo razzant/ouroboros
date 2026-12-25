@@ -30,7 +30,6 @@ from ouroboros.task_results import validate_task_id
 from ouroboros.utils import (
     append_jsonl,
     file_identity,
-    truncate_within_limit,
     utc_now_iso,
 )
 
@@ -232,7 +231,7 @@ def tree_ledger_append(
         return _refused(f"kind={kind!r} is not one of {', '.join(LEDGER_KINDS)}")
     body = str(text or "").strip()
     if not body:
-        return _refused("text is empty, and it is the note itself")
+        return _refused("text is empty")
     if len(body) > _MAX_TEXT_CHARS:
         return _refused(f"text has {len(body)} characters, {len(body) - _MAX_TEXT_CHARS} more than the {_MAX_TEXT_CHARS} "
                         "of one entry; longer detail can stand in an artifact that the note names")
@@ -291,13 +290,17 @@ def tree_ledger_append(
             # current-result validation. Generic tree_note cannot bypass it.
             payload_out = normalized
         else:
-            keys = truncate_within_limit(", ".join(sorted(map(str, payload))), 160)
+            keys = ", ".join(sorted(map(str, payload)))
+            keys = keys if len(keys) <= 160 else f"{keys[:159]}…"
             return _refused(
-                f"payload ({keys}) has no type={CHILD_RESULT_DISPOSITION_TYPE!r}, the one payload kind=decision takes; "
-                "a decision about anything but a direct child's result is text alone" if kind_norm == "decision" else
-                f"payload ({keys}) does not go with kind={kind_norm}: that note is text alone, and the host records who "
-                "wrote it. A payload goes with review_requested, delegation_constraint and, about a direct child's "
-                f"result, decision with type={CHILD_RESULT_DISPOSITION_TYPE!r}")
+                f"payload ({keys}) has no type={CHILD_RESULT_DISPOSITION_TYPE!r}, the one payload kind=decision takes: "
+                "with child_task_id, disposition and child_result_sha256, or with children, and no other key, since the "
+                "reason is the text. A decision about anything but a direct child's result is text alone"
+                if kind_norm == "decision" else
+                f"payload ({keys}) does not go with kind={kind_norm}: that note is text alone, which can hold what the "
+                "payload says, and the host records who wrote it. The notes that carry a payload mean something else: "
+                "review_requested asks the parent for a review, delegation_constraint limits further helpers, and "
+                f"decision with type={CHILD_RESULT_DISPOSITION_TYPE!r} records what became of a direct child's result")
     path = tree_ledger_path(rid, data_root=data_root)
     try:
         # Validated child-result dispositions are the sole disposition authority

@@ -100,7 +100,7 @@ def parse(words: Sequence[str]) -> WordQuery:
     if isinstance(words, str) or not isinstance(words, Sequence):
         raise ValueError("words is a list of alternatives, e.g. [\"socket timeout\", \"\\\"exact phrase\\\"\"]")
     if not words:
-        raise ValueError("words is empty: give at least one alternative, e.g. [\"socket timeout\"]")
+        raise ValueError("words is empty: it holds at least one alternative, e.g. [\"socket timeout\"]")
     items = []
     for position, item in enumerate(words):
         if not isinstance(item, str):

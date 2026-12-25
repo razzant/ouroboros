@@ -43,8 +43,9 @@ def test_tree_ledger_scope_and_attention(monkeypatch, tmp_path):
     att = L.tree_ledger_attention_after("rootA", "")
     assert len(att) == 1 and att[0]["kind"] == "question"
     # bad kind rejected; empty text rejected
-    assert "TOOL_ARG_ERROR" in L.tree_ledger_append("rootA", "bogus", "x")
-    assert "TOOL_ARG_ERROR" in L.tree_ledger_append("rootA", "note", "")
+    assert "TOOL_ARG_ERROR (tree_note): kind='bogus' is not one of contract, " in L.tree_ledger_append("rootA", "bogus", "x")
+    assert "TOOL_ARG_ERROR (tree_note): text is empty. Nothing was recorded." in L.tree_ledger_append("rootA", "note", "")
+    assert "payload object whose directive is one of halt_fanout, " in L.tree_ledger_append("rootA", "delegation_constraint", "x")
     # scope isolation: a different tree has its own ledger
     assert L.tree_ledger_rows("rootB") == []
     # interface_contract is a beacon that ALSO flags parent attention (the shared seam must change)
@@ -200,11 +201,12 @@ def test_a_payload_with_no_place_in_a_note_names_its_keys_and_the_note_that_pass
     monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
     root = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root", task_metadata={"root_task_id": "root"})
     refused = _tree_note(root, "partial_finding", "Half done", payload={"created_by": "scout"})
-    assert "payload (created_by) does not go with kind=partial_finding: that note is text alone" in refused, refused
+    assert "payload (created_by) does not go with kind=partial_finding: that note is text alone, which can hold" in refused, refused
     assert refused.endswith("Nothing was recorded.") and ledger.tree_ledger_rows("root") == []
     assert _tree_note(root, "partial_finding", "Half done").startswith("OK:")
     untyped = _tree_note(root, "decision", "Used it", payload={"child_task_id": "c", "disposition": "integrated"})
     assert "payload (child_task_id, disposition) has no type='child_result_disposition'" in untyped, untyped
+    assert "with child_task_id, disposition and child_result_sha256, or with children, and no other key" in untyped, untyped
     typed = _tree_note(root, "decision", "Used it", payload={
         "type": "child_result_disposition", "child_task_id": "c", "disposition": "integrated"})
     assert "has no type" not in typed and "child_result_sha256" in typed, typed  # the next gap is its own checker's
