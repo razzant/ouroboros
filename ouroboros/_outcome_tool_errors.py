@@ -358,17 +358,19 @@ def _same_act(call: Dict[str, Any], later: Dict[str, Any]) -> bool:
 
 
 def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
-    """What a call acts on, as its own record says it; empty when it does not. A skill's tool: the kind of act and the
-    targets of the declaration retained with this call. An MCP tool, or a gateway naming its target inside, declares none."""
-    from ouroboros.tool_effects import bound_declaration, effect_of, retained_descriptor, target_values, unread_targets
+    """What a call acts on, as its own record says it; empty when it does not. A skill's tool: the kind of act and all
+    whom the declaration retained with this call says it reaches. An MCP tool, or a gateway naming its target inside, declares none."""
+    from ouroboros.tool_effects import (
+        bound_declaration, effect_of, retained_descriptor, target_values, touched_addresses, unread_targets)
 
     args, tool = call.get("args") if isinstance(call.get("args"), dict) else {}, str(call.get("tool") or "")
     if (descriptor := retained_descriptor(call)) is not None:
         effect = effect_of(tool, ext_tool=descriptor, args=args) if bound_declaration(descriptor) is not None else None
         if effect is None or effect.problem or unread_targets(effect, args):  # recipients the log cut are not known
             return {}
-        targets = target_values(effect, args)
-        return {"effect": effect.effect, **targets} if targets else {}
+        targets, (touched, problem) = target_values(effect, args), touched_addresses(effect, args)
+        reached = {"effect": effect.effect, "targets": targets, "touched": touched}
+        return reached if (targets or touched) and not problem and "REDACTED" not in str(reached) else {}
     if tool.startswith(("ext_", "mcp_")) or tool in {"place_reply", "call_tool", "call_mcp_tool"}:
         return {}
     named = next((found for keys in (_ADDRESS_ARGS, _CREATED_ARGS)

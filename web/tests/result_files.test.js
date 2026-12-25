@@ -243,6 +243,18 @@ test('a retired capture source keeps Files openable even with no file rows', () 
     assert.deepEqual(record.items, []);
 });
 
+test('a stopped task says that its edits stayed in the folder; one that never ran says nothing', () => {
+    const record = { groupId: TASK, items: [] };
+    const said = ['The task was stopped while a session could still be writing in its folder, so the changes are not in the result. They are still in the folder.',
+        'The changes in the task\'s folder could not be saved when it was stopped.'];
+    const detail = { status: 'cancelled', artifact_status: 'missing', artifact_error: 'Task cancelled before workspace patch finalization.', artifacts: [] };
+    assert.equal(syncResultFilesItem(record, detail), false);
+    for (const artifact_error of said) {
+        assert.equal(syncResultFilesItem(record, { ...detail, artifact_error, workspace_capture_gap: 'not_saved_at_stop' }), true);
+        assert.ok(render(record.items[0].resultArtifacts).includes(artifact_error));
+    }
+});
+
 test('the typed capture gap keeps earlier rows out of the ordinary limit even without an error message', () => {
     const record = { groupId: TASK, items: [] };
     const ordinary = Array.from({ length: 12 }, (_, i) => ({ name: `report-${i}.txt`, status: 'ready' }));

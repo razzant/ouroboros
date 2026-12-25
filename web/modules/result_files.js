@@ -9,10 +9,12 @@ import { formatBytes, number } from './storage_format.js';
 const RESULT_FILE_ROWS = 8;
 const FOLDER_TOOLTIP_PATHS = 20;
 const EARLIER_CAPTURE_GAP = 'The earlier capture could not be linked to this run. The shared folder was not captured again. Earlier files may be incomplete.';
-const RETIRED_CAPTURE_GAP = 'The workspace capture is unavailable.';
-const CAPTURE_GAPS = new Set([EARLIER_CAPTURE_GAP, RETIRED_CAPTURE_GAP,
+const TYPED_CAPTURE_GAPS = { retired_source: 'The workspace capture is unavailable.',
+    not_saved_at_stop: 'The changes in the task\'s folder could not be saved when it was stopped.' };
+const CAPTURE_GAPS = new Set([EARLIER_CAPTURE_GAP, ...Object.values(TYPED_CAPTURE_GAPS),
     'The task\'s execution files are no longer available. The shared folder was not captured again.',
-    'The shared folder was not captured again.']);
+    'The shared folder was not captured again.',
+    'The task was stopped while a session could still be writing in its folder, so the changes are not in the result. They are still in the folder.']);
 const FILE_NOTES = new Set(['ready', 'missing', 'failed', 'unavailable', 'download unavailable', 'released', 'checked on download', 'unverified']);
 
 // Display the original bytes as \xNN, not the renderer's replacement glyph.
@@ -118,15 +120,16 @@ export function syncResultFilesItem(record, detail) {
     if (!record || !isTerminalTaskDetail(detail)) return false;
     const records = Array.isArray(detail.artifacts) ? detail.artifacts : null;
     const captureStatus = detail.workspace_capture?.status || detail.artifact_status;
-    const retired = detail.workspace_capture_gap === 'retired_source';
-    const gap = captureStatus === 'missing' && !detail.workspace_capture?.manifest
-        && (retired || records?.some((row) => row?.kind === 'workspace_capture_history'));
+    const typedGap = TYPED_CAPTURE_GAPS[detail.workspace_capture_gap];
+    const gap = detail.workspace_capture_gap === 'not_saved_at_stop'
+        || (captureStatus === 'missing' && !detail.workspace_capture?.manifest
+            && (typedGap || records?.some((row) => row?.kind === 'workspace_capture_history')));
     if (!records && !detail.wrap_up_document && !gap) return false;
     let view = projectResultArtifacts(record.groupId, records, detail.artifact_archives, detail.wrap_up_document);
     if (gap) {
         view ??= { files: [], folders: [], fileCount: 0 };
         view.captureGap = (typeof detail.artifact_error === 'string' && detail.artifact_error.trim())
-            || (retired ? RETIRED_CAPTURE_GAP : EARLIER_CAPTURE_GAP);
+            || typedGap || EARLIER_CAPTURE_GAP;
     }
     const manifest = view && records?.find((row) => row?.kind === 'workspace_patch_manifest');
     if (Array.isArray(manifest?.left_out) && manifest.left_out.length) {

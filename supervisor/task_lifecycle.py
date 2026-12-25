@@ -1131,7 +1131,7 @@ def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Opti
             _settle_intent(q, task_id, outcome=SETTLED_ALREADY, detail=str((stored or {}).get("status") or ""), intent=intent)
         return CANCEL_ALREADY_SETTLED
     if closing or may_close and saved["ran"]:
-        stop_closed_runs(q, task_id, told=not closing)  # behind that durable verdict, before the intent settles
+        stop_closed_runs(q, task_id)  # behind that durable verdict, before the intent settles
     if not announce(CANCEL_CANCELLED):  # the written verdict stands; the replay delivers, then settles and publishes
         return CANCEL_FAILED
     if covering_retry_stop is None:  # only the logical cascade's postcondition settles its claim

@@ -223,6 +223,7 @@ def _cancel_result_fields(
         payload["native_capture_pending"] = {}  # a cancelled task's owed capture is never made: it only holds the copy
     try:
         from ouroboros.headless import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_MISSING
+        from ouroboros.headless_status import CAPTURE_GAP_NOT_SAVED_AT_STOP
         from ouroboros.outcomes import artifact_bundle_from_result, normalize_outcome_axes
         from ouroboros.task_status import ARTIFACT_TERMINAL_STATUSES
 
@@ -233,10 +234,13 @@ def _cancel_result_fields(
             # A4: a real capture already recorded its terminal truth (patch,
             # no-changes, or failed) — keep it; only annotate attribution.
             payload["artifact_attribution"] = "shared_unproven"
+            if existing_artifact_status == ARTIFACT_STATUS_FAILED:
+                payload["workspace_capture_gap"] = CAPTURE_GAP_NOT_SAVED_AT_STOP
             return payload
         if str(artifact_capture or "") == "attempted":
             capture_status = ARTIFACT_STATUS_FAILED
             capture_error = "The changes in the task's folder could not be saved when it was stopped."
+            payload["workspace_capture_gap"] = CAPTURE_GAP_NOT_SAVED_AT_STOP
         elif str(artifact_capture or "") == "owed_no_result":
             # A4: the kill caught a RUNNING workspace task before its durable row
             # existed, so the owed capture could not run safely — a capture
@@ -250,8 +254,9 @@ def _cancel_result_fields(
             capture_status = ARTIFACT_STATUS_MISSING
             capture_error = "Task cancelled before workspace patch finalization."
             if artifact_capture == "session_at_work":
-                capture_error = ("The end of a session in this folder was not confirmed when the task was stopped, so its "
-                                 "changes are not in the result. They are still in the folder.")
+                capture_error = ("The task was stopped while a session could still be writing in its folder, so the changes "
+                                 "are not in the result. They are still in the folder.")
+                payload["workspace_capture_gap"] = CAPTURE_GAP_NOT_SAVED_AT_STOP
         base: Dict[str, Any] = {}
         if isinstance(existing, dict):
             base.update(existing)
@@ -773,7 +778,7 @@ def _recover_cascade_retry_leaf(q, task_id, intent, outcomes) -> bool:
         return False
 
 
-def _stop_open_tree_runs(q: Any, task_id: str, intent: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _stop_open_tree_runs(q: Any, task_id: str, intent: Optional[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
     """The cascade's verdict over its tree's open delegated runs, before its postcondition.
 
     A member killed by the sweep cancels its own runs behind the owner's verdict, but a member that
@@ -781,10 +786,11 @@ def _stop_open_tree_runs(q: Any, task_id: str, intent: Optional[Dict[str, Any]])
     so a settled tree whose only live writer is such a run stays live. The owner's Stop of the tree
     is that verdict: ``stop_tree_runs`` cancels them attach-only, and the settled owners' stored
     custody disclosures are refreshed, as the kill path's fast lane does. A failure is logged and
-    judged by the postcondition. Return the observations for Logs only.
+    judged by the postcondition. The observations go to Logs and to the parked members' own Stops, which
+    wait for a session that is ending; None: no order was given, and each of those members gives its own.
     """
     root = pathlib.Path(q.DRIVE_ROOT)
-    outcomes = []
+    outcomes = None
     try:
         from ouroboros.delegate_custody_reconcile import stop_tree_runs
         from ouroboros.delegate_terminal import refresh_terminal_reconciliation

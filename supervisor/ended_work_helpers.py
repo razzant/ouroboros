@@ -698,17 +698,14 @@ def prepare_closure(q: Any, task_id: str, task: Dict[str, Any], intent: Optional
                               "pause_at_close": {key: task[key] for key in _PAUSE_FIELDS if isinstance(task.get(key), dict)}}}
 
 
-def stop_closed_runs(q: Any, task_id: str, *, told: bool = False) -> None:
+def stop_closed_runs(q: Any, task_id: str) -> None:
     """The closure's cancelled write committed: only now, behind that durable verdict, are the helper's delegated runs
     stopped (irreversible), and what stayed open is disclosed on the closed result. Neither step raises; the intent is
-    settled after this, so a restart before it replays through the settled lane, which reconciles again. A Stop has
-    ``told`` them before its look: the engine is not asked twice, and only what stayed open is noted."""
-    from ouroboros.delegate_terminal import record_terminal_reconciliation, refresh_terminal_reconciliation
+    settled after this, so a restart before it replays through the settled lane, which reconciles again. A Stop gave
+    this order before its look too: by now the engine has had time to end those runs, or to come back."""
+    from ouroboros.delegate_terminal import record_terminal_reconciliation
     from ouroboros.task_results import STATUS_CANCELLED
     from supervisor.cancel_publication import _audit_delegated_runs_on_kill
 
-    if told:
-        refresh_terminal_reconciliation(pathlib.Path(q.DRIVE_ROOT), task_id, trigger="kill_path_clear")
-        return
     audit = _audit_delegated_runs_on_kill(q, task_id, deliberate_terminal=STATUS_CANCELLED)
     record_terminal_reconciliation(pathlib.Path(q.DRIVE_ROOT), task_id, audit)

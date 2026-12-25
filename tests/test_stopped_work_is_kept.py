@@ -119,14 +119,16 @@ def test_a_stop_lands_when_the_look_fails_and_says_the_files_failed(env, tmp_pat
     fields = _folder(tmp_path_factory)
     if place == "parked":
         _parked(env.root, env.monkeypatch, task_id=TASK, extra={**fields, "chat_id": 7, "admitted_dispatch": "possible"})
+    debt = {"native_capture_pending": {"its-session": {"effect": "unknown"}}} if place == "parked" else {}
     write_task_result(env.root, TASK, "scheduled" if place == "parked" else "running", root_task_id=TASK, chat_id=7,
-                      native_capture_pending={"its-session": {"effect": "unknown"}}, **fields)
+                      **debt, **fields)
     _stop(env)
     env.q.drive_cancel_intent_scope(TASK)
     ended = load_task_result(env.root, TASK)
     assert (ended["status"], ended["artifact_status"]) == ("cancelled", "failed"), ended
-    assert not ended["native_capture_pending"]  # nobody captures for a cancelled task: the debt only held its copy on disk
+    assert not ended.get("native_capture_pending")  # nobody captures for a cancelled task: the debt only held its copy on disk
     assert "could not be saved when it was stopped" in ended["artifact_error"] and not ci.active_intent(env.root, TASK)
+    assert ended["workspace_capture_gap"] == "not_saved_at_stop"  # the card's Files row says it
 
 
 def test_a_restore_that_refuses_a_task_that_ran_keeps_its_edits_and_its_last_text(env, tmp_path_factory):
@@ -165,13 +167,47 @@ def test_a_shared_folder_is_not_read_while_a_session_of_the_task_still_writes_th
     env.q.drive_cancel_intent_scope(TASK)
     ended = load_task_result(env.root, TASK)
     assert (ended["status"], ended["artifact_status"]) == ("cancelled", "missing") and not _patch(env), ended
-    assert "still in the folder" in ended["artifact_error"]
+    assert "still in the folder" in ended["artifact_error"] and ended["workspace_capture_gap"] == "not_saved_at_stop"
 
 
-@pytest.mark.parametrize("scope,questions", [("single", 1), ("tree", 2)])
-def test_a_stop_asks_an_engine_that_does_not_answer_once_for_all_its_sessions(env, tmp_path_factory, monkeypatch, scope, questions):
+@pytest.mark.parametrize("scene", ["own_copy", "same_folder", "order_to_the_tree_failed"])
+def test_a_session_that_ends_a_moment_after_the_order_is_no_open_session_on_the_card(env, tmp_path_factory, monkeypatch, scene):
+    """An engine takes the order at once and ends the session a little later, so a Stop looks again before it closes the
+    card. One that works in the task's own folder is waited for, also when the one order to the whole work failed."""
+    from ouroboros import claudexor_daemon, delegate_custody as custody, delegate_custody_reconcile, delegate_directory
+    from supervisor import ended_work_helpers
+    from tests._delegated_transport_shared import _LiveRunStub
+
+    class Engine(_LiveRunStub):
+        def handshake(self, **_kw):
+            self.state = "cancelled" if self.cancels else "running"
+            return {}
+
+    engine, fields = Engine("its-session"), _folder(tmp_path_factory)
+    own_copy = scene == "own_copy"
+    where = str(tmp_path_factory.mktemp("copy")) if own_copy else fields["workspace_root"]
+    write_task_result(env.root, TASK, "scheduled", root_task_id=TASK, chat_id=7, **fields)
+    assert custody.record_started(env.root, custody.RunCustody(
+        run_id="its-session", task_id=TASK, route_id="r", invocation_id="start", root_task_id=TASK, execution_root=where,
+        target_root=fields["workspace_root"], resource_ref={} if own_copy else delegate_directory.in_place_ref()))
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: engine)
+    monkeypatch.setattr(ended_work_helpers, "_SESSION_END_POLLS", (0.0, 0.0))
+    if scene == "order_to_the_tree_failed":
+        real, failed = delegate_custody_reconcile.stop_tree_runs, []
+        monkeypatch.setattr(delegate_custody_reconcile, "stop_tree_runs", lambda *a, **k: (
+            real(*a, **k) if failed else failed.append("once") or (_ for _ in ()).throw(RuntimeError("fixture: a busy store"))))
+    _parked(env.root, env.monkeypatch, task_id=TASK, extra={**fields, "chat_id": 7, "admitted_dispatch": "possible"})
+    _stop(env, "tree" if scene == "order_to_the_tree_failed" else "single")
+    env.q.drive_cancel_intent_scope(TASK)
+    ended = load_task_result(env.root, TASK)
+    assert (ended["status"], ended["artifact_status"]) == ("cancelled", "ready_with_changes"), ended
+    assert len(engine.cancels) == 1 and not ended.get("delegated_runs_unreconciled"), ended
+
+
+@pytest.mark.parametrize("scope", ["single", "tree"])
+def test_a_stop_asks_an_engine_that_does_not_answer_twice_however_many_sessions(env, tmp_path_factory, monkeypatch, scope):
     """A question to a hung engine costs a minute, and that is when a Stop is pressed: one before the first folder is
-    looked at, for every session of the work, and one at the end of a whole Stop. No end is confirmed; each card says so."""
+    looked at, for every session of the work, and one at the end. No end is confirmed; each card says so."""
     from ouroboros import claudexor_daemon, delegate_custody as custody, delegate_directory
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
@@ -195,7 +231,7 @@ def test_a_stop_asks_an_engine_that_does_not_answer_once_for_all_its_sessions(en
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", silent)
     _stop(env, scope)
     env.q.drive_cancel_intent_scope(TASK)
-    assert len(asked) == questions
+    assert len(asked) == 2
     for member in members:
         ended = load_task_result(env.root, member)
         assert ended["status"] == "cancelled" and "still in the folder" in ended["artifact_error"], (member, ended)
