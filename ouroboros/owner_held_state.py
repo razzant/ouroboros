@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import time
 
 from ouroboros.answer_facts import AFTER_ANSWER, waiting_answer_context, with_answer_limits
 from ouroboros.chat_chain import _FULL_DIGEST, row_address
@@ -15,6 +16,7 @@ REPLY_RECEIPT = "schedule_reply_receipt"  # kept on host succession; stripped wi
 ATTACHMENT_SELECTION_UPPER = "attachment_selection_chat_upper"  # exclusive canonical chat coordinate
 FILES_UNDECIDED = "attachment_cut_unresolved"  # carried: True, words shown, their files pending; False once decided
 PENDING_COPY = "copy pending: decided once this row's history can be read"
+UNREADABLE = "place record unreadable: "  # among the seen ids, saved with them: every drain meets this letter again
 
 
 def upgrade_unconfirmed_birth_rows(inherited, reached):
@@ -517,6 +519,36 @@ def show_files_decision(row, files: list, *, pending: bool) -> None:
         fact[FILES_UNDECIDED] = True
     for ref in files:
         ref["staged"] = PENDING_COPY
+
+
+def leave_unread(ctx, entry: dict, controls: dict, seen: set) -> bool:
+    """Whether a relay letter stays unread mail at this drain, neither shown nor acknowledged.
+
+    A sealed close leaves a carried row to the next reader. And words quoted from a linked chat are my human's only by
+    its place records, read here once per source for the whole letter. A record nobody can read, tried twice more, is no
+    refusal: the letter waits whole for the next drain, and an ordinary finish that leaves without it says so. It may wake
+    one more wait; then waits count it as seen, or a record that stays broken would wake this work for ever."""
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.places import PlaceError, place_owner_accounts
+
+    letter = str(entry.get("msg_id") or "")
+    if entry.get("host_carried") and getattr(ctx, "_task_acceptance_sealed_fence_token", None):
+        seen.discard(letter)
+        return True
+    roots = {str(root) for row in entry.get("owner_rows") or [] if row_provenance(row) == "place"
+             and (root := row.get("_owner_source_root") or entry.get("relay_canonical_root"))}
+    for pause in (0.05, 0.15, 0):
+        try:
+            entry["_place_accounts"] = {root: place_owner_accounts(root) for root in roots}
+            seen.discard(UNREADABLE + letter)
+            return False
+        except PlaceError:
+            time.sleep(pause)
+    controls["mailbox_read_failed"] = True
+    if UNREADABLE + letter not in seen:
+        seen.add(UNREADABLE + letter)
+        seen.discard(letter)
+    return True
 
 
 def settle_carried_files(ctx, messages: list) -> bool:

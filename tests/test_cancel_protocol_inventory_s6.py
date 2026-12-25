@@ -218,7 +218,6 @@ TERMINAL_WRITERS = {
     # runs inside the result transaction, so the later caller yields to a terminal, a Stop, a saved wait or an answer.
     ('supervisor/worker_health.py::crash_terminal', 'STATUS_FAILED'): 'terminal',
     ('supervisor/worker_pool_lifecycle.py::_write_failure_result', 'final_status'): 'dynamic',
-    ('supervisor/workers.py::_settle_cancelled_pending_row', 'status_cancelled'): 'dynamic',
     ('supervisor/workers.py::_terminalize_invalid_pending_depth', 'STATUS_FAILED'): 'terminal',
 }
 
@@ -227,7 +226,6 @@ TERMINAL_WRITERS = {
 SETTLE_INTENT_CALLERS = {
     'supervisor/task_lifecycle.py::_settle_intent': False,
     'supervisor/task_lifecycle.py::cancel_task_by_id': True,
-    'supervisor/workers.py::_settle_cancelled_pending_row': False,
 }
 
 # C9 — lanes that terminalize a task and deliberately register NOTHING as owed,
@@ -235,8 +233,6 @@ SETTLE_INTENT_CALLERS = {
 NO_DELIVERABLE_LANES = {
     'supervisor/task_lifecycle.py::_finish_captured_pending':
         'no worker held it: what a parked one had saved rides on its result (prepare_stop), and one that never ran has no answer',
-    'supervisor/workers.py::_settle_cancelled_pending_row':
-        'dropped before assignment, never started; a row that may have run is left to its Stop custody',
     'supervisor/queue_snapshot.py::_restore_retained':
         'restore-time reconciliation of a task cancelled while the server was down',
     'supervisor/queue_snapshot.py::_refuse_restore_invalid_fences':

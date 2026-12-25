@@ -13,8 +13,8 @@
 2. CLAIM on the predecessor before any effect (``claim_on_predecessor``): eligibility,
    complete owner sources, the author-stop money pre-check and binding (room from
    the predecessor's canonical Project binding, ``continuation_room``) precede the claim.
-   The claim takes predecessor custody without waiting and re-reads the result there.
-   Scratch retirement holds that same lock while accepting release. A failed write refuses
+   The claim takes its own lock (``owner_keep.claim_lock``) without waiting and re-reads the result there.
+   Whoever deletes something of the predecessor holds that same lock meanwhile. A failed write refuses
    with nothing done. The same nonce resumes its own claim and frozen room; another
    nonce is answered with the accepted successor.
 3. ADMISSION through the existing reservation and durable enqueue (queue row
