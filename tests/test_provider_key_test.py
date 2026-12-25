@@ -145,7 +145,7 @@ def test_uncapped_test_still_checks_its_deadline_after_accounting(install, monke
     monkeypatch.setattr(client, '_new_remote_client', lambda target: peer)
     monkeypatch.setattr(slots, '_queue_root', lambda: tmp_path / 'slots')
 
-    def after_accounting(request, send):
+    def after_accounting(request, send, **_options):
         clock.sleep(0.25)
         return send()
 
