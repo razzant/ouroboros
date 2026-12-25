@@ -20,13 +20,14 @@ from typing import Any, Dict, List, Sequence
 from ouroboros.headless import _sensitive_untracked_reason
 from ouroboros.workspace_patch_capture import pem_capture_refusal
 
-def _run_git(cmd: Sequence[str], cwd: pathlib.Path) -> "subprocess.CompletedProcess[str]":
-    """Bounded git call returning the full CompletedProcess (checkpoint-commit path).
+def _run_git(cmd: Sequence[str], cwd: pathlib.Path, *, names: str | None = None) -> "subprocess.CompletedProcess[str]":
+    """Bounded git call returning the full CompletedProcess (checkpoint-commit path), with file ``names`` on its input.
     A timeout/spawn failure returns a synthetic rc=124 result — callers treat any
     non-zero rc as a fail-soft skip, so this never raises."""
     from ouroboros.git_observation import host_git_env
     try:
-        return subprocess.run(list(cmd), cwd=str(cwd), capture_output=True, text=True, timeout=60, env=host_git_env())
+        return subprocess.run(list(cmd), cwd=str(cwd), input=names, capture_output=True, encoding="utf-8",
+                              errors="surrogateescape", timeout=60, env=host_git_env())
     except Exception as exc:  # noqa: BLE001 — includes TimeoutExpired
         return subprocess.CompletedProcess(list(cmd), 124, stdout="", stderr=f"{type(exc).__name__}: {exc}")
 
@@ -156,16 +157,19 @@ def checkpoint_commit_coop_roots(
                 receipt["error"] = (add.stderr or add.stdout or "git add failed").strip()[:300]
                 receipts.append(receipt)
                 continue
-            staged = _run_git(["git", "diff", "--cached", "--name-only"], root)
-            for rel in (staged.stdout or "").splitlines():
-                rel = rel.strip()
-                if not rel:
-                    continue
-                reason = _sensitive_untracked_reason(rel) or pem_capture_refusal(
-                    root, rel, warnings=receipt.setdefault("capture_warnings", []))
-                if reason:
-                    _run_git(["git", "reset", "-q", "HEAD", "--", rel], root)
-                    receipt["skipped_sensitive"].append({"path": rel, "reason": reason})
+            # Exact names (``-z``: Git quotes one that is not plain ASCII), and no commit unless every one is out.
+            staged = step = _run_git(["git", "diff", "--cached", "--name-only", "-z"], root)
+            withheld = [{"path": rel, "reason": reason} for rel in staged.stdout.split("\0") if rel and (
+                reason := _sensitive_untracked_reason(rel) or pem_capture_refusal(
+                    root, rel, warnings=receipt.setdefault("capture_warnings", [])))]
+            if withheld:
+                step = _run_git(["git", "--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-",
+                                 "--pathspec-file-nul", "HEAD"], root, names="\0".join(row["path"] for row in withheld))
+            if step.returncode != 0:
+                receipt["error"] = (step.stderr or step.stdout or "credential files could not be left out").strip()[:300]
+                receipts.append(receipt)
+                continue
+            receipt["skipped_sensitive"] = withheld
             label = f" — {title.strip()}" if str(title or "").strip() else ""
             commit = _run_git(
                 [

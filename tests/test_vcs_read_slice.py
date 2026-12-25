@@ -308,6 +308,12 @@ def test_hostile_git_env_and_repo_helpers_cannot_execute_or_write(world, monkeyp
     git(project, "config", "core.pager", command)
     git(project, "config", "core.fsmonitor", command)
     (project / "note.txt").write_text("changed\n", encoding="utf-8")
+    git(project, "diff")  # Git alone starts what the project's settings name
+    assert marker.exists()
+    marker.unlink()
+    assert "+changed" in read_ok(ctx, action="diff") and "note.txt" in read_ok(ctx, action="diff", name_only=True)
+    assert "note.txt" in read_ok(ctx, action="diff", stat=True) and " M note.txt" in read_ok(ctx, action="status")
+    assert not marker.exists()
     monkeypatch.setenv("GIT_DIR", str(project / "missing-git-dir"))
     monkeypatch.setenv("GIT_PAGER", command)
     monkeypatch.setenv("GIT_EXTERNAL_DIFF", command)

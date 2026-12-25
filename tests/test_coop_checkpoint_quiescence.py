@@ -525,3 +525,33 @@ def test_checkpoint_keeps_a_key_named_deck_and_unstages_key_material_by_content(
     ).stdout.split()
     assert "deck.key" in committed and "paid-work.txt" in committed
     assert "notes.txt" not in committed
+
+
+def test_checkpoint_leaves_out_a_key_whose_name_git_quotes(tmp_path, monkeypatch):
+    """Git prints a name that is not plain ASCII in quotes and escapes. Read as printed, it hid a key from the name rule
+    and from the content check, or the key was committed and reported as left out."""
+    from ouroboros import coop_checkpoint
+
+    data, tree = _dirty_coop_tree(tmp_path, monkeypatch)
+    keys = ("ключ.env", "тест/.env", "data[1]/.env", "ключ сервера.txt")
+    for name in (*keys, "data1/notes.txt", "письмо.txt"):
+        (tree / name).parent.mkdir(exist_ok=True)
+        (tree / name).write_text("ordinary\n", encoding="utf-8")
+    (tree / "ключ сервера.txt").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n", encoding="utf-8")
+
+    def committed():
+        return set(subprocess.run(["git", "ls-tree", "-r", "-z", "--name-only", "HEAD"], cwd=str(tree),
+                                  capture_output=True, encoding="utf-8").stdout.split("\0"))
+
+    # A key that could not be taken out stops the commit instead of going into history with a word that it did not.
+    run = coop_checkpoint._run_git
+    with monkeypatch.context() as broken:
+        broken.setattr(coop_checkpoint, "_run_git", lambda cmd, root, **kwargs: (
+            subprocess.CompletedProcess(cmd, 128, "", "index.lock: File exists") if "reset" in cmd else run(cmd, root, **kwargs)))
+        [refused] = coop_checkpoint.checkpoint_commit_coop_roots(data, "root1")
+    assert not refused["committed"] and "index.lock" in refused["error"] and not refused["skipped_sensitive"], refused
+    assert "paid-work.txt" not in committed()
+
+    [receipt] = coop_checkpoint.checkpoint_commit_coop_roots(data, "root1")
+    assert receipt["committed"] and {row["path"] for row in receipt["skipped_sensitive"]} == set(keys), receipt
+    assert committed().isdisjoint(keys) and {"paid-work.txt", "data1/notes.txt", "письмо.txt"} <= committed()
