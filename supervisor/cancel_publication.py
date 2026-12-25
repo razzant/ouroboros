@@ -814,7 +814,7 @@ class CascadeObservation:
         self.member_waits: Dict[str, str] = {}
         self.carriers: Dict[str, Tuple[dict, tuple]] = {}
         self.descendants: frozenset[str] = frozenset()
-        self.sessions: Optional[List[Dict[str, Any]]] = None  # the engine's answer to this Stop's order to the tree
+        self.sessions: Optional[List[Dict[str, Any]]] = None  # the engine's answer to this sweep's order to the tree
         self.episode: Optional[Dict[str, Any]] = None
 
     def witnessed_carrier(self, task_id: str, running: Any) -> str:

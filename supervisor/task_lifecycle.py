@@ -299,6 +299,7 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
         for _sweep in range(4):
             observation.member_waits.clear()
             observation.carriers.clear()
+            observation.sessions = None  # a member that is still here may have started one since
             swept, outcomes = _cancel_subtree_sweep(q, task_id, already, cascade_token, cascade_claim, observation=observation)
             cancelled = swept or cancelled
             if not outcomes:
@@ -1552,7 +1553,7 @@ def _cancel_subtree_sweep(
     outcomes: Dict[str, str] = {}
     cancelled = False
     for live_id in cancel_order:
-        # So do the sessions of those parked, all at once and once in a Stop: each folder then takes its time, and an
+        # So do the sessions of those parked, all at once and once in a sweep: each folder then takes its time, and an
         # engine that does not answer costs one wait, not one for each helper. A Wrap up (no claim of the tree) lets the
         # root finish with its own sessions; each parked helper's end there with its own row.
         if live_id in parked and cascade_claim and observation.sessions is None:
