@@ -11,7 +11,7 @@ The words used here are explained in §10 "Words used here". A **route** is a pr
 | the request is too large | prepares it again in a smaller form (§6.6) |
 | one detail was refused, such as my routing choice, old reasoning, a tier or a changed sign-in | repairs it and sends it once more on the same route, if the refusal proves that no work began |
 | a rate limit or an overload | repeats it after a short pause, then tries the fallbacks |
-| spent quota, a refused key or payment | tries the fallbacks; if none takes over, the work waits on a card (§6.8 and "Configured routes and primary return") |
+| spent quota, a refused key or payment | tries the fallbacks; if none takes over, the work waits on a card ("Configured routes and primary return" below, and §6.8) |
 | a refusal of the content | does not ask this model again in this round; a fallback may answer |
 | the answer was lost after the send | counts the outcome as unknown and repeats nothing on that route without fresh evidence that the provider answers (§6.8) |
 | a limit of money is reached | refuses the call before it leaves; the work pauses or ends (§6.8) |
