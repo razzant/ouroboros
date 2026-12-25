@@ -384,6 +384,7 @@ def settings_read(tmp_path, monkeypatch, document, **environ):
 
     import server as srv
     from ouroboros import config as cfg
+    from ouroboros import pricing
 
     data_dir = tmp_path / "data"
     data_dir.mkdir(exist_ok=True)
@@ -393,6 +394,10 @@ def settings_read(tmp_path, monkeypatch, document, **environ):
         monkeypatch.delenv(key, raising=False)
     for key, value in environ.items():
         monkeypatch.setenv(key, value)
+    # An installation that has read no catalogue: neither the record in the run's shared folder nor the prices this
+    # process holds, which other tests leave there (a price for a picture makes Vision one the limits cannot count).
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data_dir))
+    monkeypatch.setattr(pricing, "_cached_pricing", {})
     (data_dir / "settings.json").write_text(json.dumps(document), encoding="utf-8")
     app = Starlette(routes=[Route("/api/settings", endpoint=srv.api_settings_get, methods=["GET"])])
     app.state.drive_root, app.state.repo_dir = data_dir, tmp_path
