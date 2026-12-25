@@ -1,4 +1,4 @@
-import asyncio, importlib.util, json, sys, types
+import asyncio, importlib.util, json, os, sys, time, types
 from pathlib import Path
 
 import pytest
@@ -109,7 +109,7 @@ def test_a_cards_placed_row_is_a_progress_note_here(tmp_path, monkeypatch, mirro
            "system_type": "acceptance_late_settlement", "card_row": "reviews", "task_id": "root-1"}
     asyncio.run(handle(row))
     child = {**row, "delegation_role": "subagent", "root_task_id": "root-done"}
-    asyncio.run(handle(child))  # its root's outcome is unreadable: the row waits
+    asyncio.run(handle(child))  # its root has no stored result: the row stays out
     assert [sent[1] for sent in _Rec.sent] == ([row["text"]] if mirror == "on" else [])
     # Once the root has finished, a child's late row goes as it always did, toggle or not.
     from tests._store_shared import seed_result
@@ -682,6 +682,32 @@ def test_unconfirmed_edit_and_replacement_do_not_advance_the_card(tmp_path, monk
     assert len(_Rec.sent) == 1
     [(_, edited_mid, text, _)] = _Rec.edited
     assert edited_mid == mid and "Journal step 11." in text
+
+
+def test_a_card_index_held_open_by_a_reader_is_tried_once_without_a_wait(tmp_path, monkeypatch):
+    """Windows refuses a rename onto a file that a reader holds open. These saves run on the loop that hears the owner's
+    Panic, so a refused one ends at once: the edit stands, the saved index stays whole, and the next update saves."""
+    plugin, api = _setup(tmp_path, monkeypatch)
+    handle = plugin._make_outbound(api)
+    asyncio.run(handle(_journal_progress(8, 10)))
+    index = api.sd / "subagent_state.json"
+    before, replace, attempts, waits = index.read_bytes(), os.replace, [], []
+
+    def held_open(source, target):
+        if Path(target) != index:
+            return replace(source, target)
+        attempts.append(source)
+        raise PermissionError(13, "a reader holds this file open", str(target), 32)  # ERROR_SHARING_VIOLATION
+
+    with monkeypatch.context() as windows:
+        windows.setattr(os, "replace", held_open)
+        windows.setattr(Path, "replace", held_open)  # Python 3.10 paths keep the os.replace they were built with
+        windows.setattr(time, "sleep", waits.append)
+        asyncio.run(handle(_journal_progress(10, 12)))
+    assert len(attempts) == 1 and waits == []
+    assert "Journal step 12." in _Rec.edited[-1][2] and index.read_bytes() == before
+    asyncio.run(handle(_journal_progress(12, 13)))
+    assert json.loads(index.read_text(encoding="utf-8"))["activity_positions"] == {"42:helper-1": {"run-1": 13}}
 
 
 def test_unknown_outbox_edit_does_not_advance_position_or_send_replacement(tmp_path, monkeypatch):

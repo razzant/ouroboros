@@ -1,9 +1,11 @@
 """Telegram bridge: settings/state file helpers + subagent-card rendering."""
 from __future__ import annotations
 
+import asyncio
 import json
 import pathlib
 import threading
+from functools import cache
 from typing import Any, Dict
 
 import httpx
@@ -84,27 +86,23 @@ def _remember_message(api, bot: str, chat_id: int, message_id: int, record: dict
             latest[chat] = max(message_id, latest.get(chat, 0))
             for stale in list(latest)[:-_MAX_MESSAGE_REFS]:
                 latest.pop(stale, None)
-        path = _state_file(api, "message_refs.json")
         # The map is derived: losing an entry costs one reference, never the
         # owner's message or a confirmed chunk's later siblings.
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(path)
+            _write_json_file(_state_file(api, "message_refs.json"), state)
         except OSError as exc:
             api.log("warning", f"Telegram message reference was not saved ({type(exc).__name__}); "
                                "its reply reference may be unavailable or stale.")
 
 
-def _owner_message_seen(api, bot: str, chat_id: int, message_id: int) -> None:
+def _owner_message_seen(api, bot: str, chat_id: int, message_id: int, *, client_message_id: str | None = None) -> None:
     """Even a local command is the latest owner message in this Telegram chat."""
     if not message_id:
         return
-    record = _message_ref(api, bot, chat_id, message_id)
-    _remember_message(api, bot, chat_id, message_id, {
-        **record, "direction": "in", "chat_id": chat_id, "kind": "message",
-    })
+    record = {**_message_ref(api, bot, chat_id, message_id), "direction": "in", "chat_id": chat_id, "kind": "message"}
+    if client_message_id is not None:
+        record["client_message_id"] = client_message_id
+    _remember_message(api, bot, chat_id, message_id, record)
 
 
 def _owner_ingress_fields(api, bot: str, chat_id: int, message: dict, update_id: int, target=None) -> dict:
@@ -113,11 +111,7 @@ def _owner_ingress_fields(api, bot: str, chat_id: int, message: dict, update_id:
     ``reply_to`` is the address of what it replies to (``target``: its ``_reply_target``)."""
     message_id = int(message.get("message_id") or 0)
     client_id = owner_client_id(bot, chat_id, message_id or update_id)
-    if message_id:
-        _remember_message(api, bot, chat_id, message_id, {
-            **_message_ref(api, bot, chat_id, message_id), "direction": "in", "chat_id": chat_id,
-            "kind": "message", "client_message_id": client_id,
-        })
+    _owner_message_seen(api, bot, chat_id, message_id, client_message_id=client_id)
     address = target["address"] if target else ""
     return {"client_message_id": client_id, **({"reply_to": address} if address else {})}
 
@@ -448,6 +442,15 @@ def _read_json_file(path: pathlib.Path) -> Dict[str, Any]:
         return {}
 
 
+def _write_json_file(path: pathlib.Path, data: Dict[str, Any]) -> None:
+    """Replace ``path`` in one attempt, never waiting: these saves run on the loop that hears the owner's Panic, and
+    ``write_text_atomic`` sleeps between retries while a Windows reader holds the file open."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
 def _jsonl_tail(
     path: pathlib.Path,
     *,
@@ -566,13 +569,10 @@ def _load_editable_state(api, filename: str) -> tuple[dict[str, int], dict[str, 
 
 
 def _save_editable_state(api, filename: str, messages: dict[str, int], positions: dict[str, Any]) -> None:
-    path = _state_file(api, filename)
-    positions = {key: entry for key, entry in positions.items() if key in messages}
+    """A position entry is kept only while it holds a position and its message is tracked."""
+    positions = {key: entry for key, entry in positions.items() if entry and key in messages}
     data = {**messages, **({_ACTIVITY_POSITIONS: positions} if positions else {})}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    _write_json_file(_state_file(api, filename), data)
 
 
 def _silent_key(bot: str, chat_id: int) -> str:
@@ -591,10 +591,7 @@ def _set_silent_msg(api, bot: str, chat_id: int, message_id: int, *, episode=Non
     if editing and messages.get(key) != message_id:
         return  # intake may have ended this episode while Telegram answered the edit
     messages[key] = int(message_id)
-    if positions:
-        episodes[key] = {"episode": episode, "runs": positions}
-    else:
-        episodes.pop(key, None)
+    episodes[key] = {"episode": episode, "runs": positions} if positions else None
     try:
         _save_editable_state(api, _SILENT_STATE, messages, episodes)
     except OSError as exc:
@@ -684,10 +681,7 @@ def _set_subagent_msg(api, bot: str, chat_id: int, child_id: str, message_id: in
     messages, positions = _load_editable_state(api, _SUBAGENT_STATE)
     key = _subagent_key(bot, chat_id, child_id)
     messages[key] = int(message_id)
-    if shown:
-        positions[key] = shown
-    else:
-        positions.pop(key, None)
+    positions[key] = shown
     # Evict a position only with its editable card, never with a Reply reference.
     for stale in list(messages)[:-200]:
         messages.pop(stale)
@@ -716,14 +710,56 @@ def _reply_wait_here(event: Dict[str, Any]) -> bool:
         and bool(transport.get("host_address") and transport.get("reply_wait"))
 
 
-def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:
-    """Whether a child's card-internal host row stays out of this chat for now.
+def _root_finished(api, root: str) -> bool | None:
+    """False while the root is active or still owes capture, synthesis or publication; None when unknown."""
+    try:
+        from ouroboros import task_status
+        from ouroboros.task_results import load_task_result
+
+        data_dir = _data_dir(api)
+        stored = load_task_result(data_dir, root, strict=True) or {}
+        status = stored.get("status")
+        if status not in task_status.FINAL_STATUSES:
+            return False if status in task_status.NONTERMINAL_STATUSES else None
+        if status not in ("completed", "failed"):
+            return True  # a cancelled or rejected root ends at once
+        if task_status._normalize_workspace_artifact_status(stored).get("status") != status:
+            return False
+        from ouroboros import terminal_projection
+
+        if terminal_projection._open(stored):
+            return False
+        from supervisor.terminal_delivery import _read_registry, terminal_answer_receipts
+
+        @cache
+        def registry():  # one reading for the view and the check after it; None when it failed
+            try:
+                return _read_registry(data_dir)
+            except Exception:
+                return None
+
+        # A rolled-back core can lack the publication view; leave that state unknown.
+        if terminal_projection.terminal_answer_page_view(data_dir, registry=registry)(root, stored):
+            return False
+        # A registry the view asked for and could not read told it "nothing owed"; here that is no answer.
+        if registry.cache_info().currsize and \
+                terminal_answer_receipts(data_dir, root, registry=registry).get("registry") == "unreadable":
+            return None
+        return True
+    except Exception:
+        return None
+
+
+async def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:
+    """Whether a child's card-internal host row stays out of this chat.
 
     The web renders such a row inside the child's card. Here the owner hears
-    about a child from its root, so the row is not sent while the root is
-    unfinished. Only typed lifecycle facts decide: the row's lineage, its card
-    placement or incident type, and the root's durable status. A root whose
-    status cannot be read counts as unfinished; a row naming no root is not held.
+    about a child from its root, so the row goes only once the root is known to
+    have finished. Only typed lifecycle facts decide: the row's lineage, its card
+    placement or incident type, and the root's durable state (``_root_finished``,
+    read off the loop). A root read as finished is noted with this delivery alone
+    (``seen``, lib/telegram_outbox.py): its retry still goes when that state cannot
+    be read, never when the root is open again. A row naming no root is not held.
     """
     if str(event.get("delegation_role") or "").strip().lower() != "subagent":
         return False
@@ -732,15 +768,13 @@ def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:
     root = str(event.get("root_task_id") or event.get("parent_task_id") or "").strip()
     if not root:
         return False
-    from ouroboros.task_results import load_task_result
-    from ouroboros.task_status import FINAL_STATUSES
-
-    try:
-        stored = load_task_result(_data_dir(api), root)
-    except Exception:
-        return False
-    status = str(stored.get("status") or "").strip().lower() if isinstance(stored, dict) else ""
-    return status not in FINAL_STATUSES
+    finished = await asyncio.to_thread(_root_finished, api, root)
+    seen = getattr(OUTBOUND_JOURNAL.get(), "seen", {})
+    if finished is True:
+        seen["finished_root"] = root
+    elif finished is None:
+        finished = seen.get("finished_root") == root
+    return not finished
 
 
 def _native_tables(event: Dict[str, Any], chat_id: int, text: str) -> bool:

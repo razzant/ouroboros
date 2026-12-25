@@ -511,6 +511,7 @@ flowchart LR
   its own gets a process per call, and such calls can overlap: guard the files they
   share. The async form polls cooperatively, so it never blocks the ASGI loop. The
   turn is not re-entrant, and work a handler leaves running behind it holds none.
+  [Restart savers](#permissions) can run alongside a handler of the same skill.
   A live conversation session (`register_live_conversation`) lasts minutes and, like a
   supervised task, is not one of these handlers: your routes answer while it runs, and
   a second call can run beside it, so guard state that both sessions write.
@@ -1000,8 +1001,7 @@ bypass and is harder to review.
 
 ## Permissions
 
-The manifest's `permissions` list authorises specific PluginAPI
-calls and runtime behaviours:
+The manifest's `permissions` list governs PluginAPI calls and runtime behaviour:
 
 | Permission | What it grants |
 |------------|----------------|
@@ -1021,9 +1021,9 @@ calls and runtime behaviours:
 | `live_conversation` | The skill may register the in-process Live Conversation feature (PluginAPI 2.1); the host retains admission, tools, memory, budget and Stop. |
 | `call_peer` | A reviewed companion may join an admitted media call through the Host Service; opening one needs its place, `presence` grant and a `/presence/turn` event. External speech conveys no owner authority. |
 | `read_settings` | The skill may call `api.get_settings([...])`. |
-| `supervised_task` | The skill may register an in-process host-supervised async task. It runs on the shared host extension loop, not the HTTP loop. |
+| `supervised_task` | Register an async task on the shared extension loop. |
 | `companion_process` | The skill may register a manifest-declared companion subprocess supervised by the host. |
-| `subscribe_event` | The skill may subscribe to manifest-declared host event topics such as `chat.outbound` or `skill.lifecycle`. An async subscriber runs on the shared host extension loop; a synchronous subscriber runs on the publisher's thread. Chat topics require owner permission grants; `skill.lifecycle` does not. |
+| `subscribe_event` | Subscribe to manifest-declared topics. Chat topics require owner grants; `skill.lifecycle` does not. Ordinary async handlers use the extension loop; sync handlers run on the publisher's thread. |
 | `inject_chat` | With the owner's `inject_chat` grant, `POST /chat/inject` accepts text, an inline image or `attachments` (`[{path, name?, mime?}]`: up to 25 regular files confined to the skill's state root, copied without the former 50 MiB cap to `data/uploads` and staged for the task; file-only messages need no text). `chat_id` is the chat's own number, never one of 2^40 to 2^41 - 1: those are place rooms, which Main does not show. The bundled Telegram owner bridge may send a failed download as `{name, mime?, size?, unavailable, limit_bytes?}` instead of a file (`unavailable` is `too_large` or `download_failed`), without a path or bytes and with an optional caption. Optional `reply_to` names a row or `task:<task_id>` as a reference (routing only for the bundled [Telegram bridge](../skills/telegram/SKILL.md)'s Project Reply). For one authored row, sibling `reply_excerpt: {text, start_utf16}` is the sender’s rendered citation (CLIENT_CONTRACT §5). Optional `ui_control` (`{name}`) marks text one of the skill's controls composed (an inline button's command): the press is the owner's and the words are not, so the host writes no owner message for it (it takes no `client_message_id`; `owner_text`, malformed or combined: `400`). The same grant lets the skill relay the owner's decision-card answer through `POST /chat/decision` (`{request_id, decision_id, option_index?, comment?}`, the `POST /api/decisions` contract); only the bundled Telegram bridge may add `surface` (`{kind: "telegram", conversation_id, bot_id}`) to retain the reply address of a late answer (other skills: 400; malformed: ignored), and `attachments` (one `/chat/inject` item: its parked file or failed-download fact) so a Reply answers with its file and verbatim caption, or the file alone (other skills: 400). The host stores it like any owner upload and records it only with that request's own winner: a replayed request or a losing one keeps no copy, and the answer reaches the asking work with the file staged or the reason it never arrived. The bridge's `{request_id, decision_id, rejoin: true}` reads, writing and delivering nothing, whether that very request is the recorded answer (200 with the receipt a replay returns, else 404 `request_not_recorded`; 503 when unreadable): the first lookup of an ordinary Reply to a question is the read that decides receiving, and only an authoritative `request_not_recorded` for an open question lets the bridge receive the file — an unreadable or unreachable read downloads and submits nothing, sends one notice that the receipt could not be confirmed and never replays that question by itself, while ordinary polling goes on; a redelivered update rejoins its answer without receiving it again, a known answered or closed card is final before any download, and an unknown outcome is settled by request, never by equal words or bytes. A message that carries a `client_message_id` becomes an addressable operation: the host answers with its `operation_ref` (`<chat_id>:<client_message_id>`) on 202, 200 and 504; a repeated delivery of the same message — matching words, ordered attachments (byte identity or delivery failure facts), Reply address, and excerpt text and UTF-16 offset — rejoins it instead of enqueueing again (a different message under a reused id is refused with 409; a `reply_excerpt` with no readable authored source with 400, named or not); `code: "not_accepted"` (`503` before the chat opens or while the store is busy, `429` past a rate or in-flight limit) wrote and started nothing: the same delivery may be sent again, unlike one with an unknown outcome; an inline image and the attachments also appear in the owner's chat bubble from the host's stored copy, while the image still reaches the model as before (inline bytes that are not a proven image are kept as an ordinary file and never sent as an image; base64 over 50 MiB decoded is refused with 413); `GET /chat/operations/{operation_ref}` reports the skill's own accepted message (`pending`, `running` with its task or turn, the durable answer (a host notice's is its phrase, with its `notice`: code, step, raw details and line), a terminal task status, or `lost` after a host restart or when the host's own acceptance write failed); and `POST /chat/cancel` (`{operation_ref, reason?}`) runs the existing cancellation owner on work that message started, answering `cancelled`, `already_terminal`, `unresolved` or `cancel_unsupported` — never a cancellation that did not happen. |
 | `presence` | A reviewed transport skill may submit authenticated non-owner conversation events to the Host Service Presence boundary and poll only their correlated late work. Requires an explicit content-hash-bound owner grant. |
 | `notify_owner` | The skill may tell the owner one thing through `POST /notify` after an explicit owner permission grant (see "Telling the owner something" below): one bounded plain sentence the host shows in the owner's chat as a System row signed with the skill's name. It wakes no model; narrower than `inject_chat`. |
@@ -1035,7 +1035,17 @@ reply or an exactly-once start. The bundled Telegram bridge reads the internal
 Service reader is exposed to third-party skills yet. A live activity may be
 waiting, stopped or doing post-answer work.
 
-The host extension loop is one thread shared by every in-process supervised task and every async event subscriber. It is not the HTTP or WebSocket loop. Blocking I/O there delays other extensions on that loop; it does not queue the window, Stop, Pause or ordinary HTTP replies behind it. Async route and WebSocket handlers still run on the HTTP loop, so synchronous I/O in those handlers goes through `asyncio.to_thread`. The host cancels the extension loop on shutdown and restart, and a task's `finally` runs then.
+Blocking the single extension-loop thread delays its other callbacks; HTTP,
+WebSocket and owner controls stay separate. Use `asyncio.to_thread` for blocking
+I/O in async routes and WebSocket handlers. Restart and shutdown cancel extension
+tasks; `finally` runs when cancellation reaches them.
+
+Internal rollback handoff: with `supervised_task`, `handler.save_for_restart`
+runs on the extension loop even if sync. It may overlap handlers and other
+savers: coordinate shared state, save locally and briefly, and never use the
+network. The host waits briefly and skips entry once unload starts. `True`:
+saved; `False`: failed; `None`: nothing to save. The event may contain a Git
+recovery command; show it only in the owner's private chat.
 
 A missing permission causes the matching `register_*` call to raise
 `ExtensionRegistrationError`, surfaced as a skill load error in the
