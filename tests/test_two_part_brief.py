@@ -200,12 +200,12 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 
 # What a reviewer without tools is delivered. The packet has a fixed cost: chapter 10, the checklist, chapter 5, the
 # design bible and the index of the books. When it grows, a change loses first its whole files, then a selected unit,
-# at last its review. Measured 25 Dec 2026 on the handbook told in whole sentences, with 100,000 tokens and 150
-# touched lines: the whole design section holds through about 221 added test lines, its principles through about 288,
-# the protocol chapter through about 410 and a review at all through about 555; the whole source holds through about
-# 228 touched lines, and at 131,072 through about 898. The rows stand about 40 lines clear of these edges, so a few
-# words more or less in a book need no new measure. Whoever has to measure again writes the new edges here, and the
-# commit says what moved them.
+# at last its review. Measured 25 Dec 2026 on 6ea32764938, with 100,000 tokens and 150 touched lines: the whole design
+# section holds through about 242 added test lines, its principles through about 309, the protocol chapter through
+# about 431 and a review at all through about 544; the whole source holds through about 246 touched lines, and at
+# 131,072 through about 920. Longer books move every edge down. Each row stands about 50 lines or more clear of the
+# edge that would reach it first, so a few words more in a book need no new measure. Whoever has to measure again
+# writes the new edges here, and the commit says what moved them.
 # The packet's own room settles what the inline share selected (``governance_context.settled_by_fit``): a packet too large
 # gives its units up in the share's order before it is refused. ``SELECTED`` holds the units each such size carries.
 
@@ -214,9 +214,9 @@ MEASURED_DELIVERY = [
     (850, 0, 131_072, "full"),
     (150, 100, 100_000, "diff"),
     (150, 180, 100_000, "diff"),     # the whole design section
-    (150, 250, 100_000, "diff"),     # the design bible gave way to its principles, nothing is refused
+    (150, 260, 100_000, "diff"),     # the design bible gave way to its principles, nothing is refused
     (150, 365, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 516, 100_000, "diff"),     # every reviewer's rules, the whole diff, and the line naming the protocol as left out
+    (150, 490, 100_000, "diff"),     # every reviewer's rules, the whole diff, and the line naming the protocol as left out
     (150, 615, 100_000, "refused"),  # even the irreducible packet does not fit
     (190, 0, 100_000, "full"),       # the whole source
     (320, 0, 100_000, "diff"),       # the staged diff still fits
@@ -227,12 +227,12 @@ _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 # The governance units (``## <address>`` in the packet, in its order) at the sizes where the selection gives way.
 SELECTED = {
     (150, 180): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 250): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 260): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 365): [*_RULES, _PROTOCOL],
-    (150, 516): _RULES,
+    (150, 490): _RULES,
 }
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 180): None, (150, 365): None, (150, 516): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 180): None, (150, 365): None, (150, 490): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
@@ -479,7 +479,9 @@ def test_a_chapter_opening_naming_a_touched_file_is_sent_once(tmp_path, monkeypa
 
 
 # Real changes, replayed as synthetic files of the same names and sizes and the same numbers of changed lines: (paths
-# with (added, deleted, bytes before), window, the rendering held, the governance units the packet heads).
+# with (added, deleted, bytes before), window, the rendering held, the governance units the packet heads). The first two
+# stand at an ordinary model's window, some 25,000 tokens above the smallest that delivers these units, because the books
+# grow; how much a packet's fixed cost may take is held by ``MEASURED_DELIVERY``.
 UI_CONTRACTS = "docs/architecture/03-web-ui-pages-and-buttons.md#Navigation and shared UI contracts"
 DIRECTORY_ROWS = "docs/architecture/01-module-directory.md#opening block 2 (excerpt: its lines naming a touched file)"
 WEB_ROWS = "docs/architecture/03-web-ui-pages-and-buttons.md#opening block 2 (excerpt: its lines naming a touched file)"
@@ -497,9 +499,9 @@ CI_CHANGE = {"docs/architecture/06-agent-core.md": (1, 1, 183_469), "ouroboros/c
 # The first two windows stand about 5,000 tokens above the smallest that delivers these units, so that a few more section
 # titles in the packet's navigation need no new measure.
 HISTORY = [
-    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 110_500, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
+    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 131_072, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
-      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 110_500, "diff",
+      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 131_072, "diff",
      (UI_CONTRACTS, DIRECTORY_ROWS)),
     (CI_CHANGE, 340_892, "diff", (CI_TOPOLOGY,)),
     (CI_CHANGE, 344_811, "diff", (CI_TOPOLOGY,)),
@@ -1076,11 +1078,11 @@ def test_a_packet_sendable_with_the_resident_opening_selected_stays_sendable(mon
     assert "REVIEW_BLOCKED" in error
 
 
-def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path, monkeypatch):
-    """Thirteen synthetic web modules with one trailing comment each: at 270,000, some 5,000 tokens above the smallest
-    window that holds them, this packet sends all thirteen full bodies, each under its own heading, and its changed-files
-    list points at the file headings it already carries instead of repeating thirteen paths. The room is for the section
-    titles that the books' navigation still gains."""
+def test_a_many_file_change_sends_every_full_body_under_its_own_heading(tmp_path, monkeypatch):
+    """Thirteen synthetic web modules with one trailing comment each: a packet with room for them sends all thirteen
+    full bodies, each under its own heading, and its changed-files list points at the file headings it already carries
+    instead of repeating thirteen paths. The window is roomy on purpose: the books' text in the packet grows, and what
+    it may take from a change is held by ``MEASURED_DELIVERY``."""
     from ouroboros.tools import review as review_tool
     from ouroboros.tools.review_admission import CHANGED_FILES_ARE_HEADINGS
     from ouroboros.tools.registry import ToolContext
@@ -1102,7 +1104,7 @@ def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path
     ctx._review_iteration_count = 0
     frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(subject), "index", surface="commit_gate",
                                                    governance_root=str(root), layer="body"))
-    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 270_000)
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 1_000_000)
     text = seat_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
     assert "Full post-change snapshots were omitted" not in text and CHANGED_FILES_ARE_HEADINGS in text
     bodies = {path: (subject / path).read_text(encoding="utf-8").rstrip("\n") for path in paths}
