@@ -40,15 +40,10 @@ def _worker(place, root_id, task_id=""):
                        task_metadata={"root_task_id": root_id})
 
 
-def _continue(place, root_id, predecessor=FIRST):
-    """The two rows an admitted Continue leaves: the claim on the episode that ended, the new root that names it."""
-    from ouroboros.owner_continue import binding_sha
-
-    binding = {"predecessor_task_id": predecessor, "successor_task_id": root_id}
-    write_task_result(place / "data", predecessor, "failed", root_task_id=predecessor, continued_by={
-        "binding": binding, "binding_sha256": binding_sha(binding), "successor_task_id": root_id, "state": "admitted"})
+def _continue(place, root_id):
+    """The new root an admitted Continue leaves: it names the work's first one."""
     write_task_result(place / "data", root_id, "running", root_task_id=root_id,
-                      metadata={"continuation": {"predecessor_task_id": predecessor, "work_id": FIRST}})
+                      metadata={"continuation": {"predecessor_task_id": FIRST, "work_id": FIRST}})
 
 
 def _folders(place):
