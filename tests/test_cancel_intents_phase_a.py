@@ -544,10 +544,12 @@ def test_a_live_claim_is_never_stolen_and_an_abandoned_one_is(tmp_path):
     store.write_text(json.dumps(data), encoding="utf-8")
     assert ci.claim_is_abandoned(ci.active_intent(tmp_path, "excl1")) is True
 
-@pytest.mark.parametrize("claimed_by", ["an earlier server", "a server of an older release", "this server"])
-def test_a_claim_of_an_earlier_server_under_this_very_pid_is_taken_over(tmp_path, monkeypatch, claimed_by):
-    """The next server of a container is PID 1 again, and a direct restart keeps its number: a Stop its predecessor had
-    begun looked owned by a live process for good, and neither another press nor another restart moved it."""
+@pytest.mark.parametrize("claimed_by", ["an earlier server", "a server of an older release",
+                                        "an earlier server whose pid a stranger bears", "this server"])
+def test_a_claim_of_an_earlier_server_is_taken_over_whoever_bears_its_pid(tmp_path, monkeypatch, claimed_by):
+    """The next server of a container is often PID 1 again, a direct restart keeps its number, and after a reboot any
+    program may bear it: a Stop the server before had begun looked owned by a live process for good, and neither another
+    press nor another restart moved it."""
     from ouroboros import process_custody
 
     with monkeypatch.context() as earlier:
@@ -560,6 +562,11 @@ def test_a_claim_of_an_earlier_server_under_this_very_pid_is_taken_over(tmp_path
         store = tmp_path / "state" / "cancel_intents.json"
         data = json.loads(store.read_text(encoding="utf-8"))
         del data["intents"]["samepid"]["claim_session"]
+        store.write_text(json.dumps(data), encoding="utf-8")
+    if claimed_by == "an earlier server whose pid a stranger bears":
+        store = tmp_path / "state" / "cancel_intents.json"
+        data = json.loads(store.read_text(encoding="utf-8"))
+        data["intents"]["samepid"]["claim_pid"] = os.getppid()
         store.write_text(json.dumps(data), encoding="utf-8")
     gone = claimed_by != "this server"
     assert ci.claim_is_abandoned(ci.active_intent(tmp_path, "samepid")) is gone

@@ -1211,20 +1211,21 @@ def claim_is_ours(intent: Dict[str, Any]) -> bool:
 def claim_is_abandoned(intent: Dict[str, Any], *, now: Optional[float] = None) -> bool:
     """Whether a claimed intent has no live owner left.
 
-    ABANDONED (GR3-2) means the claimant pid is provably DEAD, or is this process's own on another
-    server's claim, or the claim is age-stale while liveness is UNKNOWN (pid missing/unparseable, or
-    the probe raised). A claimant proved ALIVE is otherwise NEVER abandoned: age alone must not let a
-    second custody steal a live claim and double-settle. A dead one is taken over at once, or its
-    worker slot stays ``reaping``, given no work, for ``CLAIM_STALE_SEC``.
+    ABANDONED (GR3-2) means another server generation made the claim (one server at a time holds a data
+    folder, so that one is gone, whoever bears its pid now), or the claimant pid is provably DEAD, or the
+    claim is age-stale while liveness is UNKNOWN (pid missing/unparseable, or the probe raised). A claimant
+    proved ALIVE is otherwise NEVER abandoned: age alone must not let a second custody steal a live claim
+    and double-settle. A dead one is taken over at once, or its worker slot stays ``reaping``, given no
+    work, for ``CLAIM_STALE_SEC``.
     """
     if not isinstance(intent, dict) or intent.get("state") != INTENT_CLAIMED:
         return False
+    if intent.get("claim_session") != current_custody_session_id():
+        return True
     try:
         pid = int(intent.get("claim_pid") or 0)
     except (TypeError, ValueError):
         pid = 0
-    if pid == os.getpid() and not claim_is_ours(intent):
-        return True
     if pid > 0:
         try:
             from ouroboros.platform_layer import pid_is_alive
