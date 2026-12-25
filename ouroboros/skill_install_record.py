@@ -515,6 +515,7 @@ def settle_pending_update(drive_root: pathlib.Path, name: str, *, expected_diges
         # The admitted repair owns the installed files. Clear the pending marker first so even a crash
         # between these writes cannot let startup restore the previous release over the repair.
         update_install_record(drive_root, name, pending_update=None)
+        keep_previous_payload(snapshot.backup_dir, name)
         discard_update_snapshot(drive_root, name)
         return {"status": "superseded"}
     if replaced_update is not None and not changed:

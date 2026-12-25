@@ -54,10 +54,10 @@
       ]
     },
     {
-      "t": ["Следите за циклами и ставьте паузу", "Follow cycles and pause"],
+      "t": ["Следите за циклами и останавливайте кампанию", "Follow cycles and stop the campaign"],
       "p": [
-        "На графике `How Ouroboros changed` видны правки, а `Run review…` запускает проверку системы без изменений. Кнопка `Pause` отменяет идущий цикл и закрывает кампанию.",
-        "Watch edits on `How Ouroboros changed`, or click `Run review…` for a read-only system check. `Pause` cancels the running cycle and closes the campaign."
+        "На графике `How Ouroboros changed` видны правки, а `Run review…` запускает проверку системы без изменений. Кнопка `Stop campaign` отменяет идущий цикл и закрывает кампанию.",
+        "Watch edits on `How Ouroboros changed`, or click `Run review…` for a read-only system check. `Stop campaign` cancels the running cycle and closes the campaign."
       ]
     },
     {
@@ -78,8 +78,8 @@
       "`Cycles after your tasks` defaults to `Never`. `Start only above` sets the minimum remaining budget needed to start a cycle, not a per-cycle cap."
     ],
     [
-      "Кнопка `Pause` отменяет идущий цикл и закрывает кампанию, а не откладывает её. Циклы после задач тоже не запускаются, пока вы не начнёте новую кампанию.",
-      "`Pause` cancels the running cycle and closes the campaign rather than putting it on hold. Post-task cycles also stay off until you start a new campaign."
+      "Кнопка `Stop campaign` отменяет идущий цикл и закрывает кампанию, а не откладывает её. Циклы после задач тоже не запускаются, пока вы не начнёте новую кампанию.",
+      "`Stop campaign` cancels the running cycle and closes the campaign rather than putting it on hold. Post-task cycles also stay off until you start a new campaign."
     ],
     [
       "Степень самостоятельности `Acts` в `Consciousness` (фоновой работе) не меняет код программы (нужна `Changes itself`). Ручная кампания работает и при выключенной фоновой работе.",
@@ -105,8 +105,8 @@
     {
       "q": ["Циклы после задач не запускаются автоматически", "Post-task cycles do not start after tasks"],
       "a": [
-        "Выбран `Light`, остаток в `Costs` ниже `Start only above` или раньше нажимали `Pause`. Проверьте `Access` и `Total budget` в `Costs` или нажмите `Start campaign…`.",
-        "`Access` is `Light`, remaining `Total budget` in `Costs` is below `Start only above`, or `Pause` stopped cycles. Check `Access` and `Costs`, or click `Start campaign…`."
+        "Выбран `Light`, остаток в `Costs` ниже `Start only above` или раньше нажимали `Stop campaign`. Проверьте `Access` и `Total budget` в `Costs` или нажмите `Start campaign…`.",
+        "`Access` is `Light`, remaining `Total budget` in `Costs` is below `Start only above`, or `Stop campaign` was pressed earlier. Check `Access` and `Costs`, or click `Start campaign…`."
       ]
     },
     {

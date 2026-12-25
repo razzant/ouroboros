@@ -892,17 +892,6 @@ def _caption_for_block(
     return caption, ""
 
 
-def _usable_existing_caption(value: str) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    # Browser/view_image producers use bracketed labels for eviction/re-view hints
-    # (e.g. "[browser screenshot ...]" / "[image: file.png]"), not visual captions.
-    if text.startswith("[") and text.endswith("]"):
-        return ""
-    return text
-
-
 def _caption_or_marker(block: Dict[str, Any], routing: VisionRoutingContext, reason: str,
                        refusal: Optional[Dict[str, Any]] = None) -> tuple[str, str]:
     """A caption (or a truthful marker) in place of the image; ``refusal`` also names the route's refusal."""
@@ -910,8 +899,7 @@ def _caption_or_marker(block: Dict[str, Any], routing: VisionRoutingContext, rea
     key = (id(block), routing.model, routing.model_role, routing.cached_captions_only)
     if memo is not None and key in memo:
         return memo[key][1]
-    existing = _usable_existing_caption(str(block.get("_caption") or ""))
-    caption, failure = (existing, "") if existing else _caption_for_block(
+    caption, failure = _caption_for_block(  # ``_caption`` is the label its message gives a picture, no description
         block,
         ctx=routing,
         llm=routing.llm,

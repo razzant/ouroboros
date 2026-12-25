@@ -981,13 +981,16 @@ def test_review_end_returns_the_previous_release_and_keeps_files_changed_during_
 @pytest.mark.parametrize("change", ["edited", "unparsable-manifest", "absent-manifest", "admitted-repair"])
 def test_startup_and_replacement_keep_only_an_admitted_repair_installed(release, change, settlement):  # noqa: F811
     """The review never ended. A change admitted on its own (here the owner-edit record of those exact bytes) stays
-    installed; any other is kept aside whole and the previous release returns. The owner's Off stays either way."""
+    installed, and the release before it is kept until the next update, as after any other; any other change is kept
+    aside whole and the previous release returns. The owner's Off stays either way."""
     from ouroboros.skill_acceptance import record_owner_edit
 
     drive, _, _, _ = release
     previous, saved = _pending(release)
     save_enabled(drive, "demo", False, actor="owner_ui")
     skill_dir = find_skill(drive, "demo").skill_dir
+    backup = json.loads((skill_state_dir(drive, "demo") / "update_backup.json").read_text(encoding="utf-8"))
+    original = _tree(pathlib.Path(backup["backup_dir"]))
     edited = _edit(skill_dir, change)
     if change == "admitted-repair":
         assert record_owner_edit(drive, skill_dir, expected_digest=find_skill(drive, "demo").content_hash)
@@ -1001,6 +1004,7 @@ def test_startup_and_replacement_keep_only_an_admitted_repair_installed(release,
         assert _tree(skill_dir) == edited and "pending_update" not in record and "update_rejected" not in record
         assert not list(skill_dir.parent.glob(".rollback/demo.changed-*"))
         assert not (skill_state_dir(drive, "demo") / "update_backup.json").exists()
+        assert _tree(skill_dir.parent / ".rollback" / "demo.previous") == original
     else:
         _assert_previous_runs_and_edit_is_kept(drive, previous, saved, edited)
 

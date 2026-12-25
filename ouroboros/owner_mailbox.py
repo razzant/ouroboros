@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import pathlib
+import time
 import uuid
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -141,8 +142,8 @@ def _append_mail(drive_root: pathlib.Path, task_id: str, path: pathlib.Path, ent
     the next settlement holds). Never held across a copy: a publisher's custody lock is a
     different lock, so a long copy-back never blocks a sender. ``admit`` is a check run
     INSIDE the lock before the write (a remote author's intake fact): False writes nothing.
-    A False from the append itself is NOT write-free: bytes of a torn row may have landed. They stay
-    as they are, and the record boundary keeps the next row from being glued onto them. ``once`` (a reminder
+    A False from the append itself is NOT write-free: a whole row may have landed. Half a row is blanked, one a power
+    cut left stays, and the record boundary keeps the next row from being glued onto it. ``once`` (a reminder
     always): a whole row of this id already in this store's mailbox, or its acknowledgement in the ledger beside
     it, settles a repeat before ``admit``. For a model wait, a held row cannot settle a repeat while a torn tail
     withholds the drain: if still admitted, append the same command on a new boundary, never amend the earlier bytes.
@@ -1327,6 +1328,18 @@ def drain_owner_entries(
             _read_status["read_failed"] = True
         log.debug("Failed to read mailbox for task %s", task_id, exc_info=True)
         return []
+
+
+def read_before_close(drive_root: pathlib.Path, task_id: str, seen_ids: Optional[set] = None, attempt_key: Any = None,
+                      *, _read_status: Dict[str, bool]) -> List[dict]:
+    """``drain_owner_entries`` before an answer leaves: a read that failed may hide the very words that answer has to
+    wait for, so it is tried twice more. Brief: the conversation's admission is locked meanwhile."""
+    for pause in (0.05, 0.15, 0):
+        entries = drain_owner_entries(drive_root, task_id, seen_ids, attempt_key, _read_status=_read_status)
+        if not _read_status.get("read_failed"):
+            break
+        time.sleep(pause)
+    return entries
 
 
 class OwnerMailboxPeek:

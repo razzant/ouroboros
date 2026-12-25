@@ -1227,12 +1227,14 @@ def _join_registry_installed(item: Dict[str, Any], index: Dict[str, Dict[str, An
 def registry_item_detail(drive_root: pathlib.Path, row: Dict[str, Any], slug: str, *,
                          max_about_chars: int = _MAX_ABOUT_CHARS, network_allowed: bool = True) -> Dict[str, Any]:
     """Detail preview for a registry item (ClawHub ``<source>/<slug>``)."""
-    from ouroboros.marketplace.clawhub import ClawHubNotFoundError, _detail_summary
+    from ouroboros.marketplace.clawhub import ClawHubAuthorNeeded, ClawHubNotFoundError, _detail_summary
 
     if not network_allowed:
         raise PermissionError(f"Reading {row['name']} details requires network access (allowed_resources.network=false).")
     try:
         summary = _detail_summary(slug, registry_url=row.get("url") or None, timeout_sec=15, merge_skill_detail=True)
+    except ClawHubAuthorNeeded as exc:
+        raise exc.under(row["id"]) from None
     except ClawHubNotFoundError:
         raise LookupError(f"{slug!r} is not in {row['name']}") from None
     built = _registry_page_items(row, {"results": [summary]})
