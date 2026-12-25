@@ -739,6 +739,7 @@ def test_a_start_asks_again_before_it_gives_up_the_work_a_crash_interrupted(tmp_
     in all; a damaged record is no passing failure, and a stop meanwhile decides nothing."""
     from types import SimpleNamespace
 
+    from ouroboros import terminal_outbox
     from ouroboros.cancel_intents import has_active_intent
     from ouroboros.utils import JsonDamaged
     from supervisor import queue_snapshot, restart_retention, restart_returns, terminal_delivery
@@ -766,11 +767,14 @@ def test_a_start_asks_again_before_it_gives_up_the_work_a_crash_interrupted(tmp_
         clock[0] += 8 if code == "saved_work" else 0
         return not stopped()
 
-    monkeypatch.setattr(terminal_delivery, "_read_registry", read_registry)
+    for owner in (terminal_outbox, terminal_delivery):
+        monkeypatch.setattr(owner, "_read_registry", read_registry)
     if behavior == "persistent":  # an update that gives up asks under the queue lock: one look there
-        rows = json.loads(before)["running"]
-        assert restart_retention.recover_saved_running(rows, tmp_path, transaction={}, cause="update_aborted") == []
-        assert len(refused) == 1
+        rows, looks = json.loads(before)["running"], []
+        with monkeypatch.context() as patch:
+            patch.setattr("ouroboros.task_results.load_task_result", lambda *_a, **_k: looks.append(1) or read_registry(tmp_path))
+            assert restart_retention.recover_saved_running(rows, tmp_path, transaction={}, cause="update_aborted") == []
+        assert looks == [1]
     restored = queue.restore_pending_from_snapshot(waiting=waiting, terminalized=(terminalized := []), stop_requested=stopped)
     assert waits == ["read"] + ["saved_work"] * {"once": 1, "away": 1, "persistent": 4, "damaged": 0, "stop": 1}[behavior]
     given_up = behavior in ("persistent", "damaged")

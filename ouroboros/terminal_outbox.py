@@ -540,6 +540,19 @@ def _read_registry(drive_root: Any) -> Dict[str, Any]:
     return read_json_strict(pathlib.Path(drive_root) / "state" / "terminal_deliveries.json") or {}
 
 
+def answered_registry(drive_root: Any) -> Dict[str, Any]:
+    """``_read_registry`` for whoever can ask again: any failure but a damaged file is no answer yet, also a "no such
+    file" of a link whose volume is away (a list never written reads as empty)."""
+    from ouroboros.utils import JsonDamaged
+
+    try:
+        return _read_registry(drive_root)
+    except JsonDamaged:
+        raise
+    except Exception as exc:
+        raise OSError("the terminal delivery registry cannot answer now") from exc
+
+
 def _delivered_rows(current: Dict[str, Any], *, strict: bool = False) -> List[str]:
     """Read delivered ids; strict reads reject malformed containers or entries.
 
