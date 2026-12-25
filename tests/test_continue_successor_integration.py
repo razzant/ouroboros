@@ -346,7 +346,7 @@ def test_tool_description_and_continue_work_order_name_the_narrow_capability():
     assert "A cancelled child stays cancelled, but its retained capture" in schema["description"]
     assert "for applying a cancelled child's capture" in schema["parameters"]["properties"]["reason"]["description"]
     text = work_order_text("pred", "owner_restart", {}, tree_note="Its helper tree: child (completed).")
-    assert "Its helper tree: child (completed). They are not yours to steer." in text
+    assert "Its helper tree: child (completed). No helper of the earlier tasks is yours to steer." in text
     assert "a cancelled helper stays cancelled, but its ready retained capture is decided" in text
     assert "integrate_subagent_patch(task_id=...)" in text and "continue_from=<run_id>" in text
 
