@@ -1320,6 +1320,11 @@ def _archive_previous_artifact_version(drive_root: pathlib.Path, task_id: str, d
         safe_name = "artifact"
     version_dir = pathlib.Path(drive_root) / "task_results" / _ARTIFACT_VERSIONS_DIR / validate_task_id(task_id) / safe_name
     version_dir.mkdir(parents=True, exist_ok=True)
+    kept = sorted((p for p in version_dir.iterdir() if p.is_file()), key=lambda p: p.name)
+    # A replacement that failed after its backup is tried again: these very bytes are the newest version already, and
+    # a second copy would push a different one out. An older equal version is history (A, B, A) and proves nothing.
+    if kept and kept[-1].name.split(".")[2:3] == [previous["sha256"][:12]] and stream_artifact_file(kept[-1]) == previous:
+        return
     suffix = dest.suffix
     stem = dest.name[: -len(suffix)] if suffix else dest.name
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")

@@ -110,14 +110,11 @@ def _data_skill_target(path: str, drive_root: pathlib.Path) -> SkillPayloadTarge
 
 
 def _land_write_item(ctx: ToolContext, tracker: NonRepoWriteReceipt, binding: ResolvedResourceBinding,
-                     path: str, body: str, *, append: bool, force: bool) -> tuple[str, bool]:
+                     path: str, body: str, former: str, *, append: bool) -> tuple[str, bool]:
     """One admitted item of a write outside the repository lanes: its result line and whether it stands. The line is
     empty when the shelf already held these exact bytes. A skill's payload also keeps an admitted repair's hash chain (an
-    append drifts it exactly like an overwrite)."""
+    append drifts it exactly like an overwrite). ``former`` says where the file's former version was kept."""
     target = binding.target_path
-    # An overwrite that loses much of the file asks for force=true; an append can only grow it.
-    if not append and (shrink := _check_data_shrink_guard(target, body, force)):
-        return shrink, False
     from ouroboros.skill_repair_admission import advance_repair_expected_hash, repair_write_cas_error
 
     constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None)) if binding.skill_name else None
@@ -129,8 +126,12 @@ def _land_write_item(ctx: ToolContext, tracker: NonRepoWriteReceipt, binding: Re
     if repair:
         advance_repair_expected_hash(binding.state_drive_root, repair, task_id=ctx.task_id)
     shown = shown_target(binding)
-    result = f"OK: appended to {shown} (+{len(body)} chars)" if append else f"OK: wrote {shown} ({len(body)} chars)"
-    return tracker.capture_user_file(target, path, result) if tracker.normalized == "user_files" else (result, True)
+    kept = f"\n{former}" if former else ""
+    result = (f"OK: appended to {shown} (+{len(body)} chars)" if append else f"OK: wrote {shown} ({len(body)} chars)") + kept
+    if tracker.normalized != "user_files":
+        return result, True
+    line, stands = tracker.capture_user_file(target, path, result)
+    return line if stands else line + kept, stands
 
 
 # Consumed item fields own both schema and pre-write validation. Extras remain
@@ -208,13 +209,27 @@ def _write_file(
     if normalized in {"active_workspace", "system_repo"}:
         result = _repo_write(ctx, items, binding_items, mode=mode, force=force)
         return with_argument_notes(ctx, result, notes)
+    append = mode == "append"
+    from ouroboros.previous_versions import keep
+
+    def shrinks(item: Dict[str, str], binding: ResolvedResourceBinding) -> str | None:
+        """An overwrite that loses much of the file asks for force=true; an append can only grow it."""
+        return None if append else _check_data_shrink_guard(binding.target_path, item["content"], force)
+
+    refusals = [shrinks(item, binding) for item, binding in zip(items, binding_items)]
+    former, refused = keep(ctx, () if append else [(binding, item["content"]) for item, binding, shrink
+                                                   in zip(items, binding_items, refusals) if not shrink])
+    if refused:
+        return publish_no_effect(ctx, f"{refused} Nothing was written.", tool_name="write_file")
     begun = new_skill_targets(binding_items)
     tracker = NonRepoWriteReceipt(ctx, normalized, binding_items)
     results, faults, written = [], [], 0
     try:
-        for number, (item, binding) in enumerate(zip(items, binding_items), 1):
-            line, stands = _land_write_item(ctx, tracker, binding, item["path"], item["content"],
-                                            append=mode == "append", force=force)
+        for number, (item, binding, shrink) in enumerate(zip(items, binding_items, refusals), 1):
+            if len(items) > 1:  # an item before it, or another program meanwhile, may have written the file
+                shrink = shrink or shrinks(item, binding)
+            line, stands = (shrink, False) if shrink else _land_write_item(
+                ctx, tracker, binding, item["path"], item["content"], former.get(binding.target_path, ""), append=append)
             (results if stands else faults).extend([line] if line else [])
             written += bool(line and stands)
             try:
@@ -226,6 +241,7 @@ def _write_file(
         faults.insert(0, f"⚠️ FILE_WRITE_ERROR on '{item['path']}': {type(exc).__name__}: {exc}")
         if later := [other["path"] for other in items[number:]]:
             faults[0] += f"\nNot attempted: {', '.join(later)}."
+        faults[1:1] = [former[binding.target_path]] if binding.target_path in former else []
     # A failure speaks first and in its own words: they decide what kind of failure the call is, a batch's too.
     text = "\n".join([*faults, *results, *(resolved_root_line(binding_items, tracker.base) if written else [])])
     return with_argument_notes(ctx, tracker.publish(text, failed=bool(faults)), notes)
@@ -647,7 +663,8 @@ def get_tools() -> List[ToolEntry]:
                 "Create, overwrite or append UTF-8 files using path+content or files=[...]. "
                 "Canonical output uses root=artifact_store, created lazily. "
                 "Repo overwrites return a diff; check it. Invalid Python/JSON is blocked unless force=true. "
-                "Use mode='append' for chunks."
+                "Use mode='append' for chunks. A person's own file keeps its former version when a task first changes it; "
+                "the result names the copy (source_handles/previous_versions)."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -657,7 +674,7 @@ def get_tools() -> List[ToolEntry]:
                     "required": list(_WRITE_FILE_ITEM_KEYS)}},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_REF},
                 "mode": {"type": "string", "enum": ["overwrite", "append"], "default": "overwrite"},
-                "force": {"type": "boolean", "default": False, "description": "Bypass the shrink guard for an intentional full rewrite on any root where it applies (active_workspace via the repo guard; runtime_data/task_drive/skill_payload/artifact_store/user_files via the data-plane guard)."},
+                "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller) or invalid Python/JSON."},
                 "bucket": {
                     "type": "string",
                     "description": "Skill payload bucket — set ONLY when root=skill_payload (skill authoring); leave empty for normal file edits.",
@@ -674,7 +691,6 @@ def get_tools() -> List[ToolEntry]:
                 "Replace exactly one occurrence of old_str with new_str in a file, "
                 "or pass edits=[{old_str,new_str,count?}, ...] for ordered atomic "
                 "replacements in that SAME file. Do not mix the forms. "
-                "Result messages show root:path. "
                 "For several files use edit_batch or apply_patch; editor calls run one after another in call order."
             ),
             "parameters": {"type": "object", "properties": {

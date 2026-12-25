@@ -7,6 +7,8 @@ bypasses, append is exempt, and a normal (non-shrinking) write is unaffected.
 
 from __future__ import annotations
 
+from ouroboros import work_domain
+from ouroboros.tools import core
 from ouroboros.tools.core import _check_data_shrink_guard, _edit_text, _write_file
 from ouroboros.tools.registry import ToolContext
 from tests._workspace_git import git_repository, world_git
@@ -28,13 +30,41 @@ def test_check_data_shrink_guard_unit(tmp_path):
     assert _check_data_shrink_guard(tmp_path / "missing.txt", "x") is None  # fresh create
 
 
-def test_write_file_overwrite_shrink_blocked_force_bypass(tmp_path):
+def test_write_file_overwrite_shrink_blocked_force_bypass(tmp_path, monkeypatch):
     ctx = _ctx(tmp_path)
     assert _write_file(ctx, path="notes.txt", content="A" * 200, root="runtime_data").startswith("OK")
     blocked = _write_file(ctx, path="notes.txt", content="A" * 20, root="runtime_data")
     assert "WRITE_BLOCKED" in blocked and (ctx.drive_root / "notes.txt").read_text() == "A" * 200
     forced = _write_file(ctx, path="notes.txt", content="A" * 20, root="runtime_data", force=True)
     assert forced.startswith("OK") and (ctx.drive_root / "notes.txt").read_text() == "A" * 20
+
+    # A file named twice in one call: its second text is judged by the first.
+    plan = ctx.drive_root / "plan.txt"
+    twice = _write_file(ctx, root="runtime_data", files=[{"path": "plan.txt", "content": "A" * 200}, {"path": "plan.txt", "content": "A"}])
+    assert "WRITE_BLOCKED" in twice and plan.read_text() == "A" * 200
+    # Another program saves into a file while the call is still writing the one before it.
+    note, land = ctx.drive_root / "note.txt", core._land_write_item
+
+    def land_and_meet_a_save(*args, **kwargs):
+        landed = land(*args, **kwargs)
+        note.write_text("A" * 200, encoding="utf-8")
+        return landed
+
+    with monkeypatch.context() as meanwhile:
+        meanwhile.setattr(core, "_land_write_item", land_and_meet_a_save)
+        batch = _write_file(ctx, root="runtime_data", files=[{"path": "report.txt", "content": "r"}, {"path": "note.txt", "content": "A"}])
+    assert "WRITE_BLOCKED" in batch and note.read_text() == "A" * 200
+    # What the first look refused stays refused, whatever a later look can read.
+    looks, read = [], work_domain.read_text
+
+    def read_once(path, *args, **kwargs):
+        looks.append(path)
+        if looks.count(path) > 1:
+            raise OSError(5, "Input/output error")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(work_domain, "read_text", read_once)
+    assert "WRITE_BLOCKED" in _write_file(ctx, path="plan.txt", content="A", root="runtime_data") and plan.read_text() == "A" * 200
 
 
 def test_write_file_append_is_exempt(tmp_path):

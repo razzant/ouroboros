@@ -204,8 +204,10 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # max_results parameter says (74eb86a3... before).
     # send_links alone (#5956, #5963): the first sentence now names both HTTP(S) links and cards;
     # the full description identifies the owner's sign-in place (5ea89fc7... before).
+    # Rolled for a person's former version: write_file says that it stays and where the copy is named; its force and
+    # edit_text say in fewer words what they did, so the first request grows by nothing (ac4ea2f8... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "ac4ea2f8533541da8075690e050ea53ec527dbdf238cdc4ae130ae5d09173f77"
+        "f67c17dbeb16efdf1107fb81b93d6107d083cd8eb7ea87c8574be1f9352d13dc"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

@@ -279,6 +279,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/archive_reader.py" = "D05"
 "ouroboros/artifact_directories.py" = "D05"
 "ouroboros/artifact_storage.py" = "D05"
+"ouroboros/previous_versions.py" = "D05"  # what a person's file held before a file tool changed it
 "ouroboros/artifacts.py" = "D05"
 "ouroboros/chat_uploads.py" = "D05"
 "ouroboros/betterleaks_runtime.py" = "D14"

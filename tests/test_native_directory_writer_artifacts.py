@@ -105,10 +105,14 @@ def test_capture_failure_reports_already_written_file_without_retry(tmp_path, mo
     target = ctx.workspace_root / "out.txt"
     target.write_bytes(b"before\n")
     calls = []
+    from ouroboros import artifacts
+    real = artifacts.copy_artifact_file
     def failed_copy(source, dest, **kwargs):
+        if "previous_versions" in str(dest):  # what the file held is kept first, or nothing is written
+            return real(source, dest, **kwargs)
         calls.append(str(source))
         raise OSError("artifact destination unavailable")
-    monkeypatch.setattr("ouroboros.artifacts.copy_artifact_file", failed_copy)
+    monkeypatch.setattr(artifacts, "copy_artifact_file", failed_copy)
     args = {
         "write_file": {"path": "out.txt", "content": "after\n"},
         "edit_text": {"path": "out.txt", "old_str": "before", "new_str": "after"},
