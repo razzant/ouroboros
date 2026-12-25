@@ -16,6 +16,7 @@ from ouroboros.platform_layer import (
     release_exclusive_file_lock,
     unlink_lockfile,
 )
+from ouroboros.process_identity import process_kernel_birth
 
 
 def _steal(lock_path, text="pid=1 ts=stolen\n"):
@@ -246,13 +247,15 @@ def test_owner_aware_lock_keeps_unproven_live_pid_on_both_tiers(tmp_path, monkey
         not platform_layer.IS_WINDOWS, reason="native Windows lock")),
 ])
 def test_other_lock_modes_keep_their_stamp_format(tmp_path, monkeypatch, owner_aware, enforced):
+    """The owner's birth rides after its number, and only where owner-aware recovery has no marker to go by."""
     path = tmp_path / "state.lock"
     _tier(monkeypatch, enforced)
-    metadata = f"pid={os.getpid()} op=test\n"
-    fd = acquire_exclusive_file_lock(path, metadata=metadata, owner_aware_stale=owner_aware, timeout_sec=0)
+    pid, rest = f"pid={os.getpid()}", " op=test\n"
+    fd = acquire_exclusive_file_lock(path, metadata=pid + rest, owner_aware_stale=owner_aware, timeout_sec=0)
     assert fd is not None
     try:
-        assert path.read_text(encoding="utf-8") == metadata
+        birth = f" birth={process_kernel_birth(os.getpid())}" if owner_aware else ""
+        assert path.read_text(encoding="utf-8") == pid + birth + rest
     finally:
         release_exclusive_file_lock(path, fd)
 
