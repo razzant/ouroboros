@@ -224,7 +224,7 @@ def legacy_selection_error(ctx: Any, request: dict, text: str | None, calls: lis
         break
     if not isinstance(args, dict):
         return "selection_unproven: the saved presence_finish arguments are unavailable"
-    if "answer" in request and written_out(ctx, args.get("message")) != text:  # the door wrote its row ids out
+    if "answer" in request and text not in (said := args.get("message"), written_out(ctx, said)):  # as the door leaves it
         return "selection_mismatch: the restored literal differs from the executed presence_finish message"
     if "answer_sha256" in request and args.get("answer_sha256") != request.get("answer_sha256"):
         return "selection_mismatch: the restored hash differs from the executed presence_finish selector"

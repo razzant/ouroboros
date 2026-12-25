@@ -172,9 +172,10 @@ def written_out(ctx: Any, text: Any) -> Any:
                 for block in text]
     if not isinstance(text, str) or not short_ids(text):
         return text
-    from ouroboros.tool_access import canonical_data_root
+    from ouroboros.tool_access_paths import optional_canonical_data_root
 
-    return full_addresses(canonical_data_root(ctx), text)
+    root = optional_canonical_data_root(ctx)
+    return text if root is None else full_addresses(root, text)
 
 
 def parse_address(text: str) -> Dict[str, Any]:

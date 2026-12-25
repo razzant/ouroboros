@@ -24,6 +24,7 @@ from tests import _memory_inventory_shared as shared, _memory_view_synthetic as 
 from tests._chronicle_pages import read_everything
 from tests._delivery_candidate_shared import _run_loop
 from tests._owner_relay_shared import context
+from tests.test_delivery_forced_finalization import _forced_test_context
 
 LEGEND = ("Row times are UTC; one without a year is the latest such date up to 2026-10-27. r<number>#<hex> is a row's short "
           "address: every built-in tool takes it, and the host writes the full one in its place in what I write. "
@@ -230,16 +231,16 @@ def test_a_message_no_longer_than_its_address_never_stands_as_one():
     assert forms.owner_pointer(short) == pointer
 
 
-def test_a_shorter_form_says_the_rest_of_the_route_a_rooms_messages_came_by():
-    """Every message named its own route; the room's line says once what its name leaves out, and nothing its name holds."""
+def test_a_shorter_form_says_the_route_a_rooms_messages_came_by():
+    """Every message named its own route; now the room's line says it once, for the only room of a conversation too."""
     group = syn.conversation(1, words=1, owner=True)
     [room] = group["rooms"]
     room.update(label="Team notes · DM · thread t1 [chat_id=-77]", room_id="-77",
-                via="provider=telegram; account=bot-1; conversation=-100; thread=t1")
-    line = "#### Team notes · DM · thread t1 [chat_id=-77] via [provider=telegram; account=bot-1; conversation=-100]"
+                via="provider=telegram; account=1; conversation=-7; thread=t1")
+    line = "#### Team notes · DM · thread t1 [chat_id=-77] via [provider=telegram; account=1; conversation=-7; thread=t1]"
     for drawn in (*(forms.render_group(group, set(), set(), form) for form in (1, 2, 3)), forms._counted_text([group], set(), True)):
-        assert drawn.endswith(f"\n{line}\n{room['words'][0]['line']}") and drawn.count("account=bot-1") == 1
-    assert forms.render_group(group, set(), set(), 0).count("rows via [provider=telegram; account=bot-1") == 1
+        assert drawn.endswith(f"\n{line}\n{room['words'][0]['line']}") and drawn.count("account=1;") == 1
+    assert forms.render_group(group, set(), set(), 0).count("rows via [provider=telegram; account=1;") == 1
 
 
 def test_a_view_saved_before_short_ids_renders_and_prices_as_it_did():
@@ -400,9 +401,10 @@ def test_every_door_writes_a_short_id_out_and_leaves_what_is_taken_letter_by_let
              {"content": f"r12, #4a4a, x{ident}, {ident}f0g and {full}."}),
             ("knowledge_write", {"edits": [{"old_str": f"see {ident}", "new_str": f"read {ident}"}]},
              {"edits": [{"old_str": f"see {ident}", "new_str": f"read {full}"}]}),
+            ("review_change", {"goal": f"Do what {ident} asks."}, {"goal": f"Do what {full} asks."}),
             *((name, given, given) for name, given in (
-                ("chat_history", {"search": gone}), ("chat_history", {"words": [ident]}), ("memory_mark", {"quote": gone}),
-                ("memory_mark", {"anchor": {"tool": "tell_task", "text": ident}}),
+                ("query_data", {"op": "jsonl", "filter": {"value": ident}}), ("chat_history", {"search": gone}), ("chat_history", {"words": [ident]}), ("memory_mark", {"quote": gone}),
+                ("memory_mark", {"anchor": {"tool": "tell_task", "text": ident}}), ("call_mcp_tool", {"arguments": {"text": ident}}),
                 ("write_file", {"path": "a.md", "content": ident}), ("edit_text", {"path": "a.md", "old_str": ident, "new_str": gone}),
                 ("search_code", {"pattern": ident}), ("run_command", {"command": f"grep {ident} a.md"}), ("web_search", {"query": ident})))):
         call = json.loads(json.dumps(given))
@@ -444,12 +446,22 @@ def test_an_answers_short_ids_are_written_out_before_anything_binds_its_bytes(wo
     assert sent["text"] == said
 
 
+def test_words_kept_as_the_answer_when_no_model_answers_are_written_out_too(world):
+    """What stood beside a call becomes the answer from the transcript, which keeps the model's own bytes."""
+    loop, _registry, limit, trace = _forced_test_context(world.root)
+    text, _usage, trace = loop._forced_fallback_result(limit, trace, f"So far: {world.id('answer')}.", "round_limit", host_words=False)
+    assert text.startswith(f"So far: {world.full('answer')}.") and world.id("answer") not in text
+    assert trace["delivery_candidate"]["content_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+
+
 def test_a_forced_finish_writes_its_short_ids_out_as_a_dispatched_one_does(world, monkeypatch):
     """The last call of a run at its limit runs no tool, so its finish passes no tool's door: its answer and its one
     sentence for the history are written out where the reply is taken."""
     monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")
-    finish = {"action": "finish", "answer": f"See {world.id('answer')}.", "summary": f"Named {world.id('question')}."}
+    finish = {"action": "finish", "answer": f"Two rows:\n{world.id('answer')}\n{world.id('project')}",
+              "summary": f"Named {world.id('question')}."}
     looked, final = ({"content": None, "tool_calls": [{"id": name, "type": "function", "function": {
         "name": name, "arguments": json.dumps(given)}}]} for name, given in (("knowledge_list", {}), ("finish_task", finish)))
     text, usage, _trace, _calls = _run_loop(world.root, monkeypatch, [looked, final])
-    assert (text, usage["wake_summary"]) == (f"See {world.full('answer')}.", f"Named {world.full('question')}.")
+    assert text == f"Two rows:\n{world.full('answer')}\n{world.full('project')}"
+    assert usage["wake_summary"] == f"Named {world.full('question')}."

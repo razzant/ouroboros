@@ -124,10 +124,11 @@ def repair_call_available(ctx: Any, tool: str) -> bool:
         return False
 
 
-# What a call gives to a file, a search or a command is compared or run letter by letter; a gateway's inner call has its
-# own turn here.
-_LITERAL_CALLS = frozenset({"browser_action", "call_tool", "skill_exec", "web_search"})
+# What a call gives to a file, a search or a command is compared or run letter by letter, and what goes to another's tool
+# is that tool's to read; the call a gateway makes of a tool of mine has its own turn here.
+_LITERAL_CALLS = frozenset({"browse_page", "browser_action", "call_mcp_tool", "call_tool", "query_data", "skill_exec", "web_search"})
 _LITERAL = frozenset({"read", "list", "search", "write", "edit", "vcs", "shell", "service"})  # of a call with such a target
+_WORDS_TO_OTHERS = frozenset({"delegate_start", "review_change"})  # save these: what I tell a delegate or reviewers of it
 _AS_WRITTEN = frozenset({"anchor", "old_str", "query", "search", "words"})  # what a call looks for, wherever it looks
 
 
@@ -141,7 +142,7 @@ def full_row_arguments(ctx: Any, name: str, args: dict[str, Any]) -> ToolResult 
     from ouroboros.tool_access import canonical_data_root
     from ouroboros.tools.tool_resolution import _target_binding_operation
 
-    if name in _LITERAL_CALLS or name != "delegate_start" and _target_binding_operation(name, args) in _LITERAL:
+    if name in _LITERAL_CALLS or name not in _WORDS_TO_OTHERS and _target_binding_operation(name, args) in _LITERAL:
         return None
 
     def full(value: Any, key: str = "") -> Any:

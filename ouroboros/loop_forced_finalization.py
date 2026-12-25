@@ -27,6 +27,7 @@ import queue
 
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import delivery_seal
+from ouroboros.chat_chain import written_out  # as the loop writes the short row ids of an ordinary answer out
 from ouroboros.deadline_utils import owner_deadline_exhausted
 from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros._usage_wait import receiver_abandonable
@@ -933,8 +934,7 @@ def _call_forced_model_once(
     emit_route_notice(ctx.accumulated_usage, getattr(ctx, "emit_progress", None))  # its route's words, as a round's
     # The reply's calls as data for the one completion request this rail may read; none executes and
     # ``tool_call_count`` stays the provider's actual count.
-    from ouroboros.chat_chain import written_out  # as the loop writes an ordinary answer's short row ids out
-    response_meta["reply_calls"] = [dict(name=str(f.get("name") or ""), arguments=written_out(owner_ctx, f.get("arguments"))) for f in (
+    response_meta["reply_calls"] = [dict(name=str(f.get("name") or ""), arguments=f.get("arguments")) for f in (
         (call.get("function") or {}) for call in (final_msg or {}).get("tool_calls") or [] if isinstance(call, dict))]
     ctx.accumulated_usage["_forced_response_meta"] = response_meta
     if final_msg is not None:  # its own send's receipt now; only a reply the rail keeps publishes it
@@ -1182,10 +1182,10 @@ def _forced_fallback_result(
             )
             return candidate.full_text, ctx.accumulated_usage, llm_trace
 
-    # Model bytes stay exact; a host notice quoting a provider sanitized that quote where
-    # it was composed (``loop_transport``).
+    # Model bytes stay exact but for short row ids, as in any answer; a host notice quoting a provider sanitized that
+    # quote where it was composed (``loop_transport``).
     quoted = quoted_kept_answer(ctx) if host_line else ""
-    fallback_text += quoted
+    fallback_text = written_out(tool_ctx, fallback_text) + quoted
     candidate = _publish_model_forced_candidate(ctx, llm_trace, fallback_text, reason_code, quotes_prior=bool(quoted))
     if fallback_is_retained_model_text:
         ctx.accumulated_usage["_best_effort_extracted"] = True
