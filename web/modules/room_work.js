@@ -1482,7 +1482,7 @@ export function createRoomWork({
         holdsReadingEpisode: id => !backPlace?.present && readingEpisodes(backAnchor).includes(id),
         extras,
         close: () => close({ restoreFocus: false }),
-        // The room leaves the screen: the list closes, a Model sheet its composer or a card opened closes, and the saved
+        // The room leaves the screen: the list closes, a sheet its composer or a card opened closes, and the saved
         // passage no longer applies.
         leave() {
             navigationIntent += 1;

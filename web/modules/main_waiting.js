@@ -1,7 +1,8 @@
 // What waits on the owner in Main has no section of its own (DESIGN "Project question
 // mirror"): questions keep their place in the feed, and a task that cannot continue without
 // the owner is one System message there with the task's own controls. One amber pill among the
-// composer's pills reaches whichever of them is off screen. It owns no polling or saved state:
+// composer's pills reaches whichever of them is off screen: straight, or through a list where several
+// wait. It owns no polling or saved state:
 // `/api/state` names the canonical questions and actions, the feed holds their cards. The work Panic
 // stopped is one System message more, the owner's choice of what to resume (panic_recovery.js); a work
 // whose card offers only that Resume keeps no second card here — the message's row is its card, with its
@@ -10,6 +11,9 @@
 // The pill follows that choice (DESIGN "Deduplicate the same quiz/wait identity").
 import { createModelWaitController, setWaitInert } from './model_wait.js';
 import { fetchJson, withinRequestLifetime } from './api_client.js';
+import { patchRows, writeText } from './kept_rows.js';
+import { isCoarsePointer, isStackLayout } from './layout.js';
+import { openSheet } from './model_sheet.js';
 import { QUESTION_ICON, fluentIcon } from './page_icons.js';
 import { createPanicRecovery, panicCards } from './panic_recovery.js';
 import { readBand } from './project_read_state.js';
@@ -18,8 +22,12 @@ import { closeExpiredOffer, createTaskCloseButton, createTaskResumeButton, openT
     resumeTaskAction, taskCloseLabel, taskResumeLabel, ACTION_RESUME, ACTION_HURRY, ACTION_STOP_NOW, TASK_CONTROL_TRIGGER_LABEL } from './task_control_menu.js';
 import { desiredLiveCardPhase, setLiveCardPhase, syncParkedPhase } from './task_phase_chip.js';
 import { indexDeadlineExpired, memberState, reasonText, resumeAttemptWords, workLine, workOfEpisode } from './work_status.js';
-import { ANSWERABLE_QUIZ_STATES, questionWaits, unknownDeliveryRemovable, vouchedBy } from './question_presentation.js';
+import { ANSWERABLE_QUIZ_STATES, questionChipWords, questionPresentation, questionWaits, questionWords, unknownDeliveryRemovable,
+    vouchedBy } from './question_presentation.js';
+import { bindScrollFade } from './scroll_fade.js';
 import { createSystemMessageActions } from './ui_helpers.js';
+import { bindPopoverPosition } from './ui_interactions.js';
+import { dayHeading, formatMsgTime } from './utils.js';
 import { showToast } from './toast.js';
 import { currentLanguage, fmt, patchChromeAttribute, tx, withPassiveLookups } from './i18n.js';
 import { normalizeConsciousness } from './consciousness_api.js';
@@ -36,6 +44,7 @@ const waitsAnswer = row => ANSWERABLE_QUIZ_STATES.includes(row.quiz_state);
 const waitsOwner = questionWaits;  // the one rule the rooms' amber follows too (question_presentation.js)
 const rowKey = row => `${row.task_id}:${row.quiz_id}`;
 const waitPortal = node => node?.closest('.chat-live-card[data-portal="1"]');
+const TITLE_CHARS = 100;  // two lines of the list, three on a phone
 let nameSeq = 0;
 const REASONS = { budget: 'Paused at the spending limit. Change the limit if needed, then Resume.',
     restart: 'Needs Resume after the restart.', resume: 'Needs an explicit Resume.',
@@ -93,7 +102,6 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     let connected = true;
     const reviewEditors = new Map();
     let reviewReads = new AbortController();
-    let cursor = '';     // the last target shown: the next press continues after it
     const waits = createModelWaitController({ getRecord: id => records.get(id), openSettings,
         onDomWrite: mutate, includeWait: (id, row) => records.get(id)?.systemWaits.has(row.wait_id) });
     // A work's `Stop…` where it waits on the owner: its card here, or its row in the Panic choice, whose box is its
@@ -227,17 +235,19 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         && record.row.can_resume === true && record.row.pause_cause !== 'owner' && !record.expired;
     const hasStop = row => row.cancelable === true || row.mirrorStop === true;
 
-    function paintTitle(record, row) {
-        const projected = verifiedRunTitle(row, record.groupId, row.task_attempt);
+    function titleOf({ row, groupId }) {
+        const projected = verifiedRunTitle(row, groupId, row.task_attempt);
         const authored = String(row.title || '').trim();
-        const name = projected ? (projected.own_time_title === true && authored
+        return projected ? (projected.own_time_title === true && authored
             ? authored : workTitle(projected.text, projected.own_time_title))
             : row.suggested_name || row.task_name || row.title || row.project_name || tx('Task');
+    }
+    function paintTitle(record) {
+        const name = titleOf(record);
         if (record.title.textContent !== name) record.title.textContent = name;
     }
 
-    function paintReason(record) {
-        const { row, expired } = record;
+    function reasonOf({ row, expired }) {
         const attempt = resumeAttemptWords(row.last_resume);
         const budget = row.attention_reason === 'budget' && row.heldWake?.wake.holdCause === 'total_budget';
         const resume = row.attention_reason === 'resume' && row.can_resume === true && row.pause_cause !== 'owner';
@@ -251,7 +261,10 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         const head = needs && attempt && !/[.!?…]$/.test(needs) ? `${needs}.` : needs;
         const room = !expired && allowanceHold(row.heldWake?.wake) ? wakeResumeRoomWords(row.heldWake.wake) : '';
         const end = words => words && (/[.!?…]$/.test(words) ? words : `${words}.`);
-        const text = [head, end(room), end(attempt)].filter(Boolean).join(' ');
+        return [head, end(room), end(attempt)].filter(Boolean).join(' ');
+    }
+    function paintReason(record) {
+        const text = reasonOf(record);
         if (record.reason.textContent !== text) record.reason.textContent = text;
         record.reason.hidden = !text;
     }
@@ -279,7 +292,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             record.controls.append(record.close);
         }
         if (record.close) record.close.disabled = !connected || !record.available;
-        paintTitle(record, row);
+        paintTitle(record);
         paintReason(record);
         if (row.project_id) {
             const project = { id: row.project_id, name: row.project_name };
@@ -326,7 +339,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         if (waitHost) setWaitInert(waitHost, !connected || !record.available || !record.waitReady);
     }
 
-    // ---- the pill: the oldest waiting target first, then onward, cycling
+    // ---- the pill: what waits, oldest first
     // What this tab already saw settle (an answer, a close, a removal from pending) leaves the
     // count at once; the next census only confirms it.
     function stillWaits(row) {
@@ -340,8 +353,8 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         const known = seen.question_delivery;
         return !(known?.kind === row.question_delivery?.kind && (known.dismissed === true || known.state === 'delivered'));
     }
-    // A work's action is one identity wherever its door stands (its System message or its own card): the pill's place
-    // survives the move.
+    // A work's action is one identity wherever its door stands (its System message or its own card): its row in the
+    // list survives the move.
     const identity = t => (t.kind === 'question' ? `q:${t.row.task_id}:${t.row.quiz_id}` : t.kind === 'panic' ? 'p:' : `a:${t.id}`);
     // The connected keyed view of this wait. A portal may still carry the native card's row after conversion.
     function cardWait(id, waitId) {
@@ -519,7 +532,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             if (node) list.push({ kind: 'card', id, row: {}, at: Number(stamped?.dataset.ts) || 0 });
         }
         const stopped = panic.target();  // the Panic choice is one action, however many works it names
-        if (stopped) list.push({ kind: 'panic', id: '', row: {}, at: stopped.at });
+        if (stopped) list.push({ kind: 'panic', id: '', row: {}, ...stopped });
         return list.sort((a, b) => a.at - b.at || identity(a).localeCompare(identity(b)));
     }
     function nodeOf(target) {
@@ -549,13 +562,6 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         return later ? later.getBoundingClientRect().top
             : messagesDiv.getBoundingClientRect().top + messagesDiv.scrollHeight - messagesDiv.scrollTop;
     }
-    function nextTarget(list = targets()) {
-        const away = list.filter(target => !onScreen(nodeOf(target)));
-        if (!away.length) return null;
-        const at = list.findIndex(target => identity(target) === cursor);
-        return away.find(target => list.indexOf(target) > at) || away[0];
-    }
-
     let pillCounts = null;
     function paintPillWords() {
         if (!pillCounts) return;
@@ -569,8 +575,9 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         catch { /* keep the unlocalized count without changing the chosen language */ }
         pill.querySelector('.chat-question-nav-count').textContent = count;
         pill.querySelector('.chat-question-nav-word').textContent = ` ${word}`;
-        const label = acts === 0 ? fmt('{n} unanswered: show the next question', { n: asked })
-            : fmt('{n} waiting for you: show the next one', { n: total });
+        const label = total > 1 ? fmt('{n} waiting for you: show the list', { n: total })
+            : acts === 0 ? fmt('{n} unanswered: show the next question', { n: asked })
+                : fmt('{n} waiting for you: show the next one', { n: total });
         // The fixed template owns the lookup; the filled title and ARIA are opaque to the chrome overlay.
         patchChromeAttribute(pill, 'aria-label', null, label);
         patchChromeAttribute(pill, 'title', null, label);
@@ -578,12 +585,92 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
 
     function update() {
         const list = targets();
-        const target = nextTarget(list);
+        const target = list.find(t => !onScreen(nodeOf(t)));  // the oldest one off screen
         pill.hidden = !target;
         pillCounts = target ? { total: list.length, asked: list.filter(t => t.kind === 'question' && waitsAnswer(t.row)).length } : null;
-        if (!target) return;
+        if (!target) { sheet?.close(); return; }
         paintPillWords();
         pill.querySelector('.chat-question-nav-arrow')?.classList.toggle('down', placeOf(target) >= view().bottom);
+        if (sheet) paintList(list);
+        if (sheet || list.length > 1) {
+            pill.setAttribute('aria-haspopup', 'dialog');
+            pill.setAttribute('aria-expanded', String(Boolean(sheet)));
+        } else for (const name of ['aria-haspopup', 'aria-expanded']) pill.removeAttribute(name);
+    }
+
+    // ---- the list a press opens where several wait: a row for each one the pill counts, under the day it came. A row
+    // leads to its card, as the pill does to a single one; it answers and starts nothing.
+    let sheet = null, listed = '';
+    const rows = document.createElement('div');
+    rows.className = 'ui-popup-body scroll-fade-y';
+    rows.setAttribute('data-i18n-skip', '');  // people's words, and the page's own said again with the pill's
+    // A row names its target in its card's words: a question by its first line, which is its asker's title; an action by
+    // its work and what that needs, said here even where the card leaves it to its Resume. A host that does not send a
+    // question's text leaves the time it was asked.
+    function rowWords({ kind, id, row, needs }) {
+        if (kind === 'panic') return [tx('Stopped by Panic'), needs];
+        if (kind !== 'question') {
+            const record = records.get(id);
+            return [titleOf(record), reasonOf(record) || (record.row.can_resume === true ? tx(REASONS.resume) : '')];
+        }
+        const title = questionWords(String(row.question || '').trim().split('\n', 1)[0].replace(/^#+\s/, ''), TITLE_CHARS);
+        return [title || [questionChipWords(), formatMsgTime(row.ts)?.short].filter(Boolean).join(' · '),
+            waitsAnswer(row) ? '' : questionPresentation(row).status];
+    }
+    function makeRow({ day, key }) {
+        const node = document.createElement(day ? 'p' : 'button');
+        node.className = day ? 'chat-model-section' : 'waiting-row';
+        if (day) return node;
+        node.type = 'button';
+        node.append(...['waiting-title', 'waiting-need'].map(name => Object.assign(document.createElement('span'), { className: name })));
+        node.addEventListener('click', () => {
+            const target = targets().find(t => identity(t) === key);
+            sheet?.close({ focus: true });
+            return target && go(target);
+        });
+        return node;
+    }
+    function writeRow(node, { day, words }) {
+        if (day) return writeText(node, day);
+        const [title, need] = node.children;
+        need.hidden = !words[1];
+        return [writeText(title, words[0]), writeText(need, words[1])].some(Boolean);
+    }
+    function paintList(list) {
+        const items = [];
+        let day = '';
+        for (const target of list) {
+            const came = dayHeading(target.at);
+            if (came !== day) items.push({ key: came, day: day = came });
+            items.push({ key: identity(target), words: rowWords(target) });
+        }
+        const said = JSON.stringify(items);
+        if (said === listed) return;  // the same rows are neither written nor placed again, so the reader's scroll stays
+        listed = said;
+        const held = rows.contains(document.activeElement);
+        patchRows(rows, items, { key: item => item.key, make: makeRow, write: writeRow });
+        if (held && !rows.contains(document.activeElement)) rows.querySelector('button')?.focus({ preventScroll: true });  // its row left
+        sheet?.reposition();  // it stands on the pill: a row that came or left moves its top, never its foot
+    }
+    // The rows are a menu's: the arrows move among them, Home and End to its ends.
+    function onListKey(event) {
+        const all = [...rows.querySelectorAll('button')], at = all.indexOf(document.activeElement);
+        const to = { ArrowDown: at + 1, ArrowUp: Math.max(at, 0) - 1, Home: 0, End: -1 }[event.key];
+        if (to === undefined) return;
+        event.preventDefault();
+        all.at(to % all.length)?.focus();
+    }
+    function openList() {
+        let fade = null;
+        sheet = openSheet({ anchor: pill, label: 'What waits for you', name: 'waiting-sheet', parts: [rows], returnFocus: pill,
+            paint: () => paintList(targets()), start: () => rows.querySelector('button'),
+            stack: () => isStackLayout(), coarse: () => isCoarsePointer(),
+            // No scroll of the page moves the pill, so none places the list again.
+            place: (el, anchor) => bindPopoverPosition(el, { anchor, align: 'end', onAnchorScroll: () => {} }),
+            onClose: () => { fade?.(); sheet = null; update(); } });
+        fade = bindScrollFade(rows);
+        sheet.el.addEventListener('keydown', onListKey);
+        update();
     }
 
     // The card's head lands just under the chat header; the question text takes focus (never the
@@ -610,10 +697,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         const door = record?.resume;
         return door && !door.hidden && !door.disabled && resumeEligible(record.groupId, () => canResume(record)) ? door : null;
     }
-    pill.addEventListener('click', async () => {
-        const target = nextTarget();
-        if (!target) return;
-        cursor = identity(target);
+    async function go(target) {
         let node = nodeOf(target);
         if (node && target.kind === 'card') node = surface(node);  // Team may hide a mounted member until selected.
         if (!node && target.kind === 'question') {
@@ -632,6 +716,12 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         if (node) land(node, resumeDoor(target));
         if (node && target.kind === 'question') owner().addressQuestion?.(target.row.task_id, target.row.quiz_id);
         requestAnimationFrame(update);
+    }
+    pill.addEventListener('click', () => {
+        if (sheet) { sheet.close({ focus: true }); return undefined; }
+        const list = targets();
+        if (list.length > 1) return openList();
+        return list.length ? go(list[0]) : undefined;
     });
     let queued = false;
     messagesDiv.addEventListener('scroll', () => {
@@ -642,7 +732,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
 
     const resay = () => mutate(() => withPassiveLookups(() => {
         for (const record of records.values()) if (record.bubble.isConnected) {
-            paintTitle(record, record.row);
+            paintTitle(record);
             paintReason(record);
             record.sender.textContent = systemSender();
             const { phase, text, className, secondary } = desiredLiveCardPhase(record);
@@ -653,6 +743,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         }
         panic.resayLabels();
         paintPillWords();
+        if (sheet) paintList(targets());
         return true;
     }));
     const languageWindow = globalThis.window;
@@ -790,6 +881,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         // Main's Panic notice keeps the room seam's rules (chat.js passes it to the history controls).
         notice: panic.notice,
         destroy() {
+            sheet?.close();
             reviewReads.abort();
             reviewEditors.clear();
             languageWindow?.removeEventListener('ouro:language-changed', resay);

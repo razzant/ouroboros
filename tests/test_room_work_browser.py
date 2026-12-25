@@ -634,18 +634,29 @@ def native_main(room_ui, gateway, monkeypatch):  # noqa: F811
     return page, transport
 
 
-def press_pill_once(page, passage, *, offline=False, keyboard=False):
-    """Check where focus lands after one press from history, including while the connection is down."""
+def reach_from_pill(page, passage, work, *, offline=False, keyboard=False):
+    """Check where focus lands after the pill's list, opened from history, leads to one work's row, including while the
+    connection is down."""
     from playwright.sync_api import expect
 
     pill = page.locator("#page-chat .chat-question-nav")
     passage.evaluate("el => el.scrollIntoView({block:'center'})")
     settle_frames(page)
     expect(pill.locator(".chat-question-nav-count")).to_have_text("3")
+    sheet = page.locator(".waiting-sheet")
+    named = sheet.locator(".waiting-row", has_text=NATIVE_NAMES[work])
     if keyboard:
         pill.press("Enter")
+        expect(sheet.locator(".waiting-row").first).to_be_focused()
+        for _ in range(sheet.locator(".waiting-row").count()):
+            if named.evaluate("el => el === document.activeElement"):
+                break
+            page.keyboard.press("ArrowDown")
+        page.keyboard.press("Enter")
     else:
         pill.click()
+        named.click()
+    expect(sheet).to_have_count(0)
     row = page.locator(f"#chat-messages :is(.owner-action, {CATALOG_CARD}):focus-within")
     task_id = row.evaluate("el => el.dataset.ownerAction || el.dataset.taskId")
     if task_id == "catalog":
@@ -682,9 +693,9 @@ def test_native_pill_reaches_each_source_without_acting(room_ui, gateway, monkey
     expect(row_main(page, "catalog")).to_have_attribute("data-target", "card")
     page.keyboard.press("Escape")
     visited = {}
-    for _ in names:
-        task_id, focused, target = press_pill_once(page, passage)
-        assert task_id in names and task_id not in visited
+    for work in names:
+        task_id, focused, target = reach_from_pill(page, passage, work)
+        assert task_id == work, "each row leads to its own source"
         visited[task_id] = focused
         expect(target.locator('[data-intent="open-project"]')).to_have_count(0)
         if task_id == "catalog":
@@ -750,7 +761,7 @@ def test_native_pill_lands_on_the_row_when_a_press_settles_after_the_connection_
     assert door.is_disabled(), "settling restores the door's current eligibility, not an enabled mark"
     passage = page.locator('#chat-messages [data-client-message-id="Main-read-3"]')
     for keyboard in (False, True):
-        lands = [press_pill_once(page, passage, offline=True, keyboard=keyboard)[:2] for _ in NATIVE_NAMES]
+        lands = [reach_from_pill(page, passage, work, offline=True, keyboard=keyboard)[:2] for work in NATIVE_NAMES]
         assert sorted(task_id for task_id, _ in lands) == sorted(NATIVE_NAMES)
         assert {focused for _, focused in lands} == {"row"}, lands
     offline.update(on=False, hold=False)
@@ -760,7 +771,7 @@ def test_native_pill_lands_on_the_row_when_a_press_settles_after_the_connection_
     transport.await_reconnect(count)
     transport.refresh()
     expect(door).to_be_enabled()
-    lands = dict(press_pill_once(page, passage)[:2] for _ in NATIVE_NAMES)
+    lands = dict(reach_from_pill(page, passage, work)[:2] for work in NATIVE_NAMES)
     assert lands == {"atlas": "resume", "symbols": "resume", "catalog": "row"}, lands
     assert transport.posts == [] and not transport.around_reads and not held, "no landing sent anything"
 
@@ -785,14 +796,14 @@ def test_native_pill_lands_on_the_row_while_a_confirmed_press_awaits_its_census_
     assert transport.posts == [("/api/tasks/atlas/resume", {})] and census, "the press awaits its census read"
     assert door.is_disabled()
     passage = page.locator('#chat-messages [data-client-message-id="Main-read-3"]')
-    lands = dict(press_pill_once(page, passage)[:2] for _ in NATIVE_NAMES)
+    lands = dict(reach_from_pill(page, passage, work)[:2] for work in NATIVE_NAMES)
     assert lands == {"atlas": "row", "symbols": "resume", "catalog": "row"}, lands
     hold["on"] = False
     for route in census:
         with suppress(Exception):  # a read the page gave up on has nothing left to answer
             transport._state(route)
     expect(door).to_be_enabled()
-    lands = dict(press_pill_once(page, passage)[:2] for _ in NATIVE_NAMES)
+    lands = dict(reach_from_pill(page, passage, work)[:2] for work in NATIVE_NAMES)
     assert lands == {"atlas": "resume", "symbols": "resume", "catalog": "row"}, lands
     assert transport.posts == [("/api/tasks/atlas/resume", {})] and not transport.around_reads, "no landing sent anything"
 

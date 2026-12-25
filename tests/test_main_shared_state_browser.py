@@ -23,7 +23,7 @@ _ACTION = '#chat-messages .chat-bubble.owner-action[data-owner-action="paused-ta
 
 
 def _reach_census_question(page, card, text):
-    """The census names a question beyond Main's history and mounts no copy: the pill does."""
+    """The census names a question beyond Main's history and mounts no copy: its row in the pill's list does."""
     from playwright.sync_api import expect
 
     pill = page.locator(_PILL)
@@ -31,6 +31,7 @@ def _reach_census_question(page, card, text):
     expect(pill).to_have_text(text)
     assert card.count() == 0, "the census never mounts a copy"
     pill.click()
+    page.locator(".waiting-sheet .waiting-row", has_text="Keep this output?").click()
     expect(card).to_have_count(1)
     assert card.locator('.chat-quiz-question').evaluate("el => el === document.activeElement")
 

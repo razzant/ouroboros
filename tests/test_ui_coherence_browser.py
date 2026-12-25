@@ -1204,10 +1204,11 @@ def test_main_waiting_pill_reaches_each_target_and_one_tap_close(subscription_ui
 
     Main keeps no section of its own for what waits on the owner: a Project question scrolled out
     of the reading area and a task that needs the owner (one System message at the live edge). The
-    amber pill among the composer's pills counts both, points at the next one and reaches them
-    oldest first, cycling; a question's card lands just under the chat header with its question
-    text focused. The card's quiet Close waits while an answer is typed and closes in one tap; the
-    copy reads its closure for five seconds, then only the Main copy goes and the pill counts on."""
+    amber pill among the composer's pills counts both, points at the oldest one off screen and opens
+    their list: a sheet over the pill on a desk, from below on a phone, a row for each; a question's
+    row lands its card just under the chat header with its question text focused. The card's quiet
+    Close waits while an answer is typed and closes in one tap; the copy reads its closure for five
+    seconds, then only the Main copy goes. The one action left is gone to straight, with no list."""
     from urllib.parse import parse_qs
     from playwright.sync_api import expect
 
@@ -1269,8 +1270,8 @@ def test_main_waiting_pill_reaches_each_target_and_one_tap_close(subscription_ui
     # Main opens at its newest message: the action stands at the live edge, the question above it.
     expect(pill).to_be_visible()
     expect(pill).to_have_text('2 waiting')
-    expect(pill).to_have_attribute('aria-label', '2 waiting for you: show the next one')
-    assert not page.evaluate(f'() => {arrow_down}'), 'the next target, the question, is above the reading area'
+    expect(pill).to_have_attribute('aria-label', '2 waiting for you: show the list')
+    assert not page.evaluate(f'() => {arrow_down}'), 'the oldest one, the question, is above the reading area'
     word = pill.locator('.chat-question-nav-word')
     if width > 460:
         expect(word).to_be_visible()
@@ -1279,19 +1280,56 @@ def test_main_waiting_pill_reaches_each_target_and_one_tap_close(subscription_ui
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     setup_browser.capture(page, f'main-waiting-pill-{width}')
 
-    def land_on_question():
+    # The list a press opens: both of them, oldest first, whole on screen and over the pill (from below on a phone).
+    sheet, rows = page.locator('.waiting-sheet'), page.locator('.waiting-sheet .waiting-row')
+    feed_top = "() => document.querySelector('#chat-messages').scrollTop"
+    composer = """() => ['#chat-input', '#page-chat .chat-toolbar-row', '#page-chat .chat-question-nav']
+        .map(one => document.querySelector(one).getBoundingClientRect().top)"""
+    start, stands = page.evaluate(feed_top), page.evaluate(composer)
+    pill.click()
+    expect(rows).to_have_text(['Which scale should the appendix chart use?',
+                               'Paused buildPaused at the spending limit. Change the limit if needed, then Resume.'])
+    expect(sheet.locator('.chat-model-section')).to_have_count(2)  # the question's day and today
+    expect(pill).to_have_attribute('aria-expanded', 'true')
+    page.wait_for_function("() => document.querySelector('.waiting-sheet').getAnimations().length === 0")
+    box, at, view = sheet.bounding_box(), pill.bounding_box(), page.viewport_size
+    assert box['x'] >= 0 and box['x'] + box['width'] <= view['width'] and box['y'] >= 0, box
+    phone = width < 720
+    assert (sheet.get_attribute('data-sheet') == 'bottom') is phone and page.locator('.model-sheet-scrim').count() == phone
+    assert box['y'] + box['height'] <= (view['height'] if phone else at['y']), (box, at)
+    assert page.evaluate(feed_top) == start, 'opening it leaves the feed where it was'
+    assert page.evaluate(composer) == stands, 'and moves nothing of the composer (DESIGN "Hints")'
+    setup_browser.capture(page, f'main-waiting-list-{width}')
+    # Escape and a second press on the pill close it and give the focus back; a press elsewhere only closes it.
+    page.keyboard.press('Escape')
+    expect(sheet).to_have_count(0)
+    expect(pill).to_be_focused()
+    expect(pill).to_have_attribute('aria-expanded', 'false')
+    for close in ([] if phone else [pill.click]) + [lambda: page.mouse.click(view['width'] / 2, view['height'] / 4)]:
         pill.click()
+        expect(sheet).to_be_visible()
+        close()
+        expect(sheet).to_have_count(0)
+    assert page.evaluate(feed_top) == start, 'and none of it goes anywhere'
+
+    def choose(name):
+        pill.click()
+        rows.filter(has_text=name).click()
+        expect(sheet).to_have_count(0)
+
+    def land_on_question():
+        choose('Which scale should the appendix chart use?')
         landed = pill_landing(page, 'scale')
         assert landed['focused'] and abs(landed['below_header'] - 12) <= 3 and landed['above_composer'] > 0, landed
 
-    # Oldest first: the question, then the action left below it, then around again.
     land_on_question()
     page.wait_for_function(f'() => {arrow_down}')
     expect(pill).to_have_text('2 waiting')
     setup_browser.capture(page, f'main-waiting-pill-landed-{width}')
-    pill.click()
+    choose('Paused build')
     page.wait_for_function(action_on_screen)
     page.wait_for_function(f'() => !{arrow_down}')
+    expect(message.get_by_role('button', name='Resume', exact=True)).to_be_focused()
     land_on_question()
 
     # One quiet x closes the question; it waits while an answer is typed.
