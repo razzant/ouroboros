@@ -86,7 +86,7 @@ def stub(monkeypatch, tmp_path):
     transport = httpx.MockTransport(server)
     real_client, real_async = httpx.Client, httpx.AsyncClient
 
-    def sync(async_client=False, **options):
+    def sync(async_client=False, target=None, **options):
         return (real_async if async_client else real_client)(transport=transport, **options)
 
     monkeypatch.setattr(net_transport, 'keepalive_http_client', sync)

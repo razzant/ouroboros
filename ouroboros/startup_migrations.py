@@ -530,11 +530,11 @@ def record_prior_compatible_routes(root, *, earlier_body: bool):
     if not earlier_body:
         stamp(root, prior_compatible_routes_generation=PRIOR_COMPATIBLE_ROUTES_GENERATION)
         return 0
-    from ouroboros.llm_ollama_guard import EvidenceStoreUnavailable, answered_before, record_prior_routes, store_checked
+    from ouroboros.llm_ollama_guard import answered_before, record_prior_routes, store_checked
 
     try:
         store_checked(root)
-    except EvidenceStoreUnavailable:
+    except OSError:
         return None  # the one snapshot waits for a start that can read the store; the watermark stays unstamped
     stamp(root, prior_compatible_routes_generation=PRIOR_COMPATIBLE_ROUTES_GENERATION)
     from ouroboros.llm_routing import resolve_target

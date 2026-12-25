@@ -971,7 +971,8 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     task_id = str(candidate.get("id") or "")
     root_task_id = str(candidate.get("root_task_id") or "").strip()
     claim = candidate.get(_LAUNCH_CLAIM) or {}
-    if (task_id in refused or task_id in selected or placement_blocked(queue.DRIVE_ROOT, candidate)
+    if (task_id in refused or task_id in selected or task_id in _pool().STOP_OWED
+            or placement_blocked(queue.DRIVE_ROOT, candidate)
             or candidate.get("_owner_hold")
             or candidate.get("_project_admission_restore_hold") or candidate.get(ADMISSION_RECEIPT_HOLD)
             or isinstance(expiry := candidate.get("_terminalization_retry"), dict) and expiry.get("unsubmitted_launch")

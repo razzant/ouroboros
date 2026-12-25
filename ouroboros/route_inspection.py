@@ -22,6 +22,7 @@ Combines for ANY route (OpenRouter, direct API, Claudexor subscriptions, local):
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import json
 import pathlib
@@ -462,7 +463,7 @@ def inspect_route(
     from ouroboros.config import DATA_DIR, get_runtime_mode
     from ouroboros.llm_pricing import is_public_openrouter_route, openrouter_pool_sort
     from ouroboros.llm_routing import _resolve_or_provider, openrouter_chat_routing, resolve_target
-    from ouroboros.openrouter_routing import ALLOWED_ROUTE_OPTION_KEYS
+    from ouroboros.openrouter_routing import ALLOWED_ROUTE_OPTION_KEYS, RouteOptionsError
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
     from ouroboros.serving_preferences import canonical_route_key, get_serving_preference
 
@@ -568,7 +569,10 @@ def inspect_route(
 
     is_public_or = provider == "openrouter" and is_public_openrouter_route(resolved_route)
     cyber_pro = mode_has_unrestricted_agency(get_runtime_mode())
-    standing_entry = get_serving_preference(canonical, drive_root=root) if provider == "openrouter" else None
+    standing_entry = None
+    if provider == "openrouter":
+        with contextlib.suppress(RouteOptionsError):  # not read: the provenance below says so, and that nothing is sent
+            standing_entry = get_serving_preference(canonical, drive_root=root)
     standing_yielding = False
     if provider == "openrouter" and standing_entry:
         from ouroboros.route_health import connection_revision_key, live_connection_revision_key

@@ -3,13 +3,21 @@ from __future__ import annotations
 
 import copy
 
+PAST_LIMIT = 'past_limit'  # ``_evicted_image`` of a picture its message never showed; ``True``: one that was in view
+
 
 def image_placeholder(block, *, reader_available=True):
+    """The line in place of a picture's pixels, with the call that opens it where the reader has one."""
+    from ouroboros.context_budget import MAX_LIVE_IMAGE_BLOCKS
+
     caption = str(block.get('_caption') or '').strip()
     source = str(block.get('_source_path') or '').strip()
-    return {'type': 'text', '_evicted_image': True, '_caption': caption, '_source_path': source,
-            'text': ('[image evicted' + (f': {caption}' if caption else '')
-            + ((f'; re-view: view_image path={source}' if reader_available else f'; path={source}')
+    why = block.get('_evicted_image') or True
+    head, view = ((f'image not in view, a message shows at most {MAX_LIVE_IMAGE_BLOCKS} attached pictures', 'view') if why == PAST_LIMIT
+                  else ('image evicted', 're-view'))
+    return {'type': 'text', '_evicted_image': why, '_caption': caption, '_source_path': source,
+            'text': (f'[{head}' + (f': {caption}' if caption else '')
+            + ((f'; {view}: view_image path={source}' if reader_available else f'; path={source}')
                if source else '') + ']')}
 
 
@@ -45,7 +53,9 @@ def image_floor(owner_mode='max'):
 
 def evict_stale_image_blocks(messages, *, incoming=0, owner_mode='max', readable_only=False,
                              reader_available=True, telemetry=None):
-    """Replace the oldest images by placeholders down to ``image_floor`` once past its high water."""
+    """Replace images by placeholders down to ``image_floor`` once past its high water, the oldest first. A capture
+    source's frames that a newer one supersedes go before any other picture, and no other goes unless the pictures
+    without those frames are past the high water too: a screen's repeats never push another picture out."""
     keep, high = image_floor(owner_mode)
     positions = image_positions(messages)
     inc = max(0, int(incoming))
@@ -55,9 +65,18 @@ def evict_stale_image_blocks(messages, *, incoming=0, owner_mode='max', readable
     changed = False
     evicted = 0
     first_changed_mi = None
-    for mi, bi in positions[:total - keep]:
-        if readable_only and not messages[mi]['content'][bi].get('_source_path'):
-            continue
+    newest, repeats = set(), set()
+    for mi, bi in reversed(positions):
+        block = messages[mi]['content'][bi]
+        source = block.get('_capture_source')
+        if source and source in newest and (block.get('_source_path') or not readable_only):
+            repeats.add((mi, bi))
+        newest.add(source)
+    gone, others = sorted(repeats)[:total - keep], [place for place in positions if place not in repeats]
+    if len(others) + inc > high:
+        gone += [(mi, bi) for mi, bi in others if not readable_only or messages[mi]['content'][bi].get('_source_path')
+                 ][:total - keep - len(gone)]
+    for mi, bi in sorted(gone):
         messages[mi]['content'][bi] = image_placeholder(messages[mi]['content'][bi], reader_available=reader_available)
         if first_changed_mi is None:
             first_changed_mi = mi
@@ -116,7 +135,6 @@ def fresh_call_images(messages, *, owner_mode='max'):
     Neither filenames nor pixel similarity define a capture source.
     """
     rows, seen = copy.deepcopy(messages), set()
-    evict_stale_image_blocks(rows, owner_mode=owner_mode)
     for mi, bi in reversed(image_positions(rows)):
         block = rows[mi]['content'][bi]
         source = block.get('_capture_source')
@@ -125,4 +143,5 @@ def fresh_call_images(messages, *, owner_mode='max'):
         if source in seen and block.get('_source_path'):
             rows[mi]['content'][bi] = image_placeholder(block)
         seen.add(source)
+    evict_stale_image_blocks(rows, owner_mode=owner_mode)
     return rows

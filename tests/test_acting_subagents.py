@@ -1388,7 +1388,7 @@ def test_no_workspace_acting_integrate_blocked(tmp_path):
 
 def test_acting_subagent_reads_parent_visible_settings(tmp_path):
     # Read reach follows the parent; the independent write surface is unchanged.
-    from ouroboros.tools.core import _data_read
+    from tests._file_tools import data_read as _data_read
     repo = tmp_path / "repo"; repo.mkdir()
     drive = tmp_path / "data"; drive.mkdir()
     (drive / "settings.json").write_text('{"OPENAI_API_KEY": "sk-secret-xyz"}', encoding="utf-8")

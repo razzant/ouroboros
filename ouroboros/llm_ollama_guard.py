@@ -54,23 +54,19 @@ class UnidentifiedRouteWithheld(OllamaRouteUnsettledError):
         self.route_caution = message
 
 
-class EvidenceStoreUnavailable(OSError):
-    """An existing evidence store could not be read or parsed. A decision that needs the store defers with
-    this; it never proceeds on an imagined empty one. An absent file is a legitimately empty store, not this."""
-
-
 def store_checked(root: Any = None) -> Mapping[str, Any]:
     """The store for a DECISION (a send's admission, the migration snapshot, a retirement, Settings' facts):
-    ``{}`` only where no file exists, ``EvidenceStoreUnavailable`` when one exists and cannot be read or parsed.
+    ``{}`` where there is none, and where a damaged one starts anew. One that was not read raises its
+    ``OSError``: the decision defers with it and never proceeds on an imagined empty store.
     Observation writers keep the lenient shared read (``_store``): a mark that cannot be stored tells again."""
     from ouroboros import capability_evidence as ce
-    from ouroboros.utils import json_snapshot
+    from ouroboros.utils import json_snapshot, read_json_strict
 
+    path = ce._store_path(root if root is not None else ce.canonical_evidence_root())
     try:
-        return json_snapshot(ce._store_path(root if root is not None else ce.canonical_evidence_root()),
-                             strict=True) or {}
-    except ValueError as exc:
-        raise EvidenceStoreUnavailable(str(exc)) from exc
+        return json_snapshot(path, strict=True) or {}
+    except ValueError:
+        return read_json_strict(path, anew=True) or {}
 
 
 def _wire_path(path: str) -> str:
@@ -193,12 +189,7 @@ def _store() -> dict:
 def _put(namespace: str, key: str, value: dict, root: Any = None) -> bool:
     from ouroboros import capability_evidence as ce
 
-    root = root or ce.canonical_evidence_root()
-    try:
-        store_checked(root)
-    except EvidenceStoreUnavailable:
-        return False  # an unreadable store is never "repaired" by overwriting it: the write defers with it
-    return ce._store_evidence(root, namespace, key, value)
+    return ce._store_evidence(root or ce.canonical_evidence_root(), namespace, key, value)
 
 
 def note_ollama(target: Mapping[str, Any], version: str, source: str) -> bool:
@@ -260,7 +251,7 @@ def unidentified(target: Mapping[str, Any], address: str) -> tuple[str, str]:
     imagined empty."""
     try:
         store = store_checked()
-    except EvidenceStoreUnavailable as exc:
+    except OSError as exc:
         raise OllamaRouteUnsettledError(
             "The route evidence store could not be read, so its holds and permissions are unknown; "
             "request not sent") from exc
@@ -327,7 +318,7 @@ def answered_before(settings: Mapping[str, Any], root: Any,
     so nothing a start is merely given (a settings document, a launch variable, a settings path) is prior by
     being there: a connection never answered, or one whose model, address or key is not the recorded one, asks
     consent. None once this check has written of a route in the store: a record may then be this body's own,
-    sent under a consent. Raises ``EvidenceStoreUnavailable`` when an existing store cannot be read: the
+    sent under a consent. Raises an ``OSError`` when an existing store cannot be read: the
     snapshot defers rather than take an imagined empty store for the absence of every earlier route."""
     from ouroboros.context_window import bound_target_scope
     from ouroboros.llm_attempt import ConnectionUnavailable
@@ -421,7 +412,7 @@ def connection_facts(connection: str, base_url: Any, consent: Any) -> dict:
         return {}
     try:
         store = store_checked()
-    except EvidenceStoreUnavailable:
+    except OSError:
         return {"unidentified": {"admission": "consent" if consented(base_url, consent) else "",
                                  "evidence": "unreadable"}}
     facts: dict = {"admission": _admission(connection, base_url, consent, store)}

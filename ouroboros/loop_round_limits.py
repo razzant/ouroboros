@@ -240,7 +240,7 @@ def _drain_incoming_messages(
     controls: Dict[str, Any] = {}
     arrivals: List[int] = []  # positions of my human's rows this drain delivered (typed, never merged)
     from ouroboros.answer_facts import OWNER_CARD_INPUT, accepted_answer_stamp, card_input, mark_press_arrival, submission_evidence_lines
-    from ouroboros.loop_messages import owner_input_revision
+    from ouroboros.loop_messages import owner_input_revision, void_unread_answers
     from ouroboros.owner_held_state import input_standings, read_restored_rows, settle_carried_files, stamp_input
 
     recovering = bool(getattr(owner_ctx, "_restore_accepted_owner_mail", False))
@@ -435,8 +435,6 @@ def _drain_incoming_messages(
                     event_queue.put_nowait({"type": "owner_message_injected", "task_id": task_id, "text": dmsg})
                 except Exception:
                     pass
-    if getattr(owner_ctx, "_recovered_tool_draft", None) is not None and (arrivals or controls.get("owner_carried_addressed")):
-        owner_ctx._recovered_tool_draft = None  # this draft did not see the new owner arrival
     if arrivals:  # my human's words or press reached this work: the host's facts close the last row of theirs
         from ouroboros.arrival_notes import mark_arrival
         mark_arrival(owner_ctx, messages, arrivals)  # by position, before the facts row below shifts them
@@ -448,6 +446,8 @@ def _drain_incoming_messages(
             controls["agent_note"] = controls["files_decided"] = True  # no new words; read before any final or stop
         from ouroboros.owner_relay import carry_to_members
         grown = len(getattr(owner_ctx, "_owner_directives", None) or []) > before_rows
+        if grown or controls.get("owner_carried_addressed") or controls.get("files_decided"):  # a row that went elsewhere informs
+            void_unread_answers(owner_ctx)
         carry_to_members(owner_ctx, delivered=delivered or grown)
         if place_live_runs:  # and the sessions this run holds open, each row once per run (and the host's facts)
             from ouroboros.delegate_interactions import place_rows_into_runs
@@ -907,9 +907,9 @@ def _handle_forced_finalization(ctx: _RoundLimitContext, reason: str) -> Tuple[s
     return _loop()._forced_final_answer(ctx, prompt=prompt, fallback_text=fallback, reason_code="finalization_grace")
 
 
-def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
-    """Stop now for an in-process turn ends with its candidate or typed host fallback, without a paid Wrap up.
-
+def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext, reply: Any = None) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+    """Stop now for an in-process turn ends, without a paid Wrap up, with its candidate, the ``reply`` its last call
+    just gave, or a typed host fallback.
     Unlike a killed pooled worker it can still reach post-work: ``emit_task_results`` copies the skip marker
     to the task before ``post_task_checkpoint.is_root_post_task`` decides, preventing any post-Stop model call.
     """
@@ -926,7 +926,7 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext) -> Tuple[str, Dict[st
     if host := host_stop_origin(getattr(tool_ctx, "_host_stop_source", "")):
         ctx.accumulated_usage["cancel_origin"] = host
     notice = restored_loss_words(ctx.accumulated_usage, ctx.round_idx)
-    candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
+    candidate = _loop()._current_delivery_candidate(ctx, llm_trace) or reply
     if candidate is not None:
         return _loop()._forced_fallback_result(
             ctx, llm_trace, candidate.full_text, REASON_OWNER_REQUESTED_FINALIZATION,
@@ -942,16 +942,16 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext) -> Tuple[str, Dict[st
 def _handle_owner_stop_finalization(
     ctx: _RoundLimitContext, control_text: str,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
-    """Owner-requested finalization: zero or one tool-less model turn."""
-    live_trace = getattr(ctx, "llm_trace", None)
-    llm_trace = live_trace if isinstance(live_trace, dict) else {}
+    """Owner-requested finalization: zero or one tool-less model turn; one where newer words overtook the kept answer."""
+    llm_trace = live if isinstance(live := getattr(ctx, "llm_trace", None), dict) else {}
     fallback = "⚠️ The owner requested finalize-then-stop; no final answer could be produced inside the grace window."
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
-    if candidate is not None or _owner_stop_window_elapsed(ctx):
+    if candidate is not None and not candidate.overtaken or _owner_stop_window_elapsed(ctx):
         _loop()._finalize_forced_services(ctx, llm_trace)
         ctx.accumulated_usage.update(execution_status="failed", reason_code=REASON_OWNER_REQUESTED_FINALIZATION)
         return _loop()._forced_fallback_result(
-            ctx, llm_trace, candidate.full_text if candidate is not None else fallback, REASON_OWNER_REQUESTED_FINALIZATION,
+            ctx, llm_trace, candidate.full_text if candidate is not None else _loop().with_kept_answer(ctx, fallback),
+            REASON_OWNER_REQUESTED_FINALIZATION,
             **({"retained_source": "owner_stop_retained_candidate"} if candidate is not None
                else {"source": "owner_stop_window_elapsed"}),
         )
@@ -1184,9 +1184,9 @@ def _handle_model_wait_control(
     trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
     _loop()._finalize_forced_services(ctx, trace)
     ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
-    fallback = _loop()._last_assistant_text(ctx.messages) or (
-        "⚠️ The model wait ended on the task's stop or deadline; no further model call was made."
-    )
+    line = "⚠️ The model wait ended on the task's stop or deadline; no further model call was made."
+    fallback = (_loop().with_kept_answer(ctx, line) if _loop()._live_delivery_candidate(ctx) is not None else
+                _loop()._last_assistant_text(ctx.messages) or line)
     result = no_call_answer(ctx, trace, fallback, reason_code, source="model_wait_control",
                             retained_source="model_wait_retained_candidate")
     result[2].setdefault("forced_finalization", {}).update(
