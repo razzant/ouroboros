@@ -1555,12 +1555,13 @@ def settle_unbound_review_start(custody: Any, custody_drive: Any, state: Dict[st
 
 
 def fresh_unsent_close_error(exc: BaseException, *, closed: bool) -> BaseException:
-    """An unconfirmed closure retains the token in lookup-only custody, whatever kept this start from a run."""
+    """An unconfirmed closure retains the token in lookup-only custody, whatever kept this send from a run."""
     if closed:
         exc.delegated_start_unsent = True
     elif isinstance(exc, Exception):
-        return _route_unavailable(f"{exc}; this reviewer's start began no run, but could not be confirmed "
-                                  "closed. Only the recorded key may be looked up.", code=REVIEW_START_LOOKUP_ONLY)
+        return _route_unavailable(f"{exc}; this send began no run, but the recorded start could not be confirmed "
+                                  "closed and its outcome stays unknown. Only the recorded key may be looked up.",
+                                  code=REVIEW_START_LOOKUP_ONLY)
     return exc
 
 

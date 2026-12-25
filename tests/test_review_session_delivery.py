@@ -750,6 +750,7 @@ def test_a_first_send_and_its_reissue_never_both_decide_one_start(tmp_path, fake
     fate = custody.invocation_record(tmp_path, token)["state"]
     if overtaken:
         assert (sent, fate, definite) == ([token, token], "pending", []), failures
+        assert "its outcome stays unknown" in str(failures["first send"])  # the reissue may have begun a run
         assert first["pending_invocation_id"] == again["pending_invocation_id"] == token
         assert not [project for gateway in fake_route.instances for project in gateway.removals]
     else:
