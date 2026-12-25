@@ -2481,7 +2481,9 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
                 page.evaluate("""async ([translateSelection, opening]) => {
                     const i18n = await import('/static/modules/i18n.js');
                     window.folderPickerMisses = [];
-                    i18n.setMissTransport(({items}) => window.folderPickerMisses.push(...items.map(({key}) => key)));
+                    // The page's own words. What the server said leaves marked, and the dictionary's door keeps a name out of it.
+                    i18n.setMissTransport(({items}) => window.folderPickerMisses.push(
+                        ...items.filter(({context}) => context.said !== 'server').map(({key}) => key)));
                     i18n.applyPayload({language: 'es', entries: {
                         Settings: {text: 'Configuración'}, 'Open folder': {text: 'Abrir carpeta'},
                         Drives: {text: 'Unidades'}, 'Opening folder…': {text: opening},
@@ -2515,7 +2517,7 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             expect(page.locator(".new-project-dialog .ui-modal-actions [data-np-selected]")).to_be_visible()
 
             def check_error(result, detail, frame, *, already_revealed=False):
-                expect(result.locator("[data-i18n-authored]")).to_contain_text(detail)
+                expect(result.locator("[data-i18n-server]")).to_contain_text(detail)
                 expect(result.get_by_text("Detalles", exact=True)).to_be_visible()
                 misses = page.evaluate("""async () => {
                     const i18n = await import('/static/modules/i18n.js');
@@ -2524,7 +2526,7 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
                 }""")
                 assert not any(detail in key for key in misses)
                 if already_revealed:
-                    clear = result.locator("[data-i18n-authored]").evaluate("""async line => {
+                    clear = result.locator("[data-i18n-server]").evaluate("""async line => {
                         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
                         const body = line.closest('.ui-modal-body');
                         const area = body.getBoundingClientRect(), style = getComputedStyle(body);
@@ -2577,7 +2579,7 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
                     "error": words, "error_code": "project_folder_unsettled",
                 }), times=1)
                 button.click()
-                expect(result.locator("[data-i18n-authored]")).to_have_text(words)
+                expect(result.locator("[data-i18n-server]")).to_have_text(words)
                 check_error(result, detail, frame, already_revealed=True)
                 expect(button).to_be_enabled()
                 expect(target).to_contain_text(str(selected))
