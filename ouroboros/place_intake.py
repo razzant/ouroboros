@@ -358,6 +358,7 @@ def _arrival_append(root, drive, recipient: str, task: dict, event, wake: bool, 
     its existing pin. Once claimed, a holder is never released: the append may have landed even if
     its reply was lost and the holder has since consumed and retired its mailbox.
     """
+    from ouroboros.owner_citation import event_address
     from ouroboros.owner_mailbox import write_task_message
     from ouroboros.place_arrivals import pin_recipient
     from ouroboros.owner_words import place_confirmed_words
@@ -370,6 +371,7 @@ def _arrival_append(root, drive, recipient: str, task: dict, event, wake: bool, 
     confirmed_words = "" if reaction else place_confirmed_words(owner_event_now(root, place_id, event), event.text, event.message)
     text = json.dumps({"actor": arrival_actor(root, event), "event": event.text, **_non_speech(event, reaction),
                        "source_event_id": event.source_event_id, "conversation_key": event.conversation_key,
+                       **({"owner_quote_handle": handle} if confirmed_words and (handle := event_address(root, event)) else {}),
                        "message": dict(event.message), "conversation": arrival_conversation(event.conversation, source),
                        **({"context_source_ref": source} if source else {}),
                        **({"facts": list(event.facts)} if event.facts is not None else {}),
@@ -740,7 +742,7 @@ def conversation_work_section(root, presence: dict) -> str:
     return (title + held + "This list is complete. No work received this message unless you choose it: "
             "tell_task(task_id, arrival=true) hands it to one work that reads new messages, exactly as captured (your "
             "human's own words stay theirs); arrival=\"<source_event_id>\" hands a later message of this conversation that "
-            "reached you. A note there stays your own. Queued, paused or held work takes none. "
+            "reached you. A note there stays your own. Queued, paused or held work takes only your human's own words, quoted. "
             "get_task_result(task_id) reads a goal in full.\n\n" + "\n".join(lines))
 
 

@@ -400,20 +400,21 @@ def test_the_finish_task_schema_names_the_stop_continue_boundary(tmp_path):
     schema = next(row for row in ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path).schemas()
                   if (row.get("function") or row).get("name") == "finish_task")
     text = (schema.get("function") or schema)["description"]
-    assert "A root's stop records unfinished work for explicit Continue" in text and "under the same limits" in text
-    assert "Continue does not reopen an ordinary finish or a final reply without this tool" in text
-    assert "even when its text calls it partial" in text
-    # Finish first; a stop for a step still mine names the rails that can end a turn, and a full window is not one
-    # of them while the host can renew this task's view (``context_renewal``), which can still refuse.
-    for fact in ("Use finish when nothing of this work is left for you", "a deadline, a budget or a round limit",
-                 "A full window is not such a limit", "after a real size refusal",
-                 "an irreducible or non-shrinking view", "a directly required handbook"):
+    # What ``owner_continue.continuation_eligibility`` admits: a stop, never past the work's own deadline or money limit.
+    assert "A root's stop can be continued, by my human's Continue or by continue_task, only while its deadline and money" in text
+    assert "after a stop at one of them Continue is refused" in text
+    assert "An ordinary finish or a final reply without this tool cannot be continued, even when its text calls it partial" in text
+    # Finish first; a stop for a step still open names the rails that can end a turn, and a full window is not one
+    # of them while the host can renew this work's view (``context_renewal``).
+    for fact in ("finish: nothing of this work is left for me", "a deadline, the budget or the round limit ends my turn",
+                 "the work then stands as unfinished", "A full window is not such a limit", "after a real size refusal"):
         assert fact in text, fact
     pending = (schema.get("function") or schema)["parameters"]["properties"]["pending_review"]["description"]
-    # A stop waits for nothing; the act that waits is the review's own collection, live here, recorded after a restart
-    # (``review_change_custody.collect_recorded_commit_actor``'s cold path never blocks).
-    for fact in ("A stop waits for nothing", "collect it with its review_reference", "still running in this process",
-                 "after a restart", "possibly still pending"):
+    # A stop waits for nothing; the act that waits and sends nothing is the review's own read: it joins the seats running
+    # here (``review_change_custody.collect_recorded_commit_actor``), and after a restart its cold path never blocks.
+    # Without ``read`` the same reference may pay for a carried start or a first Light reading.
+    for fact in ("A stop waits for nothing", "review_change(review_reference=..., read=true)", "still running in this process",
+                 "sends nothing", "after a restart it returns what is recorded"):
         assert fact in pending, fact
 
 

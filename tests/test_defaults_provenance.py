@@ -690,19 +690,26 @@ def test_an_incidental_writer_lands_its_key_not_the_reads_proposals(install, mon
     assert _pool_targets(cfg.load_settings()) == [ANTHROPIC[0]], "the read mints the factory panel"
     read, landed = owner_settings._owner_read_settings_raw, threading.Event()
 
+    def owner_write():
+        while True:
+            try:
+                owner_settings._owner_update_settings(
+                    owner_settings.fields_on_saved_document({"OUROBOROS_UI_LANGUAGE": "ru"}))
+                return landed.set()
+            except owner_settings.SettingsLockUnavailable:  # "Retry in a moment": a busy disk holds the first writer
+                continue
+
     def read_beside_a_concurrent_owner_write(*args, **kwargs):
         document = read(*args, **kwargs)
         if not getattr(read_beside_a_concurrent_owner_write, "started", False):
             read_beside_a_concurrent_owner_write.started = True
-            threading.Thread(target=lambda: (owner_settings._owner_update_settings(
-                owner_settings.fields_on_saved_document({"OUROBOROS_UI_LANGUAGE": "ru"})), landed.set()),
-                daemon=True).start()
+            threading.Thread(target=owner_write, daemon=True).start()
             landed.wait(0.3)  # after a read outside the lock it lands now; inside the lock it waits its turn
         return document
 
     monkeypatch.setattr(owner_settings, "_owner_read_settings_raw", read_beside_a_concurrent_owner_write)
     _incidental_write(writer, value)
-    assert landed.wait(10)
+    assert landed.wait(60)
     stored = json.loads(install.read_text(encoding="utf-8"))
     assert stored == {**SAVED_CHOICES, key: value, "OUROBOROS_UI_LANGUAGE": "ru"}, stored
     if writer == "tool-timeout":  # the process takes the field alone: no saved mode reaches the environment

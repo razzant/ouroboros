@@ -155,12 +155,12 @@ def reply_word_field(reply: Mapping[str, Any]) -> str | None:
     return next((key for key in ("text", "caption") if isinstance(reply.get(key), str)), None)
 
 
-def reply_target(message: Any, *, source: str = "") -> dict[str, str] | None:
+def reply_target(message: Any, *, source: str = "", room: str = "this room") -> dict[str, str] | None:
     """A provider reply target for a carried owner corpus: exact supplied words, independently named author.
 
     The quote is only a fragment when no full reply was supplied; neither it nor the reply becomes owner speech.
     ``source`` (the event record's exact reader) joins the address of words carried, so a view that folds them
-    names where they stay whole; a platform id alone is no host address.
+    names where they stay whole; a platform id alone is no host address. ``room``: the chat as its reader must name it.
     """
     message = _mapping(message)
     reply = _mapping(message.get("reply_to_message"))
@@ -176,7 +176,7 @@ def reply_target(message: Any, *, source: str = "") -> dict[str, str] | None:
     words = reply[field] if field else None
     if words is None and isinstance(quote, str):
         words, author = quote, (author or "author not recorded") + " (quoted excerpt)"
-    address = f"platform message {_ident(ident)} in this room" if ident not in (None, "") else "replied message in this room (id not provided)"
+    address = f"platform message {_ident(ident)} in {room}" if ident not in (None, "") else f"replied message in {room} (id not provided)"
     if source and words:
         address += f"; the words as carried: {source}"
     return {"address": address, "author": author, "text": words if words is not None else ""}

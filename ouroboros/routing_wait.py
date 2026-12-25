@@ -397,6 +397,8 @@ def append_sent_acts(root: Path, messages: list, ctx: Any) -> bool:
             queued = settled.get("queue_snapshot_persisted") is True  # admitted, whatever its receipt line did
             if act["status"] == "scheduled" or queued:
                 act.update(_landed_start_facts(root, act["target"], settled), status="scheduled")
+            elif act["action"] == "ensure_project_scope" and row.get("project_chat_id"):  # as its placement recorded it
+                act["landed_in"] = f"room:{row['project_chat_id']}"
         except Exception:
             log.debug("a sent act's receipt was not read at this boundary", exc_info=True)
             continue

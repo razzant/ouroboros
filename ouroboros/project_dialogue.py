@@ -580,6 +580,7 @@ ROUTING_REFUSAL_CAUSES: Dict[str, str] = {
     "project_registration_failed": "the project could not be set up",
     "ensure_project_scope_failed": "the project could not be set up",
     "project_source_error": "the project folder could not be attached",
+    "note_claim_unrecorded": "its chosen note could not be linked to the new project",
     "attachment_admission_rejected": "the attachments could not be staged",
     "staging_unavailable": "the attachments could not be staged",
     "queue_snapshot_persist_unavailable": "the task queue could not be saved",
@@ -594,8 +595,7 @@ ROUTING_REFUSAL_CAUSES: Dict[str, str] = {
     "restart_admission_unconfirmed": "a restart began before the queue could save it",
     "billing_authority_unavailable": "the spending record could not be read",
     "invalid_task_depth": "the task depth was invalid",
-    # Work a linked Ouroboros's letter began may not start separately billed work outside that
-    # letter's ceiling and billing group (peer_letters.separate_work_refusal); the owner starts it.
+    # Billed inside its letter's ceiling and group alone; the owner starts separate work (peer_letters.separate_work_refusal).
     "letter_work_starts_no_separate_root": "a letter's work cannot start separate work",
     "promotion_persistence_failed": "the task record could not be saved",
     "routing_receipt_persist_failed": "the receipt could not be saved",
