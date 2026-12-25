@@ -260,7 +260,8 @@ class SetupBootstrap(TypedDict):
 class OnboardingBootstrapResponse(TypedDict):
     """``GET /api/onboarding/bootstrap``: a read that writes nothing. ``ready`` is the readiness
     ``GET /api/onboarding`` answers with 204; setup completes through ``POST /api/onboarding/complete``.
-    A boot held for an interrupted Reset instead answers 409 ``reset_interrupted`` and serves no setup."""
+    A boot held for an interrupted Reset instead answers 409 ``reset_interrupted`` and serves no setup; so do settings
+    that are there and cannot be read (409 ``settings_unreadable``)."""
 
     ready: bool
     bootstrap: SetupBootstrap

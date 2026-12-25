@@ -262,7 +262,7 @@ def _stub_setup_read(monkeypatch, settings):
     """Isolate page tests that supply settings rather than exercise the settings reader."""
     from ouroboros.gateway import onboarding
 
-    def read(*, strict=True):
+    def read():
         return dict(settings), {}
 
     monkeypatch.setattr(onboarding, "_setup_read", read)
