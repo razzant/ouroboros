@@ -608,7 +608,6 @@ class ReviewScript:
 
 
 _RETAINED_ANSWER_RE = re.compile("(?:" + "|".join(map(re.escape, RETAINED_ANSWER_MARKERS)) + ")([0-9a-f]{64})")
-_TAIL_OWNER_SOURCE_RE = re.compile(r'"owner_source_sha256": "([0-9a-f]{64})"')
 
 
 def retained_answer_selection(body: dict) -> dict | None:
@@ -630,11 +629,7 @@ def retained_answer_selection(body: dict) -> dict | None:
     retained = _RETAINED_ANSWER_RE.findall(tail)
     if not retained:
         return None
-    arguments = {"action": "finish", "answer_sha256": retained[-1]}
-    owner = _TAIL_OWNER_SOURCE_RE.findall(tail)
-    if owner:
-        arguments["acceptance_subject"] = {"owner_source_sha256": owner[-1]}
-    return {"tool": "finish_task", "arguments": arguments}
+    return {"tool": "finish_task", "arguments": {"action": "finish", "answer_sha256": retained[-1]}}
 
 
 def scripted_completion(body: dict, seq: int, script_next, final_answer: str,

@@ -48,13 +48,13 @@ def in_worker_process() -> bool:
     return os.environ.get(WORKER_PROCESS_ENV) == "1"
 
 
-# The spawner's transport policy for a child: "1" forbids OS proxy resolution (``trust_env=False`` /
-# ``ProxyHandler({})``) on every HTTP client the child creates. It is the fork-safety rule — the macOS
-# ``_scproxy.get_proxies`` -> ``SCDynamicStoreCopyProxies`` lookup crashes (SIGSEGV) on the child side
-# of a multi-threaded fork — stated by the parent for the start method it used; a spawned or
-# forkserver child keeps the server's own policy, so a conversation carried by a worker reaches the
-# model the way the server would (owner decision 1A, trap 1).
-TRANSPORT_NO_PROXY_ENV = "OUROBOROS_TRANSPORT_NO_PROXY"
+# The spawner's transport policy for a child: "1" forbids asking the OS for proxies, on every HTTP client the child
+# creates; it takes the environment's alone. It is the fork-safety rule — the macOS
+# ``_scproxy.get_proxies`` -> ``SCDynamicStoreCopyProxies`` lookup crashes (SIGSEGV) on the child side of a
+# multi-threaded fork — stated by the parent for a child it forked on macOS; every other child keeps the server's own
+# policy, so a conversation carried by a worker reaches the model the way the server would (owner decision 1A, trap 1).
+# Its name must not end in ``_PROXY``: Python takes such a variable for a proxy and then never asks the system for one.
+TRANSPORT_NO_PROXY_ENV = "OUROBOROS_PROXY_LOOKUP_FORBIDDEN"
 
 
 def transport_no_proxy() -> bool:
@@ -263,8 +263,9 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
     (`sweep_stale_temp_files`) reclaims an orphaned temp. Shared SSOT for every full-file
     overwrite.
 
-    The existing file's permission bits are PRESERVED across the replace (os.replace
-    creates a new inode, so without this a tracked executable script would lose its +x);
+    The existing file's permission bits and owner are PRESERVED across the replace (os.replace
+    creates a new inode, so without this a tracked executable script would lose its +x, and a
+    container that runs as root would take a person's 0600 file away from them);
     a brand-new file defaults to the platform mode (0644 minus umask).
 
     Note: a symlink at ``path`` is REPLACED with a regular file (os.replace acts on the
@@ -273,20 +274,23 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
     inside ``path``'s directory rather than wherever a link points.
 
     The pytest live-data guard here covers every caller (RES-14b)."""
+    from ouroboros.temp_sweep import atomic_temp_path
     path = pathlib.Path(path)
     assert_test_data_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        # 0o7777 keeps the special bits (setuid/setgid/sticky) too, not just rwx.
-        existing_mode = os.stat(path).st_mode & 0o7777
+        existing = os.stat(path)
     except OSError:
-        existing_mode = None  # new file -> keep the platform default
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
+        existing = None  # new file -> keep the platform default
+    tmp = atomic_temp_path(path)
     try:
         write_temp(tmp)
-        if existing_mode is not None:
-            with contextlib.suppress(OSError):
-                os.chmod(tmp, existing_mode)
+        if existing is not None:
+            with contextlib.suppress(OSError, AttributeError):  # Windows has no chown; only root gives a file to another,
+                os.chown(tmp, -1, existing.st_gid)              # a member keeps it with its group
+                os.chown(tmp, existing.st_uid, -1)
+            with contextlib.suppress(OSError):  # after the owner, whose change clears the special bits 0o7777 keeps
+                os.chmod(tmp, existing.st_mode & 0o7777)
         staged = None
         if attest:
             with contextlib.suppress(OSError):
@@ -294,6 +298,8 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
         replace_atomic(tmp, path, **({"publication": publication} if publication else {}))
         return staged
     except Exception:
+        with contextlib.suppress(OSError):  # Windows deletes no read-only file, and it may have taken that mode above
+            os.chmod(tmp, 0o600)
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise
@@ -500,9 +506,10 @@ def json_snapshot(path: pathlib.Path, *, strict: bool = False) -> Optional[Dict[
     """The JSON object at ``path``, parsed once per file identity and shared: no reader mutates it.
 
     For read-mostly state its writers replace by rename (``atomic_write_json``); a writer reads
-    its own fresh copy (``read_json_dict``). ``None`` when absent. A malformed or non-object
+    its own fresh copy (``read_json_strict``). ``None`` when absent. A malformed or non-object
     document is ``None``, with ``strict`` a ``ValueError`` (also once a lenient read remembered
-    it); an unreadable file is ``None``, with ``strict`` its ``OSError``, never remembered.
+    it); an unreadable file, a link whose volume is away among them, is ``None``, with ``strict``
+    its ``OSError``, never remembered.
     A file changed within ``_RACY_NS`` of its read is read again and parsed only if its bytes moved.
     """
     key = str(path)
@@ -526,6 +533,10 @@ def json_snapshot(path: pathlib.Path, *, strict: bool = False) -> Optional[Dict[
             racy = max(info.st_mtime_ns, info.st_ctime_ns) >= started - _RACY_NS
             held = _JSON_SNAPSHOTS[key] = (file_identity(info), data, error, raw if racy else None)
     except FileNotFoundError:
+        if strict:
+            from ouroboros.installation_stop import confirm_absent
+
+            confirm_absent(path)
         return None
     except OSError:
         if strict:
@@ -1097,6 +1108,12 @@ def truncate_for_log(s: str, max_chars: int = 4000) -> str:
     return s[: max_chars // 2] + "\n...\n" + s[-max_chars // 2:]
 
 
+def error_fields(exc: Any, tb: str = "", max_chars: int = 2000) -> Dict[str, str]:
+    """``error``, and ``traceback`` where one is given, of a log row about ``exc``: masked before the cut."""
+    return {"error": sanitize_tool_result_for_log(repr(exc)),
+            **({"traceback": truncate_for_log(sanitize_tool_result_for_log(tb), max_chars)} if tb else {})}
+
+
 def short(s: Any, n: int = 120) -> str:
     t = str(s or "")
     return t[:n] + "..." if len(t) > n else t
@@ -1463,16 +1480,13 @@ def sanitize_tool_result_for_log(result: str, *, walk=None, strict: bool = False
 
     ``strict`` is the durable diagnostic caller's own choice, not a mode of the rules: a projection that errors or does
     not answer with a text raises ``secret_masking.MaskingFailed`` (which carries a fixed sentence, never the text or
-    its cause) instead of returning what the last completed step produced, and the short-text cutoff below does not
-    apply — a mask that cannot complete withholds rather than passes anything on. With no ``walk`` and no failure this
-    is the same rule sequence, byte for byte."""
+    its cause) instead of returning what the last completed step produced — a mask that cannot complete withholds
+    rather than passes anything on. With no ``walk`` and no failure this is the same rule sequence, byte for byte."""
     if not isinstance(result, str):
         if strict:
             from ouroboros.secret_masking import MaskingFailed
 
             raise MaskingFailed("the conventional redactor was handed a non-text")
-        return result
-    if not strict and len(result) < 20:
         return result
     from ouroboros.secret_masking import MaskingFailed, redact_pem_private_keys
 

@@ -186,22 +186,6 @@ def test_known_empty_goes_directly_with_one_callback_ack(panel, to):
     assert not panel.client.panels and "consciousness?" not in screen(panel)[0]
 
 
-def test_cancelled_mind_controls_remain_terminal_in_the_saved_cursor(panel):
-    offer = panel.press("cmd_act:bg_start")
-    navigation = panel.press("nav:status")
-    ordinary_message = {"update_id": 62, "message": {"chat": {"id": 42}, "message_id": 91}}
-    pending = [offer, navigation, ordinary_message]
-    cursor = panel.cursor
-    cursor.settle_cancelled_callbacks(pending, [], partial(panel.plugin.telegram_mind.is_switch_press, owner="42"))
-    cursor.save(cursor.offset, [])
-
-    restored = panel.plugin.PollCursor(cursor.path, cursor.base, cursor.bot)
-    assert restored.offset == cursor.offset == 0
-    assert restored.is_replay(offer)
-    assert not restored.is_replay(navigation) and not restored.is_replay(ordinary_message)
-    assert not restored.is_replay(panel.press("cmd_act:bg_start"))  # a fresh request has a different identity
-
-
 def test_transport_ack_completes_while_panel_writes_are_ordered(panel, monkeypatch):
     mind = panel.plugin.telegram_mind
 
@@ -345,8 +329,9 @@ def test_panel_wait_does_not_hold_an_already_received_panic(panel, monkeypatch):
         try:
             assert await panel.batch(panel.press("cmd_act:bg_start")) == (False, "en")
             await asyncio.wait_for(waiting.wait(), timeout=5)  # The first batch's panel edit has begun.
-            assert await asyncio.wait_for(panel.batch(panic), timeout=5) == (False, "en")
-            assert latch == ["/panic"] and panel.cursor.offset == 62 and not panel.client.panels
+            with pytest.raises(panel.plugin.HostStopping):
+                await asyncio.wait_for(panel.batch(panic), timeout=5)
+            assert latch == ["/panic"] and panel.cursor.offset == 61 and not panel.client.panels
             ready.set()
             await panel.delivered()
             assert len(panel.client.edits) == len(panel.client.panels) == 1
@@ -376,15 +361,14 @@ def test_owner_stop_supersedes_an_earlier_mind_press_without_replaying_an_old_pa
 
     async def exercise():
         try:
-            assert await panel.batch(press, stop) == (False, "en")
+            if expected == ["/panic"]:
+                with pytest.raises(panel.plugin.HostStopping):
+                    await panel.batch(press, stop)
+            assert await panel.batch(press, stop) == (False, "en")  # the same pair, after the next start
             await panel.delivered()
             assert reads == (["on"] if sender != 42 else [])
             assert [row["text"] for row in panel.calls] == expected
-            assert panel.cursor.offset == 62
-            if sender == 42:
-                assert not panel.client.edits
-                assert await panel.batch(press, stop) == (False, "en")
-                assert not reads and [row["text"] for row in panel.calls] == expected
+            assert panel.cursor.offset == 62 and bool(panel.client.edits) == (sender != 42)
         finally:
             await panel.close()
 

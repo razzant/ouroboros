@@ -564,9 +564,14 @@ class _SignalStopServer(uvicorn.Server):
 
 
 def _launcher_stop_backstop(source: str) -> None:
-    """The ordinary stop outlived the launcher's own grace: nobody else will end this process."""
+    """The ordinary stop outlived the launcher's own grace: nobody but an accepted Panic will end this process."""
+    from ouroboros.server_control import panic_termination_requested
+
+    if panic_termination_requested():
+        return
     log.critical("Ordinary stop (%s) did not finish within the launcher grace; exiting", source)
-    os._exit(1)
+    if not panic_termination_requested():  # accepted while that was being written
+        os._exit(1)
 
 
 def _arm_stop_backstop(source: str, action: Optional[Callable[[str], None]] = None) -> None:
@@ -590,7 +595,9 @@ def _fault_backstop(source: str) -> None:
         log.info("Fault backstop (%s) defers to the accepted Panic, which owns this process's exit", source)
         return
     log.critical("Fault stop (%s) did not finish within the launcher grace; taking the fault exit now", source)
-    os._exit(fault_exit())
+    code = fault_exit()
+    if not panic_termination_requested():  # accepted while that was being decided
+        os._exit(code)
 
 
 def latch_fault_stop(cause: str) -> None:

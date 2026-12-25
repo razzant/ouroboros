@@ -858,6 +858,7 @@ class ReviewCoordinator:
             if not actor.response_ref:
                 raise OSError(f"Review producer outcome is not durable: {actor.operation_id}")
             self._try_release_session(actor)
+            self._unvoted(actor, actor._producer_payload.get("message"))
         if producer or not actor.late_result_pending:
             publish_seat_execution(request, slot, actor, self.usage_ctx,
                                    fallback_root=self._custody_drive_root(), record_id=record_id)

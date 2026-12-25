@@ -210,12 +210,12 @@ def test_truncated_primary_output_is_resolved_from_the_full_artifact(tmp_path, f
     fake_route.detail = _terminal_detail(full[:20], truncated=True, path="primary.md",
                                          reported_bytes=len(full.encode()))
     fake_route.artifact_bytes = full.encode()
-    result = run_review_request(_agent_request(), slots=[_agent_slot()],
+    result = run_review_request(_agent_request(policy={"parts": ["result"], "output_shape": "array"}), slots=[_agent_slot()],
                                 drive_root=tmp_path, llm=FakeLLM())
     actor = result.actors[0]
     assert fake_route.instances[0].artifact_gets == [("run-1", "primary.md")]
     assert actor["status"] == "ok"
-    assert empty_array_is_verified_clean(actor["raw_text"])
+    assert actor["raw_text"].startswith(full) and actor["outcome"]["verdict"] == "PASS"
 
 
 def test_registration_outlives_the_look_for_an_earlier_answer(tmp_path, registered_review):
@@ -262,12 +262,12 @@ def test_competing_review_readers_cannot_erase_saved_words_after_release(tmp_pat
     from ouroboros.review_operation import _collect_pending_row
     from ouroboros.review_session_custody import reread_stopped_output
     from ouroboros.tools.review_multi_model import review_request_task_id
-    from tests._terminal_answer_pair import B_PATH, meta, transient
+    from tests._terminal_answer_pair import B_PATH, LABEL, meta, transient
 
     engine = registered_review
     if stopped:
         engine.detail["summary"]["state"] = "failed"
-    engine.final = "Detailed words. " * 4096 + "\n" + engine.final
+    engine.final = json.dumps([{**LABEL, "reason": "Detailed words. " * 4096}])
     engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
     engine.files[B_PATH] = engine.final.encode()
     engine.errors[B_PATH] = transient()
@@ -890,8 +890,8 @@ def test_commit_reference_projects_only_its_saved_stop_evidence(tmp_path, regist
     from types import SimpleNamespace
 
     from ouroboros import review_ledger, review_pause
-    from ouroboros.review_seat_outcome import read_commit_stop_checkpoints
     from ouroboros.review_session_custody import reread_stopped_output
+    from ouroboros.review_state_custody import commit_stop_checkpoints
     from ouroboros.tools.commit_gate import _recorded_review, settle_commit_review_ledger
     from ouroboros.tools.git_review_cycle import _review_custody_pending
     from ouroboros.tools.registry import ToolContext
@@ -918,14 +918,14 @@ def test_commit_reference_projects_only_its_saved_stop_evidence(tmp_path, regist
     seat = {"seat_id": slot.slot_id, "operation_id": actor["operation_id"], "status": "error"}
     attempt = SimpleNamespace(task_id=request.task_id, triad_raw_results=[actor], scope_raw_result={}, review_record_id=record_id)
     record, result = {"rows": [seat]}, {"rows": [seat.copy()]}
-    read_commit_stop_checkpoints(tmp_path, attempt, record, result)
+    commit_stop_checkpoints(tmp_path, attempt, record, result)
     assert "stopped_outputs" not in result
     engine.errors.clear()
     reread_stopped_output(tmp_path, actor)
     reads = engine.reads[:]
-    read_commit_stop_checkpoints(tmp_path, attempt, {"rows": [{**seat, "operation_id": "elsewhere"}]}, result)
+    commit_stop_checkpoints(tmp_path, attempt, {"rows": [{**seat, "operation_id": "elsewhere"}]}, result)
     assert "stopped_outputs" not in result
-    read_commit_stop_checkpoints(tmp_path, attempt, record, result)
+    commit_stop_checkpoints(tmp_path, attempt, record, result)
     [evidence] = result["stopped_outputs"]
     assert evidence["text"] == engine.final and not evidence["votes"] and result["rows"] == [seat]
     bound_record, handback = _recorded_review(ctx, attempt)
@@ -987,7 +987,7 @@ def test_registration_keeps_a_live_blockers_earlier_report_owed_after_its_vote(t
         invocation = {**invocation_state(tmp_path, run.invocation_id), "invocation_id": run.invocation_id}
         # The old answer checkpoint still carries its transient gap after archival; the later receipt says none.
         assert owed_earlier_source(tmp_path, run, invocation, actor.recovery_binding,
-                                   saved["message"]["earlier_assistant_output"], gateway=engine) == {}
+                                   saved["message"]["earlier_assistant_output"]) == {}
     assert engine.reads == reads and len(engine.start_requests) == 1 and len(ledger_rows(tmp_path)) == (2 if adopted else 1)
 
 
@@ -1050,7 +1050,7 @@ def test_system_review_record_keeps_the_exact_report_or_ended_run_evidence(tmp_p
     delivered = delivery in {"report", "late-observation"}
     assert result["report_delivered"] is delivered
     record = load_record(tmp_path, result["record_id"])
-    assert result["usage"].get("system_review_producer"), custody.run(tmp_path, "run-1")
+    assert result["usage"].get("system_review_producer")
     assert record["rows"][0]["system_review_producer"] == result["usage"]["system_review_producer"]
     op = result["usage"]["system_review_producer"]["operation_id"]
     manifest, prompt, _ = read_call_payload(tmp_path, task_id=ctx.task_id, call_id=f"{op}_prompt")

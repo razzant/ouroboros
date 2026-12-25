@@ -99,7 +99,7 @@ target changes in with a normal merge, or coordinate a replacement with a
 maintainer. Any update invalidates earlier review evidence.
 
 Leave `VERSION`, the project version in `pyproject.toml`, the editable root in
-`uv.lock`, the version in `web/package.json`, `GATEWAY_CONTRACT_VERSION`, the README
+`uv.lock`, the version in `web/package.json` and `web/package-lock.json`, `GATEWAY_CONTRACT_VERSION`, the README
 badge and Version History, the named installer links in README and both install
 pages, the Architecture version header, and release tags unchanged.
 Between releases `VERSION` is one fixed `X.Y.Z-alpha.0` development marker that no

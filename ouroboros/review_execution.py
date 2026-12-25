@@ -482,7 +482,6 @@ def review_session_output_schema(surface: str, shape: str = "") -> Optional[Dict
 from ouroboros.review_verdict_extraction import (  # noqa: F401 — re-exported seam surface
     _EXTRACT_MAX_CHARS,
     _extract_verdict_via_light_model,
-    _strictly_parseable,
     canonicalize_session_verdict, successful_ask_answer, verdict_disclosure,
 )
 

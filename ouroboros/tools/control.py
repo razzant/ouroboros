@@ -182,10 +182,11 @@ _SCHEDULE_SUBAGENT_DESCRIPTION = (
     # The default child reads; only a write_surface value below makes it acting. Both words stay in this lead,
     # which is all a custom projection without parameter prose shows of that choice.
     "Default native READ-ONLY: repo/data/history, web/browser; no other writes or shell/review/runtime/skills. "
-    "workspace_root: existing (default yours; omit for genesis). "
+    "workspace_root: existing (default mine; omit for genesis). "
     f"Owner picks computer. input_files: read-only file/git_range {STAGED_INDEX}. "
-    "ACTING write_surface: self_worktree (Git root) isolates eligible files incl. uncommitted (integrate_subagent_patch); "
-    "external_workspace shares write_root or workspace_root (match if both), else new Git tree; "
+    "ACTING write_surface: self_worktree (Git only) isolates eligible files incl. uncommitted (integrate_subagent_patch); "
+    "external_workspace shares write_root or workspace_root (match if both), else my folder, else a new Git tree; "
+    "in Git both take the worktree root, never a subfolder; "
     "genesis: own empty durable Git repo. Harness copies: integrate_delegated_patch. "
     "Non-acting sessions: private evidence-only copies, configured access or access='readonly'. "
     # The input choice stays here for the same reason: the ordinary choice first, then the deliberate exception.
@@ -194,8 +195,7 @@ _SCHEDULE_SUBAGENT_DESCRIPTION = (
     "First session start: persistent=owner's verbatim opt-in; whole knowledge_notes even declared. "
     "API: knowledge_read addresses. Reselect; []/omit for none. "
     "Cyber: bounded review/skill/runtime. Same-round starts overlap. Either input risks a full cold prefix write. "
-    "Native: message any task in-tree; set interim reports, recipients, when to stop. "
-    "delegate_start(subagent_id=id,continue_from=run,prompt='') may redo work."
+    "Native: message any task in-tree; set interim reports, recipients, when to stop."
 )
 
 
@@ -315,9 +315,7 @@ def _finish_task_entry() -> ToolEntry:
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["finish", "stop"]}, "answer": {"type": "string", "description": "Complete answer with corrections; a child reports to its parent, a root replies in its owner chat or Presence conversation, as context names. [words](row:…) by memory_read's address: the app opens that row, Telegram shows words."},
             "answer_sha256": {"type": "string", "description": "Exact offered retained or whole held response hash."},
-            "rationale": {"type": "string", "description": "For stop, what remains unfinished, whose step it is and why you end now; for a finish with pending_review=finish (required there) or over reviewers' findings, why you accept it now. The owner reads it on the task row."}, "acceptance_subject": {"type": "object", "properties": {"owner_source_sha256": {"type": "string"},
-                "effective_criteria": {"type": "string"}, "material_tool_indices": {"type": "array", "items": {"type": "integer"}},
-            }, "required": ["owner_source_sha256"]},
+            "rationale": {"type": "string", "description": "For stop, what remains unfinished, whose step it is and why you end now; for a finish with pending_review=finish (required there) or over reviewers' findings, why you accept it now. The owner reads it on the task row."},
             "pending_review": {"type": "string", "enum": ["wait", "finish"], "description": "For a finish while your result's review still runs: wait (the default) for its verdict, or, where offered, finish now with a rationale saying why; the result then shows Done with warnings and the reviewers' late verdict is kept for you. A stop waits for nothing and this has no effect on it: to wait for a review of yours that still runs, do not end; collect it with its review_reference, a $0 call that waits for seats still running in this process; after a restart it returns what is recorded, possibly still pending."},
             "swarm_comparison": {"type": "string", "description": "Optional solo-versus-swarm comparison in your own words, attributed to you separately from measured tree facts."},
             "silent": {"type": "boolean", "default": False, "description": "Send no message where allowed above (wake_silent); see tool description."},
@@ -745,5 +743,6 @@ from ouroboros.tools.control_task_results import (  # noqa: E402, F401 -- intent
 # _schedule_task and HIDDEN_LEGACY_SCHEDULE_PARAMS above (the moved spans own
 # the definitions; the attribute consumer reads it off the registered handler).
 setattr(_schedule_task, "_hidden_legacy_params", HIDDEN_LEGACY_SCHEDULE_PARAMS)
+setattr(_finish_task, "_hidden_legacy_params", ("acceptance_subject",))  # an older transcript still asks for it
 
 from ouroboros.tools.control_relay import _tell_task

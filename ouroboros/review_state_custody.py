@@ -142,6 +142,31 @@ def _end_stop_read_hold(item: "CommitAttemptRecord") -> bool:
     return True
 
 
+def commit_stop_checkpoints(root: Any, attempt: Any, record: Dict[str, Any], result: Dict[str, Any]) -> None:
+    """Show at this commit review's exact seats the stopped output a later read saved for them
+    (``review_seat_outcome.keep_stopped_output``), without collecting from the engine. This optional evidence cannot
+    hide the verdict or the frozen test exhibit."""
+    from ouroboros.review_seat_outcome import read_stopped_output
+
+    try:
+        addressed = {(row.get("seat_id"), row.get("operation_id")) for row in record.get("rows") or ()
+                     if isinstance(row, dict) and row.get("operation_id")}
+        for row in _attempt_review_roster_rows(attempt) if addressed and attempt else ():
+            binding = row.get("recovery_binding") or {}
+            seat = (binding.get("slot_id"), binding.get("operation_id"))
+            if (seat not in addressed or binding.get("task_id") != attempt.task_id or row.get("operation_id") != seat[1]
+                    or ((row.get("usage") or {}).get("partial_output") or {}).get("retry") != "transient"):
+                continue
+            try:
+                saved = read_stopped_output(root, binding)
+            except (OSError, TypeError, ValueError):
+                continue  # The existing duty and the recorded stop remain.
+            if saved is not None:
+                result.setdefault("stopped_outputs", []).append({"seat_id": seat[0], "operation_id": seat[1], **saved})
+    except (AttributeError, OSError, TypeError, ValueError):
+        log.debug("Saved stop evidence could not be projected", exc_info=True)
+
+
 def counted_roster_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The seats whose answers count for the verdict: every row but an additional adviser's."""
     return [row for row in rows if not (row.get("additional") or (row.get("review_plan") or {}).get("additional"))]

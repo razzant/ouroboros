@@ -12,7 +12,6 @@ import pytest
 
 from ouroboros import mcp_client
 from ouroboros.tools.registry import ToolRegistry
-from ouroboros.tools.tool_result import TOOL_CODE_SPECS
 
 
 @pytest.fixture
@@ -39,7 +38,7 @@ def _assert_unknown(text):
     assert "side effects may already have happened" in text
     assert "remote cancellation is not confirmed" in text
     assert "server-specific status/read" in text
-    assert "before retrying" in text
+    assert "to reconcile the operation before retrying" in text
 
 
 def _trace(result):
@@ -129,7 +128,6 @@ def test_timeout_disclosure_survives_registry_and_status_read(
                 {"tool_result_meta": {**result.meta, "backend_settled": False}},
             ):
                 assert not _prior_tool_allows_quota_continue({**trace, **mismatch}), mismatch
-    assert "reconcile" in TOOL_CODE_SPECS["MCP_TIMEOUT"].recovery
     expected = ["op-667"] if timeout_phase == "after_effect" else []
     assert effects == expected
     assert len(calls) == len(expected)  # No implicit replay after timeout.

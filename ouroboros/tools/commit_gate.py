@@ -15,13 +15,13 @@ from ouroboros.preflight_receipts import commit_test_run, exhibit_handback, pass
 from ouroboros.review_cycles import (REASON_REVIEW_CYCLES_EXHAUSTED, allowance_field, allowance_words,
                                      code_review_allowance, paid_review_pool, review_max_cycles)
 from ouroboros.review_owner_custody import stamp_paid_review_owner
-from ouroboros.review_projection import commit_stop_checkpoints, seat_verdicts
+from ouroboros.review_projection import seat_verdicts
 from ouroboros.review_state import (
     _attempt_has_active_review_custody,
     review_participation,
     infer_review_phase,
 )
-from ouroboros.review_state_custody import keep_commit_stop_read
+from ouroboros.review_state_custody import commit_stop_checkpoints, keep_commit_stop_read
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.review_change_custody import readers_frozen as _readers_frozen
 from ouroboros.tools.review_helpers import cyber_review_authority

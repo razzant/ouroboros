@@ -336,17 +336,17 @@ def _paid_words(text: str, sent: bool) -> str:
 
 
 def slot_wait_note(emit_progress: Optional[Callable[[str], Any]], usage: Any = None) -> Callable[[float, bool], None]:
-    """What a send waiting in the install's own queue gives its work (``model_concurrency.slot_wait_notes``): the
-    words that nothing was sent or charged and the work keeps its model; and, when the send gets its slot, the
-    seconds it stood in line, added to the work's own count for its next facts line."""
-    def note(waited_sec: float, admitted: bool = False) -> None:
+    """What a send waiting in the install's own queue, or for its Claudexor engine (``why``), gives its work
+    (``model_concurrency.note_wait``): the words that nothing was sent or charged and the work keeps its model; and,
+    when the send gets its slot, the seconds it stood in line, added to the work's own count for its next facts line."""
+    def note(waited_sec: float, admitted: bool = False,
+             why: str = "This request is waiting in the model queue under Requests at once per model") -> None:
         if admitted:
             if isinstance(usage, dict):
                 usage[SLOT_WAITED_KEY] = float(usage.get(SLOT_WAITED_KEY) or 0.0) + waited_sec
         elif emit_progress is not None:
             waited = f"{waited_sec / 60.0:.0f} min so far; " if waited_sec >= 60 else ""
-            emit_progress("🌐 This request is waiting in the model queue under Requests at once per model "
-                          f"({waited}nothing sent, $0) and keeps its model.")
+            emit_progress(f"🌐 {why} ({waited}nothing sent, $0) and keeps its model.")
     return note
 
 
@@ -955,6 +955,8 @@ def _provider_terminal_text(
                  and origin.get("source") in TECHNICAL_CANCEL_SOURCES else f"The owner requested {action}")
         waited = f" The wait ended after {waited_sec / 60.0:.1f} min;" if waited_sec else ""
         subject = ("the primary provider was refusing requests" if wait_cause in PRIMARY_REFUSAL_KINDS
+                   else "the queue under Requests at once per model could not start the last request"
+                   if wait_cause == "transport_unavailable" and not unknown and capacity_refusal(accumulated_usage)
                    else "the local Claudexor engine was not answering" if engine_unanswered(accumulated_usage)
                    else "sending to its server engine was not confirmed or could not be checked" if consent_unconfirmed(accumulated_usage)
                    else "requests were not reaching the provider" if wait_cause == "transport_unavailable"
@@ -1060,7 +1062,7 @@ def _provider_terminal_text(
                          else f"A model request ended with {_failure_words(kind)}.")
             if failure.get("provider_code") == "tool_exchange_refused":  # a 4xx: the deciding record's own, as above
                 from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS  # after the server's quote
-                diagnosis += (provider_failure_hint(accumulated_usage, failure=failure) + TOOL_EXCHANGE_WORDS).rstrip()
+                diagnosis = (provider_failure_hint(accumulated_usage, failure=failure) + TOOL_EXCHANGE_WORDS).strip()
             return (f"⚠️ {diagnosis} Any files written so far are preserved."
                     + request_window_fact(accumulated_usage, round_idx=round_idx) + held)
     custody = failure.get("attempt_custody_state")
@@ -1498,6 +1500,15 @@ def emit_route_notice(accumulated_usage: Dict[str, Any], emit_progress: Optional
         accumulated_usage.pop("_route_cautions_pending", None)
 
 
+def _tried_words(refusal: Dict[str, Any]) -> str:
+    """What a refusal's own record says of the other accounts and of the spare models."""
+    rotation, tried = refusal.get("account_rotation") or {}, ", ".join(refusal.get("fallbacks_tried") or [])
+    # Only the engine's own pool verdict proves every account; any other stop claims nothing.
+    accounts = (" The engine reports every compatible account blocked." if rotation.get("pool_exhausted") else
+                f" Account rotation stopped ({rotation.get('stop')}); other accounts are unproven." if rotation else "")
+    return accounts + (f" Configured fallbacks tried without an answer: {tried}." if tried else "")
+
+
 def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | None = None) -> str:
     """Explain whether retrying later is likely to help."""
     kind = kind if kind is not None else str(accumulated_usage.get("_last_llm_error_kind") or "").strip()
@@ -1516,35 +1527,26 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
     if kind == "transport_unavailable":
         return _paid_words(" The request did not reach the provider (typed pre-dispatch failure, $0 spent); the exact cause "
                            "is in the durable llm_api_error event.", mixed_call(deciding_failure(accumulated_usage)))
-    if (accumulated_usage.get("resource_refusal") or {}).get("reason") == "unavailable" or (
+    refusal = accumulated_usage.get("resource_refusal") or {}
+    if (unavailable := refusal.get("reason") == "unavailable") or (
             accumulated_usage.get("_last_llm_resource_refusal") == "unavailable"):
-        reset = str(accumulated_usage.get("_last_llm_reset_at") or "")
+        reset = str((refusal.get("reset_at") if unavailable else accumulated_usage.get("_last_llm_reset_at")) or "")
         return (" No configured account could serve this request; quota exhaustion was not established."
-                + (f" The engine reported a reset time of {reset}; availability remains unconfirmed." if reset else ""))
+                + (f" The engine reported a reset time of {reset}; availability remains unconfirmed." if reset else "")
+                + (_tried_words(refusal) if unavailable else ""))  # another refusal's record lends nothing
     if reported_failure_cause(accumulated_usage.get("_last_llm_failure") or {}) in STREAM_403_WORDS:
         return ""
     if kind == "subscription_window_exhausted":
         reset_at = str(accumulated_usage.get("_last_llm_reset_at") or "").strip()
         when = f" It resets at {reset_at}." if reset_at else ""
-        refusal = accumulated_usage.get("resource_refusal")
         if not refusal:
             return (
                 " The subscription window for the delegated route is spent. This is "
                 f"TRANSIENT, not a billing refusal — waiting cures it.{when} Nothing sleeps to that reset."
             )
-        rotation, tried = refusal.get("account_rotation") or {}, ", ".join(refusal.get("fallbacks_tried") or [])
-        # Only the engine's own pool verdict proves every account; any other stop claims nothing.
-        accounts = (" The engine reports every compatible account blocked." if rotation.get("pool_exhausted") else
-                    f" Account rotation stopped ({rotation.get('stop')}); other accounts are unproven."
-                    if rotation else "")
-        subject = ("No managed account can currently serve this model route (an engine-dated pool refusal, "
-                   "not quota)" if refusal.get("reason") == "unavailable"
-                   else "The subscription quota for this model route is spent")
         return (
-            f" {subject}. This is "
-            f"TRANSIENT, not a billing refusal — waiting cures it.{when}{accounts}"
-            f"{f' Configured fallbacks tried without an answer: {tried}.' if tried else ''} Nothing "
-            "more was sent, and nothing sleeps to that reset."
+            " The subscription quota for this model route is spent. This is TRANSIENT, not a billing refusal — "
+            f"waiting cures it.{when}{_tried_words(refusal)} Nothing more was sent, and nothing sleeps to that reset."
         )
     if kind == "bad_request" and str(accumulated_usage.get("_last_llm_provider_code") or "") == "invalid_continuation":
         # The generic bad_request sentence below blames the caller's transcript,
@@ -1586,15 +1588,4 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
                                          code=str(failure.get("provider_code") or "")):
             if hint := api_connection_recovery_hint(failure):
                 return hint
-    detail = str(accumulated_usage.get("_last_llm_error") or "").lower()
-    if "prefill" in detail or "conversation must end with a user message" in detail:
-        return (
-            " This looks like a client-side transcript-shape error, not a "
-            "provider outage; retrying the same input will not help."
-        )
-    if "provider returned incomplete response" in detail or "finish_reason=null" in detail:
-        return (
-            " The provider returned incomplete responses repeatedly; this may "
-            "be transient, but it can also indicate malformed client input."
-        )
     return ""  # no claim of an automatic retry: nothing resumes a failed task by itself

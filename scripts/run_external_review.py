@@ -722,7 +722,8 @@ def _pinned_default_panel_view(profile: str, operator_env: dict | None = None):
     if operator_env is None:
         operator_env = dict(os.environ)
         drop_projection(operator_env)
-    projected = {key: operator_env[key] for key in ALL_PROVIDER_CREDENTIAL_KEYS if operator_env.get(key, "").strip()}
+    projected = {key: operator_env[key] for key in (*ALL_PROVIDER_CREDENTIAL_KEYS, "GIGACHAT_ACCESS_TOKEN")  # no setting
+                 if operator_env.get(key, "").strip()}
     with settings_read_environ(projected):
         settings = config.settings_of_document(raw)
     settings = apply_runtime_provider_defaults(settings)[0]
@@ -1509,9 +1510,8 @@ def _operator_lane(args, host_ctx, commit_message: str, *, goal: str, scope: str
     ctx, checkout = host_ctx, None
     t0 = time.time()
     with contextlib.ExitStack() as stack:
-        if args.no_isolated_checkout:
-            stack.enter_context(operator_review_scope(spec.root))
-        else:
+        stack.enter_context(operator_review_scope(spec.root if args.no_isolated_checkout else ""))
+        if not args.no_isolated_checkout:
             try:
                 frozen = stack.enter_context(isolated_checkout(host_ctx, spec, retain=lambda: retained))
             except Exception as exc:

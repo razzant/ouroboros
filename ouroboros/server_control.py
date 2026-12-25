@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import multiprocessing
+import operator
 import os
 import json
 import pathlib
@@ -30,6 +32,10 @@ _PANIC_INPUTS: dict = {}  # a data folder's pinned path (``panic_root``) -> its 
 _PANIC_ROOTS: dict = {}  # a data folder's spelling -> its real path, pinned before any request is served
 _PANIC_INPUTS_LOCK = threading.Lock()
 _PANIC_PUBLISHED = threading.Condition(_PANIC_INPUTS_LOCK)  # wakes an acknowledgement asking before its publication
+_PANIC_EXIT_CODE = 99  # config.PANIC_EXIT_CODE: Panic imports nothing before its stop
+# In a launcher or a starting server an owner Panic asks by the installation's records may have to load first: the
+# exit waits this long, from the first request, for such a step alone.
+_PANIC_LOAD_SEC = 3.0
 
 
 class _PanicInput:
@@ -332,8 +338,9 @@ class PanicIngress:
     def invalidate_owner(self) -> None:
         self._owner = [False, None]
 
-    def request(self, text: str, *, source="web", user_id=0, chat_id=0, evidence=None, data_dir=None) -> bool:
-        """``data_dir``: the door's data folder, whose publication it confirms (default: this door's). The stop is
+    def request(self, text: str, *, source="web", user_id=0, chat_id=0, evidence=None, data_dir=None) -> bool | None:
+        """Whether the stop runs; None for a phone while who the owner is is not known: the same press can come again.
+        ``data_dir``: the door's data folder, whose publication it confirms (default: this door's). The stop is
         bound to this door's own folder; a press for another one takes that folder to it (``stop(folder)``), so its
         input, its stop and its controls keep one (#5015)."""
         if self._stop is None or read_command(text).name != "/panic":
@@ -343,8 +350,10 @@ class PanicIngress:
         pair = self._owner[1]
         if source != "web":
             positive = type(user_id) is int and type(chat_id) is int and user_id > 0 and chat_id > 0
-            if pair is None or not positive or (pair is not _EXTERNAL_OWNER_FREE and pair != (user_id, chat_id)):
+            if not positive or pair not in (None, _EXTERNAL_OWNER_FREE, (user_id, chat_id)):
                 return False
+            if pair is None:
+                return None
         global _restart_stop_requested
         # Claim termination before the callback is scheduled: the restart
         # watcher must leave Panic time to persist its stop even if it runs first.
@@ -354,7 +363,7 @@ class PanicIngress:
         # Do not wait for the supervisor, the chat ingress lock, a fresh state
         # read, or a shared executor slot. Existing emergency owners do the stop.
         try:
-            threading.Thread(target=stop, name="panic-ingress", daemon=True).start()
+            threading.Thread(target=lambda: _stop_or_exit(stop, root), name="panic-ingress", daemon=True).start()
             started = True
         except Exception:
             started = False
@@ -364,6 +373,11 @@ class PanicIngress:
         except Exception:
             import logging
             logging.getLogger(__name__).exception("Panic input publication unavailable")
+        if not started:
+            # Acceptance is irrevocable: the restart watcher already yields to us. Where no thread starts, the evidence
+            # below could only log its own failure, and a hung log would hold the stop.
+            _stop_or_exit(stop, root)
+            return True
         try:
             from ouroboros.config import resolve_data_dir
             from ouroboros.panic_source import record_source
@@ -373,30 +387,47 @@ class PanicIngress:
         except Exception:
             import logging
             logging.getLogger(__name__).exception("Panic source recording unavailable")
-        if not started:
-            # Acceptance is irrevocable: the restart watcher already yields to us.
-            stop()
         return True
 
 
-def request_panic(bridge, text: str, *, startup_owner_command=None, evidence=None,
-                  source="web", user_id=0, chat_id=0, data_dir=None) -> bool:
-    """Accept an emergency through its owner, never ordinary command admission.
+def _stop_or_exit(stop, root: pathlib.Path | None) -> None:
+    """An accepted Panic ends this process even where its stop raises before it can: every other exit already
+    yields to it (``exit_after_shutdown``). Its input is saved first, within its bound, or the next start would
+    resume the work this stop never reached."""
+    try:
+        stop()
+    except BaseException:
+        try:
+            _panic_input_saved(root)
+        finally:
+            os._exit(_PANIC_EXIT_CODE)
 
-    Only authenticated web ingress may use the startup callback. External
-    senders need the bridge's positively bound owner pair even during startup,
-    or a slot the door observed positively free (``PanicIngress``).
+
+def request_panic(bridge, text: str, *, startup_owner_command=None, evidence=None,
+                  source="web", user_id=0, chat_id=0, data_dir=None) -> bool | None:
+    """Accept an emergency through its owner, never ordinary command admission. None: ``PanicIngress.request``.
+
+    External senders need the bridge's positively bound owner pair, or a slot the
+    door observed positively free (``PanicIngress``). Before the chat opens the
+    startup callback serves both; for an external sender it reads the pair once.
     ``data_dir``: the door's data folder, whose publication it confirms (the bridge's door's and the startup
     callback's); either stop takes it too, so its own writes and drain stay there (#5015).
     """
     panic = getattr(bridge, "panic", None)
     identity = {"source": source, "user_id": user_id, "chat_id": chat_id}
-    if panic is not None and panic.request(text, evidence=evidence, data_dir=data_dir, **identity):
-        return True
-    if source != "web" or not callable(startup_owner_command):
-        return False
+    stops = None if panic is None else panic.request(text, evidence=evidence, data_dir=data_dir, **identity)
+    if stops or (source != "web" and panic is not None) or not callable(startup_owner_command):
+        return stops
     action = startup_owner_command(text, send_kwargs={"broadcast": False}, data_dir=data_dir)
-    return action is not None and PanicIngress(action, data_dir).request(text, evidence=evidence)
+    if action is None:
+        return False
+    door = PanicIngress(action, data_dir)
+    if source != "web":
+        with contextlib.suppress(Exception):  # an unreadable pair stays unknown, and this door refuses
+            from supervisor.state import read_state
+
+            door.observe_owner(read_state(data_dir).projection())
+    return door.request(text, evidence=evidence, **identity)
 
 
 def restart_arguments(environ) -> tuple[str, ...]:
@@ -489,6 +520,8 @@ def restart_current_process(
         from ouroboros.config import DATA_DIR
         from ouroboros.process_custody import spawn_supervised
 
+        if _restart_stop_requested:
+            return  # accepted since: Panic owns the exit, and no successor is started for it to find and stop
         # Hold publication across Popen and custody: an early child must read
         # the completed receipt, never consume its token before it is bound.
         with handoff_context as (parent, handoff), delegate_recovery.direct_restart_transaction(
@@ -784,13 +817,17 @@ def _finish_record_handoffs(deadline: float | None) -> None:
 
 def execute_panic_stop(
     consciousness: Any,
-    kill_workers_fn,
     *,
     data_dir: pathlib.Path,
     panic_exit_code: int,
     log: Any,
 ) -> None:
     """Request owned emergency stops, write panic flag, hard-exit; disclose unknowns.
+
+    Every owner is reached inside its own attempt, its module included: a broken, absent or slow one costs its own
+    stop, never another's or the exit. Nothing is loaded before the first requests. An owner whose handles live in
+    this process is looked up, never imported (``held``): one never loaded here holds nothing. One that reads the
+    installation's records loads on its own thread.
 
     The main and Host Service listeners belong to this process: the final hard
     exit closes them, so no port is swept and an unrelated listener on a
@@ -803,8 +840,8 @@ def execute_panic_stop(
     so that Job is not a Panic backstop.
     Unconfirmed shutdown remains disclosed with custody retained; names or
     recycled descriptor ports never authorize signalling an unrelated process.
-    A managed execution domain's dedicated containers are killed by the identity
-    this generation measured (``execution_domain``); their settlement only reports.
+    A managed execution domain's dedicated containers are killed by the names its
+    administrator gave them (``execution_domain``); their settlement only reports.
     A remote engine's open runs, starts without a run id (looked up by their task group on
     the recorded store) and model operations get one best-effort stop each on their own
     thread, never joined and never ahead of a local kill. Beside the census, the SSH
@@ -823,12 +860,10 @@ def execute_panic_stop(
     except Exception:
         pass
     try:
-        import threading
-        import time
+        loading_until, loaded = time.monotonic() + _PANIC_LOAD_SEC, frozenset(sys.modules)
+        request_threads, loading = [], []
 
-        request_threads = []
-
-        def attempt(name, fn, *, settle=False, native=False, join_request=True):
+        def attempt(name, fn, *, loads="", settle=False, native=False, join_request=True):
             def run():
                 try:
                     value = fn()
@@ -851,68 +886,46 @@ def execute_panic_stop(
             except Exception as exc:
                 (settlements if settle else requests)[name] = {"requested": False, "error": str(exc)}
                 return  # failure of one owner cannot skip the remaining native children
-            if not settle and join_request:
+            if loads and loads not in loaded:  # as Panic found it: a module another step is importing now is no owner yet
+                loading.append(thread)
+            elif not settle and join_request:
                 request_threads.append(thread)
 
-        from ouroboros.gateway.history_reader import reader as history_reader
-        from ouroboros.startup_historical_audit import audit
+        def held(module, stop, *args, **kwargs):
+            owner = sys.modules.get(module)  # not an import: one still in flight is not waited for either
+            return None if owner is None else operator.attrgetter(stop)(owner)(*args, **kwargs)
 
-        attempt("room-history-reader", history_reader.stop, native=True)
-        attempt("startup-audit", audit.stop, native=True)
-        from ouroboros.maintenance import child as maintenance_child
-
-        attempt("maintenance", maintenance_child.stop, native=True)
-        from ouroboros.storage import count as storage_count
-
-        attempt("storage-count", storage_count.stop, native=True)
-        from ouroboros.storage_free import free as storage_free
-
-        attempt("storage-free", storage_free.stop, native=True)
-        import multiprocessing
-
-        from ouroboros.claudexor_daemon import get_owned_daemon
-        from ouroboros.execution_domain import panic_request, panic_scope, panic_settle
-        from ouroboros.extension_companion import panic_kill_all
-        from ouroboros.local_model import get_manager
-        from ouroboros.peer_ssh import panic_stop_peer_ssh
-        from ouroboros.tools.services import kill_all_services
-        from ouroboros.tools.shell import kill_all_tracked_subprocesses
-        from ouroboros.workspace_executor import kill_all_foreground
-        from supervisor import workers  # noqa: F401 — initialize the facade before its lifecycle leaf in a cold launcher
-        from supervisor.worker_pool_lifecycle import kill_worker_tree
-
+        attempt("room-history-reader", lambda: held("ouroboros.gateway.history_reader", "reader.stop"), native=True)
+        attempt("startup-audit", lambda: held("ouroboros.startup_historical_audit", "audit.stop"), native=True)
+        attempt("maintenance", lambda: held("ouroboros.maintenance", "child.stop"), native=True)
+        attempt("storage-count", lambda: held("ouroboros.storage", "count.stop"), native=True)
+        attempt("storage-free", lambda: held("ouroboros.storage_free", "free.stop"), native=True)
         # Singleton creation can wait on a startup lock; only already-owned handles
         # belong to this immediate phase. Unknown attachments stay explicitly unproved.
-        model = attempt("local-model", lambda: get_manager(create=False), native=True)
-        daemon = attempt("daemon", lambda: get_owned_daemon(create=False), native=True)
+        model = attempt("local-model", lambda: held("ouroboros.local_model", "get_manager", create=False), native=True)
+        daemon = attempt("daemon", lambda: held("ouroboros.claudexor_daemon", "get_owned_daemon", create=False), native=True)
         if model is not None:
             attempt("local-model", lambda: model.panic_stop(request_only=True))
         if daemon is not None:
             attempt("daemon", lambda: daemon.panic_stop(request_only=True))
-        elif requests.get("daemon") is None:
-            requests["daemon"] = {"requested": False, "error": "no captured daemon identity"}
-            # Early tray Panic can precede this process's daemon manager. The
+        else:
+            requests["daemon"] = requests.get("daemon") or {"requested": False, "error": "no captured daemon identity"}
+            # Early tray Panic can precede this process's daemon manager, or its lookup failed. The
             # retained installation daemon still has measured ledger custody;
             # request its stop now, not only after asynchronous CLI settlement.
-            from ouroboros.claudexor_daemon import CUSTODY_PURPOSE
-            from ouroboros.process_custody import stop_ledgered_processes
-
-            attempt("retained-daemon", lambda: stop_ledgered_processes(
-                data_dir, {CUSTODY_PURPOSE}, timeout_sec=0))
-        domain = panic_scope()  # a managed execution domain's own containers, by measured identity, unwaited
-        if domain:
-            attempt("execution-domain", panic_request)
-        attempt("commands", lambda: kill_all_tracked_subprocesses(request_only=True))
-        attempt("executors", lambda: kill_all_foreground(data_dir, request_only=True))
-        attempt("services", lambda: kill_all_services(data_dir, request_only=True))
-        attempt("companions", lambda: panic_kill_all(request_only=True))
-        attempt("peer-ssh", lambda: panic_stop_peer_ssh(request_only=True))
+            attempt("retained-daemon", lambda: _retained_daemon_panic_step(data_dir), loads="ouroboros.process_custody")
+        managed = bool(os.environ.get("OUROBOROS_DEPLOYMENT_POLICY", "").strip())
+        if managed:  # an execution domain's own containers, by their declared names, each asked unwaited
+            attempt("execution-domain", lambda: _domain_panic_step(attempt), loads="ouroboros.execution_domain")
+        attempt("commands", lambda: held("ouroboros.tools.shell_process", "kill_all_tracked_subprocesses", request_only=True))
+        attempt("executors", lambda: held("ouroboros.workspace_executor", "kill_all_foreground", data_dir, request_only=True))
+        attempt("services", lambda: held("ouroboros.tools.services", "kill_all_services", data_dir, request_only=True))
+        attempt("companions", lambda: held("ouroboros.extension_companion", "panic_kill_all", request_only=True))
+        attempt("peer-ssh", lambda: held("ouroboros.peer_ssh", "panic_stop_peer_ssh", request_only=True))
         attempt("restart-successor", stop_restart_successor)
-        from ouroboros.launch_custody import panic_stop_kept
-
         # A kept launch whose worker retired: no worker tree or Popen here reaches it, and on
         # macOS a platform binary hides its markers from the census below.
-        attempt("kept-services", lambda: panic_stop_kept(data_dir))
+        attempt("kept-services", lambda: _kept_services_panic_step(data_dir), loads="ouroboros.launch_custody")
         # Remote engines: one best-effort stop each, on its own thread, imported there (a broken remote module ends
         # that attempt only) and never joined: its custody reads and intent writes hold up no local settlement.
         attempt("remote-engines", lambda: _remote_panic_step(data_dir), join_request=False)
@@ -922,16 +935,15 @@ def execute_panic_stop(
         # marker and is one more owned stop. The durable pending record is written first, so
         # whatever this process cannot finish before the hard exit is completed by the
         # launcher or the next start. Never a condition for the exit, never a wait.
-        from ouroboros.process_scope import panic_scope_census
-
-        attempt("scope-census", lambda: panic_scope_census(data_dir))
+        attempt("scope-census", lambda: _scope_census_panic_step(data_dir), loads="ouroboros.process_scope")
         # Beside it, the SSH forwards the process ledger names, by measured identity: a platform ssh can hide its
         # marker from the census, and a removed connection's forward is still this installation's to stop.
-        attempt("remote-engines", lambda: _remote_panic_step(data_dir, settle=True), settle=True)
+        attempt("remote-engines", lambda: _remote_panic_step(data_dir, settle=True), loads="ouroboros.remote_stops", settle=True)
+        from ouroboros.platform_layer import request_process_tree_kill  # this module's own dependency, loaded with it
+
         children = multiprocessing.active_children()
-        for child in children:
-            attempt(f"child-{child.pid}", lambda child=child: kill_worker_tree(
-                child.pid, panic_process=child), native=True)
+        for child in children:  # a worker's private lifeline request, else its own native tree
+            attempt(f"child-{child.pid}", lambda child=child: request_process_tree_kill(child), native=True)
 
         request_deadline = time.monotonic() + .25
         for thread in request_threads:
@@ -952,14 +964,16 @@ def execute_panic_stop(
             attempt("consciousness", consciousness.stop, settle=True)
         if model is not None:
             attempt("local-model", model.stop_server, settle=True)
-        attempt("daemon", lambda: get_owned_daemon().stop_outcome(), settle=True)
-        if domain:
-            attempt("execution-domain", lambda: panic_settle(data_dir), settle=True)
-        attempt("commands", kill_all_tracked_subprocesses, settle=True)
-        attempt("executors", lambda: kill_all_foreground(data_dir, wait=False), settle=True)
-        attempt("services", lambda: kill_all_services(data_dir, wait=False), settle=True)
-        attempt("companions", panic_kill_all, settle=True)
-        attempt("peer-ssh", lambda: panic_stop_peer_ssh(data_dir), settle=True)
+        attempt("daemon", _daemon_panic_settle, loads="ouroboros.claudexor_daemon", settle=True)
+        if managed:
+            attempt("execution-domain", lambda: _domain_panic_step(attempt, data_dir), settle=True)
+        attempt("commands", lambda: held("ouroboros.tools.shell_process", "kill_all_tracked_subprocesses"), settle=True)
+        attempt("executors", lambda: _executors_panic_settle(data_dir), loads="ouroboros.workspace_executor", settle=True)
+        attempt("services", lambda: _services_panic_settle(data_dir), loads="ouroboros.workspace_executor", settle=True)
+        attempt("companions", lambda: held("ouroboros.extension_companion", "panic_kill_all"), settle=True)
+        attempt("peer-ssh", lambda: _peer_ssh_panic_settle(data_dir), loads="ouroboros.peer_ssh", settle=True)
+        for thread in loading:
+            thread.join(timeout=max(0, loading_until - time.monotonic()))
         # Workers received private lifeline requests above. Root-first tree cleanup
         # here would destroy their local child ownership before those requests run.
         # Queue/custody reconciliation belongs to the following supervisor boot.
@@ -978,6 +992,69 @@ def execute_panic_stop(
             os._exit(panic_exit_code)
 
 
+# The owners Panic asks by the installation's records. Each imports its module itself, inside its own attempt.
+_DAEMON_PURPOSE = "claudexor_daemon"  # ``claudexor_daemon.CUSTODY_PURPOSE``, spelled here: the ledger alone names the engine
+
+
+def _retained_daemon_panic_step(data_dir: pathlib.Path) -> Any:
+    from ouroboros.process_custody import stop_ledgered_processes
+
+    return stop_ledgered_processes(data_dir, {_DAEMON_PURPOSE}, timeout_sec=0)
+
+
+def _daemon_panic_settle() -> Any:
+    from ouroboros.claudexor_daemon import get_owned_daemon
+
+    return get_owned_daemon().stop_outcome()
+
+
+def _kept_services_panic_step(data_dir: pathlib.Path) -> Any:
+    from ouroboros.launch_custody import panic_stop_kept
+
+    return panic_stop_kept(data_dir)
+
+
+def _scope_census_panic_step(data_dir: pathlib.Path) -> Any:
+    from ouroboros.process_scope import panic_scope_census
+
+    return panic_scope_census(data_dir)
+
+
+def _executors_panic_settle(data_dir: pathlib.Path) -> Any:
+    from ouroboros.workspace_executor import kill_all_foreground
+
+    return kill_all_foreground(data_dir, wait=False)
+
+
+def _services_panic_settle(data_dir: pathlib.Path) -> Any:
+    """This process's own services and the recorded ones; without the service tool loaded here, the recorded ones."""
+    if (services := sys.modules.get("ouroboros.tools.services")) is None:
+        from ouroboros import workspace_executor as services
+    return services.kill_all_services(data_dir, wait=False)
+
+
+def _peer_ssh_panic_settle(data_dir: pathlib.Path) -> Any:
+    from ouroboros.peer_ssh import panic_stop_peer_ssh
+
+    return panic_stop_peer_ssh(data_dir)
+
+
+def _domain_panic_step(attempt: Any, settle: pathlib.Path | None = None) -> Any:
+    """The dedicated containers of a managed execution domain, each in an ``attempt`` of its own: Docker answers for one
+    only when that one ended. ``settle``: the folder that records what they did."""
+    from ouroboros.execution_domain import panic_request, panic_scope, panic_settle
+
+    containers, shared = panic_scope()
+    for name in containers:
+        if settle is None:
+            attempt(f"container-{name}", lambda name=name: panic_request(name), loads="ouroboros.execution_domain")
+        else:
+            attempt(f"container-{name}", lambda name=name: panic_settle(settle, name), settle=True)
+    if shared and settle is None:  # in the record written before the exit, with no answer to wait for
+        attempt(f"container-{shared}", lambda: "not asked to stop: the policy does not list this name", native=True)
+    return {"containers": len(containers)}
+
+
 def _remote_panic_step(data_dir: pathlib.Path, *, settle: bool = False) -> Any:
     """Panic's remote-engine steps, each inside its own ``attempt`` thread. ``settle``: the local SSH forwards the
     process ledger names, whatever Settings name now (``remote_stops.close_forwards``; no engine is asked). Else
@@ -987,12 +1064,10 @@ def _remote_panic_step(data_dir: pathlib.Path, *, settle: bool = False) -> Any:
         from ouroboros.remote_stops import close_forwards
 
         return close_forwards(data_dir)
-    from ouroboros import remote_stops
+    from ouroboros.remote_stops import panic_stop_work, remote_configured
 
-    if not remote_stops.remote_configured(data_dir):  # the raw setting, else current custody: nothing remote is opened
+    if not remote_configured(data_dir):  # the raw setting, else current custody: nothing remote is opened
         return {"requested": True, "remote_engines": 0}
-    from ouroboros.remote_stops import panic_stop_work
-
     return panic_stop_work(data_dir)
 
 
@@ -1067,20 +1142,30 @@ def _persist_panic_controls(data_dir: pathlib.Path) -> None:
     """Panic is an owner stop: disable evolution and consciousness as KNOWN controls
     (short lock, never unlocked) in ``data_dir``, the folder its input is saved in, record the
     evolution stop intent, close the campaign (both in that pinned folder too, never the link
-    walked again, #5015) without git cleanup and drop a queued promotion. Each step is independent."""
-    from ouroboros.post_task_evolution import drop_pending_request
-    from supervisor import state
-    from supervisor.evolution_lifecycle import complete_evolution_campaign, record_evolution_stop_intent
+    walked again, #5015) without git cleanup and drop a queued promotion. Each step is independent, its module too."""
+    def controls():
+        from supervisor import state
+
+        return state.update_state_for(data_dir, _panic_controls, confirm=PANIC_CONTROL_KEYS, lock_timeout_sec=0.5)
+
+    def intent():
+        from supervisor.evolution_lifecycle import record_evolution_stop_intent
+
+        return record_evolution_stop_intent("panic", "panic stop", drive_root=data_dir)
+
+    def campaign():
+        from supervisor.evolution_lifecycle import complete_evolution_campaign
+
+        # cleanup_worktree=False: Panic never runs git stash/reset; the flag + boot reconcile own it.
+        return complete_evolution_campaign("panic stop", status="stopped", cleanup_worktree=False, drive_root=data_dir)
+
+    def promotion():
+        from ouroboros.post_task_evolution import drop_pending_request
+
+        return drop_pending_request(data_dir)
 
     failures = []
-    for step in (
-        lambda: state.update_state_for(data_dir, _panic_controls, confirm=PANIC_CONTROL_KEYS, lock_timeout_sec=0.5),
-        lambda: record_evolution_stop_intent("panic", "panic stop", drive_root=data_dir),
-        # cleanup_worktree=False: Panic never runs git stash/reset; the flag + boot reconcile own it.
-        lambda: complete_evolution_campaign("panic stop", status="stopped", cleanup_worktree=False,
-                                            drive_root=data_dir),
-        lambda: drop_pending_request(data_dir),
-    ):
+    for step in (controls, intent, campaign, promotion):
         try:
             if step() is False:
                 failures.append("write returned False")
@@ -1105,5 +1190,5 @@ def _record_unconfirmed_daemon_stop(data_dir: pathlib.Path, exc: BaseException) 
 
     append_jsonl(data_dir / "logs" / "supervisor.jsonl", {
         "ts": utc_now_iso(), "type": "process_stop_unconfirmed",
-        "purpose": "claudexor_daemon", "reason": f"stop raised {type(exc).__name__}",
+        "purpose": _DAEMON_PURPOSE, "reason": f"stop raised {type(exc).__name__}",
     })

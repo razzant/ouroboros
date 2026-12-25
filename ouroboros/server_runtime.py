@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from typing import Awaitable, Callable
 
 from ouroboros.asgi_beat import ASGI_BEAT
-from ouroboros.provider_models import (
-    DIRECT_PROVIDER_DEFAULTS,
-    compute_direct_review_models_fallback,
-    migrate_model_value,
-)
+from ouroboros.provider_models import DIRECT_PROVIDER_DEFAULTS, migrate_model_value
 from ouroboros.config import SETTINGS_DEFAULTS, _parse_model_list
 from ouroboros.utils import utc_now_iso
 
+log = logging.getLogger(__name__)
 
 # The deep-review model key is a RETIRED setting (PR-3): the read seam migrates a
 # stored value into a catalog row, so no provider default is applied to it here.
@@ -30,7 +28,10 @@ _MODEL_ROLE_SETTING_KEYS = {
 # one, plus each provider's current Heavy default), so an old default is not
 # laundered into a new explicit API actor. This retired key is the only place
 # equality with a former default still classifies a value: active model slots
-# keep whatever was saved (``provider_slot_proposals`` fills only absent ones).
+# keep whatever was saved (``provider_slot_proposals`` fills only absent ones),
+# and a model a provider really withdrew answers with that provider's own error.
+# Source: release history, under regression tests; a catalog shows availability,
+# never intent. If stale: an over-broad set clears an owner's choice.
 _SHIPPED_LEGACY_HEAVY_DEFAULTS = frozenset({
     "google/gemini-" + "3.1-flash-lite", "google/gemini-3.5-flash",
     "anthropic/claude-opus-4.6", "anthropic::claude-opus-4-6",
@@ -49,42 +50,6 @@ MODEL_SLOT_KEYS = _ALL_MODEL_SLOT_KEYS = tuple(_MODEL_ROLE_SETTING_KEYS.values()
 # The model roles whose saved value, blank included, beats an operator variable: those slots plus
 # Vision and Consciousness, whose blank is the owner's "use Main" and which take no proposal.
 SAVED_MODEL_ROLE_KEYS = (*MODEL_SLOT_KEYS, "OUROBOROS_MODEL_VISION", "OUROBOROS_MODEL_CONSCIOUSNESS")
-_SCOPE_REVIEW_LEGACY_DEFAULTS = frozenset({
-    "",
-    "anthropic/claude-opus-4.6",
-    "anthropic::claude-opus-4-6",
-    "openai/gpt-5.5",
-    "openai::gpt-5.5",
-    "openai/gpt-5.5-pro",
-    "openai::gpt-5.5-pro",
-    "openai/gpt-" + "5.4",
-    "openai::gpt-" + "5.4",
-    "openai/gpt-" + "5.4-pro",
-    "openai::gpt-" + "5.4-pro",
-    "openai/gpt-" + "5.4-mini",
-    "openai::gpt-" + "5.4-mini",
-    # The v6.55.0-v6.81 shipped scope-review default (both spellings).
-    "anthropic/claude-fable-5",
-    "anthropic::claude-fable-5",
-})
-# The prior shipped scope-review defaults (gpt-5.5 pre-v6.55.0, claude-fable-5
-# v6.55.0-v6.81; both spellings each). On the aggregator/general path (no exclusive
-# direct provider) a saved value equal to one of them was an old shipped DEFAULT, not
-# an explicit user choice — remap it to the current shipped default (gpt-5.6-terra as
-# of v6.82.0) so an upgraded install picks up the current scope reviewer instead of
-# silently keeping an off-default slot. Scope-review keys ONLY (gpt-5.5 and fable-5
-# stay first-class for main/triad slots); the direct-provider path is untouched —
-# it already migrates these values via _SCOPE_REVIEW_LEGACY_DEFAULTS above.
-_SCOPE_REVIEW_PRIOR_DEFAULTS = frozenset({
-    "openai/gpt-5.5", "openai::gpt-5.5",
-    "anthropic/claude-fable-5", "anthropic::claude-fable-5",
-})
-# No table here declares an external model "retired": a saved model id is the owner's
-# choice and stays as written, and a model a provider really withdrew answers with that
-# provider's own error. Only equality with one of OUR former shipped defaults migrates
-# (the sets above), because only then is the value ours rather than the owner's. Their
-# source is release history, under regression tests; a catalog shows availability, never
-# intent. If stale: over-broad classification overwrites an owner's choice.
 
 
 def _truthy_setting(value) -> bool:
@@ -99,123 +64,11 @@ def _serialize_model_list(models: list[str]) -> str:
     return ",".join(model.strip() for model in models if str(model or "").strip())
 
 
-def _unique_changed_keys(keys: list[str]) -> list[str]:
-    return list(dict.fromkeys(keys))
-
-
-def _migrate_scope_review_prior_default(settings: dict) -> tuple[dict, list[str]]:
-    # ABI 7.0 (ABI-10): the comma keys are RETIRED settings — load_settings
-    # purges them before this runs, so the branch fires only on a raw dict fed
-    # directly (tests/tools). The replacement source is the shipped default
-    # (the keys left SETTINGS_DEFAULTS with the retirement).
-    from ouroboros.settings_defaults import OPENROUTER_REVIEW_DEFAULTS
-
-    normalized = dict(settings)
-    changed: list[str] = []
-    for key in ("OUROBOROS_SCOPE_REVIEW_MODEL", "OUROBOROS_SCOPE_REVIEW_MODELS"):
-        if _setting_text(normalized, key) in _SCOPE_REVIEW_PRIOR_DEFAULTS:
-            normalized[key] = ",".join(OPENROUTER_REVIEW_DEFAULTS["scope"])
-            changed.append(key)
-    return normalized, changed
-
-
-def _provider_prefix(provider: str) -> str:
-    return f"{provider}::"
-
-
 def _exclusive_direct_remote_provider(settings: dict) -> str:
     """The one direct provider the settings reach, else '' (``provider_models.exclusive_direct_kind``)."""
     from ouroboros.provider_models import exclusive_direct_kind
 
     return exclusive_direct_kind(settings or {})
-
-
-def _normalize_direct_review_models(settings: dict, provider: str) -> str:
-    main_model = migrate_model_value(provider, _setting_text(settings, "OUROBOROS_MODEL"))
-    current_models = _parse_model_list(_setting_text(settings, "OUROBOROS_REVIEW_MODELS"))
-    migrated_models = [migrate_model_value(provider, model) for model in current_models]
-    provider_prefix = _provider_prefix(provider)
-
-    if not main_model.startswith(provider_prefix):
-        return _serialize_model_list(migrated_models)
-
-    has_foreign_models = any(not model.startswith(provider_prefix) for model in migrated_models)
-    # Honor an explicit provider-matching list exactly (a single model stays a
-    # single slot); expand to the stochastic fallback only when empty/foreign.
-    if not migrated_models or has_foreign_models:
-        user_light_raw = _setting_text(settings, "OUROBOROS_MODEL_LIGHT")
-        fallback = compute_direct_review_models_fallback(provider, main_model, user_light_raw)
-        return _serialize_model_list(fallback)
-    return _serialize_model_list(migrated_models)
-
-
-def _normalize_direct_scope_review_model(settings: dict, provider: str) -> str:
-    current_raw = _setting_text(settings, "OUROBOROS_SCOPE_REVIEW_MODEL")
-    default_raw = _setting_text(SETTINGS_DEFAULTS, "OUROBOROS_SCOPE_REVIEW_MODEL")
-    current = migrate_model_value(provider, current_raw) if current_raw else ""
-    default = migrate_model_value(provider, default_raw) if default_raw else ""
-    provider_prefix = _provider_prefix(provider)
-    # The scope lane's per-provider default was the provider's Main (the former
-    # ``DIRECT_PROVIDER_SCOPE_DEFAULTS``, retired with the lane).
-    auto_value = migrate_model_value(
-        provider, DIRECT_PROVIDER_DEFAULTS.get(provider, {}).get("main", ""),
-    )
-    legacy_defaults = {
-        migrate_model_value(provider, item) for item in _SCOPE_REVIEW_LEGACY_DEFAULTS
-    }
-    if current_raw in {"", default_raw, *_SCOPE_REVIEW_LEGACY_DEFAULTS} or current in {"", default, *legacy_defaults}:
-        return auto_value
-    if current.startswith(provider_prefix) and current_raw:
-        return current
-    return current or auto_value
-
-
-def _normalize_direct_scope_review_models(settings: dict, provider: str) -> str:
-    raw = _setting_text(settings, "OUROBOROS_SCOPE_REVIEW_MODELS")
-    models = _parse_model_list(raw)
-    if not models:
-        singular = _normalize_direct_scope_review_model(settings, provider)
-        return _serialize_model_list([singular] if singular else [])
-    migrated = [migrate_model_value(provider, model) for model in models]
-    provider_prefix = _provider_prefix(provider)
-    if raw == _setting_text(SETTINGS_DEFAULTS, "OUROBOROS_SCOPE_REVIEW_MODELS"):
-        return _serialize_model_list([_normalize_direct_scope_review_model(settings, provider)])
-    # A SINGLETON list still holding a prior shipped scope default migrates exactly
-    # like the singular key. Without this the two keys go split-brain — the runtime
-    # prefers the plural one, so an upgraded install would keep the retired
-    # sub-floor reviewer and fail every Max-mode commit against the BIBLE P3 floor.
-    legacy_scope_defaults = _SCOPE_REVIEW_LEGACY_DEFAULTS | _SCOPE_REVIEW_PRIOR_DEFAULTS
-    if len(models) == 1 and (
-        models[0] in legacy_scope_defaults or migrated[0] in legacy_scope_defaults
-    ):
-        return _serialize_model_list([_normalize_direct_scope_review_model(settings, provider)])
-    if all(model.startswith(provider_prefix) for model in migrated):
-        return _serialize_model_list(migrated)
-    return _serialize_model_list([_normalize_direct_scope_review_model(settings, provider)])
-
-
-def classify_runtime_provider_change(before: dict, after: dict) -> str:
-    """Classify what kind of normalization ``apply_runtime_provider_defaults`` did.
-
-    Returns one of:
-
-    - ``"none"`` — no change, or change was purely cosmetic.
-    - ``"direct_normalize"`` — OpenRouter is NOT configured, and the function
-      auto-filled direct-provider defaults.  This is the only case where a
-      user-facing warning is appropriate.
-    - ``"reverse_migrate"`` — OpenRouter IS configured (so no exclusive-direct
-      provider is active).  ``apply_runtime_provider_defaults`` returned early
-      without making any changes, so this is pure housekeeping and should NOT
-      produce a warning.
-    """
-    from ouroboros.provider_models import configured_kinds
-
-    provider_after = _exclusive_direct_remote_provider(after)
-    if provider_after:
-        return "direct_normalize"
-    if "openrouter" in configured_kinds(after or {}):
-        return "reverse_migrate"
-    return "none"
 
 
 def has_remote_provider(settings: dict) -> bool:
@@ -270,6 +123,36 @@ def needs_local_model_autostart(settings: dict) -> bool:
         )
     except Exception:
         return False
+
+
+def start_settings(reader) -> tuple[dict, str]:
+    """The settings a start goes by, and why no work may begin on them (``""``: it may), from one read. What a person
+    chose in a document that is there and cannot be read (access, budget, model, rules, sources of messages) is unknown,
+    and no default is their choice: the defaults answered then only serve the pages. The reason names the cause and no
+    path: ``/api/health`` tells it to anybody. The path is in the log."""
+    from ouroboros import config
+    from ouroboros.settings_integrity import SettingsDocumentUnknown, skill_settings
+
+    for _ in range(2):  # a passing refusal (a scanner, a full table of open files) is asked once more
+        try:
+            return skill_settings(reader, strict=True), ""
+        except SettingsDocumentUnknown as exc:
+            cause = exc.__cause__ or exc
+    without_a_copy = ""
+    if isinstance(cause, OSError):  # the file may be whole: nobody is told to replace it
+        why, help_with = cause.strerror or str(cause), "Make sure Ouroboros can read that file"
+    elif not str(getattr(cause, "doc", "?")).strip("\0 \r\n\t"):  # what a power loss leaves
+        why, help_with = "it is empty", "Restore a copy of it in the data folder"
+        # the only way on for whoever has none; what goes with the file is said where they decide
+        without_a_copy = (" Without a copy, delete the file and restart: your chats stay, your keys, limits and model are "
+                          "to be set again, and if this server is open to the network, anybody can enter until a "
+                          "password is set.")
+    else:
+        why, help_with = str(cause), "Repair it or restore a copy of it in the data folder"
+    said = (f"Ouroboros could not read settings.json ({why}), so it did not start to work: your limits, model and rules belong "
+            f"in that file. {help_with}, then restart Ouroboros.{without_a_copy}")
+    log.error("%s (%s)", said, config.SETTINGS_PATH)
+    return skill_settings(reader), said
 
 
 def has_startup_ready_provider(settings: dict) -> bool:
@@ -336,10 +219,10 @@ def provider_slot_proposals(settings: dict, *, by_key_only: bool = False) -> dic
     contract's ``direct-multi``, ``openai-compatible`` and ``local`` profiles — except a lane
     routed local while Main is not, whose shipped id is then a route the install runs (for
     Fallbacks the only chain entry). The same blanks, whatever the access, while Main names a
-    named row that is gone (``_main_row_gone``): its removal recruits no other key. Otherwise
-    the shipped defaults. Each proposal names its kind's
-    ``proposal_connection`` (the built-in key first, else the only named one). Several named
-    ones and no built-in: the key the owner's Main names; before that choice the shipped
+    named row that is gone (``_main_row_gone``: its removal recruits no other key) or runs local
+    under an id that names none of several named keys. Otherwise the shipped defaults. Each proposal
+    names its kind's ``proposal_connection`` (the built-in key first, else the only named one).
+    Several named ones and no built-in: the key the owner's Main names; before that choice the shipped
     spelling, which no key here runs, while Settings asks for it (``main_connection_choice``).
     A proposal never replaces a saved value (DEVELOPMENT: Provider Independence).
     """
@@ -351,17 +234,19 @@ def provider_slot_proposals(settings: dict, *, by_key_only: bool = False) -> dic
         return _serialize_model_list([route_on_connection(model, kind, name or "") for model in _parse_model_list(value)])
 
     subscription = {} if by_key_only else subscription_slot_defaults(settings)
-    gone = _network_lanes_off(settings, local_main=False) if _main_row_gone(settings) else {}
+    local_main, off = _truthy_setting(settings.get("USE_LOCAL_MAIN")), {}
+    if _main_row_gone(settings) or (name is None and local_main):  # Main names no key the two could follow
+        off = _network_lanes_off(settings, local_main=local_main)
     if provider:  # its connection's own profile: an OpenAI one on Responses proposes that profile
         defaults = direct_provider_defaults(provider, settings, name)
-        return {key: on_connection(defaults[role]) for role, key in _MODEL_ROLE_SETTING_KEYS.items() if role in defaults} | gone | subscription
+        return {key: on_connection(defaults[role]) for role, key in _MODEL_ROLE_SETTING_KEYS.items() if role in defaults} | off | subscription
     proposals = {key: on_connection(_setting_text(SETTINGS_DEFAULTS, key)) for key in _ALL_MODEL_SLOT_KEYS}
     local_only = not has_remote_provider(settings) and bool(_setting_text(settings, "LOCAL_MODEL_SOURCE"))
     kinds = configured_kinds(settings)  # the shipped Light and Fallbacks are OpenRouter ids: none serves, they reach no key
     unrouted = "openrouter" not in kinds and ("openai-compatible" in kinds or len(direct_only_kinds(settings, kinds=kinds)) > 1)
     if local_only or unrouted:
-        proposals.update(_network_lanes_off(settings, local_main=_truthy_setting(settings.get("USE_LOCAL_MAIN"))))
-    return proposals | gone | subscription
+        proposals.update(_network_lanes_off(settings, local_main=local_main))
+    return proposals | off | subscription
 
 
 def _network_lanes_off(settings: dict, *, local_main: bool) -> dict:
@@ -519,8 +404,8 @@ def _clear_shipped_legacy_heavy(settings: dict) -> list[str]:
 
     ``USE_LOCAL_HEAVY`` is explicit saved owner intent, so it wins even while
     the local source is temporarily unavailable.  Arbitrary Heavy values also
-    survive verbatim; only values already classified by the existing default
-    migration tables are removed.
+    survive verbatim; only the values ``_SHIPPED_LEGACY_HEAVY_DEFAULTS`` names
+    are removed.
     """
     current = _setting_text(settings, "OUROBOROS_MODEL_HEAVY")
     if not current or _truthy_setting(settings.get("USE_LOCAL_HEAVY")):
@@ -536,54 +421,27 @@ def apply_runtime_provider_defaults(settings: dict) -> tuple[dict, bool, list[st
 
     The retired Heavy key's shipped defaults are cleared, and with exactly one direct
     provider whose built-in key serves a saved id is respelled onto that provider's prefix
-    (``migrate_model_value``: the same model, ``openai/x`` -> ``openai::x``); a provider reached
+    (``migrate_model_value``: the same model, ``openai/x`` -> ``openai::x``), each entry of the
+    Fallbacks chain on its own: its place owns an account pin and a tier, so order and repeats
+    stay, and a chain its box runs on this computer holds no route to respell. A provider reached
     only through named connections names no key such a respelling could pay with, so its saved
     ids stay as written. Unauthored slots already hold their
     ``provider_slot_proposals`` (the loader); a saved value — blank, former default or a
     route without access — stays as written, honestly unavailable when unreachable."""
+    from ouroboros.provider_models import proposal_connection
+
     normalized = dict(settings)
     changed_keys = _clear_shipped_legacy_heavy(normalized)
     provider = _exclusive_direct_remote_provider(normalized)
-
-    if not provider:
-        normalized, scope_changed = _migrate_scope_review_prior_default(normalized)
-        changed_keys = _unique_changed_keys(changed_keys + scope_changed)
-        return normalized, bool(changed_keys), changed_keys
-    from ouroboros.provider_models import proposal_connection
-
-    if proposal_connection(provider, normalized) != "":
-        return normalized, bool(changed_keys), changed_keys
-
-    for key in _ALL_MODEL_SLOT_KEYS:
-        raw_current = _setting_text(normalized, key)
-        current = migrate_model_value(provider, raw_current)
-        if current != raw_current:
-            normalized[key] = current
-            changed_keys.append(key)
-
-    # ABI 7.0 (ABI-10): the comma keys are RETIRED settings. A ghost value fed
-    # directly still normalizes (owner-value preservation on a stale dict), but
-    # an absent key is never INTRODUCED. Live reviews read marked catalog rows;
-    # this tolerance for stale dicts does not configure the review pool.
-    if _setting_text(normalized, "OUROBOROS_REVIEW_MODELS"):
-        review_models = _normalize_direct_review_models(normalized, provider)
-        if review_models != _setting_text(normalized, "OUROBOROS_REVIEW_MODELS"):
-            normalized["OUROBOROS_REVIEW_MODELS"] = review_models
-            changed_keys.append("OUROBOROS_REVIEW_MODELS")
-
-    if _setting_text(normalized, "OUROBOROS_SCOPE_REVIEW_MODEL"):
-        scope_review_model = _normalize_direct_scope_review_model(normalized, provider)
-        if scope_review_model != _setting_text(normalized, "OUROBOROS_SCOPE_REVIEW_MODEL"):
-            normalized["OUROBOROS_SCOPE_REVIEW_MODEL"] = scope_review_model
-            changed_keys.append("OUROBOROS_SCOPE_REVIEW_MODEL")
-
-    if _setting_text(normalized, "OUROBOROS_SCOPE_REVIEW_MODELS"):
-        scope_review_models = _normalize_direct_scope_review_models(normalized, provider)
-        if scope_review_models != _setting_text(normalized, "OUROBOROS_SCOPE_REVIEW_MODELS"):
-            normalized["OUROBOROS_SCOPE_REVIEW_MODELS"] = scope_review_models
-            changed_keys.append("OUROBOROS_SCOPE_REVIEW_MODELS")
-
-    changed_keys = _unique_changed_keys(changed_keys)
+    if provider and proposal_connection(provider, normalized) == "":
+        for key in _ALL_MODEL_SLOT_KEYS:
+            if key == "OUROBOROS_MODEL_FALLBACKS" and _truthy_setting(normalized.get("USE_LOCAL_FALLBACK")):
+                continue
+            saved = _parse_model_list(_setting_text(normalized, key))
+            spelled = [migrate_model_value(provider, model) for model in saved]
+            if spelled != saved:
+                normalized[key] = _serialize_model_list(spelled)
+                changed_keys.append(key)
     return normalized, bool(changed_keys), changed_keys
 
 

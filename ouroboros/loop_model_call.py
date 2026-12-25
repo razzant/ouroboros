@@ -364,8 +364,8 @@ def _run_cross_model_fallback_chain(
             and accumulated_usage.get("_last_llm_error_kind") not in (CODEX_CONTENT_POLICY_DENIED, HOST_DISPATCH_WITHHELD)):
         accumulated_usage[RESOURCE_REFUSAL_KEY] = terminal_deferral.terminal(
             owner_wait="not_asked" if terminal_deferral is deferred and _asks_owner() else "not_allowed",
-            fallbacks_tried=[model for model in tried if model not in {row["model"] for row in skipped if "words" in row}])
-        if unsent := [row for row in skipped if "words" in row]:  # not sent, never "tried without an answer"
+            fallbacks_tried=[model for model in tried if model not in {row["model"] for row in skipped}])  # not sent, not tried
+        if unsent := [row for row in skipped if "words" in row]:
             accumulated_usage[FALLBACK_PRESEND_SIZE_KEY] = {"skipped": unsent, "trailing_skip": bool(skip)}
     if (msg is None and kept_entry and terminal_deferral is None and not recovering_output and not _walk_fenced(slot, accumulated_usage)
             and not accumulated_usage.get("_pending_transport_outcome")):
@@ -1376,8 +1376,8 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     if msg is None and (TIMEOUT_REPEAT_KEY in ctx.accumulated_usage
                         or ctx.accumulated_usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD):
         return lapse_round_refusal(ctx, cost)  # neither an expended timeout repeat nor a host veto admits image/size retries
-    from ouroboros.vision_routing import retry_refused_image_round  # the capture is read right after the send
-    retried = None if msg is not None else retry_refused_image_round(ctx, _loop().last_physical_attempt_capture())
+    from ouroboros.vision_routing import settle_round_images  # the capture is read right after the send
+    retried = settle_round_images(ctx, msg, _loop().last_physical_attempt_capture())
     if retried is not None:
         msg, retry_cost = retried
         cost = float(cost or 0.0) + float(retry_cost or 0.0)

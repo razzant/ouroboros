@@ -144,10 +144,12 @@ def seat_state(row: Dict[str, Any]) -> Dict[str, Any]:
     live = operation in _LIVE
     has_answer = (not live) and (
         row.get("ok") is True or status in _ANSWERED
-        or bool(row.get("parsed") or row.get("raw_text") or row.get("answers") or row.get("parsed_items"))
+        or bool(row.get("parsed") or row.get("raw_text") or row.get("parsed_items"))
+        # a ledger row names every part it was asked, a failed seat's unanswered ones too
+        or any(isinstance(a, dict) and a.get("status") == "responded" for a in (row.get("answers") or {}).values())
     )
     unavailable = (not live) and (not has_answer) and (
-        operation == "custody_lost" or bool(row.get("error")) or bool(row.get("failure_code"))
+        operation == "custody_lost" or status == "error" or bool(row.get("error")) or bool(row.get("failure_code"))
     )
     ok = row.get("ok")
     return {

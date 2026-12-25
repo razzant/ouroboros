@@ -19,7 +19,6 @@ from ouroboros.review_substrate import SLOT_ID_PREFIX, TYPED_FAILURE_FACT_KEYS, 
 from ouroboros.tools.registry import ToolContext
 from ouroboros.triad_review import (
     REVIEW_JSON_ARRAY_CONTRACT,  # noqa: F401 -- facade import surface (tests and leaves read it here)
-    extract_json_array,
     review_query_error_payload as _review_query_error_payload,  # noqa: F401 -- facade import surface; leaves read it through the call-time handle
 )
 from ouroboros.tools.review_response import (
@@ -116,11 +115,6 @@ from ouroboros.tools.review_admission import (  # noqa: E402, F401 -- intentiona
     PACKET_TEMPLATE_DYNAMIC as _REVIEW_PROMPT_TEMPLATE_DYNAMIC,
     PACKET_TEMPLATE_STABLE as _REVIEW_PROMPT_TEMPLATE_STABLE,
 )
-
-
-def _parse_review_json(raw: str) -> Optional[list]:
-    """Best-effort extraction of a JSON array from model output."""
-    return extract_json_array(raw, normalize=True)
 
 
 def _git_show_staged(repo_dir, path: str) -> Optional[str]:
@@ -303,7 +297,9 @@ def _collect_review_findings(ctx: ToolContext, model_results: list, row_plan: Op
     packet seat, contract B for a seat asked ``coupling``) and sort the FAIL
     items into critical/advisory findings. Returns ``(critical_fails,
     advisory_warns, errored_models, triad_raw_results)``."""
-    from ouroboros.triad_review import emit_review_model_error_events, parse_seat_answers
+    from ouroboros.review_records import review_failure_summary, unvoted_words
+    from ouroboros.review_seat_outcome import uncounted_said
+    from ouroboros.triad_review import emit_review_model_error_events, parse_seat_answers, uncounted_row
 
     plan = row_plan or {}
     row_parts = {str(slot): tuple(parts) for slot, parts in zip(plan.get("slot_ids") or [], plan.get("parts") or [])}
@@ -323,37 +319,19 @@ def _collect_review_findings(ctx: ToolContext, model_results: list, row_plan: Op
             raw["additional"] = raw.get("slot_id") in advisers
     errored_models = [record.model_id for record in parsed.actor_records if record.status == "error"]
 
-    for record in parsed.actor_records:
-        if record.status == "error":
-            advisory_warns.append(
-                f"[{record.model_id}] Model unavailable this round (transport error). "
-                "Full raw response preserved in triad_raw_results (status='error')."
-            )
+    for record, raw in zip(parsed.actor_records, triad_raw_results):
+        if record.status == "error":  # the seat's own recorded cause; what broke is not guessed
+            said = f"No answer from {review_failure_summary(raw)}"
+            advisory_warns.append(f"[{record.model_id}] {said}")
             structured_advisory.append(_review_entry(
-                severity="advisory",
-                item="review_model_unavailable",
-                reason=(
-                    f"Model unavailable this round (transport error): {record.model_id}. "
-                    "Full raw response preserved in triad_raw_results actor record."
-                ),
-                model=record.model_id,
-            ))
+                severity="advisory", item="review_model_unavailable", reason=said, model=record.model_id))
             continue
         if record.status == "parse_failure":
-            advisory_warns.append(
-                f"[{record.model_id}] Could not parse structured review output (parse_failure). "
-                "Full raw response preserved in triad_raw_results (status='parse_failure')."
-            )
+            said = uncounted_said(record.slot_id or record.model_id, record.raw_text or unvoted_words(record.unvoted))
+            advisory_warns.append(f"[{record.model_id}] {said}")
             structured_advisory.append(_review_entry(
-                severity="advisory",
-                item="review_model_parse_failure",
-                reason=(
-                    f"Could not parse structured review output from {record.model_id}. "
-                    "Full raw response preserved in triad_raw_results actor record."
-                ),
-                model=record.model_id,
-            ))
-            # A parsed object no part of which was countable falls through to the per-part diagnostics.
+                severity="advisory", item="review_model_parse_failure", reason=said, model=record.model_id))
+            # A whole answer no part of which was countable falls through to the per-part diagnostics.
         elif record.status != "responded":
             continue
         for part, answer in (record.answers or {}).items():
@@ -367,14 +345,13 @@ def _collect_review_findings(ctx: ToolContext, model_results: list, row_plan: Op
                     structured_advisory.append(_review_entry(
                         severity="advisory", item=f"review_{part}_unanswered",
                         reason=f"Part '{part}' unanswered: {error}", model=record.model_id))
-                # FAIL rows of a matrix the gate could not count stay visible as
-                # diagnostics (their severity named in the text; nothing counted).
-                for item in answer.get("discarded") or []:
-                    reason = (f"not counted ({part} answer unanswered: {error or 'invalid'}); "
-                              f"the seat's {str(item.get('severity') or 'advisory')} FAIL said: {item.get('reason', '')}")
-                    structured_advisory.append(_review_entry(
-                        severity="advisory", item=str(item.get("item", "?")), reason=reason, model=record.model_id))
-                    advisory_warns.append(f"[{record.model_id}] {item.get('item', '?')}: {reason}")
+            # What the seat wrote and the gate could not count stays visible, its own weight named in the text.
+            for item in answer.get("discarded") or []:
+                reason = uncounted_row(part, answer, item)
+                structured_advisory.append(_review_entry(
+                    severity="advisory", item=str(item.get("item") or "?"), reason=reason, model=record.model_id))
+                advisory_warns.append(f"[{record.model_id}] {item.get('item') or '?'}: {reason}")
+            if answer.get("status") != "responded":
                 continue
             for item in answer.get("findings") or []:
                 if str(item.get("verdict", "")).upper() != "FAIL":
@@ -951,10 +928,10 @@ def _uncounted_part_seat_lines(rows: list, part: str) -> List[str]:
             lines.append(f"{label}: answered {str(answer.get('verdict') or '?')}")
             continue
         detail = str(answer.get("error") or "") or f"no answer (seat status: {seat.get('status') or 'unknown'})"
-        discarded = [f"{i.get('item') or '?'} ({str(i.get('severity') or 'advisory')})"
+        discarded = [f"{i.get('item') or '?'} ({i.get('severity') or 'unweighted'})"
                      for i in (answer.get("discarded") or []) if isinstance(i, dict)]
         if discarded:
-            detail += f"; FAIL rows not counted: {', '.join(discarded)}"
+            detail += f"; rows not counted: {', '.join(discarded)}"
         lines.append(f"{label}: {detail}")
     return lines
 
@@ -990,8 +967,7 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
         ctx._last_review_block_reason = "infra_failure"
         blocked_msg = (
             "⚠️ REVIEW_BLOCKED: Review infrastructure failed — no review verdict.\n"
-            f"Error: {e}\n"
-            "Check OPENROUTER_API_KEY, network connectivity, and retry."
+            f"Error: {e}"
         )
         _handle_review_block_or_warning(ctx, blocked_msg, "Review infrastructure failed; an explicit author decision is required. ")
         return None
@@ -1001,8 +977,7 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
         ctx._last_review_block_reason = "infra_failure"
         blocked_msg = (
             "⚠️ REVIEW_BLOCKED: Review service returned an error — no review verdict.\n"
-            f"Error: {result['error']}\n"
-            "Check OPENROUTER_API_KEY, network connectivity, and retry."
+            f"Error: {result['error']}"
         )
         _handle_review_block_or_warning(ctx, blocked_msg, "Review service failed; an explicit author decision is required. ")
         return None
@@ -1054,7 +1029,7 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
     if pending_models:
         ctx._last_review_block_reason = "review_late_result_pending"
         blocked_msg = ("⚠️ REVIEW_PENDING: Physical review operation(s) remain unresolved: "
-                       f"{', '.join(pending_models)}. Retry the same commit to reconcile them without a blind paid resend.")
+                       f"{', '.join(pending_models)}. The same unchanged call collects them without a blind paid resend.")
         _handle_review_block_or_warning(
             ctx, blocked_msg, "Review is pending; collect its outcome before choosing an author continuation. ")
         # The physical operation is still open. Do not continue into the
@@ -1074,8 +1049,8 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
                                     if row.get("status") != "responded") or ", ".join(errored_models)
         blocked_msg = (
             f"⚠️ REVIEW_BLOCKED: Only {quorum['responded']} of {quorum['assigned']} review "
-            f"models responded successfully (minimum {quorum['required']} required). "
-            f"Unavailable/failed:\n{unavailable_str}\n"
+            f"models gave a readable verdict (minimum {quorum['required']} required). "
+            f"The others:\n{unavailable_str}\n"
             "No retry recommendation is inferred from these failures."
         )
         _handle_review_block_or_warning(ctx, blocked_msg, "Review quorum was not met; an explicit author decision is required. ")
@@ -1099,7 +1074,7 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
     if all_non_responded:
         errored_note = (
             f"\n\nNote: {len(all_non_responded)} of {models_total or len(triad_raw)} review models "
-            f"were unavailable or failed to parse ({', '.join(all_non_responded)}). "
+            f"gave no readable verdict ({', '.join(all_non_responded)}). "
             + (f"Target is {models_total} working reviewers." if models_total else "None of them is counted.")
         )
 
@@ -1123,20 +1098,17 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
         part = {"coupling_not_performed": "coupling", "change_unanswered": "change"}.get(reason, "")
         seat_lines = _uncounted_part_seat_lines(rows, part) if part else []
         if reason == "coupling_not_performed" and not asked:
-            # No seat read the work: only a retrieving row can answer Part 2.
-            advice = ("retry the commit or configure a retrieving reviewer seat "
-                      "(Settings → Agents, a Reviewer row that reads the work itself).")
+            # No seat read the work: only a retrieving row can answer Part 2, so the same panel leaves it open again.
+            fact = (" No seat of this panel reads the work itself, so the same panel would leave this question open again, "
+                    "at a new price; a Reviewer row that reads the work itself is asked it (Settings → Agents).")
         elif reason == "no_counted_reviewers":
-            advice = "the same panel would again count nothing; name a pool reviewer for a counted verdict."
-        elif seat_lines:
-            advice = ("retry the commit — the seats asked answered in a form the gate cannot count; "
-                      "each seat's error is listed above and recorded.")
+            fact = " The same panel would again count nothing; a pool reviewer gives a counted verdict."
         else:
-            advice = "retry the commit."
+            fact = " Each seat's error is listed above and recorded." if seat_lines else ""
         blocked_msg = (
             f"⚠️ REVIEW_BLOCKED: review NOT_PERFORMED — {what}.\n"
             + "".join(f"  - {line}\n" for line in seat_lines)
-            + f"The commit gate counts only a PASS/FAIL answer; {advice}" + errored_note
+            + f"Only a PASS/FAIL answer counts.{fact}" + errored_note
         )
         _handle_review_block_or_warning(ctx, blocked_msg, "Review was not performed; an explicit author decision is required. ")
         # The wave's typed diagnostics (per-seat errors, FAIL rows the gate could

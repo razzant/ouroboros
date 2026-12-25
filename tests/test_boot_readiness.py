@@ -10,7 +10,9 @@ through an explicit event, not by blocking HTTP.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import threading
 import time
 
@@ -739,6 +741,7 @@ def test_the_generation_thread_itself_waits_for_the_extensions_event(monkeypatch
     monkeypatch.setattr(srv, "_run_supervisor", lambda _settings, *, body_stop: entered.set())
     monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
     monkeypatch.setattr(srv, "_supervisor_thread", None)
+    srv.BOOT.reset()
     srv._extensions_ready.clear()
     try:
         assert srv._start_supervisor_if_needed({}) is True
@@ -825,6 +828,7 @@ def test_the_initialization_notice_says_why_the_message_was_not_saved(monkeypatc
         assert reply["chat_id"] == 3 and "still being prepared" in reply["content"]
         assert reply["notice"]["code"] == "boot_pending" and "line" not in reply["notice"]
         state.get_supervisor_error = lambda: "Supervisor init failed: boot dependency refused"
+        BOOT.step_ended("supervisor", error=state.get_supervisor_error())  # as the server records it: failed, not held
         text, said = boot_notice(state)
         assert text.startswith("⚠️ Startup failed") and "boot dependency refused" in text
         assert said["notice"]["values"] == {"error": "Supervisor init failed: boot dependency refused"}
@@ -1155,6 +1159,63 @@ def test_a_head_start_that_cannot_start_leaves_creation_to_the_supervisor(tmp_pa
     with pytest.raises(RuntimeError, match="thread unavailable"):
         future.result(timeout=1)
     assert server_boot.wait_event_queue(lambda: False) is True and fresh_bus._EVENT_Q_MANAGER is None
+
+
+@pytest.mark.parametrize("left", ["damaged", "emptied", "a folder in its place"])
+def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app, monkeypatch, tmp_path, caplog, left):
+    """The key comes from the environment, so a provider is ready. What the person chose is unknown, and the defaults
+    (access Advanced, 200 $) are nobody's choice: no store, extension or work begins. The pages stay and say why, and
+    no setup is offered over the file. The chat, a command and the log say the same, for whoever has no screen."""
+    from starlette.testclient import TestClient
+
+    from ouroboros import config, server_liveness
+
+    srv, root = boot_app
+    document = server_liveness.BootDocument()  # a failed boot stays out of later fixtures that start no lifespan
+    monkeypatch.setattr(srv, "BOOT", document)
+    monkeypatch.setattr(server_liveness, "BOOT", document)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(srv, "load_settings", config.load_settings)  # the real reader of a start
+    if left != "a folder in its place":
+        config.SETTINGS_PATH.write_text('{"TOTAL_BUDGET": 5,' if left == "damaged" else "", encoding="utf-8")
+    else:
+        config.SETTINGS_PATH.mkdir()
+    owed = []
+    monkeypatch.setattr(srv.server_boot, "_retry_previous_stops", owed.append)
+    monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
+    monkeypatch.setattr(srv.store_switch, "start", lambda *_a, **_kw: pytest.fail("a store opened on settings nobody read"))
+    monkeypatch.setattr(srv, "_run_supervisor", lambda *_a, **_kw: pytest.fail("work began on limits nobody chose"))
+    with TestClient(srv.app) as client:
+        boot = _health(client)["boot"]
+        cause = {"damaged": "Expecting property name", "emptied": "it is empty"}.get(
+            left, os.strerror(errno.EACCES if os.name == "nt" else errno.EISDIR))
+        assert boot["phase"] == "failed" and f"could not read settings.json ({cause}" in boot["error"]
+        assert ("delete the file" in boot["error"]) is (left == "emptied"), "only a file with nothing in it may be given up"
+        assert ("anybody can enter until a password is set" in boot["error"]) is (left == "emptied"), "what goes with it is said there"
+        assert str(tmp_path) not in boot["error"], "this answer is open to anybody: the path stays in the log"
+        assert client.get("/api/state").json()["supervisor_ready"] is False
+        assert client.get("/api/onboarding").status_code == 204
+        assert client.get("/onboarding", follow_redirects=False).headers["location"] == "/"
+        refused = client.get("/api/onboarding/bootstrap")
+        assert (refused.status_code, refused.json()["reason_code"]) == (409, "settings_unreadable")
+        assert server_liveness.boot_notice(srv.app.app.state)[0] == f"⚠️ {boot['error']} This message was not saved."
+        command = client.post("/api/command", json={"cmd": "hello"})
+        assert (command.status_code, command.json()["error"]) == (409, boot["error"]), "it named a setup nobody has to do"
+    assert [row.getMessage() for row in caplog.records if "settings.json" in row.getMessage() and row.levelname == "ERROR"] == [
+        f"{boot['error']} ({config.SETTINGS_PATH})"], "one line of the log says it all"
+    _wait(lambda: owed == [root])  # what every start owes the one before it
+
+
+def test_a_failed_boot_begins_no_work_until_a_restart(monkeypatch):
+    """The settings were repaired and saved in the page: that start pinned the access from the defaults."""
+    import server as srv
+    from ouroboros.server_liveness import BootDocument
+
+    monkeypatch.setattr(srv, "BOOT", BootDocument())
+    monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
+    monkeypatch.setattr(srv, "threading", None)  # no generation may even be made
+    srv.BOOT.fail("held")
+    assert srv._start_supervisor_if_needed({}) is False
 
 
 def test_providerless_boot_does_not_prepare_a_transport(boot_app, monkeypatch, fresh_bus):

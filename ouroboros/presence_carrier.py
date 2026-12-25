@@ -748,6 +748,14 @@ def owner_resume_lift(task: dict[str, Any], drive_root: Any) -> dict[str, Any]:
     return {}
 
 
+def allowance_lift_line(ctx: Any) -> str:
+    """What a return says of the owner's own Resume that took this turn off its producer allowance; "" while none did (#2566)."""
+    lift = (getattr(ctx, "task_metadata", None) or {}).get("producer_allowance_lifted")
+    return (f"\nThe owner's own Resume moved this turn off its ${float(lift.get('ceiling_usd') or 0):.2f} "
+            "producer allowance: it runs on the ordinary project budget now. Its tree cap, the shared Total "
+            "budget and its deadline still bind, and the spend so far still counts.") if isinstance(lift, Mapping) else ""
+
+
 def lift_live_allowance(ctx: Any, lift: Any) -> None:
     """A warm Resume's lift where the stack continues: its own task metadata, then its ceiling read again by the restore
     rule (a producer's number goes, disclosed in the basis). The loop decides on this ceiling from that boundary on; the
@@ -1126,11 +1134,7 @@ class _SavedCarrier:
                 messages.append({"role": "assistant", "content": ready.full_text})
                 unsent = "\nYour answer above stood ready when the application stopped. It was not sent."
         note = reentry_note(self.binding, ctx, parked_by=self.parked_by, observation=observation) + unsent
-        lift = (getattr(ctx, "task_metadata", None) or {}).get("producer_allowance_lifted")
-        if isinstance(lift, Mapping):  # said, not implied (#2566)
-            note += (f"\nThe owner's own Resume moved this turn off its ${float(lift.get('ceiling_usd') or 0):.2f} "
-                     "producer allowance: it runs on the ordinary project budget now. Its tree cap, the shared Total "
-                     "budget and its deadline still bind, and the spend so far still counts.")
+        note += allowance_lift_line(ctx)
         messages.append({"role": "user", "content": note})
         record_reentry_contribution(ctx, messages[-1], observation)
         self.binding.restored = False

@@ -452,10 +452,10 @@ def live_park(root: Any, task_id: str, attempt: Optional[int] = None, *, verify_
     return kind
 
 
-def registered_answer(root: Any, task_id: str, *, attempt: int | None = None) -> dict:
+def registered_answer(root: Any, task_id: str, *, attempt: int | None = None, registry: Any = None) -> dict:
     from ouroboros.terminal_outbox import registered_answer as read_registered_answer
 
-    return read_registered_answer(root, task_id, attempt=attempt)
+    return read_registered_answer(root, task_id, attempt=attempt, registry=registry)
 
 
 def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) -> bool:
@@ -486,7 +486,7 @@ def delivered_answer_cause(record: Dict[str, Any], reason: str = REASON_FINALIZA
 
 
 def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, attempt: int, cause: str,
-                            registry_root: Any = None) -> Optional[Dict[str, Any]]:
+                            registry_root: Any = None, registry: Any = None) -> Optional[Dict[str, Any]]:
     """Finalize a dead attempt whose answer the host already holds, instead of running its prompt again.
 
     Reap and dead-worker recovery check this before retry, cancellation custody before a direct boot fence.
@@ -496,8 +496,10 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
     Returns the stored ending (possibly already settled by the monotonic writer), or None only for no registered
     answer. A failed store write propagates; once stored, binding its delivery is settlement's to retry, never a
     reason for a caller to write another ending. A registered answer cannot authorize a new model run.
+    ``registry``: the caller's own read of the outbox, which then is the only one the ending rests on.
     """
-    answer = registered_answer(registry_root if registry_root is not None else root, task_id, attempt=attempt)
+    answer = registered_answer(registry_root if registry_root is not None else root, task_id, attempt=attempt,
+                               registry=registry)
     if not answer:
         return None
     from ouroboros.outcomes import EXECUTION_INFRA_FAILED, terminal_outcome_axes
@@ -606,7 +608,7 @@ def prepare_recovery(root: Any, task_id: str, *, from_attempt: int, cause: str, 
 
     data, state = read(_recovery_bytes, root, task_id, from_attempt, retain_unavailable=retain_unavailable,
                        expected_sha256=expected_sha256)
-    if (not state or read(final_answer_registered, root, task_id, strict=read is not _read_once)
+    if (not state or read(final_answer_registered, root, task_id, strict=True)
             or read(live_park, root, task_id, from_attempt)):
         return {}
     working = state["working"]
@@ -680,7 +682,7 @@ def _carry_recovery(root: Any, prior: Dict[str, Any], target_id: str, task_id: s
     if (prior.get("id") != task_id or prior.get("_attempt") != attempt
             or not read(recovery_source_for_task, root, prior)
             or read(checkpoint_path(root, task_id, attempt).exists)
-            or read(final_answer_registered, root, task_id, strict=read is not _read_once)):
+            or read(final_answer_registered, root, task_id, strict=True)):
         return {}
     stored = read(load_task_result, pathlib.Path(root), task_id, strict=True) or {}
     mark = stored.get("admitted_dispatch_attempt")
@@ -871,8 +873,7 @@ def close_unanswered_calls(messages: List[Dict[str, Any]], kind: str) -> List[st
         messages.append({"role": "tool", "tool_call_id": call_id, "content": (
             f"[HOST NOTICE] No result for this tool call was recorded before the {kind}. "
             "Its execution state is UNKNOWN: it may have run and produced effects, or not run at all. "
-            "It was NOT re-executed. Verify from authoritative state (files, git, services, custody) "
-            "before repeating it.")})
+            "It was NOT re-executed. Files, git, services or custody may show what happened.")})
     return pending
 
 
@@ -904,7 +905,7 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     restore_continuation_state(tools, state if same_id else {
         **state, "usage": {}, "delivery": {key: value for key, value in state.get("delivery", {}).items()
             if key in {"_delivery_candidate_revision", "_delivery_evidence_revision", "_delivery_evidence_fingerprint",
-                       "_delivery_effective_criteria", "_delivery_material_tool_indices", "_delivery_repair",
+                       "_delivery_effective_criteria", "_delivery_repair",
                        "_display_checked"}},  # the kept version already checked: its selection checks nothing again
         "acceptance": {}}, messages, trace, usage, seen, context_source_task_id=source_task)
     # A new ID inherits an armed Resume fence, never a grant. A timeout repeat keeps its remaining allowance, caption memo and failure owners, not old spend.
@@ -965,28 +966,22 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
                                  reason="working_recovery_disclosure", request_stop=False)
     except Exception:
         runs = {"custody_read": "failed", "runs": []}
-    run_lines = "".join(f"\n- run {run.get('run_id') or run.get('invocation_id')}: {run.get('state')}"
-                        for run in runs.get("runs") or [] if isinstance(run, dict)) or (
-        "\n- none" if runs.get("custody_read") == "ok" else "\n- custody unreadable: treat every run as possibly live")
+    from ouroboros.external_runs import held_run_lines
+    from ouroboros.pause_notices import COUNTERS_STAND, EFFECTS_STAND, FILES_MAY_DIFFER, TOOLS_ENDED
     boundary = str(handoff.get("boundary") or "")
     opaque = (state.get("working") or {}).get("opaque_values") or []
-    question = (" It was waiting for the owner's answer to its question; that question stays open and an "
-                "answer that arrives is delivered to this task as a message — never assume one you have not "
-                "received." if handoff.get("source_kind") == SOURCE_OWNER_WAIT and boundary != "review_wait" else "")
+    question = (" It was waiting for the owner's answer to its question; that question stays open, and an answer "
+                "arrives here as a message." if handoff.get("source_kind") == SOURCE_OWNER_WAIT and boundary != "review_wait" else "")
     messages.append({"role": "user", "content": (
         f"[SYSTEM NOTICE]\nThis task continued from its working checkpoint ({boundary}, saved "
         f"{handoff.get('saved_at') or 'earlier'}) because {_CAUSES.get(str(handoff.get('cause') or ''), 'it was interrupted')}"
-        + ("" if same_id else f"; this is a new execution of task {handoff.get('source_task_id')} — its earlier "
-           "review state does not carry over")
-        + ". Work after that point may be lost. Cumulative spend, rounds and elapsed time were NOT reset; prior "
-        "tool results remain recorded; do not repeat completed effects. The previous browser process and "
-        "task-local services ended or are out of reach; their recorded results are evidence, not proof they still "
-        "run. Re-read files before building on them."
-        + (f" {len(pending)} tool call(s) of the interrupted batch have no recorded result and were NOT "
-           "re-executed (host rows above); their execution state is unknown." if pending else "")
+        + ("" if same_id else f"; this is a new execution of task {handoff.get('source_task_id')}: rounds and working time go "
+           "on, its own spend counts from here while the tree's stays counted, and its earlier review state does not carry over")
+        + f". Work after that point may be lost. {COUNTERS_STAND + ' ' if same_id else ''}{EFFECTS_STAND} {TOOLS_ENDED} {FILES_MAY_DIFFER}"
+        + (f" {len(pending)} tool call(s) of the interrupted batch have no recorded result (host rows above)." if pending else "")
         + (f" Live-only objects ({', '.join(opaque)}) could not be saved with it." if opaque else "") + question
-        + f"\nDelegated runs of this task:{run_lines}\nAn unknown or merely requested stop is not proof of "
-        "termination: never start a second writer over such a run; the host never continues one by itself."
+        + f"\nDelegated runs of {'this task' if same_id else f'task {source_task}'}:{held_run_lines(runs)}"
+        + ("\nThe host continues none of them by itself." if runs.get("runs") else "")
         + held_review_notice((canonical_data_root(ctx), ctx.drive_root), str(getattr(ctx, "task_id", "") or "")))})
     # A batch rejoins its tool tail; a no-tool post_batch advances to the next
     # round's no-tool tail; ready state repeats its logical round. A candidate

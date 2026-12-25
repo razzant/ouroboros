@@ -44,10 +44,7 @@ from ouroboros.event_bus import VALID_TOPICS as VALID_EVENT_TOPICS, get_global_e
 from ouroboros.deployment_extensions import discloses_failure
 from ouroboros.extension_companion import (CompanionDescriptor, CompanionLaunchDeferred, companion_launch_scope,
                                            companion_spawn_env, get_global_supervisor, is_server_process)
-from ouroboros.extension_isolated_deps import (
-    async_isolated_site_dirs_scope,
-    isolated_site_dirs_scope,
-)
+from ouroboros.extension_isolated_deps import one_async_handler, one_handler
 from ouroboros.extension_registry_state import (
     DISPATCH_SURFACE_KINDS,
     SURFACE_KINDS,
@@ -448,7 +445,6 @@ class PluginAPIImpl:
         # Keep runtime_info cheap and tied to the loaded payload.
         self._skill_dir = pathlib.Path(config.skill_dir) if config.skill_dir is not None else None
         self._runtime_skill_dir = pathlib.Path(config.runtime_skill_dir) if config.runtime_skill_dir is not None else self._skill_dir
-        self._dependency_site_dirs_enabled = bool(config.dependency_site_dirs_enabled)
         self._settings_reader = config.settings_reader
         self._registration_closed = False
         self._runtime_closing = False
@@ -540,10 +536,7 @@ class PluginAPIImpl:
                     self._disclose_model_capable_dispatch(*opaque_surface)
                 if self._skill_dir is None:
                     return await handler(*args, **kwargs)
-                async with async_isolated_site_dirs_scope(
-                    self._skill_dir,
-                    enabled=self._dependency_site_dirs_enabled,
-                ):
+                async with one_async_handler(self._skill_dir):
                     return await handler(*args, **kwargs)
 
             _async_wrapped._ouroboros_runtime_wrapper = True
@@ -555,7 +548,7 @@ class PluginAPIImpl:
                 self._disclose_model_capable_dispatch(*opaque_surface)
             if self._skill_dir is None:
                 return handler(*args, **kwargs)
-            with isolated_site_dirs_scope(self._skill_dir, enabled=self._dependency_site_dirs_enabled):
+            with one_handler(self._skill_dir):
                 return handler(*args, **kwargs)
 
         _wrapped._ouroboros_runtime_wrapper = True
@@ -1006,9 +999,7 @@ class PluginAPIImpl:
                 raise ExtensionRegistrationError(
                     f"skill {self._skill!r} cannot register unload callbacks after unload has started"
                 )
-            # Wrap so an out-of-process isolated-dep extension's cleanup runs with its
-            # isolated deps on sys.path at child teardown (true OOP on_unload parity);
-            # in-process no-dep extensions get the callback unchanged.
+            # One of the skill's handlers: it never runs beside another of them.
             self._staged.unload_callbacks.append(
                 self._wrap_runtime_handler(callback, opaque_surface=("unload", "on_unload"))
             )

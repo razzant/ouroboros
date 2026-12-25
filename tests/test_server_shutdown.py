@@ -844,6 +844,24 @@ def test_the_fault_backstop_takes_the_same_door_as_mains_return(monkeypatch, lau
     assert exits == [1] and [call[0] for call in calls] == ["cleanup", "restart"]
 
 
+def test_a_panic_accepted_beside_a_backstop_keeps_its_own_exit(monkeypatch):
+    """Either timer can fire while Panic is stopping what it owns: its exit follows, and no other code replaces it."""
+    from ouroboros import server_control, server_process
+
+    exits = []
+    monkeypatch.setattr(server_process.os, "_exit", exits.append)
+    monkeypatch.setattr(server_control, "_restart_stop_requested", False)
+    monkeypatch.setattr(server_process, "fault_exit", lambda: setattr(server_control, "_restart_stop_requested", True) or 0)
+    server_process._launcher_stop_backstop("launcher_closed")
+    server_process._fault_backstop("bus_lost")  # pressed while the exit was being decided
+    server_process._launcher_stop_backstop("launcher_closed")
+    monkeypatch.setattr(server_control, "_restart_stop_requested", False)
+    monkeypatch.setattr(server_process.log, "critical",
+                        lambda *_a: setattr(server_control, "_restart_stop_requested", True))
+    server_process._launcher_stop_backstop("launcher_closed")  # pressed while its last line was being written
+    assert exits == [1]
+
+
 def test_a_stuck_census_does_not_hang_the_fault_door(monkeypatch):
     """The Fault door's bounded census: on a direct install the pre-exec census (``_emergency_process_cleanup``) can
     block behind a teardown holding the queue lock while ``fault_exit`` holds its own; the one decision is still
@@ -1030,8 +1048,8 @@ def test_the_fault_door_texts_say_its_kept_works_runs_end():
     kept work's own delegated runs end, which a Close does not do, while the shared engine stays."""
     docs = pathlib.Path(__file__).resolve().parents[1] / "docs"
     rows = (docs / "architecture" / "09-shutdown-and-process-cleanup.md").read_text(encoding="utf-8").splitlines()
-    row = next(line for line in rows if line.startswith("| Fault ("))
-    assert row.split(" | ")[1] == "as Close; kept work's delegated runs end"
+    row = next(line for line in rows if line.startswith("| **Fault**"))
+    assert row.split(" | ")[1] == "as on Close, and the delegated runs of the work that is kept"
     deployment = " ".join((docs / "DEPLOYMENT.md").read_text(encoding="utf-8").split())
     assert "daemon is untouched, while the kept tasks' own delegated runs end." in deployment
 
@@ -1485,13 +1503,12 @@ def test_panic_stop_kills_services_without_log_finalization(monkeypatch, tmp_pat
 
     foreground_calls = []
     service_calls = []
-    worker_calls = []
 
     class ExitCalled(RuntimeError):
         pass
 
     monkeypatch.setattr("ouroboros.startup_historical_audit.audit.stop", lambda: None)
-    monkeypatch.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", lambda **kw: None)
+    monkeypatch.setattr("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", lambda **kw: None)
     monkeypatch.setattr("ouroboros.workspace_executor.kill_all_foreground", lambda *a, **k: foreground_calls.append((a, k)))
     monkeypatch.setattr("ouroboros.tools.services.kill_all_services", lambda *a, **k: service_calls.append((a, k)))
     monkeypatch.setattr("ouroboros.local_model.get_manager", lambda **kw: SimpleNamespace(
@@ -1502,8 +1519,8 @@ def test_panic_stop_kills_services_without_log_finalization(monkeypatch, tmp_pat
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda **kw: None)
     monkeypatch.setattr("multiprocessing.active_children", lambda: [SimpleNamespace(pid=4321)])
     native_calls = []
-    monkeypatch.setattr("supervisor.worker_pool_lifecycle.kill_worker_tree",
-                        lambda pid, panic_process=None: native_calls.append(pid) or {"requested": True})
+    monkeypatch.setattr("ouroboros.platform_layer.request_process_tree_kill",
+                        lambda child: native_calls.append(child.pid) or {"requested": True})
     monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda _port: None)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     monkeypatch.setattr(server_control.os, "_exit", lambda code: (_ for _ in ()).throw(ExitCalled(code)))
@@ -1513,7 +1530,6 @@ def test_panic_stop_kills_services_without_log_finalization(monkeypatch, tmp_pat
         with pytest.raises(ExitCalled):
             server_control.execute_panic_stop(
             consciousness=SimpleNamespace(stop=lambda: None),
-            kill_workers_fn=lambda **kw: worker_calls.append(kw),
             data_dir=tmp_path,
             panic_exit_code=120,
             log=SimpleNamespace(critical=lambda *a, **k: None),
@@ -1529,7 +1545,6 @@ def test_panic_stop_kills_services_without_log_finalization(monkeypatch, tmp_pat
     assert any(k.get("wait") is False for _, k in foreground_calls)
     assert any(k.get("request_only") for _, k in service_calls)
     assert any(k.get("wait") is False for _, k in service_calls)
-    assert worker_calls == []  # no root-first cooperative callback dependency
     assert (tmp_path / "state/panic_stop.flag").read_text(encoding="utf-8") == "panic"
 
 
@@ -2356,6 +2371,7 @@ def test_supervisor_revival_clears_a_stale_stop_flag(monkeypatch):
     monkeypatch.setattr(server, "has_startup_ready_provider", lambda _s: True)
     monkeypatch.setattr(server, "_supervisor_thread", None)
     monkeypatch.setattr(server, "_supervisor_error", "stale")
+    server.BOOT.reset()
     monkeypatch.setattr(server, "threading", SimpleNamespace(Thread=_Thread, Event=threading.Event))
     server._supervisor_stop.set()
     try:

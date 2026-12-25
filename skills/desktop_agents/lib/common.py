@@ -175,34 +175,37 @@ def header(room: str, corr_id: str, hop: int) -> str:
 
 
 def signed_text(message: str, *, room: str, corr_id: str, hop: int, program: str, session_id: str,
-                workspace: str, installation: str = "") -> str:
+                return_to: dict, installation: str = "") -> str:
     """The non-removable signature every outbound message begins with (the owner's choice: no permission, a signature).
-    Its CLI recipe names this installation's own command by its path, since installing an ``ouroboros`` command is
-    optional and the agent's shell has its own PATH; only with no such path known does it say ``ouroboros``. It carries
-    the chat's full return address (program, whole session id, this ref); the label is only a name, since the short
-    ids of two chats can share their first characters. ``installation`` is this Ouroboros's data folder
-    (``--installation``): the command posts only to the server that folder proves its own, never to whatever the
-    agent's shell would reach by default (another installation's port, ``OUROBOROS_URL``). On Windows that command is
-    a ``.cmd`` file, which ``cmd.exe`` parses again whatever the agent's own shell quoted (``&``, ``%``, line breaks,
-    non-ASCII), so both folders go as the hex of their UTF-8 (``--installation-hex``, ``--workspace-hex``: absolute,
-    so an app's older outer command, which says no caller folder, still takes them) and the message as UTF-8 on
-    standard input; every word there is plain in every shell (``_windows_recipe``)."""
+    Its CLI recipe leads to the room that asked (``return_to``; ``room`` is only its name for the reader) and is left
+    out where no note can reach that work (``_note_room``). It names this installation's own command by its path,
+    since installing an ``ouroboros`` command is optional and the agent's shell has its own PATH; only with no such
+    path known does it say ``ouroboros``. It carries the chat's full return address (program, whole session id, this
+    ref); the label is only a name, since the short ids of two chats can share their first characters.
+    ``installation`` is this Ouroboros's data folder (``--installation``): the command posts only to the server that
+    folder proves its own, never to whatever the agent's shell would reach by default (another installation's port,
+    ``OUROBOROS_URL``). On Windows that command is a ``.cmd`` file, which ``cmd.exe`` parses again whatever the
+    agent's own shell quoted (``&``, ``%``, line breaks, non-ASCII), so that folder goes as the hex of its UTF-8
+    (``--installation-hex``: absolute, so an app's older outer command, which says no caller folder, still takes it)
+    and the message as UTF-8 on standard input; every word there is plain in every shell (``_windows_recipe``)."""
     from ouroboros.packaged_cli import installed_command
 
+    opening = (f"{header(room, corr_id, hop)}\n"
+               "(Sent by Ouroboros, not typed directly by the user. Reply normally in this chat")
+    to = _note_room(return_to)
+    if to is None:
+        return f"{opening}.)\n\n{message}"
     command = installed_command() or ["ouroboros"]
     label = f"{DISPLAY.get(program, program)} ({short_id(session_id)})"
     origin_hop = min(hop, NOTE_MAX_HOP)
     if windows():
-        how = _windows_recipe(command[0], label, program, session_id, corr_id, origin_hop, workspace, installation)
+        how = _windows_recipe(command[0], label, program, session_id, corr_id, origin_hop, to, installation)
     else:
-        where = (f" --installation {_quote(installation)}" if installation else "") + (
-            f" --workspace {_quote(workspace)}" if workspace else "")
+        where = (f" --installation {_quote(installation)}" if installation else "") + to
         how = (f"run: {shlex.join(command)} chat send --from-agent {_quote(label)}{where} --origin-program {program} "
                f"--origin-session {_quote(session_id)} --correlation-id {corr_id} --origin-hop {origin_hop} "
                '-- "<message>"')
-    return (f"{header(room, corr_id, hop)}\n"
-            "(Sent by Ouroboros, not typed directly by the user. Reply normally in this chat; to start a new "
-            f"message to Ouroboros later, {how})\n\n{message}")
+    return f"{opening}; to start a new message to Ouroboros later, {how})\n\n{message}"
 
 
 _PLAIN = re.compile(r"[A-Za-z0-9._:-]{1,256}")  # a word no shell (bash, PowerShell, cmd.exe) reads anything into
@@ -210,13 +213,18 @@ _PLAIN = re.compile(r"[A-Za-z0-9._:-]{1,256}")  # a word no shell (bash, PowerSh
 _WINDOWS_PATH = re.compile(r"[A-Za-z]:(?:\\[\w .()+~@'-]+)+")
 
 
-def _hex_path(value: str) -> str:
-    """A folder as the hex of its UTF-8 (``--*-hex``); the command refuses one that is not absolute."""
-    return str(value or "").encode("utf-8").hex()
+def _note_room(return_to: dict) -> Optional[str]:
+    """The recipe's room words for the address the host gave the sending work: ``--project`` and its Project's id, no
+    word for Main (a note with ``--correlation-id`` and no room lands there), None where no note can reach that work.
+    Never the recipient's folder: it can belong to another Project, and the one that asked may have none. A Project
+    id is one ``_PLAIN`` word by its own grammar; any other value is no id and gets no recipe, not Main's."""
+    if project := return_to.get("project_id"):
+        return f" --project {project}" if _PLAIN.fullmatch(project) else None
+    return "" if return_to.get("chat_id") == 1 else None
 
 
 def _windows_recipe(command: str, label: str, program: str, session_id: str, corr_id: str, hop: int,
-                    workspace: str, installation: str = "") -> str:
+                    to: str, installation: str = "") -> str:
     """The command's path (``_WINDOWS_PATH``, else the bare ``ouroboros``) and one label of letters, spaces and
     parentheses in double quotes, every other word from ``_PLAIN`` or hex: the same meaning in PowerShell (which runs
     a quoted path only after ``&``), Git Bash and ``cmd.exe``; an id that is not plain is left out rather than quoted.
@@ -225,8 +233,7 @@ def _windows_recipe(command: str, label: str, program: str, session_id: str, cor
     path = _WINDOWS_PATH.fullmatch(command)
     name = label if _PLAIN.fullmatch(short_id(session_id)) else DISPLAY.get(program, program)
     session = f" --origin-session {session_id}" if _PLAIN.fullmatch(str(session_id or "")) else ""
-    where = "".join(f" --{flag}-hex {encoded}" for flag, encoded in (
-        ("installation", _hex_path(installation)), ("workspace", _hex_path(workspace))) if encoded)
+    where = (f" --installation-hex {installation.encode('utf-8').hex()}" if installation else "") + to
     return ("run with the message as UTF-8 on standard input: " + (f'"{command}"' if path else "ouroboros")
             + f' chat send --from-agent "{name}"{where} '
             f"--origin-program {program}{session} --correlation-id {corr_id} --origin-hop {hop} --text-file - "

@@ -18,7 +18,7 @@ from collections import deque
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Dict
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import error_fields, sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.observability import emit_finalization_timing, timed_phase
 from ouroboros.store import StoreError, acquisition_budget, open_store
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
@@ -489,7 +489,7 @@ def _terminal_send_allowed(ctx, key, event, pending, *, fenced, first_fence, lin
                                                      pending.get("registered_at") or event.get("ts"))
             if live_notice_superseded(key[0], event, born_at=born):
                 return False  # the volatile handoff still owes the entire bundle's dispositions
-    except (StoreError, ValueError):
+    except (StoreError, ValueError, OSError):  # OSError: the registry of deliveries was not read
         if not fenced:
             # A fresh, even insured Stop has not entered the sender. Don't age it as a lost replay.
             if progress_delivery.is_first_original(event, pending):
@@ -815,7 +815,7 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
             ctx.DRIVE_ROOT / "logs" / "supervisor.jsonl",
             {
                 "ts": utc_now_iso(),
-                "type": "send_message_event_error", "error": repr(e),
+                "type": "send_message_event_error", **error_fields(e),
             },
         )
         return False
@@ -876,6 +876,8 @@ def _delivery_chat_id(evt: Dict[str, Any], ctx: Any) -> "int | None":
 
 
 def _log_error(ctx: Any, event_type: str, **fields: Any) -> None:
+    if fields.get("error"):  # raised here or answered by a transport, its text may quote a key
+        fields["error"] = sanitize_tool_result_for_log(str(fields["error"]))
     ctx.append_jsonl(
         ctx.DRIVE_ROOT / "logs" / "supervisor.jsonl",
         {"ts": utc_now_iso(), "type": event_type, **fields},

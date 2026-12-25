@@ -1,6 +1,6 @@
 """Named ingress acceptance: one canonical inbound row per message id, its dispatch an obligation.
 
-The owner of a named owner/skill message's acceptance (ARCHITECTURE 04 "WebSocket chat", 12
+The owner of a named owner/skill message's acceptance (ARCHITECTURE §4.1 "WebSocket chat", §12
 "Operation correlation"). The accepted row, its receipt and the dispatch it owes are ONE
 transaction in ``state/dialog.sqlite`` (``dialogue_store.append``): the row lands with the
 obligation ``pending``, ``claim_dispatch`` is the durable "entered" mark taken by exactly one
@@ -634,14 +634,10 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
         try:
             row = accepted_chat_message(root, chat_id, message_id)
         except (StoreBusy, StoreMigrating) as exc:
-            if not exact:
-                raise
             raise NotAccepted("the store was busy before this attempt was accepted") from exc
         try:
             reply = ingress_reply(root, task_metadata, accepted=row, strict_transient=exact)
         except (StoreBusy, StoreMigrating) as exc:
-            if not exact:
-                raise
             raise NotAccepted("the store was busy before this attempt was accepted") from exc
         if row is None:
             if reply and exact:

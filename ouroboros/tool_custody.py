@@ -411,7 +411,9 @@ def claim_still_owns_effect(root: Any, claim: dict) -> bool:
     return False
 
 
-_EFFECT_WORDS = {"shell_process": "started process", "mcp_transport": "MCP request",
+_EFFECT_WORDS = {**dict.fromkeys(("shell_process", "workspace_process", "skill_process", "supervised_process",
+                                  "work_domain_process", "extension_process"), "started process"),
+                 "backend_service": "started service", "mcp_transport": "MCP request",
                  "promote_chat_to_task": "task promotion", "steer_task": "message to a task",
                  "tell_task": "message to a task", "ensure_project_scope": "project placement"}
 

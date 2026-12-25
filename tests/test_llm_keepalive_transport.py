@@ -1,7 +1,8 @@
 """Lane C2 contracts: the covered remote httpx LLM client classes (cached,
-no-proxy, web-search OpenAI) are built on the shared keepalive transport
+of one call, web-search OpenAI) are built on the shared keepalive transport
 factory; unsupported platforms fall back to the safe minimum; proxy-routed
-installs keep env-proxy mounts. No assertions on private httpx internals."""
+installs keep env-proxy mounts, for every send and for what is read about its
+server, whoever asks, and a child forked on macOS never asks the system."""
 
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from ouroboros.config import (
     TCP_KEEPALIVE_PROBE_COUNT,
 )
 from ouroboros.llm import LLMClient
+from tests._proxies import PROCESSES, behind_a_proxy
 
 
 def _target():
@@ -48,6 +50,13 @@ def _clear_proxy_env(monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr("urllib.request.getproxies", lambda: {})
+
+
+def _way(client, url):
+    """The proxy ``client`` sends ``url`` through ("" for none) and whether a send there can be cut."""
+    pool = client._transport_for_url(httpx.URL(url))._pool
+    proxy = getattr(pool, "_proxy_url", None)
+    return proxy.host.decode() if proxy else "", isinstance(pool._network_backend, net_transport._RecordingBackend)
 
 
 def test_keepalive_socket_options_enable_keepalive_everywhere():
@@ -128,10 +137,10 @@ def test_keepalive_socket_options_are_accepted_by_httpx_transports():
     httpx.AsyncHTTPTransport(socket_options=options)
 
 
-def test_transport_factory_forwards_trust_env_and_limits(monkeypatch):
-    """The factory forwards trust_env and limits into the httpx transports
-    (an explicit transport is used as-is, so Client-level settings never
-    reach the SSL context or the pool)."""
+def test_transport_factory_forwards_limits_and_leaves_trust_to_httpx(monkeypatch):
+    """The factory forwards limits into the httpx transports (an explicit
+    transport is used as-is, so Client-level settings never reach the pool) and
+    asks for no isolation from the environment's certificate paths."""
     sync_kwargs = []
     async_kwargs = []
 
@@ -147,17 +156,17 @@ def test_transport_factory_forwards_trust_env_and_limits(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", FakeAsyncTransport)
     limits = httpx.Limits(max_connections=7)
 
-    net_transport.remote_httpx_transport(trust_env=False)
+    net_transport.remote_httpx_transport()
     net_transport.remote_httpx_transport(True, limits=limits)
 
-    assert sync_kwargs[0]["trust_env"] is False
     assert "limits" not in sync_kwargs[0]
     assert sync_kwargs[0]["socket_options"]
-    assert async_kwargs[0]["trust_env"] is True
     assert async_kwargs[0]["limits"] is limits
+    assert not any("trust_env" in kwargs for kwargs in (sync_kwargs[0], async_kwargs[0]))
 
 
-def test_no_proxy_sync_client_carries_keepalive_transport():
+def test_a_direct_client_of_one_call_carries_the_keepalive_transport(monkeypatch):
+    _clear_proxy_env(monkeypatch)
     captured = {}
 
     class FakeClient:
@@ -173,7 +182,8 @@ def test_no_proxy_sync_client_carries_keepalive_transport():
     assert isinstance(captured.get("transport"), httpx.HTTPTransport)
 
 
-def test_no_proxy_async_client_carries_keepalive_transport():
+def test_a_direct_async_client_of_one_call_carries_the_keepalive_transport(monkeypatch):
+    _clear_proxy_env(monkeypatch)
     captured = {}
 
     class FakeAsyncClient:
@@ -188,10 +198,9 @@ def test_no_proxy_async_client_carries_keepalive_transport():
     assert isinstance(captured.get("transport"), httpx.AsyncHTTPTransport)
 
 
-def test_no_proxy_transports_ignore_ssl_env_and_keep_httpx_pool_defaults(monkeypatch):
-    """The no-proxy clients pass trust_env=False into their transports (SSL
-    env isolation survives the explicit transport) and do not override the
-    per-call httpx pool defaults."""
+def test_direct_transports_of_one_call_keep_httpx_pool_defaults(monkeypatch):
+    """A direct client of one call does not override the per-call httpx pool defaults."""
+    _clear_proxy_env(monkeypatch)
     sync_kwargs = []
     async_kwargs = []
 
@@ -211,8 +220,6 @@ def test_no_proxy_transports_ignore_ssl_env_and_keep_httpx_pool_defaults(monkeyp
         LLMClient._make_no_proxy_async_client(_target())
 
     assert len(sync_kwargs) == 1 and len(async_kwargs) == 1
-    assert sync_kwargs[0]["trust_env"] is False
-    assert async_kwargs[0]["trust_env"] is False
     assert "limits" not in sync_kwargs[0]
     assert "limits" not in async_kwargs[0]
 
@@ -530,6 +537,9 @@ def test_env_proxies_detection_ignores_no_proxy_alone(monkeypatch):
         lambda: {"no": "localhost", "https": "http://127.0.0.1:3128"},
     )
     assert net_transport.env_proxies_configured() is True
+    # What Windows makes of a SOCKS-only setting: httpx cannot build a client for it, so nothing is asked through it.
+    monkeypatch.setattr("urllib.request.getproxies", lambda: {"http": "socks4://127.0.0.1:1080"})
+    assert net_transport.env_proxies_configured() is False
 
 
 def test_system_only_proxy_with_empty_env_disables_keepalive_client(monkeypatch):
@@ -567,14 +577,13 @@ def test_transport_factory_survives_httpx_without_socket_options(monkeypatch):
     monkeypatch.setattr(httpx, "HTTPTransport", OldTransport)
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", OldTransport)
 
-    transport = net_transport.remote_httpx_transport(trust_env=False)
+    transport = net_transport.remote_httpx_transport()
     async_transport = net_transport.remote_httpx_transport(True)
 
     assert isinstance(transport, OldTransport)
     assert isinstance(async_transport, OldTransport)
     assert len(built) == 2
     assert all("socket_options" not in kwargs for kwargs in built)
-    assert built[0]["trust_env"] is False
 
 
 def test_keepalive_client_falls_back_to_none_when_default_client_rejects_transport(monkeypatch):
@@ -752,12 +761,12 @@ def test_tools_web_search_routes_through_net_transport_seam(monkeypatch):
     assert "seam sentinel" in result
 
 
-def test_mandatory_proxy_reaches_sync_async_and_recovery_probe(monkeypatch):
-    """An unroutable origin is reachable only through this test's local HTTP proxy."""
+def test_a_client_of_one_call_reaches_an_origin_only_the_proxy_can(monkeypatch):
+    """An unroutable origin is reachable only through this test's local HTTP proxy: a review's or a picture's send gets
+    there, as Main's does. The proxy's plaintext answer never proves that the origin is back."""
     import asyncio
     import json
     import threading
-    import urllib.request
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from types import SimpleNamespace
 
@@ -798,14 +807,15 @@ def test_mandatory_proxy_reaches_sync_async_and_recovery_probe(monkeypatch):
         thread = threading.Thread(target=proxy.serve_forever, daemon=True)
         thread.start()
         try:
-            proxy_url = f"http://127.0.0.1:{proxy.server_port}"
-            _clear_proxy_env(monkeypatch)
-            monkeypatch.setenv("http_proxy", proxy_url)
-            monkeypatch.setenv("https_proxy", proxy_url)
-            monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
-            # ``env_proxies_configured`` reads the proxy this test configures, as httpx does (no system proxy).
-            monkeypatch.setattr("urllib.request.getproxies", urllib.request.getproxies_environment)
-            monkeypatch.setenv(net_transport.MODEL_PROXY_REQUIRED_ENV, "1")
+            behind_a_proxy(monkeypatch, f"http://127.0.0.1:{proxy.server_port}")
+            resolve = socket.getaddrinfo
+
+            def only_the_proxy(host, *args, **kwargs):
+                if host != "127.0.0.1":
+                    raise socket.gaierror(8, f"no direct way out: {host}")
+                return resolve(host, *args, **kwargs)
+
+            monkeypatch.setattr(socket, "getaddrinfo", only_the_proxy)
             target = _target() | {
                 "base_url": "http://model.invalid/v1", "provider": "openai-compatible",
             }
@@ -826,12 +836,11 @@ def test_mandatory_proxy_reaches_sync_async_and_recovery_probe(monkeypatch):
             llm = SimpleNamespace(
                 _resolve_remote_target=lambda _model: target, _no_proxy_timeout=LLMClient._no_proxy_timeout,
             )
-            # This proxy would return 204 without contacting the origin. No probe is sent over plaintext.
+            # This proxy would return 204 without contacting the origin: it is never asked about it.
             assert upstream_transport_reachable(llm, "openai-compatible::fixture", timeout=2) == {}
             assert is_ollama(
                 {**target, "base_url": "http://model.internal/v1",
-                 "continue_unconfirmed": "http://model.internal/v1", "settings_test": True},
-                no_proxy=True, before_send=True,
+                 "continue_unconfirmed": "http://model.internal/v1", "settings_test": True}, before_send=True,
             ) is False
             assert requests == [
                 ("POST", "http://model.invalid/v1/chat/completions"),
@@ -846,7 +855,7 @@ def test_mandatory_proxy_reaches_sync_async_and_recovery_probe(monkeypatch):
             from ouroboros import model_concurrency
 
             own = target | {"base_url": f"http://127.0.0.1:{proxy.server_port}/v1",
-                            "ollama_record": {"protocol": "ollama", "local_model": True}, "ollama_probe_no_proxy": True}
+                            "ollama_record": {"protocol": "ollama", "local_model": True}}
             _, direct_http = net_transport.make_no_proxy_client(own, timeout=2)
             with direct_http:
                 assert isinstance(direct_http._transport._pool._network_backend, net_transport._RecordingBackend)
@@ -859,29 +868,20 @@ def test_mandatory_proxy_reaches_sync_async_and_recovery_probe(monkeypatch):
             asyncio.run(check_direct_async())
             assert net_transport.reaches_directly(own) and model_concurrency._local_engine(False, own)
             assert not net_transport.reaches_directly(target)
-            with httpx.Client(trust_env=True) as client:
-                assert net_transport.proxy_may_answer(client, "http://model.invalid/v1")
-                assert not net_transport.proxy_may_answer(client, "https://model.invalid/v1")
-                assert not net_transport.proxy_may_answer(client, "http://localhost/v1")
         finally:
             proxy.shutdown()
             thread.join()
 
 
-@pytest.mark.parametrize("required", [False, True])
-def test_recovery_of_loopback_model_not_listed_in_no_proxy(monkeypatch, tmp_path, required):
+def test_recovery_of_loopback_model_not_listed_in_no_proxy(monkeypatch, tmp_path):
     import httpcore
 
     from ouroboros import capability_evidence as ce
     from ouroboros.llm_probe import upstream_transport_reachable
     from tests._ollama import TARGET
 
-    monkeypatch.setattr("httpx._utils.getproxies", lambda: {"http": "http://proxy.invalid", "no": "127.0.0.1"})
+    behind_a_proxy(monkeypatch, exceptions="127.0.0.1")
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path / "capability-evidence")
-    if required:
-        monkeypatch.setenv(net_transport.MODEL_PROXY_REQUIRED_ENV, "1")
-    else:
-        monkeypatch.delenv(net_transport.MODEL_PROXY_REQUIRED_ENV, raising=False)
     target = {**TARGET, "base_url": "http://127.0.0.2:11434/v1"}
     seen = []
 
@@ -899,116 +899,131 @@ def test_recovery_of_loopback_model_not_listed_in_no_proxy(monkeypatch, tmp_path
     assert seen == [("GET", "/api/version"), ("POST", "/api/show")]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_without_the_required_proxy_flag_a_one_shot_client_reads_no_proxy_and_keeps_its_direct_transport(
-    monkeypatch, asynchronous
-):
-    """Flag unset: a one-shot client is built as before the flag existed, whatever the environment's proxies, for a
-    remote route and for the person's own model alike, and reads no proxy to decide it (a forked worker's send
-    discovers no system proxy: ``utils.transport_no_proxy``)."""
-    import asyncio
+def test_recovery_asks_through_the_tunnel_and_never_takes_a_plaintext_proxys_word(monkeypatch):
+    """Whether a provider is back is asked on the send's own way: through the proxy's tunnel, where only the provider
+    can answer. A proxy could answer a plaintext question for the server, so a LAN model server is asked itself."""
+    import httpcore
 
-    build = net_transport.make_no_proxy_async_client if asynchronous else net_transport.make_no_proxy_client
-    recording = {net_transport._RecordingAsyncBackend, net_transport._RecordingBackend}
+    from ouroboros.llm_probe import upstream_transport_reachable
 
-    _clear_proxy_env(monkeypatch)
-    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")  # what httpx would mount; none is mounted
-    monkeypatch.delenv(net_transport.MODEL_PROXY_REQUIRED_ENV, raising=False)
-    monkeypatch.setattr(net_transport, "env_proxies_configured",
-                        lambda: pytest.fail("a proxy read without the flag"))
+    behind_a_proxy(monkeypatch)
+    asked = []
 
-    for route, own in (({}, False), ({"provider": "openai-compatible", "base_url": "https://192.168.1.50:11434"}, True)):
-        _sdk, http = build(_target() | route, timeout=2)
-        try:
-            backend = http._transport._pool._network_backend
-            assert http._mounts == {}
-            assert type(backend) in recording if own else type(backend) not in recording
-        finally:
-            asyncio.run(http.aclose()) if asynchronous else http.close()
+    def reply(transport, request):  # keep the real client's mounts; replace only the network exchange
+        asked.append((str(request.url), isinstance(transport._pool, httpcore.HTTPProxy)))
+        return httpx.Response(204)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", reply)
+    tunnel, lan = "https://provider.invalid/v1", "http://runner.lan:8080/v1"
+    for base_url in (tunnel, lan):
+        target = _target() | {"provider": "openai-compatible", "base_url": base_url}
+        llm = types.SimpleNamespace(_resolve_remote_target=lambda _, target=target: target,
+                                    _no_proxy_timeout=LLMClient._no_proxy_timeout)
+        assert upstream_transport_reachable(llm, "openai-compatible::fixture", timeout=2)["kind"] == "upstream_http"
+    assert asked == [(tunnel, True), (lan, False)]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_required_proxy_outranks_the_sends_own_no_proxy_read(monkeypatch, asynchronous):
-    """``OUROBOROS_MODEL_PROXY_REQUIRED=1`` beside the send's own no-proxy read (a forked worker's,
-    ``utils.transport_no_proxy``): the Ollama client of a non-loopback server takes no explicit transport, so httpx
-    mounts the environment proxy, and the queue reads the same fact (``net_transport.reaches_directly``). A loopback
-    address stays direct; without the flag both read as before."""
+@PROCESSES
+def test_every_client_of_a_provider_goes_the_way_of_mains_cached_one(monkeypatch, forked, system, asynchronous):
+    """One rule for a send and for what is read about its server (``net_transport.reaches_directly``), whoever asks: the
+    client of one call that reviews and pictures take, the Ollama lane's, the readers' and the queue go where Main's
+    cached client goes. That is through the installation's proxy, and directly to this computer and to an exception,
+    whether ``NO_PROXY`` names it or the system's own list; a send to an own server there can be cut. A child that may
+    not ask the system takes the proxy that its environment names; where only the system has one it goes directly."""
     import asyncio
 
     from ouroboros import llm_ollama, model_concurrency
 
-    _clear_proxy_env(monkeypatch)
-    proxy = "http://proxy.invalid:3128"
-    monkeypatch.setenv("HTTPS_PROXY", proxy)  # what httpx mounts from the environment
-    monkeypatch.setattr("urllib.request.getproxies", lambda: {"https": proxy})  # what ``env_proxies_configured`` reads
-    lan = {"provider": "openai-compatible", "base_url": "https://192.168.1.50:11434", "api_key": "k",
-           "ollama_record": {"protocol": "ollama", "local_model": True}, "ollama_probe_no_proxy": True}
-    loopback = {**lan, "base_url": "https://127.0.0.1:11434"}
-    recording = net_transport._RecordingAsyncBackend if asynchronous else net_transport._RecordingBackend
+    behind_a_proxy(monkeypatch, forked=forked, system=system, exceptions="192.168.1.60,gateway.invalid")
+    router, plain = LLMClient(api_key="fixture-key"), httpx.AsyncClient if asynchronous else httpx.Client
+    build = net_transport.make_no_proxy_async_client if asynchronous else net_transport.make_no_proxy_client
 
-    def sends_through(target):  # ``target``'s client options and the transport their client sends it through
-        options = llm_ollama._client_options(target, True, 5.0, async_client=asynchronous)
-        client = (httpx.AsyncClient if asynchronous else httpx.Client)(**options)
+    def way(client, base_url):
         try:
-            return options, client._transport_for_url(httpx.URL(target["base_url"] + "/api/version"))
+            return _way(client, base_url)
         finally:
             asyncio.run(client.aclose()) if asynchronous else client.close()
 
-    monkeypatch.delenv(net_transport.MODEL_PROXY_REQUIRED_ENV, raising=False)
-    for target in (lan, loopback):  # without the flag the send's own read reaches both directly: cut and queued
-        options, transport = sends_through(target)
-        assert options["trust_env"] is False and type(transport._pool._network_backend) is recording
-        assert net_transport.reaches_directly(target, True) and model_concurrency._local_engine(False, target)
+    for base_url, own, excepted in (
+        ("https://openrouter.ai/api/v1", False, False), ("https://gateway.invalid/v1", False, True),
+        ("https://192.168.1.50:11434/v1", True, False), ("http://192.168.1.60:11434/v1", True, True),
+        ("http://127.0.0.1:11434/v1", True, True),
+    ):
+        target = _target() | {"base_url": base_url} | ({"provider": "openai-compatible"} if own else {})
+        direct = excepted or (forked and system)
+        expected = ("" if direct else "proxy.invalid", own and direct)
+        assert net_transport.reaches_directly(target) is direct, base_url
+        cached = (router._get_async_remote_client if asynchronous else router._get_remote_client)(target)
+        assert way(cached._client, base_url) == expected, base_url
+        assert way(build(target, timeout=2)[1], base_url) == expected, base_url
+        assert way(plain(**net_transport.model_read_client_options(target)), base_url)[0] == expected[0], base_url
+        if own:
+            stated = target | {"ollama_record": {"protocol": "ollama", "local_model": True}}
+            options = llm_ollama._client_options(stated, 5.0, async_client=asynchronous)
+            assert way(plain(**options), base_url) == expected, base_url
+            assert model_concurrency._local_engine(False, stated) is direct
 
-    monkeypatch.setenv(net_transport.MODEL_PROXY_REQUIRED_ENV, "1")
-    options, transport = sends_through(lan)
-    assert options["trust_env"] is True and "transport" not in options
-    assert type(transport._pool).__name__ == ("AsyncHTTPProxy" if asynchronous else "HTTPProxy")
-    assert not net_transport.reaches_directly(lan, True) and not model_concurrency._local_engine(False, lan)
-    options, transport = sends_through(loopback)
-    assert type(transport._pool._network_backend) is recording
-    assert net_transport.reaches_directly(loopback, True) and model_concurrency._local_engine(False, loopback)
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_kept_client_follows_the_proxy_a_person_switches_under_a_living_process(monkeypatch, asynchronous):
+    """A proxy program is quit or started between two turns of a conversation: the next send takes the way there is."""
+    router = LLMClient(api_key="fixture-key")
+
+    def kept():
+        client = (router._get_async_remote_client if asynchronous else router._get_remote_client)(_target())
+        return client, _way(client._client, _target()["base_url"])[0]
+
+    behind_a_proxy(monkeypatch, system=True)
+    through, way = kept()
+    assert way == "proxy.invalid" and kept()[0] is through  # one client while nothing changes
+    behind_a_proxy(monkeypatch, system=True, schemes=())
+    assert kept()[1] == ""
+    behind_a_proxy(monkeypatch, "http://other.invalid:3128", system=True)
+    assert kept()[1] == "other.invalid"
+    behind_a_proxy(monkeypatch, system=True)
+    assert kept()[0] is through
 
 
-@pytest.mark.parametrize(("scheme", "exceptions", "direct"), [
-    ("http", "", True), ("https", "", False), ("https", "192.168.1.50", True),
+@pytest.mark.parametrize(("schemes", "exceptions", "direct"), [
+    (("https",), "", True), (("http",), "", False), (("all",), "", False),
+    (("http",), "192.168.1.50", True), (("http",), "192.168.1.50:11434", True), (("http",), "192.168.1.50:8080", False),
 ])
-def test_required_proxy_agrees_with_the_clients_mount_for_this_server(monkeypatch, scheme, exceptions, direct):
+def test_the_queue_agrees_with_the_mount_httpx_makes_for_this_server(monkeypatch, schemes, exceptions, direct):
+    """A proxy for another scheme alone, or an exception for this server (its port included), leaves the person's own
+    model reached directly: it keeps its queue and its sends can be cut."""
     from ouroboros import model_concurrency
 
-    proxies = {"https": "http://proxy.invalid:3128", "no": exceptions}
-    monkeypatch.setattr("httpx._utils.getproxies", lambda: proxies)
-    monkeypatch.setenv(net_transport.MODEL_PROXY_REQUIRED_ENV, "1")
-    target = {**_target(), "provider": "openai-compatible", "base_url": f"{scheme}://192.168.1.50:11434/v1",
-              "ollama_record": {"protocol": "ollama", "local_model": True}, "ollama_probe_no_proxy": True}
-    url = httpx.URL(target["base_url"])
-    with httpx.Client(trust_env=True) as ordinary:
-        assert (ordinary._transport_for_url(url) is ordinary._transport) == direct
-    assert model_concurrency._local_engine(False, target) == direct
+    behind_a_proxy(monkeypatch, exceptions=exceptions, schemes=schemes)
+    target = {**_target(), "provider": "openai-compatible", "base_url": "http://192.168.1.50:11434/v1",
+              "ollama_record": {"protocol": "ollama", "local_model": True}}
+    with httpx.Client() as ordinary:
+        assert (_way(ordinary, target["base_url"])[0] == "") is direct
+    assert model_concurrency._local_engine(False, target) is direct
     _sdk, client = net_transport.make_no_proxy_client(target, timeout=2)
     with client:
-        assert (client._transport_for_url(url) is client._transport) == direct
-        if direct:
-            assert isinstance(client._transport._pool._network_backend, net_transport._RecordingBackend)
+        assert _way(client, target["base_url"]) == ("" if direct else "proxy.invalid", direct)
 
 
-@pytest.mark.parametrize("async_client", [False, True], ids=["sync", "async"])
-def test_a_direct_transport_trusts_the_environments_certificate_paths_only_under_the_required_proxy(
-        monkeypatch, tmp_path, async_client):
-    """A launcher that requires its proxy also has the environment's certificate paths trusted on a direct route,
-    as the proxied route and the Ollama client trust them: ``SSL_CERT_FILE`` naming no file stops that transport's
-    construction. Without the flag the direct transport reads no environment, as before the flag existed."""
-    _clear_proxy_env(monkeypatch)
-    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "absent.pem"))
-    target = _target() | {"provider": "openai-compatible", "base_url": "https://192.168.1.50:11434/v1"}
+@pytest.mark.parametrize(("exceptions", "direct"), [("10.0.0.0/8,192.168.0.0/16", True), ("10.0.0.0/8", False)])
+def test_a_network_among_the_exceptions_counts_although_httpx_reads_none(monkeypatch, exceptions, direct):
+    """Docker and company machines name networks in ``NO_PROXY``; ``requests``, curl and Go read them."""
+    behind_a_proxy(monkeypatch, exceptions=exceptions)
+    target = _target() | {"base_url": "http://192.168.1.50:11434/v1"}
+    assert net_transport.reaches_directly(target) is direct
+    kept = LLMClient(api_key="fixture-key")._get_remote_client(target)
+    assert _way(kept._client, target["base_url"])[0] == ("" if direct else "proxy.invalid")
 
-    monkeypatch.delenv(net_transport.MODEL_PROXY_REQUIRED_ENV, raising=False)
-    direct = net_transport._one_shot_model_transport(target, async_client=async_client)
-    assert direct["trust_env"] is False and direct["mounts"] == {} and direct["transport"] is not None
 
-    monkeypatch.setenv(net_transport.MODEL_PROXY_REQUIRED_ENV, "1")
-    with pytest.raises(FileNotFoundError):
-        net_transport._one_shot_model_transport(target, async_client=async_client)
+def test_the_web_search_client_asks_the_same_rule(monkeypatch):
+    """The search leg's client goes where Main's goes, and a child that may not ask the system does not."""
+    for forked, system in ((False, False), (True, False), (True, True)):
+        with monkeypatch.context() as scene:
+            behind_a_proxy(scene, forked=forked, system=system, exceptions="search.invalid")
+            for base_url, excepted in (("https://openrouter.ai/api/v1", False), ("https://search.invalid/v1", True)):
+                sdk = net_transport.web_search_openai_client(api_key="k", base_url=base_url)
+                assert _way(sdk._client, base_url)[0] == ("" if excepted or system else "proxy.invalid")
+                sdk.close()
 
 
 @contextlib.contextmanager
@@ -1024,6 +1039,10 @@ def _model_server(routes, seen, tls=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.do_GET()
 
         def do_GET(self):
             seen.append(self.path)
@@ -1054,14 +1073,13 @@ def _model_server(routes, seen, tls=None):
 
 
 @pytest.mark.parametrize("route", ["direct-private-ca", "proxied"])
-def test_required_proxy_metadata_reads_return_the_window_on_the_sends_route(monkeypatch, tmp_path, route):
-    """``OUROBOROS_MODEL_PROXY_REQUIRED=1``: the model listing and its fallback root reader
-    (``server_window.read_metadata_window``, ``read_root_window``) answer with the server's window on the send's own
-    route. A loopback server absent from ``NO_PROXY`` is read directly over TLS verified against the launcher's
-    ``SSL_CERT_FILE`` (another CA there refuses it); a remote one through the environment's proxy."""
+def test_metadata_reads_return_the_window_on_the_sends_route(monkeypatch, tmp_path, route):
+    """The model listing and its fallback root reader (``server_window.read_metadata_window``, ``read_root_window``)
+    answer with the server's window on the send's own route. A loopback server absent from ``NO_PROXY`` is read directly
+    over TLS verified against the environment's ``SSL_CERT_FILE`` (another CA there refuses it); a remote one through
+    the environment's proxy."""
     import json
     import pathlib
-    import urllib.request
 
     from ouroboros import config
     from ouroboros import server_window as sw
@@ -1071,9 +1089,6 @@ def test_required_proxy_metadata_reads_return_the_window_on_the_sends_route(monk
     monkeypatch.delenv("OUROBOROS_EXTRA_CA_BUNDLE", raising=False)
     monkeypatch.setattr(net_transport, "_merged_bundle_cache", {})
     monkeypatch.setattr("ouroboros.vision_routing.record_catalog_image_input", lambda *_a, **_k: None)
-    _clear_proxy_env(monkeypatch)
-    monkeypatch.setattr("urllib.request.getproxies", urllib.request.getproxies_environment)
-    monkeypatch.setenv(net_transport.MODEL_PROXY_REQUIRED_ENV, "1")
     props = json.loads((pathlib.Path(__file__).parent / "fixtures" / "server_windows" / "llama-b12421-props.json")
                        .read_text(encoding="utf-8"))
     routes = {"/v1/models": {"data": [{"id": "listed", "max_model_len": 64000}, {"id": "qwen-stand"}]},
@@ -1086,8 +1101,7 @@ def test_required_proxy_metadata_reads_return_the_window_on_the_sends_route(monk
 
     if route == "proxied":
         with _model_server(routes, seen) as port:
-            monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{port}")
-            monkeypatch.setenv("NO_PROXY", "localhost")
+            behind_a_proxy(monkeypatch, f"http://127.0.0.1:{port}", exceptions="localhost")
             base_url = "http://model.internal/v1"
             assert window(base_url, "listed") == (64000, sw.SOURCE_SERVER_METADATA)
             assert window(base_url, "qwen-stand") == (80_000, sw.SOURCE_SERVER_METADATA)
@@ -1097,7 +1111,7 @@ def test_required_proxy_metadata_reads_return_the_window_on_the_sends_route(monk
 
     ca, cert, key = throwaway_ca(tmp_path / "ca")
     other, _cert, _key = throwaway_ca(tmp_path / "other", "ouroboros other test ca")
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")  # never taken: a loopback server is read directly
+    behind_a_proxy(monkeypatch, "http://127.0.0.1:9")  # never taken: a loopback server is read directly
     with _model_server(routes, seen, tls=(cert, key)) as port:
         base_url = f"https://127.0.0.1:{port}/v1"
         monkeypatch.setenv("SSL_CERT_FILE", str(ca))
@@ -1106,3 +1120,70 @@ def test_required_proxy_metadata_reads_return_the_window_on_the_sends_route(monk
         monkeypatch.setenv("SSL_CERT_FILE", str(other))
         assert window(base_url, "listed") == (0, "")
     assert seen == ["/v1/models", "/v1/models", "/props"]
+
+
+@pytest.mark.parametrize("forked", [False, True], ids=["server_policy", "forked"])
+def test_every_send_trusts_the_certificate_the_environment_names(monkeypatch, tmp_path, forked):
+    """A provider behind a certificate that ``SSL_CERT_FILE`` and ``REQUESTS_CA_BUNDLE`` name (a company's own
+    authority) answers a review and a picture as it answers Main, sync and async, on the compatible, Ollama and
+    Anthropic lanes, and the readers beside them; a child that may not ask the system for a proxy trusts it too. Another
+    authority there refuses all of them. The server is on this computer: a configured proxy is taken by none of them."""
+    import asyncio
+
+    import requests
+
+    from ouroboros import llm_ollama
+    from tests._throwaway_ca import throwaway_ca
+
+    monkeypatch.delenv("OUROBOROS_EXTRA_CA_BUNDLE", raising=False)
+    behind_a_proxy(monkeypatch, "http://127.0.0.1:9", forked=forked)
+    ca, cert, key = throwaway_ca(tmp_path / "ca")
+    other, _cert, _key = throwaway_ca(tmp_path / "other", "ouroboros other test ca")
+    chat = {"id": "c", "object": "chat.completion", "created": 0, "model": "m", "choices": [
+        {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]}
+    native = {"id": "m", "type": "message", "role": "assistant", "model": "m", "stop_reason": "end_turn",
+              "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 3, "output_tokens": 1}}
+    seen, call = [], {"model": "m", "messages": [{"role": "user", "content": "x"}]}
+
+    async def one_call_async(target):
+        sdk, http = net_transport.make_no_proxy_async_client(target, 5.0)
+        async with http:
+            return (await sdk.chat.completions.create(**call)).choices[0].message.content
+
+    def main(target):  # a fresh cached client: it reads the authority where it is built
+        return LLMClient()._get_remote_client(target).chat.completions.create(**call).choices[0].message.content
+
+    def one_call(target):
+        sdk, http = net_transport.make_no_proxy_client(target, 5.0)
+        with http:
+            return sdk.chat.completions.create(**call).choices[0].message.content
+
+    def listed(client, target):
+        with client:
+            return client.get(target["base_url"] + "/models").json()["data"]
+
+    with _model_server({"/v1/chat/completions": chat, "/v1/messages": native, "/v1/models": {"data": "ok"}}, seen,
+                       tls=(cert, key)) as port:
+        target = _target() | {"provider": "openai-compatible", "base_url": f"https://127.0.0.1:{port}/v1"}
+        anthropic = target | {"provider": "anthropic", "resolved_model": "claude-opus-4-5",
+                              "usage_model": "anthropic/claude-opus-4-5"}
+        sends = {
+            "Main": lambda: main(target), "one call": lambda: one_call(target),
+            "one call, async": lambda: asyncio.run(one_call_async(target)),
+            "Ollama": lambda: listed(httpx.Client(**llm_ollama._client_options(target, 5.0)), target),
+            "a read": lambda: listed(httpx.Client(**net_transport.model_read_client_options(target)), target),
+            "Anthropic": lambda: LLMClient()._chat_anthropic(
+                anthropic, [{"role": "user", "content": "x"}], None, "none", 64, "auto", timeout=5.0)[0]["content"],
+        }
+        for authority, trusted in ((ca, True), (other, False)):
+            monkeypatch.setenv("SSL_CERT_FILE", str(authority))
+            monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(authority))
+            for name, send in sends.items():
+                if trusted:
+                    assert send() == "ok", name
+                else:
+                    with pytest.raises(Exception) as refused:
+                        send()
+                    assert any(isinstance(error, (httpx.ConnectError, requests.exceptions.SSLError))
+                               for error in (refused.value, refused.value.__cause__)), (name, refused.value)
+    assert len(seen) == len(sends)

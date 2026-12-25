@@ -5,8 +5,8 @@ sentence; the host puts it in the owner's chat as one System row
 (``system_type="skill_notice"``) that opens with the signature line
 ``Notice · <skill>``, through the same ``send_with_budget`` seam every host row
 uses. Like any System row it reaches every UI surface, the Telegram mirror and
-the next turn's context (``📋 [skill_notice]``); no model turn starts. A disabled
-skill, a stale review or a revoked grant is refused before anything is written
+the next turn's context (a host row of type ``skill_notice``); no model turn starts. A
+disabled skill, a stale review or a revoked grant is refused before anything is written
 (``_authenticated``). Timing stays with the skill: a calendar keeps its own clock
 and posts at the moment it chose. Beside ``host_service.py`` on the same loopback
 trust boundary; ``create_host_service_app`` mounts it.

@@ -206,7 +206,7 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
     ({root, relpath, mime, is_image, label}); resolve its relpath under the task
     artifact store, base64-encode it, and emit a text+image_url pair in the SAME
     shape ``_view_image`` uses. At most MAX_LIVE_IMAGE_BLOCKS images are injected
-    live; the rest stay manifest-readable via read_file(root='artifact_store', ...).
+    live; each further one is named in its place with the path that opens it.
     Never raises — a per-file error skips just that image."""
     entries = task.get("attachment_manifest") or task.get("attachment_images")
     drive_root, task_id = task.get("drive_root"), task.get("id")
@@ -232,6 +232,7 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.context_assembly_trace import AttachmentSelection
     from ouroboros.context_budget import MAX_LIVE_IMAGE_BLOCKS
+    from ouroboros.context_images import PAST_LIMIT, image_placeholder
 
     selection = AttachmentSelection(facts)
     try:
@@ -248,9 +249,6 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
                              "not_selected_as_image" if isinstance(entry, dict) else "unreadable_entry")
             blocks.extend([media] if media else [])
             continue
-        if injected >= MAX_LIVE_IMAGE_BLOCKS:
-            selection.record(index, "image_count_limit")
-            continue
         relpath = str(entry.get("relpath") or "").strip()
         if not relpath:
             selection.record(index, "missing_source")
@@ -262,9 +260,14 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
             if not img_path.is_relative_to(artifact_dir.resolve()) or (artifact_dir / relpath).is_symlink():
                 failure = "invalid_source"
                 raise ValueError("image path escapes its staged artifact owner")
+            size = img_path.stat().st_size  # a file that is gone is told below, never promised
+            if injected >= MAX_LIVE_IMAGE_BLOCKS:
+                selection.record(index, "image_count_limit")
+                blocks.append(image_placeholder({"_caption": label, "_source_path": str(img_path), "_evicted_image": PAST_LIMIT}))
+                continue
             # Keep the existing admission budget; exceeding it is visible while
             # the complete original remains accessible through the manifest.
-            if img_path.stat().st_size > 8 * 1024 * 1024:
+            if size > 8 * 1024 * 1024:
                 failure = "image_byte_limit"
                 raise ValueError("image exceeds the 8 MiB automatic attachment read budget")
             raw = img_path.read_bytes()
@@ -464,14 +467,14 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         runtime_mode = get_runtime_mode()
     except Exception:
         runtime_mode = os.environ.get("OUROBOROS_RUNTIME_MODE", "advanced")
-    if not bool(task.get("_is_direct_chat")):
-        # A root consciousness started carries a per-task mode cap (Act/Observe = light) that
-        # the dispatcher enforces: its Runtime block names the mode it actually runs in. The
-        # wake itself is a direct turn and keeps Main's block byte-identical (В31=B).
-        from ouroboros.consciousness_authority import effective_runtime_mode, is_consciousness_origin
+    # A wake and a root consciousness started carry a per-task mode cap (Act/Observe = light) that the dispatcher
+    # enforces: this uncached block names the mode the turn runs in; the prefix shared with Main never does (В31=B).
+    from ouroboros.consciousness_authority import (
+        effective_runtime_mode, is_consciousness_origin, is_observe_origin, task_mode_capped_light)
 
-        if is_consciousness_origin(task.get("metadata")):
-            runtime_mode = effective_runtime_mode(str(runtime_mode or ""), task.get("metadata"))
+    observes = is_observe_origin(task.get("metadata"))  # narrower still: ``consciousness_authority`` refuses the rest by name
+    if is_consciousness_origin(task.get("metadata")):
+        runtime_mode = effective_runtime_mode(str(runtime_mode or ""), task.get("metadata"))
     runtime_data = {
         "context_captured_at": captured_at or utc_now_iso(),
         "clock_note": _context_clock_note(task),
@@ -563,6 +566,8 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         }
     if str(runtime_mode).lower() == "light":
         runtime_data["runtime_mode_rule"] = (
+            "light forbids Ouroboros repo mutation and control-plane edits; with file tools Observe writes its own task_drive "
+            "and artifact_store only, and memory and project notes keep their own tools." if observes else
             "light forbids Ouroboros repo mutation and control-plane edits, not user files: "
             "use user_files, artifact_store, task_drive, process outputs=[...], and "
             "skill_payload only for explicit scoped skill-payload work/repair (never runtime_data/uploads)."
@@ -574,11 +579,13 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         from ouroboros.workspace_copies import workspace_copy_source_is_system
 
         copy_source_is_system = workspace_copy_source_is_system(ctx or env, str(task.get("workspace_root") or ""))
+        refused = (VALID_WRITE_SURFACES if observes else  # by the wake's level, whatever the toggle says
+                   {"self_worktree"} if copy_source_is_system and task_mode_capped_light(task.get("metadata")) else ())
         runtime_data["capabilities"] = {
             "allow_mutative_subagents": bool(get_allow_mutative_subagents()),
             "mutative_subagent_surfaces": sorted(
                 s for s in VALID_WRITE_SURFACES
-                if get_allow_mutative_subagents(s, source_is_system_repo=copy_source_is_system)
+                if s not in refused and get_allow_mutative_subagents(s, source_is_system_repo=copy_source_is_system)
             ),
             "write_surfaces": sorted(VALID_WRITE_SURFACES),
             "web_search_backend": runtime_setting("OUROBOROS_WEBSEARCH_BACKEND", "auto"),

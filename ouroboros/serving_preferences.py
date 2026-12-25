@@ -16,8 +16,10 @@ Owner decisions 2026-12-05 (1A, 2B):
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
+import logging
 import os
 import pathlib
 import threading
@@ -26,11 +28,20 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.openrouter_routing import RouteOptionsError, canonicalize_provider_routing, validate_openrouter_route_options
 from ouroboros.provider_models import parse_model_route
-from ouroboros.utils import atomic_write_json, json_update_lock, utc_now_iso
+from ouroboros.utils import JsonDamaged, atomic_write_json, json_update_lock, read_json_strict, utc_now_iso
 
 SCHEMA_VERSION = 1
 MAX_SERVING_PREFERENCES = 256
 PREFERENCES_REL_PATH = pathlib.Path("state") / "serving_preferences.json"
+UNREADABLE = "serving_preferences_unreadable"  # the store is there and says nothing: never "no preferences"
+UNREADABLE_WORDS = ("Saved provider preferences for OpenRouter can't be read, and they may limit who receives your messages, so "
+                    "no conversation is sent there. Clear them in Dashboard › Costs › Provider preferences and tell Ouroboros again "
+                    "what you still want, or repair state/serving_preferences.json.")
+ROW_UNUSABLE_WORDS = ("This version can't use the provider preference saved for this model, and it may limit who receives your "
+                      "messages. Update Ouroboros, or clear it in Dashboard › Costs › Provider preferences and tell Ouroboros "
+                      "again what you still want.")
+
+log = logging.getLogger(__name__)
 
 _LOCK = threading.Lock()
 # Stat-gated process memo: {resolved_path_str: ((st_dev, st_ino, st_mtime_ns, st_size), parsed_entries_dict)}
@@ -81,47 +92,57 @@ def _stat_sig(st: os.stat_result) -> Tuple[int, int, int, int]:
 
 
 def _read_store_unlocked(path: pathlib.Path, *, bypass_memo: bool = False) -> Dict[str, Dict[str, Any]]:
+    """The saved rows, none only where nothing is saved; an unchanged file is not read again. A store that cannot be
+    read, or is not one this version knows, raises ``RouteOptionsError`` (``UNREADABLE``), also where this process read
+    an earlier one: somebody changed it, and nobody knows to what. A row this version cannot use stays in the store and
+    is served to nobody."""
     key = str(path.resolve(strict=False))
+    cached, sig = None if bypass_memo else _MEMO.get(key), None
     try:
-        st = path.stat()
-    except OSError:
-        _MEMO.pop(key, None)
-        return {}
-    sig = _stat_sig(st)
-    if not bypass_memo:
-        cached = _MEMO.get(key)
-        if cached is not None and cached[0] == sig:
-            return copy.deepcopy(cached[1])
+        with contextlib.suppress(FileNotFoundError):  # absent, or a link whose volume is away: told apart below
+            sig = _stat_sig(path.stat())
+            if cached is not None and cached[0] == sig:
+                return copy.deepcopy(cached[1])
+        if (raw := read_json_strict(path)) is None:
+            _MEMO.pop(key, None)
+            return {}
+        if raw.get("schema_version") != SCHEMA_VERSION or not isinstance(raw.get("routes"), dict):
+            raise JsonDamaged(f"{path} is not a store of version {SCHEMA_VERSION}")
+    except OSError as exc:
+        log.warning("Provider preferences not read: %s", exc)
+        raise RouteOptionsError(UNREADABLE, UNREADABLE_WORDS) from exc
+    _MEMO[key] = (sig, copy.deepcopy(raw["routes"]))
+    return raw["routes"]
+
+
+def _usable(entry: Any) -> bool:
+    """Whether this version can keep to every option of the row: a newer version's, or a hand edit, may say more."""
+    options = entry.get("options") if isinstance(entry, dict) else None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return {}
-    if not isinstance(raw, dict) or raw.get("schema_version") != SCHEMA_VERSION:
-        return {}
-    entries_raw = raw.get("routes")
-    if not isinstance(entries_raw, dict):
-        return {}
-    entries: Dict[str, Dict[str, Any]] = {}
-    for route_key, entry in entries_raw.items():
-        if isinstance(route_key, str) and isinstance(entry, dict) and isinstance(entry.get("options"), dict):
-            entries[route_key] = copy.deepcopy(entry)
-    _MEMO[key] = (sig, copy.deepcopy(entries))
-    return entries
+        return isinstance(options, dict) and validate_openrouter_route_options(options) is not None
+    except RouteOptionsError:
+        return False
+
+
+def _owners(entry: Any) -> bool:
+    """Not a row I saved myself: my human's word, or one nobody can tell whose it is."""
+    return not isinstance(entry, dict) or entry.get("by") != "mind"
 
 
 def _write_store_unlocked(path: pathlib.Path, entries: Dict[str, Dict[str, Any]]) -> None:
-    # Enforce bounded cap: evict oldest updated_at entries if over MAX_SERVING_PREFERENCES.
-    if len(entries) > MAX_SERVING_PREFERENCES:
-        ordered = sorted(
-            entries.items(),
-            key=lambda item: str(item[1].get("updated_at") or ""),
-            reverse=True,
-        )[:MAX_SERVING_PREFERENCES]
-        entries = dict(ordered)
+    if (over := len(entries) - MAX_SERVING_PREFERENCES) > 0:  # the cap costs my own oldest rows, never my human's
+        own = (row for row in entries if not _owners(entries[row]) and _usable(entries[row]))
+        for row in sorted(own, key=lambda row: str(entries[row].get("updated_at") or ""))[:over]:
+            entries.pop(row)
+    key = str(path.resolve(strict=False))
+    if not entries:  # nothing saved is no file: an empty one could still be damaged and hold every route
+        with contextlib.suppress(OSError):  # another process reads it just now (Windows): then it is emptied below
+            path.unlink(missing_ok=True)
+            _MEMO.pop(key, None)
+            return
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"schema_version": SCHEMA_VERSION, "routes": entries}
-    atomic_write_json(path, payload, trailing_newline=True)
-    key = str(path.resolve(strict=False))
+    atomic_write_json(path, payload, trailing_newline=True, fsync=True)  # a power loss must not empty it: unread, it holds the route
     try:
         _MEMO[key] = (_stat_sig(path.stat()), copy.deepcopy(entries))
     except OSError:
@@ -134,15 +155,14 @@ def _settings_digest_pinned() -> bool:
 
 
 def list_serving_preferences(drive_root: Any = None) -> List[Dict[str, Any]]:
-    """List all saved standing per-route serving preferences (sorted by route key)."""
+    """All saved standing per-route serving preferences (sorted by route key) as the file holds them now, whatever this
+    process remembers: the page they are cleared on must show what holds a request elsewhere. One this version cannot
+    use is ``{"route", "unusable": true}``."""
     path = preferences_path(drive_root)
     with _LOCK:
-        entries = _read_store_unlocked(path)
-    rows: List[Dict[str, Any]] = []
-    for route_key in sorted(entries):
-        entry = entries[route_key]
-        rows.append({"route": route_key, **copy.deepcopy(entry)})
-    return rows
+        entries = _read_store_unlocked(path, bypass_memo=True)
+    return [{**(entries[route_key] if _usable(entries[route_key]) else {"unusable": True}), "route": route_key}
+            for route_key in sorted(entries)]
 
 
 def get_serving_preference(route: str, drive_root: Any = None) -> Optional[Dict[str, Any]]:
@@ -153,8 +173,11 @@ def get_serving_preference(route: str, drive_root: Any = None) -> Optional[Dict[
     path = preferences_path(drive_root)
     with _LOCK:
         entries = _read_store_unlocked(path)
-    entry = entries.get(route_key)
-    return {"route": route_key, **copy.deepcopy(entry)} if entry else None
+    if route_key not in entries:
+        return None
+    if not _usable(entries[route_key]):
+        raise RouteOptionsError(UNREADABLE, ROW_UNUSABLE_WORDS)
+    return {**copy.deepcopy(entries[route_key]), "route": route_key}
 
 
 def save_serving_preference(
@@ -201,12 +224,7 @@ def save_serving_preference(
     with _LOCK, json_update_lock(path):
         entries = _read_store_unlocked(path, bypass_memo=True)
         previous = entries.get(route_key)
-        if (
-            enforce_owner_protection
-            and isinstance(previous, dict)
-            and previous.get("by") == "owner_words"
-            and by_norm != "owner_words"
-        ):
+        if enforce_owner_protection and route_key in entries and _owners(previous) and by_norm != "owner_words":
             raise RouteOptionsError(
                 "owner_words_protected",
                 f"Standing preference on '{route_key}' was set from owner_words; "
@@ -252,7 +270,10 @@ def clear_serving_preference(
     allow_owner_clear: bool = True,
     drive_root: Any = None,
 ) -> Dict[str, Any]:
-    """Remove one route's standing preference (or all when ``route == ''``). Returns removed snapshot."""
+    """Remove one route's standing preference (or all when ``route == ''``). Returns removed snapshot.
+
+    My human's own "all" also starts a store that cannot be read anew; nobody else's word may, as the rows in it may
+    be theirs."""
     if _settings_digest_pinned():
         raise RouteOptionsError(
             "settings_pinned",
@@ -262,38 +283,39 @@ def clear_serving_preference(
     route_key = canonical_route_key(route) if route else ""
     path.parent.mkdir(parents=True, exist_ok=True)
     with _LOCK, json_update_lock(path):
-        entries = _read_store_unlocked(path, bypass_memo=True)
+        try:
+            entries = _read_store_unlocked(path, bypass_memo=True)
+        except RouteOptionsError:
+            if route_key or not allow_owner_clear:
+                raise
+            entries = None
         if not route_key:
-            if not allow_owner_clear and any(e.get("by") == "owner_words" for e in entries.values()):
+            if not allow_owner_clear and any(map(_owners, entries.values())):
                 raise RouteOptionsError(
                     "owner_words_protected",
                     "Cannot clear owner_words standing preferences without owner authority.",
                 )
-            removed_count = len(entries)
-            if entries:
+            removed_count = len(entries or {})
+            if entries != {}:
                 _write_store_unlocked(path, {})
             _PINNED_REFUSALS.clear()
             return {"cleared": True, "route": "*", "removed_count": removed_count}
-        existing = entries.get(route_key)
-        if (
-            not allow_owner_clear
-            and isinstance(existing, dict)
-            and existing.get("by") == "owner_words"
-        ):
+        cleared = route_key in entries
+        if cleared and not allow_owner_clear and _owners(entries[route_key]):
             raise RouteOptionsError(
                 "owner_words_protected",
                 f"Standing preference on '{route_key}' was set from owner_words; "
                 "cite owner_words to replace or clear it, or let your human clear it in Costs -> Provider preferences.",
             )
         removed = entries.pop(route_key, None)
-        if removed is not None:
+        if cleared:
             _write_store_unlocked(path, entries)
         for key in [k for k in _PINNED_REFUSALS if k[0] == route_key]:
             _PINNED_REFUSALS.pop(key, None)
         return {
-            "cleared": removed is not None,
+            "cleared": cleared,
             "route": route_key,
-            **({"previous": copy.deepcopy(removed)} if removed is not None else {}),
+            **({"previous": copy.deepcopy(removed)} if cleared else {}),
         }
 
 
@@ -305,7 +327,7 @@ def resolve_standing_layers(route: str, drive_root: Any = None) -> Tuple[Optiona
     opts = entry.get("options")
     if not isinstance(opts, dict) or not opts:
         return None, None
-    if entry.get("by") == "owner_words":
+    if _owners(entry):
         return copy.deepcopy(opts), None
     return None, copy.deepcopy(opts)
 
@@ -318,7 +340,7 @@ def is_standing_refused(
 ) -> Optional[Dict[str, Any]]:
     """Return active ``observed_refusal`` dict if ``entry`` is a mind layer yielding on ``connection_revision``."""
     rev = str(connection_revision or "").strip()
-    if not rev or not isinstance(entry, Mapping) or entry.get("by") == "owner_words":
+    if not rev or not isinstance(entry, Mapping) or _owners(entry):
         return None
     from ouroboros.route_health import _revision_is_current
 
@@ -363,7 +385,7 @@ def resolve_standing_layers_for_dispatch(
     opts = entry.get("options")
     if not isinstance(opts, dict) or not opts:
         return None, None, None
-    if entry.get("by") == "owner_words":
+    if _owners(entry):
         return copy.deepcopy(opts), None, None
     rkey = canonical_route_key(route)
     refused = is_standing_refused(entry, connection_revision, route_key=rkey)
@@ -404,7 +426,7 @@ def record_observed_refusal(
         with _LOCK, json_update_lock(path):
             entries = _read_store_unlocked(path, bypass_memo=True)
             entry = entries.get(rkey)
-            if not isinstance(entry, dict) or entry.get("by") == "owner_words":
+            if _owners(entry):
                 return False
             entry["observed_refusal"] = record
             _write_store_unlocked(path, entries)
@@ -435,8 +457,9 @@ def prepare_dispatch_refusal_layers(
         try:
             owner_words_opts, standing_opts, standing_refused = resolve_standing_layers_for_dispatch(
                 route_key, drive_root=drive_root, connection_revision=conn_rev)
-        except Exception:
-            owner_words_opts, standing_opts, standing_refused = None, None, None
+        except Exception as exc:  # said in the provenance (``stamp_refusal_drop_provenance``): a request with it does not leave
+            log.warning("Provider preferences of %s could not be established", route_key, exc_info=True)
+            standing_refused = {"code": UNREADABLE, "message": exc.message if isinstance(exc, RouteOptionsError) else UNREADABLE_WORDS}
     work_refused = None
     if work_by != "owner_words" and work_opts and (work_refused := is_work_refused(route_key, work_opts, conn_rev)):
         work_opts = None
@@ -448,7 +471,11 @@ def stamp_refusal_drop_provenance(
     standing_refused: Optional[Mapping[str, Any]],
     work_refused: Optional[Mapping[str, Any]],
 ) -> None:
-    """Stamp ``_drop_code='serving_layer_refused'`` when a mind layer yielded due to an observed refusal."""
+    """Stamp ``_drop_code='serving_layer_refused'`` when a mind layer yielded due to an observed refusal, and
+    ``UNREADABLE``, before anything else, when nobody could read what is saved for this route."""
+    if (standing_refused or {}).get("code") == UNREADABLE:
+        provenance.update(_dropped_layer="standing", _drop_code=UNREADABLE, _drop_message=standing_refused["message"])
+        return
     refused = work_refused or standing_refused
     if refused and "_drop_code" not in provenance:
         provenance.update(
@@ -756,3 +783,13 @@ def restore_work_route_checkpoint(ctx: Any, route: Mapping[str, Any]) -> Dict[st
         ctx.work_route_options = restore_work_route_options(
             route.get("work_route_options"), {key: route.get(key) for key in _LEGACY_WORK_KEYS})
     return {key: value for key, value in route.items() if key != "work_route_options" and key not in _LEGACY_WORK_KEYS}
+
+
+def route_preferences_view(drive_root: Any = None) -> Dict[str, Any]:
+    """What Costs shows of the store: its rows or, beside an empty list, why they cannot be read. Nothing goes through
+    OpenRouter then, and that card is where my human starts them anew."""
+    try:
+        return {"route_preferences": list_serving_preferences_view(drive_root=drive_root)}
+    except Exception as exc:
+        log.debug("Provider preferences unreadable for Costs", exc_info=True)
+        return {"route_preferences": [], "route_preferences_error": str(exc)}

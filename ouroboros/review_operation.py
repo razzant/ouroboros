@@ -977,7 +977,7 @@ def recover_review_producer(root: Any, request: Any, slot: Any, row: dict, *, ra
         actor.usage = recovered_producer_usage(payload, invocation)
         if actor.usage.get("earlier_answer_read_pending"):
             actor._producer_payload = payload  # this collection already verified the durable source
-        from ouroboros.review_seat_outcome import unvoted_output  # the masked words of a seat that voted nothing, as read
+        from ouroboros.review_seat_outcome import unvoted_output  # the masked words of its own a seat shows, as read
         unvoted_output(actor, message if isinstance(message, dict) else {})
         actor.prompt_ref = prompt_ref or None
         actor.response_ref = {**refs, "redaction": manifest["redaction"]} if "redaction" in manifest else refs

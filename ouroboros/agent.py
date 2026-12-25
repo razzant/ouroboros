@@ -26,11 +26,11 @@ from ouroboros.utils import (
     atomic_write_json,
     count_routing_lists,
     emit_log_event,
+    error_fields,
     get_git_info,
     read_json_dict,
     safe_relpath,
     sanitize_task_for_event,
-    truncate_for_log,
     utc_now_iso,
 )
 from ouroboros.budget_pause import BudgetPauseRequested
@@ -135,7 +135,7 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
     log.error("Task %s failed with an unexpected exception", task.get("id"), exc_info=exc)
     append_jsonl(drive_logs / "events.jsonl", {
         "ts": utc_now_iso(), "type": "task_error", "task_id": task.get("id"),
-        "error": repr(exc), "traceback": truncate_for_log(traceback.format_exc(), 2000),
+        **error_fields(exc, traceback.format_exc()),
     })
     try:
         from ouroboros.outcomes import collect_trace_refs, derive_loop_outcome
@@ -406,7 +406,7 @@ class OuroborosAgent:
             if not ack:
                 if request["action"] == "begin":
                     # An unanswered begin may still apply late. FIFO puts this release of its
-                    # own token after both sends; it never seals, and no review was admitted on it.
+                    # own token after both sends; it never seals.
                     try:
                         self._event_queue.put({**event, "action": "end", "outcome": "revision",
                                                "req": uuid.uuid4().hex, "ts": utc_now_iso()})
@@ -1223,8 +1223,7 @@ class OuroborosAgent:
                     log.error("Deep self-review failed for task %s", task.get("id"), exc_info=e)
                     append_jsonl(drive_logs / "events.jsonl", {
                         "ts": utc_now_iso(), "type": "task_error",
-                        "task_id": task.get("id"), "error": repr(e),
-                        "traceback": truncate_for_log(tb, 2000),
+                        "task_id": task.get("id"), **error_fields(e, tb),
                     })
                     from ouroboros.deep_self_review import deep_review_error
 
@@ -1560,7 +1559,7 @@ def _resolve_intentional_empty(ctx: Any, usage: Dict[str, Any], text: Any) -> tu
         if ctx is not None:
             ctx._presence_completion_accepted = False
         usage.pop("wake_silent", None)
-        return True, False, "⚠️ Model returned an empty response. Try rephrasing your request."
+        return True, False, "⚠️ The model returned an empty response, and why is not known. What this work did before that stays recorded."
     return False, intentional_empty, text
 
 

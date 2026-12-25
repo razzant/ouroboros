@@ -55,6 +55,16 @@ class _RoutedOut(RuntimeError):
         self.body = body
 
 
+class _Refused:
+    """An HTTP 200 whose JSON is the provider's error."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def model_dump(self):
+        return {"error": copy.deepcopy(self.error)}
+
+
 def _other_step():
     body = copy.deepcopy(ROUTED_OUT)
     body["error"]["metadata"]["failed_routing_step"] = "Filter by Regional Surcharge"
@@ -73,8 +83,8 @@ def _review_payload(**extra):
     return payload
 
 
-def _run(create, payload, tmp_path, label):
-    target = _target(model="anthropic/claude-opus-5.5")
+def _run(create, payload, tmp_path, label, *, model="anthropic/claude-opus-5.5"):
+    target = _target(model=model)
     client = LLMClient(api_key="unused")
     with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / label, task_id=label)):
         response = client._create_chat_completion_with_retries(create, payload, target)
@@ -127,6 +137,75 @@ def test_sampling_stays_where_endpoints_accept_it_and_other_refusals_are_untouch
         with pytest.raises(_RoutedOut):
             _run(refuse, payload, tmp_path, label)
         assert len(sent) == 1, label  # one send, no blind resend
+
+
+@pytest.mark.parametrize(("status", "message", "dropped"), [
+    (404, "No endpoints found for x-ai/grok-4-fast-reasoning.", False),
+    (400, "Image input is not supported by x-ai/grok-4-fast-reasoning", False),
+    (404, "No endpoints found for example/plus-2025:reasoning.", False),
+    (404, "No endpoints found for example/fast.reasoning.", False),  # the sent name itself, no hyphen in it
+    (404, "No endpoints found for example/fast.reasoning:free.", False),
+    (404, "No endpoints found for example/my_reasoning_v2.", False),
+    (400, "Unsupported parameter: messages[1].reasoning_details", False),  # another field, of the history
+    (400, "Unsupported parameter: body.messages[1].reasoning", False),
+    (400, "messages.1.assistant.reasoning: Extra inputs are not permitted", False),
+    (400, "Image input is not supported for reasoning models", False),
+    (400, "include_reasoning is not supported with this model", True),
+    (400, "Argument not supported on this model: reasoningEffort", True),
+    (400, "x-ai/grok-4-fast-reasoning: parameter reasoning is not supported", True),
+    (400, "reasoning_effort is not supported by x-ai/grok-4-fast-reasoning", True),  # the upstream's own name for it
+])
+def test_a_models_name_is_no_reason_and_the_named_field_beside_it_is(evidence_root, tmp_path, status, message, dropped):
+    model, sent = "example/fast.reasoning" if "fast.reasoning" in message else "x-ai/grok-4-fast-reasoning", []
+
+    def create(**candidate):
+        sent.append(copy.deepcopy(candidate))
+        if "reasoning" in candidate["extra_body"]:
+            raise _RoutedOut({"error": {"code": status, "message": message}}, status=status)
+        return _Response()
+
+    payload = _review_payload(model=model)
+    payload.pop("temperature")
+    if dropped:
+        _run(create, payload, tmp_path, "named", model=model)
+        assert [("reasoning" in item["extra_body"]) for item in sent] == [True, False]
+        assert "extra_body.reasoning" in json.dumps(_store(evidence_root))
+    else:
+        with pytest.raises(_RoutedOut):
+            _run(create, payload, tmp_path, "model", model=model)
+        assert len(sent) == 1 and not _store(evidence_root)  # not sent again without its reasoning, nothing learned
+
+
+@pytest.mark.parametrize(("message", "kept"), [
+    ("temperature is not supported when reasoning is enabled", True),
+    ("Unsupported parameters: 'temperature', 'reasoning'", False),
+])
+def test_the_bare_word_beside_a_named_field_is_plain_english(evidence_root, tmp_path, message, kept):
+    sent = []
+
+    def create(**candidate):
+        sent.append(copy.deepcopy(candidate))
+        if "temperature" in candidate:
+            raise _RoutedOut({"error": {"code": 400, "message": message}}, status=400)
+        return _Response()
+
+    _run(create, _review_payload(), tmp_path, "word")
+    assert len(sent) == 2 and "temperature" not in sent[1] and ("reasoning" in sent[1]["extra_body"]) is kept
+
+
+@pytest.mark.parametrize("beside", [{"status": "INVALID_ARGUMENT"}, {"status_code": None}, {"status": 200}])
+def test_a_word_or_a_200_beside_the_number_of_a_refusal_hides_nothing(evidence_root, tmp_path, beside):
+    """An HTTP 200 whose body carries the refusal: its number says it is one, the other fields say nothing."""
+    sent = []
+
+    def create(**candidate):
+        sent.append(copy.deepcopy(candidate))
+        if "temperature" in candidate:
+            return _Refused({**beside, "code": 400, "message": "Unsupported parameter: temperature", "param": "temperature"})
+        return _Response()
+
+    _run(create, _review_payload(), tmp_path, "worded")
+    assert ["temperature" in item for item in sent] == [True, False]
 
 
 def test_a_refusal_that_persists_without_the_knobs_propagates_and_never_drops_reasoning_shape_or_tools(evidence_root, tmp_path):

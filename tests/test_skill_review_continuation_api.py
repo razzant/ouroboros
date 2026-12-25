@@ -162,7 +162,7 @@ def test_the_skills_page_continues_its_own_stopped_seat_on_the_reviewed_bytes_an
     from tests._usage_store_testing import ledger_rows
     from tests.test_skill_review_usage_events import _PhysicalSend
 
-    extraction = _PhysicalSend(content='{"findings": []}')
+    extraction = _PhysicalSend(content="[]")  # what the light model is asked for when the story says "no findings"
     monkeypatch.setattr("ouroboros.review_substrate.LLMClient", lambda: extraction)
     posts = _engine(tmp_path, monkeypatch, successor_answer="I finished reviewing the skill and found no issues.")
     for raw in (b"{not json", b"[]", b'{"continue_seat": []}', b'{"review_reference": {"record_id": "x"}}',
