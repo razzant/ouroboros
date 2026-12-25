@@ -318,9 +318,10 @@ test attachment, with the actual gap named. Writing the ZIP precedes readiness;
 packet publication failure gives exit 3 without replacing the judgment.
 `full-output.txt` carries the seat records and retained answers. Before any
 reviewer is paid the lane runs the proposal's hermetic test suite in an
-isolated checkout of the same frozen `base..head` subject: a test the proposal
-broke is the typed `tests_preflight_blocked` refusal (exit 3, nothing dispatched,
-no record). A pass records `tests.proof: candidate_bound` on that tree and
+isolated checkout of the same frozen `base..head` subject, unless
+`OUROBOROS_PRE_PUSH_TESTS` turns it off: then the review goes on and the record
+says `NOT_RUN`. A test the proposal broke is the typed `tests_preflight_blocked`
+refusal (exit 3, nothing dispatched, no record). A pass records `tests.proof: candidate_bound` on that tree and
 `tests.tested`: the proposal's base HEAD, working Git tree and checkout index.
 The review runs no tests, so a record without that attachment
 says `NOT_RUN`; the verification of section 4 is still yours to run and
