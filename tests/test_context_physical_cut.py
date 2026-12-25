@@ -419,8 +419,8 @@ def test_a_batch_an_outward_message_closed_stays_until_the_mind_answers_after_it
 
 def test_host_state_its_producer_would_restate_stays_and_a_superseded_copy_really_pays(tmp_path, monkeypatch):
     """The pre-send producers state their current facts again whenever no visible copy does, so cutting the current
-    mark changes or roster chain would free nothing for the next request; a roster snapshot that a later full snapshot
-    superseded is not stated again and really pays."""
+    mark changes or roster notes would free nothing for the next request; a roster note every statement of which later
+    ones make anew is not stated again and really pays."""
     from ouroboros import peer_roster
     from ouroboros.mark_anchors import append_mark_changes
     from tests.test_mark_anchors import _chronicle_write, _memory_mark, _running, ctx_for, mark
@@ -450,9 +450,10 @@ def test_host_state_its_producer_would_restate_stays_and_a_superseded_copy_reall
     kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='roster', measure=price,
                                        usable=price(rows) - price([rows[3]]) // 3)
     assert receipt is None and not peer_roster.maybe_append_roster_note(observer, kept, tmp_path)
-    state['roots'][2]['status'] = 'pending'
-    restarted = SimpleNamespace(task_id='observer', drive_root=tmp_path, task_metadata={})  # no process-local chain
-    assert peer_roster.maybe_append_roster_note(restarted, rows, tmp_path)  # a full snapshot supersedes the chain
+    for root in state['roots']:
+        root['status'] = 'pending'
+    restarted = SimpleNamespace(task_id='observer', drive_root=tmp_path, task_metadata={})
+    assert peer_roster.maybe_append_roster_note(restarted, rows, tmp_path)  # every root reads otherwise: all is said anew
     rows.append({'role': 'assistant', 'content': 'The roster changed; going on.'})
     kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='roster', measure=price,
                                        usable=price(rows) - price([rows[3]]) // 3)

@@ -301,10 +301,9 @@ def test_physical_floor_keeps_account_and_pending_correction_without_claiming_in
     assert account not in facts["floor"]["pointer_records"]
     assert account_text in short and "Final exception Ω." in short
     assert memory_floor.view_tokens(short) + memory_floor.view_tokens(room) > 4096 - 512  # its last view cannot fit
-    # The floor note sorts its reduced forms by kind (plan commit 2, point 10) and names what holds the room: the
-    # selected account, whole with the pending correction beside it, which no form shortens.
+    # The floor note sorts its reduced forms by kind (plan commit 2, point 10); the selected account stands whole with
+    # the pending correction beside it, which no form shortens.
     assert "### Physical floor" in room and "Reduced forms — my telling:" in room and "emergency without my telling:" in room
-    assert "Holding the room (tokens): accounts " in room
     assert "2026-09-03 00:00Z → 2026-09-03 00:03Z" in short
     assert "incorporated" not in short and "not in this account" in short
     exact, _ = _read_all(tmp_path, account)

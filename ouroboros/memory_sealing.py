@@ -180,15 +180,29 @@ def sealing_records(store, story_records=None):
     return capture_memo(store.data_root, "sealing_records", project)
 
 
-def room_seals(store, room, label):
-    """A room's telling count and the addresses of pages and tellings homed elsewhere that took its rows."""
+def in_view_over(store, ident):
+    """The record in view over this one, through every holder (``ChronicleStore.holder_of``), or itself. Every start asks,
+    so any journal answers: a holder whose own line cannot be read and a part still proposed stand nowhere, and two that
+    hold each other end where the chain first returns."""
+    seen = {ident}
+    while (over := store.holder_of(ident)) and over not in seen and (found := store.get(over)):
+        if store.interpret([found], sources=False)[0].get("status") == "candidate":
+            break
+        seen.add(over)
+        ident = over
+    return ident
+
+
+def room_seals(store, room):
+    """A room's telling count, and what stands now over the rows that pages and tellings homed elsewhere took here: the
+    record in view over each (``in_view_over``), once."""
     from ouroboros import memory_view_telling as tellings
 
     sealing = [record for record in sealing_records(store) if room in tellings.rooms_of(record)]
+    standing = dict.fromkeys(in_view_over(store, record["id"]) for record in sealing if str(record["room_id"]) != room)
     return tellings.room_fact(sealing), [
-        {"id": record["id"], "revision": record["revision"], "room_id": str(record["room_id"]),
-         "label": str(mapping(record.get("metadata")).get("room_label") or label(record["room_id"])),
-         **tellings.kind_fact(record)} for record in sealing if str(record["room_id"]) != room]
+        {"id": record["id"], "kind": record["kind"], "revision": record["revision"], "room_id": str(record["room_id"])}
+        for record in store.interpret([store.get(ident) for ident in standing], sources=False)]
 
 
 def _terminal_writer(record):
@@ -255,6 +269,34 @@ def writer_terminal_rows(root, starts):
                 grouped.setdefault((room, task_id), []).append(
                     (address, {"type": meta.get("type"), "status": status, **finality}, pos))
     return grouped
+
+
+def held_finishes(root, by_room):
+    """``{room: entries}``: of each work that still has a reply of mine open in ``by_room``, the finish rows with a gist
+    that are not open there: a page or a telling holds them (or, for a view of one room, another room shows them).
+    A capture of every room already has these terminal facts and reads nothing more.
+
+    Whoever writes a record was shown such replies by the gist alone, so it can take the finish row and leave them
+    open. The gist stands for the work until they are taken too (``memory_view_work.gists``). A relay's stored facts
+    name its receiver, so its sender is not looked up."""
+    from ouroboros.memory_reading import sender_of
+
+    works, opened = set(), set()
+    for address, meta, _pos in chain.from_iterable(by_room.values()):
+        if meta.get("direction") == "out":
+            works.add(sender_of(meta))
+        elif meta.get("wake_summary"):
+            opened.add(address["row_sha256"])
+    if not (works := works - {""}):
+        return {}
+    rows = [row for row in memory_inventory.terminal_rows(root, tasks=works)
+            if row[1].get("wake_summary") and row[0]["row_sha256"] not in opened]
+    facts, found = memory_inventory.membership_facts(root), {}
+    facts.rooms.warm({meta["task_id"] for _address, meta, _pos, _status in rows})  # their lineages in one read
+    for address, meta, pos, _status in rows:
+        for room in memory_inventory.rooms_of_row(meta, facts):
+            found.setdefault(room, []).append((address, meta, pos))
+    return dict(sorted(found.items()))  # one order of rooms, for a row held in two
 
 
 def linked_rows(root, store, by_room, projects=()):

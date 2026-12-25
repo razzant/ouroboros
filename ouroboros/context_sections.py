@@ -584,7 +584,7 @@ def runtime_host_section(data: dict, coordination: str = "", *, binds: tuple = (
     Grants, constraints, task contracts, origin words, review obligations, the filesystem
     affordances and the coordination ledger remain exact. Lists of past runs and their results,
     recent dialogue, routing rows and body candidates become ``{"count": n}``. The schedule
-    digest keeps the producer's own bounds and stays whole. The update letter's prose becomes its
+    digest, every live or owed row by name, stays whole. The update letter's prose becomes its
     character count; each running work keeps every fact on one line after the object (``live_works.work_line``).
     Unknown/new fields stay whole until their producer gives them a form.
     """

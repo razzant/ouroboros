@@ -14,8 +14,8 @@ answers for the old records stay as they were). With a story, such a record leav
 one line names how many of the room's records my tellings and accounts tell (``told_heading``, ``held_in``); a
 storyless nanny keeps it, and its own room's tellings, on its page. A retold section a telling holds counts as
 folded (``memory_inventory.legacy_units``), as a part's member does: it is no story entry, the old memory's
-progress counts it, and its room's line still names the telling (``sections_under``, ``folded_here``). A room whose rows a telling homed elsewhere
-took names that telling (``rooms_of``, ``sealed_line``), as it names a conversation page another room holds.
+progress counts it, and its room's line still names the telling (``sections_under``, ``folded_here``). A room whose rows a telling
+or a conversation page homed elsewhere took names what stands over them now (``rooms_of``, ``sealed_line``).
 
 What changes below a telling after it froze a record shows beside it, as beside an account (``change_lines``): whole,
 and beside its lead with my acceptances as one count; an address carries no change, as a part's address carries none.
@@ -161,15 +161,15 @@ def room_words(facts: Mapping[str, Any]) -> str:
     return f"; tellings over its rows: {facts['tellings']}" if facts.get("tellings") else ""
 
 
-def kind_fact(record: Mapping[str, Any]) -> Dict[str, str]:
-    """``{"kind": "telling"}`` on a room's ``sealed_by`` item for a telling; a page's item keeps its keys."""
-    return {"kind": "telling"} if record.get("kind") == "telling" else {}
-
-
-def sealed_line(item: Mapping[str, Any]) -> str:
-    """A room's line for a record homed in another room that took rows here."""
-    how = "rows of this room stand under the telling" if item.get("kind") == "telling" else "sealed with the page"
-    return f"- {how} {item['id']} of {item['label']}: memory_read(node_id='{item['id']}')"
+def sealed_line(items: Iterable[Mapping[str, Any]], room_id: Any) -> str:
+    """A room's one line for what stands now over rows that records homed elsewhere took here (``memory_sealing.room_seals``;
+    a view saved before the kind was kept names a page): every id once, by kind, and the room's own reader of them."""
+    kinds: Dict[str, List[str]] = {}
+    for item in items:
+        kinds.setdefault(item.get("kind") or "page", []).append(item["id"])
+    named = "; ".join(f"{kind}{'s' if len(ids) > 1 else ''} {', '.join(ids)}" for kind, ids in kinds.items())
+    return (f"- rows of this room stand under {named}; memory_read(members=true, room_id='{room_id}') lists every record "
+            "that took rows here with its first words, memory_read(node_id='<id>') reads one whole")
 
 
 def told_heading(told: Iterable[Mapping[str, Any]]) -> str:

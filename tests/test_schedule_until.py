@@ -915,7 +915,7 @@ def test_every_view_says_the_end_or_that_there_is_none(q, clock):
     assert (row["status"], row["consumed"], row["retained"], row["active"], row["restorable"]) == (
         "consumed", True, True, False, False)
     after = digest(store["tasks"], clock.now())
-    assert [entry["id"] for entry in after["standing"]] == ["daily"] and not after["inactive_standing_count"]
+    assert [entry["id"] for entry in after["standing"]] == ["daily"] and not after["switched_off_count"]
 
 
 def test_fractional_end_stays_exact_in_model_view_and_utc_in_audit(q, clock):

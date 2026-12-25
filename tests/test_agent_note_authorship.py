@@ -157,6 +157,16 @@ def test_cli_misplaced_naming_flag_names_the_agent_not_the_owner(monkeypatch):
     assert body["author"]["label"] == "Bot" and body["text"] == "hello"
 
 
+def test_cli_tells_an_unsigned_caller_whose_words_it_recorded_and_a_signed_one_nothing(monkeypatch, capsys):
+    """The host cannot know who called without a label: a program that forgot to sign learns it at the call, in time to
+    sign the next one, and the words stay the owner's, for in a terminal this door is their own."""
+    assert _send(monkeypatch, from_agent=None, text=["hello"]) == {"cmd": "hello"}
+    told = capsys.readouterr()
+    assert "owner's own words" in told.err and "--from-agent" in told.err and not told.out
+    assert _send(monkeypatch, from_agent="Build agent", text=["--", "hello"])["author"]["label"] == "Build agent"
+    assert capsys.readouterr().err == ""
+
+
 def test_cli_words_after_double_dash_are_literal_owner_text(monkeypatch):
     body = _send(monkeypatch, from_agent=None, text=["hello", "--", "--from-agent", "Bot"])
     # The `--` a started ordinary 7.x text already contains stays in it; only the words after it are

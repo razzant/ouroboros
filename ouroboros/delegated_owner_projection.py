@@ -544,6 +544,42 @@ def reply_coverage(row, target, identity):
     return "reply:" + frame_version(row, {"ref": target["ref"]}, identity=identity)
 
 
+def _card_in_brief(block, reply):
+    """An answered card in one line, for a reader whose work it was not about: whose it is, its address, its question's
+    opening and its length, every option by its label and the pressed one with its detail, so that a typed "1" or "yes"
+    keeps its meaning; "" where ``block`` is no record of the card."""
+    from ouroboros.answer_facts import pressed_index
+    from ouroboros.chat_references import _snippet
+
+    if not isinstance(block, dict) or not str(block.get("question") or "").strip():
+        return ""
+    options, details = (value if isinstance(value := block.get(key), list) else [] for key in ("options", "option_details"))
+    index = pressed_index(block)
+    detail = str(details[index]).strip() if index is not None and 0 <= index < len(details) else ""
+    pressed = f" (host record: my human pressed option {index + 1}{f': {detail}' if detail else ''})" if index is not None else ""
+    offered = "; ".join(f"{n}. {label}" for n, label in enumerate(options, 1))
+    return (f"[Answer to a card of {reply['author']}, {reply['ref']}: "
+            f"{_snippet(block['question'])} [{len(reply['text'])} chars in full]{f' Options: {offered}.' if offered else ''}{pressed}]")
+
+
+def answered_in_brief(found, reference, block):
+    """``found``, one chat row's rows (``owner_words._chat_words``), for a reader that a global mark alone brings them to:
+    my human's words stay whole, for a mark quotes a part and the condition can stand in the rest. What they answered,
+    mostly my own and about other work, stands in one line: an ordinary message of mine as their row's own record gives
+    it (``reference``: address, opening, length), a question card by its opening, options and press
+    (``_card_in_brief``). An earlier message of theirs, a selected passage, a form, files and an
+    unread target stay as they are."""
+    from ouroboros.dialogue_provenance import relation_text
+
+    target = found[1] if len(found) > 1 else {}
+    if not target.get("text") or target.get("attachments") or found[0].get("reply_citation"):
+        return found
+    line = _card_in_brief(block, target) if target["ref"].startswith("quiz ") else (
+        relation_text({"reply_to": reference}, model=True).strip() if reference.get("role") == "assistant"
+        and reference.get("snippet") and target["ref"].startswith("row:") else "")
+    return [{**found[0], "reply_beside": line}] if line else found
+
+
 def reply_context(found, reference, block, asker):
     """``found``, one chat row's rows (``owner_words._chat_words``), with what that row's own record gives of the message
     it answers: beside the words, a work card as acceptance captured it (its address and preview: no task is read and
