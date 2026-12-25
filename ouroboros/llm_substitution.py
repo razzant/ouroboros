@@ -21,11 +21,12 @@ other answer, because the horizon a round nearly ran under is evidence, but it
 adopts no turn state, runs no tool call, and is replaced by a NEW operation
 that names no account, so the engine's own ranking decides where every redo
 lands. Some rounds are refused outright instead: a pin names ONE account, an
-already admitted candidate is bound to exact bytes a redo would change, and a
+account that answers so twice has no sibling the engine could choose, and a
 caller with no time or no send left cannot pay for another ask. A strict
-single-send round spent its send on the mismatched answer. When no redo is
-left, the typed `model_substituted` refusal reaches the caller, whose
-configured fallback chain owns what happens next.
+single-send round spent its send on the mismatched answer. The check a round
+binds to its sends judges a redo like any send. When no redo is left, the
+typed `model_substituted` refusal reaches the caller, whose configured
+fallback chain owns what happens next.
 
 The budget is its own counter, never the transport's no-start preparation
 loop: a repair fixes a request that was never sent, while a redo spends a
@@ -591,12 +592,13 @@ class SubstitutionBudget:
         fact = substitution_fact(result)
         if fact is None:
             return None
+        account = str((result.get("route") or {}).get("credentialProfileId") or "")
+        again = account and any(row["account"] == account for row in self.discarded)
         reason = _redo_allowed(invocation.payload) or (
-            "" if self.used < self.redos else "redos_exhausted")
+            "" if self.used < self.redos and not again else "redos_exhausted")
         if not reason and single_physical_send_active():
             reason = "send_budget_spent"
         self.used += 1
-        account = str((result.get("route") or {}).get("credentialProfileId") or "")
         self.discarded.append({**fact, "account": account, "disposition": reason or "redo"})
         custody = _discard(invocation, fact, result, reason or "redo", self.used, self.redos)
         self.discarded[-1]["result_custody"] = custody

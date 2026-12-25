@@ -153,6 +153,15 @@ def test_exhausted_redos_refuse_instead_of_returning_the_other_model(setup, monk
     assert [row["disposition"] for row in events(root, "model_served_mismatch")] == ["redo", "redos_exhausted"]
 
 
+def test_an_account_that_answers_so_twice_ends_the_redos(setup):
+    """With one account every redo lands on it again, and each is a whole answer of the subscription for nothing."""
+    root, gateway, client = setup
+    gateway.results, gateway.dispatch = [substituted(), substituted(), result()], ["response_received"] * 3
+    with pytest.raises(transport.ClaudexorModelError) as raised:
+        call(client)
+    assert raised.value.problem["context"]["reason"] == "redos_exhausted" and len(gateway.creates) == 2
+
+
 def test_no_redo_is_spent_on_a_pinned_account(setup, monkeypatch):
     root, gateway, client = setup
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
@@ -260,7 +269,7 @@ def test_every_redo_of_one_call_carries_no_account_preference(setup, monkeypatch
                                 "payload": [{"type": "reasoning"}]}},
         {"role": "user", "content": "second"},
     ]
-    gateway.results = [substituted(), substituted(), result(route=OTHER_ACCOUNT)]
+    gateway.results = [substituted(), substituted({**ROUTE, "credentialProfileId": "account-c"}), result(route=OTHER_ACCOUNT)]
     gateway.dispatch = ["response_received"] * 3
     client.chat(history, MODEL, None, "high")
     accounts = [payload["account"] for payload, _ in gateway.uploads]
