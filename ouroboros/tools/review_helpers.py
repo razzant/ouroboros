@@ -480,8 +480,8 @@ def load_governance_doc(
     alone is an orientation page and a membership list: handing it to a review
     surface that believes it received the architecture map would deliver zero
     chapters while every caller's contract says "in full". An unassemblable
-    book takes the SAME miss policy as an unreadable file — one ladder, so a
-    failed book cannot render as a delivered one through a second wording.
+    book and a blank file take the SAME miss policy as an unreadable file — one
+    ladder, so none of them can render as a delivered one through a second wording.
     """
     from ouroboros.reference_books import BOOK_ENTRYPOINTS, compose_book, load_reference_book
 
@@ -491,7 +491,9 @@ def load_governance_doc(
         if book_id is not None:
             return compose_book(load_reference_book(Path(repo_dir), book_id))
         if path.is_file():
-            return path.read_text(encoding="utf-8")
+            if (text := path.read_text(encoding="utf-8")).strip():
+                return text
+            raise ValueError("the file is blank")
     except Exception as exc:
         if on_missing in ("silent", "placeholder"):
             return fallback
