@@ -1186,7 +1186,7 @@ def test_an_inline_presence_parent_hears_its_reminder_and_outcome_through_its_ow
     epc._remind(env.q, CHILD, task, turn, (str(env.root), CHILD), marker)
     assert task.get("_expired_park_notice") == marker
     [reminder] = drain_owner_entries(env.root, turn)
-    assert token in reminder["text"]
+    assert token in reminder["text"] and "Without close_expired that call asks for an ordinary Stop" in reminder["text"]
     assert record_parent_close(env.root, CHILD, token, requester=turn)[1]  # its own cancel_task(close_expired=...)
     assert env.q.drive_cancel_intent_scope(CHILD) == "cancelled"
     texts = [entry["text"] for entry in drain_owner_entries(env.root, turn)]
