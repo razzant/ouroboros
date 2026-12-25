@@ -233,6 +233,8 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
     assert.equal(rowNode(card, 'consciousness-allowance').querySelector('[data-row-value]').textContent, '$20');
     assert.equal(rowNode(card, 'consciousness-model').querySelector('[data-row-value]').textContent, 'Local model',
         'an empty slot whose box is checked under a cloud Main: the published route, not the slot\'s text');
+    assert.deepEqual(['consciousness-model', 'consciousness-safety'].map((id) => rowNode(card, id).querySelector('[data-row-value]').hasAttribute('data-i18n-authored')),
+        [true, false], 'a model\'s name never reaches the translator; a level\'s name does');
     assert.equal(rowNode(card, 'consciousness-places').querySelector('[data-row-value]'), null, 'a door with nothing to say says nothing');
     assert.deepEqual(['consciousness-safety', 'consciousness-evolution'].map((id) => [rowNode(card, id).querySelector('.ui-row-title').textContent,
         rowNode(card, id).querySelector('[data-row-value]').textContent]),

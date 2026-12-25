@@ -4,18 +4,20 @@
  * claudexor_model_source.py gives it to the engine Ouroboros starts). Under it one line says what the engine offers
  * now, read apart from the choice: the engine's own model sources (`/api/model-catalog?view=sources`) beside the start
  * fact of the engine this Ouroboros started (`daemon.claude_model_source`). A saved choice the running engine does not
- * have yet says so, points at Restart Claudexor on this page and says which model requests that restart cuts off. A
- * restart, a new start fact or a status that did not read ends the former engine's answer: it is read again, and until
- * it lands the line says so instead of repeating it. The row keeps its result and Undo after that start; only its
- * "applies when Ouroboros next starts Claudexor" goes. The line also says when the Main model's saved route goes to
- * this source, so a switch turned off does not strand it unsaid. The words are the facts read, never a guess: an
- * engine or a status not read, an engine not started or not managed here is said as such. Before Claudexor is set up
- * the sources read answers an empty list without asking any engine (gateway/models.py), so an empty list counts as
- * "does not offer" only from an engine the status names running.
+ * have yet says so, points at Restart Claudexor on this page and says which model requests that restart cuts off. The
+ * start fact alone tells it, so a list not read yet hides no owed Restart, and the Main model's page in Models says the
+ * same step in the same words (claudeMainStep). A restart, a new start fact, the end of an engine's recovery or a status
+ * that did not read ends the former answer: it is read again, and until it lands the line says so instead of repeating
+ * it. The row keeps its result and Undo after that start; only its "applies when Ouroboros next starts Claudexor" goes.
+ * The line also says when the Main model's saved route goes to this source, so a switch turned off does not strand it
+ * unsaid. The words are the facts read, never a guess: a status or a list not read, an engine recovering, silent, not
+ * running or not managed here is said as such. Before Claudexor is set up the sources read answers an empty list
+ * without asking any engine (gateway/models.py), so an empty list counts as "does not offer" only from an engine the
+ * status names running.
  */
 import { fetchJson } from './api_client.js';
 import { interruptedRequestsSentence } from './claudexor_restart.js';
-import { claudexorStatus } from './claudexor_status_store.js';
+import { claudexorStatus, enginePhase } from './claudexor_status_store.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { parseModelSource } from './route_editor_primitives.js';
 import { createScopedModelCatalog, engineCatalogKey, refreshModelCatalog } from './settings_catalog.js';
@@ -29,7 +31,8 @@ const SOURCE_VIEW = 'view=sources';
 export const SOURCES_QUERY = `/api/model-catalog?${SOURCE_VIEW}`;
 
 const PAGE = 'accounts/claude';
-const RESTART = 'Restart Claudexor above to apply it.';
+// Where a reader in Models finds the switch and its Restart; on this page they stand above the line.
+const FROM_MODELS = 'in Settings › Accounts and keys › Claude Code';
 // The Main model is the role in Models, not the Main chat: a chat may have its own model (chat_model_routes.js).
 const MOVE_MAIN = 'The Main model uses Claude Code: choose another source for it in Models';
 
@@ -41,6 +44,9 @@ export function sourceOffered(answer) {
     if (typeof answer.model_sources_complete === 'boolean') return answer.model_sources_complete ? offered : null;
     return offered ? true : answer.read_state === 'partial' || (answer.errors || []).length ? null : false;
 }
+
+/** The saved choice, or undefined while it is unread or a lost write left it unknown. */
+const savedChoice = (settings) => (settingReadbackUnknown(CLAUDE_SOURCE_KEY) ? undefined : settings?.[CLAUDE_SOURCE_KEY]);
 
 /** Whether Main's saved route goes to Claude Code on this computer's Claudexor (a local Main does not). */
 export function mainUsesClaude(settings) {
@@ -69,7 +75,20 @@ export function claudeSourceLine({ desired, daemon = null, statusError = '', ans
         : { tone: 'muted', text: origin, details: variable };
 }
 
-function engineLine({ desired, daemon, statusError, answer, reading, mainUses }) {
+/**
+ * The same step beside the Main model in Models: `{ tone, text }` while the saved choice is On and the engine does not
+ * offer Claude Code, else null. `sources`: the editor's own sources read, null until one landed. Raw causes stay on the
+ * Claude Code page, where the step sends the reader.
+ */
+export function claudeMainStep({ settings, daemon = null, statusError = '', sources = null } = {}) {
+    const offered = sourceOffered(sources);
+    if (offered || !truthy(savedChoice(settings))) return null;
+    const said = engineLine({ desired: true, daemon, statusError, answer: offered === null ? null : sources, place: FROM_MODELS });
+    return said && { tone: said.tone, text: `Claude Code is turned on. ${said.text}` };
+}
+
+/** What the engine's facts say of the choice. `place`: where the Claude Code page is, for a reader who is not on it. */
+function engineLine({ desired, daemon, statusError, answer, reading = false, mainUses = false, place = '' }) {
     if (statusError) {
         return { tone: 'warn', text: 'Could not read Claudexor’s status. Claude Code availability is unknown.',
             details: statusError };
@@ -83,13 +102,38 @@ function engineLine({ desired, daemon, statusError, answer, reading, mainUses })
         const now = !answer ? '' : offered === true ? ' It offers Claude Code now.'
             : offered === false ? ' It does not offer Claude Code.' : ' What it offers could not be read.';
         const move = mainUses && offered === false ? ` ${MOVE_MAIN}.` : '';
-        return { tone: 'warn', text: `Ouroboros does not manage this Claudexor, so this switch does not change it.${now}${move}`,
-            details: daemon.ownership_problem };
+        return { tone: 'warn', text: `Ouroboros does not manage this Claudexor, so ${place ? 'that choice' : 'this switch'} `
+            + `does not change it.${now}${move}`, details: daemon.ownership_problem };
     }
     if (!state) return null;  // the engine's status is not read yet: nothing is guessed
     if (state === 'not_provisioned') {
         return desired ? { tone: 'muted', text: 'Claudexor has not started yet: it starts with this choice when you add '
-            + 'a Claude Code account here.' } : null;
+            + `a Claude Code account ${place || 'here'}.` } : null;
+    }
+    const above = place || 'above', phase = enginePhase({ daemon }), lastError = daemon.last_error || '';
+    if (phase === 'stopped') {
+        return desired ? { tone: 'muted', text: 'Claudexor is not running. To start it with this choice, use Restart '
+            + `Claudexor ${above}.`, details: lastError }
+            : mainUses ? { tone: 'warn', text: `Claudexor is not running. ${MOVE_MAIN}.`, details: lastError } : null;
+    }
+    // The start this choice still waits for. The start fact tells it before any list is read; without that fact only a
+    // running engine's list does.
+    const without = !desired || offered || fact?.given === true ? ''
+        : fact?.refused ? 'Claudexor started without Claude Code because this setting could not be read then.'
+            : fact?.given === false ? 'The running Claudexor was started without it.'
+                : offered === false && state === 'running' ? 'The running Claudexor does not offer it yet.' : '';
+    if (phase === 'recovers') {
+        return without ? { tone: 'warn', text: `${without} It is still recovering: when it is ready, restart Claudexor ${above} `
+            + 'to apply it.' }
+            : { tone: 'muted', text: 'Claudexor is still recovering after its start. Its model sources are read here when it is ready.' };
+    }
+    // A restart also cuts off the engine's model requests, counted by the status (`daemon.admission`).
+    const cut = place ? '' : interruptedRequestsSentence(daemon.admission?.active?.model, daemon.admission?.queued?.model);
+    const apply = [`Restart Claudexor ${above} to apply it.`, cut].filter(Boolean).join(' ');
+    if (without) return { tone: 'warn', text: `${without} ${apply}` };
+    if (phase === 'silent') {
+        return desired || mainUses ? { tone: 'muted', text: 'Claudexor is not answering. Its model sources are read here once it does.',
+            details: lastError } : null;
     }
     if (!answer) {
         // Other clients can use the running engine's source even with this switch Off and Main elsewhere.
@@ -99,7 +143,7 @@ function engineLine({ desired, daemon, statusError, answer, reading, mainUses })
     if (state !== 'running' || offered === null) {
         const again = state === 'running' ? ' Refresh to read them again.' : '';
         return { tone: 'warn', text: `Could not read which model sources Claudexor offers.${again}`,
-            details: readError || daemon?.last_error || '' };
+            details: readError || lastError };
     }
     if (desired && offered && mainUses) return { tone: 'ok', text: 'Claudexor offers Claude Code, and the Main model uses it.' };
     if (desired && offered) {
@@ -107,9 +151,6 @@ function engineLine({ desired, daemon, statusError, answer, reading, mainUses })
         const entry = `${sourcePresentation(CLAUDE_SOURCE_ID, answer.model_sources).label} (model)`;
         return { tone: 'ok', text: `Claudexor offers Claude Code models now: in Models, set the Main model’s source to “${entry}”.` };
     }
-    // A restart also cuts off the engine's model requests, counted by the status (`daemon.admission`).
-    const cut = interruptedRequestsSentence(daemon?.admission?.active?.model, daemon?.admission?.queued?.model);
-    const apply = [RESTART, cut].filter(Boolean).join(' ');
     if (!desired && offered) {
         const still = 'The running Claudexor still offers Claude Code until it starts again.';
         return { tone: 'warn', text: mainUses
@@ -120,15 +161,8 @@ function engineLine({ desired, daemon, statusError, answer, reading, mainUses })
         return mainUses ? { tone: 'warn', text: 'The Main model still uses Claude Code, which this Claudexor does not offer. '
             + 'Choose another source for it in Models.' } : null;
     }
-    if (fact?.refused) {
-        return { tone: 'warn', text: `Claudexor started without Claude Code because this setting could not be read then. ${apply}` };
-    }
-    if (fact?.given === true) {
-        return { tone: 'warn', text: 'Claudexor was started with Claude Code on but lists no Claude Code models. '
-            + 'Check its version above.' };
-    }
-    return { tone: 'warn', text: fact?.given === false ? `The running Claudexor was started without it. ${apply}`
-        : `The running Claudexor does not offer it yet. ${apply}` };
+    return { tone: 'warn', text: 'Claudexor was started with Claude Code on but lists no Claude Code models. '
+        + `Check its version ${above}.` };
 }
 
 // Safety follows Light, which follows Main (model_slots.ROLE_FOLLOWS).
@@ -155,7 +189,7 @@ export function mountClaudeModelSource(section, { ctx = {}, store = claudexorSta
     const paint = () => {
         if (disposed) return;
         const settings = settingsSnapshot();
-        const stored = settingReadbackUnknown(CLAUDE_SOURCE_KEY) ? undefined : settings?.[CLAUDE_SOURCE_KEY];
+        const stored = savedChoice(settings);
         const fromEnv = (settings?._meta?.from_environment || []).includes(CLAUDE_SOURCE_KEY);
         const said = claudeSourceLine({ desired: stored === undefined ? undefined : truthy(stored),
             daemon: store.snapshot ? store.snapshot.daemon || {} : null, statusError: store.error || '',
@@ -175,6 +209,7 @@ export function mountClaudeModelSource(section, { ctx = {}, store = claudexorSta
     } });
     const readSources = () => {
         if (disposed || store.error || ctx.onScreen?.(PAGE) === false || !store.snapshot?.daemon?.state) return;
+        if (enginePhase(store.snapshot) === 'recovers') return;  // it lists nothing yet; its end is a new key below
         if (!reading) {
             reading = true;
             paint();

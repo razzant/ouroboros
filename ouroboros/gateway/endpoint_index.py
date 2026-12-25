@@ -372,7 +372,7 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/ui/i18n/missing": Shape("200:UiI18nMissingResponse 400,409:ErrorResponse", "UiI18nMissingRequest"),
     "POST /api/ui/i18n/import": Shape("200:UiI18nImportResponse 400,503:ErrorResponse", "UiI18nMemoryDocument",
                                       note="replaces the imported layer; broadcasts ui_i18n_updated for the current language"),
-    "GET /api/ui/i18n/export": Shape("200:UiI18nMemoryDocument 404,409:ErrorResponse", query="language",
+    "GET /api/ui/i18n/export": Shape("200:UiI18nMemoryDocument 404,409,503:ErrorResponse", query="language",
                                      note="the memory file as an attachment; English has none (404)"),
     "POST /api/ui/i18n/regenerate": Shape(
         "200:UiI18nRegenerateResponse 400,409,503:ErrorResponse", "UiI18nRegenerateRequest",

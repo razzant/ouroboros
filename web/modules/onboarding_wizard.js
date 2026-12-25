@@ -26,6 +26,7 @@ import { MODEL_PROCESSING_PREFERENCES_KEY,
     spendGapsWords, subscriptionSlotDefaults, fixedKeyPreset } from './route_editor_primitives.js';
 import { mergeModelCatalog, catalogReadState, summarizeReadErrors } from './settings_catalog.js';
 import { bindCompatibleModelLoader, createOnboardingCatalog, localCapabilityHold, setupCapabilityHold } from './onboarding_catalog.js';
+import { quotedHtml } from './account_resources.js';
 import { accountRows } from './claudexor_status_store.js';
 import { accountRowFacts } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
@@ -382,8 +383,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (quick) quick.hidden = !hasModelSubscription();
         const error = root.querySelector('.wizard-error');
         if (error) {
-            const text = state.error || (['accounts', 'models'].includes(state.currentStep) ? validateCurrentStep() : '');
+            const said = state.error || (['accounts', 'models'].includes(state.currentStep) ? validateCurrentStep() : ''), text = said.raw ?? said;
             if (error.firstElementChild.textContent !== text) error.firstElementChild.textContent = text;
+            error.firstElementChild.toggleAttribute('data-i18n-authored', Boolean(said.raw));
             error.toggleAttribute('data-empty', !text);
         }
         const access = accessRowState({ connected: state.agentsConnected, models: state.modelsConnected, sources: sourceRead.model_sources || [],
@@ -881,7 +883,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const ready = await agentsStep.refreshSubagentsPreview({ force: true });
         if (state.currentStep !== originStep) return;
         if (!ready) {
-            state.error = agentsStep.previewError || 'Setup suggestions could not be prepared. Try again or choose your models manually.';
+            state.error = agentsStep.previewSaid || 'Setup suggestions could not be prepared. Try again or choose your models manually.';
             syncCurrentStepActionState(); return;
         }
         state.quickStarted = true;
@@ -902,9 +904,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const accountRead = agentsStep?.reads?.accounts || 'unread';
         const quotaRead = agentsStep?.reads?.quota || 'unread';
         const lines = accountRows(snapshot).filter((row) => row.enabled !== false).map((row) => {
-            const facts = accountRowFacts(row, snapshot, { accountsRead: accountRead, quotaRead });
-            return `<div class="subscription-quota-row"><strong>${escapeHtml(facts.name)}</strong>
-                <span>${escapeHtml([row.location_refusal ? facts.badge.label : '', facts.quota.label].filter(Boolean).join(' · '))}</span></div>`;
+            const { name, badge, quota } = accountRowFacts(row, snapshot, { accountsRead: accountRead, quotaRead });
+            return `<div class="subscription-quota-row"><strong data-i18n-authored>${escapeHtml(name)}</strong><span>${quotedHtml([row.location_refusal ? badge.label : '', quota.label].filter(Boolean).join(' · '), quota.quoted)}</span></div>`;
         }).join('');
         const note = subscriptionQuotaNote({ codex: state.agentsConnected.includes('codex'), fallback: Boolean(trim(state.fallbackModel)) });
         return `<div class="panel-card"><h3>Subscription quota</h3>${lines}
@@ -926,7 +927,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 <div class="compatible-model-actions">
                     <label class="ui-field">Server
                         <select class="ui-control" id="compatible-model-source">${sources.map((entry) =>
-                            `<option value="${escapeHtml(entry.id)}">${escapeHtml(entry.label)}</option>`).join('')}</select>
+                            `<option value="${escapeHtml(entry.id)}"${entry.id.includes('@') ? ' data-i18n-authored' : ''}>${escapeHtml(entry.label)}</option>`).join('')}</select>
                     </label>
                     <button type="button" class="btn btn-default" id="load-compatible-models">Load models</button>
                 </div>
@@ -1017,7 +1018,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         }
 
     function refreshSummary() {
-        if (state.error === waitingForPreview && !agentsStep?.previewPending) state.error = agentsStep?.previewError || '';
+        if (state.error === waitingForPreview && !agentsStep?.previewPending) state.error = agentsStep?.previewSaid || '';
         summary.refresh(root);
         syncCurrentStepActionState();
     }
@@ -1084,7 +1085,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                     ${renderStepContent()}
                     ${state.completedRestartMode ? '' : `
                     <div class="wizard-footer">
-                        <div class="wizard-error scroll-fade-y"${state.error ? '' : ' data-empty'}><div role="status">${escapeHtml(state.error)}</div></div>
+                        <div class="wizard-error scroll-fade-y"${state.error ? '' : ' data-empty'}><div role="status"${state.error?.raw ? ' data-i18n-authored' : ''}>${escapeHtml(state.error?.raw ?? state.error)}</div></div>
                         <div class="footer-copy${saveUnknown ? ' footer-warning' : ''}">${escapeHtml(saveUnknown ? 'The last save did not return a confirmed result.' : meta.footer)}</div>
                         <div class="footer-actions">
                             <button class="btn btn-default" id="back-btn" type="button" ${index === 0 || state.saving || state.preparingRecovery ? 'disabled' : ''}>Back</button>
@@ -1468,7 +1469,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const ready = await agentsStep?.setSkipPresets(true, { replaceReviewers: true });
         if (disposed) return;
         Object.assign(state, { preparingRecovery: false, recoveryPrepared: Boolean(ready) });
-        state.error = ready ? '' : agentsStep?.previewError || 'Reviewer assignments could not be prepared. Retry before saving.';
+        state.error = ready ? '' : agentsStep?.previewSaid || 'Reviewer assignments could not be prepared. Retry before saving.';
         if (ready) state.recoveryMain = mainBinding();
         else { // a failed recovery must not latch the wizard (no reload in the desktop setup window): keep Finish and the Skip agent defaults retry
             state.skipSubscriptionPresets = false;
@@ -1484,11 +1485,10 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const budgetError = validateBudgetStep();
         agentsStep?.noteSaveAttempt?.();
         const needsPreview = agentsStep && !agentsStep.generatedPreviewReady;
-        const previewError = needsPreview
-            ? `Available subagents could not be refreshed from your latest setup choices${agentsStep.previewError ? `: ${agentsStep.previewError}` : '.'}` : '';
         state.error = (state.skipSubscriptionPresets && !state.recoveryPrepared ? 'Press Skip agent defaults to prepare the reviewer assignments before saving.' : '')
             || providersError || modelsError || budgetError
-            || (needsPreview && agentsStep.previewPending ? waitingForPreview : agentsStep?.validateSubagents?.()?.[0] || previewError);
+            || (needsPreview && agentsStep.previewPending ? waitingForPreview : agentsStep?.validateSubagents?.()?.[0]) || (needsPreview
+                ? fmt(`Available subagents could not be refreshed from your latest setup choices${agentsStep.previewError ? ': {error}' : '.'}`, { error: agentsStep.previewError }) : '');
         if (state.error) return syncCurrentStepActionState();
         state.saving = true;
         state.error = '';
@@ -1516,7 +1516,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const ready = await agentsStep?.reloadSavedAgents();
         if (disposed) return;
         Object.assign(state, { assignmentsMoved: !ready, recoveryPrepared: false, recoveryMain: '',
-            error: ready ? 'Saved agents reloaded. Check them under Models → Available subagents, then start.' : agentsStep?.previewError || '' });
+            error: ready ? 'Saved agents reloaded. Check them under Models → Available subagents, then start.' : agentsStep?.previewSaid || '' });
         render();
     }
 
@@ -1533,7 +1533,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         state.saveAttempt = kept.attempt || '';
         state.saveAttemptDraft = kept.draft || '';
         if (notice.code === 'starter_source_changed') void starterSkills.reconfirm(error?.items);
-        state.error = kept === earlier ? `${notice.text} — ${EARLIER_SAVE_KEPT_TEXT}` : notice.text;
+        state.error = kept === earlier ? fmt('{error} — {kept}', { error: notice.text, kept: { own: EARLIER_SAVE_KEPT_TEXT } }) : notice.authored ? { raw: notice.text } : notice.text;
         render();
     }
 

@@ -206,8 +206,10 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # the full description identifies the owner's sign-in place (5ea89fc7... before).
     # Rolled for a person's former version: write_file says that it stays and where the copy is named; its force and
     # edit_text say in fewer words what they did, so the first request grows by nothing (ac4ea2f8... before).
+    # Rolled for write_file alone: Python and JSON are checked on the repository roots only, and a person's former
+    # version is kept by every file tool, not by this one (f67c17db... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "f67c17dbeb16efdf1107fb81b93d6107d083cd8eb7ea87c8574be1f9352d13dc"
+        "a59299f11c76bbdf7cf1598ad5608119b81c4fbf55386ad60d2adfa377fc992d"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

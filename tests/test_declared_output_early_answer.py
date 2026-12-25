@@ -571,6 +571,7 @@ def test_a_service_output_the_baseline_cannot_read_is_disclosed_at_start_and_sto
     kept = task_drive / "kept.html"
     kept.write_text("same")
     kept.chmod(0o000)
+    (task_drive / "readable.html").write_text("same")  # beside it the gap is said all the same
     marker = task_drive / "started.txt"
     seen = []
     registry._ctx.emit_progress_fn = lambda text: seen.append((text, marker.exists()))
@@ -579,7 +580,7 @@ def test_a_service_output_the_baseline_cannot_read_is_disclosed_at_start_and_sto
     try:
         started = json.loads(registry.execute("start_service", {
             "name": "locked", "cmd": [sys.executable, "-c", body], "cwd": str(task_drive),
-            "outputs": ["kept.html"], "readiness": {"log_contains": "READY", "timeout_sec": 5}}))
+            "outputs": ["readable.html", "kept.html"], "readiness": {"log_contains": "READY", "timeout_sec": 5}}))
         try:
             assert started["state"] == "running"
             assert started["output_baseline_unavailable"].startswith("PermissionError")
@@ -652,6 +653,17 @@ def test_a_failed_command_registers_only_the_outputs_it_demonstrably_made(projec
             if row.get("source_path")] == ["made.txt"]
     row = _trace_item(tool, {"outputs": outputs}, result)
     assert row["is_error"] is True and row["artifact_registered"] is True, "still the failure, and observed"
+
+    # A read that failed once the command had ended proves no change either.
+    from ouroboros.tools import shell_outputs
+
+    measure = shell_outputs._fingerprint_output
+    with pytest.MonkeyPatch.context() as broken:
+        broken.setattr(shell_outputs, "_fingerprint_output", lambda source, *, strict=False, **kwargs: (
+            measure(source, strict=True, **kwargs) if strict else (False, -1, "")))
+        unread = _run(registry, tool, active, ["kept.txt"], "raise SystemExit(3)")
+    assert "could not be read after the failed command, not registered: kept.txt" in unread.text, unread.text
+    assert not unread.meta.get("artifact_registered")
 
     nothing = _run(registry, tool, active, ["absent.txt"], "raise SystemExit(4)")
     assert nothing.code == "SHELL_EXIT_ERROR" and not nothing.meta.get("artifact_registered")

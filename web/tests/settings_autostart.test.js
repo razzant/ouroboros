@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { apiClient } from '../modules/api_client.js';
 import { bindAutostartControl } from '../modules/settings_autostart.js';
+import { ENGLISH, RUSSIAN, overlaid, speak } from './helpers/overlay_page.js';
 
 function fakeWindow() {
     const listeners = new Map();
@@ -361,4 +362,21 @@ test('an environment fact is a plain note, and two rows that share it say it onc
     assert.equal(block.note.hidden, true);
     assert.equal(block.startupStatus.textContent, reason);
     assert.equal(block.startupStatus.hidden, false);
+});
+
+test('what the operating system answered is a value of the line; the host’s own fact is a sentence to translate', async (t) => {
+    const replies = [new Error('/Users/quill/Library: denied'), { state: 'unavailable', reason: 'Available only when the host runs the packaged desktop app.' }];
+    let reply = null;
+    withApi(t, { read: async () => { if (reply instanceof Error) throw reply; return reply; } });
+    speak(RUSSIAN);
+    t.after(() => speak(ENGLISH));
+    const lines = [];
+    for (reply of replies) {
+        const block = fakeBlock();
+        bindAutostartControl(block.page);
+        await settle();
+        lines.push(block.status.textContent);
+    }
+    assert.deepEqual(lines, ['Could not read the host startup entry: /Users/quill/Library: denied', replies[1].reason]);
+    assert.deepEqual(overlaid(() => lines.map((line) => `<p>${line}</p>`).join('')).asked, ['Could not read the {setting}: {reason}', 'host startup entry', replies[1].reason]);
 });

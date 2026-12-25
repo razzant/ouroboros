@@ -7,7 +7,7 @@
  *  credential stays masked and kept until the owner edits it. The status is read when a page is shown; only Test,
  *  Refresh and Sign in start anything. */
 import { fetchJson, jsonPost } from './api_client.js';
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { absoluteTime, escapeHtmlAttr as escapeHtml, safeExternalUrl } from './utils.js';
 import { formatRelativeAge, openExternalViaHostBridge, revealNewRow } from './ui_helpers.js';
 import { resetSecretReveals } from './settings_secrets.js';
@@ -182,8 +182,8 @@ function endpointNotice(server) {
     const change = endpointChange(saved.url, server.url);
     const names = keptHeaderNames(server);
     if (!change || !names.length) return '';
-    const where = change.sameOrigin ? `changes on ${change.to}` : `changes from ${change.from} to ${change.to}`;
-    return `Address ${where}. Saved values of ${names.join(', ')} stay with this server and go to the new address when you Test or Save.`;
+    return fmt(change.sameOrigin ? 'Address changes on {to}. Saved values of {names} stay with this server and go to the new address when you Test or Save.'
+        : 'Address changes from {from} to {to}. Saved values of {names} stay with this server and go to the new address when you Test or Save.', { ...change, names: names.join(', ') });
 }
 
 const paintEndpointNotice = (server) => paintLine(cardFor(server)?.querySelector('[data-mcp-endpoint-notice]'), endpointNotice(server));
@@ -203,14 +203,14 @@ function lifetimeOf(server) {
 function lifetimeNote(server) {
     if (server.transport !== 'stdio') return '';
     const { taskSession, browserPolicy } = lifetimeOf(server);
-    return (taskSession
+    return fmt((taskSession
         ? 'One server process serves every call in a task. It ends with the task, a Settings change or a call timeout.'
         : 'Each tool call starts a new server process.')
         + ' Test and Refresh still start separate processes.'
         + (server.skill ? `${browserPolicy ? ' That process may ask Ouroboros’s browser rules about its requests.' : ''}`
-            + ` The skill ${server.skill} sets this lifetime; each start follows its reviewed files.`
+            + ' The skill {skill} sets this lifetime; each start follows its reviewed files.'
             : browserPolicy ? ' browser_policy: that process may ask Ouroboros’s browser rules about its requests. '
-                + 'It requires a task session; use Import to change that policy explicitly before switching this off.' : '');
+                + 'It requires a task session; use Import to change that policy explicitly before switching this off.' : ''), { skill: server.skill });
 }
 
 /** The lifetime switch and its note as the row now runs (a bound row's status can arrive after the card). */
@@ -247,7 +247,7 @@ function statusParts(server) {
         `<div><dt>${escapeHtml(name)}</dt><dd>${raw
             ? `<details class="ui-disclosure"><summary>Details</summary><pre class="ui-result-details" data-i18n-skip>${escapeHtml(value)}</pre></details>`
             : escapeHtml(value)}</dd></div>`).join('');
-    const toolItems = tools.map((t) => `<li><strong>${escapeHtml(t.name || t.prefixed_name || '')}</strong>
+    const toolItems = tools.map((t) => `<li data-i18n-authored><strong>${escapeHtml(t.name || t.prefixed_name || '')}</strong>
                 ${t.description ? `<span class="mcp-tool-desc">${escapeHtml(String(t.description).slice(0, 220))}</span>` : ''}</li>`).join('');
     return { badgeText: label, tone, factItems, toolItems };
 }
@@ -431,13 +431,12 @@ function paintEditorStatus() {
     if (!card) { paintSaid(); return; }
     const { factItems, toolItems } = statusParts(server);
     const issue = readIssue();
-    paintEditorWeight(card, server);
+    paintPhrases(card, server);
     const facts = card.querySelector('[data-mcp-facts]');
     if (facts && facts.innerHTML !== factItems) facts.innerHTML = factItems;
     paintState(card.querySelector('[data-mcp-state]'), server, issue);
     const retry = card.querySelector('[data-mcp-status-retry]');
     if (retry) retry.hidden = !issue;
-    if (server.skill) paintLifetime(card, server);
     paintUse();
     paintSignIn(card, server);
     paintEditorActions(editorView);
@@ -453,7 +452,8 @@ function paintEditorStatus() {
     }
 }
 
-const paintEditorWeight = (card, server) => paintLine(card?.querySelector('[data-mcp-weight]'), weightLabel(server));
+// A form's phrases with a value or a skill's name in them: said again when a status arrives or the interface's language changes.
+const paintPhrases = (card, server) => { paintLine(card.querySelector('[data-mcp-weight]'), weightLabel(server)); paintLifetime(card, server); paintEndpointNotice(server); };
 
 const switchHtml = (attrs, on) => `<label class="ui-switch"><input type="checkbox" role="switch" aria-checked="${on}" ${attrs} ${on ? 'checked' : ''}>`
     + '<span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>';
@@ -515,13 +515,13 @@ function editorHtml(server) {
                     </div>
                     <div class="form-grid two">
                         ${field('transport', 'Transport', `<select class="ui-control" id="mcp-${index}-transport" data-mcp-field="transport"${skill ? ` disabled aria-describedby="mcp-${index}-endpoint"` : ''}>${transportOptions}</select>`)}
-                        ${skill ? `<div class="form-field ui-field"><span>Runs</span><span class="ui-field-help" id="mcp-${index}-endpoint">The server the skill ${escapeHtml(skill)} declares. Its command, arguments and folder come from the installed skill each time it starts; while the skill can’t run, this server stays unavailable.</span></div>`
+                        ${skill ? `<div class="form-field ui-field"><span>Runs</span><span class="ui-field-help" id="mcp-${index}-endpoint">${escapeHtml(fmt('The server the skill {skill} declares. Its command, arguments and folder come from the installed skill each time it starts; while the skill can’t run, this server stays unavailable.', { skill }))}</span></div>`
                             : isStdio ? field('endpoint', 'Command', input('command', String(server.command ?? ''), 'npx', 'endpoint'))
                             : `<div class="form-field ui-field"><label for="mcp-${index}-endpoint">Address</label>${input('url', String(server.url ?? ''), 'https://example.com/mcp', 'endpoint')}
                                 <span class="ui-field-help" data-mcp-endpoint-notice ${notice ? '' : 'hidden'}>${escapeHtml(notice)}</span></div>`}
                     </div>
                 </div>
-                ${unsupported.length ? `<div class="ui-action-row"><span class="ui-field-help" data-mcp-unsupported>Fields kept but not used: ${escapeHtml(unsupported.join(', '))}</span>
+                ${unsupported.length ? `<div class="ui-action-row"><span class="ui-field-help" data-mcp-unsupported>${escapeHtml(fmt('Fields kept but not used: {fields}', { fields: unsupported.join(', ') }))}</span>
                     <button type="button" class="btn btn-default btn-sm" data-mcp-clear-unsupported>Remove unsupported fields</button></div>` : ''}
                 <div class="ui-action-row">
                     <button type="button" class="btn btn-save" data-editor-save ${saving.has(server) ? 'disabled' : ''}>Save</button>
@@ -606,7 +606,7 @@ async function entryWrite(server, change, fromEditor = false) {
 const SWITCH = { id: KEY, keys: [KEY], control: { kind: 'switch' } };
 function outcomeWords(outcome, saved = '') {
     const line = outcomeLine(SWITCH, outcome);
-    if (line) return { text: line.note ? `${line.text}. ${line.note}` : line.text, tone: line.tone, details: line.details };
+    if (line) return { text: line.note ? fmt('{line}. {message}', { line: { own: line.text }, message: line.note }) : line.text, tone: line.tone, details: line.details };
     return outcome.state === 'saved' && saved ? { text: saved, tone: 'ok' } : {};
 }
 const landed = (outcome) => outcome.state === 'saved' || outcome.state === 'saved_then_failed';
@@ -709,16 +709,10 @@ async function writeServer(card, server, view) {
     if (!live && !collected.id) collected.id = canonicalServerId(serverIdentity(collected));
     const identity = canonicalServerId(serverIdentity(collected));
     if (!identity) { refuse(card, server, { input: card.querySelector('[data-mcp-field="name"]'), message: 'Give the server a name or an ID.' }); return; }
-    if (mcpServers.some((other) => other !== server && isServer(other) && pageId(other) === identity)) {
-        refuse(card, server, { input: card.querySelector('[data-mcp-field="id"]'), message: `Another server already uses the ID ${identity}.` });
-        return;
-    }
+    const refuseId = (message) => refuse(card, server, { input: card.querySelector('[data-mcp-field="id"]'), message: fmt(message, { id: identity }) });
+    if (mcpServers.some((other) => other !== server && isServer(other) && pageId(other) === identity)) return refuseId('Another server already uses the ID {id}.');
     // A form held under this ID (its entry may be gone) is never replaced by another form's Save.
-    if (heldDrafts.has(identity) && heldDrafts.get(identity) !== server) {
-        refuse(card, server, { input: card.querySelector('[data-mcp-field="id"]'),
-            message: `Unsaved changes are kept for the ID ${identity}. Open them from the list and discard them first.` });
-        return;
-    }
+    if (heldDrafts.has(identity) && heldDrafts.get(identity) !== server) return refuseId('Unsaved changes are kept for the ID {id}. Open them from the list and discard them first.');
     const generation = draftGenerations.get(server);
     const saved = savedMcpSecrets.get(server);
     const oldId = saved && canonicalServerId(saved.identity);
@@ -746,7 +740,7 @@ async function writeServer(card, server, view) {
     } catch (error) {
         if (error === CANCELLED) { setCardMessage(server, 'Save cancelled. Your edits are kept here.', 'muted', 'save'); return settleDoubt(); }
         if (error !== GONE) throw error;
-        outcome = { state: 'refused', effect: 'now', withheld: '', message: `Another server already uses the ID ${collected.id}.`, code: 'taken' };
+        outcome = { state: 'refused', effect: 'now', withheld: '', message: fmt('Another server already uses the ID {id}.', { id: collected.id }), code: 'taken' };
     }
     // The same form can have a new mount by the time its write answers.
     if (editorView?.server === server && editorShown(editorView)) view = editorView;
@@ -797,7 +791,7 @@ async function writeServer(card, server, view) {
         if (live || newer()) openSavedEditor(view);
         else {
             view.savedAs = '';
-            showList(view, outcomeWords(outcome, `Added ${serverName(collected)}.${collected.enabled ? '' : ' It is off until you switch it on.'}`), identity);
+            showList(view, outcomeWords(outcome, fmt(collected.enabled ? 'Added {server}.' : 'Added {server}. It is off until you switch it on.', { server: serverName(collected) })), identity);
         }
     } else if (view.server && !dirty.has(view.server) && !newer()) {
         if (unchanged) setCardMessage(view.server, 'Already saved.', 'ok', 'save');
@@ -808,7 +802,7 @@ async function writeServer(card, server, view) {
 function sayNewerEdits(server, outcome) {
     const note = outcome.code === 'no_changes' ? 'The submitted settings were already saved. Your latest edits are unsaved.'
         : 'Earlier changes saved. Your latest edits are unsaved.';
-    setCardMessage(server, outcome.message ? `${note} ${outcome.message}` : note, 'warn', 'save');
+    setCardMessage(server, outcome.message ? fmt('{note} {message}', { note: { own: note }, message: outcome.message }) : note, 'warn', 'save');
 }
 
 function openSavedEditor(view) {
@@ -960,7 +954,7 @@ function bindCardEvents(card, rowServer) {
         if (held) holdDraft(rowServer, CHANGED_CONFLICT); else dirty.delete(rowServer);
         await reload(view);
         void refreshStatus();
-        if (!held && editorView === view && editorShown(view)) showList(view, outcomeWords(outcome, `Removed ${name}.`), '', index);
+        if (!held && editorView === view && editorShown(view)) showList(view, outcomeWords(outcome, fmt('Removed {server}.', { server: name })), '', index);
     });
     card.querySelector('[data-mcp-test]')?.addEventListener('click', async () => {
         const server = rowServer, here = ownsVisit(boundView);
@@ -994,8 +988,8 @@ function bindCardEvents(card, rowServer) {
             const warnings = (data.configuration_warnings || []).join(' ');
             fact = stale() ? ['This server changed while it was tested.', 'warn']
                 : [`The connection works. ${toolCountLabel(Number(data.tool_count || 0))} discovered. No tool was called.`, 'ok'];
-            const more = stale() ? 'Test again to check what the form holds now.' : warnings;
-            words = more ? [`${fact[0]} ${more}`, 'warn'] : fact;
+            const more = stale() ? { own: 'Test again to check what the form holds now.' } : warnings;
+            words = more ? [fmt('{fact} {more}', { fact: { own: fact[0] }, more }), 'warn'] : fact;
         } catch (err) {
             words = fact = [`Test failed${stale() ? ' for an earlier draft' : ''}.`, 'danger', String(err && err.message ? err.message : err)];
             if (current() && (listChanged(err) || testStale(err))) {
@@ -1108,7 +1102,7 @@ function headHtml(server, twin) {
             <span class="ui-row-meta">${stateHtml(server, issue)}<span> · ${VIA[server.transport] || escapeHtml(String(server.transport))} · ID </span><span data-i18n-skip data-entry-server-id>${escapeHtml(id)}</span></span>
         </button>
         <div class="ui-row-actions">${need ? `<button type="button" class="btn btn-default btn-sm" data-entry-sign-in>${need}</button>` : ''}
-            ${twin ? '' : switchHtml(`data-entry-switch aria-label="Use ${escapeHtml(serverName(server))}"${busy ? ' disabled aria-busy="true"' : ''}`, busy ? wanted.get(server) : Boolean(server.enabled))}</div>
+            ${twin ? '' : switchHtml(`data-entry-switch aria-label="${escapeHtml(fmt('Use {server}', { server: serverName(server) }))}"${busy ? ' disabled aria-busy="true"' : ''}`, busy ? wanted.get(server) : Boolean(server.enabled))}</div>
     </div>`;
 }
 
@@ -1118,7 +1112,7 @@ function envelopeWords() {
     const issue = readIssue();
     if (issue) return { text: issue, tone: 'warn' };
     if (!envelope) return { text: '', tone: '' };
-    if (!envelope.sdk_available) return { text: `MCP servers cannot run: ${envelope.sdk_error || 'install `mcp>=1.10` to use them.'}`, tone: 'warn' };
+    if (!envelope.sdk_available) return { text: fmt('MCP servers cannot run: {error}', { error: envelope.sdk_error || { own: 'install `mcp>=1.10` to use them.' } }), tone: 'warn' };
     if (!envelope.enabled) return { text: 'All MCP servers are off. Their settings are kept.', tone: '' };
     const servers = Array.isArray(envelope.servers) ? envelope.servers : [];
     const tools = servers.reduce((sum, s) => sum + Number(s.tool_count || 0), 0);
@@ -1131,7 +1125,6 @@ function envelopeWords() {
     return { text: `${configured} server${configured === 1 ? '' : 's'} configured, ${toolCountLabel(tools)} discovered.`, estimate, tone: '' };
 }
 
-const paintListEstimate = (lead, estimate) => paintLine(lead?.querySelector('[data-mcp-global-estimate]'), estimate ? ` ${estimate}` : '', false);
 
 function paintList() {
     const view = listView;
@@ -1140,7 +1133,7 @@ function paintList() {
     const words = envelopeWords();
     if (lead) {
         paintLine(lead.querySelector('[data-mcp-global-status]'), words.text, false);
-        paintListEstimate(lead, words.estimate);
+        paintLine(lead.querySelector('[data-mcp-global-estimate]'), words.estimate ? ` ${words.estimate}` : '', false);
         lead.classList.toggle('ui-status', Boolean(words.tone));
         if (words.tone) lead.dataset.tone = words.tone; else delete lead.dataset.tone;
         lead.hidden = !words.text;
@@ -1154,7 +1147,7 @@ function paintList() {
     const keptHeads = absent.map(([id, server]) => `<div class="ui-row settings-head" data-entry-id="${escapeHtml(id)}">
         <span class="settings-head-glyph" aria-hidden="true">${controlIcon('plug', 16)}</span>
         <button type="button" class="settings-head-open ui-hit-area" data-entry-open>
-            <span class="ui-row-title">${escapeHtml(serverName(server))}</span>
+            <span class="ui-row-title" data-i18n-authored>${escapeHtml(serverName(server))}</span>
             <span class="ui-row-meta"><span class="ui-status" data-tone="warn">${HELD_STATE}</span></span>
         </button></div>`).join('');
     const heads = !loaded ? ''
@@ -1274,7 +1267,7 @@ async function importServers(ctx, result) {
         draftUrl: (index) => isServer(mcpServers[index]) ? String(mcpServers[index].url || '') : '',
         onApply: async (entries) => {
             let fresh;
-            try { fresh = await ctx.readSettings(); } catch { return { state: 'refused', message: 'The servers could not be read.' }; }
+            try { fresh = await ctx.readSettings(); } catch { return { state: 'refused', message: tx('The servers could not be read.') }; }
             const list = Array.isArray(fresh[KEY]) ? [...fresh[KEY]] : [];
             for (const entry of entries) {
                 if (entry.action === 'add') { list.push({ ...entry.patch }); continue; }
@@ -1370,7 +1363,7 @@ function mountList(container, { path, ctx }) {
     };
     // The client's own switch changes what the status says about every server.
     const onSaved = (event) => { if (event.detail?.source === 'settings-row' && event.detail.page === 'tools') void refreshStatus(); };
-    const onLanguage = () => paintListEstimate(container.querySelector('[data-mcp-global]'), envelopeWords().estimate);
+    const onLanguage = () => paintList();  // its heads and its lead name servers and errors in phrases of the interface's language
     globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
     globalThis.window?.addEventListener('ouro:settings-updated', onSaved);
     globalThis.window?.addEventListener('ouro:language-changed', onLanguage);
@@ -1394,6 +1387,7 @@ function mountEditor(container, { path, ctx }, entry) {
     const view = { host: container, path, entry, ctx, server: adding ? draftServer : serverOfPage(entry), visit: {} };
     editorView = view;
     drawEditor();
+    nameEditor(view.server);
     // Keep a warm form, but wait for both new reads before sign-in. While this window holds a provider's page for the connection,
     // a status asked for before this entry may still name a sign-in another window has replaced since, so it is not shared.
     const read = () => {
@@ -1430,7 +1424,7 @@ function mountEditor(container, { path, ctx }, entry) {
         } else paintEditorStatus();
         void read();
     };
-    const onLanguage = () => { if (editorView === view && view.server) paintEditorWeight(cardFor(view.server), view.server); };
+    const onLanguage = () => { const card = editorView === view && view.server && cardFor(view.server); if (card) paintPhrases(card, view.server); };
     globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
     globalThis.window?.addEventListener('ouro:language-changed', onLanguage);
     const handle = { unsaved: () => Boolean(view.server && dirty.has(view.server)), unmount() {
@@ -1443,6 +1437,11 @@ function mountEditor(container, { path, ctx }, entry) {
     return read().then(() => handle);  // the shell titles the page once the read names the server
 }
 
+// A server's page is titled by its name as written, a held draft's too, and one ID several entries share by that ID; Add's by its own words (`title` below).
+function nameEditor(server) {
+    const { ctx, entry, path } = editorView, name = server ? (isLive(server) || heldDrafts.get(entry) === server) && serverName(server) : twinsOf(entry).length > 1 && entry;
+    if (name) ctx.setLiteralTitle?.(name); else ctx.refreshTitle?.(path);
+}
 function serverOfPage(id) {
     const own = twinsOf(id);
     return own.length > 1 ? null : heldDrafts.get(id) || own[0] || null;
@@ -1567,7 +1566,7 @@ export function applyMcpSettings(settings, afterEdit) {
     // draws it when it comes back. The list is drawn either way: a Save or Remove lands on the list it returns to.
     if (editorView && editorView.entry !== MCP_ADD_ENTRY && !editorView.savedAs && saving.get(editorView.server) !== 'writing' && editorShown(editorView)) {
         const [was, next] = [editorView.server, serverOfPage(editorView.entry)];
-        editorView.ctx.refreshTitle?.(editorView.path);
+        nameEditor(next);
         if (next !== was || !next || editorView.boundEntry !== savedMcpSecrets.get(next)) {
             const before = previousServers.indexOf(was), after = mcpServers.indexOf(next);
             const id = editorView.entry;

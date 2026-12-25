@@ -35,12 +35,8 @@ import {
     bindWidgetCardReorder, cancelWidgetCardCarry, createWidgetWidths, mergeWidgetOrder, moveWidgetKey, normalizeWidgetOrder,
     sortTabsByWidgetOrder, widgetMoveIndex, widgetPlaceWords,
 } from './widget_reorder.js';
-import {
-    apiClient,
-    apiFetch,
-    extensionRoutePath,
-    extensionRoutePrefix,
-} from './api_client.js';
+import { apiClient, apiFetch, extensionRoutePath, extensionRoutePrefix } from './api_client.js';
+import { fmt, tx } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { collectSafeFieldValues, downloadViaHostBridge } from './ui_helpers.js';
 import { getContributions } from './contributions.js';
@@ -48,7 +44,7 @@ import { mountPinnedCard, setCardPinned } from './card_components.js';
 import { getHolds, HELD_LINES, settleAfterFrameLoad } from './holds.js';
 import { bindScrollFade } from './scroll_fade.js';
 import {
-    createWidgetScrollFades, filenameFromWidgetUrl, indexComponentTree, patchWidgetChildren, renderComponent, syncWidgetCharts,
+    actionFeedbackOf, createWidgetScrollFades, filenameFromWidgetUrl, indexComponentTree, patchWidgetChildren, renderComponent, syncWidgetCharts,
 } from './widget_render.js';
 
 export {
@@ -123,6 +119,8 @@ function createCardElement(tab, contributionVisibility = null) {
     return template.content.firstElementChild;
 }
 
+// Why a read or a save of the board failed: the page's own reason translates, a server's answer stays as it said it.
+const reasonOf = (error) => (error?.status === undefined ? tx(error?.message || error) : error.message || `HTTP ${error.status}`);
 const widgetDisposers = new Map();
 // key → settle promise of an ordered stop still waiting for the child's
 // acknowledgement (its frame is still in the card until then).
@@ -259,13 +257,7 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
         chartInstances.forEach((chart) => applyChartTheme(chart));
     });
 
-    const actionFeedback = (key, outcome, data = {}) => {
-        componentState[`feedback:${key}`] = {
-            status: outcome,
-            message: outcome === 'error' ? (data.error || 'Action failed.')
-                : (data.message || (outcome === 'loading' ? 'Working…' : 'Completed.')),
-        };
-    };
+    const actionFeedback = (key, ...said) => { componentState[`feedback:${key}`] = actionFeedbackOf(...said); };
 
     const downloadWidgetFile = async (url, filename) => {
         const resolvedUrl = new URL(url, window.location.origin);
@@ -295,7 +287,7 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
             if (!record.startsWith('feedback:') || feedback.status !== 'loading') continue;
             const key = record.slice('feedback:'.length);
             if (!componentState[`job:${key}`]) {
-                actionFeedback(key, 'error', { error: 'No result received before this widget was closed.' });
+                actionFeedback(key, 'error', { error: 'No result received before this widget was closed.' }, true);
                 const spec = componentSpec(key);
                 const target = spec?.target || 'result';
                 if (spec && status[target] === 'loading' && !jobTargets.has(target)) status[target] = 'error';
@@ -499,7 +491,7 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
                     // Keep the durable job id and any useful progress while a
                     // transient transport/server failure is retried.
                     status[target] = 'loading';
-                    actionFeedback(key, 'loading', componentState[`feedback:${key}`]);
+                    actionFeedback(key, 'loading', componentState[`feedback:${key}`], true);
                     renderAll();
                     schedule(pollJob, intervalMs);
                     return;
@@ -686,9 +678,9 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
             try {
                 const receipt = await downloadWidgetFile(button.dataset.widgetDownloadUrl, button.dataset.widgetDownloadFilename || 'download');
                 if (disposed) return;
-                if (receipt?.ok) actionFeedback(key, 'success', { message: 'Download requested.' });
-                else if (receipt?.degraded === 'copy-link') actionFeedback(key, 'warning', { message: 'Download unavailable. Link copied.' });
-                else actionFeedback(key, 'error', { error: receipt?.error || 'Download failed.' });
+                if (receipt?.ok) actionFeedback(key, 'success', { message: 'Download requested.' }, true);
+                else if (receipt?.degraded === 'copy-link') actionFeedback(key, 'warning', { message: 'Download unavailable. Link copied.' }, true);
+                else actionFeedback(key, 'error', { error: receipt?.error || 'Download failed.' }, !receipt?.error);
             } catch (err) {
                 if (disposed) return;
                 state.download = { error: err.message || String(err) };
@@ -774,7 +766,7 @@ export async function mountTabInto(mount, tab, { signal = null, messageHandlers 
     if (render.kind === 'module' && render.entry) {
         return mountModuleWidget(mount, tab, render, signal, messageHandlers, null, board);
     }
-    mount.innerHTML = `<div class="muted">Widget render kind <code>${escapeHtml(render.kind || 'unknown')}</code> is not supported yet.</div>`;
+    mount.innerHTML = `<div class="muted">Widget render kind <code data-i18n-authored>${escapeHtml(render.kind || 'unknown')}</code> is not supported yet.</div>`;
     return null;
 }
 
@@ -787,6 +779,7 @@ async function mountTab(card, tab, mountSignal = null, board = null) {
         // The board keeps its crisp edges (DESIGN "Widgets board"): no class, no mask on the card's own body, however
         // far an owner height cuts it. The binding alone names the body while it actually scrolls — the keyboard's
         // stop into the one scroller the host gives a host-drawn card — and drops the name again once it fits.
+        mount.setAttribute('data-i18n-skip-attrs', '');  // named as its head is, by the widget's own title
         const disposeFade = bindScrollFade(mount, { region: tab.title || tab.tab_id || tab.skill });
         return () => { disposeFade(); disposeWidget(); };
     }
@@ -1267,7 +1260,7 @@ export function initWidgets(ctx = {}) {
             // Error feedback is outside the keyed list. Last good cards and
             // owner Stop choices remain intact while the list can be retried.
             if (!lastTabs) list.textContent = '';
-            listError.querySelector('[data-widget-list-error]').textContent = `Failed to load widgets: ${err.message || err}`;
+            listError.querySelector('[data-widget-list-error]').textContent = fmt('Failed to load widgets: {error}', { error: reasonOf(err) });
             listError.hidden = false;
             widgetsMounted = false;
         } finally {
@@ -1307,7 +1300,7 @@ export function initWidgets(ctx = {}) {
         try {
             await mountTrackedTab(card, tab, isCurrent);
         } catch (err) {
-            if (isCurrent() && mount) mount.innerHTML = `<div class="skills-load-error">widget failed: ${escapeHtml(err.message || err)}</div>`;
+            if (isCurrent() && mount) mount.innerHTML = `<div class="skills-load-error">${escapeHtml(fmt('widget failed: {error}', { error: err.message || err }))}</div>`;
         }
         if (isCurrent()) syncWidgetCardControls(card, widgetDisposers.has(widgetKey(tab)) ? 'running' : 'stopped', effectiveStartMode(tab, uiPreferences));
         else if (isFramedWidget(tab)) await settleStopped(card, tab);
@@ -1380,13 +1373,17 @@ export function initWidgets(ctx = {}) {
     }
 
     retryButton.addEventListener('click', reconcileWidgetList);
+    const sayBoardFailure = (message) => {
+        const status = list.parentElement?.querySelector('[data-widget-arrange-status]');
+        if (status) Object.assign(status, { textContent: message }).dataset.tone = 'error';
+        else console.warn(message);
+    };
     // Remove on a card kept from the chat takes it off the board; the server's `extension_lifecycle` re-reads the list.
     async function removeKeptCard(key) {
         const tab = tabByKey(key);
         if (!tab?.pinned_card) return;
         const { ok, error } = await setCardPinned(tab.tab_id, false);
-        const status = list.parentElement?.querySelector('[data-widget-arrange-status]');
-        if (!ok && status) Object.assign(status, { textContent: `The card was not removed: ${error}` }).dataset.tone = 'error';
+        if (!ok) sayBoardFailure(fmt('The card was not removed: {error}', { error }));
     }
 
     const stopFromMenu = (key) => { const tab = tabByKey(key), card = liveCardFor(list, key); if (tab && card) stopWidgetByOwner(card, tab); };
@@ -1416,10 +1413,7 @@ export function initWidgets(ctx = {}) {
         try {
             await contributions.setHidden(key, hidden);
         } catch (err) {
-            const status = list.parentElement?.querySelector('[data-widget-arrange-status]');
-            const message = `Chat visibility was not saved: ${err?.message || err}`;
-            if (status) Object.assign(status, { textContent: message }).dataset.tone = 'error';
-            else console.warn(message);
+            sayBoardFailure(fmt('Chat visibility was not saved: {error}', { error: reasonOf(err) }));
         }
     }
     // The menu's moves step the card in the shown order, as the move handle's keys do.

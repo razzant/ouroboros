@@ -1,0 +1,417 @@
+"""A Main start on Claude Code while nothing states its window, and what its first reply teaches (#6092's follow-up).
+
+Claude Code names a model's window only in its first reply. A new work or a cold return used to send my whole memory
+there, about 14 million tokens, and nothing any reply counted was kept: the source names no account fingerprint and
+answers an alias with a full model name. Now such a start is prepared within the line's documented maximum, which is
+named apart from a window, refuses nothing and gives way to any fact.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from ouroboros import capability_evidence as ce, context_fit as cf
+from ouroboros.response_limits import CLAUDE_CODE_MAXIMUM
+from tests import _memory_view_synthetic as syn
+from tests._context_source_fixtures import _observation, _tool
+from tests._native_model_testing import (  # noqa: F401 - the simulated engine and its Main loop
+    ANSWERED, CLAUDE, SOURCES, _answered, _bounded_creates, _loop_tools, _turn_engine, claude, live_wait, main_call,
+    run_simulated_model_loop, setup, transport)
+from tests._usage_store_testing import ledger_rows
+
+ALIAS = "claudexor::claude=opus"
+KIMI = "claudexor::kimi=k3"  # another source of the same engine that may state no window
+
+
+def _catalog(source="claude", **limits):
+    """A login's own catalog row; Claude Code's names no fingerprint and, before its first reply, no limits."""
+    from ouroboros.provider_models import parse_claudexor_model
+
+    names = {parse_claudexor_model(name)[1] for name in (CLAUDE, ALIAS, KIMI)}
+    return {"source": source, "credentialProfileId": f"{source}-login", "accountFingerprint": None,
+            "observedAt": ce.utc_now_iso(), "provenance": f"{source}_cli_initialize",
+            "models": [{"id": name, "contextWindow": None, "maxOutputTokens": None, **limits} for name in sorted(names)]}
+
+
+@pytest.fixture
+def settings(monkeypatch, tmp_path):
+    """The owner's settings and the engine's catalog a start reads: Main on Claude Code with no Context window."""
+    from ouroboros import config, server_runtime
+    from ouroboros.llm import LLMClient
+
+    own = SimpleNamespace(model=CLAUDE, windows={}, accounts={}, catalog=_catalog(), asked=[])
+    base, root = config.runtime_settings, tmp_path / "data"
+
+    def read(_source, profile=None, **_kw):
+        own.asked.append(profile)
+        return own.catalog(profile) if callable(own.catalog) else own.catalog
+
+    own.read = read
+    monkeypatch.setenv("OUROBOROS_MODEL", CLAUDE)
+    monkeypatch.setattr(config, "runtime_settings", lambda: {
+        **base(), "OUROBOROS_MODEL": own.model, "OUROBOROS_MODEL_CONTEXT_WINDOWS": dict(own.windows),
+        "OUROBOROS_MODEL_ACCOUNTS": dict(own.accounts)})
+    monkeypatch.setattr(config, "DATA_DIR", root)  # the simulated engine's own tree too
+    monkeypatch.setattr(server_runtime, "apply_runtime_provider_defaults", lambda s: (s, False, []))
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: root)
+    monkeypatch.setattr(LLMClient, "claudexor_model_catalog", staticmethod(read), raising=False)
+    return own
+
+
+def _core(pages, conversations=120, assignment="Assignment"):
+    """My core beside a memory in live shape: every page and conversation has a telling of its own."""
+    from ouroboros.memory_view_job import canonical_view
+
+    memory = syn.snapshot(story=syn.placed_pages(pages, 2_500), conversations=[
+        syn.conversation(i, words=6, word_chars=800) for i in range(conversations)], room_facts=syn.room(
+            "1", lane2=12, lane1=[syn.spoken(i, "human", 2_000) for i in range(4)]))
+    return cf.ContextCore("Core governance. " * 1_500, "BIBLE text. " * 300, "ARCH text. " * 800, "DEV text. " * 300,
+                          "Semi stable.", "Dynamic.", json.dumps(assignment), memory_view=canonical_view(memory))
+
+
+SAVED = {"route": {"active_model": CLAUDE, "active_use_local": False, "active_effort": "none"},
+         "messages": [{"role": "assistant", "content": "Continue."}], "context_model_role": "main"}
+
+
+def _start(core, model=CLAUDE, *, resumed=None, mode="max", lead=False):
+    """A task's own start, or its cold return in a new process by the route and role its state saved."""
+    from ouroboros import held_notes, owner_wait
+
+    task = {"id": "tstart", "chat_id": 1, "model": model, "model_role": "main", "task_metadata": {"model_role": "main"}}
+    if lead:
+        task = {"id": "tstart", "chat_id": 1, "task_metadata": {
+            "lead": {"source": "room", "model": model, "use_local": False}}}
+    ask = cf.RouteQuestion(task, cf.resolve_context_fit_route) if lead else cf.resolve_context_fit_route
+    if resumed:
+        core = dataclasses.replace(core, held_note_resume=held_notes.restored_capture(resumed))
+        ask, _effort = owner_wait.context_start_route(SimpleNamespace(task_metadata={}), task, resumed, "high")
+    return cf.build_context_fit_plan(None, core, task, preferred_mode=mode, route_resolver=ask)
+
+
+def _sent(plan, mode=None):
+    """The start as its first send holds it: its system text, and its tokens beside the whole reply reserve."""
+    shown = plan.projection(mode or plan.initial_mode)
+    return shown, json.dumps(shown.system_message(), ensure_ascii=False), shown.calibrated_tokens + plan.output_reserve_tokens
+
+
+@pytest.mark.parametrize("resumed", [None, SAVED], ids=["first-dispatch", "cold-return"])
+def test_a_start_nothing_states_a_window_for_is_finite_whole_in_its_core_and_says_what_bounded_it(settings, resumed):
+    core = _core(2_400)  # about 1.9M estimated tokens of memory: more than any window of the line
+    plan = _start(core, resumed=resumed)
+    shown, text, tokens = _sent(plan)
+    assert plan.model == CLAUDE and tokens <= CLAUDE_CODE_MAXIMUM
+    assert (plan.initial_mode, plan.window_tokens, plan.window_record.usable) == ("max", 0, None)  # still no window
+    assert core.base_prompt in shown.system_message()["content"][0]["text"] and "BIBLE text. " * 300 in text  # whole
+    floor = shown.memory_facts["floor"]
+    assert (floor["window_tokens"], floor["preparation_limit_tokens"]) == (None, CLAUDE_CODE_MAXIMUM)
+    assert "the preparation limit (this route states no window) of 1000000 tokens" in text
+    assert "the window (1000000" not in text and "window 1,000,000" not in text  # never told as a window
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["room-pick", "restored-pick"])
+def test_an_explicit_opus_lead_with_no_manual_window_bounds_its_very_first_upload(work, settings, resume):
+    """Reproduce a room's own choice, not the configured Main, even on return to a saved transcript."""
+    settings.model = KIMI
+    slot = work.tools._ctx
+    slot.task_model_override = work.ctx.active_model = ALIAS
+    slot.task_metadata = {"model_role": "lead", "lead": {"source": "room", "model": ALIAS, "use_local": False}}
+    saved = None
+    if resume:
+        shown = [{"role": "system", "content": "Saved."}, {"role": "user", "content": "Keep this question."}]
+        saved = work.resume(shown, shown)
+        saved["route"].update(active_model=ALIAS, active_use_local=False,
+                              route_choice={"kind": "explicit", "source": "switch_model"})
+        saved["context_model_role"] = "lead"
+    plan = _start(_core(2400), model=ALIAS, resumed=saved, lead=True)
+    assert (plan.model, plan.model_role, plan.window_tokens, plan.account_pin) == (ALIAS, "lead", 0, "")
+    text, (sent,), usage = work.run(plan, _answered("Done."))
+    assert text == "Done." and (sent["source"], sent["model"], sent["account"]) == ("claude", "opus", {"mode": "auto"})
+    assert len(json.dumps(sent, ensure_ascii=False)) < 3_000_000 and len(work.rows()) == 1
+    assert usage["_context_prompt_estimate"] + usage["_context_response_reserve_tokens"] <= CLAUDE_CODE_MAXIMUM
+    assert "BIBLE text. " * 300 in str(sent["messages"]) and (not resume or "Keep this question." in str(sent["messages"]))
+
+
+def test_the_limit_cuts_only_what_exceeds_it_and_no_other_source_that_states_no_window(settings, monkeypatch):
+    from ouroboros import response_limits
+
+    core = _core(300, conversations=20)  # about 230K estimated tokens of memory
+    fits = _start(core)
+    monkeypatch.setattr(response_limits, "CLAUDE_CODE_MAXIMUM", 200_000)  # below them
+    cut, other = _start(core), _start(core, model=KIMI)
+    floors = [plan.projection("max").memory_facts["floor"] for plan in (fits, cut, other)]
+    assert [any(floor["steps"].values()) for floor in floors] == [False, True, False]
+    assert (other.window_tokens, "preparation_limit_tokens" in floors[2]) == (0, False)  # Max stays unmeasured there
+    assert _sent(other)[2] > 200_000 >= _sent(cut)[2]
+
+
+def test_what_stays_whole_goes_out_past_the_limit_and_no_estimate_refuses_it(settings, monkeypatch):
+    from ouroboros import response_limits
+
+    monkeypatch.setattr(response_limits, "CLAUDE_CODE_MAXIMUM", 100_000)
+    core = _core(40, conversations=10, assignment="Мои слова. " * 30_000)  # they alone take more than that
+    plan = _start(core)
+    _shown, text, tokens = _sent(plan)
+    assert tokens > 200_000 and plan.user_content_json == core.user_content_json
+    assert core.base_prompt in text and "BIBLE text. " * 300 in text
+
+
+@pytest.fixture
+def work(main_call, settings, monkeypatch):  # noqa: F811
+    """A Main work on the simulated engine. ``run(plan, *results)`` answers it, and one operation more or fewer fails;
+    ``saved`` is the state a new process loads first (``resume``)."""
+    from ouroboros import context, loop, owner_wait
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from tests._usage_store_testing import attempt_rows_in_start_order
+
+    ctx, gateway, owner, events, _decide, _observations = main_call
+    for key, value in {"OUROBOROS_CONTEXT_MODE": "max", "OUROBOROS_TASK_REVIEW_MODE": "off", "OUROBOROS_SAFETY_MODE": "off",
+                       "OUROBOROS_MAX_ROUNDS": "4", "MCP_ENABLED": "false", "OUROBOROS_MODEL_FALLBACKS": ""}.items():
+        monkeypatch.setenv(key, value)
+    for key in ("USE_LOCAL_MAIN", "USE_LOCAL_FALLBACK", MODEL_ACCOUNTS_KEY):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(ctx.llm, "claudexor_model_sources", lambda: SOURCES)
+    monkeypatch.setattr(ctx.llm, "claudexor_model_catalog", settings.read)
+    monkeypatch.setattr(transport, "model_sources", lambda **_kw: SOURCES)
+    monkeypatch.setattr(transport, "owned_engine_version", _turn_engine)
+    monkeypatch.setattr(context, "_context_fit_route", cf.resolve_context_fit_route)  # the production route builder
+    gateway.results, gateway.dispatch = [], []
+    tools = _loop_tools(ctx, owner)
+    tools._ctx.task_model_override, tools._ctx.task_metadata = CLAUDE, {"model_role": "main"}
+    tools._ctx.model_wait_context = owner
+
+    def resume(rows, shown):
+        """The state a sleeping work left: its transcript and what of it a reply was already shown."""
+        slot, slot.active_model, slot.active_use_local = tools._ctx, tools._ctx.task_model_override, False
+        slot._last_context_observation = {**_observation(shown), "revision": "saved"}
+        state = json.loads(json.dumps({
+            **owner_wait.continuation_state(slot, rows, {"reasoning_notes": [], "tool_calls": []}, {}, 3, [], set()),
+            "wait_id": "w-door", "quiz_id": "", "reason": "owner"}))
+        slot._last_context_observation = None
+        slot.owner_wait_resume = {"wait_id": "w-door", "quiz_id": "", "reason": "owner"}
+        slot.owner_wait_callback = lambda _ctx, _checkpoint: "answered"
+        loaded = [state]
+        monkeypatch.setattr(loop, "load_owner_wait", lambda _ctx, *_a, **_kw: loaded.pop() if loaded else {})
+        return state
+
+    def run(plan, *results):
+        before = len(gateway.uploads)
+        gateway.results += results
+        gateway.dispatch += ["response_received"] * len(results)
+        ctx.messages[:] = plan.messages_for(plan.initial_mode)
+        with monkeypatch.context() as bounded:
+            _bounded_creates(bounded, gateway, before + len(results))
+            text, usage, _trace = run_simulated_model_loop(ctx, tools, events, plan)
+        sent = [payload for payload, _key in gateway.uploads[before:]]
+        assert len(sent) == len(results), text
+        return text, sent, usage
+
+    return SimpleNamespace(ctx=ctx, tools=tools, gateway=gateway, run=run, resume=resume,
+                           rows=lambda: attempt_rows_in_start_order(ctx.drive_root))
+
+
+def _exchange(name, chars, **arguments):
+    """A recorded tool result of ``chars``; with ``arguments``, a page of a file the work chose to read."""
+    call, answer = _tool(f"call-{name}", invocation=name, text=f"{name}: " + "слово " * (chars // 6))
+    if arguments:
+        call["tool_calls"][0]["function"].update(name="read_file", arguments=json.dumps(arguments))
+    return call, answer
+
+
+@pytest.mark.parametrize("own_chars", [20_000, 700_000], ids=["old-results-pay", "my-humans-words-alone-exceed-it"])
+def test_a_returning_work_folds_its_long_history_to_the_limit_before_its_first_send(work, monkeypatch, own_chars):
+    """What a reply was already shown goes to its exact address, oldest first and no more than the excess. My human's
+    words, a page the work chose and a result no reply was shown stay whole, also where they alone exceed the limit:
+    the request then goes out as it is, once, and only its provider can refuse it."""
+    from ouroboros import response_limits
+    from ouroboros.context_budget import OWNER_WORDS_KIND, bound_host_row
+
+    limit = 320_000  # the same rule at a size that runs quickly
+    monkeypatch.setattr(response_limits, "CLAUDE_CODE_MAXIMUM", limit)
+    said = bound_host_row(OWNER_WORDS_KIND, "Мои слова. " * (own_chars // 11))
+    chosen, unseen = _exchange("chosen", 24_000, path="book.md", start_line=1), _exchange("unseen", 24_000)
+    old = [row for at in range(16) for row in _exchange(f"old-{at}", 30_000)]
+    shown = [{"role": "system", "content": "Saved."}, said, *chosen, *old, {"role": "assistant", "content": "Next."}]
+    plan = _start(_core(40, conversations=10), resumed=work.resume([*shown, *unseen], shown))
+    text, (first,), usage = work.run(plan, _answered("Done."))
+    words = [row["content"] for row in first["messages"]]
+    whole = {at for at in range(16) if any(old[2 * at + 1]["content"] in str(word) for word in words)}
+    assert text == "Done." and all(any(row["content"] in str(word) for word in words) for row in (said, chosen[1], unseen[1]))
+    sent = json.dumps(first, ensure_ascii=False)
+    assert "tool bodies previously exposed" in sent and f"window not known: planning target {limit:,} tokens" in sent
+    assert usage["_context_capacity_total_tokens"] is None and len(work.rows()) == 1
+    size = usage["_context_prompt_estimate"] + usage["_context_response_reserve_tokens"]
+    if own_chars < 100_000:
+        assert whole and whole == set(range(min(whole), 16)) and min(whole) > 0 and size <= limit
+    else:
+        assert not whole and size > limit
+
+
+# --- What a reply teaches: its first response's own count, under the exact selector that was asked ---------------------
+
+TOTAL = 40_000  # what its launch used in all: three provider requests, say
+
+
+def _counted(named="claude-opus-5-6", first=9_000, calls=(), **facts):
+    """A reply with what its CLI states of the answering model, whose usage is its launch's total."""
+    limits = {"model": named, "contextWindow": 1_000_000, "maxOutputTokens": 128_000, "firstInputTokens": first}
+    usage = {"input_tokens": TOTAL, "output_tokens": 7, "cached_input_tokens": 30_000, "cache_write_tokens": 3, "reasoning_tokens": None}
+    return _answered("Counted.", calls, usage=usage, modelLimits={key: value for key, value in limits.items() if value is not None}, **facts)
+
+
+def _witnesses(root):
+    """Every kept density count, by its tokenizer scope."""
+    store = ce._read(root).get("token_density") or {}
+    return {scope: [row["prompt_tokens"] for row in entry["pairs"]] for scope, entry in store.items()}
+
+
+def _asks(claude, model, reply):  # noqa: F811
+    root, gateway, client = claude
+    gateway.results = [reply]
+    _message, usage = client.chat([{"role": "user", "content": "слово " * 4_000}], model)
+    (row,) = ledger_rows(root)
+    assert (usage["prompt_tokens"], row["prompt_tokens"]) == (TOTAL, TOTAL)  # money and statistics keep the launch's total
+    return _witnesses(root)
+
+
+@pytest.mark.parametrize("asked,answered,named", [
+    ("opus", "claude-opus-5-6", "claude-opus-5-6"),
+    ("opus[1m]", "claude-opus-5-6", "claude-opus-5-6"),
+    ("claude-opus-5-6[1m]", "claude-opus-5-6", "claude-opus-5-6"),
+    ("claude-sonnet-4-6[1m]", "claude-sonnet-4-6", "claude-sonnet-4-6[1m]"),  # a reply may keep the suffix too
+    ("claude-opus-5-6", "claude-opus-5-6", "claude-opus-5-6"),
+])
+def test_a_reply_counts_its_request_by_its_first_response_under_the_selector_asked(claude, asked, answered, named):  # noqa: F811
+    from ouroboros.density_identity import target_scope
+
+    kept = _asks(claude, f"claudexor::claude={asked}", _counted(named, route={**ANSWERED, "model": answered}))
+    assert kept == {target_scope({"provider": "claudexor", "source": "claude", "resolved_model": asked}): [9_000]}
+
+
+@pytest.mark.parametrize("model,reply", [
+    pytest.param(ALIAS, _counted(first=None), id="no-first-count"),
+    pytest.param(ALIAS, _counted(first=True), id="a-count-that-is-no-number"),
+    pytest.param(ALIAS, _answered("Bare.", usage=_counted()["usage"]), id="no-limits-at-all"),
+    pytest.param(CLAUDE.replace("[1m]", ""), _answered("Bare.", usage=_counted()["usage"]), id="the-exact-name-without-one"),
+    pytest.param(ALIAS, {key: value for key, value in _counted().items() if key != "modelMismatch"}, id="a-model-nobody-confirmed"),
+    pytest.param(ALIAS, _counted(route={**ANSWERED, "source": "codex"}), id="another-source"),
+    pytest.param(ALIAS, _counted("claude-haiku-5-5"), id="a-count-stated-of-another-model"),
+])
+def test_a_reply_without_its_own_first_count_or_a_confirmed_model_teaches_no_density(claude, model, reply):  # noqa: F811
+    assert _asks(claude, model, reply) == {}
+
+
+def test_a_reply_of_another_engine_than_its_starts_confirms_no_count():
+    """A connection pointed at another computer since the start: what that engine counted is not this start's."""
+    from ouroboros.density_identity import engine_reply_facts, remote_engine_scope
+
+    ref = dict(kind="remote", connection="lab", ssh_host="lab", engine_home="/srv/engine", principal="me", store="first")
+    target = {"source": "claude", "resolved_model": "opus", "connection": "lab", "_density_engine": remote_engine_scope(ref)}
+    facts = [engine_reply_facts(_counted(), target, {**ref, "store": store}) for store in ("first", "second")]
+    assert [fact["_density_route_confirmed"] for fact in facts] == [True, False]
+    assert [fact["_density_input_tokens"] for fact in facts] == [9000, None]
+
+
+# --- What the catalog repeats of that reply: a size for that row and sign-in, never an account ------------------------
+
+def _stated(window, *, age=0, **row):
+    """The exact row after its sign-in answered: the engine repeats that reply's limits and dates them."""
+    from datetime import datetime, timedelta, timezone
+
+    return dict(contextWindow=window, maxOutputTokens=128_000, limitsObservation={
+        "model": "claude-opus-5-6", "observedAt": (datetime.now(timezone.utc) - timedelta(hours=age)).isoformat()}, **row)
+
+
+@pytest.mark.parametrize("row,window", [
+    pytest.param(_stated(1_000_000), 1_000_000, id="stated"),
+    pytest.param(_stated(1_500_000), 1_500_000, id="more-than-the-preparation-limit"),
+    pytest.param(_stated(200_000), 200_000, id="a-smaller-one"),
+    pytest.param(_stated(1_000_000, age=30), 0, id="a-day-old"),
+    pytest.param({"contextWindow": 1_000_000, "maxOutputTokens": 128_000}, 0, id="numbers-no-reply-dated"),
+])
+def test_a_start_is_sized_by_what_this_sign_ins_last_reply_stated_of_the_exact_row(settings, row, window):
+    settings.catalog = _catalog(**row)
+    plan = _start(_core(4, conversations=2), model=ALIAS)
+    assert plan.window_tokens == window and (plan.window_record.usable is not None) is bool(window)
+    assert (plan.model_route["credentialProfileId"], plan.model_route["accountFingerprint"]) == ("claude-login", "")
+    assert plan.window_witness_bound is False  # a sign-in's name is no account: no window witness, no pin
+    settings.catalog["models"] = [{**item, "id": item["id"] + "-other"} for item in settings.catalog["models"]]
+    assert _start(_core(4, conversations=2), model=ALIAS).window_tokens == 0  # another row's numbers are not its own
+
+
+@pytest.mark.parametrize("role,manual,stated,window", [
+    pytest.param("main", 820_000, 1_000_000, 820_000, id="my-humans-smaller-number-stays"),
+    pytest.param("lead", 820_000, 1_000_000, 820_000, id="and-its-lead-shares-it"),
+    pytest.param("lead", 820_000, 200_000, 200_000, id="a-smaller-stated-one-bounds-that-lead"),
+    pytest.param("main", None, 1_000_000, 1_000_000, id="none-set"),
+])
+def test_an_optional_manual_window_stands_beside_a_stated_one_which_keeps_its_own_date(settings, role, manual, stated, window):
+    settings.model, settings.windows, row = ALIAS, {"main": manual} if manual else {}, _stated(stated, age=2)
+    settings.catalog = _catalog(**row)  # read now; the reply it repeats is two hours old
+    asked = {"model": ALIAS, "use_local_model": False, "model_role": role}
+    _route, evidence = cf.resolve_context_fit_route(asked, allow_fetch=True)
+    assert (evidence.window_tokens, evidence.ts) == (window, "" if window == manual else row["limitsObservation"]["observedAt"])
+
+
+def test_a_stated_size_stays_with_the_sign_in_and_the_source_that_stated_it(settings):
+    core, settings.model = _core(4, conversations=2), ALIAS
+    settings.catalog = lambda profile: {**_catalog(**({} if profile == "second" else _stated(900_000))),
+                                        "credentialProfileId": profile or "claude-login"}
+    assert _start(core, model=ALIAS).window_tokens == 900_000
+    settings.accounts = {"main": "second"}  # my human's pin: a sign-in that has not answered yet
+    pinned = _start(core, model=ALIAS)
+    assert (pinned.model_route["credentialProfileId"], pinned.window_tokens) == ("second", 0)
+    settings.accounts, settings.model, settings.catalog = {}, KIMI, _catalog("kimi", **_stated(900_000))
+    assert _start(core, model=KIMI).window_tokens == 0  # a source that names accounts proves a size by its account
+
+
+def test_a_lead_shares_no_size_with_a_main_that_names_no_model():
+    """Such a Main runs on the built-in default model, another route than the lead's."""
+    from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY
+    from ouroboros.response_limits import role_window_declaration
+
+    declared = {main: role_window_declaration(CLAUDE, "lead", use_local=False, settings={
+        "OUROBOROS_MODEL": main, MODEL_CONTEXT_WINDOWS_KEY: {"main": 820_000}}) for main in ("", CLAUDE)}
+    assert declared == {"": (0, "lead", ""), CLAUDE: (820_000, "main", "")}
+
+
+REFUSED = {**_answered(message=None, outcome="failed", route={**ANSWERED, "model": None}, problem={
+    "code": "context_overflow", "message": "The step ended.", "retryable": False, "context": {  # its words name no size
+        "terminalReason": "blocking_limit",
+        "failure": {"cause": "context_overflow", "scope": "request", "generation": "not_started"}}}),
+    "usage": dict.fromkeys(_answered()["usage"])}
+
+
+def test_a_refused_start_goes_on_smaller_and_its_first_reply_sizes_this_work_and_the_next_start(work, settings, monkeypatch):
+    """The typed refusal alone makes the request smaller. The first reply then states the window through its sign-in's
+    catalog row and counts the request it answered: the next request and the next work's start stand on both. An engine
+    that restarted has forgotten the window: the limit stands again, beside the density already measured."""
+    from ouroboros import response_limits
+
+    limit = 200_000  # the same rule at a size that runs quickly
+    monkeypatch.setattr(response_limits, "CLAUDE_CODE_MAXIMUM", limit)
+    core, root = _core(100, conversations=10), ce.canonical_evidence_root()
+    plan = _start(core)
+    answered = lambda: len(work.gateway.uploads) > 1  # noqa: E731 - the sign-in's row repeats only what a reply stated
+    settings.catalog = lambda _profile: _catalog(**(_stated(900_000) if answered() else {}))
+    settings.asked.clear()
+    first = 111_000  # what the provider counted for the request that was answered; the launch used TOTAL
+    text, sent, usage = work.run(plan, REFUSED, _counted(first=first, calls=[("read_file", {"path": "note.md"})]), _answered("Done."))
+    whole, smaller, sized = (json.dumps(payload["messages"], ensure_ascii=False) for payload in sent)
+    assert text == "Done." and len(smaller) < len(whole) and "BIBLE text. " * 300 in smaller
+    assert f"planning target {limit:,} tokens" in smaller and "window 900,000 total" in sized
+    assert settings.asked and set(settings.asked) == {"claude-login"}  # the sign-in that answered, and no other
+    assert usage["_context_anchor_input_tokens"] == first <= usage["_context_prompt_estimate"] < first + 3_000
+    kept, density = _witnesses(root), usage["_context_measurement_density"]
+    assert set(kept) == {plan.density_scope} and set(kept[plan.density_scope]) == {first}  # the last reply counted nothing
+    bound = work.tools._ctx.context_fit_plan
+    assert (bound.window_tokens, bound.model_route["accountFingerprint"], bound.window_witness_bound) == (900_000, "", False)
+    assert not ce._read(root).get("main_windows")  # neither a refusal nor a reply here is an account's own window
+    settings.catalog = _catalog(**_stated(900_000))
+    known = _start(core)
+    settings.catalog = _catalog()
+    forgotten = _start(core)
+    assert (known.window_tokens, forgotten.window_tokens) == (900_000, 0)
+    assert {start.projection("max").calibration_ratio for start in (known, forgotten)} == {density}

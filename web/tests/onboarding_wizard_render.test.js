@@ -19,6 +19,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
+import { overlaid } from './helpers/overlay_page.js';
+
 // The SAME bootstrap the server injects into the page (`build_setup_bootstrap`
 // on an empty settings document); tests/test_onboarding_wizard.py pins the
 // fixture byte-for-byte against the live Python contract, so the wizard here
@@ -1668,7 +1670,16 @@ test('Summary says what an exhausted subscription quota does, with and without a
         }, { fetch });
         return { html, budget, mind };
     };
+    const [account] = subscription.status.profiles.profiles;
+    account.profile.display_name = 'Quill';
+    subscription.status.quota = [];
+    subscription.status.quota_absences = [{ subject: { harness: account.profile.harness_id, subject_id: account.profile.profile_id }, reason: 'refresh_failed', detail: 'quill: HTTP 500' }];
     const waits = await summary('quota-without-fallback', '');
+    // An account's own name and the engine's words beside it are never asked of the translator; the card's words are.
+    const { page, asked } = overlaid(() => waits.budget.match(/<h3>Subscription quota<\/h3>[^]*?<p/)[0].slice(0, -2));
+    assert.deepEqual([page.querySelector('strong').textContent, page.querySelector('.subscription-quota-row').textContent],
+        ['Quill', 'QuillUsage refresh failed · quill: HTTP 500']);
+    assert.deepEqual(asked, ['Subscription quota', 'Usage refresh failed', 'Usage unavailable']);
     const quotaNote = ({ budget }) => budget.match(/<h3>Subscription quota<\/h3>[^]*?<p class="field-note">([^<]+)<\/p>/)?.[1];
     const quotaSummary = ({ html }) => html.match(/<strong>When quota runs out<\/strong><span>([^<]+)<\/span>/)?.[1];
     assert.ok(quotaNote(waits), 'the Budget step shows a quota explanation');
@@ -2538,6 +2549,25 @@ test('an unsupported subscription Main is named by its record, never by its raw 
         assert.equal(status.textContent, 'Main uses Studio models, which has no configured access in this setup.');
         assert.equal(doc.getElementById('next-btn').disabled, true, 'the decision itself is unchanged: unsupported Main blocks Continue');
     }, { fetch });
+});
+
+test('the server\'s sentence about a failed preview is marked as written in the error line; the page\'s own is not', async () => {
+    const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const setup = keptSetup((draft) => offeredFor(draft, TEST_MODEL));
+    const refused = { ok: false, error: 'quill is not prepared', code: 'preview_failed', detail: 'quill is not prepared' };
+    const fetch = async (url, init = {}) => (String(url) === '/api/onboarding/subagents/preview'
+        ? { ok: false, status: 503, json: async () => refused, text: async () => JSON.stringify(refused) } : setup.fetch(url, init));
+    await withWizard(BOOTSTRAP, 'marked-preview-refusal', async ({ doc }) => {
+        const line = doc.getElementById('root').querySelector('.wizard-error').firstElementChild, marks = [];
+        line.toggleAttribute = (name, on) => marks.push([name, on]);
+        await settle();
+        doc.getElementById('quick-start-btn').fire('click');
+        await settle();
+        assert.deepEqual([line.textContent, marks.at(-1)], ['quill is not prepared', ['data-i18n-authored', true]]);
+        doc.getElementById('next-btn').fire('click');
+        await settle();
+        assert.deepEqual(marks.at(-1), ['data-i18n-authored', false]);
+    }, { fetch, location: setup.location });
 });
 
 // PR #1560: walk the real wizard from Accounts to the completion POST. A fresh Z.ai-only

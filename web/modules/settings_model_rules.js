@@ -215,7 +215,7 @@ function createForm(container, { path, ctx }, { name, skill = '', asks = false, 
                 renew = Boolean(done.landed);
                 words = done.landed ? await landed(done, sent) : done.words;
             }
-        } catch (error) { words = errorWords(error); }
+        } catch (error) { words = errorWords(error, { authored: true }); }
         finally { form.saving = false; }
         // Read after both writes: a snapshot between saving the rules and choosing them does not show the chat's pick.
         if (renew) void source.renew();
@@ -346,7 +346,7 @@ function createPicker(ctx, form) {
             place: (el, at) => bindPopoverPosition(el, { anchor: at, align: 'end' }),
             list: { store, main: () => form.seen?.main || null, current, recents: () => store.recents(), mainRow: false,
                 onRoute: (route) => { close(true); onRoute(route); },
-                onPin: (route, pinned) => store.setPinned(route, pinned).catch((error) => { showToast(error?.message || 'Could not change the pinned models.', 'error'); }),
+                onPin: (route, pinned) => store.setPinned(route, pinned).catch((error) => { showToast(error?.message || 'Could not change the pinned models.', 'error', { translate: error?.status === undefined }); }),
                 onSettings: () => { close(); ctx.openSettings('accounts'); } },
             onClose: () => { off(); sheet = null; },
         });
@@ -559,7 +559,9 @@ const toolHtml = (id, title) => `<p class="settings-page-lead" data-i18n-skip>${
 
 function mountTool(container, { path, ctx }) {
     const skill = skillOf(path), id = `model-tool-${++serial}`;
+    const title = () => ctx.setLiteralTitle?.(titleOf(skill));  // the skill's own name, never translated
     remember(routingOf(ctx.stateSnapshots?.latest?.()));
+    title();
     container.innerHTML = toolHtml(id, titleOf(skill));
     const $ = (selector) => container.querySelector(selector);
     const part = ({ toolModels }) => (Object.hasOwn(toolModels, skill) ? toolModels[skill] : null);
@@ -601,7 +603,7 @@ function mountTool(container, { path, ctx }) {
         container.removeEventListener('change', onChange);
     } };
     const read = form.start();
-    return TITLES.has(skill) ? handle : read.then(() => handle);  // the page is named again once its skill is known
+    return TITLES.has(skill) ? handle : read.then(() => { title(); return handle; });  // the page is named again once its skill is known
 }
 
 /* ---- the card on Settings › Models --------------------------------------------------------------------------------- */

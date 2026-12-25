@@ -1765,7 +1765,7 @@ def test_a_refusal_still_owed_to_its_result_survives_an_ordinary_save_and_load(t
         monkeypatch.setattr(wc, name, no_read)
     if later == "none":
         with monkeypatch.context() as m:
-            m.setattr(terminal_delivery, "terminal_answer_receipts", lambda *_args: {"registry": "unreadable"})
+            m.setattr(terminal_delivery, "terminal_answer_receipts", lambda *_args, **_kw: {"registry": "unreadable"})
             _archive_recovery(queue)
         assert again.get(REFUSAL_UNSAID) == row[REFUSAL_UNSAID] and load_task_result(tmp_path, task_id, strict=True) == before
     _archive_recovery(queue)

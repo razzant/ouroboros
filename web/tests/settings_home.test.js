@@ -261,6 +261,8 @@ test('a failed start is the card\'s first line: its cause beside it and Restart,
     const failed = { supervisor_ready: false, boot: { phase: 'failed', error: 'Supervisor init failed: queue RPC failed', steps: [] } };
     assert.deepEqual(needRows({ state: failed }), [{ kind: 'start', id: 'start', owner: true, action: 'Restart', run: 'restart',
         text: 'Ouroboros could not finish starting.', note: 'Supervisor init failed: queue RPC failed' }]);
+    const held = { ...failed.boot, error: 'The file is empty.\nExpecting value', steps: [{ name: 'settings', state: 'failed' }] };
+    assert.equal(needRows({ state: { ...failed, boot: held } })[0].note, 'The file is empty.', 'its owner\'s words, without the parser\'s');
     for (const state of [{ supervisor_ready: true, boot: failed.boot }, { supervisor_ready: false, boot: { phase: 'serving', steps: [] } }, null]) {
         assert.deepEqual(needRows({ state }), [], 'readiness outranks the phase, and a start that goes on is no need');
     }
