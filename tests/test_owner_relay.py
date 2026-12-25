@@ -1141,29 +1141,34 @@ def test_a_hard_rail_met_at_the_stops_drain_keeps_its_forced_end_over_files_deci
 
 
 @pytest.mark.parametrize("slot, chosen, controls, pending, expect", [
-    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, False, ("selection", "awaiting_control")),
-    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, True, ("resume", "awaiting_control")),
+    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, False, ("selection", "agent_note")),
+    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, True, ("resume", "agent_note")),
     ("_completion_selected", {"action": "stop"}, {"agent_note": True}, False, None),
     ("_completion_selected", {"action": "stop"}, {"agent_note": True, "files_decided": True}, False,
-     ("selection", "awaiting_control")),
-    ("_completion_request", {"action": "finish"}, {"agent_note": True, "owner_carried_addressed": ["row"]}, False,
-     ("selection", "owner_revision_required")),
+     ("selection", "agent_note")),
+    ("_completion_selected", {"action": "finish"}, {"owner_carried_addressed": ["row"]}, False,
+     ("selection", "owner_followup", "owner_carried")),
+    ("_completion_selected", {"action": "stop"}, {"owner_carried_addressed": ["row"]}, False,
+     ("selection", "owner_followup", "owner_carried")),
+    ("_completion_selected", {"action": "finish"}, {"agent_note": True, "owner_carried_addressed": ["row"]}, False,
+     ("selection", "owner_followup", "owner_carried")),
     ("_completion_request", {"action": "finish", "reply_later": True}, {"agent_note": True}, False, None),
+    ("_completion_request", {"action": "finish", "reply_later": True}, {"owner_carried_addressed": ["row"]}, False, None),
     ("_completion_selected", {"action": "finish"}, {}, False, None),
-], ids=["finish-note", "resumed-finish-note", "stop-note", "stop-files", "staged-finish-note-and-row", "reply-later",
-        "nothing-shown"])
-def test_round_top_mail_holds_a_ready_selection_only_for_context_it_showed(tmp_path, monkeypatch, slot, chosen,
-                                                                          controls, pending, expect):
-    """The round-top drain's hold alone: context it showed (an agent's note, my human's files decided now) holds a
-    ready selection, selected or staged, once: both are cleared, a notice and a fresh selection control follow, one
-    ``agent_note`` hold is observed. A stop stands for an agent's note and waits for my human's files; my human's
-    carried row beside them asks the owner revision's control; a reply_later staging is not ready; nothing shown
-    holds nothing."""
+], ids=["finish-note", "resumed-finish-note", "stop-note", "stop-files", "finish-row", "stop-row",
+        "finish-note-and-row", "reply-later", "reply-later-row", "nothing-shown"])
+def test_round_top_mail_holds_a_ready_selection_only_for_what_it_showed(tmp_path, monkeypatch, slot, chosen,
+                                                                       controls, pending, expect):
+    """The round-top drain's hold alone: what it showed (my human's words carried to this work, their files decided now,
+    an agent's note) holds a ready selection once: it is cleared, a notice and a fresh selection control follow, one hold
+    names whose words it waits for. A stop stands for an agent's note and waits for my human's words and files; a
+    reply_later staging is not ready; nothing shown holds nothing. (A finish a restart left staged is taken before the
+    drain: ``test_completion_selection.test_a_saved_finish_is_taken_first_and_held_for_words_the_restart_brought``.)"""
     from ouroboros.loop_completion_schema import drain_before_completion
 
     held, armed = [], []
     monkeypatch.setattr("ouroboros.loop_delivery.observe_completion_hold",
-                        lambda _tools, _ctx, origin, reason, *_: held.append((origin, reason)))
+                        lambda _tools, _ctx, origin, *reason: held.append((origin, *reason)))
     monkeypatch.setattr("ouroboros.loop_delivery._arm_delivery_control",
                         lambda *_a, control="awaiting_control", **_k: armed.append(control))
     live = _helper(tmp_path)
@@ -1176,8 +1181,10 @@ def test_round_top_mail_holds_a_ready_selection_only_for_context_it_showed(tmp_p
         assert getattr(live, slot) is chosen and held == armed == [] and limit.messages == []
         return
     assert getattr(live, "_completion_selected", None) is None and getattr(live, "_completion_request", None) is None
-    assert held == [(expect[0], "agent_note")] and armed == [expect[1]]
-    assert limit.messages[-1]["content"].startswith("[SYSTEM NOTICE] Completion held: context arrived")
+    words = "owner_carried" in expect
+    assert held == [expect] and armed == ["owner_revision_required" if words else "awaiting_control"]
+    assert limit.messages[-1]["content"].startswith("[SYSTEM NOTICE] Completion held: " + (
+        "new words for this work arrived" if words else "context arrived"))
 
 
 @pytest.mark.parametrize("selection", ["none", "exact", "changed", "different-upload"])

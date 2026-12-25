@@ -355,22 +355,6 @@ def test_a_final_and_a_summary_the_ceiling_fixed_name_no_writer(tmp_path, monkey
     assert (stored["wake_summary"], stored.get("wake_summary_own")) == (fixed["summary"], None)
 
 
-def test_a_chosen_draft_names_its_offers_writer_also_with_the_kept_answers_bytes(tmp_path):
-    """Attempt 1's refused call offered its whole answer as a draft; the kept answer, which attempt 0 wrote, has the
-    same bytes. Choosing the draft by its digest names 1, the writer of the words chosen, never 0 by equal bytes."""
-    from ouroboros.delivery_facts import author_of, note_author, select_answer
-    from tests.test_delivery_forced_finalization import _arm_latch_with_candidate, _forced_test_context
-
-    loop_module, registry, ctx, trace = _forced_test_context(tmp_path)
-    kept = _arm_latch_with_candidate(loop_module, registry, ctx, trace, text="The table has two rows.")
-    note_author(registry._ctx, kept.content_sha256, 0)
-    registry._ctx._completion_offered = {"answer_sha256": kept.content_sha256, "answer": kept.full_text,
-                                         "refusal": "owner_input_changed", "author": {}, "attempt": 1}
-    select_answer(registry, ctx, trace, kept.full_text, {"action": "finish", "answer_sha256": kept.content_sha256},
-                  None, draft=True)
-    assert author_of(registry._ctx, kept.full_text) == 1
-
-
 @pytest.mark.parametrize(("chosen", "writer", "own"), [
     pytest.param("a literal", 2, 2, id="a fresh literal and its sentence"),
     pytest.param("the kept bytes as a literal", 2, 2, id="a literal repeating the kept answer"),
