@@ -56,13 +56,24 @@ def test_an_unreadable_ledger_is_named_unreadable_never_spent_and_never_room(dat
 
 
 def test_a_spent_start_leaves_before_it_prepares_anything(tmp_path, monkeypatch):
+    """One response asked for a file and for a session: the file's result stays, and the start says nothing was sent."""
+    from ouroboros.loop_tool_execution import StatefulToolExecutor, handle_tool_calls
+
     registry, engine = _delegating(tmp_path, monkeypatch)
     helper = str(registry._ctx.task_id)
     _work(tmp_path, helper)
     scope = _scope(tmp_path, helper, helper, helper)
     _spend(scope, 10.0)
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    (tmp_path / "note.txt").write_text("what the note says", encoding="utf-8")
+    calls = [{"id": name, "type": "function", "function": {"name": name, "arguments": arguments}} for name, arguments in (
+        ("read_file", '{"path": "note.txt"}'), ("delegate_start", '{"prompt": "Summarize the layout."}'))]
+    answers = []
     with ua.usage_scope(scope), pytest.raises(ua.BudgetExceeded):
-        _start(registry)
+        handle_tool_calls(calls, registry, tmp_path / "logs", helper, StatefulToolExecutor(), answers, {"tool_calls": []},
+                          lambda _text: None)
+    assert [row["tool_call_id"] for row in answers] == ["read_file", "delegate_start"]
+    assert "what the note says" in answers[0]["content"] and "nothing it owns was sent" in answers[1]["content"], answers
     assert engine.creates == [] and not list(custody.custody_rows(tmp_path))  # no copy, no request, no failed start
     assert _raise(tmp_path, helper, 15.0)["ok"]
     with ua.usage_scope(scope):
