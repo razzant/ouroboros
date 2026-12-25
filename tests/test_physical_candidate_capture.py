@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import copy
 import hashlib
 import json
@@ -270,16 +269,12 @@ def test_local_candidate_is_measured_as_prepared_without_a_compactor(data_root, 
     assert final["candidate_raw_size_bytes"] == len(raw)
 
 
-@pytest.mark.parametrize(("measurement_supported", "timeout", "asynchronous"), [
-    pytest.param(False, 33.0, False, id='estimated-33.0-sync'),
-    pytest.param(False, 0.0, False, id='estimated-0.0-sync'),
-    pytest.param(True, None, False, id='measured-None-sync'),
-    pytest.param(True, None, True, id='measured-None-async'),
-    pytest.param(True, -1.0, False, id='measured--1.0-sync'),
-    pytest.param(True, -1.0, True, id='measured--1.0-async'),
+@pytest.mark.parametrize(("measurement_supported", "timeout"), [
+    pytest.param(False, 33.0, id="estimated-33.0"), pytest.param(False, 0.0, id="estimated-0.0"),
+    pytest.param(True, None, id="measured-None"), pytest.param(True, -1.0, id="measured--1.0"),
 ])
 def test_local_transport_timeout_is_separate_from_physical_candidate(
-    data_root, monkeypatch, asynchronous, timeout, measurement_supported,
+    data_root, monkeypatch, timeout, measurement_supported,
 ):
     from importlib import import_module
 
@@ -322,7 +317,7 @@ def test_local_transport_timeout_is_separate_from_physical_candidate(
         http_client=httpx.Client(transport=httpx.MockTransport(handle)),
     ) as transport, ua.usage_scope(_scope(data_root)), ua.physical_attempt_limit(1):
         monkeypatch.setattr(client, "_get_local_client", lambda: transport)
-        message, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+        message, usage = client.chat(**kwargs)
 
     assert message["content"] == "local" and len(sent) == 1
     # Assert the SDK's actual HTTP timeout, including its unchanged default
@@ -469,42 +464,6 @@ def test_provider_exception_carries_structured_physical_attempt_facts(data_root,
     assert capture.candidate_manifest_ref == _rows(data_root)[-1]["candidate_manifest_ref"]
 
 
-def test_async_structured_overflow_bypasses_transport_recovery(data_root):
-    client = LLMClient(api_key="unused")
-    provider_calls = 0
-
-    class _Overflow(RuntimeError):
-        status_code = 400
-        body = {"error": {"code": "context_window_exceeded", "type": "invalid_request_error"}}
-
-    async def create(**candidate):
-        nonlocal provider_calls
-        provider_calls += 1
-        raise _Overflow("provider rejected request")
-
-    async def run():
-        return await client._create_chat_completion_with_retries_async(
-            create,
-            {
-                "model": "gpt-5.2",
-                "messages": [{
-                    "role": "assistant", "content": "large",
-                    "reasoning_details": [{"type": "reasoning", "text": "signed"}],
-                }],
-                "max_tokens": 456,
-            },
-            {**_target(), "provider": "openrouter", "supports_openrouter_extensions": True},
-        )
-
-    with ua.usage_scope(_scope(data_root, "task-overflow-async")), pytest.raises(_Overflow) as caught:
-        asyncio.run(run())
-    assert provider_calls == 1
-    capture = ua.physical_attempt_capture_from_exception(caught.value)
-    assert capture is not None
-    assert capture.provider_code == "context_window_exceeded"
-    assert capture.max_completion_tokens == 456
-
-
 def test_http_200_structured_overflow_body_is_not_retried(data_root):
     client = LLMClient(api_key="unused")
     provider_calls = 0
@@ -625,57 +584,6 @@ def test_raising_host_predicate_keeps_persisted_manifest(data_root):
     capture = ua.physical_attempt_capture_from_exception(caught.value)
     assert capture is not None and capture.state == "released"
     assert capture.candidate_manifest_ref == final["candidate_manifest_ref"]
-
-
-def test_async_attempt_limit_keeps_persisted_manifest(data_root):
-    client = LLMClient(api_key="unused")
-
-    async def create(**candidate):
-        return _Response()
-
-    with (
-        ua.usage_scope(_scope(data_root, "task-async-limit-manifest")),
-        ua.physical_attempt_limit(0),
-        pytest.raises(ua.PhysicalAttemptLimitExceeded) as caught,
-    ):
-        asyncio.run(client._create_chat_completion_with_retries_async(
-            create,
-            {"model": "gpt-5.2", "messages": [{"role": "user", "content": "same"}]},
-            _target(),
-        ))
-
-    final = _rows(data_root)[-1]
-    assert final["state"] == "released"
-    assert final["candidate_manifest_ref"]
-    capture = ua.physical_attempt_capture_from_exception(caught.value)
-    assert capture is not None and capture.candidate_manifest_ref == final["candidate_manifest_ref"]
-
-
-def test_async_raising_predicate_keeps_persisted_manifest(data_root):
-    client = LLMClient(api_key="unused")
-
-    async def create(**candidate):
-        return _Response()
-
-    def predicate(_request):
-        raise RuntimeError("async host predicate failed")
-
-    with (
-        ua.usage_scope(_scope(data_root, "task-async-predicate-manifest")),
-        ua.bind_physical_attempt_context(_physical_context(), predicate),
-        pytest.raises(ua.PhysicalAttemptPreparationFailed) as caught,
-    ):
-        asyncio.run(client._create_chat_completion_with_retries_async(
-            create,
-            {"model": "gpt-5.2", "messages": [{"role": "user", "content": "same"}]},
-            _target(),
-        ))
-
-    final = _rows(data_root)[-1]
-    assert final["state"] == "released"
-    assert final["candidate_manifest_ref"]
-    capture = ua.physical_attempt_capture_from_exception(caught.value)
-    assert capture is not None and capture.candidate_manifest_ref == final["candidate_manifest_ref"]
 
 
 def test_candidate_persistence_failure_releases_without_send_or_limit_claim(
@@ -834,35 +742,6 @@ def test_direct_gigachat_cache_semantics_abstain_from_density(data_root, monkeyp
     assert final["state"] == "settled"
     assert final["cached_tokens"] == 30_000
     assert get_token_density(data_root, "gigachat/giga-test") == 0.0
-
-
-def test_async_candidate_uses_same_manifest_and_capture_seam(data_root):
-    client = LLMClient(api_key="unused")
-    sent = {}
-
-    async def create(**candidate):
-        sent.update(copy.deepcopy(candidate))
-        return _Response(text="async")
-
-    async def run_and_capture():
-        result = await client._create_chat_completion_with_retries_async(
-            create,
-            {"model": "gpt-5.2", "messages": [{"role": "user", "content": "async"}]},
-            _target(),
-        )
-        return result, ua.last_physical_attempt_capture()
-
-    with ua.usage_scope(_scope(data_root, "task-async")), ua.bind_physical_attempt_context(
-        _physical_context("route-async")
-    ):
-        result, capture = asyncio.run(run_and_capture())
-    assert isinstance(result, _Response)
-    final = _rows(data_root)[-1]
-    assert final["candidate_raw_sha256"] == hashlib.sha256(
-        _canonical_candidate_bytes(sent)
-    ).hexdigest()
-    assert capture is not None and capture.attempt_id == final["attempt_id"]
-    assert capture.state == "settled"
 
 
 def test_capture_stays_dispatched_when_terminal_accounting_cannot_be_written(

@@ -709,18 +709,17 @@ def test_a_sibling_disabling_auto_continue_keeps_the_reviewer_waiting(env, monke
             turn_off()
         return catalog(*args, **kwargs)
 
-    class StopAfterOnePoll(threading.Event):
-        def wait(self, timeout=None):
-            self.set()  # reaching the idle wait means no retry was dispatched
-
+    idle = []  # reaching the idle wait means no retry was dispatched
+    monkeypatch.setattr(model_wait, "time", SimpleNamespace(**{**vars(time), "sleep": lambda _sec: idle.append(True)}))
     monkeypatch.setattr(env.events, "put", report)
     monkeypatch.setattr(env.model, "claudexor_model_catalog", observe)
     with ThreadPoolExecutor(max_workers=1) as sibling, pytest.raises(model_wait.ModelWaitInterrupted) as stopped:
-        wait.wait(env.model, _quota_error(role), {"model": MODEL, "model_role": role}, StopAfterOnePoll())
-    assert stopped.value.control_reason == "caller_cancelled"
+        wait.wait(env.model, _quota_error(role), {"model": MODEL, "model_role": role,
+                                                  "model_poll_control": lambda: "cancelled" if idle else None})
+    assert stopped.value.control_reason == "cancelled" and idle == [True]
     assert len(requests) == (1 if off_at == "catalog" else 0)
     [stored] = wait.read_rows().values()
-    assert stored["resolution"] == "caller_cancelled" and stored["auto_continue"] is False
+    assert stored["resolution"] == "cancelled" and stored["auto_continue"] is False
     assert stored["applied_request_id"] == "off"
 
 

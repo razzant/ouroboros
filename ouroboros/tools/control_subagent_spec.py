@@ -198,7 +198,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "Checkable done claims as strings; omit unless you can name real checks. "
+                "Checkable done claims as strings; omit unless I can name real checks. "
                 "Contract acceptance_claims assigns IDs claim_1..N in order. "
                 "verify_and_record links receipts by criterion_id for per-claim support at absorption. Parent claims are NEVER inherited. "
                 "Omitted, empty or blank means no claims."
@@ -284,7 +284,7 @@ def _shape_problems(params: Dict[str, Any], unsupported: Any) -> tuple[list[str]
         problems.append(effort_error.removeprefix(SCHEDULE_REFUSAL))
     view = params.get("memory_view")
     if isinstance(view, dict) and (view.get("owner_words") is False or view.get("marks") == "none"):
-        problems.append("memory_view only widens a child's view; it keeps my human's words and the marks in force.")
+        problems.append("memory_view cannot take away your human's words or the marks in force.")
     if isinstance(view, dict) and not set(view) <= set(MEMORY_VIEW_FIELDS):
         problems.append(f"memory_view fields are {', '.join(MEMORY_VIEW_FIELDS)} "
                         f"(got: {', '.join(sorted(map(str, set(view) - set(MEMORY_VIEW_FIELDS))))}).")

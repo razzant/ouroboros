@@ -59,7 +59,7 @@ PLACEHOLDERS = ("reason", "last_wake_ago", "events", "level", "level_line", "wit
 LEVEL_LINES = {
     "observe": "On its own it studies, keeps its memory and tells you; it changes nothing outside.",
     "act": "Also acts on its own: starts work, runs commands, speaks and acts in places. Its tools do not change its own code or settings; a command it runs still can.",
-    "full": "Also its own code, its settings and connecting new places.",
+    "full": "Also its own code, its settings and connecting new places, as far as the Access setting allows.",
 }
 _FALLBACK_TEMPLATE = "[Wake-up · {reason}] No request started this turn: it is yours. Previous wake: {previous_wake}. Wake context (last wake {last_wake_ago}): {events}"
 

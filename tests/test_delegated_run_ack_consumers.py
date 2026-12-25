@@ -55,7 +55,6 @@ def no_provider(monkeypatch):
         raise AssertionError("ack-consumer fixture attempted a provider/catalog call")
 
     monkeypatch.setattr("ouroboros.llm.LLMClient.chat", refuse)
-    monkeypatch.setattr("ouroboros.llm.LLMClient.chat_async", refuse)
     monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", refuse)
     monkeypatch.setattr(context, "_context_fit_route", lambda task, **_: (
         {"model": task.get("model") or "fixture-model", "provider": "openai", "use_local": False},

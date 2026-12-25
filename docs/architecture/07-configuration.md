@@ -32,7 +32,7 @@ On a subscription Main, owned (`@default` included) or on a named engine, an una
 
 | Surface | Output-token budget |
 |---------|---------------------|
-| `LLMClient.chat()` / `chat_async()` defaults | 65,536 |
+| `LLMClient.chat()` default | 65,536 |
 | Main (`context_budget` reserve; proven Auto ceiling) | 65,536; 131,072 |
 | `LLMClient.vision_query()` and VLM tools (`analyze_screenshot`, `vlm_query`) | 32,768 |
 | Light memory drafts (`consolidator.LIGHT_ANSWER_CEILING_TOKENS`) | 16,384 |

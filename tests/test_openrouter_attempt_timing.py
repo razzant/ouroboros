@@ -1,7 +1,7 @@
 """A send's host-measured time reaches the ledger bound to its own attempt, never through returned usage (#4951).
 
 A controlled clock runs the stamping modules 750 ms past the dispatch start, so every carried time is known to be
-the host's own, nonzero measurement: through sync and async JSON sends, sync and async streams, a refused send
+the host's own, nonzero measurement: through JSON sends, streams, a refused send
 (the Chat driver's and a direct Anthropic one's) and a late receipt, and on to ``inspect_route``. A provider's field
 of the same name is never read as timing.
 """
@@ -36,23 +36,20 @@ def _measured(row) -> int:
     return row["duration_ms"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_json_send_time_is_settled_from_its_attempt_never_from_returned_usage(isolated, slow_clock, asynchronous):
+def test_json_send_time_is_settled_from_its_attempt_never_from_returned_usage(isolated, slow_clock):
     spoofed = completion(usage={"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.25,
                                 "duration_ms": 1, "ttft_ms": 1})
-    result = run_driver(lambda **_k: spoofed, payload(), target(), asynchronous=asynchronous)
+    result = run_driver(lambda **_k: spoofed, payload(), target())
     row = rows(isolated)[-1]
     assert row["state"] == "settled" and _measured(row) and "ttft_ms" not in row  # a JSON send has no first token
     usage, _cost, _final = usage_from_response(result, provider="openrouter")
     assert "duration_ms" not in usage and "ttft_ms" not in usage  # returned usage carries no timing
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_stream_time_and_first_token_are_its_own_assembly_receipt(isolated, slow_clock, asynchronous):
+def test_stream_time_and_first_token_are_its_own_assembly_receipt(isolated, slow_clock):
     wire = sse(chunk({"role": "assistant", "content": "do"}), chunk({"content": "ne"}, "stop"),
                chunk({}, "stop", usage={**completion()["usage"], "duration_ms": 1, "ttft_ms": 1}))
-    result = run_driver(lambda **_k: SimpleNamespace(response=WireResponse(wire)), payload(stream=True), target(),
-                        asynchronous=asynchronous)
+    result = run_driver(lambda **_k: SimpleNamespace(response=WireResponse(wire)), payload(stream=True), target())
     row = rows(isolated)[-1]
     assert row["state"] == "settled" and _measured(row) and row["ttft_ms"] >= OFFSET_MS
     assert result.body["_stream_receipt"]["attempt_id"] == row["attempt_id"]

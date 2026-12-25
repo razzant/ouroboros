@@ -35,7 +35,7 @@ from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-export
     WorkStateFields, ModelRoutingResult, ModelRoutingResultFields,
 )
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
-from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, CallEngineField, ChatHistoryResponse, CompletionLineFields, PeerLetterCardFact, PresenceContact, ProjectEndingFields, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
+from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, CallEngineField, ChatHistoryResponse, ChildEndingFields, CompletionLineFields, PeerLetterCardFact, PresenceContact, ProjectEndingFields, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
 from ouroboros.gateway.health_contracts import BootDocument, BootJob, BootStep, HealthResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.attachment_contracts import (  # noqa: F401 -- public re-exports
     AttachmentManifestEntry, ChatAttachmentInbound, ChatAttachmentView, QuizAnswerFile,
@@ -128,7 +128,8 @@ class TransportMetadata(TypedDict, total=False):
     sender_label: str
 
 
-class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields, ProjectEndingFields, CallEngineField):
+class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields,
+                   ChildEndingFields, ProjectEndingFields, CallEngineField):
     """Outbound WS chat frame."""
 
     presence_contact: NotRequired[PresenceContact]
@@ -290,11 +291,6 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     # Closed shape owned by the cost producer; null means ledger unavailable.
     cost_presentation: NotRequired[Optional[CostPresentation]]
     cost_custody: NotRequired[Optional[CostCustody]]  # null if unreadable; beside it, cost_presentation.tracked_amount needs a priced, bounded row: empty or all-unpriced is not a measured zero
-    result: NotRequired[str]
-    result_truncated: NotRequired[bool]  # P3: WS preview was capped; fetch full via task id
-    trace_summary: NotRequired[str]
-    trace_summary_truncated: NotRequired[bool]  # P3: WS preview capped
-    error: NotRequired[str]
     artifact_status: NotRequired[str]
     artifact_bundle: NotRequired[Dict[str, Any]]
     outcome_axes: NotRequired[Dict[str, Any]]
@@ -1211,6 +1207,8 @@ class TaskDetailResponse(CompletionLineFields, ModelRoutingResultFields, total=F
     completion_notice: Dict[str, Any]  # same terminal view as ChatOutbound; absent without recoverable notice facts
     place_origin: Dict[str, Any]  # ChatOutbound.place_origin's shape, from the task's own admitted focus; absent elsewhere
     requested_executor_route: RequestedExecutorRoute  # a child's selection frozen at scheduling (ChatOutbound's); absent if none
+    task_attempt: int  # the attempt this result records, 0 included; always beside copied_final_delivery_id
+    copied_final_delivery_id: str  # an ended child's own final its result repeats (ChildEndingFields'), beside its task_attempt; absent = unproven
     error: str
 
 

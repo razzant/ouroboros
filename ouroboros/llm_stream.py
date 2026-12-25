@@ -740,8 +740,8 @@ class _SSEFrames:
 
 
 class _StreamAssembly:
-    def __init__(self, response: Any, native: bool, expected_choices: int, *, defer_binding: bool = False,
-                 responses: bool = False, opencode_go: bool = False, started_mono: float | None = None):
+    def __init__(self, response: Any, native: bool, expected_choices: int, *, responses: bool = False,
+                 opencode_go: bool = False, started_mono: float | None = None):
         from ouroboros.usage_accounting import (
             AttemptReservation, current_physical_attempt_drive_root, last_physical_attempt_capture,
         )
@@ -750,8 +750,6 @@ class _StreamAssembly:
         self.reservation = (AttemptReservation(capture.attempt_id, root, capture.model, capture.provider, None)
                             if capture is not None and root is not None else None)
         self.cost_keys = ("cost",) if opencode_go else ("cost", "total_cost")
-        self.defer_binding = defer_binding
-        self.pending_generations = []
         self.generation_id = ""
         self.generation_conflict = False
         self.conflicting_generation_id = ""
@@ -778,21 +776,12 @@ class _StreamAssembly:
             self.conflicting_generation_id = generation_id
         else:
             self.generation_id = generation_id
-        self.pending_generations.append(generation_id)
         # The prior ID's write cannot certify a newly observed conflict.
-        # Parsing can raise before the async caller drains this pending write.
         self.generation_bound = False
-        if not self.defer_binding:
-            self.bind_pending_generations()
-
-    def bind_pending_generations(self) -> None:
-        """One transaction per newly observed ID; async callers join off-loop."""
-        pending, self.pending_generations = self.pending_generations, []
         try:
             from ouroboros.usage_accounting import bind_provider_generation
 
-            for generation_id in pending:
-                bind_provider_generation(generation_id, reservation=self.reservation)
+            bind_provider_generation(generation_id, reservation=self.reservation)
             self.generation_bound = bool(self.reservation) and not self.generation_binding_error
         except Exception as exc:
             # Evidence retention must not turn a usable answer into a retry.
@@ -956,38 +945,4 @@ def consume_stream(stream: Any, *, native: bool = False, expected_choices: int =
         raise exc
     finally:
         cancel_timers()
-    return assembly.completed_response(body)
-
-
-async def consume_stream_async(stream: Any, *, expected_choices: int = 1, responses: bool = False,
-                               opencode_go: bool = False, started_mono: float | None = None) -> AssembledResponse:
-    from ouroboros._usage_wait import presend_off_loop
-    from ouroboros.deadline_utils import next_stream_chunk_async
-
-    response = getattr(stream, "response", stream)
-    assembly = _StreamAssembly(response, False, expected_choices, defer_binding=True, responses=responses,
-                               opencode_go=opencode_go, started_mono=started_mono)
-    body = None
-    try:
-        if assembly.pending_generations:
-            await presend_off_loop(assembly.bind_pending_generations)
-        aiter = response.aiter_bytes().__aiter__()
-        while True:
-            ok, chunk = await next_stream_chunk_async(aiter)
-            if not ok:
-                break
-            done = assembly.feed(chunk)
-            if assembly.pending_generations:
-                await presend_off_loop(assembly.bind_pending_generations)
-            if done:
-                break
-        body = assembly.result()
-        if assembly.pending_generations:
-            await presend_off_loop(assembly.bind_pending_generations)
-        await response.aclose()
-    except BaseException as exc:
-        assembly.retain(complete=assembly.accumulator.done, error=exc, assembled=body)
-        with suppress(BaseException):  # Preserve the original stream/cancellation cause.
-            await response.aclose()
-        raise
     return assembly.completed_response(body)

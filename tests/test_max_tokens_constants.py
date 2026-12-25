@@ -57,7 +57,6 @@ def test_llm_client_default_max_tokens():
     from ouroboros.llm import LLMClient
 
     assert inspect.signature(LLMClient.chat).parameters["max_tokens"].default >= 65_536
-    assert inspect.signature(LLMClient.chat_async).parameters["max_tokens"].default >= 65_536
 
 
 def test_main_loop_explicit_max_tokens():

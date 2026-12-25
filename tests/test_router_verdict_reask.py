@@ -68,14 +68,7 @@ class Wire:
     def iter_bytes(self):
         yield from self.chunks
 
-    async def aiter_bytes(self):
-        for chunk in self.chunks:
-            yield chunk
-
     def close(self):
-        pass
-
-    async def aclose(self):
         pass
 
 
@@ -108,7 +101,7 @@ def isolated(tmp_path, monkeypatch):
         yield tmp_path
 
 
-def drive(script, *, asynchronous=False, provider="openrouter", kwargs=None):
+def drive(script, *, provider="openrouter", kwargs=None):
     """Run one ladder call over scripted replies; return (result or raised error, sends)."""
     script, sends = list(script), []
 
@@ -119,18 +112,11 @@ def drive(script, *, asynchronous=False, provider="openrouter", kwargs=None):
             raise item
         return item
 
-    async def create_async(**candidate):
-        return reply(candidate)
-
     client = LLMClient()
     payload = kwargs or request_kwargs()
     try:
-        if asynchronous:
-            result = asyncio.run(client._create_chat_completion_with_retries_async(
-                create_async, payload, target(provider)))
-        else:
-            result = client._create_chat_completion_with_retries(
-                lambda **candidate: reply(candidate), payload, target(provider))
+        result = client._create_chat_completion_with_retries(
+            lambda **candidate: reply(candidate), payload, target(provider))
     except Exception as exc:  # noqa: BLE001 - the raised error is the outcome under test
         result = exc
     assert not script, "every scripted reply was consumed"
@@ -141,11 +127,10 @@ def routing(send):
     return send["extra_body"]["provider"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("byok", [False, True], ids=["shared-capacity", "byok-label-without-a-bill"])
-def test_masked_402_is_reasked_once_and_the_upstream_overflow_classifies(isolated, asynchronous, byok):
+def test_masked_402_is_reasked_once_and_the_upstream_overflow_classifies(isolated, byok):
     masked = {**MASKED, "openrouter_metadata": {**MASKED["openrouter_metadata"], "is_byok": byok}}
-    outcome, sends = drive([Wire(masked), Wire(UPSTREAM)], asynchronous=asynchronous)
+    outcome, sends = drive([Wire(masked), Wire(UPSTREAM)])
 
     assert len(sends) == 2
     assert "allow_fallbacks" not in routing(sends[0])
@@ -172,9 +157,8 @@ def test_the_reask_stays_on_the_attempted_providers(isolated, attempts, only):
     assert routing(sends[1]).get("only") == only
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_successful_reask_is_the_calls_answer(isolated, asynchronous):
-    outcome, sends = drive([Wire(MASKED), Wire(ANSWER, b"data: [DONE]\n\n")], asynchronous=asynchronous)
+def test_a_successful_reask_is_the_calls_answer(isolated):
+    outcome, sends = drive([Wire(MASKED), Wire(ANSWER, b"data: [DONE]\n\n")])
 
     assert len(sends) == 2 and routing(sends[1])["allow_fallbacks"] is False
     assert outcome.model_dump()["choices"][0]["message"]["content"] == "answer"
@@ -183,24 +167,22 @@ def test_a_successful_reask_is_the_calls_answer(isolated, asynchronous):
     assert rows[1]["state"] == "settled" and rows[1]["cost_usd"] == 0.5 and rows[1]["cost_final"] is True
 
 
-@pytest.mark.parametrize(("asynchronous", "metadata"), [
-    pytest.param(False, receipt(400, 402), id='False-402-among-attempts'),  # an upstream itself answered 402: its own billing verdict
-    pytest.param(False, {"requested": MODEL, "attempt": 0, "summary": "available=16"}, id='False-no-attempts'),  # refused before any upstream
-    pytest.param(False, None, id='False-no-receipt'),  # no receipt at all
-    pytest.param(True, None, id='True-no-receipt'),
+@pytest.mark.parametrize("metadata", [
+    pytest.param(receipt(400, 402), id="402-among-attempts"),  # an upstream itself answered 402: its own billing verdict
+    pytest.param({"requested": MODEL, "attempt": 0, "summary": "available=16"}, id="no-attempts"),  # refused before any upstream
+    pytest.param(None, id="no-receipt"),  # no receipt at all
 ])
-def test_a_genuine_402_stays_quota_without_reask(isolated, asynchronous, metadata):
-    outcome, sends = drive([Wire(error_frame(402, CREDITS, metadata))], asynchronous=asynchronous)
+def test_a_genuine_402_stays_quota_without_reask(isolated, metadata):
+    outcome, sends = drive([Wire(error_frame(402, CREDITS, metadata))])
 
     assert len(sends) == 1
     assert isinstance(outcome, ProviderStreamError)
     assert classify_llm_exception(outcome).kind == "quota_exhausted"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_final_verdict_without_an_http_status_is_not_compared(isolated, asynchronous):
+def test_a_final_verdict_without_an_http_status_is_not_compared(isolated):
     statusless = {**MASKED, "error": {"message": CREDITS, "type": "overloaded_error"}}
-    outcome, sends = drive([Wire(statusless)], asynchronous=asynchronous)
+    outcome, sends = drive([Wire(statusless)])
 
     assert len(sends) == 1 and outcome.stream_rejected is True
 
@@ -216,26 +198,23 @@ def test_typed_refusals_are_never_reasked():
         assert LLMClient._router_reask_kwargs(target(), request_kwargs(), failure=typed) is None
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_no_reask_when_fallbacks_are_already_forbidden(isolated, asynchronous):
+def test_no_reask_when_fallbacks_are_already_forbidden(isolated):
     kwargs = request_kwargs(routing={"require_parameters": True, "allow_fallbacks": False})
-    outcome, sends = drive([Wire(MASKED)], asynchronous=asynchronous, kwargs=kwargs)
+    outcome, sends = drive([Wire(MASKED)], kwargs=kwargs)
 
     assert len(sends) == 1
     assert classify_llm_exception(outcome).kind == "quota_exhausted"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_no_reask_on_a_non_openrouter_route(isolated, asynchronous):
-    outcome, sends = drive([Wire(MASKED)], asynchronous=asynchronous, provider="openai-compatible")
+def test_no_reask_on_a_non_openrouter_route(isolated):
+    outcome, sends = drive([Wire(MASKED)], provider="openai-compatible")
 
     assert len(sends) == 1 and isinstance(outcome, ProviderStreamError)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_no_reask_after_model_output_arrived(isolated, asynchronous):
+def test_no_reask_after_model_output_arrived(isolated):
     partial = {"id": "gen-402", "choices": [{"index": 0, "delta": {"content": "partial"}}]}
-    outcome, sends = drive([Wire(partial, MASKED)], asynchronous=asynchronous)
+    outcome, sends = drive([Wire(partial, MASKED)])
 
     assert len(sends) == 1
     assert outcome.stream_receipt["model_output_received"] is True
@@ -267,10 +246,9 @@ def test_reask_keeps_the_wallet_evidence_inside_the_router_receipt(isolated):
     assert row["state"] == "unresolved" and row.get("cost_usd") is None and not row.get("cost_final")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_no_reask_inside_a_single_physical_send_scope(isolated, asynchronous):
+def test_no_reask_inside_a_single_physical_send_scope(isolated):
     with single_physical_send(lambda reservation: None):
-        outcome, sends = drive([Wire(MASKED)], asynchronous=asynchronous)
+        outcome, sends = drive([Wire(MASKED)])
 
     assert len(sends) == 1
     assert classify_llm_exception(outcome).kind == "quota_exhausted"
@@ -289,37 +267,34 @@ class _Tracker:
         self.heard.append((capture.attempt_id, capture.provider_status_code, error is None))
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_tracking_keeps_the_reask_and_records_every_attempt(isolated, asynchronous):
+def test_tracking_keeps_the_reask_and_records_every_attempt(isolated):
     tracker = _Tracker()
     with track_physical_attempts(tracker):
-        outcome, sends = drive([Wire(MASKED), Wire(ANSWER, b"data: [DONE]\n\n")], asynchronous=asynchronous)
+        outcome, sends = drive([Wire(MASKED), Wire(ANSWER, b"data: [DONE]\n\n")])
 
     assert len(sends) == 2 and outcome.model_dump()["choices"][0]["message"]["content"] == "answer"
     assert len(set(tracker.claimed)) == 2 and [attempt for attempt, *_rest in tracker.heard] == tracker.claimed
     assert [(status, read) for _attempt, status, read in tracker.heard] == [(402, False), (None, True)]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_an_http_status_verdict_reads_the_receipt_from_the_response(isolated, asynchronous):
+def test_an_http_status_verdict_reads_the_receipt_from_the_response(isolated):
     masked = {key: MASKED[key] for key in ("error", "openrouter_metadata")}
     upstream = {key: UPSTREAM[key] for key in ("error", "openrouter_metadata")}
     outcome, sends = drive([http_error(402, masked), http_error(400, upstream)],
-                           asynchronous=asynchronous, kwargs=request_kwargs(stream=False))
+                           kwargs=request_kwargs(stream=False))
 
     assert len(sends) == 2 and routing(sends[1])["allow_fallbacks"] is False
     assert isinstance(outcome, openai.BadRequestError)
     assert classify_llm_exception(outcome).kind == "context_overflow"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_an_http_200_body_verdict_is_reasked_and_answered(isolated, asynchronous):
+def test_an_http_200_body_verdict_is_reasked_and_answered(isolated):
     masked = AssembledResponse({**{key: MASKED[key] for key in ("id", "error", "openrouter_metadata")},
                                 "choices": None})
     answer = AssembledResponse({"id": "gen-answer", "usage": {"cost": 0.5, "prompt_tokens": 10, "completion_tokens": 2},
                                 "choices": [{"message": {"role": "assistant", "content": "answer"},
                                              "finish_reason": "stop"}]})
-    outcome, sends = drive([masked, answer], asynchronous=asynchronous, kwargs=request_kwargs(stream=False))
+    outcome, sends = drive([masked, answer], kwargs=request_kwargs(stream=False))
 
     assert len(sends) == 2 and routing(sends[1])["allow_fallbacks"] is False
     assert outcome.model_dump()["choices"][0]["message"]["content"] == "answer"

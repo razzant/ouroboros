@@ -4,7 +4,6 @@ cleanup (4A), and routing-evidence observations (2A)."""
 
 from __future__ import annotations
 
-import asyncio
 import email.utils
 import importlib
 import json
@@ -106,15 +105,14 @@ def test_inspect_route_counts_a_received_overload_apart_from_the_answering_fallb
     assert primary["duration_samples"] == 0 and spare["duration_samples"] == 1
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_inspect_route_distinguishes_paid_refusal_incomplete_reply_and_lost_send(setup, monkeypatch, asynchronous):
+def test_inspect_route_distinguishes_paid_refusal_incomplete_reply_and_lost_send(setup, monkeypatch):
     root, gateway, client = setup
     case = _load_fixture_cases()["http_503_overload_retry_after"]
     gateway.results = [result(outcome="failed", problem=case["problem"], cash=0.25, knowledge="exact"),
                        result(outcome="incomplete"), dict(result(), message=None), result(outcome="unknown")]
     gateway.dispatch = ["response_received"] * 3 + ["unknown"]
     with pytest.raises(llm_claudexor.ClaudexorModelError):
-        asyncio.run(client.chat_async([], MODEL)) if asynchronous else client.chat([], MODEL)
+        client.chat([], MODEL)
     client.chat([], MODEL)
     for _ in range(2):
         with pytest.raises(llm_claudexor.ClaudexorModelError):

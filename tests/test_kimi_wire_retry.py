@@ -1,7 +1,6 @@
 """Fixed-effort Kimi Chat recovery at the SDK boundary, using synthetic refusals."""
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 
@@ -11,7 +10,6 @@ import pytest
 
 from ouroboros import request_wire_contract as wire
 from ouroboros.kimi_payg import BASE_URL as PLATFORM_URL, PROFILE as PLATFORM_PROFILE
-from ouroboros.llm import LLMClient
 from ouroboros.llm_attempt import single_physical_send
 from ouroboros.llm_stream import IncompleteProviderStream
 from ouroboros.usage_accounting import read_usage_records
@@ -24,8 +22,7 @@ PLATFORM = {**ROW, "name": "platform", "profile": PLATFORM_PROFILE, "base_url": 
             "api_key": "fixture-platform-key"}
 FIXED = [(ROW, "kimi-for-coding-highspeed"), (PLATFORM, "kimi-k2.7-code")]
 ADJUSTABLE = [(ROW, MODEL), (PLATFORM, "kimi-k3.1-pro")]
-EACH_CONNECTION = pytest.mark.parametrize(("platform", "asynchronous"), [(False, False), (True, False), (True, True)],
-                                          ids=["code-sync", "platform-sync", "platform-async"])
+EACH_CONNECTION = pytest.mark.parametrize("platform", [False, True], ids=["code", "platform"])
 MESSAGE = {"message": "Unknown field cache_control", "param": "messages.0.content.0.cache_control"}
 MESSAGE_ALTERNATIVES = {**MESSAGE, "message": "Unknown field cache_control, expected one of type, text, ttl"}
 TOOL = {"message": "tools[-1].cache_control: Extra inputs are not permitted"}
@@ -54,19 +51,8 @@ def _route(row, model, monkeypatch, server):
     return f"openai-compatible@{row['name']}::{model}"
 
 
-def _chat(route, messages, *, asynchronous, tools=None, **options):
-    if not asynchronous:
-        return chat(route=route, messages=messages, tools=tools, **options)
-
-    async def run():
-        client = LLMClient()
-        try:
-            return await client.chat_async(messages=messages, model=route, tools=tools, max_tokens=128, **options)
-        finally:
-            for sdk in client._async_remote_clients.values():
-                await sdk.close()
-
-    return asyncio.run(run())
+def _chat(route, messages, *, tools=None, **options):
+    return chat(route=route, messages=messages, tools=tools, **options)
 
 
 def _messages(*, second=False):
@@ -121,8 +107,8 @@ def test_safety_retries_a_carrierless_unknown_response_format(peer, monkeypatch,
     assert req1.url == req2.url and not evidence.exists()
 
 
-@pytest.mark.parametrize("field,asynchronous", [("stream_options", False), ("stream_options", True), ("stream", False)])
-def test_fixed_stream_retry_removes_only_the_rejected_stream_field(peer, monkeypatch, field, asynchronous):
+@pytest.mark.parametrize("field", ["stream_options", "stream"])
+def test_fixed_stream_retry_removes_only_the_rejected_stream_field(peer, monkeypatch, field):
     server, evidence = peer
     row, model = FIXED[0]
     route = _route(row, model, monkeypatch, server)
@@ -141,7 +127,7 @@ def test_fixed_stream_retry_removes_only_the_rejected_stream_field(peer, monkeyp
         return result
 
     monkeypatch.setattr(Stub, "__call__", reply)
-    assert _chat(route, _messages(), asynchronous=asynchronous, stream=True)[0]["content"] == "OK"
+    assert _chat(route, _messages(), stream=True)[0]["content"] == "OK"
     [(req1, first), (req2, second)] = server.requests
     _assert_binding(req1, first, row, model)
     _assert_binding(req2, second, row, model)
@@ -155,7 +141,7 @@ def test_fixed_stream_retry_removes_only_the_rejected_stream_field(peer, monkeyp
 @pytest.mark.parametrize("echoed,setting", [(False, "1h"), (False, "default"), (True, "1h")],
                          ids=["alternatives", "alternatives-bare-marker", "echoed-input"])
 def test_fixed_cache_retry_uses_the_rejected_field_not_suggested_or_echoed_ttl(peer, monkeypatch, platform,
-                                                                               asynchronous, echoed, setting):
+                                                                               echoed, setting):
     server, evidence = peer
     row, model = FIXED[platform]
     route = _route(row, model, monkeypatch, server)
@@ -166,7 +152,7 @@ def test_fixed_cache_retry_uses_the_rejected_field_not_suggested_or_echoed_ttl(p
 
     # A later 1h breakpoint would automatically remove an earlier marker after a TTL-only repair,
     # hiding the bug. Send just one marker and make the peer refuse it until the entire mark is gone.
-    reply, usage = _chat(route, _messages(), asynchronous=asynchronous)
+    reply, usage = _chat(route, _messages())
     assert reply["content"] == "OK" and "prompt_cache_ttl" not in usage
     posts = [(request, body) for request, body in server.requests if request.method == "POST"]
     [(_, first), (_, second)] = posts
@@ -178,10 +164,8 @@ def test_fixed_cache_retry_uses_the_rejected_field_not_suggested_or_echoed_ttl(p
     assert first == second and not evidence.exists() and "request_wire" not in usage
 
 
-@pytest.mark.parametrize("case,asynchronous", [
-    ("serialized", False), ("scoped-tool", False), ("parent-param", False), ("parent-param", True),
-    ("litellm-negative-index", False)])
-def test_fixed_cache_path_repairs_only_the_named_holder(peer, monkeypatch, case, asynchronous, tmp_path):
+@pytest.mark.parametrize("case", ["serialized", "scoped-tool", "parent-param", "litellm-negative-index"])
+def test_fixed_cache_path_repairs_only_the_named_holder(peer, monkeypatch, case, tmp_path):
     server, evidence = peer
     row, model = FIXED[case in {"parent-param", "litellm-negative-index"}]
     route = _route(row, model, monkeypatch, server)
@@ -210,7 +194,7 @@ def test_fixed_cache_path_repairs_only_the_named_holder(peer, monkeypatch, case,
         return marker is not None and (case == "litellm-negative-index" or "ttl" in marker)
 
     _install_response(monkeypatch, lambda: httpx.Response(400, json={"error": refusal}), match=carried)
-    reply, usage = _chat(route, _messages(second=True), asynchronous=asynchronous, tools=tools)
+    reply, usage = _chat(route, _messages(second=True), tools=tools)
     assert reply["content"] == "OK" and usage["prompt_cache_ttl"] == "1h"
     if case == "scoped-tool":
         settled = _accepted_row(tmp_path, usage)
@@ -246,15 +230,15 @@ def test_serialized_value_error_location_does_not_grant_a_cache_repair():
     assert plan_nonlearning_optional_retry(body, error=error, body_error=True) is None
 
 
-@pytest.mark.parametrize("carrierless,asynchronous", [(True, False), (True, True), (False, False)])
-def test_invalid_cache_key_value_keeps_the_first_refusal_without_learning(peer, monkeypatch, carrierless, asynchronous):
+@pytest.mark.parametrize("carrierless", [True, False])
+def test_invalid_cache_key_value_keeps_the_first_refusal_without_learning(peer, monkeypatch, carrierless):
     server, evidence = peer
     row, model = (FIXED if carrierless else ADJUSTABLE)[1]
     route = _route(row, model, monkeypatch, server)
     refusal = {"error": {"param": "prompt_cache_key", "message": "Invalid value for parameter prompt_cache_key"}}
     _install_response(monkeypatch, lambda: httpx.Response(400, json=refusal), match=lambda body: "prompt_cache_key" in body)
     with pytest.raises(openai.BadRequestError) as error:
-        _chat(route, _messages(), asynchronous=asynchronous, reasoning_effort="medium")
+        _chat(route, _messages(), reasoning_effort="medium")
     assert error.value.response.json() == refusal
     [(request, body)] = server.requests
     _assert_binding(request, body, row, model)
@@ -296,21 +280,20 @@ def test_two_different_cache_refusals_repair_the_current_fixed_effort_body(peer,
     assert second == third and not evidence.exists()
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("row,model", FIXED, ids=["membership-highspeed", "platform-k27"])
-def test_fixed_effort_retry_preserves_bound_tool_reasoning(peer, monkeypatch, row, model, asynchronous):
+def test_fixed_effort_retry_preserves_bound_tool_reasoning(peer, monkeypatch, row, model):
     server, evidence = peer
     route = _route(row, model, monkeypatch, server)
     server.exchange = True
     messages = _messages(second=True)
-    first, _ = _chat(route, messages, asynchronous=asynchronous, tools=TOOLS)
+    first, _ = _chat(route, messages, tools=TOOLS)
     transcript = [*messages, first, {"role": "tool", "content": "four", "tool_call_id": first["tool_calls"][0]["id"]}]
     unchanged = copy.deepcopy(transcript)
     server.requests.clear()
     _install_response(monkeypatch, lambda: httpx.Response(400, json={"error": MESSAGE}),
                       match=lambda body: "cache_control" in body["messages"][0]["content"][0])
 
-    reply, usage = _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+    reply, usage = _chat(route, transcript, tools=TOOLS)
     assert reply["content"] == "OK"
     [(req1, original), (req2, repaired)] = server.requests
     for request, body in ((req1, original), (req2, repaired)):
@@ -324,15 +307,14 @@ def test_fixed_effort_retry_preserves_bound_tool_reasoning(peer, monkeypatch, ro
     assert repaired["tools"][-1]["cache_control"]["ttl"] == usage["prompt_cache_ttl"] == "1h"
     assert not evidence.exists() and "request_wire" not in usage
     # The next logical call sees the first diagnostic again: a carrierless correction stays local to its call.
-    _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+    _chat(route, transcript, tools=TOOLS)
     assert len(server.requests) == 4
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("where,refusal,final_ttl,returned", [
     ("tool", TOOL, None, False), ("tool", TOOL, None, True), ("ttl", TTL, "default", False), ("key", KEY, "1h", False),
 ])
-def test_carrierless_retry_changes_only_the_named_hint_and_reports_final_ttl(peer, monkeypatch, tmp_path, asynchronous, where,
+def test_carrierless_retry_changes_only_the_named_hint_and_reports_final_ttl(peer, monkeypatch, tmp_path, where,
                                                                            refusal, final_ttl, returned):
     server, evidence = peer
     row, model = PLATFORM, "kimi-k2.6"
@@ -355,7 +337,7 @@ def test_carrierless_retry_changes_only_the_named_hint_and_reports_final_ttl(pee
         return httpx.Response(400, json={"error": refusal})
 
     _install_response(monkeypatch, reject, match=lambda body: holder(body)[1] in holder(body)[0])
-    reply, usage = _chat(route, messages, asynchronous=asynchronous, tools=TOOLS if where == "tool" else None)
+    reply, usage = _chat(route, messages, tools=TOOLS if where == "tool" else None)
     assert reply["content"] == "OK"
     [(first_request, first), (second_request, second)] = server.requests
     for request, body in ((first_request, first), (second_request, second)):
@@ -373,15 +355,14 @@ def test_carrierless_retry_changes_only_the_named_hint_and_reports_final_ttl(pee
     assert not evidence.exists()
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("row,model", [(ROW, "kimi-for-coding-highspeed"), (PLATFORM, "kimi-k2.6")],
                          ids=["membership", "platform"])
-def test_kimi_ledger_row_matches_chat_for_an_ordinary_accepted_send(peer, monkeypatch, tmp_path, asynchronous, row, model):
+def test_kimi_ledger_row_matches_chat_for_an_ordinary_accepted_send(peer, monkeypatch, tmp_path, row, model):
     server, _ = peer
     route = _route(row, model, monkeypatch, server)
     server.body = {**server.body, "usage": {**BODY["usage"], "prompt_cache_ttl": "5m",
                                             "cache_creation": {"ephemeral_5m_input_tokens": 2, "ephemeral_1h_input_tokens": 3}}}
-    reply, usage = _chat(route, _messages(), asynchronous=asynchronous)
+    reply, usage = _chat(route, _messages())
     assert reply["content"] == "OK" and len(server.requests) == 1
     settled = _accepted_row(tmp_path, usage)
     assert usage["prompt_cache_ttl"] == "1h" == settled["prompt_cache_ttl"]
@@ -401,13 +382,11 @@ def test_non_kimi_ordinary_route_keeps_its_own_reported_ttl_and_bins(stub, tmp_p
     assert usage["cache_write_tokens_by_ttl"] == {"5m": 6} == settled["cache_write_tokens_by_ttl"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("row,model", ADJUSTABLE, ids=["membership-k3", "platform-k3"])
 @pytest.mark.parametrize("refusal,ttl_only", [(MESSAGE_ALTERNATIVES, False), (SERIALIZED_MARKER, False),
                                             (SERIALIZED_TTL, True)],
                          ids=["alternatives", "echoed-input", "explicit-ttl"])
-def test_adjustable_k3_keeps_the_bound_cache_repair_and_effort(peer, monkeypatch, row, model, asynchronous,
-                                                              refusal, ttl_only):
+def test_adjustable_k3_keeps_the_bound_cache_repair_and_effort(peer, monkeypatch, row, model, refusal, ttl_only):
     server, evidence = peer
     route = _route(row, model, monkeypatch, server)
 
@@ -417,7 +396,7 @@ def test_adjustable_k3_keeps_the_bound_cache_repair_and_effort(peer, monkeypatch
 
     _install_response(monkeypatch, lambda: httpx.Response(400, json={"error": {**refusal, "type": "invalid_request_error"}}),
                       match=carried)
-    reply, usage = _chat(route, _messages(), asynchronous=asynchronous, reasoning_effort="medium")
+    reply, usage = _chat(route, _messages(), reasoning_effort="medium")
     assert reply["content"] == "OK"
     [(req1, before), (req2, after)] = server.requests
     _assert_binding(req1, before, row, model)
@@ -440,7 +419,7 @@ def test_adjustable_k3_does_not_retry_a_prefixed_tool_cache_diagnostic(peer, mon
     _install_response(monkeypatch, lambda: httpx.Response(400, json=refusal))
 
     with pytest.raises(openai.BadRequestError) as error:
-        _chat(route, _messages(), asynchronous=False, tools=tools, reasoning_effort="medium")
+        _chat(route, _messages(), tools=tools, reasoning_effort="medium")
     assert error.value.response.json() == refusal
     [(request, body)] = server.requests
     _assert_binding(request, body, row, model)
@@ -499,7 +478,6 @@ def test_an_unlisted_code_model_can_still_take_a_named_effort_repair(peer, monke
     assert [body.get("reasoning_effort") for _, body in server.requests] == ["high", "low"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("status,quoted_tier,quote_usage", [
     pytest.param(200, "high", None, id="matching-quote"),
     pytest.param(200, "medium", None, id="foreign-quote"),
@@ -509,8 +487,7 @@ def test_an_unlisted_code_model_can_still_take_a_named_effort_repair(peer, monke
     pytest.param(200, "high", {"cost": 0.02}, id="returned-billed-sse"),
     pytest.param(400, "high", {"completion_tokens": 2}, id="raised-worked-sse"),
 ])
-def test_code_cache_retry_reads_the_whole_returned_effort_refusal(peer, monkeypatch, asynchronous, status,
-                                                                 quoted_tier, quote_usage):
+def test_code_cache_retry_reads_the_whole_returned_effort_refusal(peer, monkeypatch, status, quoted_tier, quote_usage):
     """The accepted cache repair stays bound while the next refusal's current quote decides the tier resend."""
     server, evidence = peer
     model = "fixture-preview"
@@ -540,9 +517,9 @@ def test_code_cache_retry_reads_the_whole_returned_effort_refusal(peer, monkeypa
     repaired = quoted_tier == "high" and not any((quote_usage or {}).values())
     if status == 400 and not repaired:
         with pytest.raises(openai.BadRequestError):
-            _chat(route, _messages(), asynchronous=asynchronous, reasoning_effort="medium")
+            _chat(route, _messages(), reasoning_effort="medium")
     else:
-        answer, usage = _chat(route, _messages(), asynchronous=asynchronous, reasoning_effort="medium")
+        answer, usage = _chat(route, _messages(), reasoning_effort="medium")
         if repaired:
             assert answer["content"] == "OK" and evidence.exists() and "prompt_cache_ttl" not in usage
         else:
@@ -573,7 +550,7 @@ def test_code_cache_retry_reads_the_whole_returned_effort_refusal(peer, monkeypa
     pytest.param(200, 400, "invalid_request_error", {"prompt_tokens": 9}, id="returned-counted-input"),
 ])
 def test_only_effort_repair_can_follow_counted_input_and_auth_type_never_drops_cache(
-        peer, monkeypatch, platform, asynchronous, carrierless, status, code, kind, usage):
+        peer, monkeypatch, platform, carrierless, status, code, kind, usage):
     server, evidence = peer
     row, model = (FIXED if carrierless else ADJUSTABLE)[platform]
     route = _route(row, model, monkeypatch, server)
@@ -581,13 +558,12 @@ def test_only_effort_repair_can_follow_counted_input_and_auth_type_never_drops_c
     refusal = {**server.body, "choices": [], "usage": usage, "error": error}
     _install_response(monkeypatch, lambda: httpx.Response(status, json=refusal),
                       match=lambda body: "cache_control" in body["messages"][0]["content"][0])
-    options = {"asynchronous": asynchronous, "reasoning_effort": "medium"}
     if status == 400:
         with pytest.raises(openai.BadRequestError) as failure:
-            _chat(route, _messages(), **options)
+            _chat(route, _messages(), reasoning_effort="medium")
         assert failure.value.response.json() == refusal
     else:
-        _, observed = _chat(route, _messages(), **options)
+        _, observed = _chat(route, _messages(), reasoning_effort="medium")
         assert observed["provider_error"]["code"] == 400
     [(request, body)] = [(request, body) for request, body in server.requests if request.method == "POST"]
     _assert_binding(request, body, row, model)
@@ -607,8 +583,7 @@ def test_only_effort_repair_can_follow_counted_input_and_auth_type_never_drops_c
     pytest.param({"previous_errors": [{"error_type": "invalid_api_key"}]}, False, id="previous-only"),
     pytest.param({}, False, id="field-only"),
 ])
-def test_cache_repair_uses_current_key_denial_not_previous_errors(peer, monkeypatch, platform, asynchronous,
-                                                                  carrierless, status, metadata, denied):
+def test_cache_repair_uses_current_key_denial_not_previous_errors(peer, monkeypatch, platform, carrierless, status, metadata, denied):
     server, evidence = peer
     row, model = (FIXED if carrierless else ADJUSTABLE)[platform]
     route = _route(row, model, monkeypatch, server)
@@ -616,13 +591,12 @@ def test_cache_repair_uses_current_key_denial_not_previous_errors(peer, monkeypa
     refusal = {**server.body, "choices": [], "usage": {}, "error": error}
     _install_response(monkeypatch, lambda: httpx.Response(status, json=refusal),
                       match=lambda body: "cache_control" in body["messages"][0]["content"][0])
-    options = {"asynchronous": asynchronous, "reasoning_effort": "medium"}
     if denied and status == 400:
         with pytest.raises(openai.BadRequestError) as failure:
-            _chat(route, _messages(), **options)
+            _chat(route, _messages(), reasoning_effort="medium")
         assert failure.value.response.json() == refusal
     else:
-        reply, usage = _chat(route, _messages(), **options)
+        reply, usage = _chat(route, _messages(), reasoning_effort="medium")
         if denied:
             assert usage["provider_error"]["code"] == 400
         else:
@@ -640,10 +614,9 @@ def test_cache_repair_uses_current_key_denial_not_previous_errors(peer, monkeypa
     assert evidence.exists() is (not denied and not carrierless)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("case", ["auth", "quota", "unrelated", "wrong-index", "spent", "body-spent", "body-key-denial",
                                   "cut-stream", "work-stream", "one-send"])
-def test_non_compatibility_or_already_working_refusals_do_not_repeat(peer, monkeypatch, asynchronous, case):
+def test_non_compatibility_or_already_working_refusals_do_not_repeat(peer, monkeypatch, case):
     server, evidence = peer
     route = _route(ROW, "kimi-for-coding-highspeed", monkeypatch, server)
     status = {"auth": 401, "quota": 429}.get(case, 400)
@@ -667,16 +640,15 @@ def test_non_compatibility_or_already_working_refusals_do_not_repeat(peer, monke
         return httpx.Response(200 if case.startswith("body-") else status, json=body)
 
     _install_response(monkeypatch, refuse)
-    options = {"asynchronous": asynchronous, "stream": stream}
     if case.startswith("body-"):
-        _, usage = _chat(route, _messages(), **options)
+        _, usage = _chat(route, _messages(), stream=stream)
         assert usage["provider_error"]
     elif case == "one-send":
         with single_physical_send(lambda _: None), pytest.raises(openai.BadRequestError):
-            _chat(route, _messages(), **options)
+            _chat(route, _messages(), stream=stream)
     else:
         with pytest.raises(IncompleteProviderStream if stream else openai.APIStatusError):
-            _chat(route, _messages(), **options)
+            _chat(route, _messages(), stream=stream)
     assert len(server.requests) == 1 and not evidence.exists()
 
 
@@ -708,11 +680,11 @@ def test_carrierless_ttl_retry_restores_only_the_tool_result_whose_marker_is_dro
         assert body == unchanged
 
 
-def _sealed_transcript(route, server, *, asynchronous, text="four", user_mark=False):
+def _sealed_transcript(route, server, *, text="four", user_mark=False):
     """Main's transcript after one tool exchange, sealed at the tool result's row or at a following user turn."""
     server.exchange = True
     messages = _messages()
-    first, _ = _chat(route, messages, asynchronous=asynchronous, tools=TOOLS)
+    first, _ = _chat(route, messages, tools=TOOLS)
     server.requests.clear()
     tool = {"role": "tool", "content": text, "tool_call_id": first["tool_calls"][0]["id"]}
     if not user_mark:
@@ -763,7 +735,6 @@ def _refuse_listed_tool_result(monkeypatch, case):
     monkeypatch.setattr(Stub, "__call__", strict)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("row,model", FIXED, ids=["membership-highspeed", "platform-k27"])
 @pytest.mark.parametrize("case,text", [
     *((case, "four") for case in ("exact", "prose", "detail", "serialized")),
@@ -773,14 +744,14 @@ def _refuse_listed_tool_result(monkeypatch, case):
     pytest.param("detail", '  {"code":"context_length_exceeded"}\r\n', id="detail-echoes-size-code"),
     pytest.param("serialized", "  The previous report mentioned a context window.\r\n", id="serialized-echoes-size-words"),
 ])
-def test_sealed_tool_result_returns_to_its_string(peer, monkeypatch, case, text, row, model, asynchronous):
+def test_sealed_tool_result_returns_to_its_string(peer, monkeypatch, case, text, row, model):
     server, evidence = peer
     route = _route(row, model, monkeypatch, server)
-    transcript = _sealed_transcript(route, server, asynchronous=asynchronous, text=text)
+    transcript = _sealed_transcript(route, server, text=text)
     unchanged = copy.deepcopy(transcript)
     _refuse_listed_tool_result(monkeypatch, case)
 
-    reply, usage = _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+    reply, usage = _chat(route, transcript, tools=TOOLS)
     assert reply["content"] == "OK" and transcript == unchanged
     posts = [(request, body) for request, body in server.requests if request.method == "POST"]
     [(_, first), (_, second)] = posts
@@ -806,13 +777,13 @@ def _wrap_validator_message(body, *, as_object):
 
 @EACH_CONNECTION
 @pytest.mark.parametrize("as_object", [False, True], ids=["error-string", "error-object"])
-def test_wrapped_validator_keeps_sibling_size_refusal(peer, monkeypatch, platform, asynchronous, as_object):
+def test_wrapped_validator_keeps_sibling_size_refusal(peer, monkeypatch, platform, as_object):
     from ouroboros.llm_attempt import is_size_refusal
 
     server, evidence = peer
     row, model = FIXED[platform]
     route = _route(row, model, monkeypatch, server)
-    transcript = _sealed_transcript(route, server, asynchronous=asynchronous)
+    transcript = _sealed_transcript(route, server)
 
     def refuse():
         status, body = _sealed_refusal(server.requests[-1][1], "serialized")
@@ -822,7 +793,7 @@ def test_wrapped_validator_keeps_sibling_size_refusal(peer, monkeypatch, platfor
     # A mistaken shape retry would restore the string and get an ordinary success.
     _install_response(monkeypatch, refuse, match=lambda body: isinstance(body["messages"][3]["content"], list))
     with pytest.raises(openai.BadRequestError) as failure:
-        _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+        _chat(route, transcript, tools=TOOLS)
     [(request, body)] = server.requests
     _assert_binding(request, body, row, model)
     assert body["messages"][3]["content"][0]["cache_control"] == HOUR
@@ -867,7 +838,7 @@ def test_wrapped_validator_keeps_distinct_reasons_with_same_field_name():
 
 @EACH_CONNECTION
 @pytest.mark.parametrize("body_case", ["provider-size", "plain-cache-refusal-with-size", "quoted-size", "billed"])
-def test_returned_validator_uses_whole_reply_for_size(peer, monkeypatch, platform, asynchronous, body_case):
+def test_returned_validator_uses_whole_reply_for_size(peer, monkeypatch, platform, body_case):
     from ouroboros.loop_llm_call import _classify_empty_response
 
     server, evidence = peer
@@ -875,7 +846,7 @@ def test_returned_validator_uses_whole_reply_for_size(peer, monkeypatch, platfor
     route = _route(row, model, monkeypatch, server)
     detail = "This model's maximum context length is 128000 tokens."
     text = f"  {detail}\r\n"
-    transcript = _sealed_transcript(route, server, asynchronous=asynchronous, text=text)
+    transcript = _sealed_transcript(route, server, text=text)
 
     def refuse():
         if body_case == "plain-cache-refusal-with-size":
@@ -892,7 +863,7 @@ def test_returned_validator_uses_whole_reply_for_size(peer, monkeypatch, platfor
         return httpx.Response(200, json=reply)
 
     _install_response(monkeypatch, refuse, match=lambda body: isinstance(body["messages"][3]["content"], list))
-    msg, usage = _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+    msg, usage = _chat(route, transcript, tools=TOOLS)
     posts = [(request, body) for request, body in server.requests if request.method == "POST"]
     assert len(posts) == (2 if body_case == "quoted-size" else 1)
     for request, body in posts:
@@ -918,13 +889,13 @@ def test_returned_validator_uses_whole_reply_for_size(peer, monkeypatch, platfor
 @pytest.mark.parametrize("shape", ["serialized", "serialized-no-msg", "structured-no-msg", "serialized-value-error"])
 @pytest.mark.parametrize("provider_output_limit", [False, True], ids=["quoted-output-limit", "actual-output-limit"])
 def test_wrapped_validator_terminal_output_limit_comes_from_provider(peer, monkeypatch, provider_output_limit, shape,
-                                                                     platform, asynchronous):
+                                                                     platform):
     from ouroboros.loop_llm_call import classify_llm_exception
 
     server, _ = peer
     row, model = FIXED[platform]
     route = _route(row, model, monkeypatch, server)
-    transcript = _sealed_transcript(route, server, asynchronous=asynchronous, text="The old report mentioned max_tokens.")
+    transcript = _sealed_transcript(route, server, text="The old report mentioned max_tokens.")
 
     def refuse():
         if shape == "structured-no-msg":
@@ -945,7 +916,7 @@ def test_wrapped_validator_terminal_output_limit_comes_from_provider(peer, monke
 
     _install_response(monkeypatch, refuse)
     with single_physical_send(lambda _: None), pytest.raises(openai.APIStatusError) as failure:
-        _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+        _chat(route, transcript, tools=TOOLS)
     assert len(server.requests) == 1
     assert failure.value.status_code == (422 if shape == "structured-no-msg" else 400)
     expected = "request_too_large" if provider_output_limit else "bad_request"
@@ -958,14 +929,13 @@ def test_wrapped_validator_terminal_output_limit_comes_from_provider(peer, monke
     pytest.param("serialized", {"detail": "This model's maximum context length is 128000 tokens."},
                  id="provider-size-words"),
 ])
-def test_a_provider_size_refusal_still_withholds_string_repair(peer, monkeypatch, platform, asynchronous, case,
-                                                               provider_fields):
+def test_a_provider_size_refusal_still_withholds_string_repair(peer, monkeypatch, platform, case, provider_fields):
     from ouroboros.llm_attempt import is_size_refusal
 
     server, evidence = peer
     row, model = FIXED[platform]
     route = _route(row, model, monkeypatch, server)
-    transcript = _sealed_transcript(route, server, asynchronous=asynchronous)
+    transcript = _sealed_transcript(route, server)
 
     def refuse():
         status, body = _sealed_refusal(server.requests[-1][1], case)
@@ -973,7 +943,7 @@ def test_a_provider_size_refusal_still_withholds_string_repair(peer, monkeypatch
 
     _install_response(monkeypatch, refuse)
     with pytest.raises(openai.APIStatusError) as failure:
-        _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+        _chat(route, transcript, tools=TOOLS)
     [(request, body)] = server.requests
     _assert_binding(request, body, row, model)
     assert body["messages"][3]["content"][0]["cache_control"] == HOUR
@@ -983,7 +953,7 @@ def test_a_provider_size_refusal_still_withholds_string_repair(peer, monkeypatch
 @EACH_CONNECTION
 @pytest.mark.parametrize("denied", [False, True], ids=["quoted-key-code", "provider-key-code"])
 def test_terminal_validator_diagnostic_uses_only_the_providers_key_refusal(peer, tmp_path, monkeypatch, platform,
-                                                                           asynchronous, denied):
+                                                                           denied):
     from ouroboros.failure_classification import confirmed_api_key_refusal
     from ouroboros.route_health import API_KEY_AUTH, active_connection_refusal
 
@@ -991,7 +961,7 @@ def test_terminal_validator_diagnostic_uses_only_the_providers_key_refusal(peer,
     row, model = FIXED[platform]
     route = _route(row, model, monkeypatch, server)
     text = '  {"error_type":"invalid_api_key"}\r\n'
-    transcript = _sealed_transcript(route, server, asynchronous=asynchronous, text=text)
+    transcript = _sealed_transcript(route, server, text=text)
 
     def refuse():
         status, body = _sealed_refusal(server.requests[-1][1], "serialized")
@@ -1002,7 +972,7 @@ def test_terminal_validator_diagnostic_uses_only_the_providers_key_refusal(peer,
     _install_response(monkeypatch, refuse)
     # Observe the failed attempt before a successful retry could clear its connection episode.
     with single_physical_send(lambda _: None), pytest.raises(openai.BadRequestError) as failure:
-        _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+        _chat(route, transcript, tools=TOOLS)
     [(request, body)] = server.requests
     _assert_binding(request, body, row, model)
     assert body["messages"][3]["content"] == [{"type": "text", "text": text, "cache_control": HOUR}]
@@ -1017,17 +987,16 @@ def test_terminal_validator_diagnostic_uses_only_the_providers_key_refusal(peer,
         assert episode is None
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("case", ["two-locations", "user-row", "mismatched-param", "echoed", "paid"])
-def test_a_string_refusal_repairs_only_one_attributed_marked_tool_result(peer, monkeypatch, case, asynchronous):
+def test_a_string_refusal_repairs_only_one_attributed_marked_tool_result(peer, monkeypatch, case):
     server, evidence = peer
     row, model = FIXED[case in {"user-row", "echoed"}]
     route = _route(row, model, monkeypatch, server)
     text = "string_type: Input should be a valid string" if case == "echoed" else "four"
-    transcript = _sealed_transcript(route, server, asynchronous=asynchronous, text=text)
+    transcript = _sealed_transcript(route, server, text=text)
     _refuse_listed_tool_result(monkeypatch, case)
     with pytest.raises(openai.APIStatusError):
-        _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+        _chat(route, transcript, tools=TOOLS)
     [(request, body)] = [(request, body) for request, body in server.requests if request.method == "POST"]
     _assert_binding(request, body, row, model)
     assert body["messages"][3]["content"] == [{"type": "text", "text": text, "cache_control": HOUR}]
@@ -1035,17 +1004,17 @@ def test_a_string_refusal_repairs_only_one_attributed_marked_tool_result(peer, m
 
 
 @EACH_CONNECTION
-def test_a_refused_user_turn_mark_keeps_every_sealed_user_list(peer, monkeypatch, platform, asynchronous):
+def test_a_refused_user_turn_mark_keeps_every_sealed_user_list(peer, monkeypatch, platform):
     """A sealed transcript sends every user turn as a list, marked or not (``llm_messages``): the refused mark goes
     and the turn stays that list, unlike a tool result, which only its own mark made one."""
     server, evidence = peer
     row, model = FIXED[platform]
     route = _route(row, model, monkeypatch, server)
-    transcript = _sealed_transcript(route, server, asynchronous=asynchronous, user_mark=True)
+    transcript = _sealed_transcript(route, server, user_mark=True)
     refusal = {"message": "Unknown field cache_control", "param": "messages.4.content.0.cache_control"}
     _install_response(monkeypatch, lambda: httpx.Response(400, json={"error": refusal}),
                       match=lambda body: "cache_control" in body["messages"][4]["content"][0])
-    reply, usage = _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+    reply, usage = _chat(route, transcript, tools=TOOLS)
     assert reply["content"] == "OK" and usage["prompt_cache_ttl"] == "1h"
     [(_, first), (_, second)] = [(request, body) for request, body in server.requests if request.method == "POST"]
     assert first["messages"][4]["content"][0].pop("cache_control") == HOUR

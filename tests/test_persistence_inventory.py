@@ -1436,6 +1436,7 @@ def test_wait_and_pause_source_prefixes_have_lifetime_rows():
 # Structural descendants already described by their container row, not arbitrary files.
 _STORE_CONTAINER_GLOBS = {
     "delegated_readonly_inputs/*": "delegated_readonly_inputs",
+    "previous_versions/*": "previous_versions/*-**",
     "working": "working/working_checkpoint-a*.json",
     "working/*.json": "working/working_checkpoint-a*.json",
 }

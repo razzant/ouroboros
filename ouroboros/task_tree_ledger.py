@@ -51,7 +51,9 @@ ATTENTION_KINDS = (
     "blocker", "question", "interface_contract", REVIEW_REQUESTED_KIND,
     DELEGATION_CONSTRAINT_KIND,
 )
-DELEGATION_CONSTRAINT_DIRECTIVES = ("halt_fanout", "cap_children", "require_lane", "block_surface")
+# What a new note may ask. A saved require_lane still holds and is released (``effective_delegation_budget``); a new one
+# could only hold every helper, since no field of schedule_subagent picks a lane.
+DELEGATION_CONSTRAINT_DIRECTIVES = ("halt_fanout", "cap_children", "block_surface")
 CHILD_RESULT_DISPOSITION_TYPE = "child_result_disposition"
 CHILD_RESULT_DISPOSITIONS = frozenset({"integrated", "irrelevant", "deferred"})
 _CHILD_RESULT_DISPOSITION_FIELDS = frozenset({

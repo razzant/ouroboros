@@ -154,8 +154,8 @@ def test_direct_provider_carriers_keep_their_existing_projection(model, retained
     assert history == before
 
 
-@pytest.mark.parametrize(("no_proxy", "method"), [(False, "chat"), (True, "chat"), (True, "chat_async")])
-def test_sync_async_physical_send_preserves_details_and_seals_deduplicated_payload(method, no_proxy):
+@pytest.mark.parametrize("no_proxy", [False, True])
+def test_the_physical_send_preserves_details_and_seals_deduplicated_payload(no_proxy):
     details = [_text("exact", signature="opaque==", future={"parts": [2, 1]})]
     history = _history({"reasoning": "exact", "reasoning_details": details})
     observed = _observe({
@@ -165,7 +165,7 @@ def test_sync_async_physical_send_preserves_details_and_seals_deduplicated_paylo
                 "message": {"role": "assistant", "content": "done"}}],
             "usage": {"prompt_tokens": 40, "completion_tokens": 4, "cost": 0.001},
         }}],
-        "call": {"kind": "method", "name": method, "kwargs": {
+        "call": {"kind": "method", "name": "chat", "kwargs": {
             "model": MODEL, "messages": history, "no_proxy": no_proxy,
         }},
     })

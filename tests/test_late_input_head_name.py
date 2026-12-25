@@ -168,8 +168,8 @@ def _lane(root, monkeypatch, coin="", *, hold=None, carrier=True):
     monkeypatch.setattr(project_naming, "llm_project_name",
                         lambda *args, **kwargs: namer(*args, **{**kwargs, "llm_client": light}))
     monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "light-test")
-    for send in ("chat", "chat_async"):  # any other model client of the lane sends nothing
-        monkeypatch.setattr(f"ouroboros.llm.LLMClient.{send}", lambda *_a, **_k: pytest.fail("no provider call"))
+    # Any other model client of the lane sends nothing.
+    monkeypatch.setattr("ouroboros.llm.LLMClient.chat", lambda *_a, **_k: pytest.fail("no provider call"))
     get_direct_activity_registry().clear()
     return SimpleNamespace(bridge=bridge, frames=frames, app=_decision_app(root, monkeypatch), light=light,
                            spare=spare, supervisor=_Supervisor(bridge))

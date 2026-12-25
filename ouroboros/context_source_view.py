@@ -799,7 +799,7 @@ def emergency_address_view(
     Obsolete host rows share an exact removed-rows source; review indexes
     have no invented selectable unit IDs. ``bodies`` takes confirmed exposed complete
     tool units oldest first, stopping at the measured goal; a chosen read a usable turn showed is an ordinary
-    shown body only when a provider's refusal started the round (``release_shown_chosen``: an estimate never
+    shown body only after the provider's own refusal (``release_shown_chosen``: an estimate never
     cuts a chosen read, BIBLE P1). ``unseen_bodies`` is the
     separately disclosed late rescue of units whose exposure is unconfirmed;
     ``chosen_bodies`` alone reaches such a just-chosen body that fits by itself. Exact

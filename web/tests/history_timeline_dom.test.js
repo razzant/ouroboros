@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bindLiveCardTimeline, buildTimelineItemHtml, selectionInside } from '../modules/chat_activity.js';
 import { createLiveCardTimelineRenderer, createTimelineAnchors, timelineScroll, updateLiveTimelineItem } from '../modules/chat_render_batch.js';
-import { historyNodeIsHeld, historyStamps, mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
+import { copiedAnswer, historyNodeIsHeld, historyStamps, mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
 import { lineReplyFields } from '../modules/chat_row_placement.js';
 import { createChatStatus } from '../modules/chat_status.js';
 import { delegatedLineView, reconcileDelegatedItems } from '../modules/delegated_activity.js';
 import { batch, measure } from '../modules/layout_batch.js';
 import { createRemoteSessions } from '../modules/remote_sessions.js';
+import { readLineFull } from '../modules/settled_card.js';
 import { notifyRetainedSelectionReleased } from '../modules/selection_lifecycle.js';
 import { createTaskMaps } from '../modules/task_map.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
@@ -358,6 +359,113 @@ test(`an older delegated fragment leaves the mounted completion under ${hold} un
 });
 }
 
+// The child's own answer takes the report off the host's line, and gives it back when it leaves with its page
+// (chat_history_replay.js shownLine). The card draws both together.
+for (const hold of ['', 'toggle', 'selection', 'focus', 'retained selection']) {
+test(`the host's copy of a report leaves when the answer joins it and returns when it goes${hold && `, under ${hold}`}`, async t => {
+    let retained = null;
+    const f = rendererFixture({ retainedRanges: () => retained, buildTimelineItemHtml(item, record) {
+        const open = record.expandedLineKeys.has(item.lineKey);
+        const words = !open ? 'Closed' : copiedAnswer(item, record) ? 'Trace' : item.said || 'Report';
+        return JSON.stringify(['DIV', { 'data-live-line-key': item.lineKey, 'data-expanded': open ? '1' : '0' }, [
+            ['DIV', { role: 'button' }, [text(item.lineKey)]],
+            ['DIV', { class: 'body' }, [['P', {}, [text(words)]], ['A', {}, [text('Read source')]]]]]]);
+    } });
+    const feed = new EventTarget();
+    feed.ownerDocument = f.doc;
+    t.after(f.bindHeldTimelines(feed, () => true));
+    const { record } = f, notice = { lineKey: 'notice', report: { copied: '1:final' } }, answer = { lineKey: 'answer', finalKey: '1:final' };
+    record.isSubagent = true;
+    record.items.push(notice);
+    record.expandedLineKeys.add('notice');
+    f.appendTimelineItem(notice, record);
+    const line = record.timelineEl.firstElementChild, [toggle, body] = line.children, [paragraph, source] = body.children;
+    const leaf = paragraph.childNodes[0], held = ['selection', 'focus', 'retained selection'].includes(hold);
+    let selecting = false;
+    f.doc.getSelection = () => selecting ? { isCollapsed: false, rangeCount: 1,
+        getRangeAt: () => ({ startContainer: leaf, endContainer: leaf, startOffset: 0, endOffset: 5,
+            intersectsNode: node => node.contains(leaf) }) } : null;
+    f.doc.createRange = () => ({ setStart() {}, setEnd() {}, collapsed: false, intersectsNode: node => node.contains(leaf) });
+    const take = () => {
+        selecting = hold === 'selection';
+        if (hold === 'retained selection') retained = [[leaf, 0, leaf, 5]];
+        if (hold === 'toggle') toggle.focus();
+        if (hold === 'focus') source.focus();
+    };
+    const letGo = async () => {
+        selecting = false;
+        retained = f.doc.activeElement = null;
+        if (hold === 'retained selection') notifyRetainedSelectionReleased(f.doc);
+        else (hold === 'focus' ? feed : f.doc).dispatchEvent(new Event(hold === 'focus' ? 'focusout' : 'selectionchange'));
+        await Promise.resolve();
+    };
+    const shown = () => record.timelineEl.children.map(node => node.children[1].firstElementChild.childNodes[0].nodeValue);
+
+    take();
+    record.items.push(answer);
+    f.appendTimelineItem(answer, record);
+    assert.deepEqual(shown(), [held ? 'Report' : 'Trace', 'Report'], 'the answer opens where its copy was open');
+    assert.equal(record.timelineEl.firstElementChild, line);
+    if (hold === 'toggle') assert.equal(f.doc.activeElement, toggle, 'the row in focus is no hold on its body');
+    if (hold === 'focus') assert.equal(f.doc.activeElement, source);
+    assert.equal(leaf.isConnected, true);
+    await letGo();
+    assert.deepEqual(shown(), ['Trace', 'Report'], 'once let go, the report is said once');
+    assert.equal(record.timelineEl.firstElementChild, line);
+
+    // Without the answer the notice says the report again: words the reader holds in it wait for that until they are let go.
+    take();
+    record.items.pop();
+    f.renderLiveCardTimeline(record);
+    assert.deepEqual(shown(), [held ? 'Trace' : 'Report']);
+    if (hold === 'toggle') assert.equal(f.doc.activeElement, toggle);
+    if (hold === 'focus') assert.equal(f.doc.activeElement, source);
+    notice.said = 'Newer report';
+    f.patchTimelineItemAt(notice, record);
+    assert.deepEqual(shown(), [held ? 'Trace' : 'Newer report'], 'another frame of the notice waits too');
+    assert.equal(leaf.isConnected, true);
+    await letGo();
+    assert.deepEqual(shown(), ['Newer report'], 'let go, the notice says what is true now');
+    assert.equal(record.timelineEl.firstElementChild, line);
+
+    // Gone and back while its words are held, the answer leaves nothing owed; with it, once more only it says the report.
+    record.items.push(answer);
+    f.appendTimelineItem(answer, record);
+    assert.deepEqual(shown(), ['Trace', 'Report']);
+    take();
+    record.items.pop();
+    f.renderLiveCardTimeline(record);
+    record.items.push(answer);
+    f.appendTimelineItem(answer, record);
+    assert.deepEqual(shown(), ['Trace', 'Report']);
+    await letGo();
+    assert.deepEqual(shown(), ['Trace', 'Report']);
+    assert.equal(record.timelineEl.firstElementChild, line);
+});
+}
+
+test('the reader\'s own press closes a notice row whose copy a selection still holds', () => {
+    const f = rendererFixture({ buildTimelineItemHtml(item, record) {
+        const open = record.expandedLineKeys.has(item.lineKey);
+        return JSON.stringify(['DIV', { 'data-live-line-key': item.lineKey, 'data-expanded': open ? '1' : '0' }, [
+            ['DIV', { role: 'button' }, [text('row')]], ['DIV', {}, [text(!open ? 'Done' : copiedAnswer(item, record) ? 'Trace' : 'Report')]]]]);
+    } });
+    const { record } = f;
+    record.isSubagent = true;
+    record.items.push({ lineKey: 'notice', report: { copied: '1:final' } });
+    record.expandedLineKeys.add('notice');
+    f.renderLiveCardTimeline(record);
+    const line = record.timelineEl.firstElementChild, leaf = line.lastElementChild.childNodes[0];
+    f.doc.getSelection = () => ({ isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ startContainer: leaf, endContainer: leaf,
+        startOffset: 0, endOffset: 3, intersectsNode: node => node.contains(leaf) }) });
+    record.items.push({ lineKey: 'answer', finalKey: '1:final' });
+    f.renderLiveCardTimeline(record);
+    assert.equal(line.lastElementChild.childNodes[0].nodeValue, 'Report', 'the selected words stay');
+    record.expandedLineKeys.delete('notice');
+    f.renderLiveCardTimeline(record);
+    assert.deepEqual([line.dataset.expanded, line.lastElementChild.childNodes[0].nodeValue], ['0', 'Done']);
+});
+
 test('timeline markup uses a selectable accessible header and exact history attribution', (t) => {
     const prior = globalThis.document;
     globalThis.document = { createElement: () => ({ textContent: '', get innerHTML() { return this.textContent; } }) };
@@ -377,6 +485,33 @@ test('timeline markup uses a selectable accessible header and exact history attr
     assert.doesNotMatch(receipt, /data-history-id/);
     const live = buildTimelineItemHtml({ lineKey: 'live', phase: 'working', headline: 'Live only' }, { expandedLineKeys: new Set(), groupId: 'task' });
     assert.doesNotMatch(live, /history-id/);
+});
+
+test('a refused child detail keeps recovered words and names only the outstanding visible parts', async t => {
+    const reads = [];
+    let response = { ok: false, json: async () => ({ error: 'Reader unavailable' }) };
+    const { prior } = installDom(async url => { reads.push(url); return response; });
+    t.after(() => restoreDom(prior));
+    const report = { attempt: 1, copied: '1:final', result: 'Cut result', trace: 'Cut trace', error: 'Cut error',
+        resultCut: true, traceCut: true, errorCut: true };
+    const item = { report, lineKey: 'notice', fullRef: 'helper', headline: 'Stopped', truncated: true,
+        fullBody: 'Cut result\n\nCut trace\n\nCut error', bodyFormat: 'text', fetchedParts: { trace: 'Complete trace' } };
+    const answer = { finalKey: report.copied };
+    const record = { items: [item, answer], expandedLineKeys: new Set([item.lineKey]) };
+    const render = () => buildTimelineItemHtml(item, record);
+    await readLineFull(item, () => assert.fail('a refused response has no report'));
+    const refused = render();
+    assert.match(refused, /Complete trace[\s\S]*Cut error[\s\S]*The full error details are unavailable\./);
+    assert.doesNotMatch(refused, /saved report|full trace is unavailable|full result is unavailable|Reader unavailable/);
+    assert.match(refused, /data-live-line-read="notice">Show full/);
+
+    record.items.pop();  // after the author's page is released, the notice owes its result as well
+    response = { ok: true, json: async () => ({ task_id: 'helper', task_attempt: 2 }) };
+    await readLineFull(item, () => assert.fail('another attempt has no matching report'));
+    const unpaired = render();
+    assert.match(unpaired, /Cut result[\s\S]*Complete trace[\s\S]*The full result is unavailable\. The full error details are unavailable\./);
+    assert.doesNotMatch(unpaired, /saved report|full trace is unavailable/);
+    assert.deepEqual(reads, ['/api/tasks/helper', '/api/tasks/helper']);
 });
 
 test('a pending System note owns a row before save and keeps the pressed node through keyed confirmation', t => {
@@ -482,7 +617,7 @@ test('delegated header activation respects selection, nested controls and one ke
     let selection = null, calls = 0, stopped = 0, prevented = 0;
     const line = { dataset: { liveLineKey: 'one' }, contains: (node) => node === inside };
     const inside = {};
-    const header = { matches: () => true };
+    const header = { matches: () => true, dataset: { liveLineToggle: 'one' } };
     const target = {
         closest: (selector) => selector === '.chat-live-line.expandable' ? line
             : selector === '[data-live-line-toggle]' ? header : header,
@@ -499,7 +634,7 @@ test('delegated header activation respects selection, nested controls and one ke
     handlers.keydown({ ...event, key: ' ' });
     handlers.keydown({ ...event, key: ' ', repeat: true });
     assert.deepEqual([calls, stopped, prevented], [3, 4, 3]);
-    const link = { closest: (selector) => selector === '.chat-live-line.expandable' ? line : selector === '[data-live-line-toggle]' ? header : { matches: () => false } };
+    const link = { closest: (selector) => selector === '.chat-live-line.expandable' ? line : selector === '[data-live-line-toggle]' ? header : { matches: () => false, dataset: {} } };
     handlers.click({ ...event, target: link });
     handlers.keydown({ ...event, target: link, key: 'Enter' });
     assert.equal(calls, 3);

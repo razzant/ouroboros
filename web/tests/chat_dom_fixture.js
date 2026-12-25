@@ -303,11 +303,13 @@ function includeTimelineText(document) {
             ? name.slice(5).replace(/-([a-z])/g, (_all, char) => char.toUpperCase()) : '';
         node.setAttribute = (name, value) => {
             ElementStub.prototype.setAttribute.call(node, name, value);
+            if (name === 'class') node.className = value;
             const key = dataKey(name);
             if (key) node.dataset[key] = String(value);
         };
         node.removeAttribute = (name) => {
             ElementStub.prototype.removeAttribute.call(node, name);
+            if (name === 'class') node.className = '';
             const key = dataKey(name);
             if (key) delete node.dataset[key];
         };
@@ -315,6 +317,7 @@ function includeTimelineText(document) {
             node.setAttribute(`data-${key.replace(/[A-Z]/g, char => `-${char.toLowerCase()}`)}`, value);
         }
         for (const [key, value] of source.attrs) node.setAttribute(key, value);
+        node.setAttribute('class', source.className);
         node.matches = selector => source.matches(selector);
         node.closest = selector => node.matches(selector) ? node : node.parentNode?.closest?.(selector);
         node.attributes[Symbol.iterator] = function* () { for (const [name, value] of this.entries()) yield { name, value }; };
