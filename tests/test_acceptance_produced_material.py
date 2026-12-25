@@ -33,12 +33,12 @@ def test_answer_replacement_and_stale_latch_select_the_latest_marker(tmp_path):
 
 
 def test_observation_does_not_capture_artifacts_or_git(tmp_path, monkeypatch):
-    from ouroboros.loop_messages import prepare_acceptance_observation
+    from ouroboros.loop_delivery import completion_observation
     from ouroboros import artifacts
     from unittest.mock import Mock
     from ouroboros import mutation_attribution
 
-    ctx, trace = context(tmp_path), {"tool_calls": []}
+    ctx = context(tmp_path)
     ctx.repo_dir = tmp_path
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "auto")
     store_task_artifact_bytes(tmp_path, ctx.task_id, "report.txt", b"produced report")
@@ -47,7 +47,7 @@ def test_observation_does_not_capture_artifacts_or_git(tmp_path, monkeypatch):
     git_capture = Mock(wraps=mutation_attribution.attributed_git_candidates)
     monkeypatch.setattr(mutation_attribution, "attributed_git_candidates", git_capture)
     for _ in range(10):
-        prepare_acceptance_observation(ctx, trace, None, [])
+        completion_observation(ctx, {"tool_calls": []})
     assert collect.call_count == 0
     assert git_capture.call_count == 0
 

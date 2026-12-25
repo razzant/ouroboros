@@ -23,8 +23,10 @@ _INDEX_FIELDS = ("topic", "title", "state", "archive_error", "read_error", "pars
 CAPTURE_KEY = "held_note_capture"
 # The start's own shelf reading for its running tail (``held_note_relay``): the publication stamp taken before the
 # inventory (``context_sections``), the names, the heads with their notes and their recorded links. A tail whose stamp
-# still equals it reads nothing more; this process only, never saved.
+# still equals it reads nothing more. A reading that left something unread (``unread_shelf``) dates this view's heads
+# but stands for no names, so the first tail reads the shelf again. This process only, never saved.
 SEED_ATTR = "_held_note_seed"
+UNCLAIMED_ROOM = "unclaimed_room"  # the section id of ``_unclaimed_room``'s line: no head, so never ``held_note:…``
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -41,6 +43,7 @@ class HeldNoteSection(HostSection):
     index_row: Mapping[str, Any] | None = None
     reader_restriction: str = ""
     carried_by: tuple[str, ...] = ()  # the held heads linking a note no claim of its own holds here: it yields first
+    matched: tuple[str, ...] = ()  # the names its own claims hold here: this capture's alone, neither saved nor hashed
 
     def __new__(cls, section_id, full_text, *_args, **_kwargs):
         return super().__new__(cls, section_id, full_text)
@@ -183,7 +186,8 @@ def continuation_capture(plan: Any, mode: str | None) -> dict:
     request_tokens = facts.get("held_note_request_tokens")
     carried = {part.section_id: list(part.carried_by) for part in entries if part.carried_by}
     return {CAPTURE_KEY: {
-        "entries": [{key: value for key, value in asdict(part).items() if key != "carried_by"} for part in entries],
+        "entries": [{key: value for key, value in asdict(part).items() if key not in ("carried_by", "matched")}
+                    for part in entries],
         **({"carried": carried} if carried else {}), **({"book_maps": book_maps} if book_maps else {}),
         "companions": companions,
         "frame": frame_key(mode, plan.preferred_mode, plan.window_tokens, plan.window_record, reserve,
@@ -445,12 +449,55 @@ def _entry(note: knowledge.KnowledgeNote, matched: list[str], *, first: bool, ct
             window_label = label
     return HeldNoteSection("held_note:" + topic, full, reader=reader, topic=topic, revision=revision,
                            window_label=window_label, summary=note.summary, source_chars=length,
-                           carried_by=() if matched else tuple(carrier for carrier, _title, _names in carriers))
+                           carried_by=() if matched else tuple(carrier for carrier, _title, _names in carriers),
+                           matched=tuple(matched))
+
+
+def unread_shelf(inventory: tuple | None, gaps: Any) -> bool:
+    """Whether one listing left part of the shelf unread: it failed (``None``), skipped a folder (``gaps``) or could not
+    open a note, any of which may hide a claim. Bytes that do not decode were read: they are that note's own state."""
+    return inventory is None or bool(gaps) or any(
+        row.get("read_error") not in (None, "", "UnicodeDecodeError") for row in inventory)
+
+
+def room_opening(env: Any, view: Any, task: Mapping[str, Any]) -> bool:
+    """Whether this start opens its Project room.
+
+    Two records prove an opening. ``start_task`` registered the room for this work on my human's order: ``_room_made``,
+    kept with the queue row, still names the room the work is admitted to. Or the first row the room holds is my human's
+    own message that started this turn (``opening_owner_turn``), which cannot tell the room's age: one registered long
+    ago and never used opens here too."""
+    if view.spec.role != "integrator" or not task.get("project_id"):
+        return False
+    made, admitted = task.get("_room_made") or {}, (task.get("_project_admission") or {}).get("project") or {}
+    if str(made.get("chat_id")) == view.spec.room_id and made == {key: admitted.get(key) for key in made}:
+        return True
+    from ouroboros.context_input_selection import opening_owner_turn
+
+    typed_here = task.get("_is_direct_chat") and str(task.get("chat_id")) == view.spec.room_id  # the room it names
+    return bool(typed_here and opening_owner_turn(env, view, task))
+
+
+def _unclaimed_room(root: Path, room_id: str, inventory: tuple) -> str:
+    """The host's line where no active note claims the room this start opens (``room_opening``), else ``""``.
+
+    It states the start's own whole listing, never that a note should claim the room or which one. A claim acts only
+    where a note's text and its record both name it, so a room no active text names is unclaimed whatever the records
+    hold. An active note naming it without a record leaves it unsaid, as does a note whose metadata cannot be read; an
+    archived one claims nothing. An install where no claim of anything stands (its own-time note was never seeded and
+    no note was carried anywhere) does not use claims yet: its starts hear nothing of them."""
+    name = f"room:{room_id}"
+    unsaid = any(row.get("read_error") or row.get("parse_error") or row.get("archive_error")
+                 or (row.get("state") == "active" and name in (row.get("claims") or ())) for row in inventory)
+    if unsaid or not knowledge.active_claims(root, inventory=inventory):
+        return ""
+    return f"[Host: No active global note claims {name} at this start.]"
 
 
 def turn_sections(root: Path, task: Mapping[str, Any], spec: Any, navigation: Mapping,
-                  *, ctx: Any = None) -> list[HeldNoteSection]:
-    """Select recorded global claims from the same inventory the knowledge index used; a declared input holds none."""
+                  *, ctx: Any = None) -> list[HostSection]:
+    """Select recorded global claims from the same inventory the knowledge index used, and say where none names the
+    room this start opens (``_unclaimed_room``); a declared input holds none."""
     if task_input_sources(task) == "declared":
         return []
     inventory = navigation.get("inventory", ())
@@ -471,15 +518,52 @@ def turn_sections(root: Path, task: Mapping[str, Any], spec: Any, navigation: Ma
     if navigation.get("read_only"):
         # Quote the ordinary reader's wire spelling for the meter. This projection is never delivered to a mind.
         return [entry for entry, _ in held_selection(root, names, inventory, navigation, ctx, strict=True)]
-    try:  # a read that failed is never cached as the shelf's state: the first tail reads it again under the lock
+    whole = not unread_shelf(navigation.get("inventory"), navigation.get("gaps"))
+    try:
         pairs = held_selection(root, names, inventory, navigation, ctx, strict=True)
-        seed = {"stamp": navigation.get("publication"), "names": tuple(names), "pairs": pairs,
-                "recorded": recorded_links(pairs, strict=True)}
+        recorded = recorded_links(pairs, strict=True)
     except (OSError, ValueError):
-        pairs, seed = held_selection(root, names, inventory, navigation, ctx), None
-    if work is not None and seed is not None and seed["stamp"] is not None and seed["stamp"] == _stamp_now(root):
-        setattr(work, SEED_ATTR, seed)  # no write stood between the stamp and this selection: they are one shelf
-    return [entry for entry, _note in pairs]
+        pairs, recorded, whole = held_selection(root, names, inventory, navigation, ctx), [], False
+    entries, stamp = [entry for entry, _note in pairs], navigation.get("publication")
+    if work is not None and stamp is not None and stamp == _stamp_now(root):
+        # No write stood between the stamp and these reads: they are one shelf. What they left unread is unknown, never
+        # absent: the seed then names no situation it stands for, and the first tail reads it again under the lock.
+        setattr(work, SEED_ATTR, {"stamp": stamp, "names": tuple(names) if whole else (), "pairs": pairs,
+                                  "recorded": recorded})
+        if whole and navigation.get("opens") and (line := _unclaimed_room(root, spec.room_id, inventory)):
+            entries.append(HostSection(UNCLAIMED_ROOM, line if entries else f"{_HEADING}\n\n{line}"))
+    return entries
+
+
+def chosen_note_unheld(task: Mapping[str, Any], core: Any) -> dict[str, Any]:
+    """The existing source-unavailable refusal where this start was accepted with a note linked to its room
+    (``_opening_claim``, kept with the queue row) and the view captured for its first request does not hold that note
+    by its recorded claim of that room (``matched``), else ``{}``.
+
+    That one capture decides: an edit that kept the link goes with its new head; a link withdrawn, a note archived or
+    unreadable meanwhile never lets the work begin unnoticed, and the note stays as its last writer left it. Nor does
+    another hold stand in for it: a head's link (``carried_by``) brings the note without the pages its own head links,
+    and a second name, such as the place the start came from, keeps it for that name's reason. A retry with no saved
+    work sends the first request itself and is asked too (``governing_continuation``): the loop saves before it sends.
+    Saved work goes on with the heads it captured, and a link withdrawn since is ordinary; a move leaves the choice
+    behind."""
+    from ouroboros.owner_wait import governing_continuation
+
+    chosen = task.get("_opening_claim") or {}
+    if (not chosen or core.delegated_focus or governing_continuation(task)
+            or str(chosen["chat_id"]) != core.memory_view.spec.room_id
+            or any(isinstance(part, HeldNoteSection) and part.topic == chosen["topic"]
+                   and f"room:{chosen['chat_id']}" in part.matched for part in core.dynamic_sections)):
+        return {}
+    topic, room = chosen["topic"], f"room:{chosen['chat_id']}"
+    return {"reason_code": "authority_source_unavailable",
+            "source": {"kind": "knowledge_note", "path": f"memory/knowledge/{topic}.md"},
+            "human_label": f"this start with its chosen note {topic!r}",
+            "detail": (f"The view captured for its first request does not hold that note in {room} by its own claim: "
+                       "since it was linked, the claim was withdrawn, the note was archived, or it cannot be read now. "
+                       f"This start sent no request; the note stays as it is. Link a note to {room} again or choose "
+                       f"none, then start anew with start_task(project_id={str(task.get('project_id') or '')!r})."),
+            "recovery_choices": ["retry_after_source_recovery", "start_explicit_fresh_task"]}
 
 
 def pin_publication(address: Any, capture: dict | None) -> None:
@@ -612,11 +696,11 @@ def _with_links(held: list, rows: Mapping, navigation: Mapping, ctx: Any, strict
     return entries
 
 
-def standing(root: Path) -> dict[str, dict[str, list[str]]]:
+def standing(root: Path, *, names: dict[str, list[knowledge.KnowledgeAddress]] | None = None) -> dict[str, dict[str, list[str]]]:
     """Every global note held somewhere, to what holds it: under ``""`` its own recorded claims, under each carrier's
-    topic the claims of that active held note whose head links it (``linked_heads``). Reads the shelf as it stands."""
+    topic the claims of that active held note whose head links it (``linked_heads``). Reuse the writer's active names."""
     claimed: dict[knowledge.KnowledgeAddress, list[str]] = {}
-    for name, addresses in knowledge.active_claims(root).items():
+    for name, addresses in (knowledge.active_claims(root) if names is None else names).items():
         for address in addresses:
             claimed.setdefault(address, []).append(name)
     held = {address.topic: {"": names} for address, names in claimed.items()}

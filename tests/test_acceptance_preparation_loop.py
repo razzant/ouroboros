@@ -195,27 +195,21 @@ def test_a_forced_exit_over_an_unreadable_fingerprint_preserves_the_answer_as_un
     assert trace["delivery_candidate"]["evidence_current"] is False
 
 
-@pytest.mark.parametrize("criteria", ["original requirements", "changed requirements"])
-def test_forced_selection_keeps_the_answer_over_an_unreadable_fingerprint_without_currency(tmp_path, monkeypatch, criteria):
-    """An acknowledged subject on forced selection keeps the same answer bytes when
-    the fingerprint is unreadable, whether or not the criteria changed: the answer is
-    re-bound to the UNKNOWN evidence, never published as current, never approved."""
+def test_forced_selection_keeps_the_answer_over_an_unreadable_fingerprint_without_currency(tmp_path, monkeypatch):
+    """A forced selection of the retained answer keeps its bytes when the fingerprint is unreadable: its evidence
+    binding stays as it was, and nothing calls it current or approved."""
     from ouroboros import loop, loop_delivery as delivery
     from ouroboros.loop_forced_finalization import _resolve_forced_delivery_control
-    import ouroboros.loop_messages as loop_messages
 
     trace = {"tool_calls": [], "reasoning_notes": []}
     registry, ctx = _delivery_ctx(tmp_path, trace)
-    registry._ctx._delivery_effective_criteria = "original requirements"
     monkeypatch.setattr(delivery, "delivery_evidence_fingerprint", lambda *_a, **_k: "known")
     candidate = loop._replace_delivery_candidate(registry, ctx, trace, "complete answer", control="candidate")
     registry._ctx._delivery_control_required = True
-    monkeypatch.setattr(loop_messages, "acknowledge_acceptance_observation", lambda *_a, **_k: True)
     _raise_fingerprint(monkeypatch)
-    control = json.dumps({"action": "finish", "answer_sha256": candidate.content_sha256, "acceptance_subject": {
-        "owner_source_sha256": "observed-owner", "effective_criteria": criteria}})
+    control = json.dumps({"action": "finish", "answer_sha256": candidate.content_sha256})
     text, reason, retained, replaced = _resolve_forced_delivery_control(registry._ctx, control, ctx=ctx, llm_trace=trace)
     assert text == "complete answer" and retained and not replaced and not reason
-    assert candidate.evidence_fingerprint == ""
+    assert candidate.evidence_fingerprint == "known"
     assert candidate.acceptance_binding["authoritative"] is False
-    assert trace["delivery_candidate"]["evidence_current"] is False
+    assert loop._current_delivery_candidate(ctx, trace) is None

@@ -289,10 +289,10 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         "delivery": {key: getattr(ctx, key, None) for key in (
             "_delivery_candidate_revision", "_delivery_control_required", "_delivery_author",  # who wrote its bytes
             "_delivery_evidence_revision", "_delivery_evidence_fingerprint", "_restored_owner_revision",
-            "_delivery_effective_criteria", "_delivery_material_tool_indices",
+            "_delivery_effective_criteria",
             "_acceptance_ack_source_sha256", "_completion_request", "_completion_conflict", "_completion_selected",
-            "_completion_observation", "_completion_held_sha256", "_completion_offered", "_completion_riding_send", "_presence_completion",
-            "_presence_completion_owner_revision", "_acceptance_observation",
+            "_completion_observation", "_completion_held_sha256", "_completion_riding_send", "_presence_completion",
+            "_presence_completion_owner_revision",
             "_place_message_calls", "_records_only_noted", "_restored_send_unknown", "_message_address_unknown", "_place_words_told",
             "_presence_forced_declaration", "_presence_forced_pending", "_presence_completion_accepted",
             "_presence_selection_seq", "_presence_released", "_presence_delivered", "_presence_covered",
@@ -1297,8 +1297,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     review = {key: value for key, value in state["acceptance"].items()
               if key in {"_acceptance_pending_review_choice", "_left_review_wait", *_RESULT_REVIEW_SHOWN}}
     for key, value in {**restore_work_route_checkpoint(ctx, state["route"]), **state["delivery"], **review}.items():
-        if key != "_completion_offered" or state.get("task_id") == ctx.task_id:
-            setattr(ctx, key, value)
+        setattr(ctx, key, value)
     from ouroboros.loop_nudges import restore_authoring_handover
     from ouroboros.task_finalization import schedule_report_ctx
 
@@ -1333,7 +1332,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     ctx._restored_native_load_window = _saved_native_load_window(ctx, state)
     candidate = state.get("delivery_candidate")
     ctx._delivery_candidate = DeliveryCandidate(**{key: value for key, value in candidate.items()
-        if key != "repair_attempted"}) if candidate else None
+        if key in DeliveryCandidate.__dataclass_fields__}) if candidate else None
     ctx._delivery_repair = owed_repair(state, ctx._delivery_candidate)  # only its writer's own row, for these bytes
     if (value := ctx._delivery_candidate) is not None:
         if schedule_report:

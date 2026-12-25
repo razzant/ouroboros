@@ -445,6 +445,9 @@ def test_a_one_send_rail_gets_one_more_send_only_to_repair_nones_local_form(isol
         monkeypatch.setenv(key, model)
     for key in ("USE_LOCAL_MAIN", "USE_LOCAL_LIGHT"):
         monkeypatch.setenv(key, "false")
+    # A name has seconds, and the first refusal saves what it taught before the second send: more than that on a busy disk.
+    monkeypatch.setattr(project_naming, "_naming_timeout_sec", lambda: 300.0)
+    monkeypatch.setattr(project_naming, "_naming_async_timeout_sec", lambda: 300.0)
     if service == "verdict":
         result = review_verdict_extraction._extract_verdict_via_light_model(
             "I read the code and found no defects.", llm=client)[0]

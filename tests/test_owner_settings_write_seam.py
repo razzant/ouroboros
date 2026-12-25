@@ -1619,22 +1619,20 @@ def test_install_time_facts_are_never_projected_back_into_the_environment(monkey
         assert key not in os.environ, f"{key} was projected into the environment"
 
 
-def test_a_lock_held_read_does_not_wait_for_the_lock_it_holds(isolated_settings):
+def test_a_lock_held_read_does_not_wait_for_the_lock_it_holds(isolated_settings, monkeypatch):
     """FINDING 5, at the config seam: ``load_settings`` takes the lock, so a
     precondition running INSIDE it must use the lock-held read or spend the full
-    2s timeout re-taking a lock it already owns."""
-    import time
-
+    2s timeout re-taking a lock it already owns. The lock is asked, not the clock:
+    this read also saves an older document's conversion, seconds on a busy disk."""
     from ouroboros import config as cfg
 
     isolated_settings.write_text(json.dumps({"TOTAL_BUDGET": 42.0}), encoding="utf-8")
     with _foreign_lock(isolated_settings):
-        started = time.monotonic()
+        monkeypatch.setattr(cfg, "_acquire_settings_lock",
+                            lambda *_a, **_k: pytest.fail("the lock-held read asked for the lock it holds"))
         settings = cfg.load_settings_lock_held()
-        elapsed = time.monotonic() - started
 
     assert settings["TOTAL_BUDGET"] == 42.0
-    assert elapsed < 0.5, f"the lock-held read waited {elapsed:.2f}s for a lock it holds"
 
 
 def test_settings_save_body_runs_off_the_event_loop():
