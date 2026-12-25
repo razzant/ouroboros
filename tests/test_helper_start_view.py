@@ -217,7 +217,7 @@ def test_a_child_starts_with_a_visible_gap_when_its_chronicle_cannot_be_read(tmp
     # What does not come from the chronicle is whole: the owner's words and the role line.
     assert "\n  Count the alpha inventory\n  and name what is missing" in section(c, WORDS)
     loaded, missing = section(c, "## Working sources").split("Loaded above: ", 1)[1].split(" Not loaded: ", 1)
-    assert f"(my memory is not activated yet: {reason})" in missing
+    assert f"({'it could not be read at this start' if until == 'now' else 'my memory is not activated yet'}: {reason})" in missing
     assert "my human's words for this work" in loaded
     assert cap["memory_view"]["store_status"]["state"] != "active"
     # The same child on a readable chronicle sees its story and its room page, and no gap (still no model).
