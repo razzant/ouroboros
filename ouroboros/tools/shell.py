@@ -418,6 +418,7 @@ def _run_shell_impl(
         )
         if after_changed != before_changed:  # its repository lists other paths as changed: not a registration only
             registration.pop("captured_as_found", None)
+        process_meta = {**process_meta, **registration}  # a call that failed to save one output tells which it saved
         artifact_note += f"\n- output baseline unavailable before the run ({baseline_problem}): a registered output may predate it" if baseline_problem and artifact_note else ""
         audit_note = ""
         if cwd_root == "user_files" and not outputs and not undeclared_note:  # one note about one fact
@@ -455,7 +456,7 @@ def _run_shell_impl(
                 + artifact_note
                 + executor_note
             )
-            result = _masked_green_disclosure(ctx, _publish_process_result(ctx, "ARTIFACT_OUTPUT_ERROR", text, exit_code=0, meta={**process_meta, **registration}), cmd)
+            result = _masked_green_disclosure(ctx, _publish_process_result(ctx, "ARTIFACT_OUTPUT_ERROR", text, exit_code=0, meta=process_meta), cmd)
             return _disclose_output_audit_failure(ctx, result, audit_error)
         text = launch_note + f"{_describe_returncode(0, cwd=work_dir, binding=binding)}\n{_format_process_output(res.stdout or '', res.stderr or '')}{artifact_note}{audit_note}{scratch_note}{executor_note}"
         text += f"\n\n{undeclared_note}" if undeclared_note else ""  # after its output and other notes: a cut view keeps a result's tail
