@@ -1216,8 +1216,8 @@ def _drive_stop(task_id: str, intent: Dict[str, Any], *, cascade: bool) -> JSONR
         if cascade:
             _record_cascade_incident(target, "task_cancel_cascade_error", repr(exc))
         outcome = ""
+    publish_queue_snapshot(reason="stop_answered")  # Activity reads the queue once, on any answer, ahead of the tick
     if outcome == CANCEL_CANCELLED:
-        publish_queue_snapshot(reason="stop_answered")  # Activity reads the queue once, on this answer, ahead of the tick
         return JSONResponse({"ok": True, "task_id": task_id, **echo})
     if outcome not in (CANCEL_ALREADY_SETTLED, CANCEL_NOT_FOUND):
         diagnosed = False

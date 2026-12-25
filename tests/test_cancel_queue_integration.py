@@ -734,11 +734,10 @@ def test_http_cascade_before_saved_queue_restore(qenv, monkeypatch, restart_canc
         # The saved queue is empty, but the writer still owes its restart return acknowledgement.
         transaction = {"transaction_id": "late-ack", "return_ids": [tid]}
         q.PRIOR_DIRECT_ROOTS[queue_snapshot.RESTORE_PUBLICATION] = (transaction, None)
-        retry_stop(path.read_bytes())
         confirmed = []
         monkeypatch.setattr(queue_publication, "spend_queue_return",
                             lambda _root, txn, waiting: confirmed.append(txn) or True)
-        assert q.publish_queue_snapshot(reason="complete_late_return") is True
+        retry_stop(path.read_bytes())  # judged while the return was owed; the queue its answer writes then confirms it
         assert confirmed == [transaction] and not queue_snapshot.saved_return_unconfirmed(drive)
     else:
         retry_stop(saved)
