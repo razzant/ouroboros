@@ -10,10 +10,10 @@ from types import SimpleNamespace
 LAUNCHER = Path(__file__).resolve().parents[1] / "launcher.py"
 
 
-def native_file_api(port, read_sizes=None, data_root=None):
+def native_file_api(port, read_sizes=None, data_root=None, **names):
     """``launcher.MainApi`` as ``main`` builds it, headless, and the launcher's digest. Its class body runs here, so a
     name it newly reads at class time fails in the default lane, not only inside a browser run. With ``read_sizes``
-    every read of the server is recorded and must be bounded."""
+    every read of the server is recorded and must be bounded; ``names`` are what else of the launcher a test puts there."""
     from ouroboros.desktop_files import FileBridge
     from ouroboros.launcher_background import DesktopApi
     from ouroboros.loopback_http import open_url
@@ -35,7 +35,7 @@ def native_file_api(port, read_sizes=None, data_root=None):
 
     namespace = {"actual_port": port, "_generation_port": None, "DATA_DIR": data_root, "log": logging.getLogger(__name__),
                  "FileBridge": FileBridge, "DesktopApi": DesktopApi, "background": None, "_shell_facts": lambda: {},
-                 "SimpleNamespace": SimpleNamespace}
+                 "SimpleNamespace": SimpleNamespace, **names}
     exec(compile(ast.Module(body=[main_api], type_ignores=[]), str(LAUNCHER), "exec"), namespace)
     api = namespace["MainApi"]()
     if read_sizes is not None:
