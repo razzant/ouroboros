@@ -86,7 +86,7 @@ def test_passive_refusal_templates_are_enqueued_as_the_text_keys_the_reader_uses
 
     monkeypatch.setattr(i18n_memory, "record_missing", record)
     expected = (*ws.WS_NOTICE_TEMPLATES.values(), *composer_cognition.MODEL_CHOICE_NOTICE_TEMPLATES.values(),
-                *server_liveness.BOOT_NOTICE_TEMPLATES.values())
+                *server_liveness.BOOT_NOTICE_TEMPLATES.values(), *server_liveness.HELD_WORDS.values())
     assert ui_translation.enqueue_catalog(tmp_path, "ru", prefixes=("notice.ws", "notice.boot")) == len(expected)
     assert offered == {i18n_memory.key_text(text): text for text in expected}
 

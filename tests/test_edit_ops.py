@@ -251,7 +251,8 @@ def _fake_resolver(ctx):
         try:
             target = ctx.repo_path(path)
             binding = SimpleNamespace(target_path=target, base_path=ctx.repo_dir, state_drive_root=ctx.repo_dir,
-                                      root="active_workspace", source="active_workspace", skill_name="")
+                                      root="active_workspace", source="active_workspace", skill_name="",
+                                      logical_base_path=None)
             return target, safe_relpath(path), binding, ""
         except ValueError as e:
             return None, "", None, f"⚠️ PATH_ERROR: {e}"

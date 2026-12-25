@@ -346,21 +346,27 @@ _RETRY_TERMS = frozenset({"expect", "expected_revision", "expected_head_sha", "t
 
 
 def _same_act(call: Dict[str, Any], later: Dict[str, Any]) -> bool:
-    """Whether two calls of one tool to one address differ in nothing a retry may not change."""
+    """Whether two calls of one tool to one address differ in nothing a retry may not change. What the log cut or
+    masked may differ in the part it no longer shows, the fifty-first recipient for instance."""
     one, two = (row["args"] if isinstance(row.get("args"), dict) else {} for row in (call, later))
-    return all(one.get(key) == two.get(key) or key in _RETRY_WORDS and key in one and key in two
-               for key in {*one, *two} - _RETRY_TERMS)
+    return all(one.get(key) == two.get(key) and _whole(one.get(key)) is not None
+               or key in _RETRY_WORDS and key in one and key in two for key in {*one, *two} - _RETRY_TERMS)
 
 
 def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
-    """What a call acts on, as its own record says it; empty when it does not. A skill's tool: the targets of the
-    declaration retained with this call. An MCP tool, or a gateway naming its target inside, declares none."""
-    from ouroboros.tool_effects import bound_declaration, effect_of, retained_descriptor, target_values
+    """What a call acts on, as its own record says it; empty when it does not. A skill's tool: the kind of act and all
+    whom the declaration retained with this call says it reaches. An MCP tool, or a gateway naming its target inside, declares none."""
+    from ouroboros.tool_effects import (
+        bound_declaration, effect_of, retained_descriptor, target_values, touched_addresses, unread_targets)
 
     args, tool = call.get("args") if isinstance(call.get("args"), dict) else {}, str(call.get("tool") or "")
     if (descriptor := retained_descriptor(call)) is not None:
         effect = effect_of(tool, ext_tool=descriptor, args=args) if bound_declaration(descriptor) is not None else None
-        return dict(target_values(effect, args)) if effect is not None and not effect.problem else {}
+        if effect is None or effect.problem or unread_targets(effect, args):  # recipients the log cut are not known
+            return {}
+        targets, (touched, problem) = target_values(effect, args), touched_addresses(effect, args)
+        reached = {"effect": effect.effect, "targets": targets, "touched": touched}
+        return reached if (targets or touched) and not problem and "REDACTED" not in str(reached) else {}
     if tool.startswith(("ext_", "mcp_")) or tool in {"place_reply", "call_tool", "call_mcp_tool"}:
         return {}
     named = next((found for keys in (_ADDRESS_ARGS, _CREATED_ARGS)
@@ -425,15 +431,18 @@ def _landed_files(call: Dict[str, Any], named: set, written: set, *, registered:
     return named | written if ok and call.get("artifact_registered") else set()
 
 
-def _whole_args(call: Dict[str, Any]) -> str | None:
-    """The call's recorded arguments, or None where the log cut or masked one: two such records may be two calls."""
+def _whole(value: Any) -> str | None:
+    """A recorded value as text, or None where the log cut or masked something in it: two such may have differed."""
     from ouroboros.artifacts import SANITIZER_OMISSION_MARKERS
 
-    if not isinstance(call.get("args"), dict):
-        return None
-    recorded = json.dumps(call["args"], ensure_ascii=False, sort_keys=True, default=str)
+    recorded = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
     return None if any(marker in recorded for marker in (
         *SANITIZER_OMISSION_MARKERS, "***REDACTED", "*** REDACTED")) else recorded
+
+
+def _whole_args(call: Dict[str, Any]) -> str | None:
+    """The call's recorded arguments, whole."""
+    return _whole(call["args"]) if isinstance(call.get("args"), dict) else None
 
 
 def _held_call_identity(call: Dict[str, Any]) -> tuple[str, str] | None:
@@ -702,7 +711,7 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
                 later_address = addresses[later_idx - 1]
                 there = later_tool == tool and bool(address) and address == later_address
                 recovered = (there and _same_act(item, later) or later_tool == tool and wholes[idx] is not None
-                             and wholes[idx] == wholes[later_idx - 1]) and (
+                             and wholes[idx] == wholes[later_idx - 1] and address == later_address) and (
                                  not registration or not names_files and bool(later.get("artifact_registered")))
                 indistinct = indistinct or later_tool == tool and not registration and (
                     there or not (names_files or address or later_address))

@@ -26,7 +26,7 @@ import { needsSignIn, refreshActionKind } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { getHostModules, pageModuleCases } from './host_modules.js';
 import { LIVE_PAGES, liveAnswer, watchLivePage } from './live_pages.js';
-import { START_FAILED_LEAD, bootPhase, createHostStart, startingStatus, supervisorReady } from './host_starting_status.js';
+import { START_FAILED_LEAD, bootPhase, createHostStart, heldWords, startHeld, startingStatus, supervisorReady } from './host_starting_status.js';
 import { fmt, tr, translateString } from './i18n.js';
 import { modelKeyCounts } from './route_editor_primitives.js';
 import { mcpStatusSeen, refreshStatus } from './mcp_settings.js';
@@ -83,7 +83,8 @@ export function needRows(facts = {}) {
     const start = supervisorReady(state) === false ? startingStatus(bootPhase(state)) : null;
     if (start?.kind === 'failed') {
         rows.push({ kind: 'start', id: 'start', owner: true, action: 'Restart', run: 'restart',
-            text: tr('room_work.failed.lead', START_FAILED_LEAD), note: start.detail });
+            text: tr('room_work.failed.lead', START_FAILED_LEAD),
+            note: startHeld(bootPhase(state)) ? heldWords(start.detail).words : start.detail });
     }
     // Only what needs the owner stands here: a fact that was not read, or whose read failed, is said by the row it
     // concerns (its answer on the home or its page), never as a line of the card with a Check.

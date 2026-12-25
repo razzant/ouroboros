@@ -323,6 +323,7 @@ def test_a_retirer_pass_row_is_read_as_its_place_remover_with_its_holds_since_wh
     assert (copies["errors"], copies["first_error"]) == (1, "x: OSError")
     assert set(storage_removers.PLACE_REMOVERS["work_folders"]) >= {"drive_settlement", "custody_trash"}
     assert storage_removers.PLACE_REMOVERS["session_scratch"] == ("session_scratch_release", "custody_trash")
+    assert storage_removers.PLACE_REMOVERS["opened_files"] == ("runtime_retirement",)
     for name in storage_removers.PASS_JOBS:
         assert any(name in removers for removers in storage_removers.PLACE_REMOVERS.values()), name
     by_remover = storage_removers.holds_by_remover(storage_removers.place_removers(data, engine=False))

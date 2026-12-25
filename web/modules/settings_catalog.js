@@ -1,4 +1,4 @@
-import { accountRows, claudexorStatus, nextUpAccount, READ_OK } from './claudexor_status_store.js';
+import { accountRows, claudexorStatus, enginePhase, nextUpAccount, READ_OK } from './claudexor_status_store.js';
 import { apiFetch, fetchJson, withinRequestLifetime } from './api_client.js';
 import { setResult } from './ui_primitives.js';
 import { catalogEntryIdentity } from './route_editor_primitives.js';
@@ -10,11 +10,14 @@ let engineCatalogEpoch = 0;
 const buttonRefreshes = new WeakMap();
 const catalogStatusOwners = new WeakMap();
 
+// A recovering engine lists no source or account yet: its catalogs are read once, when its status says it serves.
+const recovers = (store) => enginePhase(store?.snapshot) === 'recovers';
+
 /** A status observation that can retire model catalogs. Quota and admission counts are not engine identity. */
 export function engineCatalogKey(store) {
     const daemon = store.snapshot?.daemon;
     const source = daemon?.claude_model_source;
-    return JSON.stringify([store.restarts, Boolean(store.error), daemon?.state, daemon?.self_started,
+    return JSON.stringify([store.restarts, Boolean(store.error), daemon?.state, recovers(store), daemon?.self_started,
         daemon?.ownership_problem, daemon?.engine_build_sha || daemon?.engine_version, source?.given, source?.refused]);
 }
 
@@ -32,7 +35,7 @@ export function watchEngineModelCatalog(store, { refresh = refreshEngineModelCat
         known ||= Boolean(store.snapshot || store.error);
         if (!changed) return;
         invalidate();
-        if (!store.error) void refresh();  // after a lost Restart, use the ordered status read first
+        if (!store.error && !recovers(store)) void refresh();  // after a lost Restart, use the ordered status read first
     });
 }
 
@@ -41,7 +44,7 @@ export function watchEngineModelCatalog(store, { refresh = refreshEngineModelCat
 // (or a changed account) can refresh the existing catalog without polling or
 // replacing the owner's in-memory model draft.
 export function accountCatalogRefreshKey(view, { harness = '', profile = '', includeNext = true } = {}) {
-    if (view?.reads?.accounts !== READ_OK) return null;
+    if (view?.reads?.accounts !== READ_OK || recovers(view)) return null;
     // Auto can get a new recipient without a row changing. The pool verdict only invalidates a read; it never pins it.
     const next = includeNext && harness && !profile ? nextUpAccount(view.snapshot, harness) : null;
     const rows = accountRows(view.snapshot).filter(row => (!harness || row.harness === harness)

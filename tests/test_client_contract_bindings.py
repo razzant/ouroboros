@@ -59,6 +59,7 @@ def test_the_file_browser_journey_answers_its_published_shapes(client):
     collision("/api/files/mkdir", "docs", json={"name": "docs"})
     written = client.post("/api/files/write", json={"path": "docs/a.txt", "content": "x", "create": True})
     assert assert_bound("POST /api/files/write", written) == "FileChangeResponse" and written.json()["created"] is True
+    collision("/api/files/write", "a.txt", json={"path": "docs/a.txt", "content": "y", "expected": "not x"})
     uploaded = client.post("/api/files/upload", data={"path": "docs"}, files={"file": ("b.txt", b"bytes")})
     assert assert_bound("POST /api/files/upload", uploaded) == "FileChangeResponse"
     collision("/api/files/upload", "b.txt", data={"path": "docs"}, files={"file": ("b.txt", b"other")})

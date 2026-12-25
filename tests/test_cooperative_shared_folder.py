@@ -135,6 +135,7 @@ def test_an_unreadable_record_mints_no_second_folder(place, monkeypatch):
         failing.setattr(task_store, "read_document", broken)
         refused = shared_root(_worker(place, FIRST), FIRST)
     assert refused.startswith("⚠️ COOP_WORKSPACE_ERROR") and "cannot be read" in refused
+    assert "ask again" in refused  # the folder stands: naming another one is the split itself
     assert _folders(place) == [Path(built).name]
 
 
