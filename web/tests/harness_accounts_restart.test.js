@@ -166,31 +166,53 @@ test('the dialog warns about model requests even when the serving engine is idle
     assert.deepEqual([unstarted.danger, row(unstarted)], [false, undefined]);
 });
 
+// The engine facts of a status read after a start the server's short wait did not see serving.
+const RECOVERS = { state: 'running', self_started: true, servingMode: 'recovery_only' };
+const SILENT = { state: 'stale', self_started: true };
+const GONE = { state: 'stale', self_started: false };
+const RECOVERING_NOTE = { tone: 'muted', text: 'Claudexor restarted. 3 runs ended. It is still recovering and takes no new work yet.' };
+
 test('the outcome note keeps the stop and the next start apart', () => {
     const runs = { status: 'known', total: 3, ouroboros: 2, other: 1 };
-    assert.deepEqual(restartOutcomeNote({ stop: 'stopped', serving: true, error: null, runs }),
-        { tone: 'ok', text: 'Claudexor restarted. 3 runs ended.' });
-    assert.deepEqual(restartOutcomeNote({ stop: 'nothing_to_stop', serving: true, error: null, runs }),
-        { tone: 'ok', text: 'Claudexor was not running. It is started now.' });
-    assert.deepEqual(restartOutcomeNote({ stop: 'unconfirmed', serving: true, error: null, runs }),
-        { tone: 'warn', text: 'Claudexor did not confirm that it stopped. An engine is answering; it may be the same process.' });
-    assert.deepEqual(restartOutcomeNote({ stop: 'stopped', serving: false, error: 'daemon_spawn_failed: engine floor', runs }),
-        { tone: 'error', text: 'Claudexor stopped and did not start again: daemon_spawn_failed: engine floor.' });
+    const failed = 'daemon_spawn_failed: engine floor', late = 'daemon_recovery_only: still recovering';
+    const same = 'Claudexor did not confirm that it stopped. An engine is answering; it may be the same process.';
+    for (const [stop, serving, error, daemon, tone, text] of [
+        ['stopped', true, null, undefined, 'ok', 'Claudexor restarted. 3 runs ended.'],
+        ['nothing_to_stop', true, null, undefined, 'ok', 'Claudexor was not running. It is started now.'],
+        ['unconfirmed', true, null, undefined, 'warn', same],
+        // `serving: false` alone is no failed start: the engine facts read after it say what became of it.
+        ['stopped', false, late, RECOVERS, RECOVERING_NOTE.tone, RECOVERING_NOTE.text],
+        ['nothing_to_stop', false, late, RECOVERS, 'muted', 'Claudexor was not running. It is started now. It is still recovering and takes no new work yet.'],
+        ['stopped', false, late, SILENT, 'muted', 'Claudexor restarted. 3 runs ended. It does not answer yet.'],
+        ['stopped', false, late, { ...RECOVERS, servingMode: 'normal' }, 'ok', 'Claudexor restarted. 3 runs ended.'],
+        ['unconfirmed', false, late, RECOVERS, 'warn', same],
+        ['stopped', false, failed, GONE, 'error', `Claudexor stopped and did not start again: ${failed}.`],
+        ['nothing_to_stop', false, failed, { state: 'foreign_daemon' }, 'error', `Claudexor did not start: ${failed}.`],
+        ['unconfirmed', false, failed, GONE, 'error', `Claudexor did not confirm that it stopped, and no engine answers now: ${failed}.`],
+        // Only the typed facts decide: an error that names recovery beside an engine that is gone is a failed start.
+        ['stopped', false, late, GONE, 'error', `Claudexor stopped and did not start again: ${late}.`],
+        // Facts nobody read say nothing of the start.
+        ['stopped', false, failed, undefined, 'warn', `Claudexor stopped. Its new start is not confirmed yet: ${failed}.`],
+        ['nothing_to_stop', false, null, { state: 'unreachable' }, 'warn', 'Claudexor was not running. Its new start is not confirmed yet.'],
+        ['unconfirmed', false, failed, undefined, 'error', `Claudexor did not confirm that it stopped: ${failed}.`],
+    ]) {
+        assert.deepEqual(restartOutcomeNote({ stop, serving, error, runs }, daemon && { daemon }), { tone, text });
+    }
 });
 
 function restartStore(answers) {
-    const requests = [];
+    const requests = [], world = { status: STATUS_UP };
     const store = createClaudexorStatusStore({
         fetchImpl: async (url, init = {}) => {
             requests.push({ method: init.method || 'GET', url, body: init.body ? JSON.parse(init.body) : null });
             if (url === RESTART_ENDPOINT && init.method === 'POST') return answers.shift();
             if (url.endsWith('/quota/refresh')) return fakeResponse(200, { snapshots: [], absences: [], refreshed_at: null });
-            return fakeResponse(200, STATUS_UP);
+            return fakeResponse(...(world.status ? [200, world.status] : [503, { error: 'offline' }]));
         },
         doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
     });
     const posts = () => requests.filter((r) => r.url === RESTART_ENDPOINT && r.method === 'POST').map((r) => r.body);
-    return { store, posts };
+    return { store, posts, world };
 }
 
 test('a stale preview is refused and asked again with the fresh facts; nothing is sent without a confirmation', async () => {
@@ -263,6 +285,58 @@ test('a typed refusal says nothing was restarted; a lost answer does not claim t
     } finally {
         typed.store.dispose();
         lost.store.dispose();
+    }
+});
+
+test('a start its answer left open is followed by the status reads to its end, and nothing is sent again', async () => {
+    const statusOf = (daemon) => ({ ...STATUS_UP, daemon: { ...daemon, runtime: {} },
+        ...(daemon.servingMode === 'recovery_only' && { reads: { catalog: 'failed', accounts: 'failed', quota: 'failed' } }) });
+    const recovering = statusOf(RECOVERS), silent = statusOf(SILENT), gone = statusOf(GONE);
+    // The same recovery when the read of the mode was lost: refused by the engine's own code, or timed out altogether.
+    const modeUnread = (error) => ({ ...recovering, daemon: { ...recovering.daemon, servingMode: null },
+        facets: { catalog: { error }, accounts: { error }, quota: { error } } });
+    const refused = modeUnread('daemon_recovery_only'), unsaid = modeUnread('daemon_unreachable');
+    const restarted = { tone: 'ok', text: 'Claudexor restarted. 3 runs ended.' };
+    const slow = { tone: 'muted', text: 'Claudexor restarted. 3 runs ended. It does not answer yet.' };
+    const fell = { tone: 'error', text: 'Claudexor started, then stopped before it was ready. Its status is above.' };
+    const open = { tone: 'warn', text: 'Claudexor stopped. Its new start is not confirmed yet: late.' };
+    const failed = { tone: 'error', text: 'Claudexor stopped and did not start again: late.' };
+    // Each step: the status the store read (null: that read failed) and the note beside it. The first is the restart's own answer.
+    for (const [name, ...steps] of [
+        ['recovers for minutes, then serves', [recovering, RECOVERING_NOTE], [recovering, RECOVERING_NOTE],
+            [STATUS_UP, restarted], [gone, restarted]],  // a later stop is the status line's news
+        ['a lost status keeps the note', [recovering, RECOVERING_NOTE], [null, RECOVERING_NOTE], [STATUS_UP, restarted]],
+        ['its mode goes unread while it recovers', [recovering, RECOVERING_NOTE], [refused, RECOVERING_NOTE], [unsaid, RECOVERING_NOTE],
+            [STATUS_UP, restarted]],
+        ['only its refusals say that it recovers', [refused, RECOVERING_NOTE], [unsaid, RECOVERING_NOTE], [STATUS_UP, restarted]],
+        ['its first answer says nothing of the start', [unsaid, open], [refused, RECOVERING_NOTE], [STATUS_UP, restarted]],
+        ['falls over before it serves', [silent, slow], [recovering, RECOVERING_NOTE], [gone, fell], [STATUS_UP, fell]],
+        ['its status was not read', [STATUS_LOST, open], [recovering, RECOVERING_NOTE], [STATUS_UP, restarted]],
+        ['its status was not read, and it never started', [STATUS_LOST, open], [gone, failed]],
+    ]) {
+        const [[answered, first], ...later] = steps;
+        const { store, posts, world } = restartStore([fakeResponse(200, { status: answered,
+            restart: { stop: 'stopped', serving: false, error: 'late', runs: { total: 3 } } })]);
+        const controller = createRestartController({ store });
+        const shown = () => {
+            controller.paint(null, store.snapshot);
+            return { tone: controller.note.tone, text: controller.note.text };
+        };
+        try {
+            await store.refresh();  // the page holds the former engine's status, which says nothing of the new start
+            world.status = null;  // the one read a lost status asks for by itself fails too
+            await controller.run({ fetchImpl: async () => fakeResponse(200, preview()), dialogImpl: async () => true });
+            await new Promise(setImmediate);
+            assert.deepEqual(shown(), first, name);
+            for (const [status, note] of later) {
+                world.status = status;
+                await store.refresh();
+                assert.deepEqual(shown(), note, name);
+            }
+            assert.deepEqual(posts(), [{ token: 'token-a' }], `${name}: one press, one restart`);
+        } finally {
+            store.dispose();
+        }
     }
 });
 
@@ -432,7 +506,7 @@ test('a confirmed stop retires the old CA even when the engine did not start aga
     try {
         await store.refresh();
         const note = await restartClaudexor({ store, fetchImpl: async () => fakeResponse(200, preview()), dialogImpl: async () => true });
-        assert.match(note.text, /stopped and did not start again: daemon_spawn_failed/);
+        assert.match(note.text, /stopped\. Its new start is not confirmed yet: daemon_spawn_failed/, 'no status says it failed yet');
         assert.equal(certificateFact(serviceBannerLine(store)), undefined);
         assert.deepEqual(calls, [['GET', STATUS_ENDPOINT], ['POST', RESTART_ENDPOINT], ['GET', STATUS_ENDPOINT]]);
         const failedRead = store.refresh();

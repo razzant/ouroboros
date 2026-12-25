@@ -2041,6 +2041,22 @@ test('the server says where the engine stands after going back, in place of the 
     assert.equal(runtimeActionLabel({ daemon: { runtime: { state: 'update_available' } } }), 'Update & connect');
 });
 
+test('a live agent daemon that does not answer is not called stopped; a stopped one keeps its words', () => {
+    const line = (daemon) => {
+        const snapshot = { daemon: { state: 'stale', runtime: { state: 'ready', version: '4.3.0' }, ...daemon } };
+        const { tone, text } = serviceBannerLine({ snapshot, reads: { catalog: 'not_read', accounts: 'not_read', quota: 'not_read' },
+            error: '', loading: false, everSettled: true, unavailableNote: () => ({ tone: 'muted', text: 'a general gap' }) });
+        return [tone, text];
+    };
+    const silent = 'Claudexor 4.3.0 is installed; the agent daemon is running but not answering yet.';
+    const stopped = 'Claudexor 4.3.0 is installed; the agent daemon is not running.';
+    assert.deepEqual(line({ self_started: true }), ['muted', `${silent} Ouroboros checks again by itself.`]);
+    assert.deepEqual(line({ self_started: true, engine_standing: 'It stands.' }), ['muted', `${silent} It stands.`]);
+    for (const daemon of [{ self_started: false }, {}]) {
+        assert.deepEqual(line(daemon), ['muted', `${stopped} It starts automatically on the next login or delegated run.`]);
+    }
+});
+
 test('every stopped line says the server standing in place of its local guess, and keeps its words without one', () => {
     // A missing descriptor (a partial restore) and a failed lower-pin preparation
     // still carry the standing; first-install copy and "Connect retries automatically" are said only without it.

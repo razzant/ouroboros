@@ -19,11 +19,12 @@ import time
 from typing import Any
 
 from ouroboros import _usage_wait, claudexor_credit_dispatch, config, context_fit
-from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS
+from ouroboros.context_budget import ROW_ONLY_HOST_KEYS
 from ouroboros._usage_response import ModelResponse, preserve_round_finish
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
-from ouroboros.claudexor_model_source import SOURCE_ID, explain_unoffered, refuse_unkept_choice, replayable_continuation, unavailable_words
+from ouroboros.claudexor_model_source import (
+    SOURCE_ID, cache_choices, explain_unoffered, refuse_unkept_choice, replayable_continuation, unavailable_words, with_cache_options)
 from ouroboros.claudexor_model_recovery import (
     capture_flags, keep_model_outcome, lookup_credit_operation, model_operation_usage as _usage, observed_model_result,
     operation_dispatch_facts, processing_failure as _processing_failure, result_rejection)
@@ -50,9 +51,7 @@ from ouroboros.owner_pause import launch_admission, OwnerPauseRefused, model_han
 from ouroboros.transport_custody import (LegacyResumeSend, ProcessingNotStarted, ProviderNotDispatched,
                                          is_processing_refusal, note_standard_retry_answer, single_physical_send_active,
                                          single_send_claim, standard_retry_attempt)
-from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 from ouroboros.physical_attempt_context import defer_api_review_paid_stamp, queue_wait_admission
-from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 from ouroboros.usage_accounting import (
     PhysicalAttemptCapture, PhysicalAttemptPreconditionFailed, PhysicalAttemptPreparationFailed,
     current_physical_attempt_context, current_usage_scope,
@@ -115,7 +114,8 @@ def serving_build(connection: str = ""):
 
 
 def prepare_processing_target(target: dict) -> dict:
-    """Capture the source's advertised transport preference before building bytes.
+    """Capture the source's advertised transport preference before building bytes, and the cache options of a Claude Code
+    call beside it (``with_cache_options``).
 
     No model eligibility inference: this reads the existing model-source owner, only for explicit intent. A retained
     target is reused by every physical preparation of this logical call. The list is a static declaration of the
@@ -124,6 +124,7 @@ def prepare_processing_target(target: dict) -> dict:
     same before and after the read); a failed read, a missing list, an unknown build or one replaced during the read
     is asked again.
     """
+    target = with_cache_options(target)
     if not target.get("processing_preference") or "processing_preferences" in target:
         return target
     connection = str(target.get("connection") or "")
@@ -490,8 +491,7 @@ def cache_key_for_model(model: str) -> str:
 
 
 def _request(target: dict, messages: list, tools: list | None, parameters: dict) -> dict:
-    from ouroboros.llm_messages import (DISPLAY_KEY, _MessageShapingMixin, project_declared_system_prefix,
-                                        HOST_ONLY_MESSAGE_KEYS)
+    from ouroboros.llm_messages import HOST_ONLY_MESSAGE_KEYS, _MessageShapingMixin, project_declared_system_prefix
 
     target["requested_reasoning_effort"] = parameters.get("reasoning_effort")
     for name in ("response_format", "allow_server_web_search", "bypass_response_cache"):
@@ -502,6 +502,7 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
     # Only known host and foreign-provider metadata leave the send copy; native payloads and tool schemas go as given.
     # For every source; measured on Codex: a donor's cached prefix is shared only up to an input-item end (33,024 vs 213,888).
     prepared = project_declared_system_prefix(target, scrub_native_custody(_MessageShapingMixin._normalize_system_message_placement(messages)))
+    options = cache_choices(target, prepared)  # from the marks the loop below takes off the send copy
     issued = ""  # the engine (identity) that issued this conversation's newest continuation on this connection
     for index, message in enumerate(prepared):
         native = replayable_continuation(message, target["source"], index)  # Claude Code replays no other route's turn
@@ -509,11 +510,8 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
             native.get("route"), dict) else None  # the host's own record never reaches an engine
         if isinstance(issuer, list) and issuer and issuer[0] == str(target.get("connection") or ""):
             issued = json.dumps(issuer)
-        for name in ("_context_capsule", "acceptance_observation", "_acceptance_observation", "review_feedback",
-                     DISPLAY_KEY, ECHO_OWNER_KEY,
-                     "reasoning", "reasoning_details", "reasoning_content", "response_id", "stop_reason", "_stable_prefix_blocks",
-                     HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, *ROW_ONLY_HOST_KEYS, TOOL_RESULT_RECORD_KEY, REVIEW_HISTORY_MESSAGE_KEY,
-                     REVIEW_CONTEXT_INDEX_KEY, "_review_image_id", "cache_control"):  # the seal's row mark too
+        for name in (*HOST_ONLY_MESSAGE_KEYS, *ROW_ONLY_HOST_KEYS,  # the seal's row mark too
+                     "reasoning", "reasoning_details", "reasoning_content", "response_id", "stop_reason"):
             message.pop(name, None)
         # A direct provider's refusal is assistant content, not routing metadata.
         # Preserve both text parts verbatim when a response carries both fields;
@@ -537,16 +535,14 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
             isinstance(block, dict) and block.get("type") == "text" for block in content
         ):
             message["content"] = context_fit.extract_plain_text_from_content(content)
-    # The conversation's account, else the account this task's plan rests on, as a preference the engine may overrule
-    # (``send_account``). The failed account is spent by the next matching DISPATCH only; Pin still consumes it. A
-    # prospective build reads that fact without spending it, so the priced candidate and the send it admits stay identical.
-    plan = getattr(getattr(current_model_wait(), "tool_context", None), "context_fit_plan", None)
-    account = send_account(target, prepared, parameters, plan=plan, consume=not parameters.get("prospective"))[0]
-    options = {wire: parameters[key] for key, wire in (
+    # Pricing and send ask the same question. Only dispatch consumes the failed-account exclusion.
+    work = getattr(current_model_wait(), "tool_context", None)
+    account = send_account(target, prepared, parameters, work=work, consume=not parameters.get("prospective"))[0]
+    options.update({wire: parameters[key] for key, wire in (
         ("reasoning_effort", "reasoningEffort"), ("temperature", "temperature"),
         ("cache_affinity", "cacheKey"),
         ("service_tier", "serviceTier"),
-    ) if parameters.get(key) is not None and parameters.get(key) != ""}
+    ) if parameters.get(key) is not None and parameters.get(key) != ""})
     from ouroboros.route_spec import harness_model_named_effort
 
     # A level in the model name is the route's identity: the wire never carries a
@@ -1055,15 +1051,10 @@ class _ModelInvocation:
         # density only, and only for a reply this transport can return.
         if substitution_fact(result):
             usage["claudexor"] = {"served_other_model": True}
-        elif result_rejection(result, self.detail.get("state")) is None and isinstance(route := result.get("route"), dict):
-            from ouroboros.density_identity import remote_engine_scope
+        elif result_rejection(result, self.detail.get("state")) is None and isinstance(result.get("route"), dict):
+            from ouroboros.density_identity import engine_reply_facts
 
-            engine = self.target.get("_density_engine")
-            # A route receipt from a newly pointed engine still belongs to that send, not its old fit's key.
-            same_engine = not self.target.get("connection") or (
-                bool(engine) and engine == remote_engine_scope(getattr(self.gateway, "engine_ref", None)))
-            usage["_density_route_confirmed"] = same_engine and (route.get("source"), route.get("model")) == (
-                self.target.get("source"), self.target.get("resolved_model"))
+            usage.update(engine_reply_facts(result, self.target, getattr(self.gateway, "engine_ref", None)))
         if "processing" not in usage and self.target.get("processing_preference"):
             options = self.payload.get("options") or {}
             usage["processing"] = {
@@ -1150,9 +1141,10 @@ class _ModelInvocation:
             preserve_round_finish(usage, message, present=present, value=reason)
         elif (result.get("outcome") == "completed" and result.get("nativeContinuation") is None
               and "nativeContinuation" not in message):
-            # The engine proved this reply complete and no native continuation (message or turn) carries it: only
-            # ordinary call admission reads this (``loop_output_exhaustion``). The finish stays unstated, as before.
-            usage["claudexor"]["stateless_completed"] = True
+            usage["claudexor"]["stateless_completed"] = True  # no finish reason inferred
+            if self.payload["account"]["mode"] == "auto" and result.get("modelMismatch") is None:
+                from ouroboros.density_identity import remote_engine_scope
+                usage["claudexor"]["auto_engine"] = remote_engine_scope(self.engine_binding().get("engine_ref")) if self.target.get("connection") else "owned"
         message = copy.deepcopy(message)
         message.pop(ECHO_OWNER_KEY, None)  # an engine reply cannot supply the host's Chat echo stamp
         bind_continuation_engine(message, turn_engine_identity(self.gateway))
@@ -1506,8 +1498,8 @@ def recover_model_attempt(drive_root, row: dict, *, gateway_factory=None):
 
 async def chat_claudexor_async(target: dict, messages: list, tools: list | None, **parameters: Any) -> tuple[dict, dict]:
     """Offload I/O; accounting follows sender custody through cancellation or Pause."""
-    target = (await asyncio.to_thread(prepare_processing_target, target)
-              if target.get("processing_preference") and "processing_preferences" not in target else target)
+    target = (await asyncio.to_thread(prepare_processing_target, target) if target.get("source") == SOURCE_ID or (
+        target.get("processing_preference") and "processing_preferences" not in target) else target)
     payload = _request(target, messages, tools, parameters)
     retry_preparation, repaired = None, set()
     substitution, rotation, capability = SubstitutionBudget(ClaudexorModelError), AccountRotation(), CapabilityRetry()

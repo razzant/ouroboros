@@ -1312,9 +1312,9 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         ctx.route_choice = route_choice.explicit("switch_model")  # the mind's own route: Settings no longer move it
         # On a server engine its sends carry the role this switch was judged in (``tactical_switch_refusal``: the
         # primary's), never a held fallback's: the next rebind takes it (``loop_routes``); no return is requested.
-        from ouroboros.provider_models import claudexor_engine
+        from ouroboros.provider_models import provider_for_model
         judged = str(route_rec.get("role") or "") if isinstance(route_rec, dict) else ""
-        ctx._switch_role = judged if judged and claudexor_engine(model, use_local=use_local) else None
+        ctx._switch_role = judged if judged and provider_for_model(model, use_local=use_local) == "claudexor" else None
         changes.append(f"model={local_lane_label(model, use_local)}")
     elif route_options is not None:
         ro_note, ro_err = commit_route_options(ctx, **ro_kw)

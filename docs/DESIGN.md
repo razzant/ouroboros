@@ -3414,7 +3414,7 @@ dialog: its body is one sentence of fact, `Restarting Claudexor ends N runs: X o
 Ouroboros, Y of other programs.`, plus any pin warning; the serving and pinned engines,
 model calls in flight and the runs open under "Engine and runs". A count that could not
 be read is said as unknown, never zero; a preview that changed while the dialog was open
-asks again with the new facts. The outcome note says the stop and the start apart.
+asks again. Show stop and start separately. Follow a recovering start until ready.
 
 Context details show the server-built sourced window line: "set in Settings"
 labels a manual value; the Clear confirmation button removes the route acknowledgement.

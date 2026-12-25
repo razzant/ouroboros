@@ -98,7 +98,8 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
     evidence owner interprets the envelope. An elapsed budget reads nothing more. ``engine`` names
     the remote engine whose catalog answers (``remote_engines``), "" the owned one. An operation catalog
     the engine answered unreadably (``malformed_response``) declares no ``includeAdmission``: the exact
-    model is read by membership as from an engine without it; every other negotiation failure propagates."""
+    model is read by membership as from an engine without it; every other negotiation failure propagates.
+    ``includeModelLimits``, declared apart from it, lets the rows state the limits an earlier answer gave."""
     started = time.monotonic()
     if engine:
         from ouroboros import remote_engines
@@ -129,7 +130,17 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
                         operations=operations, require_eligible=True, timeout_sec=budget().get("timeout_sec", 3.0))
                     if approval is not None:
                         hint["credit_client"] = approval["client"]
-        return gateway.list_source_models(source, credential_profile_id, **hint, **budget())
+            if operation_query_supported(operations, method="GET", path="/v2/model-sources/:id/models",
+                                         name="includeModelLimits", value="true"):
+                hint["include_model_limits"] = True
+        from ouroboros import claudexor_model_source as claude
+        from ouroboros.llm_claudexor import serving_build
+
+        build = serving_build(engine) if source == claude.SOURCE_ID else None
+        catalog = gateway.list_source_models(source, credential_profile_id, **hint, **budget())
+        if build:
+            claude.remember_cache_options(engine, build, catalog)
+        return catalog
     finally:
         gateway.close()
 

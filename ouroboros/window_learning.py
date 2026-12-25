@@ -11,7 +11,8 @@ OpenAI-compatible route's scope is its provider, address and model, so every rol
 that address with that model reads it, and no other route does. Claudexor rebinds on its own receipts and the
 built-in local model refuses before sending with its own counts; neither comes here. A refusal naming no number,
 or a number without units (Alibaba's "Range of input length should be [1, N]"), teaches no window here: the
-existing passes size those.
+existing passes size those. A route that states no window at all has its long requests folded to the limit it is
+prepared within (``within_preparation_limit``).
 Route schema trials also price a destination's permitted tool list and ceiling notice before selecting its view.
 """
 from __future__ import annotations
@@ -173,6 +174,30 @@ def fit_route_tool_ceiling(ctx):
                                 ctx.active_model, ctx.active_use_local)(ctx.active_context_mode)
     trial.adopt(ctx.tools._ctx, schemas, ctx.messages, by="route_tool_ceiling")
     return True
+
+
+def within_preparation_limit(ctx: Any, fit: Any) -> Any:
+    """A request to a route that states no window, folded to its preparation limit before it is sent; its fit.
+
+    A start is prepared within that limit already (``context_fit``); a restored or long-running conversation can still
+    stand past it. The first pass of a size refusal (``REFUSAL_PASSES``) folds it, by that pass's own order and
+    protections: superseded host rows, then tool bodies a reply was already shown, oldest first, then memory's detail.
+    My human's words, chosen reads, results no reply was shown and required books stay. Whatever is left goes out as it
+    is: the limit refuses nothing and is recorded nowhere, and only the provider's own refusal starts the later passes."""
+    from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR, REFUSAL_PASSES
+    from ouroboros.loop_model_call import _apply_refusal_pass, _loop
+    from ouroboros.response_limits import preparation_limit
+
+    if fit is None or fit.measurement.capacity_total_tokens is not None:
+        return fit
+    plan, measured = ctx.context_fit_plan, fit.measurement  # the route this round was measured for
+    limit = preparation_limit(plan.model, plan.provider == "local")
+    if not limit:
+        return fit
+    excess, slack = measured.estimated_input_tokens + measured.response_reserve_tokens - limit, -(-limit // RECLAIM_LOW_WATER_DIVISOR)
+    if excess <= 0 or not _apply_refusal_pass(ctx, REFUSAL_PASSES[0], fit, excess + slack, slack, by="preparation_limit"):
+        return fit
+    return _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit
 
 
 def learn_window_from_refusal(ctx: Any, loop: Any, candidate=None, round_id: str = "") -> bool:

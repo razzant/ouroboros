@@ -49,7 +49,7 @@ from ouroboros.tools.registry import ToolRegistry
 from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_prefix, remember_attempt_prefix, rewrite_epoch,
                                          rewrite_view, with_attempt_prefix)
 from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
-from ouroboros.window_learning import fit_route_tool_ceiling as _fit_route_tool_ceiling, route_schema_trials
+from ouroboros.window_learning import fit_route_tool_ceiling as _fit_route_tool_ceiling, route_schema_trials, within_preparation_limit
 
 
 log = logging.getLogger("ouroboros.loop")
@@ -1369,7 +1369,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     from ouroboros.project_placement import append_placement_notice
     append_placement_notice(ctx.tools._ctx, ctx.messages)
     _project_wake_input(ctx)
-    disposition = take_max(ctx, _loop()._measure_round_main_fit(ctx, automatic_pass_used=False))  # my ask, decided here
+    disposition = within_preparation_limit(ctx, take_max(ctx, _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)))  # my ask, decided here
     ctx.refusal_view = ctx.active_context_mode, ctx.messages[0] if ctx.messages else None  # the view this round sends
     captions = {}
     msg, cost = _loop()._dispatch_round_model(ctx, disposition, attempt_cap=ctx.attempt_cap, start_captions=captions)
@@ -1510,7 +1510,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
 
 def _apply_refusal_pass(ctx: _RoundModelCallContext, steps: Tuple[str, ...], fit: Any, target: Optional[int],
                         slack: Optional[int] = None, refused: bool = False, *, earlier_change: bool = False,
-                        numberless: bool = False) -> bool:
+                        numberless: bool = False, by: str = "refusal_pass") -> bool:
     """Apply a pass's steps in order until together they shed ``target``; True when the candidate changed.
 
     Each step is sized by what the earlier ones left: host copies that freed the room leave every body in place,
@@ -1521,10 +1521,10 @@ def _apply_refusal_pass(ctx: _RoundModelCallContext, steps: Tuple[str, ...], fit
     (``earlier_change``, owner 2A). No step pays for a directly required handbook (owner 1.11): an excess it alone
     explains, or an unknown one beside it, stops the pass; an unread start yields one map for it (owner 23.11, 1).
     A ``BOOK_YIELD_PASSES`` step changes nothing else. ``numberless``: the first pass holds memory at my tellings.
+    ``by`` names its source views among this history's changes (``window_learning.within_preparation_limit`` its own).
     """
-    changed, remaining, charged = False, target, 0
-    ctx.refusal_policy = {"provider_refused": bool(refused),  # a shown chosen read yields only to a provider
-                          "tellings_only": numberless}
+    changed, remaining, charged = False, target, 0  # below: a shown chosen read yields only to a provider
+    ctx.refusal_policy = {"provider_refused": bool(refused), "tellings_only": numberless, "by": by}
     ceiling = fit.measurement.estimated_input_tokens - target if target is not None else None
     for step in (*steps, "memory_rest") if "unseen_bodies" in steps else steps:  # memory before a chosen read (2A)
         if remaining is not None and remaining <= 0:

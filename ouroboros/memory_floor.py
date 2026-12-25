@@ -56,6 +56,7 @@ _SHOWN += (("F8", "{} unsealed notes by label"), ("F8a", "{} aggregate note list
 # The forms a floor fact names (``view_facts``): a change to what a step's elements are or how they are listed raises
 # it, so a fact of other forms is read anew (``kept_level``). A fact without one names the forms before it, version 1.
 FORMS_VERSION = 5
+PREPARATION_LIMIT = "preparation limit (this route states no window)"  # what frames a start while no window is known
 
 
 def program_history_head(snapshot):
@@ -64,8 +65,8 @@ def program_history_head(snapshot):
 
 
 def max_start_room(snapshot, texts, governance, *, fixed, ratio, schemas, forms, window, reserve, work, allowances,
-                    memory_price):
-    """Price Max's ordinary start and, if it misses, the telling that decides whether Max holds."""
+                    memory_price, stated=True):
+    """Price ordinary Max, then its telling if needed. Label a preparation bound separately from a stated window."""
     def need_at(level_of):
         view, price = memory_price(level_of(snapshot) if snapshot else None)
         return view, math.ceil(price * ratio) + reserve + work
@@ -74,7 +75,8 @@ def max_start_room(snapshot, texts, governance, *, fixed, ratio, schemas, forms,
     fact = max_room_fact(snapshot, texts, governance, story=tokens_of(ordinary.story_chars), addressed=forms,
         fixed=fixed, ratio=ratio, schemas=schemas, window=window, reserve=reserve, work=work, allowance=allowances['margin'])
     if fact:
-        fact.update(need=need, story=tokens_of(ordinary.story_chars), room=tokens_of(ordinary.room_chars))
+        fact.update(need=need, story=tokens_of(ordinary.story_chars), room=tokens_of(ordinary.room_chars),
+                    **({} if stated else {"bound": PREPARATION_LIMIT}))
         if need > window:
             told, telling_need = need_at(telling_level)
             fact.update(telling_need=telling_need, telling=memory_tokens(told))
@@ -467,7 +469,7 @@ def measure_text(fact: Mapping[str, Any], *, parts: bool = False, pages: Optiona
     (``unfolded_pages`` of the same snapshot) names how many unfolded pages there are and where they pile up."""
     window, gate = fact["window"], gate_need(fact)
     unfolded = pages_text(pages) if pages is not None else f"pages no part or account holds yet {fact['unfolded']:,}"
-    text = (f"window {window:,}; the gate's need {gate:,}, {'headroom' if gate <= window else 'short by'} "
+    text = (f"{fact.get('bound', 'window')} {window:,}; the gate's need {gate:,}, {'headroom' if gate <= window else 'short by'} "
             f"{abs(window - gate):,}; the ordinary need {fact['need']:,}; with no memory {fact['zero_need']:,}")
     if not parts:  # the parts name the schemas whose; here they and the need without them stand alone
         text += f"; tool schemas {fact['schemas']:,}; without them {fact['floor_need']:,}"
@@ -502,8 +504,9 @@ FIRST_CONTACT_ROOM = {"cause": "first_contact"}  # a Max room no window lowered:
 def lowered_line(mode: str, lowered_from: str, fact: Optional[Mapping[str, Any]] = None) -> str:
     """Why a start left the owner's mode, in measured parts: facts only, never an instruction or a possibility; the
     window only where it is the cause (a Low a refused first send took names that refusal: ``FIRST_CONTACT_ROOM``)."""
+    bound = (fact or {}).get("bound", "window")
     if mode != "low":
-        return (f"The window cannot hold {lowered_from.capitalize()} with even the shortest view of my memory; "
+        return (f"The {bound} cannot hold {lowered_from.capitalize()} with even the shortest view of my memory; "
                 f"this task runs in {mode.capitalize()}.")
     head = f"{TEMPORARY_LOW}; my human's mode is {lowered_from.capitalize()}."
     if fact and fact.get("cause") == FIRST_CONTACT_ROOM["cause"]:
@@ -515,16 +518,14 @@ def lowered_line(mode: str, lowered_from: str, fact: Optional[Mapping[str, Any]]
     short = need - fact["window"]
     route = (", a disclosed fact of this route: folding my memory or dropping tool schemas cannot make room here"
              if cause == "route" else "")
-    return (f"{head} {_LOWERED_WORDS[cause]} {need:,}; the window holds {fact['window']:,}"
-            + (f"; short by {short:,}" if short > 0 else "") + f"{route}. Only the window cuts my memory here; Low's own "
+    return (f"{head} {_LOWERED_WORDS[cause]} {need:,}; the {bound} holds {fact['window']:,}"
+            + (f"; short by {short:,}" if short > 0 else "") + f"{route}. Only the {bound} cuts my memory here; Low's own "
             f"target does not bind. The host's measure of this start: {measure_text(fact, parts=True)}.")
 
 
 def required_book_note(*, lowered: bool, book_tokens: int, free: Optional[int], work: int) -> str:
-    """What a start says of this task's directly required handbook, appended after every ordinary choice (owner
-    1.11.2026): a Low its room lowered keeps that book whole, and a work room left short at planning is a fact,
-    never a veto, without a present-tense remaining count that later map yields would make stale.
-    ``book_tokens`` and ``free`` are calibrated; ``free`` is None when nothing measured the start's room."""
+    """Append after ordinary fitting (owner 1.11.2026). Low keeps the whole book. Report a planning shortfall, never
+    a veto or a count later map yields can stale. Both counts are calibrated; ``free`` is None if unmeasured."""
     lines = ["This task's directly required handbook stays whole beside the body map."] if lowered else []
     if free is not None and free < work:
         lines.append(f"Start room at planning was smaller than the {work:,} tokens requested: "
@@ -928,7 +929,7 @@ def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool =
     note = floor_note(level, window_tokens=old.get("window_tokens"), mode=mode, tool_names=names,
                       target_tokens=old.get("target_tokens"), budget_mode=plan.preferred_mode,
                       lowered_from=switched.get("from"), max_room=shown.memory_facts.get("max_room"),  # the start's frame
-                      snapshot=snapshot, preference=old.get("preference"))
+                      snapshot=snapshot, preference=old.get("preference"), limit_tokens=old.get("preparation_limit_tokens"))
     facts = view_facts(snapshot, level, window_tokens=old.get("window_tokens"), mode=mode,
                        allowances={"margin": old.get("allowance_tokens"), "physical": old.get("physical_allowance_tokens"),
                                    "budget": old.get("budget_allowance_tokens")},
@@ -936,7 +937,7 @@ def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool =
     facts.update({key: value for key in ("max_room", "first_contact_preference", "held_note_request_tokens", SENT_POINTER_KEY)
                   if (value := shown.memory_facts.get(key))})  # the start's facts; a held note's price counts no form
     # Low's missed target was the start's: what its request took with no memory stays its fact (3A)
-    facts["floor"].update({key: old[key] for key in ("no_memory_tokens", "preference") if key in old})
+    facts["floor"].update({key: old[key] for key in ("no_memory_tokens", "preference", "preparation_limit_tokens") if key in old})
     governance = _governance_blocks(None, plan.core, mode="low" if mode == "nano" else mode)
     sections = (*plan.core.semi_stable_sections, *plan.core.dynamic_head_sections, *plan.core.dynamic_sections,
                 *(governance[0] if not isinstance(governance[0], str) else ()))
@@ -1041,17 +1042,13 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
                lowered_from: Optional[str] = None, tool_names: Optional[Iterable[str]] = None,
                budget_mode: Optional[str] = None, max_room: Optional[Mapping[str, Any]] = None,
                snapshot: Optional[mv.MemoryViewSnapshot] = None,
-               preference: Optional[Mapping[str, int]] = None) -> str:
-    """Retained cuts, their final visible forms and the sources holding this room.
-
-    The three bins distinguish my telling, host facts and emergencies; the global unread count is a
-    separate window fact. Nano names the reader path whenever the tools it is rendered with lack memory_read, cut
-    or not (``### Memory check``). The receipt is priced with every candidate and preserves a held view's frame.
-    ``preference``: the steps the window and the mode budget took before a first send's preference asked for more
-    (``render_view_for_mode``'s ``start_saving``), None when no such ask took a step; the window is named only for its own.
-    A child that started at its parent's level of my story names that level (``PARENT_LEVEL``) and its forms apart: the
-    bins, the window and the sources holding the room count only what its own walk took, as ``untold_forms`` does.
-    """
+               preference: Optional[Mapping[str, int]] = None, limit_tokens: Optional[int] = None) -> str:
+    """Price the receipt with each candidate; a held view retains its frame. Count my tellings, host facts and
+    emergencies separately from global unread words. Like ``untold_forms``, the bins, window and room count only
+    this walk's cuts: a child names inherited forms separately (``PARENT_LEVEL``). Nano without memory_read names
+    its reader even without cuts. ``preference`` holds the window and budget steps before ``start_saving`` took
+    more, else None. Name each bound only for its own cuts; ``limit_tokens`` is the preparation bound when the
+    route states no window."""
     names = None if tool_names is None else tuple(tool_names)
     counts = dict(level.steps)
     asked = set(counts) - set(_COLLAPSING)
@@ -1064,8 +1061,9 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
     if asked:
         took = dict(own.steps) if preference is None else {  # a preference counts my parent's forms too: not the window's
             step: count - sum(kind == step for kind, _ident in inherited_pairs(snapshot)) for step, count in preference.items()}
-        bounds = ([PARENT_LEVEL] if "sent" in forms else []) + ([f"the window ({window_tokens} tokens)"]
-                  if window_tokens is not None and {s for s, n in took.items() if n > 0} - set(_COLLAPSING) else []) + (
+        frame = f"the window ({window_tokens} tokens)" if limit_tokens is None else f"the {PREPARATION_LIMIT} of {limit_tokens} tokens"
+        bounds = ([PARENT_LEVEL] if "sent" in forms else []) + ([frame] if (window_tokens, limit_tokens) != (None, None)
+                  and {s for s, n in took.items() if n > 0} - set(_COLLAPSING) else []) + (
             [f"the {(budget_mode or mode).capitalize()} mode budget ({target_tokens} tokens)"] if level.by_budget else []) + (
             ["this first send's smaller view, preferred after a comparable request was refused"]
             if preference is not None else [])
@@ -1155,7 +1153,8 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     if kept is not None:
         target = context_budget.context_mode_limits(owner_mode, owner_mode, output_reserve)[0] if kept.by_budget else None
     window = int(window_tokens) if known_window and window_tokens else None
-    named = int(stated_window_tokens) if window is not None and stated_window_tokens else window  # as the note names it
+    limit, named = (window, None) if stated_window_tokens == 0 else (  # as the note and the fact name it; 0: none is stated
+        None, int(stated_window_tokens) if window is not None and stated_window_tokens else window)
     allowances = floor_allowances(window_tokens=window, output_reserve_tokens=reserve, non_memory_tokens=non_memory_tokens,
                                   target_tokens=None if kept is not None else target, calibration_ratio=ratio,
                                   work_room_levels=snapshot.spec.work_room_levels, boundary_tokens=boundary_tokens, target_input_only=owner_mode == "low" and mode == "low")
@@ -1179,7 +1178,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     asked_at = None  # the level a first send's soft ask (``start_saving``) walks on from, so its own cuts are named
     def softly(level):
         return dict(asked_at.steps) if asked_at is not None and level.steps != asked_at.steps else None
-    called = (id(snapshot), named, mode, target, lowered_from, owner_mode, repr(max_room))
+    called = (id(snapshot), named, limit, mode, target, lowered_from, owner_mode, repr(max_room))
     # A pure price of this snapshot and level, from this fit's memo when it keeps one. The memo also holds the owner
     # probe's NormalizedLevels, which keeps state: right only because its answer never depends on the levels it saw
     # before, and the memo belongs to one fit, on one thread, over one element table.
@@ -1194,7 +1193,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
         preference = softly(level)
         note = once(("note", called, names, level, repr(preference)), lambda: floor_note(
             level, window_tokens=named, mode=mode, target_tokens=target, lowered_from=lowered_from, tool_names=names,
-            budget_mode=owner_mode, max_room=max_room, snapshot=snapshot, preference=preference))
+            budget_mode=owner_mode, max_room=max_room, snapshot=snapshot, preference=preference, limit_tokens=limit))
         if reports_miss and (need := total(level, note)) > target:
             telling = " with my memory in its shortest tellings" if binds else ""
             note += (f"\n{mode.capitalize()}'s target ({target:,} {'input ' if binds else ''}tokens) is not met at this start: this request needs "
@@ -1237,7 +1236,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     level = select(level)
     facts = view_facts(snapshot, level, window_tokens=named, mode=mode, allowances=allowances,
                        target_tokens=target, lowered_from=lowered_from)
-    facts["floor"].update({"preference": soft} if (soft := softly(level)) is not None else {})
+    facts["floor"].update({name: fact for name, fact in (("preference", softly(level)), ("preparation_limit_tokens", limit)) if fact is not None})
     bound, note = allowances["margin"], receipt(level)
     facts["floor"]["ordinary_unfit"] = bound is not None and priced(ordinary_level(snapshot)) > bound
     facts["floor"]["target_missed"] = reports_miss and total(level, note) > target
