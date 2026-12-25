@@ -141,7 +141,7 @@ def _skill_env(drive_root: pathlib.Path, skill: Any, *, start: bool) -> Tuple[Di
     from ouroboros.config import SETTINGS_DEFAULTS
     from ouroboros.execution_domain import skill_state_dir  # managed: the work domain's own state folder
     from ouroboros.marketplace.isolated_deps import augment_env_for_skill_deps
-    from ouroboros.secret_masking import MASKED_SECRET_SETTING_KEYS, is_custom_secret_setting_key
+    from ouroboros.secret_masking import MASKED_SECRET_SETTING_KEYS, configured_secret_values, is_custom_secret_setting_key
     from ouroboros.skill_loader import grant_status_for_skill, skill_state_dir_path
     from ouroboros.tools.skill_exec import _grant_refusal, _scrub_env
 
@@ -152,10 +152,13 @@ def _skill_env(drive_root: pathlib.Path, skill: Any, *, start: bool) -> Tuple[Di
     env = _scrub_env(sorted(declared), (skill_state_dir if start else skill_state_dir_path)(drive_root, skill.name),
                      skill.name, granted_keys=list(grants.get("granted_keys") or []), drive_root=drive_root)
     named = {key.upper() for key in declared}
-    secrets = tuple(value for key, value in env.items() if value and key.upper() in named and (
+    delivered = {key: value for key, value in env.items() if key.upper() in named}
+    secrets = tuple(value for key, value in delivered.items() if value and (
         key.upper() in MASKED_SECRET_SETTING_KEYS
         or is_custom_secret_setting_key(key, known_setting_keys=SETTINGS_DEFAULTS)))
-    delivered = {key: value for key, value in env.items() if key.upper() in named}
+    # A list handed over whole (``MCP_SERVERS``, ``OUROBOROS_CONNECTIONS``) carries keys of its own.
+    secrets += tuple(value for value in (configured_secret_values() if delivered else ())
+                     if any(value in text for text in delivered.values()))
     digest = hashlib.sha256(json.dumps(delivered, sort_keys=True).encode()).hexdigest() if delivered else ""
     return (augment_env_for_skill_deps(env, pathlib.Path(skill.skill_dir)) if start else env), secrets, digest
 

@@ -697,6 +697,27 @@ def test_a_real_start_gets_its_skill_scripts_environment_and_nothing_undeclared(
     assert refused.value.mcp_unsent_joined is True
 
 
+@pytest.mark.parametrize("granted", [["MCP_SERVERS"], []], ids=["granted", "refused"])
+def test_the_tokens_inside_a_server_list_a_skill_receives_are_masked_in_its_own_servers_errors(tmp_path, monkeypatch, granted):
+    """``MCP_SERVERS`` is handed over whole: a server's error could tell the token of another server in it."""
+    from ouroboros.mcp_schema import _redact_error_text
+
+    settings = {"MCP_SERVERS": [{"id": "notes", "url": "https://notes.example/mcp", "auth_token": "inner-token-0123",
+                                 "headers": {"X-Team": "blue-team"}}], "OWNER_SECRET": "owner-secret-7890"}
+    monkeypatch.setattr(config, "load_settings", lambda *_a, **_k: settings)
+    monkeypatch.setattr("ouroboros.tools.skill_exec.skill_settings", lambda _read: settings)
+    monkeypatch.setattr("ouroboros.skill_loader.grant_status_for_skill", lambda *_a, **_k: {"granted_keys": granted})
+    skill = types.SimpleNamespace(name="lister", skill_dir=str(tmp_path),
+                                  manifest=types.SimpleNamespace(env_from_settings=["MCP_SERVERS"]))
+    env, secrets, _digest = skill_mcp._skill_env(tmp_path, skill, start=False)
+    assert ("inner-token-0123" in env.get("MCP_SERVERS", "")) is bool(granted)
+    assert secrets == (("inner-token-0123",) if granted else ())  # what was not sent is not masked
+    cfg = dataclasses.replace(mcp_client.parse_servers([{"id": "own", "transport": "stdio", "command": "/bin/echo"}])[0],
+                              secret_values=secrets)
+    told = _redact_error_text("401 for inner-token-0123 of blue-team", cfg)
+    assert ("inner-token-0123" not in told) is bool(granted) and "blue-team" in told
+
+
 @pytest.mark.parametrize("blocker", ["skill_disabled", "review_stale", "deps_missing", "skill_conflict:calendar"])
 @pytest.mark.parametrize("managed", [False, True])
 def test_a_start_rechecks_what_its_binding_checked(world, monkeypatch, blocker, managed):
