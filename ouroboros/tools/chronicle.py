@@ -948,7 +948,7 @@ _UNRESOLVED_ROW = {  # why an address names no stored row; never which rows stan
 
 
 @completed_local_read
-def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: int = 0, rows: bool = False,
+def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: int = 0, rows: Optional[bool] = None,
                  task_id: str = "", period: Any = None, source_ref: Any = None, start: int = 0, revision: str = "",
                  story: bool = False, fingerprint: str = "", owner_words: bool = False,
                  source: Any = None, version: Any = None, members: bool = False, words: Any = None, **bounds: Any) -> str:
@@ -963,6 +963,14 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
         "owner_words": owner_words or None, "members": members or None, "words": words, **bounds})
     if door is not None:
         return door
+    asked = [name for name, value in {"task_id": task_id, **bounds, "period": any(period.values()) if isinstance(
+        period, dict) else period}.items() if value]  # blank fillers ask for nothing
+    if asked and not rows:  # only rows take these, so a call that names one and no other reading asks for rows
+        if rows is None and not (node_id or source_ref or story or owner_words or members or words is not None or after_seq
+                                 or str(room_id) in {"*", "conversations", "late_reviews", "notes"}):
+            rows = True
+        else:  # an explicit false stands, a place's grant may bind it, and so does another reading: both are said
+            notes = [*notes, f"{', '.join(asked)} ignored: only rows=true takes them"]
     if (sum(bool(mode) for mode in (node_id, source_ref, rows, story, owner_words)) > 1
             or (story or owner_words) and room_id is not None):
         return _arg_error(ctx, "choose one mode: node_id, source_ref, rows=true, story=true, owner_words=true, "
