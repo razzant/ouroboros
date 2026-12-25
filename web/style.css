@@ -14419,6 +14419,14 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
     bottom: 0;
     height: calc(100% - var(--edge-row-measured, var(--composer-air, 24px)) - var(--edge-shorten, 0px));
 }
+/* On a dark room a garnet card glows through that edge and under the field, so there the feed ends at the row: the
+   room's own colour whole from its upper side down, clearing in the air above it, with nothing left to blur. */
+:root:not([data-theme="light"]) :is(#chat-input-area, .chat-input-area) > .room-edge[data-edge="tint"] {
+    --edge-tint: 1;
+    --edge-run: var(--space-3);
+    --edge-shorten: calc(-1 * var(--edge-run));
+}
+:root:not([data-theme="light"]) :is(#chat-input-area, .chat-input-area) > .room-edge:not([data-edge="tint"]) { display: none; }
 /* A room bar's capsules are the composer chips' glass in the dark theme (the capsule's veil over a blur of what passes
    under it), on the desk as on a phone; light keeps white capsules at the top as at the bottom. Panic keeps its ink
    readable on the glass over the reddest card by a light veil under it, still glass beside its neighbours. */

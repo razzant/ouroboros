@@ -461,9 +461,10 @@ def test_a_rooms_edge_is_two_shared_blur_planes_under_its_tint_clearing_toward_t
 
 
 # The owner's criterion for a room's edge: it does not reach past the capsules. At the top it ends at the bar's
-# capsules' lower side, at the bottom it starts at the composer's capsule row's upper side, in every state of the
-# composer (a staged attachment or reply grows the area above the row), within a sub-pixel. The references are the
-# visible capsules themselves (not the floating jump to latest), and there must be some.
+# capsules' lower side, at the bottom it starts at the composer's capsule row's upper side (in a dark room, where the
+# feed ends there, its clear end lies in the 12 px above), in every state of the composer (a staged attachment or reply
+# grows the area above the row), within a sub-pixel. The references are the visible capsules themselves (not the
+# floating jump to latest), and there must be some.
 EDGE_EXTENT = """() => {
     const bar = document.querySelector('#page-chat > .chat-page-header'), area = document.querySelector('#chat-input-area');
     const shown = n => n.getClientRects().length && getComputedStyle(n).visibility !== 'hidden';
@@ -471,7 +472,7 @@ EDGE_EXTENT = """() => {
         .filter(n => shown(n) && !n.closest('.rw-surface, .cx-shade'));
     const chips = [...area.querySelectorAll('.chat-toolbar-row > *')].filter(n => shown(n) && !n.matches('.chat-scroll-bottom-btn'));
     const nodes = host => [...host.querySelectorAll(':scope > .room-edge')].filter(shown).map(n => n.getBoundingClientRect());
-    return {capsules: capsules.length, chips: chips.length,
+    return {capsules: capsules.length, chips: chips.length, air: document.documentElement.dataset.theme === 'light' ? 0 : 12,
         capsulesEnd: Math.max(...capsules.map(n => n.getBoundingClientRect().bottom)),
         chipsStart: Math.min(...chips.map(n => n.getBoundingClientRect().top)),
         topEnd: Math.max(...nodes(bar).map(r => r.bottom)), bottomStart: Math.min(...nodes(area).map(r => r.top))};
@@ -482,7 +483,7 @@ def assert_edge_at_capsules(page, state):
     found = page.evaluate(EDGE_EXTENT)
     assert found["capsules"] and found["chips"], (state, found)
     assert abs(found["topEnd"] - found["capsulesEnd"]) <= 0.5, (state, 'the top edge ends at the capsules', found)
-    assert abs(found["bottomStart"] - found["chipsStart"]) <= 0.5, (state, 'the bottom edge starts at the capsule row', found)
+    assert abs(found["bottomStart"] + found["air"] - found["chipsStart"]) <= 0.5, (state, 'the bottom edge starts at the capsule row', found)
 
 
 @pytest.mark.parametrize("project_chat", [("chromium", "light", 1100), ("webkit", "dark", 390)], indirect=True)

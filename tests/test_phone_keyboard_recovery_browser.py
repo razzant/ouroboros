@@ -2317,7 +2317,8 @@ TYPING_ROOM = """id => {
     return {keyboard: document.body.classList.contains('keyboard-open'), bar: getComputedStyle(bar).position,
         area: getComputedStyle(area).position, roomTop: box(room).top, feedTop: box(feed).top, barBottom: box(bar).bottom,
         areaTop: box(area).top, newest: box(rows.at(-1)).bottom, staged: area.querySelectorAll('.attach-badge').length,
-        edges: [...area.querySelectorAll(':scope > .room-edge')].filter((el) => getComputedStyle(el).display !== 'none').length,
+        edges: [...area.querySelectorAll(':scope > .room-edge')].filter((el) => getComputedStyle(el).display !== 'none').map((el) => el.dataset.edge),
+        dark: document.documentElement.dataset.theme !== 'light',
         lines: field.value.split('\\n').length};
 }"""
 
@@ -2344,7 +2345,7 @@ def test_typing_keeps_the_floating_room_with_a_staged_file_and_a_long_draft(shel
     assert typing['keyboard'] and typing['staged'] == 1 and typing['lines'] == 3, typing
     assert typing['bar'] == 'absolute' and typing['area'] == 'absolute', ('both still float', typing)
     assert typing['feedTop'] <= typing['roomTop'] + 1 < typing['barBottom'], ('the feed runs under the bar', typing)
-    assert typing['edges'] == 3, ("the composer keeps its edge's three layers", typing)
+    assert typing['edges'] == (['tint'] if typing['dark'] else ['soft', 'deep', 'tint']), ('the composer keeps its edge', typing)
     assert abs(typing['newest'] - typing['areaTop']) <= 1.5, ('the newest message rests just above the composer', typing)
 
 

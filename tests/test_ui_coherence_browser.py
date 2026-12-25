@@ -126,12 +126,30 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
     page.evaluate("delete document.documentElement.dataset.windowChrome")
     assert two_steps_under_a_tint(chrome)["tint"]["height"] == pytest.approx(chrome_capsules, abs=1), (chrome_capsules, chrome)
     assert chrome["strip"] == "auto", chrome
-    # The composer's edge mirrors the bar's inside its area: the same nodes, the same steps, no press taken.
+    # The composer's edge stands on the same nodes inside its area, no press taken. Light mirrors the bar's steps from the
+    # capsule row down; in a dark room, where garnet would glow through them, the feed ends there: the room's colour
+    # whole, clearing in the 12 px above the row, and nothing blurred.
     area = page.locator("#chat-input-area")
-    composer = area.evaluate(edge)
-    assert composer["own"] == "none" and composer["background"] == "rgba(0, 0, 0, 0)", composer
-    assert all(piece["shown"] for piece in two_steps_under_a_tint(composer).values()), composer
-    assert composer["pieces"]["tint"]["height"] == pytest.approx(composer["bar"] - 24, abs=1), ('from the capsule row down', composer)
+
+    def composer_edge(found):
+        assert found["own"] == "none" and found["background"] == "rgba(0, 0, 0, 0)", found
+        shown = {name: piece for name, piece in found["pieces"].items() if piece["shown"]}
+        if not found["dark"]:
+            assert shown == two_steps_under_a_tint(found), found
+        assert not found["dark"] or list(shown) == ["tint"], found
+        assert shown["tint"]["events"] == "none", found
+        assert not found["dark"] or shown["tint"]["tint"] == "rgb(15, 15, 17)", ('the room whole', found)
+        return shown["tint"]["height"]
+
+    # Repaint in a theme with its colour transitions finished, so nothing after reads a colour on its way.
+    repaint = """theme => { document.documentElement.dataset.theme = theme;
+        for (const a of document.getAnimations()) if (a.constructor.name === 'CSSTransition') a.finish(); }"""
+    own = page.evaluate("document.documentElement.dataset.theme")
+    for theme, above in (("light", 0), ("dark", 12)):
+        page.evaluate(repaint, theme)
+        composer = area.evaluate(edge)
+        assert composer_edge(composer) == pytest.approx(composer["bar"] - 24 + above, abs=1), ('from the capsule row', composer)
+    page.evaluate(repaint, own)
     # With the keyboard up the room keeps both edges (owner 27.11, the keyboard's variant A): the top one still ends with
     # the bar, and the composer's stays drawn over the feed that passes under it. Only a phone has a keyboard room (a desk
     # window never takes one, keyboard_viewport.js), so the desk keeps its resting edges alone.
@@ -141,7 +159,7 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
         composer_typing = area.evaluate(edge)
         page.evaluate("document.body.classList.remove('keyboard-open')")
         assert keyboard["pieces"]["tint"]["height"] <= keyboard["bar"], keyboard
-        assert all(piece["shown"] for piece in two_steps_under_a_tint(composer_typing).values()), composer_typing
+        assert composer_edge(composer_typing), composer_typing
     backing = header.locator('.app-page-title-row').evaluate("""el => {
         const s = getComputedStyle(el), channels = s.backgroundColor.match(/[0-9.]+/g).map(Number);
         return {alpha: channels[3] ?? 1, blur: s.backdropFilter, shadow: s.boxShadow};
