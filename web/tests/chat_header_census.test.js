@@ -950,6 +950,11 @@ for (const [chatId, asPanel] of [[1, false], [7, true]]) {
                 assert.deepEqual([dots(), fx.status()], [shape, status]);
                 fx.census([], true, Infinity, room('idle'));
                 assert.deepEqual([dots(), fx.status()], [shape, status], 'and the next read says the same');
+                // The host had it all along: it starts no turn, its saved row ends the wait.
+                fx.state.history = [{ ...ASKED, chat_id: chatId, row_address: `row:${chatId}@a#1`, ingress_accepted: true, ingress_dispatched: true }];
+                await fx.instance.refreshHistory({ revision: 2 });
+                await fx.settle();
+                assert.deepEqual([dots(), fx.status()], ['', 'Online']);
             } finally { fx.instance.destroy(); restoreDom(fx.prior); }
         });
     }
@@ -969,6 +974,11 @@ for (const [chatId, asPanel] of [[1, false], [7, true]]) {
             assert.equal(dots(), 'moving');
             fx.handlers.get('quiz')({ ...question('other'), type: 'quiz', content: 'Which server?', chat_id: chatId });
             assert.equal(dots(), '', 'its question takes the place of the dots');
+            fx.close();
+            assert.equal(dots(), '', 'and keeps it while nobody can say whether it still stands');
+            fx.open();
+            fx.census([{ ...OTHER, chat_id: chatId }], true, Infinity, room('working'));
+            assert.equal(dots(), '');
             fx.handlers.get('quiz_state')({ type: 'quiz_state', task_id: 'other', quiz_id: 'q-other', state: 'answered', answered_index: 0 });
             assert.equal(dots(), 'moving', 'answered, it gives the place back');
             said(later);

@@ -6,7 +6,7 @@ import { MAX_QUIZ_OPTIONS } from './api_types.js';
 import { renderRoutingAnnotation, routingOptionLabel } from './routing_receipt.js';
 import { paintAttachmentOutcome } from './chat_attachments.js';
 import { nameProjectReference, projectReference } from './project_reference.js';
-import { ANSWERABLE_QUIZ_STATES, QUIZ_LIFECYCLE, questionMark, paintStatusText, questionStatusIsLocal, waitFacts, WAIT_FIELDS,
+import { ANSWERABLE_QUIZ_STATES, SETTLED_QUIZ_STATES, QUIZ_LIFECYCLE, questionMark, paintStatusText, questionStatusIsLocal, waitFacts, WAIT_FIELDS,
     normalizeQuiz, appendRecommendedBadge, renderOwnerAnswer, questionDeliveryPending, unknownDeliveryRemovable,
     dismissQuestionWords, questionChipWords, questionDetailsUnavailableWords, routingStatusWords, unreadQuestionWords,
     appendQuestionReplyControls, paintChosenAnswer, mountQuizStake, quizOptionWords } from './question_presentation.js';
@@ -59,7 +59,7 @@ const nowSource = () => ({ at: Date.now(), order: nextRevisionOrder() });
 const readSource = (at, order) => at === Infinity && order === undefined ? nowSource() : { at: at ?? -Infinity, order };
 // HTTP dispatch and live receipt share one page clock. Only callers without an order compare wall time.
 const beforeSource = (a, b) => a.order !== undefined && b.order !== undefined ? a.order < b.order : a.at < b.at;
-const settledQuizState = state => ['answered', 'closed', 'superseded'].includes(state);
+const settledQuizState = state => SETTLED_QUIZ_STATES.includes(state);
 
 function waitForCheck(read) {
     let timer;

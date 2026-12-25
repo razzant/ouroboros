@@ -84,6 +84,7 @@ const STATUS = {
 // answered/superseded — turns a card into a pure record). One JS home for both lists.
 export const QUIZ_LIFECYCLE = ['open', 'answered', 'expired_terminal', 'superseded', 'closed'];
 export const ANSWERABLE_QUIZ_STATES = ['open', 'expired_terminal'];
+export const SETTLED_QUIZ_STATES = ['answered', 'closed', 'superseded'];
 
 // Waiting needs positive evidence: the task's live wait record, or the original
 // required flag before any record exists. A resumed record or a closed bound ends it.
