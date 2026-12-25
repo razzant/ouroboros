@@ -56,7 +56,6 @@ def test_forwarding_refuses_unaddressable_tasks_before_mailbox_write(tmp_path, m
     import ouroboros.task_status as task_status
 
     writes = []
-    monkeypatch.setattr(core, "canonical_data_root", lambda _ctx: tmp_path)
     monkeypatch.setattr(task_status, "load_effective_task_result", lambda *_: stored)
     monkeypatch.setattr(mailbox, "write_task_message", lambda *_a, **_k: writes.append(1))
     result = _call(SimpleNamespace(drive_root=tmp_path), core._forward_to_worker, "missing-fixture", "hello")

@@ -36,18 +36,21 @@ class NavigationView:
         self.incomplete |= scan.incomplete
 
 
-def _matched_facts(inventory: CodeInventory, paths: list[str], deadline: float) -> tuple[list, bool]:
-    """Outline facts of the token-matched files, parsed now only for path-only entries.
+def _matched_facts(inventory: CodeInventory, paths: list[str], deadline: float,
+                   path_allowed: Callable | None) -> tuple[list, bool]:
+    """Outline facts of the token-matched files, parsed now only for path-only entries admitted once more.
 
-    Every row and every declaration of the name lie in such a file, so these facts
-    order rows as a whole-inventory parse would. True when the deadline stopped them.
+    Every collected row lies in such a file, so these facts order rows as a whole-inventory
+    parse would; a declaration in a file the scan skipped or never reached is not among them.
+    One refused by now stays path-only. True when the deadline stopped them.
     """
     root, wanted, facts = pathlib.Path(inventory.repo_root), set(paths), []
     for file in inventory.files:
         if file.path in wanted and file.disposition == "not_parsed":
             if time.monotonic() >= deadline:
                 return facts, True
-            file = ci._file_fact(root, root / file.path)
+            if path_allowed is None or path_allowed(root / file.path):
+                file = ci._file_fact(root, root / file.path)
         if file.path in wanted:
             facts.append(file)
     return facts, False
@@ -185,8 +188,8 @@ def inventory_view(inventory: CodeInventory, *, op: str, query: str = "", path: 
     if op in {"digest", "relevant_files", "symbols", "definition"}:
         coverage = Counter(f.disposition for f in scoped.files)
         view.notes.append(f"files in scope: {len(scoped.files)}; coverage: " + ", ".join(f"{k}={v}" for k, v in sorted(coverage.items())))
-        # A name_absent file cannot hold the queried outline name: complete, not a limit.
-        view.limits.extend(f"{k}: {v}" for k, v in sorted(coverage.items()) if k not in {"indexed", "name_absent"})
+        # A NAME_MISSES file cannot give the queried outline name: complete, not a limit.
+        view.limits.extend(f"{k}: {v}" for k, v in sorted(coverage.items()) if k not in {"indexed", *ci.NAME_MISSES})
         errors = sum(bool(f.syntax_error) for f in scoped.files)
         if errors:
             view.limits.append(f"syntax errors: {errors}; outline may be partial or unavailable")
@@ -237,13 +240,19 @@ def inventory_view(inventory: CodeInventory, *, op: str, query: str = "", path: 
             view.notes.append(f"syntactic callee position, not resolved binding; {scan.occurrences} token occurrences observed before caller filtering")
         if selector and op != "callees":
             # Collected rows stay whole; only their files' facts are extracted, on the same deadline.
-            matched, ordering_stopped = _matched_facts(inventory, scan.matched_paths, options["deadline"])
+            matched, ordering_stopped = _matched_facts(inventory, scan.matched_paths, options["deadline"], path_allowed)
+            # One refused or gone since its scan gives no outline: the count and the order say so without naming it.
+            lost = sum(f.disposition != "indexed" and not f.disposition.startswith("structural_unavailable")
+                       for f in matched)
             definitions = symbol_definitions(replace(inventory, files=matched), query)
+            # A walk or scan that stopped early may not have collected every token hit: a lower bound too.
+            count = f"at least {len(definitions)}" if view.incomplete or lost or ordering_stopped else len(definitions)
             competing = {f.path for f, _ in definitions}
-            view.notes.append(f"{len(definitions)} outline declarations share this name; selected file {selector}")
+            view.notes.append(f"{count} outline declarations share this name; selected file {selector}; "
+                              "count covers outlined token-hit files only")
             # Rank only; never drop competing-name evidence or synthesize aliases.
             likely = set()
-            current_paths = ImportCandidateLookup(f.path for f in universe.files)
+            selected = ImportCandidateLookup(f.path for f in universe.files if f.path == selector)
             for file in matched:
                 if time.monotonic() >= options["deadline"]:
                     ordering_stopped = True
@@ -252,10 +261,12 @@ def inventory_view(inventory: CodeInventory, *, op: str, query: str = "", path: 
                     if time.monotonic() >= options["deadline"]:
                         ordering_stopped = True
                         break
-                    if selector in import_candidates(spec, file.path, current_paths, file.language)[1]:
+                    if import_candidates(spec, file.path, selected, file.language)[1]:
                         likely.add(file.path)
                 if ordering_stopped:
                     break
+            if lost:
+                view.limits.append(f"ordering lacks {lost} unavailable file(s); partial heuristic order")
             if ordering_stopped:
                 view.limits.append("import candidate ordering time limit; partial heuristic order")
             scan.rows.sort(key=lambda r: (0 if r.path == selector else 1 if r.path in likely else 2 if r.path in competing else 3,

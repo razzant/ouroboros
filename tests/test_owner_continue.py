@@ -173,6 +173,13 @@ def test_the_opening_names_the_predecessors_tree_and_its_reader_without_counters
     ctx = SimpleNamespace(task_metadata=row["metadata"], _owner_directives=[])
     _initialize_owner_directives(ctx, [{"role": "user", "content": row["text"]}])
     assert [d["content"] for d in ctx._owner_directives] == ["Write the Friday report"], "the tree opens no owner door"
+    # Its own Continue had no helper, yet it may still decide the first task's results: the rule and that task are named.
+    workers.PENDING.clear()
+    write_task_result(tmp_path, row["id"], "cancelled", cancel_origin={"source": "snapshot_restore"})
+    again = admit_continuation(row["id"], action_nonce=NONCE)
+    text = next(task for task in workers.PENDING if task["id"] == again["successor_task_id"])["text"]
+    assert "It had no helpers of its own; task pred-1, which it continued, may have had some. No helper" in text, text
+    assert "integrate_subagent_patch(task_id=...)" in text and "Its helper tree" not in text
 
 
 @pytest.mark.parametrize("origin,reason_code,refusal", [

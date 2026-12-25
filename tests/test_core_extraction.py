@@ -208,8 +208,14 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # edit_text say in fewer words what they did, so the first request grows by nothing (ac4ea2f8... before).
     # Rolled for write_file alone: Python and JSON are checked on the repository roots only, and a person's former
     # version is kept by every file tool, not by this one (f67c17db... before).
+    # Rolled for read_file, write_file and edit_text: each fact once, where it is in time; what left stands in SYSTEM.md
+    # (artifact_store) or in the tool's own answer (the diff after an overwrite); 0 structure drift (a59299f1... before).
+    # Rolled for write_file alone: that the folder of results appears with its first file is back, in plain words; it is
+    # no repeat, for until then list_files finds no directory there (7e1727dd... before).
+    # Rolled for escalate alone: its first paragraph names the whole call, since it is called from the map of tools, and each
+    # field says its own fact once, in the first person; 0 structure drift (188089e1... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "a59299f11c76bbdf7cf1598ad5608119b81c4fbf55386ad60d2adfa377fc992d"
+        "b5127f3ea0f05e98abd958e799b3f601f2e534f75668384c3df1875058a1dd51"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

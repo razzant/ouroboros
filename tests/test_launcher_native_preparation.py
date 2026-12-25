@@ -24,7 +24,7 @@ def lifecycle(monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, '_await_generation_endpoint', lambda *a, **kw: 1)
     monkeypatch.setattr(launcher, '_update_server_process_record_port', lambda *a: None)
     monkeypatch.setattr(launcher, '_cleanup_recorded_server_group_for_pid', lambda *a: None)
-    monkeypatch.setattr(launcher, '_generation_port', None)
+    monkeypatch.setattr(launcher, '_generation_at', None)
     yield launcher, shutdown
     shutdown.set()
 
@@ -46,7 +46,7 @@ def test_preparation_finishes_before_any_http_readiness_probe(lifecycle, monkeyp
         spawned.set()
         return process
 
-    def health(port, timeout=None, abort_event=None, proc=None):
+    def health(port, timeout=None, abort_event=None, proc=None, **_where):
         assert spawned.is_set(), 'HTTP readiness probing started before native preparation ended'
         calls.append(('http', timeout))
         return True
@@ -66,7 +66,7 @@ def test_preparation_finishes_before_any_http_readiness_probe(lifecycle, monkeyp
         assert waiter.is_alive() and not calls and not result
         release.set()
         waiter.join(3)
-        assert result == [(True, 1)]
+        assert result == [(True, ('127.0.0.1', 1))]
         assert calls[0] == 'spawn' and ('http', None) in calls, 'the launcher probes its own child without a clock'
     finally:
         release.set(); shutdown.set()
@@ -175,7 +175,7 @@ def test_no_native_hook_reports_the_port_the_generation_proved(lifecycle, monkey
     launcher, shutdown = lifecycle
     monkeypatch.setattr(launcher, '_external_host_update', None)
     monkeypatch.setattr(launcher, '_wait_for_server', lambda *a, **kw: pytest.fail('the UI wait probes no port'))
-    monkeypatch.setattr(launcher, '_generation_port', 9876)
-    assert launcher._await_server_ready(1, shutdown, SimpleNamespace(is_alive=lambda: True)) == (True, 9876)
-    monkeypatch.setattr(launcher, '_generation_port', None)
-    assert launcher._await_server_ready(1, shutdown, SimpleNamespace(is_alive=lambda: False)) == (False, 1)
+    monkeypatch.setattr(launcher, '_generation_at', ('127.0.0.1', 9876))
+    assert launcher._await_server_ready(1, shutdown, SimpleNamespace(is_alive=lambda: True)) == (True, ('127.0.0.1', 9876))
+    monkeypatch.setattr(launcher, '_generation_at', None)
+    assert launcher._await_server_ready(1, shutdown, SimpleNamespace(is_alive=lambda: False)) == (False, None)

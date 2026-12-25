@@ -105,7 +105,8 @@ def test_refresh_test_and_call_show_every_nested_cause_and_keep_their_classifica
             "dynamic_provider": True, "mcp_call_not_sent": unsent,
             "operation_outcome": "completed_no_effect" if unsent else "unknown",
         }
-        assert result.text.endswith("\n\n⚠️ MCP_TOOL_ERROR: " + SHOWN)
+        assert (result.text if unsent else result.producer_text).endswith("\n\n⚠️ MCP_TOOL_ERROR: " + SHOWN)
+        assert ("The remote outcome is unknown" in result.text) is not unsent
     assert TOKEN not in json.dumps([refreshed, status, result.text])
 
 
@@ -115,7 +116,7 @@ def test_an_ordinary_failure_keeps_its_exact_text():
     expected = "RuntimeError: connection refused with <redacted:mcp-auth-token>"
     assert manager.refresh_server("svc")["error"] == expected
     assert manager.test_server(_good_server(id="svc"))["error"] == expected
-    assert manager._call_tool_result("mcp_svc__echo", {}).text.endswith("\n\n⚠️ MCP_TOOL_ERROR: " + expected)
+    assert manager._call_tool_result("mcp_svc__echo", {}).producer_text.endswith("\n\n⚠️ MCP_TOOL_ERROR: " + expected)
 
 
 @pytest.mark.parametrize("had_listing", [False, True])

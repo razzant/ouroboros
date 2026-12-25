@@ -43,6 +43,7 @@ def _own_data(tmp_path, monkeypatch):
 
 def test_a_queued_start_reads_as_queued_and_not_started(tmp_path, _own_data):
     from ouroboros.task_results import load_task_result
+    from ouroboros.tools.control_events import RETURN_PROMISE
     from ouroboros.tools.control_routing import _start_task
     from ouroboros.tools.control_task_results import _get_task_result
 
@@ -51,6 +52,8 @@ def test_a_queued_start_reads_as_queued_and_not_started(tmp_path, _own_data):
     assert out.startswith("Queued to start: separate task")
     task_id = ctx.event_queue.events[0]["task_id"]
     assert "Nothing to check" not in out and f"task {task_id} " in out
+    # What its caller has to know after a start, and only then: it is kept, and a refusal comes by itself (#1959).
+    assert "its whole assignment is saved" in out and RETURN_PROMISE in out
 
     stub = load_task_result(tmp_path, task_id)
     assert stub["promotion_admission"]["status"] == "emitted"
@@ -67,12 +70,10 @@ def test_a_queued_start_reads_as_queued_and_not_started(tmp_path, _own_data):
     assert "unknown or not yet registered" in _get_task_result(ctx, "never-promoted")
 
 
-def test_the_start_task_schema_says_what_its_receipt_says():
-    """The schema the mind reads before calling agrees with the answer (#1959's pair): the start is saved and
-    queued, a refusal comes back, and it is never "accepted"."""
+def test_the_start_task_schema_never_says_accepted():
+    """What the mind reads before calling promises no more than the answer: a start is saved and queued."""
     from ouroboros.tools.control import _START_TASK_DESCRIPTION
 
-    assert "The start is saved and queued at once; a refusal comes back to you" in _START_TASK_DESCRIPTION
     assert "accepted" not in _START_TASK_DESCRIPTION.lower()
 
 

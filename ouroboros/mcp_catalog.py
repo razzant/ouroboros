@@ -435,6 +435,11 @@ def call_answered(exc: BaseException) -> bool:
     return any(getattr(error, "mcp_server_answered", False) is True for error in _leaves(exc))
 
 
+# What a call that was handed over and brought no answer may have done: said of a timeout and of a lost connection alike.
+UNKNOWN_OUTCOME = ("The remote outcome is unknown: side effects may already have happened, and remote cancellation is not "
+                   "confirmed. Use the server-specific status/read tool, if available, to reconcile the operation before retrying.")
+
+
 def call_no_send(exc: BaseException, *, joined: bool) -> tuple[bool, bool]:
     """Project a failure's no-send evidence as (settled, exit unconfirmed); a reply contradicts either."""
     if call_answered(exc):

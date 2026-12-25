@@ -60,6 +60,13 @@
       ],
       "appointment_at": "2026-10-24T09:30:00+00:00",
       "live_wake_held": false,
+      "detail_notice": {
+        "code": "sleeping",
+        "template": "Sleeping until {time}.",
+        "values": {
+          "time": "09:30 (UTC+00:00)"
+        }
+      },
       "position": "Also on its own and in places",
       "position_short": "Also on its own and in places",
       "gloss": "When Ouroboros acts"
@@ -333,6 +340,13 @@
     ],
     "appointment_at": "2026-10-24T09:30:00+00:00",
     "live_wake_held": false,
+    "detail_notice": {
+      "code": "sleeping",
+      "template": "Sleeping until {time}.",
+      "values": {
+        "time": "09:30 (UTC+00:00)"
+      }
+    },
     "position": "Also on its own and in places",
     "position_short": "Also on its own and in places",
     "gloss": "When Ouroboros acts",
@@ -832,8 +846,8 @@
           }
         },
         "reason_code": "final_message",
-        "outcome_phase": "done",
         "outcome_final": true,
+        "outcome_phase": "done",
         "root_task_id": "214a31b6",
         "parent_task_id": "",
         "delegation_role": "",
@@ -985,8 +999,8 @@
           }
         },
         "reason_code": "final_message",
-        "outcome_phase": "done",
         "outcome_final": true,
+        "outcome_phase": "done",
         "root_task_id": "w-summary",
         "parent_task_id": "",
         "delegation_role": "",
@@ -1141,8 +1155,8 @@
           }
         },
         "reason_code": "final_message",
-        "outcome_phase": "done",
         "outcome_final": true,
+        "outcome_phase": "done",
         "root_task_id": "w-spoke",
         "parent_task_id": "",
         "delegation_role": "",
@@ -1685,8 +1699,8 @@
             }
           },
           "reason_code": "final_message",
-          "outcome_phase": "done",
           "outcome_final": true,
+          "outcome_phase": "done",
           "root_task_id": "214a31b6",
           "parent_task_id": "",
           "delegation_role": "",
@@ -1942,8 +1956,8 @@
             }
           },
           "reason_code": "final_message",
-          "outcome_phase": "done",
           "outcome_final": true,
+          "outcome_phase": "done",
           "root_task_id": "214a31b6",
           "parent_task_id": "",
           "delegation_role": "",

@@ -129,11 +129,16 @@ def record_observed_review_money(root: Any, task_id: str, invocation: dict, gate
 
     Keep this exact read-back for the existing terminal collector's retries. No output is acknowledged or retired.
     Ledger and custody are idempotent by run ID, including when the original worker or orphan sweep got there first.
+    Without a ``gateway`` the caller proved ``detail`` to be this host's own retained observation of that run: it is
+    not retained twice, and a run too busy to read raises before anything is collected. Past that read, money that
+    cannot be booked now stays owed as after any attach-only read: the answer comes with its cost disclosed and
+    unbooked, and the orphan pass books it later from the retained observation.
     """
     from ouroboros.delegate_collection import observe_run, record_terminal_money
     from ouroboros.delegate_custody_current import run
     from ouroboros.delegate_custody_usage import summary_of
     from ouroboros.execution_domain import same_engine
+    from ouroboros.review_seat_outcome import raise_review_read_contention
     from ouroboros.usage_accounting import UsageScope, usage_scope
 
     rid = invocation["run_id"]
@@ -141,19 +146,22 @@ def record_observed_review_money(root: Any, task_id: str, invocation: dict, gate
         entry = run(root, rid)
         if (entry is None or not entry.review_owned or entry.task_id != task_id
                 or entry.invocation_id != invocation.get("invocation_id") or not same_engine(gateway, entry)
-                or (entry.daemon_store_id and entry.daemon_store_id != getattr(gateway, "store_identity", ""))
+                or (gateway is not None and entry.daemon_store_id
+                    and entry.daemon_store_id != getattr(gateway, "store_identity", ""))
                 or summary_of(detail).get("contentWithheld")):
             return False
         if entry.settled:
             return entry.ledger_recorded
         # Save the verified detail (not a usage/event projection) before even a fallible monetary write.
         try:
-            observe_run(root, entry, detail)
+            if gateway is not None:
+                observe_run(root, entry, detail)
         except Exception:
             log.warning("Review terminal observation was not retained for %s", rid, exc_info=True)
         with usage_scope(UsageScope()):
             return record_terminal_money(root, entry, detail)["ledger_recorded"]
-    except Exception:
+    except Exception as exc:
+        raise_review_read_contention(exc, enabled=gateway is None)
         log.warning("Review terminal money remains owed for %s", rid, exc_info=True)
         return False
 

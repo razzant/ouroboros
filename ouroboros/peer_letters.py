@@ -14,7 +14,7 @@ that publication fact; an open one is asked again unread, ``open_again``) and fi
 (``prepare_letter_reply``) and a sender's answer to a question (``answer_refusal``); a letter itself meets that
 reading once, as its prepared operation (``check_peer_assignment``). My human's words never leave on their own
 (``takes_no_live_input``). The sender sees the state, a published question and only the answer admitted for its link
-(``letter_result``), or that such words are held now and why (``stamp_hold``); its Stop reads the state alone
+(``disclosed_letter_result``), or that such words are held now and why (``stamp_hold``); its Stop reads the state alone
 (``letter_state_only``); never the room, the events, my human's questions or a final that was not admitted. Work a
 letter began keeps its link and agent author in what it starts (``CARRIED``), spends only that letter's money
 (``related_money``) and starts no separately billed work (``separate_work_refusal``).

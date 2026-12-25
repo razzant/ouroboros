@@ -348,7 +348,7 @@ def test_cloudru_chat_uses_the_public_api_compression_policy(isolated, monkeypat
     monkeypatch.setattr("ouroboros.llm.fetch_cloudru_pricing", lambda **_kwargs: {})  # catalogue I/O is not under test
     monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "synthetic-cloud-key")
     monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_BASE_URL", base)
-    _, (message, usage) = _chat("cloudru::vendor/model", "sync")
+    _, (message, usage) = _chat("cloudru::vendor/model")
     [request] = sent
     assert message["content"] == "ok" and usage["provider"] == "cloudru"
     assert str(request.url) == base + "/chat/completions"

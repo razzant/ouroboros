@@ -55,7 +55,7 @@ def test_equal_evidence_fields_cannot_revive_changed_owner_authority(tmp_path, m
     assert text == ANSWER and current is not old
     assert current.acceptance_binding["authoritative"] is False
     assert current.acceptance_binding["stale_evidence"] is True
-    assert "STALE-EVIDENCE NOTICE" in usage["terminal_host_notice"]
+    assert "may be out of date" in usage["terminal_host_notice"]
 
 
 @pytest.mark.parametrize("answer", [ANSWER, " \n"])
@@ -168,7 +168,7 @@ def test_unreadable_exact_child_decision_stays_unknown_beside_the_answer(tmp_pat
         ctx.accumulated_usage.update(execution_status="failed", reason_code="round_limit")
         text, usage, returned = loop_mod._forced_fallback_result(ctx, trace, ANSWER, "round_limit", host_words=False)
         assert returned["forced_finalization"]["evidence_current"] is False
-        assert "STALE-EVIDENCE NOTICE" in usage["terminal_host_notice"]
+        assert "may be out of date" in usage["terminal_host_notice"]
     else:
         text, usage, returned = loop_mod._no_tool_final_answer(
             ANSWER, ctx, trace, registry, queue.Queue(), set(), lambda _text: None, explicit_candidate=rail == "stop")

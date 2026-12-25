@@ -1,7 +1,7 @@
-// Neutral route-editor primitives shared by Available subagents and Review
-// lanes. Semantic owners keep their own schemas: reviewer rows serialize
-// `api_chat` + `profile_id`; task actors serialize `api_model` +
-// `credential_profile_id`.
+// Neutral route-editor primitives shared by the agents catalog, Models, setup and
+// the composer's model list. An agent's row is saved as `api_model` or
+// `agent_session`, a pinned account as `credential_profile_id`; the older
+// `api_chat` and `profile_id` are only read.
 
 import { accountRows, accountName, accountModelUnsupported } from './claudexor_status_store.js';
 import { formatRelativeAge } from './ui_helpers.js';

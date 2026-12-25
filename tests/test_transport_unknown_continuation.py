@@ -255,7 +255,7 @@ def test_an_ending_without_a_pause_names_the_lost_answer_beside_exact_bytes(tmp_
         assert text == "Exact retained answer."
     notice = usage["terminal_host_notice"]
     assert notice.count("1 lost answer; unreported cost remains unknown.") == 1 and "lost answer" not in text
-    assert ("STALE-EVIDENCE NOTICE" in notice) is (ending == "stale")
+    assert ("may be out of date" in notice) is (ending == "stale")
     assert usage["_pending_transport_outcome"]["physical_attempt_id"] == "lost"
 
 

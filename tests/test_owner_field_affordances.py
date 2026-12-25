@@ -102,7 +102,7 @@ def test_the_registered_tool_requires_a_name_and_refuses_an_unnamed_call(tmp_pat
     assert parameters["required"] == ["objective", "title"]
     title = parameters["properties"]["title"]
     assert "default" not in title and "If omitted" not in title["description"]
-    assert "owner sees on its card" in title["description"]
+    assert "my human sees on its card" in title["description"]
     args = {"objective": "Work order: audit chat rows."}
     assert list(Draft7Validator(parameters).iter_errors(args))
 

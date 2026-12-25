@@ -28,9 +28,11 @@ def returned_ids(receipt: dict) -> set[str]:
 def return_read_gap(exc: Exception) -> bool:
     """The selected return's policy: a store that did not answer is not evidence of absence."""
     from ouroboros.store import StoreError
+    from ouroboros.usage_ledger import UsageLockUnavailable
     from supervisor.schedule_occurrence import unanswered_read
 
-    return isinstance(exc, StoreError) or unanswered_read(exc)
+    return (isinstance(exc, StoreError) or unanswered_read(exc)
+            or isinstance(exc, UsageLockUnavailable) and exc.reason == "contention")  # the money store's own word for busy
 
 
 def require_return_read_answer(exc: Exception) -> bool:
@@ -67,7 +69,7 @@ def _retry_return_read(waiting, task_id, until, operation, /, *args, **kwargs):
             over = time.monotonic() >= until if until and waiting is not None else looks > 1
             if over or not return_read_gap(exc) or until and isinstance(exc, JsonDamaged):
                 raise
-            if waiting is not None and not waiting("saved_work" if until else "unreadable", f"saved work task:{task_id}: {exc}"):
+            if waiting is not None and not waiting("saved_work", f"saved work task:{task_id}: {exc}"):
                 if until:
                     raise RestoreStopped(task_id) from exc
                 raise

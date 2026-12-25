@@ -42,7 +42,7 @@ def test_usage_ledger_rejects_an_impossible_measurement_density(density):
 
 
 def test_the_physical_context_of_a_main_fit_carries_its_density():
-    from ouroboros.context_fit import MainFitDisposition, MainFitMeasurement
+    from ouroboros.context_measurement import MainFitDisposition, MainFitMeasurement
     from ouroboros.loop_model_call import _physical_context_for_fit
 
     measurement = MainFitMeasurement(

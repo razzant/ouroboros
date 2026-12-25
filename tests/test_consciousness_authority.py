@@ -824,7 +824,7 @@ def test_campaign_keeps_the_origin_and_its_cycle_tasks_inherit_it(tmp_path, monk
     queue.enqueue_evolution_task_if_needed()
     assert pending == [] and state.load_state()["evolution_cycle"] == 1
     paused = evolution_lifecycle._read_evolution_campaign()
-    assert paused["status"] == "paused" and paused["pause_reason"] == "its next cycle was not admitted (consciousness_allowance_exhausted)"
+    assert paused["status"] == "paused" and paused["pause_reason"] == "consciousness_allowance_exhausted"
     assert len(sent) == 1 and sent[0] == "Evolution is paused: its next cycle was not admitted."  # the code: its notice
     assert not state.load_state().get("evolution_mode_enabled")
 
@@ -865,10 +865,10 @@ def test_the_owners_start_adopts_a_paused_consciousness_campaign(tmp_path):
     queue.init(tmp_path)
     origin = {"initiator": "consciousness", "usage_category": "consciousness_task", "consciousness_autonomy": "full"}
     campaign = evolution_lifecycle.start_evolution_campaign("Improve", source="agent_tool", origin=origin)
-    campaign["status"], campaign["pause_reason"] = "paused", "admission_refused:consciousness_allowance_exhausted"
+    campaign.update(status="paused", pause_reason="consciousness_allowance_exhausted", pause_detail="")
     assert evolution_lifecycle._write_evolution_campaign(campaign) is True
     adopted = evolution_lifecycle.start_evolution_campaign("", source="owner_chat")
-    assert adopted["status"] == "active" and adopted["adopted_by_owner_at"] and "pause_reason" not in adopted
+    assert adopted["status"] == "active" and adopted["adopted_by_owner_at"] and not {"pause_reason", "pause_detail"} & set(adopted)
     assert not any(key in adopted for key in origin)
     assert ca.consciousness_origin_metadata(adopted) == {"work_kind": "owner"}
     # The function's own default source is the owner too (grok round 4).

@@ -8,7 +8,8 @@ invalid-interval gaps, a room's appearance gaps, the frozen consolidation cursor
 
 Two paths recheck the same predicate. Sound word postings (``dialogue_word_index``) supply posting hits,
 edited rows and rows not yet posted, intersected with the room's probes and opening rows when scoped.
-Their bodies are fetched in short pages. Without usable postings or past ``RECHECK_BOUND``, the reader
+A period and Main's chats are checked on stored columns first; the bodies left are fetched in short pages,
+each judged before the next. Without usable postings or past ``RECHECK_BOUND``, the reader
 scans the captured stream or the scoped room's indexed candidates, not a recent sample. The header names
 which path answered; coverage gaps limit what either path can claim.
 
@@ -60,6 +61,10 @@ VOICES = ("owner",)
 OWNER_ACCOUNTS_UNREAD = "owner accounts unreadable: no place row is labelled as my human's"
 SPEAKER_WORDS = {"owner": "my human", "host": "host"}  # the mind's labels for those field speakers
 _CHUNK = 500  # SQL variables one statement names
+_BODIES = 200  # bodies one read takes (``dialogue_store.iter_probes``' page), judged before the next read
+# What a period and Main's chats are checked on: columns stored before the body, which stays unread.
+_FACTS = ("SELECT json_group_array(json_array(seq, ts, chat_id)) FROM dialogue WHERE stream='chat' "
+          "AND seq IN (SELECT value FROM json_each(?))")
 # The owner-facing sentence of ``chat_history``'s ``words`` (tools/control.py), beside the reader it describes.
 WORDS_DESCRIPTION = (
     "Each item is one alternative (any may match): word prefixes that must all occur, in any order, in one field "
@@ -89,15 +94,17 @@ def check_arguments(words: Any, *, search: str = "", room_id: Any = "", voice: s
     if words is None or words == []:
         if words == []:
             parse(words)  # the empty query's own message
-        given = [name for name, value in (("room_id", room_id), ("voice", voice), ("order", order))
+        given = [f"{name}={value!r}" for name, value in (("room_id", room_id), ("voice", voice), ("order", order))
                  if str(value if value is not None else "").strip()]
         if given:
-            raise ValueError(f"{', '.join(given)} {'go' if len(given) > 1 else 'goes'} with words=[…]; "
-                             "the substring search takes none of them")
+            raise ValueError(f"{', '.join(given)} {'apply' if len(given) > 1 else 'applies'} only with words=[…] "
+                             "(beginnings of words, given in place of search); without words the latest rows of every "
+                             "room and speaker are read (offset goes further back), narrowed by search, dates, transport "
+                             "and actor")
         return None, None
     if str(search or ""):
         raise ValueError("words and search exclude each other: words=[…] matches word prefixes within one field, "
-                         "search=\"…\" keeps the old substring filter; give one")
+                         "search=\"…\" keeps the old substring filter; one call takes one of them")
     if str(voice or "") not in ("", *VOICES):
         raise ValueError(f"voice is {' or '.join(VOICES)} (omit it for every speaker); got {voice!r}")
     if str(order or "") not in ("", *ORDERS):
@@ -107,6 +114,22 @@ def check_arguments(words: Any, *, search: str = "", room_id: Any = "", voice: s
 
     chat_history_filter(filters or {}, "")
     return query, room
+
+
+def refusal_problems(ctx: Any, refused: ValueError, words: Any, room_id: Any) -> List[str]:
+    """``check_arguments``'s refusal for this caller, with the call that reads one room's rows without ``words``."""
+    from ouroboros.tools.arg_feedback import repair_call_available
+
+    problems = [str(refused)]
+    if not words and repair_call_available(ctx, "memory_read"):
+        try:
+            room = _room(room_id)
+        except ValueError as address:
+            return [*problems, str(address)]
+        if room is not None:
+            problems.append(f"one room's rows without words: memory_read(room_id='{room}', rows=true), from the first "
+                            "stored row on, with period={'from': …, 'to': …} for the dates")
+    return problems
 
 
 def capture_coverage(memory: Any, *, upper: int, imported: Mapping[str, Any], matched: int,
@@ -203,7 +226,7 @@ def _text_revision(root: pathlib.Path) -> int:
 
 
 def _scan(memory: Any, room: Optional[int], keep: Callable[[Dict[str, Any]], bool], *, resolver=None,
-          query: Optional[WordQuery] = None) -> Dict[str, Any]:
+          query: Optional[WordQuery] = None, period=None) -> Dict[str, Any]:
     """Recheck a capture against the room rule and exact predicate; use bounded postings when they cover it."""
     from ouroboros import chat_chain, dialogue_store as ds
     from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
@@ -213,6 +236,10 @@ def _scan(memory: Any, room: Optional[int], keep: Callable[[Dict[str, Any]], boo
     imported = ds.range_coverage(root, "chat", upper=upper)
     shown: set = set()
     source, admits = ds.iter_rows(root, "chat", upper=upper), None
+
+    def wanted(row: Dict[str, Any]) -> bool:
+        return not is_a2a_chat_id(row.get("chat_id")) and keep(row) and (admits is None or admits(row))
+
     if room is not None:
         from heapq import merge
 
@@ -223,18 +250,15 @@ def _scan(memory: Any, room: Optional[int], keep: Callable[[Dict[str, Any]], boo
             keys, openings, admits, _ = chat_chain.room_keys(root, room, upper=upper, gaps=shown,
                                                              strict=True, resolver=resolver)
         if query is not None:
-            indexed = _posted(memory, query, scope=(keys, openings), upper=upper)
+            indexed = _posted(memory, query, wanted, period=period, scope=(keys, openings), upper=upper)
             if indexed is not None and not indexed.get("handover"):
-                pairs = [(seq, row) for seq, row in indexed["pairs"]
-                         if not is_a2a_chat_id(row.get("chat_id")) and keep(row) and admits(row)]
-                return {"pairs": pairs, "path": indexed["path"], "coverage": capture_coverage(
-                    memory, upper=upper, imported=imported, matched=len(pairs), shown=shown)}
+                return {**indexed, "coverage": capture_coverage(
+                    memory, upper=upper, imported=imported, matched=len(indexed["pairs"]), shown=shown)}
         source = merge(ds.iter_probes(root, "chat", keys, upper=upper), sorted(openings.values(), key=lambda r: r.seq),
                        key=lambda r: r.seq)
     pairs, previous = [], None
     for entry in source:
-        if entry.seq != previous and not is_a2a_chat_id(entry.row.get("chat_id")) and keep(entry.row) and (
-                admits is None or admits(entry.row)):
+        if entry.seq != previous and wanted(entry.row):
             pairs.append((entry.seq, entry.row))
         previous = entry.seq
     coverage = capture_coverage(memory, upper=upper, imported=imported, matched=len(pairs), shown=shown)
@@ -242,35 +266,70 @@ def _scan(memory: Any, room: Optional[int], keep: Callable[[Dict[str, Any]], boo
             "path": "scan of every row" if room is None else f"scan of room {room}"}
 
 
-def _posted(memory: Any, query: WordQuery, *, scope=None, upper: Optional[int] = None) -> Optional[Dict[str, Any]]:
-    """Candidate coordinates of one capture, optionally intersected with the room's probes and opening rows,
-    then their original rows in pages, each its own short read. ``None``: no sound postings here; ``{"handover":
-    True}``: more candidates than ``RECHECK_BOUND``. In both cases the caller scans."""
+def _posted(memory: Any, query: WordQuery, keep: Callable[[Dict[str, Any]], bool], *, period=None, scope=None,
+            upper: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """The rows ``keep`` accepts among one capture's candidates. The room (its probes and opening rows) and the
+    period narrow the candidates first; the bodies left are read in pages, each its own short read, judged before
+    the next. ``None``: no sound postings here; ``{"handover": True}``: more candidates than ``RECHECK_BOUND``.
+    In both cases the caller scans."""
     from ouroboros import dialogue_store as ds, dialogue_word_index as dwi
 
     root = pathlib.Path(memory.drive_root)
     upper = ds.stream_end(root, "chat") if upper is None else upper
     imported = ds.range_coverage(root, "chat", upper=upper) if scope is None else None
+    keys, openings = scope if scope is not None else ((), ())
+    main = ("chat_id", None) in keys  # only Main shows chat-less rows; its keys name all it shows, without openings
     with ds.transaction(root, write=False) as conn:
         found = dwi.candidates(conn, query, upper=upper, limit=RECHECK_BOUND)
-        if scope is not None and found and not found.more and found.seqs:
-            keys, openings = scope
+        if scope is not None and not main and found and not found.more and found.seqs:
             matching_probes = ds._probe_seqs(conn, "chat", keys, before=upper, only=found.seqs)
             found = found._replace(seqs=[seq for seq in found.seqs if seq in matching_probes or seq in openings])
     if found is None:
         return None
     if found.more:  # collection stopped past the bound: the scan answers whole
         return {"handover": True}
+    seqs = found.seqs
+    if main or period is not None:
+        seqs = _possible(root, seqs, period, keys if main else (), upper)
     pairs: List[Tuple[int, Dict[str, Any]]] = []
-    for at in range(0, len(found.seqs), _CHUNK):
-        chunk = found.seqs[at:at + _CHUNK]
-        with ds.transaction(root, write=False) as conn:  # a page a read: never one transaction for the fetch
-            page = ds._page(conn, f"WHERE stream='chat' AND seq IN ({','.join('?' * len(chunk))})", tuple(chunk))
-        pairs += [(entry.seq, entry.row) for entry in (ds._row(record) for record in ds._decoded(page))]
+    for at in range(0, len(seqs), _BODIES):  # a page a read: never one transaction for the fetch, nor two pages held
+        pairs += [(seq, entry.row) for seq, entry in ds.rows_at(root, "chat", seqs[at:at + _BODIES]).items()
+                  if keep(entry.row)]
     coverage = (capture_coverage(memory, upper=upper, imported=imported, matched=len(pairs))
                 if imported is not None else None)
     return {"pairs": pairs, "coverage": coverage,
             "path": f"postings ({found.posted} posted, {found.dirty} edited, {found.uncovered} not yet posted)"}
+
+
+def _possible(root: pathlib.Path, seqs: List[int], period: Optional[Callable[[Any], bool]], keys: Any,
+              upper: int) -> List[int]:
+    """The candidates that the period and Main (its probe ``keys``; none for another reader) can hold by their stored
+    time and chat; no body is read. Main's chats are compared here and only the other rows are probed, as in
+    ``chat_chain._timed_probes``: a probe of every chat for every candidate costs their product."""
+    from ouroboros import dialogue_store as ds
+
+    def inside(stamp: Any) -> bool:
+        try:
+            return period is None or period(stamp)
+        except Exception:  # undecided by its stamp: the row's own check decides (``chat_chain.dated_rows``)
+            return True
+
+    chats = {value for column, value in keys if column == "chat_id"}
+    bridges = {value for column, value in keys if column == "telegram_inbound_chat"}
+    others = [key for key in keys if key[0] not in ("chat_id", "telegram_inbound_chat")]
+    possible: List[int] = []
+    for at in range(0, len(seqs), _CHUNK):
+        with ds.transaction(root, write=False) as conn:
+            facts = conn.execute(_FACTS, (json.dumps(seqs[at:at + _CHUNK]),)).fetchone()[0]
+        held = {seq: chat for seq, stamp, chat in json.loads(facts) if inside(stamp)}
+        rest = {seq: chat for seq, chat in held.items() if keys and chat not in chats}
+        if rest:
+            probes = [("telegram_inbound_chat", chat) for chat in bridges.intersection(rest.values())] + others
+            with ds.transaction(root, write=False) as conn:
+                reached = ds._probe_seqs(conn, "chat", probes, before=upper, only=rest)
+            held = {seq: chat for seq, chat in held.items() if seq not in rest or seq in reached}
+        possible += sorted(held)
+    return possible
 
 
 def _snapshot(coverage: Mapping[str, Any], query: Mapping[str, Any],
@@ -628,11 +687,11 @@ def search(memory: Any, query: WordQuery, *, room: Optional[int], voice: str = "
     Project, a place), resolved by the room rule before counting and paging; the mind's reads keep every row."""
     from ouroboros.chat_chain import ROOM_RULE_GAPS, format_address, row_address, source_row_id
     from ouroboros.dialogue_provenance import owner_speech, row_author
-    from ouroboros.memory import chat_history_filter, normalized_chat_history_query
+    from ouroboros.memory import chat_history_filter, chat_history_period, normalized_chat_history_query
     from ouroboros.room_appearances import GAP_DETAILS
 
     root = pathlib.Path(memory.drive_root)
-    exact = chat_history_filter(filters, "")
+    exact, period = chat_history_filter(filters, ""), chat_history_period(filters)
     notes: List[str] = []
     gaps_extra: List[str] = []
     lineage, lineage_note = _lineage(root)
@@ -661,14 +720,12 @@ def search(memory: Any, query: WordQuery, *, room: Optional[int], voice: str = "
         return bool(matched)
 
     newest = order != "oldest"
-    read = _posted(memory, query) if room is None else None
+    read = _posted(memory, query, judge, period=period) if room is None else None
     handover = (read or {}).get("handover")
     resolver = room_rule_sources(root) if room is not None else None
     scope_gap = resolver.gap if isinstance(resolver, _UnavailableWorkRooms) else ""
-    if read is not None and not handover:
-        read["pairs"] = [(seq, row) for seq, row in read["pairs"] if judge(row)]
-    else:
-        read = _scan(memory, room, judge, resolver=resolver, query=query)
+    if read is None or handover:
+        read = _scan(memory, room, judge, resolver=resolver, query=query, period=period)
         if handover:
             read["path"] += f": more posting candidates than the re-check bound of {RECHECK_BOUND}"
     coverage = read["coverage"]

@@ -294,3 +294,37 @@ def test_a_wrapped_card_foot_parts_its_rows_so_finger_targets_never_overlap(engi
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.ui_browser
+@pytest.mark.parametrize('engine', ['chromium', 'webkit'])
+def test_a_finger_on_a_folders_name_downloads_it_and_beside_the_name_opens_its_files(engine):
+    """A disclosure's line takes a finger over all of it (ui.css "Touch reach"); the folder's own link stands above."""
+    from playwright.sync_api import sync_playwright
+
+    server = _serve()
+    try:
+        with sync_playwright() as playwright:
+            browser = getattr(playwright, engine).launch()
+            try:
+                page = browser.new_page(viewport={'width': 390, 'height': 800}, has_touch=True)
+                page.goto(f'http://127.0.0.1:{server.server_port}/')
+                hits = page.evaluate("""async () => {
+                    const { projectResultArtifacts, resultFilesItemHtml } = await import('/web/modules/result_files.js');
+                    const files = [{ name: 'a.html', relpath: 'site/a.html', size: 1, status: 'ready' }];
+                    const site = { name: 'site.zip', files: 1, size: 1, available: true };
+                    document.documentElement.classList.add('ouro-ui');  // as every page of the product
+                    const host = document.createElement('div');
+                    host.innerHTML = resultFilesItemHtml({ resultArtifacts: projectResultArtifacts('t', files, { site }) });
+                    document.body.prepend(host);
+                    const row = host.querySelector('summary'), link = row.querySelector('a[href*="archive=site"]');
+                    const at = (el, part) => { const r = el.getBoundingClientRect();
+                        return document.elementFromPoint(r.left + part * r.width, r.top + r.height / 2)?.closest('a, summary')?.tagName; };
+                    return [matchMedia('(pointer: coarse)').matches, at(link, 0.5), at(row, 0.9)];
+                }""")
+                assert hits == [True, 'A', 'SUMMARY']
+            finally:
+                browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()

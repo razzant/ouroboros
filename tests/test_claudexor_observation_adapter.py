@@ -247,6 +247,48 @@ def test_a_retryable_refusal_is_a_hole_and_a_plain_one_is_not():
     assert wake.reason == "unobserved" and wake.hole is not None, "a retryable refusal of the pass is a hole, not a verdict"
 
 
+@pytest.mark.parametrize("door", ["handshake", "get_run"])
+@pytest.mark.parametrize(("failure", "status", "code"), [
+    ("ConnectError", None, "daemon_unreachable"),
+    ("RemoteProtocolError", None, "daemon_unreachable"),
+    ("ReadTimeout", None, "observation_read_timeout"),
+    ("", 503, ""),
+    ("ReadError", 401, ""),
+    ("ReadTimeout", 404, ""),
+    ("ReadError", 200, ""),
+])
+def test_only_a_read_that_received_nothing_is_unanswered(tmp_path, monkeypatch, door, failure, status, code):
+    """Once a status arrived the engine has spoken: a busy 503, a refusal or a success whose body then broke is an
+    answer, though the first and the last are also holes an observer may read again. The real client over a broken wire."""
+    import httpx
+
+    def cut():
+        yield b"{"
+        raise getattr(httpx, failure)("fixture")
+
+    def respond(_request):
+        if status is None:
+            raise getattr(httpx, failure)("fixture")
+        return httpx.Response(status, content=cut()) if failure else httpx.Response(status, json={"code": "daemon_busy"})
+
+    gateway, _asked = _wired(tmp_path, monkeypatch, [[]])
+    gateway._client.close()
+    gateway._client = httpx.Client(base_url="http://127.0.0.1:1", transport=httpx.MockTransport(respond))
+    with pytest.raises(ClaudexorUnavailable) as caught:
+        gateway.handshake() if door == "handshake" else gateway.get_run("run-a")
+    assert (caught.value.status_code, obs.unanswered_code(caught.value)) == (status or 0, code)
+
+
+def test_an_engine_that_was_never_discovered_is_unanswered_and_a_local_fault_is_not(tmp_path):
+    from ouroboros.gateways.claudexor import discover_daemon
+
+    with pytest.raises(ClaudexorUnavailable) as absent:
+        discover_daemon(tmp_path)
+    assert obs.unanswered_code(absent.value) == "daemon_not_discovered"
+    for fault in (ClaudexorUnavailable("daemon_descriptor_changed", "it moved"), OSError("disk"), TimeoutError()):
+        assert obs.unanswered_code(fault) == ""
+
+
 def test_a_double_without_the_seam_or_a_handshake_is_unsupported_without_a_request():
     class Bare:
         engine_version = "9.9.9"

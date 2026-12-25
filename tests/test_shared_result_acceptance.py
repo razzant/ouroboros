@@ -1023,7 +1023,7 @@ def test_a_successors_acceptance_names_its_unwritten_verdict(tmp_path, monkeypat
 def test_continue_and_the_tool_tell_apply_verify_accept_and_reject_apart():
     from ouroboros.owner_continue import work_order_text
 
-    text = work_order_text("pred", "owner_restart", {})
+    text = work_order_text("pred", "owner_restart", {}, tree_note="Its helper tree: A (completed).")
     assert "can be applied or verified" in text and "accepted as it stands when it is a shared result" in text, text
     assert "or rejected" in text and "can be accepted or rejected" not in text, text
     description = next(entry.schema for entry in get_tools() if entry.name == "integrate_subagent_patch")["description"]

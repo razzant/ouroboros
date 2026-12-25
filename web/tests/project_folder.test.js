@@ -381,7 +381,7 @@ test('the typed folder-check 503 leaves the choice unchanged without readback or
     assert.deepEqual(h.reads, ['room']);
     assert.deepEqual(h.writes, [['room', { action: 'clear', expected: 'before' }]]);
     assert.equal(h.dialog().querySelector('[data-pf-save]').disabled, false);
-    assert.equal(h.dialog().querySelector('[data-pf-error] [data-i18n-authored]').textContent, error);
+    assert.equal(h.dialog().querySelector('[data-pf-error] [data-i18n-server]').textContent, error);
     h.dialog().querySelector('[data-pf-cancel]').emit('click');
     assert.equal(await answer, false);
     assert.equal(h.doc.getElementById('toast-stack'), null);
