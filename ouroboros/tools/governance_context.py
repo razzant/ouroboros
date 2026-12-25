@@ -55,7 +55,7 @@ travels with the body layer only.
 
 A skill payload runs the **skill layer** (``layer="skill"``, owner 21.10 1A/F1):
 tier 1 inline is the Skill Review Checklist section the surface supplies plus
-BIBLE whole; tier 2 is required of every skill reviewer — the three architecture
+BIBLE whole; tier 2 is required of every skill reviewer — the architecture
 chapters that bind what a skill may touch and the module-size handbook chapter —
 plus, by the manifest's own facts (``manifest_facts``: ``type`` and what it
 declares), the PluginAPI contract and the extension UI validator; tier 3 is both
@@ -604,37 +604,28 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
     rows.append(_row(BIBLE_PATH, 1, "inline", len(bible), "tier 1: every reviewer carries it"))
     rows.append(_row(CHECKLISTS_ARCHIVE_PATH, 1, NOT_APPLICABLE_DISPOSITION, 0,
                      "standing disclosures of the body's own changes; not a skill rule"))
-    required = [(path, "tier 2: binds what a skill may touch (the chapters the checklist names)")
-                for path in SKILL_REQUIRED_CHAPTERS]
     plugin_facts = sorted(declares & set(SKILL_PLUGIN_API_FACTS))
     ui_facts = sorted(declares & set(SKILL_UI_FACTS))
-    conditional = (
-        (SKILL_PLUGIN_API_PATH, kind == "extension" or bool(plugin_facts),
-         "the host contract of " + ("an extension" if kind == "extension" else f"a manifest declaring {', '.join(plugin_facts)}"),
+    tier2 = [(path, True, "tier 2: binds what a skill may touch (the chapters the checklist names)", "")
+             for path in SKILL_REQUIRED_CHAPTERS] + [
+        (SKILL_PLUGIN_API_PATH, kind == "extension" or bool(plugin_facts), "tier 2 by manifest facts: the host contract of " + (
+            "an extension" if kind == "extension" else f"a manifest declaring {', '.join(plugin_facts)}"),
          "not an extension and the manifest declares no host-mediated capability"),
         (SKILL_UI_VALIDATION_PATH, kind == "extension" or bool(ui_facts),
-         "the host's widget and contribution validator for " + (
+         "tier 2 by manifest facts: the host's widget and contribution validator for " + (
              "an extension (widgets may be registered from plugin.py)" if kind == "extension" else f"a manifest declaring {', '.join(ui_facts)}"),
          "not an extension and the manifest declares no UI surface"),
-    )
-    for path, reason in required:
-        text = _contract_text(root, path)
-        if packet:
-            selected.append((path, text))
-            inline_texts[path] = text
-            rows.append(_row(path, 2, "inline", len(text), reason))
-        else:
-            rows.append(_row(path, 2, "required", len(text), reason + "; read it in full"))
-    for path, needed, reason, skipped in conditional:
+    ]
+    for path, needed, reason, skipped in tier2:
         text = _contract_text(root, path)
         if not needed:
             rows.append(_row(path, 2, "navigation", len(text), f"tier 2 by manifest facts: {skipped}"))
         elif packet:
             selected.append((path, text))
             inline_texts[path] = text
-            rows.append(_row(path, 2, "inline", len(text), f"tier 2 by manifest facts: {reason}"))
+            rows.append(_row(path, 2, "inline", len(text), reason))
         else:
-            rows.append(_row(path, 2, "required", len(text), f"tier 2 by manifest facts: {reason}; read it in full"))
+            rows.append(_row(path, 2, "required", len(text), f"{reason}; read it in full"))
     maps: list[str] = []
     for book_id, entrypoint in ((DEVELOPMENT_BOOK_ID, "docs/DEVELOPMENT.md"), (ARCHITECTURE_BOOK_ID, "docs/ARCHITECTURE.md")):
         book, problem = _load_book(root, book_id)
