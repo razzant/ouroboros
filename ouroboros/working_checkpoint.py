@@ -763,19 +763,15 @@ def complete_pause_from_working(root: Any, task_id: str, row: Dict[str, Any], at
 
 
 def load_recovery(ctx: Any, handoff: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """The loop side: the frozen source named by this start's ``_working_recovery``. A failed relay keeps the locator of
-    an earlier attempt (``attach_recovery``): the queue refuses it (``recovery_source_for_task``), and a conversation's
-    retry, which no queue proves, refuses it here."""
+    """The loop side: the frozen source named by this start's ``_working_recovery``, made for this very attempt."""
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.runtime_limits import explicit_execution_timeout_sec
 
-    own, attempt = handoff is None, getattr(ctx, "task_attempt", None)
-    handoff = handoff or getattr(ctx, "working_recovery", None)
+    own, handoff = handoff is None, handoff or getattr(ctx, "working_recovery", None)
     if not isinstance(handoff, dict) or not handoff.get("source_ref"):
         return {}
-    if own and type(attempt) is int and attempt != (
-            handoff.get("target_attempt") or int(handoff.get("from_attempt") or 0) + 1):
-        raise ValueError("working recovery belongs to an earlier attempt")
+    if own and getattr(ctx, "task_attempt", None) not in (None, handoff.get("target_attempt") or int(handoff.get("from_attempt") or 0) + 1):
+        raise ValueError("working recovery belongs to an earlier attempt")  # kept by a failed relay; a lane retry meets no queue
     source_task = str(handoff.get("source_task_id") or ctx.task_id)
     kind = str(handoff.get("source_kind") or SOURCE_WORKING)
     state = json.loads(read_actor_source_bytes(_root(ctx), source_task, handoff["source_ref"]))

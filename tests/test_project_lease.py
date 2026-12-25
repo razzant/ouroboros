@@ -365,9 +365,9 @@ def test_the_lane_is_its_trees_while_a_sleeping_root_waits_on_live_members():
 
 def test_a_chat_turn_taken_to_the_background_keeps_its_rooms_folder_from_the_next_work():
     """In its chat a turn answers beside the room's work. Taken to the background it goes on writing in the same folder,
-    which only its admission names, and the next background work waits for it. It waits for none itself: it was at work
-    beside those already there, and one of them may be waiting for its end. Asleep it holds nothing, its helper at work
-    does. A room with no folder has nothing to keep."""
+    which only its admission names, and the next background work waits for it. It waits for none itself and stops
+    nobody already at work there, their helpers included: one of them may be waiting for its end, or it for theirs. So
+    asleep, warm or cold, it holds nothing; its helper at work does. A room with no folder has nothing to keep."""
     shared = "/work/shared"
     turn = {**_task("p", tid="t1"), "root_task_id": "t1", "_is_direct_chat": True,
             "_project_admission": {"project_id": "p", "project": {"id": "p", "working_dir": shared}}}
@@ -375,8 +375,13 @@ def test_a_chat_turn_taken_to_the_background_keeps_its_rooms_folder_from_the_nex
     assert lane_holders([{**_meta(turn), "lane": "conversation"}], [work]) == {}
     holders = lane_holders([_meta(moved)], [work])
     assert not candidate_is_leasable(work, holders)
-    assert lane_wait(work, holders, folder_projects([moved, work]))["task_id"] == "t1", "the person sees whom it waits for"
+    assert lane_wait(work, holders, folder_projects([_meta(moved), work])) == {
+        "lane": "folder", "task_id": "t1", "project_id": "p", "folder": shared}, "the person sees whom it waits for"
     assert wait_folders(moved) == () and candidate_is_leasable(moved, lane_holders([_meta(work)], [moved]))
+    copier = _in("p", "k2", role="subagent", root="r1", metadata={"resource_intent": {"kind": "explicit_resource", "root": shared}})
+    assert candidate_is_leasable(copier, lane_holders([_meta(work), _meta(moved)], [copier])), "a helper of the work already there"
+    warm = {**_meta(moved), "owner_wait": {"state": "waiting"}}
+    assert candidate_is_leasable(work, lane_holders([warm], [work])), "it may be waiting for this very work"
     asleep = {**moved, "_budget_pause": {"reason": "sleep"}}
     helper = _in("p", "k1", shared, role="subagent", root="t1")
     assert candidate_is_leasable(work, lane_holders([], [asleep, {**helper, "_budget_pause": {"reason": "sleep"}}, work]))

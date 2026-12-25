@@ -271,9 +271,6 @@ def test_the_lane_and_cold_checks_read_who_answers_for_the_selected_id(tmp_path)
     # A first result has not reached either queued row: the lane and cold checks still see them.
     text, armed = refusal("queued-root", "warm", shared)
     assert "keeps the lane of your folder" in text and armed is None
-    moved = _ctx(tmp_path)  # a chat turn taken to the background keeps its room's folder, and records none
-    moved.task_metadata.update(_project_room_dir=shared, detached_at=1.0)
-    assert "keeps the lane of your folder" in _wait_for_task(moved, "queued-root", sleep_mode="warm")
     assert json.loads(refusal("queued-root", "warm", str(tmp_path / "other"))[0])["reason"] == "sleep_armed"
     assert json.loads(refusal("queued-root", "warm")[0])["reason"] == "sleep_armed", "no folder, no lane"
     assert json.loads(refusal("queued-kid", "warm", shared)[0])["reason"] == "sleep_armed", "its own tree holds no lane"
