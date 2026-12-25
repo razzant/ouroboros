@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 _DEFAULT_TIMEOUT_SEC = 15
 _MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MB JSON cap
 _MAX_ARCHIVE_BYTES = 50 * 1024 * 1024       # mirrors fetcher cap
+_MAX_REFUSAL_BYTES = 256 * 1024             # a refusal's own body
 _USER_AGENT = "Ouroboros-Marketplace/4.50 (+https://github.com/razzant/ouroboros)"
 _BROWSE_PATH = "packages"
 _LEXICAL_SEARCH_PATH = "search"
@@ -61,9 +62,32 @@ class ClawHubNotFoundError(ClawHubClientError):
     """Raised when the registry returns HTTP 404 for a slug/endpoint."""
 
 
+class ClawHubAuthorNeeded(ClawHubClientError):
+    """A bare name several authors publish; ``choices`` are their skills as ``<author>/<name>``."""
+
+    def __init__(self, choices: List[str]) -> None:
+        self.choices = list(choices)
+        authors = [choice.partition("/")[0] for choice in choices]
+        super().__init__(f"{skill_name(choices[0])!r} has several authors on ClawHub: {', '.join(authors)}. Say whose: "
+                         f"{choices[0]}, or author {authors[0]} to update an installed copy.")
+
+
+def skill_name(slug: str) -> str:
+    """The skill's own name in ``<author>/<name>``."""
+    return str(slug or "").rpartition("/")[2]
+
+
+def may_be_same_skill(one: Any, other: Any) -> bool:
+    """Whether two registry names can mean one skill: a name recorded or typed without its author fits any author's."""
+    first, second = str(one or "").strip().lower(), str(other or "").strip().lower()
+    return bool(first) and (first == second or skill_name(first) == skill_name(second) and
+                            not ("/" in first and "/" in second))
+
+
 @dataclass
 class ClawHubSkillSummary:
-    """Permissive per-skill record returned by ``search`` / ``info``."""
+    """Permissive per-skill record returned by ``search`` / ``info``. ``slug`` is ``<author>/<name>``: several authors
+    publish skills of one name."""
 
     slug: str
     display_name: str = ""
@@ -85,8 +109,7 @@ class ClawHubSkillSummary:
 
     def catalog_facts(self) -> Dict[str, Any]:
         """Normalize ClawHub's author and millisecond update time at the adapter boundary."""
-        publisher = self.raw.get("publisher") if isinstance(self.raw.get("publisher"), dict) else {}
-        facts: Dict[str, Any] = {"owner": str(self.raw.get("ownerHandle") or publisher.get("handle") or "").strip()}
+        facts: Dict[str, Any] = {"owner": _author(self.raw)}
         stamp = self.raw.get("updatedAt")
         if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and stamp > 0:
             try:
@@ -159,40 +182,33 @@ def _redirect_handler() -> AllowlistRedirectHandler:
 
 def _build_opener(no_proxy: bool) -> urllib.request.OpenerDirector:
     handlers: List[Any] = [_redirect_handler()]
-    # In worker processes, disable system proxy resolution for fork-safety
-    # (macOS _scproxy/SCDynamicStoreCopyProxies crashes on the child side of a
-    # multi-threaded fork). The supervisor keeps proxy support for corporate
-    # networks. Marketplace hosts are allowlisted, so no-proxy is also correct.
     if no_proxy:
-        handlers.append(urllib.request.ProxyHandler({}))
+        handlers.append(urllib.request.ProxyHandler(urllib.request.getproxies_environment()))
     return urllib.request.build_opener(*handlers)
 
 
-# Openers are built lazily and cached per process role. A worker NEVER builds
-# the proxy-discovery opener: build_opener()'s default ProxyHandler() calls
-# getproxies() at construction, and we must not run that system-proxy lookup in
-# a worker (the macOS _scproxy crash class on the fork escape-hatch, and an
-# unnecessary lookup on spawn). The supervisor (main process, never forked)
-# builds the proxy-honoring opener on first use.
-_OPENER: Optional[urllib.request.OpenerDirector] = None
-_WORKER_OPENER: Optional[urllib.request.OpenerDirector] = None
+# Openers are built lazily and cached per proxy rule: build_opener()'s default ProxyHandler() calls getproxies() at
+# construction, which ``transport_no_proxy`` forbids in a forked worker (the macOS _scproxy crash).
+_OPENERS: Dict[bool, urllib.request.OpenerDirector] = {}
 
 
 def _active_opener() -> urllib.request.OpenerDirector:
-    global _OPENER, _WORKER_OPENER
-    worker = False
+    from ouroboros.utils import transport_no_proxy
+
+    no_proxy = transport_no_proxy()
+    if no_proxy not in _OPENERS:
+        _OPENERS[no_proxy] = _build_opener(no_proxy=no_proxy)
+    return _OPENERS[no_proxy]
+
+
+def _authors_asked_for(refusal: urllib.error.HTTPError) -> List[str]:
+    """``<author>/<name>`` of every skill an HTTP 409 says a bare name could mean; [] for any other conflict."""
     try:
-        from ouroboros.utils import in_worker_process
-        worker = in_worker_process()
-    except Exception:
-        worker = False
-    if worker:
-        if _WORKER_OPENER is None:
-            _WORKER_OPENER = _build_opener(no_proxy=True)
-        return _WORKER_OPENER
-    if _OPENER is None:
-        _OPENER = _build_opener(no_proxy=False)
-    return _OPENER
+        body = json.loads(refusal.read(_MAX_REFUSAL_BYTES))
+        rows = body["matches"] if body["code"] == "AMBIGUOUS_SKILL_SLUG" else []
+        return [f"{row['ownerHandle']}/{row['slug']}" for row in rows]
+    except (OSError, ValueError, TypeError, KeyError):
+        return []
 
 
 def _parse_retry_after(value: Any) -> Optional[float]:
@@ -267,6 +283,8 @@ def _http_get(
                 raise ClawHubRateLimitError(url, retry_after) from exc
             if int(exc.code or 0) == 404:
                 raise ClawHubNotFoundError(f"GET {url}: HTTP 404: {exc.reason}") from exc
+            if int(exc.code or 0) == 409 and (choices := _authors_asked_for(exc)):
+                raise ClawHubAuthorNeeded(choices) from exc
             raise ClawHubClientError(f"GET {url}: HTTP {exc.code}: {exc.reason}") from exc
         except urllib.error.URLError as exc:
             raise ClawHubClientError(f"GET {url}: transport error: {exc.reason}") from exc
@@ -353,15 +371,21 @@ def _extract_items_and_cursor(parsed: Any, *, path: str) -> Tuple[List[Any], str
     return items, next_cursor
 
 
+def _author(raw: Dict[str, Any]) -> str:
+    publisher = raw.get("publisher") if isinstance(raw.get("publisher"), dict) else {}
+    return str(raw.get("ownerHandle") or publisher.get("handle") or "").strip()
+
+
 def _summary_from_record(raw: Any) -> ClawHubSkillSummary:
     if not isinstance(raw, dict):
         raise ClawHubClientError(f"Registry record must be an object, got {type(raw).__name__}")
     raw = _normalize_record(raw)
-    slug = str(raw.get("slug") or raw.get("name") or "").strip()
-    if not slug:
+    name = str(raw.get("slug") or raw.get("name") or "").strip()
+    if not name:
         raise ClawHubClientError("Registry record missing required 'slug'/'name'")
+    slug = f"{author}/{name}" if (author := _author(raw)) and "/" not in name else name
 
-    display_name = str(raw.get("displayName") or raw.get("display_name") or slug).strip()
+    display_name = str(raw.get("displayName") or raw.get("display_name") or name).strip()
     summary_text = str(raw.get("summary") or raw.get("description") or "").strip()
     description = str(raw.get("description") or summary_text).strip()
 
@@ -409,7 +433,8 @@ def _summary_from_record(raw: Any) -> ClawHubSkillSummary:
         badges = {}
     if raw.get("isOfficial") is True or str(raw.get("channel") or "").lower() == "official":
         badges = {**badges, "official": True}
-    stats = raw.get("stats") or {}
+    listed = (raw.get("native") or {}).get("skill") if isinstance(raw.get("native"), dict) else None  # a search hit
+    stats = raw.get("stats") or (listed.get("stats") if isinstance(listed, dict) else None) or {}
     if not isinstance(stats, dict):
         stats = {}
 
@@ -439,7 +464,7 @@ def _merge_enriched_summary(
     rich: ClawHubSkillSummary,
 ) -> ClawHubSkillSummary:
     rich_display = rich.display_name
-    if rich_display == rich.slug and bare.display_name:
+    if rich_display == skill_name(rich.slug) and bare.display_name:
         rich_display = ""
     raw = dict(bare.raw)
     raw.update(rich.raw)
@@ -594,8 +619,15 @@ def _validate_slug(slug: str) -> str:
     return cleaned
 
 
-def _fetch_summary_path(base: str, path: str, *, timeout_sec: int) -> ClawHubSkillSummary:
-    url = _build_url(base, path)
+def _registry_address(slug: str) -> Tuple[str, Dict[str, str]]:
+    """How the registry takes a skill: its own name, and its author (``<author>/<name>``) as a parameter beside it."""
+    author, _, name = _validate_slug(slug).removeprefix("@").rpartition("/")
+    return name, {"ownerHandle": author} if author else {}
+
+
+def _fetch_summary(base: str, kind: str, slug: str, *, timeout_sec: int) -> ClawHubSkillSummary:
+    name, author = _registry_address(slug)
+    url = _build_url(base, f"{kind}/{urllib.parse.quote(name, safe='-')}", author)
     body, _headers = _http_get(url, timeout=timeout_sec)
     parsed = _decode_json(body, url=url)
     return _summary_from_record(parsed)
@@ -608,25 +640,23 @@ def _detail_summary(
     timeout_sec: int = _DEFAULT_TIMEOUT_SEC,
     merge_skill_detail: bool = False,
 ) -> ClawHubSkillSummary:
-    cleaned = _validate_slug(slug)
     base = _registry_base_url(registry_url)
-    quoted = urllib.parse.quote(cleaned, safe='/-')
     package_error: Optional[ClawHubClientError] = None
     package_summary: Optional[ClawHubSkillSummary] = None
     try:
-        package_summary = _fetch_summary_path(
-            base,
-            f"packages/{quoted}",
-            timeout_sec=timeout_sec,
-        )
+        package_summary = _fetch_summary(base, "packages", slug, timeout_sec=timeout_sec)
+    except ClawHubAuthorNeeded:
+        raise
     except ClawHubClientError as exc:
         package_error = exc
     if not merge_skill_detail:
         if package_summary is not None:
             return package_summary
-        return _fetch_summary_path(base, f"skills/{quoted}", timeout_sec=timeout_sec)
+        return _fetch_summary(base, "skills", slug, timeout_sec=timeout_sec)
     try:
-        skill_summary = _fetch_summary_path(base, f"skills/{quoted}", timeout_sec=timeout_sec)
+        skill_summary = _fetch_summary(base, "skills", slug, timeout_sec=timeout_sec)
+    except ClawHubAuthorNeeded:
+        raise
     except ClawHubClientError:
         if package_summary is not None:
             return package_summary
@@ -644,7 +674,7 @@ def info(
     registry_url: Optional[str] = None,
     timeout_sec: int = _DEFAULT_TIMEOUT_SEC,
 ) -> ClawHubSkillSummary:
-    """Resolve the latest version metadata for ``slug``."""
+    """Resolve the latest version metadata for ``slug`` (``<author>/<name>``, or a name only one author publishes)."""
     return _detail_summary(
         slug,
         registry_url=registry_url,
@@ -699,8 +729,8 @@ def download(
     cleaned_version = (version or "").strip()
     if cleaned_version:
         query["version"] = cleaned_version
-    query["slug"] = cleaned
-    url = _build_url(base, "download", query)
+    name, author = _registry_address(cleaned)
+    url = _build_url(base, "download", {**query, "slug": name, **author})
     body, headers = _http_get(
         url,
         timeout=timeout_sec,
@@ -720,6 +750,7 @@ def download(
 
 __all__ = [
     "ClawHubArchive",
+    "ClawHubAuthorNeeded",
     "ClawHubClientError",
     "ClawHubClientHostBlocked",
     "ClawHubNotFoundError",
@@ -728,5 +759,7 @@ __all__ = [
     "download",
     "info",
     "list_versions",
+    "may_be_same_skill",
     "search",
+    "skill_name",
 ]

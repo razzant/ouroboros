@@ -15,6 +15,7 @@ import pathlib
 
 from ouroboros.tools import core, core_artifacts, core_file_tools, core_task_mail
 from ouroboros.tools.registry import ToolContext
+from tests._file_tools import repo_list, repo_read
 
 
 REPO = pathlib.Path(__file__).parents[1]
@@ -25,13 +26,10 @@ _MOVED_NAMES = frozenset({
     "_MAX_DOCUMENT_FILE_BYTES",
     "_MAX_PHOTO_FILE_BYTES",
     "_MAX_VIDEO_FILE_BYTES",
-    "_MEMORY_AT_DRIVE_MEMORY",
     "_SKILL_OWNER_STATE_FILENAMES",
     "_access_or_block",
     "_coerce_line_window",
     "_coerce_start_char",
-    "_data_list",
-    "_data_read",
     "_detect_document_mime",
     "_detect_image_mime",
     "_detect_video_mime",
@@ -41,12 +39,9 @@ _MOVED_NAMES = frozenset({
     "_list_dir",
     "_list_files",
     "_list_user_files_dir",
-    "_normalize_data_read_path",
     "_profile_roots_hint",
     "_read_file",
     "_render_line_slice",
-    "_repo_list",
-    "_repo_read",
     "_root_display_path",
     "_send_file",
     "_send_photo",
@@ -209,8 +204,10 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # max_results parameter says (74eb86a3... before).
     # send_links alone (#5956, #5963): the first sentence now names both HTTP(S) links and cards;
     # the full description identifies the owner's sign-in place (5ea89fc7... before).
+    # Rolled for a person's former version: write_file says that it stays and where the copy is named; its force and
+    # edit_text say in fewer words what they did, so the first request grows by nothing (ac4ea2f8... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "ac4ea2f8533541da8075690e050ea53ec527dbdf238cdc4ae130ae5d09173f77"
+        "f67c17dbeb16efdf1107fb81b93d6107d083cd8eb7ea87c8574be1f9352d13dc"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
@@ -256,9 +253,9 @@ def test_extracted_read_and_list_result_bytes_are_stable(tmp_path):
     (repo / "nested" / "child.txt").write_text("inside\n", encoding="utf-8")
     ctx = ToolContext(repo_dir=repo, drive_root=data)
 
-    assert core_file_tools._repo_read(ctx, "sample.txt").encode() == (
+    assert repo_read(ctx, "sample.txt").encode() == (
         b"# sample.txt \xe2\x80\x94 lines 1\xe2\x80\x932 of 2\n     1\talpha\n     2\tbeta\n"
     )
-    assert core_file_tools._repo_list(ctx, ".").encode() == (
+    assert repo_list(ctx, ".").encode() == (
         b'[\n  "nested/",\n  "sample.txt"\n]'
     )

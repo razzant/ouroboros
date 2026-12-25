@@ -1,7 +1,7 @@
 """Exact owner quotes and contextual notes share one idempotent mailbox entry.
 
-Quote authority is possession of a host-retained ingress row, never the teller's
-lane. The mailbox is the durable delivery owner; ACK follows saved cognition.
+Quote authority is a host-stored ingress row the teller holds or opened by its address
+(``owner_citation.quotable_at``), never its lane. The mailbox is the durable delivery owner; ACK follows saved cognition.
 Return addresses are retained by the recipient independently of the teller.
 How a member comes to hold my human's rows lives here too: the host's carriage of a
 work's rows down its tree at receipt (``carry_at_receipt``) and each drain's catch-up
@@ -23,9 +23,8 @@ from typing import Any
 from ouroboros import owner_held_state
 from ouroboros.answer_facts import answer_limits_text, rebuilt_card_frame, with_answer_limits
 from ouroboros.chat_chain import _FULL_DIGEST, _row_chat_id, format_address
-from ouroboros.chat_uploads import NOT_GIVEN as NOT_GIVEN
 from ouroboros.chat_uploads import (
-    retained_attachments_note, row_attachments, selected_birth_files, stage_birth_files, stage_quoted,
+    NOT_GIVEN as NOT_GIVEN, retained_attachments_note, row_attachments, selected_birth_files, stage_birth_files, stage_quoted,
 )
 from ouroboros.context_budget import OWNER_WORDS_KIND
 from ouroboros.owner_held_state import flush_held_state as flush_held_state
@@ -35,6 +34,7 @@ from ouroboros.owner_held_state import owner_source_row as owner_source_row
 from ouroboros.owner_held_state import persist_held_state as persist_held_state
 from ouroboros.owner_held_state import takes_source as takes_source
 from ouroboros.owner_held_state import uncarried as _uncarried
+from ouroboros.owner_source import QUOTED_SPEECH, SPEECH, recognized_speech
 from ouroboros.reply_source import captured_selection as captured_selection
 from ouroboros.safety_evidence import CLOSED_STAMP, UNKINDED_STAMP
 from ouroboros.store import StoreError, acquisition_budget
@@ -276,7 +276,7 @@ def retain_owner_message(ctx, row=None, *, client_message_id="", source_ref=None
     return None
 
 
-def quote_rows(ctx, handles) -> tuple[list, str]:
+def quote_rows(ctx, handles, *, opened=None) -> tuple[list, str]:
     if handles == []:
         return [], ""  # An unquoted note reads no owner source or account snapshot.
     from ouroboros.delegated_owner_projection import _reply_bodies
@@ -286,8 +286,9 @@ def quote_rows(ctx, handles) -> tuple[list, str]:
     accounts = partial(owner_place_accounts, snapshots={})
     current = {handle: row for handle, row in held_owner_messages(ctx).items()
                if quotable_owner_row(row, row.get("_owner_source_root") or root, accounts=accounts)}
+    handles, refusal = opened(ctx, handles, current) if opened and isinstance(handles, list) else (handles, "")
     if not isinstance(handles, list) or any(not isinstance(h, str) or h not in current for h in handles):
-        return [], "QUOTE_NOT_HELD: choose only held owner handles: " + json.dumps(list(current), ensure_ascii=False)
+        return [], refusal or "QUOTE_NOT_HELD: choose only held owner handles: " + json.dumps(list(current), ensure_ascii=False)
     from ouroboros.chat_references import has_source
     selected, captured, targets = list(dict.fromkeys(handles)), {}, {}
     if any(isinstance(reply := current[h].get("reply_to"), dict) and not has_source(current[h].get("_owner_reply_target"))
@@ -333,11 +334,11 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
     from ouroboros.projects_registry import list_reserved_projects
     root = row.get("_owner_source_root") or root
     labels = {int(p["chat_id"]): p["name"] for p in list_reserved_projects(root)}
-    chat_id = _row_chat_id(row)
+    chat_id, clock = _row_chat_id(row), owner_held_state.place_clock(row)  # an edit's words are as old as the edit
     if chat_id not in labels and row_provenance(row) == "place":
         labels[chat_id] = RoomLabelResolver(root).label(row).partition(" [chat_id=")[0]
     quote = {"text": owner_text(row), "attachments": copy.deepcopy(row.get("attachments") or []),
-             "source": {"chat_id": chat_id, "label": labels.get(chat_id, "Main"), "ts": str(row.get("ts") or ""),
+             "source": {"chat_id": chat_id, "label": labels.get(chat_id, "Main"), "ts": clock.get("edited_at") or clock.get("sent_at") or str(row.get("ts") or ""),
                         "address": address or owner_row_address(row),
                         "client_message_id": str(row.get("client_message_id") or "")},
              "owner_row": copy.deepcopy(_uncarried(row))}
@@ -476,16 +477,18 @@ def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, c
 
 def carried_quote_line(quote: dict, *, address: str, fact=None, input_source="") -> str:
     """The one line over an owner row's quoted words, for a relay's quote and a carried row alike: the pinned
-    prefix, the time and the room the quote names (a part the host does not have is left out, never invented),
-    the carriage fact of a carried row (``reached this work`` | ``went to <task>`` | ``delivery to <task> unconfirmed``
-    | ``in the project room; routed by a head``, for ``ROUTED_BY_HEAD``) and the row's handle."""
+    prefix, the time and the room the quote names (a part the host does not have is left out, never invented), for speech
+    in a call that a program recognized it (``QUOTED_SPEECH``), the carriage fact of a carried row (``reached this work`` |
+    ``went to <task>`` | ``delivery to <task> unconfirmed`` | ``in the project room; routed by a head``, for
+    ``ROUTED_BY_HEAD``) and the row's handle."""
     source = quote.get("source") if isinstance(quote, dict) and isinstance(quote.get("source"), dict) else {}
     from ouroboros.answer_facts import row_source
     from ouroboros.owner_words import OWNER_CARD_INPUT, OWNER_PRESS
 
     kind = input_source or quote.get("input_source") or row_source(quote.get("owner_row") or {}, "")
     heading = {OWNER_PRESS: "Owner card press", OWNER_CARD_INPUT: "Owner card input"}.get(kind, "Owner words quoted verbatim")
-    parts = [heading, str(source.get("ts") or ""), str(source.get("label") or "")]
+    parts = [heading, str(source.get("ts") or ""), str(source.get("label") or ""),
+             QUOTED_SPEECH if input_source in SPEECH or recognized_speech(quote.get("owner_row")) else ""]
     if isinstance(fact, dict):
         went = str(fact.get("went_to") or "")
         where = ("the source room handles the answer; context only" if fact.get("handled_by_source_room") else
@@ -556,7 +559,7 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *,
     ``cited``: the replied row's words stand in a source row above (``reply_source``), or a text bounds them here."""
     from ouroboros.answer_facts import (card_input, card_reference_view, host_written_card, press_record, row_words,
                                         submitted_fields_line, unrecorded_entry_input, wordless_press)
-    from ouroboros.dialogue_provenance import excerpt_citation
+    from ouroboros.dialogue_provenance import excerpt_citation, place_message_facts
     from ouroboros.owner_words import OWNER_PRESS, answered_card_source
     from ouroboros.reply_source import quote_context
 
@@ -584,6 +587,8 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *,
         body += quote_context({k: v for k, v in reply.items() if k != "excerpt"}, cited)
         if citation := excerpt_citation(reply):
             body += "\n" + citation
+    if facts := place_message_facts(owner_source_row(row), parent_reader="the reference above" if isinstance(reply, dict) and reply.get("text") else ""):
+        body += "\n" + facts  # a selected passage, a link behind a word, an album: what its own room shows beside the words
     if card and card.get("text") and not row.get("late_answer"):
         frame = (f"{card.get('author')}: {card['text']}"
                  + (f"\n[Host note: {card['note']}]" if card.get("note") else "")) if living else rebuilt_card_frame(card, carried)
@@ -664,8 +669,6 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
     mode (``inject_carried``). Returns the addresses of carried rows shown under ``reached this work``; ``[]`` otherwise."""
     from ouroboros import loop, reply_source
     from ouroboros.answer_facts import accepted_answer_stamp, card_input, card_reference_view, carried_form_reading, mark_press_arrival, row_source
-    from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
-    from ouroboros.dialogue_store import OWNER_ROOMS
     from ouroboros.note_signature import note_head
     from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, owner_place_accounts, reply_target
     from ouroboros.safety_evidence import verified_chat_mail_kind
@@ -712,13 +715,13 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
                                      origin={"source_task_id": author or teller, "relayed_from_task_id": teller if author else None,
                                              "quiz_id": (answered or {}).get("quiz_id") or carried_answer.get("quiz_id"),
                                              "client_message_id": row.get("client_message_id"),
-                                             "chat_id": str(_row_chat_id(row)), "ts": row.get("ts"),
+                                             "chat_id": str(_row_chat_id(row)), "ts": row.get("ts"), **owner_held_state.place_clock(row),
                                              **(accepted_answer_stamp(reading, retained=True) or accepted_answer_stamp(answered)),
                                              "mail_kind": verified_chat_mail_kind(row, source, living),
                                              "row_sha256": owner_row_identity(row)["row_sha256"],
                                              "relay_source_root": str(source_root) if source_root and str(source_root) != str(root) else ""},
                                      reply_to=replied)
-        line = carried_quote_line(quote, address=address, input_source=source)
+        line = carried_quote_line(quote, address=address, input_source=recognized_speech(row) or source)
         with acquisition_budget(0) if addressed else nullcontext():
             cited = reply_source.append_reply_source(messages, ctx, replied, source_root, owner=True, quoted=row)
             body = _quote_body(row, line, living, source_root, cited=cited is not None)
@@ -750,10 +753,10 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
         relays = getattr(ctx, "_open_relays", None)
         if not isinstance(relays, dict):
             ctx._open_relays = relays = {}
-        room = (relay.get("source") or {}).get("chat_id") or HIDDEN_CHAT_ID
-        # A bare note from a place or a skill's call opens no way back: nobody there reads a message to my human.
-        if entry["_relay_delivery"] and (_relay_quotes(relay) or HIDDEN_CHAT_ID <= int(room) <= OWNER_ROOMS[1]):
-            relays[relay["relay_id"]] = copy.deepcopy(entry["_relay_delivery"])
+        theirs = owner_held_state.ways_back([*_relay_quotes(relay), relay])
+        back = entry["_relay_delivery"] if addressed else retained_relay(entry, delivered & theirs)
+        if back and (theirs or addressed):
+            relays[relay["relay_id"]] = copy.deepcopy(back)
         else:
             relays.pop(relay["relay_id"], None)
         persist_held_state(ctx)
@@ -776,11 +779,11 @@ def first_request_stamps(messages: list) -> dict:
 
 def _stamp_parts(line: str) -> list[str]:
     """The parts of one owner-words stamp line as ``words_stamp`` prints it (``[… · owner · …]``); ``[]`` for any
-    other line, a reply target's stamp among them. The one parser of a stamp for every reader of one. A host closure
-    notice of the same set, stamped under ``CLOSED_STAMP`` instead, is read in that place, so its reference stays found."""
+    other line, a reply target's stamp among them. The one parser of a stamp for every reader of one. A row of the same
+    set under a voice of its own (``CLOSED_STAMP``, ``SPEECH``) is read in that place, so its reference stays found."""
     line = line.strip()
     parts = line[1:-1].split(" · ") if line.startswith("[") and line.endswith("]") else []
-    parts = ["owner" if index < 2 and part in (CLOSED_STAMP, UNKINDED_STAMP) else part for index, part in enumerate(parts)]
+    parts = ["owner" if index < 2 and part in (CLOSED_STAMP, UNKINDED_STAMP, *SPEECH.values()) else part for index, part in enumerate(parts)]
     return parts if "owner" in parts[:2] else []
 
 
@@ -942,7 +945,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
         if not seen:
             living = card_input(row, source_root)
             kind = living.get("source") or row_source(row, "")
-            line = carried_quote_line(quote, address=address, fact=fact_of, input_source=kind)
+            line = carried_quote_line(quote, address=address, fact=fact_of, input_source=recognized_speech(row) or kind)
             read, bounded = (row, True) if cited else reply_source.carried_passage(ctx, row, source_root)
             note = ""
             if limited_attachments and addressed_here and (files := row_attachments(row, source_root)):
@@ -1084,7 +1087,7 @@ def select_return(ctx, relay_id: str) -> tuple[dict, str]:
         return relays[relay_id], ""
     if not relay_id and len(relays) == 1:
         return next(iter(relays.values())), ""
-    return {}, "RELAY_RETURN_UNRESOLVED: a work's note is answered with tell_task; open relay ids: " + json.dumps(list(relays), ensure_ascii=False)
+    return {}, "RELAY_RETURN_UNRESOLVED: a work's note is answered with tell_task; my human's words from a place, in this work's own room; open relay ids: " + json.dumps(list(relays), ensure_ascii=False)
 
 
 def quoted_receipt_sources(root, relay: dict) -> dict:

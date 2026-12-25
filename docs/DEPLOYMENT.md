@@ -826,10 +826,18 @@ service on a trusted Linux host and the work in containers of its own:
   Replacing the installed folder refreshes this copy even at the same hash. Dependencies are built there
   (Python packages with the image's own `python3`
   and pip, which Ouroboros does not update). Without it, these are refused; nothing falls back to the service.
-- `dedicated_containers` belong to this installation alone. Panic sends one `docker kill` to the
-  identities this server measured at its start (at Panic itself, when it had none) and never waits
-  for it: what Docker answers before the exit is logged, anything else stays unconfirmed. Nothing
-  restarts them, so give them no restart policy that would.
+- `dedicated_containers` belong to this installation alone, and their names are what makes them so.
+  Panic sends each of those names its own `docker kill`, so a container started late or recreated
+  during the work stops too. It waits for no answer: what Docker says before the exit is logged, and
+  an attempt it had no time to answer stands there as unfinished. Where the whole service ends with
+  its main process (systemd's default, a server in a container of its own), Docker has only the
+  moment before that exit to take the request. Never give such a name to a container of anyone
+  else's, nor a name made of fewer than twelve of the characters 0-9 and a-f (`db`): Docker also reads
+  it as the start of an id, so Panic has to look it up first and may come too late. An id works here
+  too, whole or in the twelve characters Docker prints, a shorter piece of one does not. Nothing restarts
+  these containers, so give them no restart policy that would. The work container itself may be shared
+  with others: leave it out of the list then. Panic does not stop it, a command Ouroboros was running
+  in it may go on, and both the start and Panic's line in the server's log name it.
 - `extensions.trusted` (only with `execution`, up to 64) lists the extensions whose code the service
   runs, each by `name`, `path` and `content_hash` as a required one; every required package is one
   of them, and none lies in or holds a folder the work domain writes (a mapping,

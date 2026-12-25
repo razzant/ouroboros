@@ -5,8 +5,7 @@ import pytest
 
 from ouroboros import budget_pause, owner_pause, tool_custody
 from ouroboros.presence_continuation import _custody_blockers
-from tests.test_batch4_producer_custody import _registry
-from tests.test_invocation_ownership import claims, owner, run
+from tests._invocation_harness import _registry, claims, owner, run
 
 
 

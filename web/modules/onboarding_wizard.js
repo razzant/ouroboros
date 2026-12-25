@@ -1,5 +1,5 @@
 // The served wizard shares the SPA's escaping, request, login and status owners.
-import { fetchJson } from './api_client.js';
+import { apiClient, fetchJson } from './api_client.js';
 import { fmt, tx } from './i18n.js';
 import { startSurface } from './client_surface.js';
 import { localModelDiagnostic, localModelStatusWords } from './local_model_status.js';
@@ -23,7 +23,7 @@ import { setupTiers, tierMapKey } from './model_role_values.js';
 import { ALLOW_EMPTY_REVIEW_POOL, availableSubagentsEditorHost, reviewPoolRows, reviewerTickCaption } from './subagents_settings.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY,
     apiConnections, configuredApiProviders, apiProviderLabel, connectionDefaults, isLocalFilesystemSource, isSubscriptionSource, setupProviderProfile,
-    spendGapsWords, subscriptionSlotDefaults } from './route_editor_primitives.js';
+    spendGapsWords, subscriptionSlotDefaults, fixedKeyPreset } from './route_editor_primitives.js';
 import { mergeModelCatalog, catalogReadState, summarizeReadErrors } from './settings_catalog.js';
 import { bindCompatibleModelLoader, createOnboardingCatalog, localCapabilityHold, setupCapabilityHold } from './onboarding_catalog.js';
 import { accountRows } from './claudexor_status_store.js';
@@ -32,8 +32,8 @@ import { sourcePresentation } from './harness_presentation.js';
 import { createStarterSkillsStep, starterDraftHasKey } from './onboarding_starter_skills.js';
 import { createConsciousnessStep } from './onboarding_consciousness.js';
 import { createSummaryStep, subscriptionQuotaNote } from './onboarding_summary.js';
-import { createConnectionsEditor } from './settings_connections.js';
-import { KIMI, KIMI_CODE, kimiRowPlan } from './kimi_code_preset.js';
+import { connectionRows, createConnectionsEditor } from './settings_connections.js';
+import { KIMI, KIMI_CODE } from './kimi_code_preset.js';
 import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from './settings_provider_cards.js';
 import { bindSecretInputs, resetSecretReveals } from './settings_secrets.js';
 import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './settings_policy.js';
@@ -515,15 +515,17 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         // already carry a default. Don't force the owner to fill every slot.
         if (!trim(state.mainModel)) return 'Confirm the Main model before starting Ouroboros.';
         const { source } = parseModelSource(state.mainModel);  // a remote engine's Main is configured access there (server_runtime.has_remote_provider)
-        const supported = source.startsWith('remote:') || (source.startsWith('subscription:')
+        const remote = source.startsWith('remote:'), subscription = source.startsWith('subscription:');
+        const connection = remote || subscription ? null : apiConnections(draftSettings(), PROVIDER_PROFILES).find(({ id }) => id === source);
+        const supported = remote || (subscription
             ? modelSources.some((entry) => entry.id === source.slice(13) && state.modelsConnected.includes(entry.credentialHarness))
-            : configuredApiProviders(draftSettings(), PROVIDER_PROFILES).some((entry) => entry.id === source));
+            : connection?.enabled && connection.configured);
         if (!supported && !(hasLocalModel() && state.localRoutingMode === 'all')) {
             // The unsupported source is named by the one visual answer every summary row draws (sourcePresentation
             // over the FULL sources read, held records included) — never its raw id's spelling.
-            const name = source.startsWith('subscription:')
+            const name = subscription
                 ? sourcePresentation(source.slice(13), sourceRead.model_sources || []).label
-                : apiProviderLabel(source, PROVIDER_PROFILES);
+                : connection?.choiceLabel || apiProviderLabel(source, PROVIDER_PROFILES);
             return `Main uses ${name}, which has no configured access in this setup.`;
         }
         if (state.currentStep !== 'models') return '';
@@ -911,12 +913,10 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         ${membershipQuotaHtml()}`;
     }
 
-    // The servers this loader asks by the address typed. A profiled Kimi key is not one: its models come with its role's
-    // catalog, which reads it with its profile.
+    // The servers this loader asks by the address typed. A fixed-address key (Kimi, Hopscotch) is not one: its role's catalog reads it by profile.
     function compatibleSources() {
-        const connections = apiConnections(draftSettings(), PROVIDER_PROFILES);
-        return configuredApiProviders(draftSettings(), PROVIDER_PROFILES)
-            .filter((entry) => entry.id.split('@')[0] === 'openai-compatible' && !connections.some((key) => key.id === entry.id && kimiRowPlan(key)));
+        return apiConnections(draftSettings(), PROVIDER_PROFILES)
+            .filter((key) => key.enabled && key.configured && key.kind === 'openai-compatible' && !fixedKeyPreset(key));
     }
 
     function renderCompatibleModelLoader(sources) {
@@ -1180,9 +1180,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             const mountedConnections = JSON.stringify(state.connections || []);
             const mountedConsent = consentState ? state[consentState] || '' : '';
             const changed = () => {
-                const rows = connectionsEditor?.collect().OUROBOROS_CONNECTIONS;
                 // collect() is a mount-relative patch; undo must restore that baseline too.
-                state.connections = rows ?? JSON.parse(mountedConnections);
+                state.connections = connectionsEditor?.collect().OUROBOROS_CONNECTIONS ?? JSON.parse(mountedConnections);
                 for (const field of compatibleCard.fields) {
                     const input = panel.querySelector(`#${field.id}`);
                     const stateKey = PROVIDER_FIELDS.find((entry) => entry.settingKey === field.settingKey)?.stateKey;
@@ -1193,7 +1192,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 compatibleCatalogs = {};
                 markStepEdited();
             };
-            connectionsEditor = createConnectionsEditor({ root, onChange: changed });
+            connectionsEditor = createConnectionsEditor({ root, onChange: changed, test: (draft) => apiClient.providerTest({
+                ...draft, connections_if_unchanged: draft.connection ? INITIAL_STATE.connections_if_unchanged : undefined,
+            }) });
             for (const field of compatibleCard.fields) {
                 const input = panel.querySelector(`#${field.id}`);
                 input.value = draftSettings()[field.settingKey] || '';
@@ -1205,13 +1206,12 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             connectionsEditor.load({ ...draftSettings(), _meta: { policy_state: { deployment: bootstrap.deployment } } }, { modelSlots: MODEL_SLOTS, saved: INITIAL_STATE.connections || [], launchBacked: INITIAL_STATE.launchBackedConnections || [] });
             // Show and Test use edited values locally rather than look up an unsaved row's key.
             panel.querySelectorAll('[data-connection-row][data-uid]').forEach((row) => {
-                const saved = (INITIAL_STATE.connections || []).find((entry) => entry.kind === row.dataset.kind && entry.name === row.dataset.name);
+                const saved = connectionRows(INITIAL_STATE.connections).find((entry) => entry.kind === row.dataset.kind && entry.name === row.dataset.name);
                 row.querySelectorAll('[data-connection-field]').forEach((input) => {
                     input.dataset.appliedValue = saved?.[input.dataset.connectionField] || '';
                 });
             });
-            // Back remounts the draft, not what is saved: a consent box SHOWS the draft, a Test adds only what differs from what is
-            // stored. The editor reads settings keys and INITIAL_STATE has state keys, so the saved state goes through the draft's projection.
+            // Back shows draft consent; Test sends only its changes against the saved projection in settings keys.
             connectionsEditor.rebaseConsent(savedSettings);
         }
         const localPreset = document.getElementById('local-preset');

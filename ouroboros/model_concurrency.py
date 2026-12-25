@@ -49,11 +49,9 @@ outlives its dead host and conservative PID-reuse retention are outside this cap
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import contextvars
 import hashlib
-import inspect
 import json
 import math
 import os
@@ -91,10 +89,6 @@ class ModelSlotTimeout(ModelSlotUnavailable, TimeoutError):
         super().__init__(message)
         self.slot_acquired = slot_acquired
         self.queued = queued
-
-
-class ModelSlotCancelled(ModelSlotUnavailable):
-    """The waiter was cancelled before dispatch."""
 
 
 def capacity_refusal(usage: object) -> bool:
@@ -257,16 +251,14 @@ def model_has_stated_local_engine(model: str, settings: dict, *, use_local: bool
 
 def _local_engine(use_local: bool, route: dict | None) -> bool:
     """The built-in model, or a route to a server that stated itself a local engine and that this process reaches
-    directly (``net_transport.reaches_directly``, by the send's own no-proxy setting where its check recorded one,
-    ``llm_ollama._gate``, else this process's): only such a send can be cut. Read once per slot."""
+    directly (``net_transport.reaches_directly``): only such a send can be cut. Read once per slot."""
     if use_local or not stated_local_engine(route):
         return use_local
     if str(route.get("provider") or "").strip().lower() == "local":
         return True  # the built-in model, wherever its route is spelled
     from ouroboros.net_transport import reaches_directly
-    from ouroboros.utils import transport_no_proxy
 
-    return reaches_directly(route, route.get("ollama_probe_no_proxy", transport_no_proxy()))
+    return reaches_directly(route)
 
 
 @contextlib.contextmanager
@@ -405,9 +397,8 @@ def _queue_root() -> Path:
 
 
 class _Waiter:
-    def __init__(self, model, use_local, deadline_ts, route, cancel_event, check, engine=None):
+    def __init__(self, model, use_local, deadline_ts, route, check, engine=None):
         self.check = check
-        self.cancel_event = cancel_event
         deadlines = [float(deadline) for deadline in (_DEADLINE.get(), deadline_ts) if deadline is not None]
         self.model, self.use_local = str(model or ""), bool(use_local)
         self.engine = _local_engine(use_local, route) if engine is None else bool(engine)
@@ -430,8 +421,6 @@ class _Waiter:
             self.local = _LOCAL.setdefault(key, _LocalRoute())
 
     def remaining(self):
-        if self.cancel_event is not None and self.cancel_event.is_set():
-            raise ModelSlotCancelled(f"Model slot wait cancelled before dispatch{self._subject()}; the request was not sent")
         if self.check is not None:
             self.check()
             if self.path is not None:  # accounting's executor handoff precedes this queue
@@ -601,9 +590,8 @@ class _YieldWatch:
 
 @contextlib.contextmanager
 def model_call_slot(model: str, use_local: bool = False, deadline_ts: float | None = None,
-                    *, route: dict | None = None, cancel_event=None, check: Callable | None = None, cut=None,
-                    waited: bool = False):
-    """Hold capacity for ONE physical send; cancel/check is polled while waiting.
+                    *, route: dict | None = None, check: Callable | None = None, cut=None, waited: bool = False):
+    """Hold capacity for ONE physical send; ``check`` is polled while waiting.
 
     ``route`` is the adapter's resolved target, never a requested model alias.
     The owning sender must exit this context, even if its caller stops waiting. Yields ``(waited, check)``;
@@ -617,58 +605,14 @@ def model_call_slot(model: str, use_local: bool = False, deadline_ts: float | No
     if _managed(route) or not enabled(engine):
         yield waited, None
         return
-    waiter = _Waiter(model, use_local, deadline_ts, route, cancel_event, check, engine)
+    waiter = _Waiter(model, use_local, deadline_ts, route, check, engine)
     watch = None
     try:
         try:
             while not waiter.step():
                 waited = True
                 waiter.note()
-                delay = min(_POLL_SEC, waiter.remaining())
-                if cancel_event is not None:
-                    cancel_event.wait(delay)
-                else:
-                    time.sleep(delay)
-        except ModelSlotUnavailable:
-            raise
-        except OSError as error:
-            raise ModelSlotUnavailable("Model slot storage unavailable") from error
-        waiter.time_left()
-        waiter.note(admitted=True)
-        if cut is not None and engine and not waiter.awaited:
-            watch = _YieldWatch(waiter, cut)
-        yield waited, waiter.remaining
-    finally:
-        if watch is not None:
-            watch.stop()
-        waiter.close()
-
-
-@contextlib.asynccontextmanager
-async def model_call_slot_async(model: str, use_local: bool = False, deadline_ts: float | None = None,
-                                *, route: dict | None = None, check: Callable | None = None, cut=None,
-                                waited: bool = False, unsent: bool = False):
-    """Same queue with cancellable async waits, with no orphan acquiring thread. ``unsent``: the caller is the accounted
-    sender of the attempt its context dispatched, whose send has not begun (``limit_physical_send``), so a cancellation
-    in line ends that attempt unsent (``_usage_wait.presend_gate``). Any other caller's stays the plain cancellation:
-    the attempt its context last dispatched can be one whose bytes already left. In the sync sender only a repeat's wait
-    watches its caller (``cancel_event``) and ends unsent (``ModelSlotCancelled``) once that caller left; a first send's
-    sync wait does not watch its caller."""
-    from ouroboros._usage_wait import presend_gate
-
-    engine = not _managed(route) and _local_engine(use_local, route)
-    if _managed(route) or not enabled(engine):
-        yield waited, None
-        return
-    waiter = _Waiter(model, use_local, deadline_ts, route, None, check, engine)
-    watch = None
-    try:
-        try:
-            with presend_gate() if unsent else contextlib.nullcontext():
-                while not waiter.step():
-                    waited = True
-                    waiter.note()
-                    await asyncio.sleep(min(_POLL_SEC, waiter.remaining()))
+                time.sleep(min(_POLL_SEC, waiter.remaining()))
         except ModelSlotUnavailable:
             raise
         except OSError as error:
@@ -735,18 +679,16 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
     (``net_transport.SendCut``) unless it is one strict send (``single_physical_send``): on a local engine a
     background one gives its slot up when a call of a turn the owner awaits needs it (``_YieldWatch``), and the
     error its shut connection raises becomes ``YieldedToOwnerTurn``; an answer the server gave stays as it is, and
-    only an ``Exception`` is read (a cancellation or an exit stays its own). The wrapper is the one the executor calls
-    again for the same prepared request after such a yield (``llm_attempt._execute_candidate``): that request predates
-    the turn it gave way to, so each later send of it passes what a send that waited in line passes, its caller's
-    admission on both sides of the sender's own re-read (``after_wait``), before its cut, even when its slot is free at
-    once; in a worker thread whose caller stopped awaiting it (``_usage_wait.caller_left``) it ends in line, not sent
-    (``ModelSlotCancelled``). A send whose accounting waited since this wrapper was made
-    (``_usage_wait.presend_wait_generation``), or whose call waited before it (``physical_attempt_context
-    .waited_admission``), passes that admission alone, with its slot free or without a queue.
-    ``prepare_send(waited)`` may prepare a per-invocation sender under the held slot, between two such admissions too;
-    an async sender takes an async preparer. The deadline is rechecked before that sender can observe a dispatch.
-    The cut reaches a send only while its route, as that re-read leaves it, is still a local engine's."""
-    from ouroboros._usage_wait import _CANCEL, presend_read_off_loop, presend_wait_generation
+    only an ``Exception`` is read (an exit stays its own). The wrapper is the one the executor calls again for the same
+    prepared request after such a yield (``llm_attempt._execute_candidate``): that request predates the turn it gave
+    way to, so each later send of it passes what a send that waited in line passes, its caller's admission on both
+    sides of the sender's own re-read (``after_wait``), before its cut, even when its slot is free at once. A send
+    whose accounting waited since this wrapper was made (``_usage_wait.presend_wait_generation``), or whose call waited
+    before it (``physical_attempt_context.waited_admission``), passes that admission alone, with its slot free or
+    without a queue. ``prepare_send(waited)`` may prepare a per-invocation sender under the held slot, between two such
+    admissions too. The deadline is rechecked before the sender can observe a dispatch. The cut reaches a send only
+    while its route, as that re-read leaves it, is still a local engine's."""
+    from ouroboros._usage_wait import presend_wait_generation
     from ouroboros.llm_attempt import require_physical_dispatch_window
     from ouroboros.net_transport import SendCut, send_cut_scope
     from ouroboros.physical_attempt_context import note_admission_wait, waited_admission
@@ -754,7 +696,7 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
 
     model = str(route.get("usage_model") or route.get("resolved_model") or "")
     local = str(route.get("provider") or "") == "local"
-    gave_way = []  # an attempt of this prepared request gave its slot to a turn the owner awaits
+    gave_way = False  # an attempt of this prepared request gave its slot to a turn the owner awaits
     prepared_generation = presend_wait_generation()
 
     def admission(waited):  # its caller's, once this call waited: in line here, on accounting or before this sender
@@ -762,62 +704,32 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
             note_admission_wait()
         return waited_admission()
 
-    def own_cut(cut):  # the send's own facts, read again at its slot: a route that is no local engine's now (a tag
-        return cut if cut is not None and _local_engine(local, route) else None  # gone to a cloud model) is never cut
-
-    def yielded_or_own(cut, error, started):
-        yielded = _yielded(cut, error, started)
-        if isinstance(yielded, YieldedToOwnerTurn):
-            gave_way.append(True)
-        return yielded
-
-    def check_send(admission_check):
-        (admission_check or require_physical_dispatch_window)()
-        if admission_check is None and (until := _TEST_UNTIL.get()) is not None and time.monotonic() >= until:
-            raise ModelSlotTimeout("Test expired before dispatch; the request was not sent", queued=False)
-
     def dispatch():
+        nonlocal gave_way
         cut = None if single_physical_send_active() else SendCut()
-        caller = _CANCEL.get() if gave_way else None  # a repeat's worker: set once its caller stopped awaiting
         with model_call_slot(model, local, route=route, check=require_physical_dispatch_window, cut=cut,
-                             waited=bool(gave_way), cancel_event=caller) as (waited, admission_check):
+                             waited=gave_way) as (waited, admission_check):
             if (prepare_send or waited and after_wait) and (admit := admission(waited)):
                 admit()  # before the sender reads the network, as well as after
             sender = prepare_send(waited) if prepare_send else send
             _after_queue(after_wait if waited else None, admission(waited))
-            with send_cut_scope(own_cut(cut)):
-                check_send(admission_check)
+            # The send's own facts, read again at its slot: a route that is no local engine's now (a tag gone to a cloud
+            # model) is never cut.
+            with send_cut_scope(cut if cut is not None and _local_engine(local, route) else None):
+                (admission_check or require_physical_dispatch_window)()
+                if admission_check is None and (until := _TEST_UNTIL.get()) is not None and time.monotonic() >= until:
+                    raise ModelSlotTimeout("Test expired before dispatch; the request was not sent", queued=False)
                 started = time.monotonic()
                 try:
                     return sender()
                 except Exception as error:
-                    yielded = yielded_or_own(cut, error, started)
+                    yielded = _yielded(cut, error, started)
+                    gave_way = gave_way or isinstance(yielded, YieldedToOwnerTurn)
                     if yielded is error:
                         raise
                     raise yielded from None
 
-    async def dispatch_async():
-        cut = None if single_physical_send_active() else SendCut()
-        async with model_call_slot_async(model, local, route=route, check=require_physical_dispatch_window,
-                                         cut=cut, waited=bool(gave_way), unsent=True) as (waited, admission_check):
-            if (prepare_send or waited and after_wait) and (admit := admission(waited)):
-                await presend_read_off_loop(admit)
-            sender = await prepare_send(waited) if prepare_send else send
-            reread, admit = after_wait if waited else None, admission(waited)
-            if reread or admit:
-                await presend_read_off_loop(lambda: _after_queue(reread, admit))
-            with send_cut_scope(own_cut(cut)):
-                check_send(admission_check)
-                started = time.monotonic()
-                try:
-                    return await sender()
-                except Exception as error:
-                    yielded = yielded_or_own(cut, error, started)
-                    if yielded is error:
-                        raise
-                    raise yielded from None
-
-    return dispatch_async if inspect.iscoroutinefunction(send) else dispatch
+    return dispatch
 
 
 def built_in_route(port: int | None = None) -> dict:
@@ -841,7 +753,7 @@ def _attempt_measurement_slot(model: str, route: dict) -> _Waiter | None:
     from ouroboros.llm_attempt import require_physical_dispatch_window
 
     try:
-        waiter = _Waiter(model, True, None, route, None, require_physical_dispatch_window)
+        waiter = _Waiter(model, True, None, route, require_physical_dispatch_window)
     except Exception:
         return None
     try:

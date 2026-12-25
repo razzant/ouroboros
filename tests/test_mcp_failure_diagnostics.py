@@ -101,7 +101,10 @@ def test_refresh_test_and_call_show_every_nested_cause_and_keep_their_classifica
             fake.call_error.mcp_unsent_joined = True  # the transport's proof, never inferred from the text
         result = manager._call_tool_result("mcp_svc__echo", {})
         assert (result.status, result.code) == ("error", "MCP_ERROR")
-        assert result.meta == {"dynamic_provider": True, "mcp_call_not_sent": unsent}
+        assert result.meta == {
+            "dynamic_provider": True, "mcp_call_not_sent": unsent,
+            "operation_outcome": "completed_no_effect" if unsent else "unknown",
+        }
         assert result.text.endswith("\n\n⚠️ MCP_TOOL_ERROR: " + SHOWN)
     assert TOKEN not in json.dumps([refreshed, status, result.text])
 

@@ -259,8 +259,7 @@ def test_cli_logs_output_keeps_posix_names_and_literal_spelling_distinct(command
             raise KeyboardInterrupt
 
         monkeypatch.setattr(cli.time, "sleep", stop_after_one_page)
-        with pytest.raises(KeyboardInterrupt):
-            cli.main(["logs", command, "events"])
+        assert cli.main(["logs", command, "events"]) == 130  # Ctrl+C ends a follower without a traceback
     lines = capsysbinary.readouterr().out.decode("utf-8").splitlines()
     assert [json.loads(line) for line in lines] == entries
 

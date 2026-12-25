@@ -14,7 +14,6 @@ import pathlib
 import socket
 import threading
 import time
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -25,9 +24,10 @@ from ouroboros.contracts.task_constraint import TaskConstraint
 from ouroboros.server_process import record_service_binding
 from ouroboros.tools import browser
 from ouroboros.tools.registry import ToolContext
-from tests.test_batch4_producer_custody import _registry
-from tests.test_invocation_ownership import owner
-from tests.test_mcp_task_session import _private_mcp, body, call, fixture_server, rows, session_of, wire  # noqa: F401
+from tests._invocation_harness import _registry, owner
+from tests._mcp_task_harness import (  # noqa: F401  (autouse fixture)
+    _ask, _guard, _private_mcp, body, call, fixture_server, rows, session_of, wire,
+)
 
 
 OWNER_BODY = '{"OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS":"true"}'
@@ -103,28 +103,6 @@ def test_script_rights_have_one_owner_for_every_browser_surface(tmp_path):
     registry.set_context(readonly)
     typed = registry.execute_result("browser_action", {"action": "evaluate", "value": "1+1"})
     assert (typed.status, typed.code, typed.text) == ("blocked", "ACCESS_BLOCKED", "⚠️ " + words)  # published typed
-
-
-@contextmanager
-def _guard(ctx):
-    guard = mcp_browser_guard.BrowserGuard(ctx)
-    try:
-        yield guard
-    finally:
-        guard.close()
-
-
-def _ask(guard, facts, *, raw=None):
-    host, port = guard.address.rsplit(":", 1)
-    with socket.create_connection((host, int(port)), timeout=20) as conn:
-        conn.sendall(raw if raw is not None else json.dumps({"token": guard.token, **facts}).encode() + b"\n")
-        data = b""
-        while not data.endswith(b"\n"):
-            chunk = conn.recv(65536)
-            if not chunk:
-                break
-            data += chunk
-    return json.loads(data)
 
 
 def test_guard_decides_with_the_sessions_actual_actor_facts(tmp_path, services, monkeypatch):
@@ -795,3 +773,26 @@ def test_file_intake_rejects_oversized_container_checkpoint_without_decompressio
     assert "exceeds the 64 bytes the selection may hold together" in res["block"]
     assert decomp_calls == []
     assert _retained(ctx) == []
+
+
+def test_the_stop_token_answers_only_the_bound_call_and_opens_nothing_else(tmp_path):
+    """One listener, two contracts: a skill session's Stop token neither arms a browser nor asks its policy, and its
+    answer belongs to the tools/call running now."""
+    answers = iter(["", "task_cancelled"])
+    guard = mcp_browser_guard.BrowserGuard(ToolContext(repo_dir=tmp_path, drive_root=tmp_path), browser_policy=False,
+                                           step_stop=lambda: next(answers))
+
+    def stop(bound, **facts):
+        return _ask(guard, {"action": "step_stop", "token": guard.stop_token, "call": bound, **facts})["block"]
+    try:
+        assert set(guard.environment()) == mcp_browser_guard.STOP_ENV_NAMES
+        with guard.bind_step_call() as meta:
+            bound = meta[mcp_browser_guard.STOP_META_KEY]
+            assert [stop(bound), stop(bound), stop("0" * 32)] == ["", "task_cancelled", "operation_already_returned"]
+            assert stop(bound, token="0" * 64) == "stop_unreadable"
+        assert stop(bound) == "operation_already_returned"  # a finished call's authority is spent
+        for facts in ({"armed": True}, {"action": "evaluate"}, {"url": "http://example.test/", "method": "GET"}):
+            answer = _ask(guard, {**facts, "token": guard.stop_token})
+            assert answer["block"].startswith("BROWSER_POLICY_UNAVAILABLE") and guard.armed is False, answer
+    finally:
+        guard.close()

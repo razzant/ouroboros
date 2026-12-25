@@ -139,7 +139,7 @@ ROOM_CONTRACT = """({id, rowIndex}) => {
     };
 }"""
 
-# The words read at the band's top (ARCHITECTURE 03 "Reading position"). With no word: the first word of the feed's text
+# The words read at the band's top (ARCHITECTURE §3.1 "Reading position"). With no word: the first word of the feed's text
 # whose line reaches below the bar and its edge, named by its row, text node and offset. With one: where that word is
 # drawn now (null once its row no longer says it there).
 READ_WORDS = """({id, word}) => {

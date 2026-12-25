@@ -17,7 +17,14 @@ import re
 import time
 from typing import Any, Mapping, Optional
 
-from ouroboros._usage_response import _response_failed
+from ouroboros._usage_response import (
+    CONTENT_REFUSAL_FINISH_REASONS,
+    OUTPUT_LIMIT_FINISH_REASONS,
+    _first_chat_choice,
+    _response_failed,
+    failed_chat_completion,
+)
+from ouroboros.hopscotch import is_hopscotch_target, zai_dialect
 from ouroboros.llm_ollama import limit_compatible_send
 
 from ouroboros.usage_accounting import (
@@ -42,7 +49,7 @@ _PROBE_FUNCTION = {"name": "provider_test", "description": "Confirms that this c
                                   "required": ["ok"], "additionalProperties": False}}
 
 
-def kimi_test_model(settings: Mapping[str, Any], connection: str) -> str:
+def profile_test_model(settings: Mapping[str, Any], connection: str) -> str:
     """First configured native ID on this key, without discovery: Main chat, Models, Agents, then Second check."""
     from ouroboros.compatible_profiles import KIND
     from ouroboros.composer_cognition import MAIN_CHAT_MODEL_KEY
@@ -82,14 +89,16 @@ def kimi_test_model(settings: Mapping[str, Any], connection: str) -> str:
     return on_key(settings.get(SAFETY_RECHECK_MODEL_KEY))
 
 
-def kimi_test_no_model(profile: str) -> str:
-    """The place to give a Kimi key a model while keeping its own plan."""
-    from ouroboros import kimi_code, kimi_payg
+def profile_test_no_model(profile: str) -> str:
+    """The place to give a profiled key a model while keeping its own profile."""
+    from ouroboros import hopscotch, kimi_code, kimi_payg
 
     key, model = {kimi_code.PROFILE: ("Kimi Code membership key", "k3.1-pro"),
-                  kimi_payg.PROFILE: ("Kimi Open Platform key", "kimi-k3.1-pro")}[profile]
+                  kimi_payg.PROFILE: ("Kimi Open Platform key", "kimi-k3.1-pro"),
+                  hopscotch.PROFILE: ("Hopscotch key", hopscotch.ZAI_MODELS[0])}[profile]
+    hint = "" if profile == hopscotch.PROFILE else " (in setup: after Start Ouroboros)"
     return (f"No model chosen: in Models or Agents, choose this {key} with a model ID such as {model}, then Test "
-            "again once that is saved (in setup: after Start Ouroboros)")
+            f"again once that is saved{hint}")
 
 
 class ProbeEnvelopeError(RuntimeError):
@@ -188,8 +197,6 @@ def _tool_test_result(payload: dict, responses: bool) -> str:
     from a completed reply, each with its id, name and string arguments). An unfinished terminal leaves tool
     capability unestablished and names itself (incomplete and its reason, a failed or other status, no terminal
     fact); only a completed reply without such a call is "No function call returned"."""
-    from ouroboros._usage_response import CONTENT_REFUSAL_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS
-
     completion, status, withheld = payload, "", ()
     if responses:
         from ouroboros.openai_responses import completion_view
@@ -225,7 +232,19 @@ def _tool_test_result(payload: dict, responses: bool) -> str:
     return ""
 
 
-def _valid_completion_envelope(response: Any, provider: str, *, responses: bool = False, expected_model: str = "") -> bool:
+def _hopscotch_completion_failed(payload: Any) -> bool:
+    """An explicit failure takes precedence even if the gateway also returned text."""
+    if not isinstance(payload, dict):
+        return False
+    first = _first_chat_choice(payload)
+    message = first.get("message")
+    return (payload.get("error") is not None or failed_chat_completion(payload)
+            or str(first.get("finish_reason") or "").strip().lower() in CONTENT_REFUSAL_FINISH_REASONS
+            or (isinstance(message, dict) and bool(message.get("refusal"))))
+
+
+def _valid_completion_envelope(response: Any, provider: str, *, responses: bool = False,
+                               expected_model: str = "", require_generated_text: bool = False) -> bool:
     payload = _plain(response)
     if not isinstance(payload, dict):
         return False
@@ -240,10 +259,11 @@ def _valid_completion_envelope(response: Any, provider: str, *, responses: bool 
     if not isinstance(first, dict) or "message" not in first:
         return False
     message = _plain(first.get("message"))
-    if not isinstance(message, dict) or not expected_model:
+    if not isinstance(message, dict) or not (expected_model or require_generated_text):
         return isinstance(message, dict)
-    return payload.get("model") == expected_model and not _response_failed(payload) and any(
-        isinstance(value := message.get(field), str) and value.strip() for field in ("content", "reasoning_content"))
+    return ((not expected_model or (payload.get("model") == expected_model and not _response_failed(payload)))
+            and any(isinstance(value := message.get(field), str) and value.strip()
+                    for field in ("content", "reasoning_content")))
 
 
 def _error_facts(exc: BaseException) -> tuple[Optional[int], str, str]:
@@ -402,6 +422,8 @@ def _send_probe(target: dict[str, Any], candidate: dict[str, Any], dispatch, mod
     connection ends the test as it is; the connection's chosen API never changes."""
     from ouroboros.model_concurrency import model_call_scope
     from ouroboros.openai_chat_dispatch import exact_tool_dialect_rejection
+    from ouroboros.request_wire_prework import raised_retry_conflicts
+    from ouroboros.request_wire_refusal import read_wire_rejection
 
     api = str(target.get("api_surface") or "")
 
@@ -429,7 +451,9 @@ def _send_probe(target: dict[str, Any], candidate: dict[str, Any], dispatch, mod
             return try_form(form, {"api": api, "tool_dialect": rung.tool_dialect,
                                    "effort": rung.effort, "rung": rung.reason_code}), form
         except Exception as refused:
-            if not exact_tool_dialect_rejection(refused, rung.tool_dialect):
+            refusal = read_wire_rejection(refused)
+            if (not exact_tool_dialect_rejection(refusal, rung.tool_dialect) or refusal.non_compatibility
+                    or raised_retry_conflicts(refused, refusal.status)):  # nor is recorded work asked for twice
                 raise
             if index + 1 == len(rungs):
                 raise ProbeToolTestFailed("Tool calls refused by this API",
@@ -494,6 +518,9 @@ def _probe_candidate(target: Mapping[str, Any]) -> dict[str, Any]:
         candidate[carrier] = 512
         if adjustable_effort(target):
             candidate["reasoning_effort"] = "low"
+    elif zai_dialect(target):
+        # Both GLM IDs refuse medium here. Low keeps Test cheap; allow reasoning before the short answer.
+        candidate.update(max_tokens=512, reasoning_effort="low")
     from ouroboros.openrouter_attribution import disable_context_compression
 
     return disable_context_compression(target, candidate)  # the Test asks as the Chat it checks would ask
@@ -555,16 +582,13 @@ def probe_provider_readiness(
 
         if provider == "openai-compatible":
             from ouroboros.llm_ollama import OllamaProgramChanged, chat_ollama, is_ollama
-            from ouroboros.utils import transport_no_proxy
             target["settings_test"] = True
-            no_proxy = transport_no_proxy()
-            if is_ollama(target, no_proxy=no_proxy, before_send=True):
+            if is_ollama(target, before_send=True):
                 try:
                     with (_probe_scope("provider_test"), owner_action_calls(),
                           model_call_scope(model, test_timeout=timeout)):
                         chat_ollama(target, candidate["messages"], None, "none", PROVIDER_TEST_MAX_TOKENS, "auto",
-                                    no_proxy=no_proxy, timeout=timeout,
-                                    window=client.configured_window(target, settings))
+                                    timeout=timeout, window=client.configured_window(target, settings))
                     return {"ok": True, "status_code": 200, "exception_type": ""}
                 except OllamaProgramChanged:
                     pass
@@ -621,7 +645,7 @@ def probe_provider_readiness(
 
         from ouroboros.kimi_code import is_kimi_code, is_kimi_profile
 
-        if is_kimi_profile(target):  # the provider-native ID its short request names, shown to the owner after Test
+        if is_kimi_profile(target) or is_hopscotch_target(target):
             physical = dispatch
 
             def dispatch(payload):
@@ -632,7 +656,12 @@ def probe_provider_readiness(
             response, candidate = _send_probe(target, candidate, dispatch, modes, timeout=timeout)
         responses = "input" in candidate
         expected = target["resolved_model"] if is_kimi_profile(target) else ""
-        if not _valid_completion_envelope(response, provider, responses=responses, expected_model=expected):
+        hopscotch_glm = zai_dialect(target)
+        # The ordinary envelope check accepts a message object even at the short probe's token cutoff.
+        if is_hopscotch_target(target) and _hopscotch_completion_failed(_plain(response)):
+            raise ProbeToolTestFailed("Hopscotch reported a failed completion")
+        if not _valid_completion_envelope(response, provider, responses=responses, expected_model=expected,
+                                          require_generated_text=hopscotch_glm):
             if expected:
                 service = "Kimi Code" if is_kimi_code(target) else "Kimi Open Platform"
                 payload = _plain(response)
@@ -644,6 +673,8 @@ def probe_provider_readiness(
                     raise ProbeToolTestFailed(f"{service} returned a different model: {label}" if label else
                                               f"{service} did not confirm the chosen model")
                 raise ProbeToolTestFailed(f"The chosen {service} model returned no completion text or reasoning")
+            if hopscotch_glm:
+                raise ProbeToolTestFailed("Hopscotch returned no usable completion text or reasoning")
             raise ProbeEnvelopeError("provider returned no completion envelope")
         if "tools" in candidate and (reason := _tool_test_result(_plain(response), responses)):
             raise ProbeToolTestFailed(reason)
@@ -735,14 +766,11 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float, use_lo
         # Metadata carries no cognitive in-flight lease. Reuse the ordinary
         # connection allowance for every HEAD phase, not the LLM read window.
         timeout = min(float(timeout), float(llm._no_proxy_timeout(timeout).connect))
-        from ouroboros.net_transport import model_read_client_options, proxy_may_answer
+        from ouroboros.net_transport import model_read_client_options
         from ouroboros.opencode_go import go_client_headers
-        # The send's route and trust, a loopback alias absent from NO_PROXY included; without the flag the probe's
-        # former options, which mount no proxy. The client's own mount decides whether a plaintext proxy answers.
-        options = model_read_client_options(target)
-        with httpx.Client(timeout=timeout, follow_redirects=False, **options) as client:
-            if options["trust_env"] and proxy_may_answer(client, url):
-                return {}
+        # The send's way, but a plaintext question goes past the proxy, which could answer it for the server.
+        with httpx.Client(timeout=timeout, follow_redirects=False, mounts={"http://": None},
+                          **model_read_client_options(target)) as client:
             from ouroboros.llm_ollama import _gate
             known_ollama = _gate(target, before_send=False) is True
             if loopback or known_ollama:

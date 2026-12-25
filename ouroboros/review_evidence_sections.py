@@ -422,6 +422,7 @@ def renders_exactly(entry: Any, content: Any, drive_roots: Any, task_id: str) ->
         return False
     from ouroboros.artifacts import resolve_attachment_manifest
     from ouroboros.context import build_incoming_user_content
+    from ouroboros.context_budget import MAX_LIVE_IMAGE_BLOCKS
 
     for drive in drive_roots:
         try:
@@ -429,6 +430,8 @@ def renders_exactly(entry: Any, content: Any, drive_roots: Any, task_id: str) ->
             rendered = build_incoming_user_content(entry, drive, task_id)
         except Exception:  # noqa: BLE001 - a source this store cannot compose proves nothing
             continue
+        if isinstance(rendered, list):  # the drain of that time wrote nothing for a picture past the limit
+            rendered = rendered[:1 + 2 * MAX_LIVE_IMAGE_BLOCKS]
         images = rendered[1:] if isinstance(rendered, list) else []
         paired = len(images) >= 2 and len(images) % 2 == 0 and all(
             text.get("type") == "text" and image.get("type") == "image_url" and image.get("_caption") == text.get("text")
@@ -505,7 +508,7 @@ def _accept_owner_directives(ctx: Any, drive_root: Any, task_id: str) -> List[Di
         from ouroboros.safety_evidence import trusted_mail_kind
         for item in recorded:
             if isinstance(item, dict):
-                facts = {key: item[key] for key in ("words", "ts", "received") if key in item} | accepted_answer_stamp(item, retained=True)
+                facts = {key: item[key] for key in ("words", "ts", "received", "sent_at", "edited_at") if key in item} | accepted_answer_stamp(item, retained=True)
                 if item.get("source") in {"initial_user", "origin_message"} and item.get("carried"):
                     facts["carried"] = True
                 if item.get("attachments"):

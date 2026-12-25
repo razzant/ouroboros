@@ -8,7 +8,6 @@ usable auth refuse the same way, before an SDK client exists. Keys here are fixt
 """
 from __future__ import annotations
 
-import asyncio
 
 import pytest
 import requests
@@ -63,9 +62,8 @@ def sends(tmp_path, monkeypatch):
 
 
 NATIVE_ANTHROPIC = {
-    "sync": lambda: LLMClient().chat(messages=MESSAGES, model=ANTHROPIC, max_tokens=16, timeout=5),
+    "chat": lambda: LLMClient().chat(messages=MESSAGES, model=ANTHROPIC, max_tokens=16, timeout=5),
     "no-proxy": lambda: LLMClient().chat(messages=MESSAGES, model=ANTHROPIC, max_tokens=16, timeout=5, no_proxy=True),
-    "async": lambda: asyncio.run(LLMClient().chat_async(messages=MESSAGES, model=ANTHROPIC, max_tokens=16, timeout=5)),
 }
 
 
@@ -87,7 +85,7 @@ def test_a_blank_key_is_no_key_and_a_real_one_is_sent(sends, monkeypatch):
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "   ")
     with pytest.raises(ConnectionUnavailable) as refused:
-        NATIVE_ANTHROPIC["sync"]()
+        NATIVE_ANTHROPIC["chat"]()
     _refused_at_once(refused.value, "Anthropic", "claude-opus-5-5")
     target = {"provider": "openrouter", "connection": "", "resolved_model": "vendor/model", "api_key": "  \t"}
     with pytest.raises(ConnectionUnavailable) as refused:
@@ -99,7 +97,7 @@ def test_a_blank_key_is_no_key_and_a_real_one_is_sent(sends, monkeypatch):
     assert sends == []
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-fixture")
     with pytest.raises(Exception):
-        NATIVE_ANTHROPIC["sync"]()
+        NATIVE_ANTHROPIC["chat"]()
     assert [sent["x-api-key"] for sent in sends] == ["sk-ant-fixture"] and sends[0]["url"].endswith("/v1/messages")
 
 
@@ -139,7 +137,7 @@ def test_native_ollama_without_its_key_is_the_same_refusal():
 
     with pytest.raises(ConnectionUnavailable) as refused:
         _client_options({"provider": "openai", "connection": "lab", "resolved_model": "qwen3.5:9b", "api_key": " ",
-                         "keyless": False}, False, 5)
+                         "keyless": False}, 5)
     _refused_at_once(refused.value, "the openai@lab connection", "qwen3.5:9b")
 
 
@@ -158,7 +156,6 @@ def no_client(monkeypatch):
         raise AssertionError("a refused route built an SDK client")
 
     monkeypatch.setattr(openai, "OpenAI", forbid)
-    monkeypatch.setattr(openai, "AsyncOpenAI", forbid)
     monkeypatch.setitem(sys.modules, "gigachat", types.SimpleNamespace(GigaChat=forbid))
     for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL",
                 "GIGACHAT_CREDENTIALS", "GIGACHAT_USER", "GIGACHAT_PASSWORD"):
@@ -167,9 +164,8 @@ def no_client(monkeypatch):
 
 
 COMPATIBLE_SENDS = {
-    "sync": lambda model: LLMClient().chat(messages=MESSAGES, model=model, max_tokens=16, timeout=5),
+    "chat": lambda model: LLMClient().chat(messages=MESSAGES, model=model, max_tokens=16, timeout=5),
     "no-proxy": lambda model: LLMClient().chat(messages=MESSAGES, model=model, max_tokens=16, timeout=5, no_proxy=True),
-    "async": lambda model: asyncio.run(LLMClient().chat_async(messages=MESSAGES, model=model, max_tokens=16, timeout=5)),
 }
 
 

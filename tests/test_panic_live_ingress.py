@@ -105,7 +105,6 @@ def _exercise(surface):
     mp.setattr("ouroboros.tools.services.kill_all_services", lambda *_a, **_k: [])
     mp.setattr("ouroboros.extension_companion.panic_kill_all", lambda **_kw: [])
     mp.setattr("multiprocessing.active_children", lambda: [])
-    mp.setattr("ouroboros.platform_layer.kill_process_on_port", lambda *_a: None)
     mp.setattr(server_control, "_persist_panic_controls", lambda *_a: None)
     mp.setattr(server_control, "_record_unconfirmed_daemon_stop", lambda *_a: None)
     mp.setattr(server_control, "_write_panic_flag", save_input)
@@ -346,11 +345,12 @@ def _unconfirmed(keys):
     (_FREE, 17, 23, True),  # a slot observed free: the first private Panic stops, before anyone is bound
     (_FREE, 0, 0, False),  # no sender identity
     (_FREE, 17, -100123, False),  # a group chat is never an owner's private chat
-    (None, 17, 23, False),  # never observed: unknown is not free
-    ({**_FREE, "initialization_id": ""}, 17, 23, False),
-    ({"initialization_id": "i", "owner_external_id": None}, 17, 23, False),  # one key missing is unknown
-    (_unconfirmed(["owner_external_chat_id"]), 17, 23, False),  # a key a backup could not confirm is unknown
-    ({**_FREE, "_recovery": {"unconfirmed": ["owner_external_id"]}}, 17, 23, False),
+    (None, 17, 23, None),  # never observed: unknown is not free, and no refusal of this sender either
+    (None, 0, 0, False),
+    ({**_FREE, "initialization_id": ""}, 17, 23, None),
+    ({"initialization_id": "i", "owner_external_id": None}, 17, 23, None),  # one key missing is unknown
+    (_unconfirmed(["owner_external_chat_id"]), 17, 23, None),  # a key a backup could not confirm is unknown
+    ({**_FREE, "_recovery": {"unconfirmed": ["owner_external_id"]}}, 17, 23, None),
     (_BOUND, 17, 23, True),
     (_BOUND, 99, 23, False),  # a recorded pair still decides
 ])
@@ -623,7 +623,6 @@ def _durable(barrier):
     mp.setattr("ouroboros.tools.services.kill_all_services", lambda *_a, **_k: [])
     mp.setattr("ouroboros.extension_companion.panic_kill_all", lambda **_kw: [])
     mp.setattr("multiprocessing.active_children", lambda: [])
-    mp.setattr("ouroboros.platform_layer.kill_process_on_port", lambda *_a: None)
     mp.setattr("ouroboros.process_scope.panic_scope_census", lambda *_a, **_k: None)
     mp.setattr("ouroboros.process_custody.stop_ledgered_processes", lambda *_a, **_k: [])
     mp.setattr(server_control, "_persist_panic_controls", lambda *_a: None)  # the dying generation saves no controls

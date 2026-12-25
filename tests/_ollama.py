@@ -6,7 +6,6 @@ responses exercise the client contract; they do not claim live model quality.
 
 
 from __future__ import annotations
-import asyncio
 import copy
 import json
 import httpx
@@ -112,16 +111,14 @@ def install_http(monkeypatch, tmp_path):
     return install
 
 
-def chat(*, asynchronous=False, **overrides):
+def chat(**overrides):
     from ouroboros import llm_ollama
 
     kwargs = dict(target=dict(TARGET), messages=copy.deepcopy(MESSAGES), tools=None,
-                  reasoning_effort="high", max_tokens=2048, tool_choice="auto", no_proxy=True)
+                  reasoning_effort="high", max_tokens=2048, tool_choice="auto")
     kwargs.update(overrides)
     from ouroboros.llm_routing import configured_window
     kwargs.setdefault("window", configured_window(kwargs["target"]))
-    if asynchronous:
-        return asyncio.run(llm_ollama.chat_ollama_async(**kwargs))
     return llm_ollama.chat_ollama(**kwargs)
 
 

@@ -186,7 +186,7 @@ class TestAliasProducerFanOutSweep:
         ("ouroboros/openrouter_cost.py", "cost_usd", "parse_generation_receipt"): ("private provider-price receipt, never a gateway cost projection", 1),
         ("ouroboros/terminal_cost_reconciliation.py", "cost_usd", "reconcile_abandoned_usage"): ("existing ledger settlement call for the original recovered model operation", 1),
         ("ouroboros/usage_accounting.py", "cost_usd", "_terminalize_failed_attempt"): ("ledger-only settlements for a processing refusal, a priced receipt, or a proved router rejection; a measured failure frame passes no reported amount to the ledger for a possible non-final estimate", 4),
-        ("ouroboros/usage_accounting.py", "cost_usd", "_account_response"): ("ledger settlement call shared by sync and async received responses", 1),
+        ("ouroboros/usage_accounting.py", "cost_usd", "_account_response"): ("ledger settlement call of a received response", 1),
         ("ouroboros/_usage_settlement.py", "cost_usd", "settlement_fields"): ("ledger settlement fields shared by text responses (usage_accounting) and live responses (live_usage)", 1),
         ("ouroboros/_usage_settlement.py", "cost_usd", "yielded_settlement"): ("ledger settlement fields of a send the host cut to give a local engine to a turn the owner awaits (usage_accounting._terminalize_failed_attempt writes them as the attempt row)", 1),
         ("ouroboros/live_usage.py", "cost_usd", "settle_live_response"): ("ledger settlement call for a priced live (voice) response", 1),

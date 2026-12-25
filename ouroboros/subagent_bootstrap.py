@@ -303,6 +303,7 @@ def _pre_start_leaf(
     # model with the fault rather than claiming a $0 unrun terminal.
     from ouroboros.delegate_bootstrap_identity import assignment_inputs, initial_receipt
     from ouroboros.store import StoreError
+    from ouroboros.usage_accounting import BudgetExceeded
 
     try:
         prior = initial_receipt(ctx, actor_bootstrap)
@@ -312,14 +313,18 @@ def _pre_start_leaf(
     if prior:
         _ground_restored_activity(ctx, task)
         return json.dumps({"status": "configured_session_continuation", "startup": prior})
-    started = exact_start(ctx, str(actor_bootstrap.get("canonical_work_order") or ""), {
-        "snapshot": dict(actor_bootstrap.get("snapshot") or {}), "compiled_work_order": True,
-        "work_order_fingerprint": str(actor_bootstrap.get("work_order_fingerprint") or ""),
-        "effort_fact": dict(actor_bootstrap.get("effort_fact") or {}), "_initial_bootstrap": True,
-        **({"mode": actor_bootstrap["delegated_mode"]} if "delegated_mode" in actor_bootstrap else {}),
-        **{key: actor_bootstrap[key] for key in ("directory_strategy", "scope_paths", "workspace") if key in actor_bootstrap},
-        **assignment_inputs(actor_bootstrap, {}),  # the parent's documents and schedule-time input copies
-    })
+    try:
+        started = exact_start(ctx, str(actor_bootstrap.get("canonical_work_order") or ""), {
+            "snapshot": dict(actor_bootstrap.get("snapshot") or {}), "compiled_work_order": True,
+            "work_order_fingerprint": str(actor_bootstrap.get("work_order_fingerprint") or ""),
+            "effort_fact": dict(actor_bootstrap.get("effort_fact") or {}), "_initial_bootstrap": True,
+            **({"mode": actor_bootstrap["delegated_mode"]} if "delegated_mode" in actor_bootstrap else {}),
+            **{key: actor_bootstrap[key] for key in ("directory_strategy", "scope_paths", "workspace") if key in actor_bootstrap},
+            **assignment_inputs(actor_bootstrap, {}),  # the parent's documents and schedule-time input copies
+        })
+    except BudgetExceeded as spent:  # no session went out: the helper's own first call meets that limit and its loop pauses it
+        return json.dumps({"status": "configured_session_startup_fault",
+                           "startup": {"status": "not_started", "detail": str(spent)}}, ensure_ascii=False, indent=2)
     try:
         payload = delegate_payload(started)
     except (AttributeError, TypeError, ValueError):

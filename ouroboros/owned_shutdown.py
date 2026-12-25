@@ -624,17 +624,13 @@ def _stop_executor_record(root: Any, entry: Dict[str, Any], deadline: float, ret
         pid = _int(record.get("host_pid"))
         if not _exit_proven(pid):
             if not executor._host_pid_matches_record(record):
-                expected = str(record.get("host_command_sha256") or "")
-                measured = executor._process_command_sha256(pid)
-                if expected and measured and expected != measured:
-                    from ouroboros.process_custody import record_not_ours
+                from ouroboros.process_custody import measured_identity_mismatch, record_not_ours
 
-                    if record_not_ours(root, {"pid": pid, "record_id": entry["record_id"]}, {
-                        "recorded": {"cmd_sha256": expected}, "measured": {"cmd_sha256": measured},
-                        "mismatches": ["cmd_sha256"],
-                    }, lock_timeout_sec=max(0.0, min(2.0, deadline - time.monotonic()))):
-                        executor._forget_process(path)
-                        return not path.exists()
+                evidence = measured_identity_mismatch(executor._host_process(record))
+                if evidence and record_not_ours(root, {"pid": pid, "record_id": entry["record_id"]}, evidence,
+                                                lock_timeout_sec=max(0.0, min(2.0, deadline - time.monotonic()))):
+                    executor._forget_process(path)
+                    return not path.exists()
                 return False  # alive under an identity the record cannot prove: no right to signal
             executor._kill_host_pid(pid)
             while not _exit_proven(pid):

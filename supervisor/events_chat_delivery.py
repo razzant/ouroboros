@@ -18,7 +18,7 @@ from collections import deque
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Dict
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import error_fields, sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.observability import emit_finalization_timing, timed_phase
 from ouroboros.store import StoreError, acquisition_budget, open_store
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
@@ -739,6 +739,8 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
         if delivery_id:
             progress_meta = dict(progress_meta or {})
             progress_meta["delivery_id"] = delivery_id
+            if evt.get("terminal_origin") == "model_final" and progress_meta.get("delegation_role") == "subagent":
+                progress_meta["terminal_origin"] = "model_final"  # a child's own report: its ending's notice names this row
         if may_send is not None and not may_send():
             return False
         if delivery_key[0] and not _terminal_send_allowed(ctx, delivery_key, evt, pending, fenced=fenced,
@@ -815,7 +817,7 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
             ctx.DRIVE_ROOT / "logs" / "supervisor.jsonl",
             {
                 "ts": utc_now_iso(),
-                "type": "send_message_event_error", "error": repr(e),
+                "type": "send_message_event_error", **error_fields(e),
             },
         )
         return False
@@ -876,6 +878,8 @@ def _delivery_chat_id(evt: Dict[str, Any], ctx: Any) -> "int | None":
 
 
 def _log_error(ctx: Any, event_type: str, **fields: Any) -> None:
+    if fields.get("error"):  # raised here or answered by a transport, its text may quote a key
+        fields["error"] = sanitize_tool_result_for_log(str(fields["error"]))
     ctx.append_jsonl(
         ctx.DRIVE_ROOT / "logs" / "supervisor.jsonl",
         {"ts": utc_now_iso(), "type": event_type, **fields},

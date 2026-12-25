@@ -174,6 +174,22 @@ def test_stop_and_wrapup_text_are_byte_preserved(control, action):
     assert _text(usage, control_reason=reason, waited_sec=300).encode() == expected.encode()
 
 
+def test_a_wrap_up_after_the_model_queue_refused_names_the_queue_and_no_provider():
+    from ouroboros.model_concurrency import ModelSlotUnavailable
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+
+    def ended(code, kind='transport_unavailable'):
+        return _text({'_last_llm_error_kind': kind, '_last_llm_provider_code': code}, wait_cause=kind,
+                     control_reason=REASON_OWNER_REQUESTED_FINALIZATION)
+
+    queued = ended(ModelSlotUnavailable.code)
+    assert 'Wrap up while the queue under Requests at once per model could not start the last request.' in queued
+    assert 'provider' not in queued
+    assert 'while requests were not reaching the provider.' in ended('')
+    # A request already sent, its outcome unknown, was in no queue, whatever a later attempt met there.
+    assert 'at once per model' not in ended(ModelSlotUnavailable.code, 'provider_outcome_unknown')
+
+
 @pytest.mark.parametrize(("salvage", "wait"), [('', False), ('Saved **exact** bytes.\n\n```text\nα < β\n```', True)])
 def test_terminal_wording_is_differentially_call_free_and_preserves_salvage(tmp_path, monkeypatch, wait, salvage):
     import copy

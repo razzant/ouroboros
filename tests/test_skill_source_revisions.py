@@ -263,7 +263,7 @@ def test_a_name_added_again_for_another_view_does_not_inherit_the_installs_of_th
     installer.install_item(drive, "team/alpha", rows=rows)
     record = read_install_record(drive, "alpha")
     # The owner removes Team and adds the name again for the next branch: the same id now reads another view.
-    rows, again = sources.with_added_source(sources.without_source(rows, "team"), kind="git", url=remote.url,
+    rows, again = sources.with_added_source([], kind="git", url=remote.url,
                                             name="Team", trust="trusted", revision="next")
     assert again["id"] == "team" and not catalog.refresh_source(drive, again).get("error")
     offered = _item(drive, rows, "team/alpha")
@@ -364,9 +364,8 @@ def test_an_unreadable_folder_is_a_named_problem_and_costs_no_other_skill_or_sou
     """A folder the server may not read, at each level the walk reads, behind a link, or above a whole connected folder:
     its readable neighbours stay offered and installed, the other sources stay, and the folder is named instead of
     reading as empty."""
-    from ouroboros import server_maintenance, skill_loader as loader
+    from ouroboros import skill_loader as loader
 
-    monkeypatch.setattr(server_maintenance, "DATA_DIR", drive)
     folder, other, vault = tmp_path / "project", tmp_path / "other", tmp_path / "vault"
     write_skill(folder, "alpha", "1.0.0")
     write_skill(folder / "pack", "beta", "1.0.0")
@@ -385,8 +384,8 @@ def test_an_unreadable_folder_is_a_named_problem_and_costs_no_other_skill_or_sou
     try:
         view = catalog.catalog_view(drive, rows=rows)
         assert {i["name"]: i["installed"]["state"] for i in view["items"]} == dict.fromkeys(("alpha", "beta", "gamma"), "installed")
-        assert sorted(skill.name for skill in loader.discover_skills(drive)) == ["alpha", "beta", "gamma"]
-        assert server_maintenance._installed_skill_names() is None, "not known, so no companion counts as orphaned"
+        found = loader.discover_skills(drive)
+        assert sorted(skill.name for skill in found) == ["alpha", "beta", "gamma"] and found.gaps
         problems = {s["id"]: [p.split(" (")[0] for p in s.get("problems", [])] for s in view["sources"]}
         assert sorted(problems.pop(row["id"])) == [
             ".agents/skills/shut: could not be read", "link: could not be read", "pack/closed: could not be read",
@@ -396,7 +395,8 @@ def test_an_unreadable_folder_is_a_named_problem_and_costs_no_other_skill_or_sou
     finally:
         for path in closed:
             path.chmod(0o755)
-    assert server_maintenance._installed_skill_names() == {"alpha", "beta", "gamma", "delta"}
+    found = loader.discover_skills(drive)
+    assert sorted(skill.name for skill in found) == ["alpha", "beta", "delta", "gamma"] and not found.gaps
 
 
 @pytest.mark.skipif(sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,

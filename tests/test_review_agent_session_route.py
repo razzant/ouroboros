@@ -630,28 +630,30 @@ def _persisted_response_payloads(drive_root):
 
 
 @pytest.mark.parametrize(
-    "transcript, conformance",
+    "transcript, conformance, shown",
     [
         # Schema-conformant: canonicalization legitimately reduces this to "[]".
-        ('{"findings": []}', "passed"),
-        # Narrative: light extraction replaces the whole thing.
-        ("I reviewed the diff at length and found nothing that blocks.\nNO_FINDINGS", ""),
+        ('{"findings": []}', "passed", "[]"),
+        # Narrative: the Light model reads its verdict; the story stays the answer, the reading after it.
+        ("I reviewed the diff at length and found nothing that blocks.\nNO_FINDINGS", "",
+         "I reviewed the diff at length and found nothing that blocks.\nNO_FINDINGS\n\n"
+         "The Light model read it as:\n\n```json\n[]\n```"),
     ],
 )
 def test_delegated_transcript_survives_canonicalization_durably(
-    tmp_path, fake_route, transcript, conformance
+    tmp_path, fake_route, transcript, conformance, shown
 ):
-    """P1: the session's own output is the cognitive artifact, and canonicalization
-    destroys it — `{"findings": []}` becomes `[]`, and extraction replaces a narrative
-    wholesale. Keeping it only in the executor made the decision unreconstructible
+    """P1: the session's own output is the cognitive artifact, and what the gate counts is
+    a form made from it — `{"findings": []}` becomes `[]`, and the Light model reads a
+    narrative into the same `[]`. Keeping it only in the executor made the decision unreconstructible
     once the process ended; it must reach the DURABLE record with its provenance."""
     fake_route.detail = _terminal_detail(transcript, conformance=conformance)
     result = run_review_request(_agent_request(), slots=[_agent_slot()],
                                drive_root=tmp_path, llm=FakeLLM())
     actor = result.actors[0]
 
-    # The canonical form is still what the gate parses...
-    assert actor["raw_text"] == "[]"
+    # The answer shows the canonical form, or a story with the form Light read from it...
+    assert actor["raw_text"] == shown
     # ...and the RAW transcript is recoverable from the durable response payload.
     carriers = [p for p in _persisted_response_payloads(tmp_path)
                 if str((p.get("message") or {}).get("session_transcript") or "")]
@@ -660,7 +662,7 @@ def test_delegated_transcript_survives_canonicalization_durably(
 
     prov = actor["usage"]["verdict_provenance"]
     assert prov["raw_transcript_chars"] == len(transcript)
-    assert prov["canonical_chars"] == len("[]")
+    assert prov["canonical_chars"] == len("[]")  # the form the gate read, whatever text the answer shows
     assert prov["raw_transcript_sha256"] != prov["canonical_sha256"]
     assert prov["verdict_method"] == actor["usage"]["verdict_method"]
     assert prov["conformance_trusted"] is (conformance == "passed")
@@ -1235,35 +1237,44 @@ def test_api_review_does_not_dispatch_inside_finalization_reserve(
     assert caught.value.code == "deadline_exhausted"
     assert llm.calls == []
 
-def test_async_only_api_transport_fires_at_the_same_physical_boundary(tmp_path, fake_route):
+def test_api_transport_fires_at_the_same_physical_boundary(tmp_path, fake_route):
+    """The panel is stamped as paid once, where the call's send crosses."""
     from ouroboros import usage_accounting as ua
 
-    stamps = []
+    stamps, calls = [], []
+    request = ua.AttemptRequest(model="local-review-test", provider="local", reservation_usd=0.0,
+                                drive_root=tmp_path, task_id="review", root_task_id="review")
 
-    class AsyncLLM:
-        def __init__(self):
-            self.calls = []
+    def send():
+        return {"content": "[]"}, {"prompt_tokens": 0, "completion_tokens": 0}
 
-        async def chat_async(self, **kwargs):
-            self.calls.append(kwargs)
-            request = ua.AttemptRequest(
-                model="local-review-test", provider="local", reservation_usd=0.0,
-                drive_root=tmp_path, task_id="review", root_task_id="review",
-            )
+    def chat(**kwargs):
+        calls.append(kwargs)
+        return ua.execute_physical_attempt(request, send)
 
-            async def send():
-                return {"content": "[]"}, {"prompt_tokens": 0, "completion_tokens": 0}
-
-            return await ua.execute_physical_attempt_async(request, send)
-
-    llm = AsyncLLM()
     ctx = SimpleNamespace(_review_paid_stamp=lambda: stamps.append("paid"))
     result = run_review_request(
-        _agent_request(), slots=[_agent_slot(route=ReviewRouteKind.API_CHAT)],
-        drive_root=tmp_path, llm=llm, usage_ctx=ctx,
+        _agent_request(), slots=[_agent_slot(route=ReviewRouteKind.API_CHAT)], drive_root=tmp_path,
+        llm=SimpleNamespace(chat=chat), usage_ctx=ctx,
     )
     assert result.actors[0]["status"] == "ok"
-    assert stamps == ["paid"] and len(llm.calls) == 1
+    assert stamps == ["paid"] and len(calls) == 1
+
+@pytest.mark.parametrize("client", [SimpleNamespace(), SimpleNamespace(chat="not a call")], ids=["none", "not-callable"])
+def test_a_client_that_cannot_chat_is_refused_before_anything_is_prepared_or_paid(
+    tmp_path, fake_route, monkeypatch, client,
+):
+    from ouroboros.review_execution import ApiChatReviewExecutor
+
+    stamps = []
+    monkeypatch.setattr(ApiChatReviewExecutor, "_kwargs", lambda self: pytest.fail("prepared for a client that cannot send"))
+    result = run_review_request(
+        _agent_request(), slots=[_agent_slot(route=ReviewRouteKind.API_CHAT)], drive_root=tmp_path,
+        llm=client, usage_ctx=SimpleNamespace(_review_paid_stamp=lambda: stamps.append("paid")),
+    )
+    [actor] = result.actors
+    assert actor["status"] == "error" and "api_chat client exposes no callable transport" in actor["error"]
+    assert stamps == []
 
 def test_session_stamp_precedes_durable_start_request(
     tmp_path, fake_route, monkeypatch,

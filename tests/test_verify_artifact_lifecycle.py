@@ -518,6 +518,96 @@ def test_explicit_metric_requires_expected_before_execution_unless_bytes_equal(t
     assert "recorded: exit=0 (files_equal=true)" in ok_bytes and marker.exists()
 
 
+def test_a_pass_on_something_else_leaves_the_red_check_red(tmp_path):
+    """The same command in another folder or over another pair of files is another check; the same check again, with its
+    expectation corrected or its pair in the other order, or cut short and rerun, is not. The rows a reviewer reads
+    name the folder and the pair, so a red beside a green of one command says why."""
+    from ouroboros._outcome_receipts import unreconciled_failed, verification_receipt_ledger_row
+    from ouroboros.outcomes import read_verification_receipts
+    from ouroboros.tools.verify import _verify_and_record
+
+    ctx, work = _ctx(tmp_path)
+
+    def save(name, text):
+        (work / name).parent.mkdir(exist_ok=True)
+        (work / name).write_text(text, encoding="utf-8")
+
+    away = [f"{tmp_path}/away-{name}" for name in ("one", "two")]  # outside the home, as on another drive
+    for name, text in {"a": "1", "b": "2", "c": "3", "d": "3", "one/kind": "red", "two/kind": "green",
+                       f"{away[0]}/kind": "red", f"{away[1]}/kind": "green"}.items():
+        save(name, text)
+
+    def reds(task_id, *steps):
+        """How many reds stand after these steps: a check by the real tool, or a file changed between two of them."""
+        ctx.task_id = task_id
+        for step in steps:
+            save(*step) if isinstance(step, tuple) else _verify_and_record(ctx, contract_kind="explicit_command", **step)
+        rows = read_verification_receipts(ctx.drive_root, task_id)
+        assert [row["status"] for row in rows] == ["fail", "pass"], rows
+        return len(unreconciled_failed(rows)), [verification_receipt_ledger_row(row) for row in rows]
+
+    pair = {"check": [sys.executable, "-c", ""], "expected_match": "bytes_equal"}
+    left, rows = reds("pairs", {**pair, "artifact_paths": ["a", "b"]}, {**pair, "artifact_paths": ["c", "d"]})
+    assert left == 1 and [row["compared_paths"] for row in rows] == [["a", "b"], ["c", "d"]]
+    shows = {"check": [sys.executable, "-c", "print(open('kind').read())"], "expected": "green"}
+    left, rows = reds("folders", {**shows, "cwd": "one"}, {**shows, "cwd": "two"})
+    assert left == 1 and [row["check_folder"] for row in rows] == ["active_workspace/one", "active_workspace/two"]
+    assert reds("corrected-expectation", {**shows, "cwd": "one"}, {**shows, "cwd": "one", "expected": "red"})[0] == 0
+    named = {**shows, "criterion_id": "kind"}
+    assert reds("one-named-claim", {**named, "cwd": "one"}, {**named, "cwd": "two"})[0] == 0  # the mind's own word joins them
+    longer = {**named, "cwd": "one", "criterion_id": "the page " * 20 + "loads"}
+    assert reds("two-long-claims", longer, {**longer, "criterion_id": longer["criterion_id"] + " fast", "expected": "red"})[0] == 1
+    assert reds("again", {**shows, "cwd": "one"}, ("one/kind", "green"), {**shows, "cwd": "one"})[0] == 0
+    assert reds("folders-away", {**shows, "cwd": away[0]}, {**shows, "cwd": away[1]})[0] == 1
+    assert reds("again-away", {**shows, "cwd": away[0]}, (f"{away[0]}/kind", "green"), {**shows, "cwd": away[0]})[0] == 0
+    assert reds("other-order", {**pair, "artifact_paths": ["a", "b"]}, ("b", "1"), {**pair, "artifact_paths": ["b", "a"]})[0] == 0
+    slow = [sys.executable, "-c", "import os, time; time.sleep(0 if os.path.exists('ready') else 30)"]
+    cut = {**pair, "check": slow, "artifact_paths": ["c", "d"], "timeout_sec": 1}
+    assert reds("cut-short", cut, ("ready", ""), {**cut, "timeout_sec": 60})[0] == 0
+
+
+def test_a_check_receipt_of_the_earlier_version_keeps_its_retry():
+    """An ordinary check saved before the folder joined its key already held it, so its retry clears it; a saved byte
+    comparison never said which files it read, so only its like does."""
+    from ouroboros._outcome_receipts import unreconciled_failed
+
+    folder = {"root": "active_workspace", "base_path": "/w", "target_path": "/w/app"}
+    saved = {"check": "pytest -q", "check_rendering": "shlex_join", "expected": "", "expected_match": "substring",
+             "resource_binding": folder}
+    moved = {**saved, "resource_binding": {**folder, "base_path": "/elsewhere", "target_path": "/elsewhere/app"}}
+    assert unreconciled_failed([{**saved, "status": "fail"}, {**moved, "status": "pass"}]) == []
+    compared = {**saved, "check": "true", "expected_match": "bytes_equal"}
+    assert unreconciled_failed([{**compared, "status": "fail"}, {**compared, "status": "pass"}]) == []
+    assert len(unreconciled_failed([{**compared, "status": "fail"}, {**compared, "status": "pass", "compared_paths": ["a", "b"]}])) == 1
+
+
+def test_an_empty_expected_text_is_compared_or_refused(tmp_path):
+    """``exact`` with no text is a claim, "prints nothing", and is compared; ``exact_line`` and ``json_equals`` with
+    nothing to compare are refused before the command runs; the default mode stays the exit-code-only check."""
+    from ouroboros.outcomes import read_verification_receipts
+    from ouroboros.tools.verify import _verify_and_record, verify_command_argument_error
+
+    ctx, work = _ctx(tmp_path)
+    prints = [sys.executable, "-c", "open('ran', 'w'); print('finding')"]
+
+    def run(check, **mode):
+        return _verify_and_record(ctx, contract_kind="explicit_command", check=check, **mode)
+
+    for mode in ({"expected_match": "exact_line"}, {"expected_match": "json_equals"},
+                 {"expected_match": "json_equals", "expected": "not json"}):
+        assert "TOOL_ARG_ERROR" in run(prints, **mode)
+        assert verify_command_argument_error(ctx, {"contract_kind": "explicit_command", "check": prints, **mode})
+    assert not (work / "ran").exists() and read_verification_receipts(ctx.drive_root, ctx.task_id) == []
+    assert "FAIL: exit=0 expected no output (exact" in run(prints, expected_match="exact")
+    assert "recorded: exit=0 (matched='' (exact))" in run([sys.executable, "-c", ""], expected_match="exact")
+    assert "recorded: exit=0 (no output comparison)" in run(prints)
+    assert "recorded: exit=0 (matched=" in run([sys.executable, "-c", "print('{}')"], expected="{}", expected_match="json_equals")
+    assert [(row["status"], row["matched"]) for row in read_verification_receipts(ctx.drive_root, ctx.task_id)] == [
+        ("fail", False), ("pass", True), ("pass", None), ("pass", True)]
+    # A kind that runs nothing has nothing to compare: a filled-in mode is no reason to refuse it.
+    assert verify_command_argument_error(ctx, {"contract_kind": "artifact_observation", "expected_match": "exact_line"}) == ""
+
+
 def test_verify_surfaces_missing_artifacts_in_live_reply_and_keeps_neutral_pass_format(tmp_path):
     from ouroboros.outcomes import read_verification_receipts
     from ouroboros.tools.verify import _verify_and_record

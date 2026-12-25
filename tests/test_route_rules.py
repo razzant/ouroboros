@@ -8,7 +8,6 @@ result and a Continue. Only the router (a plugin's) and the work's sources stay 
 """
 from __future__ import annotations
 
-import asyncio
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
@@ -949,10 +948,8 @@ def test_a_queue_wait_and_an_engines_gates_ask_the_rules_again_and_a_helper_keep
     assert refused.value.code == llm_attempt.ROUTING_WITHHELD
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("prepared_anew", [False, True])
-def test_a_lead_whose_accounting_waited_asks_the_rules_again_with_its_slot_free(
-        world, monkeypatch, asynchronous, prepared_anew):
+def test_a_lead_whose_accounting_waited_asks_the_rules_again_with_its_slot_free(world, monkeypatch, prepared_anew):
     """Ledger contention after the lead's send was prepared is a wait too: its physical sender asks the rules again
     before anything leaves, though no slot was waited for, and so does a sender prepared anew after that wait. An edit
     that leaves the lead its approval still sends."""
@@ -967,18 +964,15 @@ def test_a_lead_whose_accounting_waited_asks_the_rules_again_with_its_slot_free(
     def send():
         sent.append(True)
 
-    async def send_async():
-        send()
-
     def leave(**change):
         with route_rules.lead_send(ctx, "acme/large", False, nullcontext()):
-            sender = model_concurrency.limit_physical_send(route, send_async if asynchronous else send)
+            sender = model_concurrency.limit_physical_send(route, send)
             _usage_wait._note_presend_wait()
             for key, value in change.items():  # while its dispatch waited for the ledger
                 setattr(world, key, value)
             if prepared_anew:  # another protocol, or its request sealed again: a new sender with nothing to wait for
-                sender = model_concurrency.limit_physical_send(route, send_async if asynchronous else send)
-            asyncio.run(sender()) if asynchronous else sender()
+                sender = model_concurrency.limit_physical_send(route, send)
+            sender()
 
     leave()
     leave(revision="r2")

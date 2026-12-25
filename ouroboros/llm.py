@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
 import copy  # noqa: F401  (prior import surface)
 import hashlib  # noqa: F401  (prior import surface)
 import inspect  # noqa: F401  (prior import surface)
 import json
 import logging
 import re
-import threading  # noqa: F401  (prior import surface)
 import time  # noqa: F401  (prior import surface)
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from ouroboros.model_wait import dispatch_deadline_remaining_sec, model_waitable
+from ouroboros.model_wait import model_waitable
 from ouroboros._usage_response import UnusableReplyError, usage_reply_unfinished, usage_reply_usability
 from ouroboros.deadline_utils import caller_deadline_scoped
 
@@ -43,7 +41,6 @@ from ouroboros.llm_attempt import (
     _CACHE_TTL_SECONDS,  # noqa: F401
     _canonical_candidate_bytes,  # noqa: F401
     _candidate_before_dispatch,  # noqa: F401 -- historical public import surface
-    _execute_candidate_async,  # noqa: F401
     _execute_candidate,  # noqa: F401 -- historical public import surface
     _physical_candidate,  # noqa: F401 -- historical public import surface
     _finalized_physical_candidate,  # noqa: F401
@@ -96,7 +93,6 @@ from ouroboros.llm_routing import (
     _ProviderRoutingMixin,  # noqa: F401
     _resolve_or_provider,  # noqa: F401
 )
-from ouroboros.llm_routing import _create_fn, _reply_dict
 from ouroboros.provider_models import (  # noqa: F401  (prior import surface)
     DEEPSEEK_BASE_URL,
     OPENROUTER_DEFAULTS,
@@ -115,7 +111,6 @@ from ouroboros.request_wire_recovery import (
     plan_next_wire_retry,  # noqa: F401
     prepare_wire_payload_for_send,  # noqa: F401
     request_wire_call_scope,
-    request_wire_scoped,
 )
 from ouroboros.request_wire_recovery import resolve_temperature_hint
 from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS  # noqa: F401 -- historical public import surface
@@ -131,7 +126,6 @@ from ouroboros.usage_accounting import (
     current_physical_attempt_predicate,  # noqa: F401
     current_usage_scope,  # noqa: F401
     execute_physical_attempt,  # noqa: F401
-    execute_physical_attempt_async,  # noqa: F401
     last_physical_attempt_capture,  # noqa: F401
     usage_scope,  # noqa: F401 -- historical public import surface
     )
@@ -267,13 +261,8 @@ class LLMClient(
         # Route resolution owns credentials at dispatch. Constructing an ordinary
         # actor for preparation must not fetch an unused provider key.
         self._api_key_override = api_key
-        self._client = None
-        self._client_api_key: Optional[str] = None
-        self._async_client = None
-        self._async_client_api_key: Optional[str] = None
         self._local_clients: Dict[Tuple[int, bool], Any] = {}  # the built-in server's clients: port, one strict send
         self._remote_clients: Dict[Tuple[str, str, str, Tuple[Tuple[str, str], ...]], Any] = {}
-        self._async_remote_clients: Dict[Tuple[str, str, str, Tuple[Tuple[str, str], ...]], Any] = {}
         self._gigachat_clients: Dict[Tuple[str, str, str, str, str, bool], Any] = {}
 
     @caller_deadline_scoped
@@ -314,7 +303,12 @@ class LLMClient(
         tools_optional: bool = False,
         default_response_format: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """Single LLM call returning (message, usage); no_proxy avoids macOS fork proxy crashes.
+        """Single LLM call returning (message, usage).
+
+        ``no_proxy`` asks for three things: a client of this one call, closed after it (a caller whose ``LLMClient``
+        lives for one call leaves no cached one open), no live catalogue read before the send, and no live tariff read
+        after it. It does not choose the way to the provider: the process and the address do
+        (``net_transport.reaches_directly``).
 
         ``response_format`` (e.g. ``{"type": "json_object"}``) is request intent: the
         OpenAI-compatible/OpenRouter lanes carry it; local, Anthropic-native and GigaChat
@@ -368,8 +362,8 @@ class LLMClient(
                     bind_projected_originals(messages, model, {}), tools, max_tokens, tool_choice, **local_kwargs,
                 )
             else:
-                # The spawner's transport policy (``utils.transport_no_proxy``): a forked child
-                # avoids OS proxy lookup; a spawned carrier keeps the server's policy.
+                # The spawner's transport policy (``utils.transport_no_proxy``): a child forked on macOS sends by a
+                # client of one call, whoever asks.
                 no_proxy = no_proxy or transport_no_proxy()
                 target = self._resolve_remote_target(model)
                 # An original reaches the resolved address or none, never a redirect's.
@@ -397,211 +391,6 @@ class LLMClient(
                 )
             usage["ledger_attempt_ids"] = list(attempt_ids)
             return _one_shot_result((message, usage), tools)
-
-    @request_wire_scoped(independent=True)
-    @caller_deadline_scoped
-    @model_waitable
-    async def chat_async(
-        self,
-        messages: List[Dict[str, Any]],
-        model: str,
-        tools: Optional[List[Dict[str, Any]]] = None,
-        reasoning_effort: str = "medium",
-        max_tokens: int = 65536,
-        tool_choice: str = "auto",
-        temperature: Optional[float] = None,
-        no_proxy: bool = False,
-        timeout: Optional[float] = None,
-        allow_server_web_search: bool = False,
-        cache_affinity: str = "",
-        model_role: str = "",
-        model_poll_control: Any = None,
-        model_operation_observer: Any = None,
-        model_account_override: str | None = None,
-        model_turn_state: Any = None,
-        use_local: bool = False,
-        default_temperature: Optional[float] = None,
-        stream: bool = False,
-        caller_deadline_ts: Optional[float] = None,
-        caller_execution_deadline: Optional[float] = None,
-        wait_for_resources: bool = True,
-        processing_preference: str | None = None,
-        caller_dispatch_deadline_ts: Optional[float] = None,
-        chat_conversation_id: str = "",
-        processing_connection: tuple[str, str] | None = None,
-        response_format: Optional[Dict[str, Any]] = None,
-        work_role: str = "",
-        *,
-        tools_optional: bool = False,
-    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """Async remote chat; no_proxy keeps forked macOS workers off OS proxy APIs.
-
-        Temperature hints, resource waiting and caller conversation identity
-        follow ``chat``'s effective-route contract, and so does a service call's effort."""
-        from ouroboros.delegate_start_claims import check_computer_model
-        from ouroboros.llm_claudexor import turn_state_for_route
-        from ouroboros.model_slots import processing_on_target
-
-        check_computer_model(model, use_local, model_role)
-        reasoning_effort = resolve_service_effort(reasoning_effort, model, use_local)
-        from ouroboros.tools.vision_media import (
-            bind_for_target,
-            bind_projected_originals,
-            omit_unmapped_originals,
-            restore_unsent_notes,
-        )
-
-        messages = self._normalize_system_message_placement(messages)
-        no_proxy = no_proxy or transport_no_proxy()
-        if use_local:
-            messages = bind_projected_originals(messages, model, {})  # as ``chat`` binds them
-            turn_state_for_route(model_turn_state, "local")
-            from ouroboros._usage_wait import _CANCEL
-            from ouroboros.usage_accounting import adopt_physical_attempt_capture, last_physical_attempt_capture
-            left = threading.Event()  # this caller stopped awaiting: its worker starts no further send for it
-
-            def local_call():
-                _CANCEL.set(left)  # in the worker's own context copy, read as ``presend_off_loop``'s (``caller_left``)
-                adopt_physical_attempt_capture(None)
-                role = work_role or model_role  # whose work the send serves (``work_role``)
-                local_kwargs = {"timeout": timeout, **({"model_role": role} if role else {})}
-                if reasoning_effort is not None:
-                    local_kwargs["reasoning_effort"] = reasoning_effort
-                if processing_preference is not None:
-                    local_kwargs["processing_preference"] = processing_preference
-                result = self._chat_local(messages, tools, max_tokens, tool_choice, **local_kwargs)
-                return result, last_physical_attempt_capture()
-
-            with capture_attempt_ids() as attempt_ids:
-                try:
-                    result, capture = await asyncio.to_thread(local_call)
-                except BaseException as exc:
-                    left.set()  # a cancellation leaves the worker running: it repeats no send (``_execute_candidate``)
-                    adopt_physical_attempt_capture(getattr(exc, "physical_attempt_capture", None))
-                    raise
-                adopt_physical_attempt_capture(capture)
-            result[1]["ledger_attempt_ids"] = list(attempt_ids)
-            return result
-        target = self._resolve_remote_target(model)
-        messages, target = bind_for_target(messages, model, target)  # ``chat``'s binding, one rule for both
-        target = {**target, "processing_preference": processing_on_target(target, processing_preference, processing_connection),
-                  "chat_conversation_id": chat_conversation_id}
-        temperature = resolve_temperature_hint(target, temperature, default_temperature)
-        carried_turn_state = turn_state_for_route(model_turn_state, target.get("provider"))
-        if target.get("provider") == "claudexor":
-            from ouroboros.llm_claudexor import chat_claudexor_async
-
-            with capture_attempt_ids() as attempt_ids:
-                result = await chat_claudexor_async(
-                    target, messages, tools, reasoning_effort=reasoning_effort,
-                    max_tokens=max_tokens, tool_choice=tool_choice, temperature=temperature,
-                    timeout=timeout, allow_server_web_search=allow_server_web_search,
-                    cache_affinity=cache_affinity, model_role=model_role,
-                    model_poll_control=model_poll_control,
-                    model_operation_observer=model_operation_observer,
-                    **({"response_format": response_format} if response_format is not None else {}),
-                    model_account_override=model_account_override,
-                    model_turn_state=carried_turn_state,
-                )
-            result[1]["ledger_attempt_ids"] = list(attempt_ids)
-            return result
-        if target.get("provider") == "anthropic":
-            with capture_attempt_ids() as attempt_ids:
-                result = await self._chat_anthropic_async(
-                    target, messages, tools, reasoning_effort,
-                    max_tokens, tool_choice, temperature, no_proxy, timeout,
-                    **({"stream": True} if stream else {}),
-                )
-            result[1]["ledger_attempt_ids"] = list(attempt_ids)
-            return result
-        if target.get("provider") == "gigachat":
-            if tools:
-                raise ValueError("chat_async does not support GigaChat tool calls")
-            # The gigachat library client is synchronous; offload to a thread
-            # like the Anthropic path so the event loop is never blocked.
-            with capture_attempt_ids() as attempt_ids:
-                result = await asyncio.to_thread(
-                    self._chat_gigachat, target, messages, tools, reasoning_effort,
-                    max_tokens, tool_choice, temperature, no_proxy, timeout,
-                )
-            result[1]["ledger_attempt_ids"] = list(attempt_ids)
-            return result
-        from ouroboros.llm_routing import configured_window
-        from ouroboros.llm_ollama import OllamaProgramChanged, chat_ollama_async, is_ollama_async, route_notices
-        retired_attempt_ids = []
-        if await is_ollama_async(target, no_proxy=no_proxy, before_send=True):
-            try:
-                with capture_attempt_ids() as attempt_ids:
-                    result = await chat_ollama_async(
-                        target, omit_unmapped_originals(messages, "native Ollama chat", target), tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                        no_proxy=no_proxy, timeout=timeout, stream=stream, model_role=model_role,
-                        window=configured_window(target), response_format=response_format,
-                        **({"tools_optional": tools_optional} if tools_optional else {}))
-                result[1]["ledger_attempt_ids"] = list(attempt_ids)
-                return _one_shot_result(result, tools)
-            except OllamaProgramChanged:  # retired: this call continues on /v1 below, its originals as they were
-                retired_attempt_ids = list(attempt_ids)
-                restore_unsent_notes(target)
-        if no_proxy:
-            _oa_client, _http_client = self._make_no_proxy_async_client(target, timeout=timeout)
-            try:
-                kwargs = self._build_remote_kwargs(
-                    target, messages, reasoning_effort, max_tokens, tool_choice, temperature, tools,
-                    skip_capability_fetch=True,
-                    allow_server_web_search=allow_server_web_search,
-                    **({"response_format": response_format} if response_format is not None else {}),
-                    cache_affinity=cache_affinity,
-                    **({"stream": True} if stream else {}),
-                )
-                if dispatch_deadline_remaining_sec() is not None:
-                    kwargs["timeout"] = self._no_proxy_timeout(timeout)
-                prompt_cache_ttl = self._normalize_payload_cache_ttl(target, kwargs)
-                with capture_attempt_ids() as attempt_ids:
-                    resp = await self._create_chat_completion_with_retries_async(
-                        _create_fn(_oa_client, target), kwargs, target,
-                    )
-                result = self._normalize_remote_response(
-                    _reply_dict(resp, target),
-                    target,
-                    skip_cost_fetch=True,
-                    prompt_cache_ttl=prompt_cache_ttl,
-                    wire_completion=resp,
-                )
-                result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target, tools))
-                return _one_shot_result(result, tools)
-            finally:
-                try:
-                    from ouroboros._usage_wait import aclose_after_model_send
-                    await aclose_after_model_send(_http_client)
-                except Exception:
-                    pass
-        client, messages, target = self._client_holding_originals(self._get_async_remote_client, target, messages)
-        kwargs = self._build_remote_kwargs(
-            target, messages, reasoning_effort, max_tokens, tool_choice, temperature, tools,
-            allow_server_web_search=allow_server_web_search,
-            **({"response_format": response_format} if response_format is not None else {}),
-            cache_affinity=cache_affinity,
-            **({"stream": True} if stream else {}),
-        )
-        if timeout and timeout > 0:
-            # Cached clients are built without a timeout; honor the caller's
-            # per-request timeout instead of silently using the SDK default.
-            kwargs["timeout"] = float(timeout)
-        elif dispatch_deadline_remaining_sec() is not None:
-            kwargs["timeout"] = getattr(client, "timeout", None)
-        prompt_cache_ttl = self._normalize_payload_cache_ttl(target, kwargs)
-        with capture_attempt_ids() as attempt_ids:
-            resp = await self._create_chat_completion_with_retries_async(
-                _create_fn(client, target), kwargs, target,
-            )
-        result = self._normalize_remote_response(
-            _reply_dict(resp, target),
-            target,
-            prompt_cache_ttl=prompt_cache_ttl,
-            wire_completion=resp,
-        )
-        result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target, tools))
-        return _one_shot_result(result, tools)
 
     @staticmethod
     def _parse_tool_calls_from_content(
