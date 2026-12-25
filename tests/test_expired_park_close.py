@@ -242,7 +242,7 @@ def test_a_parents_close_of_a_park_that_changed_is_withdrawn_and_the_parent_is_t
     assert sweep_cancel_intents(now=time.time() + 3600) == {CHILD: "expired_park_changed"}
     assert env.workers.RUNNING[CHILD]["attempt"] == 2 and not ci.active_intent(env.root, CHILD, include_close=True)
     [outcome] = drain_owner_entries(env.root, ROOT)
-    assert "not closed" in outcome["text"] and "ordinary Stop" in outcome["text"]
+    assert "not closed" in outcome["text"] and "An ordinary Stop can also end whatever that work runs now" in outcome["text"]
 
 
 def test_an_open_ordinary_stop_refuses_a_parents_close_and_keeps_its_own_custody(env, monkeypatch):
@@ -1186,7 +1186,7 @@ def test_an_inline_presence_parent_hears_its_reminder_and_outcome_through_its_ow
     epc._remind(env.q, CHILD, task, turn, (str(env.root), CHILD), marker)
     assert task.get("_expired_park_notice") == marker
     [reminder] = drain_owner_entries(env.root, turn)
-    assert token in reminder["text"]
+    assert token in reminder["text"] and "Without close_expired that call asks for an ordinary Stop" in reminder["text"]
     assert record_parent_close(env.root, CHILD, token, requester=turn)[1]  # its own cancel_task(close_expired=...)
     assert env.q.drive_cancel_intent_scope(CHILD) == "cancelled"
     texts = [entry["text"] for entry in drain_owner_entries(env.root, turn)]
