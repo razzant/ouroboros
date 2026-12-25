@@ -863,7 +863,7 @@ def test_the_dialogue_cutover_runs_before_the_dialogue_opens_and_a_failure_stays
     BOOT.reset()
 
 
-@pytest.mark.parametrize("failure", ["busy", "full disk", "full store", "broken change"])
+@pytest.mark.parametrize("failure", ["busy", "full disk", "full store", "upgrade", "broken change"])
 def test_a_message_that_was_not_confirmed_says_why(failure, caplog):
     """A server that has run for days never answers that it is still starting: the sender reads the cause, without a
     path or a value of it, and the log keeps the failure."""
@@ -874,12 +874,13 @@ def test_a_message_that_was_not_confirmed_says_why(failure, caplog):
     import sqlite3
 
     from ouroboros.gateway import ws
-    from ouroboros.store import StoreBusy
+    from ouroboros.store import StoreBusy, StoreMigrating
 
     cause, said = {
         "busy": (StoreBusy("dialogue store busy", reason="contention"), "the dialogue store is busy"),
         "full disk": (OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), "/private/owner/dialog.sqlite"), os.strerror(errno.ENOSPC)),
         "full store": (sqlite3.OperationalError("database or disk is full"), "database or disk is full"),
+        "upgrade": (StoreMigrating("not published: /private/owner"), "the upgrade of the chat history has not finished"),
         "broken change": (KeyError("a private value"), "KeyError"),
     }[failure]
 
