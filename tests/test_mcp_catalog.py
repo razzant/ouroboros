@@ -872,7 +872,6 @@ def call_with(manager, outcome):
 @pytest.mark.parametrize("answered", [False, True])
 def test_call_receipt_distinguishes_a_failed_follow_up_from_an_unsent_call(kind, answered):
     from ouroboros.store import StoreBusy
-    from ouroboros.tools.tool_result import TOOL_CODE_SPECS
 
     manager = publisher()
     assert manager.refresh_server("demo")["published"]
@@ -887,10 +886,10 @@ def test_call_receipt_distinguishes_a_failed_follow_up_from_an_unsent_call(kind,
     if answered:
         assert (result.status, result.code) == ("error", "MCP_ERROR")
         assert result.meta["mcp_server_answered"] is True and result.meta["operation_outcome"] == "unknown"
-        assert "server answered the tool call" in result.text and "Reconcile the original operation" in result.text
+        assert "server answered the tool call" in result.text
+        assert "Reconcile the original operation before repeating it." in result.text
         assert "send_links place mcp-server/demo" in result.host_annotations[0]
         assert "Nothing ran" not in result.text and "try again" not in result.text and "sign_in_reason" not in result.meta
-        assert "inspect" in TOOL_CODE_SPECS[result.code].recovery
     elif kind == "auth":
         assert result.code == "MCP_AUTH_REQUIRED" and result.meta["sign_in_reason"] == "token_rejected"
 

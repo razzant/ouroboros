@@ -232,10 +232,10 @@ def _run_deterministic_preflight(
         # Record what the skill requests (transparency in the review block) but
         # NEVER auto-grant a skill that FAILED the deterministic preflight gate
         # (invalid manifest, binary payload, path escape).
-        from ouroboros.skill_loader import requested_core_setting_keys, requested_skill_permissions
+        from ouroboros.skill_loader import asked_keys, requested_skill_permissions
 
         manifest = getattr(skill, "manifest", None)
-        outcome.requested_keys = requested_core_setting_keys(list(getattr(manifest, "env_from_settings", []) or []))
+        outcome.requested_keys = asked_keys(manifest) if manifest else []
         outcome.requested_permissions = requested_skill_permissions(
             list(getattr(manifest, "permissions", []) or []), list(getattr(manifest, "subscribe_events", []) or []))
     return outcome
@@ -803,7 +803,8 @@ def review_candidate_tool(ctx, name, candidate, *, source_binding=None, reviewer
     from ouroboros import review_pause
     from ouroboros.skill_candidate import prepare_candidate
     from ouroboros.skill_dependencies import manual_install_specs_for_skill, payload_declared_install_specs
-    from ouroboros.skill_grant_follow import requested_core_setting_keys, requested_skill_permissions
+    from ouroboros.skill_grant_follow import requested_skill_permissions
+    from ouroboros.skill_loader import asked_keys
     from ouroboros.skill_source_install import SkillInstallError
     from ouroboros.tools.commit_gate import resolve_root_task_id
 
@@ -825,7 +826,7 @@ def review_candidate_tool(ctx, name, candidate, *, source_binding=None, reviewer
             preview = {"base_hash": staged.base_hash, "content_hash": staged.skill.content_hash, "bucket": staged.bucket,
                        "permissions": list(manifest.permissions or []),
                        "permission_grants_requested": requested_skill_permissions(manifest.permissions, manifest.subscribe_events),
-                       "keys_requested": requested_core_setting_keys(manifest.env_from_settings),
+                       "keys_requested": asked_keys(manifest),
                        "automatic_dependencies": payload_declared_install_specs(staged.skill),
                        "manual_dependencies": manual, "dependency_warnings": warnings,
                        # Even an identical release replaces the installation that owns form grants and dependencies.
@@ -833,7 +834,7 @@ def review_candidate_tool(ctx, name, candidate, *, source_binding=None, reviewer
     except SkillInstallError as exc:
         code = "ACCESS_BLOCKED" if exc.code == "candidate_access" else "TOOL_ARG_ERROR"
         return publish_skill_review_refusal(ctx, code, f"{exc.code}: {exc}")
-    text = render_skill_review_block(outcome, detached=True) + (
+    text = render_skill_review_block(outcome, detached=True, ledger=ledger_root(ctx)) + (
         "\n\nThe installed skill was left in place. Replacement preview: " + json.dumps(preview, ensure_ascii=False, sort_keys=True))
     if outcome.record_id:
         from ouroboros.review_ledger import load_record

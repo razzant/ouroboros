@@ -195,6 +195,22 @@ def test_returns_that_do_not_match_the_pending_sign_in_are_refused(signin):
     assert _complete(cfg, newer)["ok"] is True and _sign_in_row(manager)["state"] == "signed_in"
 
 
+def test_a_sign_in_nobody_could_read_is_not_taken_for_another_servers(signin, monkeypatch):
+    """A settings save prunes the sign-ins of removed servers. One failed read of a kept server's file is no reason."""
+    from pathlib import Path
+
+    _provider, _manager, cfg, _settings = signin()
+    _complete(cfg, _provider_return(cfg))
+    path, real = mcp_oauth._path(cfg.id), Path.read_text
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == path else real(self, *a, **k))
+        mcp_oauth.prune([cfg])
+        assert path.exists()
+        mcp_oauth.prune([])
+    assert not path.exists(), "a removed server's goes unread: no address could make it somebody's"
+
+
 def test_the_owners_own_app_signs_in_with_its_secret_and_sign_out_revokes(signin):
     from mcp.shared.auth import OAuthClientInformationFull
 

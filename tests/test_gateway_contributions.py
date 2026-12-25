@@ -178,7 +178,7 @@ def test_invalid_entry_is_reported_without_losing_working_entry(tmp_path, monkey
 
 def test_out_of_process_publication_and_recovery_keep_capture(tmp_path):
     skill = installed(tmp_path, entries=[CLIENT], permissions=["page_module"])
-    args = dict(catalog={}, drive_root=tmp_path, state_dir=tmp_path / "state/skills/demo", settings_reader=lambda: {}, granted_keys=[], dependency_site_dirs_enabled=False)
+    args = dict(catalog={}, drive_root=tmp_path, state_dir=tmp_path / "state/skills/demo", settings_reader=lambda: {}, granted_keys=[])
     extension_loader._publish_out_of_process_registration(skill, current_hash=skill.content_hash, **args)
     generation = extension_loader._extensions["demo"].generation_digest
     before = live_host_asset("demo", skill.content_hash, "ui/voice.js")
@@ -281,7 +281,7 @@ def test_speech_and_ordinary_uploads_keep_existing_cap(tmp_path, monkeypatch):
     extension_loader._publish_out_of_process_registration(skill, catalog={"routes": [
         {"skill": "demo", "path": f"/api/extensions/demo/{name}", "methods": ["POST"]}
         for name in ("transcribe", "ordinary")]}, drive_root=tmp_path, state_dir=tmp_path / "state/skills/demo",
-        settings_reader=lambda: {}, granted_keys=[], dependency_site_dirs_enabled=False, current_hash=skill.content_hash)
+        settings_reader=lambda: {}, granted_keys=[], current_hash=skill.content_hash)
     seen = []
     def dispatch(spec, request, **kwargs):
         from starlette.responses import JSONResponse
