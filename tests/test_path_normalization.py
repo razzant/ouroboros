@@ -103,10 +103,9 @@ def test_a_resource_binding_normalizes_like_repo_path(tmp_path):
 
 
 def test_a_resource_binding_keeps_non_repo_roots_raw(tmp_path):
-    """v6.35.0 security: the binding must NOT strip a redundant drive-basename
-    prefix for NON-repo roots (runtime_data, ...). Their operations
-    (_data_read via _normalize_data_read_path) resolve the RAW path, so normalizing
-    only the guard side here would desync the guard from the operation."""
+    """v6.35.0 security: the binding must NOT strip a redundant drive-basename prefix
+    for NON-repo roots (runtime_data, ...): the guard and the operation both read the
+    RAW path, so normalizing one of them would desync the two."""
     data = tmp_path / "data"
     system = tmp_path / "system"
     for p in (data, system):

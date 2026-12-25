@@ -12,7 +12,7 @@ const WORDS = { gloss: 'When it acts.', off: 'Only when you write', on: 'Also on
     offAway: 'Away, it works on what you asked.', onAway: 'Away, it also wakes on its own.', meaning: 'Off: only when asked. On: also on its own.',
     subscriptionCost: 'A subscription pays with its quota.', door: 'Change it later in Dashboard.', summaryLead: 'Start also begins your first conversation.' };
 const DEFAULTS = { offered: true, enabled: null, autonomy: 'act', dailyUsd: 20, maxTasks: 2, words: WORDS };
-const AUTONOMY = 'Autonomy: Acts. Also acts on its own: starts work, runs commands, speaks and acts in places. It does not change itself.';
+const AUTONOMY = 'Autonomy: Acts. Also acts on its own: starts work, runs commands, speaks and acts in places. Its tools do not change its own code or settings; a command it runs still can.';
 const LIMITS = `While it's on ${AUTONOMY} Up to $20.00 a day in recorded spending. Subscription quota is separate. At most 2 of its own tasks at once.`;
 
 /** A root whose two choices record clicks, as the wizard's bound step sees them. */
