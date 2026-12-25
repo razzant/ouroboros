@@ -622,7 +622,8 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/files/download": Shape(f"200,206:file {_FILE_ERRORS} 503:ErrorResponse", query="path upload",
                                      headers="Range", note="?upload=<stored id> reads a chat attachment, never a path"),
     "POST /api/files/upload": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS} 413:ErrorResponse", "multipart",
-                                    note="form fields file and path (target directory); an existing name answers 409"),
+                                    note="form fields file, path (target directory) and optionally name, the name to give it: a browser "
+                                         "writes a quote in the file part's own as %22; an existing name answers 409"),
     "POST /api/files/mkdir": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS}", "FileMkdirRequest"),
     "POST /api/files/write": Shape(f"200:FileChangeResponse {_FILE_ERRORS}", "FileWriteRequest"),
     "POST /api/files/delete": Shape(f"200:FileChangeResponse {_FILE_ERRORS}", "FilePathRequest"),

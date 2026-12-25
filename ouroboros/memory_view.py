@@ -35,7 +35,7 @@ import pathlib
 from collections import Counter, OrderedDict
 from contextlib import ExitStack
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import chat_chain, memory_inventory, memory_view_events, memory_view_telling as tellings
 from ouroboros.chronicle_heads import HeadsUnproven
@@ -588,9 +588,9 @@ def _capture_story(store: ChronicleStore, sources: _StorySources, units: List[me
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
 
 
-def _row_texts(root: pathlib.Path, entries: List[Entry]) -> Dict[str, Dict[str, Any]]:
-    """Read exactly the selected row identities from the dialogue store, together (``rows_by_address``)."""
-    return chat_chain.rows_by_address(root, [address for address, _meta, _pos in entries])
+def _row_texts(root: pathlib.Path, entries: List[Entry]) -> Iterable[Tuple[str, Dict[str, Any]]]:
+    """Read exactly the selected row identities from the dialogue store, together (``read_by_address``)."""
+    return chat_chain.read_by_address(root, [address for address, _meta, _pos in entries])
 
 
 def _row_head(entry: Entry, author: Mapping[str, Any]) -> str:
@@ -744,7 +744,7 @@ def _lanes(root: pathlib.Path, entries: List[Entry], lineage: Mapping[str, Any],
     from ouroboros.host_notice import coalesce_room_host_items
     from ouroboros.unanswered_owner_mail import annotate_unanswered_words
 
-    texts = _row_texts(root, needed)
+    texts = dict(_row_texts(root, needed))
     notes = _working_notes(root, list(groups))
     lane1 = annotate_unanswered_words(root, coalesce_room_host_items(
         [(entry[0]["row_sha256"], _spoken(entry, cls["author"], texts, root)) for entry, cls in classed if cls["lane"] == 1],

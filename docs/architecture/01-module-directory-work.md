@@ -161,6 +161,7 @@ ouroboros/result_material.py — lists what a task produced and keeps an exact c
 ouroboros/result_excerpts.py — cuts text excerpts from a task's products for reviewers without tools (§6.1 "Result review")
 ouroboros/task_continuation.py — saves in `state/review_continuations/` why a review stopped a work, for a later work to take up
 ouroboros/tools/plan_review.py — registers `plan_task`: writing a plan is free, asking reviewers costs money; wrong calls get a `PLAN_*` refusal (§6.5 "Plan construction and review")
+ouroboros/tools/plan_body_pack.py — gathers what governs a plan that changes my body: the constitution, the key invariants, the frozen contracts and the chapters its files need, whole, the rest by name (§6.4)
 ouroboros/tools/plan_ask.py — sends one question about a plan to the review pool or reviewers I name; enters each answer into the plan
 ouroboros/tools/plan_packet.py — builds what each reviewer of a plan question reads, with the form of the reply (`PLAN_REPLY_CONTRACT`)
 ouroboros/tools/plan_evidence.py — reads the files I attach to a plan question within size limits; names every omission, refuses secrets
@@ -292,7 +293,7 @@ ouroboros/helper_receipt.py — writes the receipt of a helper's start: what was
 ouroboros/subagent_history.py — records per catalog row when it last ran, on which model and account (`state/subagent_last_delegation.json`)
 ouroboros/subagent_metrics.py — adds up per catalog row the measured starts, answers and silences; never decides who is chosen
 ouroboros/subagent_metric_events.py — turns the receipts of tasks, delegated runs and reviews into the measurements kept per catalog row
-ouroboros/depth_evidence.py — states how deep helpers were requested (`requested_depth`), permitted, attempted and achieved
+ouroboros/depth_evidence.py — reads a task's depth in its tree, in one way for every entrance that receives one
 ouroboros/effort_evidence.py — checks the engine's reports on effort and cache lifetime; asks for `promptCacheTtl` where offered
 ouroboros/engine_facts.py — writes the one line on main route, engine and worker pool that I read before I start a helper or wait
 ouroboros/swarm_rollup.py — counts the helpers a task has started, each start once
@@ -417,7 +418,7 @@ ouroboros/extension_child_catalog.py — checks again in the host what the child
 ouroboros/extension_registry_state.py — keeps in memory what loaded extensions registered, and leases on files in use (§13 "Live Conversation and provider packages")
 ouroboros/extension_liveness.py — answers in one place whether an extension should run, whether it does and what is missing (§13 "Skill gates")
 ouroboros/extension_import_staging.py — copies an extension's files before their import into a folder named by their content (§13 "Extension import and isolation")
-ouroboros/extension_isolated_deps.py — puts a skill's own packages on `sys.path` for one import or call, which runs alone (§13 "Extension import and isolation")
+ouroboros/extension_isolated_deps.py — puts a skill's own packages on the import path of its one-call child, once, and lets the handlers of a skill run one at a time (§13 "Extension import and isolation")
 ouroboros/extension_surface_names.py — builds and reads the names of an extension's tools, routes, tabs and settings, prefixed with the skill's name
 ouroboros/extension_reconcile_queue.py — carries changes of extensions between the server and the workers in files under `state/` (§12 "Companion processes")
 ouroboros/extension_companion.py — starts, restarts and stops the lasting processes a skill declares; the server alone runs them (§12 "Companion processes")

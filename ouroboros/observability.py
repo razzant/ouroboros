@@ -1572,19 +1572,18 @@ def salvaged_output_note(
 
 
 class SecretRedactingLogFilter(logging.Filter):
-    """Mask secret-shaped values in every line of a stdlib logging handler.
-    Root loggers propagate third-party INFO lines verbatim — httpx printed the
-    full Telegram bot token inside its request-URL line every poll cycle.
-    Reuses the projection redaction SSOT (``redaction``: token patterns incl. bot tokens, URL
-    credentials, provider keys); any redaction failure keeps the original
-    record rather than dropping the log line (v6.70.0)."""
+    """Mask secret-shaped values in all a log record says: message, exception and stack. Logging itself would add the
+    last two after this filter, so the exception is turned into its cached text here, where every formatter finds it;
+    ``exc_info`` stays live for an error tracker. The rules are ``redaction``'s; one that fails costs no log line."""
     def filter(self, record: logging.LogRecord) -> bool:
         try:
-            message = record.getMessage()
-            redacted = str(redact_projection(message).value)
-            if redacted != message:
-                record.msg = redacted
-                record.args = ()
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            for name, text in (("msg", record.getMessage()), ("exc_text", record.exc_text), ("stack_info", record.stack_info)):
+                if text and (redacted := str(redact_projection(text).value)) != text:
+                    setattr(record, name, redacted)
+                    if name == "msg":
+                        record.args = ()
         except Exception:
             pass
         return True

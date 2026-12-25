@@ -88,7 +88,7 @@ def test_public_panic_requests_attached_and_local_children_before_blocked_settle
         started = time.monotonic()
         with caplog.at_level(logging.CRITICAL):
             future = pool.submit(server_control.execute_panic_stop, SimpleNamespace(stop=lambda: None),
-                                 lambda **_: None, data_dir=tmp_path, panic_exit_code=99,
+                                 data_dir=tmp_path, panic_exit_code=99,
                                  log=logging.getLogger("panic-request-test"))
             with pytest.raises(SystemExit) as exited:
                 future.result(timeout=3)
