@@ -229,6 +229,8 @@ Settings and Dashboard share one body each for Consciousness, Evolution, Costs, 
 
 In Activity → Scheduled, `activity_clock.js` formats times. A watch row (`activity_watch.js`) shows condition, interval, task cap, triggered count and check times; Details adds tool, field and window limit. Only `trigger`/`watch_status` are public; `detail` is for API clients. Only active watches checked this boot show next and due times (last known on failure). Edits require a fresh check. Ended watches and those at their task or window limit move to history without Enable.
 
+**Dashboard › Costs** names the groups whose spending the limits cannot count, or only under a condition (`pricing.spend_coverage`). It checks the models of the rules and of plugin tools even if nothing uses them, and a chat's own model only if a tariff or its replies price it. A name there does not say that money was spent.
+
 #### Updates
 
 The sidebar version checks; the capsule opens Updates. `update_status.js` paints state; `update_announcement.js` claims a readable `toast.js` toast atomically in IndexedDB (32 builds plus the last per channel; page memory if storage fails). Each committed [background check](05-supervisor-loop.md#maintenance-and-custody) wakes open pages even on the same build.

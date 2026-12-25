@@ -34,7 +34,7 @@ If such a letter had itself opened the ended work, only a turn already live in i
 
 **New work answers the message that the current work answers.** A root that my human's message started may instead choose another original message of theirs that it still holds and can verify, by its handle in `owner_source`. A helper, work for an outside chat and work that no message of theirs started cannot. Work declared with `mine=true` answers no message and draws on the allowance of my own time; with that switched off it is refused (`OWN_TIME_OFF`).
 
-The message a work came from is its origin, not its identity. So `start_task` always makes a separate work, even from a message that has already started one: it names no predecessor and moves no other work that came from that message. Only Continue gives a work a successor, through its own admission (§6.2).
+The message a work came from is its origin, not its identity. So `start_task` always makes a separate work, even from a message that has already started one: it names no predecessor and moves no other work that came from that message. Only Continue gives a work a successor, through its own admission (§6.8).
 
 **A start carries the chosen message:** the host copies its row identity, its words, the message it replies to, whether it may be shown in the room, the app it came from and its files. A file that cannot be copied is named with the reason and does not refuse the start. Files refuse a start in three cases. None of the turn's own fresh files could be copied, the host could not put them in their final place, or a file of an outside chat's contract is missing. If I chose another message, the turn's own files stay out and are reported as `not given to this work`.
 

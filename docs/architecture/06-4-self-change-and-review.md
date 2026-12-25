@@ -134,6 +134,12 @@ One pool, many subjects:
 
 **`## Review`.** Semi-stable snapshot block after `## Available subagents` (`subagent_runtime.review_facts_block`, never last execution): `source` (`structured`; `empty`, a readable catalog with no marked row, with `pool_empty: true` and `main_self_review: true`; `error`, a malformed catalog or refused migration; `unknown`, an unreadable document with no frozen catalog), `mode`, `rule`, per-seat `seat_id`/`subagent_id`/`model`/`effort`/`delivery`, `surfaces`, persistent `coupling_unanswerable: true` (when no seat retrieves, commit-gate reviews end `NOT_PERFORMED`), `pool_without_credentials`/`no_pool_row_has_credentials` (matching `GET /api/review-pool` and Settings → Agents) and `migration_snapshot`. Dynamic `## Review seat activity` and bounded `## Review records` (`omitted.records`) ride in the changing part.
 
+**The `llm_usage` event of a reviewer** names the round (`review_records.resolve_review_wave`) and, except in a deep self-review, the seat. For a delegated reviewer it names only the provider and model that were observed. Where the token counts cover a whole run, `model` is left empty on purpose, and what was observed is in `usage.claudexor.observed_attempt` (§6.3). The bill of a skill review is read from the ledger and not added up from events.
+
+**A contributor's review** that runs apart (`scripts/run_external_review.py --contributor`) has a limit of its own (`OUROBOROS_REVIEW_RUN_CAP_USD`) and a ledger that starts empty; a continuation of that run keeps both the limit and the recorded spend. A value there that is not a positive number is an allowance of zero.
+
+**An assisted update** is refused at a spent limit if its merging task or one of its API reviewers must be paid. If a reviewer's transport cannot carry the chosen tier, the panel and the assisted update price the ordinary request that is really sent. The estimate of the update's review is only logged (`managed_update_wave_estimate` in `logs/supervisor.jsonl`), from the cached price list even while money is left, and refuses nothing.
+
 #### Subject operation
 
 `ReviewSubjectSpec` (`tools/review_subject.py`): root (`system_repo`/`active_workspace`), kind (`index`, `worktree`, `base..head` with ancestral base), surface and layer. `freeze_subject` pins `FrozenSubject` (`diff_sha`, both trees) once. Read subjects at their root, rules at the serving checkout (`governance_root`).
