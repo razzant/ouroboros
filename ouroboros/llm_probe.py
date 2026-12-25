@@ -555,16 +555,13 @@ def probe_provider_readiness(
 
         if provider == "openai-compatible":
             from ouroboros.llm_ollama import OllamaProgramChanged, chat_ollama, is_ollama
-            from ouroboros.utils import transport_no_proxy
             target["settings_test"] = True
-            no_proxy = transport_no_proxy()
-            if is_ollama(target, no_proxy=no_proxy, before_send=True):
+            if is_ollama(target, before_send=True):
                 try:
                     with (_probe_scope("provider_test"), owner_action_calls(),
                           model_call_scope(model, test_timeout=timeout)):
                         chat_ollama(target, candidate["messages"], None, "none", PROVIDER_TEST_MAX_TOKENS, "auto",
-                                    no_proxy=no_proxy, timeout=timeout,
-                                    window=client.configured_window(target, settings))
+                                    timeout=timeout, window=client.configured_window(target, settings))
                     return {"ok": True, "status_code": 200, "exception_type": ""}
                 except OllamaProgramChanged:
                     pass
@@ -735,14 +732,11 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float, use_lo
         # Metadata carries no cognitive in-flight lease. Reuse the ordinary
         # connection allowance for every HEAD phase, not the LLM read window.
         timeout = min(float(timeout), float(llm._no_proxy_timeout(timeout).connect))
-        from ouroboros.net_transport import model_read_client_options, proxy_may_answer
+        from ouroboros.net_transport import model_read_client_options
         from ouroboros.opencode_go import go_client_headers
-        # The send's route and trust, a loopback alias absent from NO_PROXY included; without the flag the probe's
-        # former options, which mount no proxy. The client's own mount decides whether a plaintext proxy answers.
-        options = model_read_client_options(target)
-        with httpx.Client(timeout=timeout, follow_redirects=False, **options) as client:
-            if options["trust_env"] and proxy_may_answer(client, url):
-                return {}
+        # The send's way, but a plaintext question goes past the proxy, which could answer it for the server.
+        with httpx.Client(timeout=timeout, follow_redirects=False, mounts={"http://": None},
+                          **model_read_client_options(target)) as client:
             from ouroboros.llm_ollama import _gate
             known_ollama = _gate(target, before_send=False) is True
             if loopback or known_ollama:

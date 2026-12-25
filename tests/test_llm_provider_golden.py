@@ -92,6 +92,7 @@ _ROUTE_ENV_NAMES = (
     "OUROBOROS_MODEL_CONTEXT_WINDOWS",
     "OUROBOROS_PROCESSING_PREFERENCE",
     "OUROBOROS_MODEL_PROCESSING_PREFERENCES",
+    "OUROBOROS_PROXY_LOOKUP_FORBIDDEN",
 )
 
 # Class-level caches LLMClient uses as process-global memory. Reset per case.
@@ -319,6 +320,8 @@ def _install_fakes(stack: contextlib.ExitStack, recorder: _Recorder, spec: Dict[
     stack.enter_context(mock.patch("openai.AsyncOpenAI", async_cls))
     stack.enter_context(mock.patch.object(httpx, "Client", httpx_cls))
     stack.enter_context(mock.patch.object(httpx, "AsyncClient", httpx_cls))
+    for lookup in ("getproxies", "getproxies_environment"):  # no proxy of the host in a recorded route
+        stack.enter_context(mock.patch(f"urllib.request.{lookup}", dict))
     if spec.get("model_operation"):
         _install_model_operation_fake(stack, recorder, spec)
 

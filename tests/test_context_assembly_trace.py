@@ -954,7 +954,7 @@ def test_late_contributions_bind_exact_prepared_forms_without_storing_body(tmp_p
 
 
 
-def test_attachment_limit_records_decisions_without_changing_input(tmp_path, monkeypatch):
+def test_attachment_limit_records_its_decisions_and_the_trace_changes_no_input(tmp_path, monkeypatch):
     from ouroboros.context import build_user_content
     from ouroboros.artifacts import task_artifact_dir_path
 
@@ -963,6 +963,7 @@ def test_attachment_limit_records_decisions_without_changing_input(tmp_path, mon
     png = __import__('base64').b64decode(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1V8AAAAASUVORK5CYII=')
     (location / 'valid.png').write_bytes(png)
+    (location / 'untouched.png').write_bytes(png)
     task = {'text': 'Test attachment', 'drive_root': tmp_path, 'id': 'report-task', 'attachment_images': [
         {'is_image': False, 'relpath': 'note.txt'},
         {'is_image': True, 'relpath': 'absent.png'},
@@ -970,7 +971,8 @@ def test_attachment_limit_records_decisions_without_changing_input(tmp_path, mon
         {'is_image': True, 'relpath': 'untouched.png'},
     ]}
     facts = {}
-    assert build_user_content(task, attachment_facts=facts) == build_user_content(task)
+    shown = build_user_content(task, attachment_facts=facts)
+    assert shown == build_user_content(task) and '[image not in view, a message shows at most 1 attached pictures: untouched.png' in shown[-1]['text']
     assert [entry['decision'] for entry in facts['attachment_items']] == [
         'not_selected_as_image', 'unreadable_source', 'prepared_pixels', 'image_count_limit']
     assert facts['manifest_pixels'] == 1
