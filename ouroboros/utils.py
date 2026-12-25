@@ -16,8 +16,10 @@ import threading
 import time
 import unicodedata
 import uuid
+from bisect import bisect_right
 from collections import deque
 from collections.abc import Iterable, Iterator
+from itertools import accumulate
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
@@ -909,11 +911,11 @@ def _closed_segments(path: pathlib.Path, live_stat: Any, *, strict: bool,
     path-based capture. Both use this existing per-chain metadata cache, never a body cache."""
     inspect = stat or pathlib.Path.stat
     cache_name = str(path) if directory_revision is None else (str(path), "confined")
-    try:  # the live identity first: without a live file the archive is not stat'ed (the boot's cost contract)
-        live = (live_stat.st_dev, live_stat.st_ino)
-        key = (*live, os.stat(path.parent.parent / "archive").st_mtime_ns if directory_revision is None
-               else ("confined", *directory_revision))
-    except (AttributeError, OSError):
+    live = live_stat and (live_stat.st_dev, live_stat.st_ino)
+    try:  # without a live file the archive is not stat'ed (the boot's cost contract)
+        key = live and (live, os.stat(path.parent.parent / "archive").st_mtime_ns if directory_revision is None
+                        else directory_revision)
+    except OSError:  # no ``archive/`` yet: nothing to reuse, and the first rotation may put this live file into it now
         key = None
     if (cached := key and _CLOSED_SEGMENTS.get(cache_name)) and cached[0] == key:
         with contextlib.suppress(OSError):
@@ -925,7 +927,7 @@ def _closed_segments(path: pathlib.Path, live_stat: Any, *, strict: bool,
             raise
         return []
     # kept stats, never the last newest; one naming the live inode may be this reader's own renamed file: re-stat'ed
-    known = {name: seen for name, seen in cached[1][:-1] if (seen.st_dev, seen.st_ino) != key[:2]} if cached else {}
+    known = {name: seen for name, seen in cached[1][:-1] if (seen.st_dev, seen.st_ino) != live} if cached else {}
     complete, closed = True, []
     for segment in segments:
         try:
@@ -935,7 +937,7 @@ def _closed_segments(path: pathlib.Path, live_stat: Any, *, strict: bool,
                 raise JsonlChainUnreadable(f"cannot stat {segment}: {exc}") from exc
             complete = False
             continue
-        if key is None or (observed.st_dev, observed.st_ino) != key[:2]:
+        if (observed.st_dev, observed.st_ino) != live:
             closed.append((segment, observed))
     if key is not None and complete:
         _CLOSED_SEGMENTS[cache_name] = (key, tuple(closed))
@@ -951,7 +953,8 @@ def jsonl_chain_handles(
     open_file: Optional[Callable] = None,
     closed_segments: Optional[Callable] = None,
 ) -> Iterator[Iterable[Tuple[pathlib.Path, Any]]]:
-    """Open binary handles for a rotated JSONL chain; the context owns closing.
+    """Open binary handles for a rotated JSONL chain; the context closes them all
+    on exit, including failed setup, caller errors and early returns.
 
     By default yield the list of every ``(path, handle)`` in archive filename
     order, with the initially opened live generation last. Open live BEFORE
@@ -961,50 +964,54 @@ def jsonl_chain_handles(
 
     ``sequential`` yields the same pairs lazily: each archive opens when reached
     and closes when the caller moves on, so a whole-chain pass holds the live
-    handle pinned at entry plus one archive, whatever the chain's length, and
-    reads the live generation through that handle to its EOF at read time.
-    Strict failures then raise during iteration; a lenient one skips its segment.
+    handle pinned at entry plus one archive, whatever the chain's length.
 
     ``start_offset`` counts bytes across the captured chain lengths, skipping
     consumed segments without opening them and seeking within selected ones.
     The captured EOF yields no handles; an offset beyond it always raises
     ``JsonlChainUnreadable``, even when ``strict`` is false.
 
-    ``snapshot`` is a caller-owned dict for ONE source and ONE logical pass.
-    An empty dict captures paths, stat identities, cumulative ends and total
-    once; reuse selects at most one segment at the requested offset. Reusing
-    it for another path raises ``ValueError``. Never populate it from client
-    paths. Without it, every call discovers a fresh remaining whole chain.
-    No descriptors survive context exit. At most two are open in snapshot
-    mode: the initially pinned live handle and the selected archive handle.
-    If the captured live generation rotated between calls, locate its inode
-    in the archive and retain that path in the same snapshot.
+    ``snapshot`` is a caller-owned dict for ONE source (another path raises
+    ``ValueError``) and ONE logical pass. An empty dict captures paths, stat
+    identities, cumulative ends and total once; a call selects at most one segment
+    at the requested offset, the only archive open beside the pinned live handle.
+    Never populate it from client paths. Without it, every call discovers a fresh
+    remaining whole chain. If the captured live generation rotated between calls,
+    locate its inode in the archive and retain that path in the same snapshot.
+
+    With ``start_offset`` or ``snapshot``, capture a prefix ending at the
+    pinned live generation. Later rotations wait for the next pass, so the
+    cursor never counts past unread bytes. An unpositioned whole-chain read
+    can include newer archives from the same listing.
 
     ``open_file`` and ``closed_segments`` are server-owned confined IO seams
     (binary handle; oldest-first path/stat pairs). They must be supplied together
     on every read of that snapshot; neither accepts client paths as authority.
 
-    Snapshot metadata does NOT cap the returned handle's reads: an appending
-    file can expose bytes beyond the captured total. The caller must limit
-    reads to that total and start a fresh snapshot for the next pass; the
-    cursor follower owns this EOF limit and unfinished-line handling.
+    Captured lengths do NOT cap a handle's reads: an appending file is read to its
+    EOF at read time and can expose bytes beyond the captured total. A ``snapshot``
+    caller must limit reads to that total and start a fresh snapshot for the next
+    pass; the cursor follower owns this EOF limit and unfinished-line handling.
 
     Missing live files and entries lost before discovery stat are benign.
-    Strict enumeration/stat/open/seek failures raise ``JsonlChainUnreadable``;
-    lenient mode skips them. With an offset, a selected segment shorter than
-    its captured size is such a failure; a required segment lost after the
-    snapshot is not empty history. Errors while the caller reads a yielded
-    handle propagate as its original I/O errors. All opened handles close on
-    context exit, including failed setup, caller errors and early returns.
+    Enumeration, stat, open and seek failures raise ``JsonlChainUnreadable``
+    in strict mode; lenient mode skips them. With ``sequential``, failures
+    opening or seeking individual archives surface during iteration.
+    With an offset, a selected segment shorter than its captured size is such a
+    failure; a required segment lost after the snapshot is not empty history.
+    A caller's read errors on a yielded handle propagate as the original I/O errors.
     """
-    from bisect import bisect_right
-
     path = pathlib.Path(path)
     opener = open_file or (lambda member: member.open("rb"))
     segments = closed_segments or _closed_segments
     state = snapshot if snapshot is not None else {}
+
+    def listed() -> Iterable[Tuple[pathlib.Path, Any]]:  # the archive's names now, through the caller's seam
+        return closed_segments(path, None, strict=strict) if closed_segments else (
+            (member, None) for member in jsonl_archive_segments(path, strict=strict))
+
     with contextlib.ExitStack() as stack:
-        live_handle = None
+        live_handle = live_stat = None  # a handle pinned by this call is the captured live generation itself
         if not state:
             try:
                 live_handle = stack.enter_context(opener(path))
@@ -1012,14 +1019,26 @@ def jsonl_chain_handles(
             except OSError as exc:
                 if strict and not isinstance(exc, FileNotFoundError):
                     raise JsonlChainUnreadable(f"cannot open or stat {path}: {exc}") from exc
-                live_stat = None
-            entries, ends, total = [], [], 0
-            live_pair = [(path, live_stat)] if live_stat is not None else []  # no live file: the archives alone
-            for segment, stat in [*segments(path, live_stat, strict=strict), *live_pair]:
-                total += stat.st_size
-                entries.append([segment, stat, segment == path])
-                ends.append(total)
-            state.update(path=path, entries=entries, ends=ends, total=total)
+            closed, current = segments(path, live_stat, strict=strict), None
+            if closed and (snapshot is not None or start_offset is not None):
+                try:  # what the live name holds now; a confined reader asks by its own open, never by the path
+                    with opener(path) if open_file else contextlib.nullcontext() as again:
+                        current = os.fstat(again.fileno()) if again else os.stat(path)
+                except OSError as exc:
+                    if open_file and strict and not isinstance(exc, FileNotFoundError):
+                        raise JsonlChainUnreadable(f"cannot open or stat {path}: {exc}") from exc
+                if live_stat is None or current is None or not os.path.samestat(current, live_stat):
+                    # The opened file has rotated since, or there was none to open: the listing may hold newer
+                    # generations, and may miss one of two renamed while it ran. One begun now has every older
+                    # name, so the first it adds (the opened file's alias, a missed one) ends the prefix.
+                    captured = {member for member, _stat in closed}
+                    gap = next((member for member, _stat in listed() if member not in captured), None)
+                    closed = [pair for pair in closed if gap is None or pair[0] < gap]
+            entries = [[name, stat, False] for name, stat in closed]
+            if live_stat is not None:
+                entries.append([path, live_stat, True])
+            ends = list(accumulate(stat.st_size for _name, stat, _live in entries))
+            state.update(path=path, entries=entries, ends=ends, total=ends[-1] if ends else 0)
         if state["path"] != path:
             raise ValueError("chain pass belongs to a different source")
         entries, ends = state["entries"], state["ends"]
@@ -1028,52 +1047,42 @@ def jsonl_chain_handles(
         first = bisect_right(ends, start_offset) if start_offset is not None else 0
         stop = min(len(entries), first + 1) if snapshot is not None else len(entries)
 
-        def opened(index: int, owner: contextlib.ExitStack) -> Optional[Tuple[pathlib.Path, Any]]:
-            segment, expected, was_live = entries[index]
-            try:
-                if was_live:
-                    handle = live_handle
-                    if handle is None:
-                        with contextlib.suppress(FileNotFoundError):
-                            handle = owner.enter_context(opener(segment))
-                    identity = (expected.st_dev, expected.st_ino)
-                    actual = os.fstat(handle.fileno()) if handle is not None else None
-                    if actual is None or (actual.st_dev, actual.st_ino) != identity:
-                        if handle is not None:
-                            handle.close()
-                        candidates = (segments(path, None, strict=strict) if closed_segments else
-                                      ((candidate, None) for candidate in jsonl_archive_segments(path, strict=strict)))
-                        for candidate, stat in candidates:
-                            with contextlib.suppress(FileNotFoundError):
-                                stat = stat or candidate.stat()
-                                if (stat.st_dev, stat.st_ino) == identity:
-                                    segment = entries[index][0] = candidate
-                                    break
-                        else:
-                            raise JsonlChainUnreadable(f"original live generation missing at {path}")
-                        handle = owner.enter_context(opener(segment))
-                else:
-                    handle = owner.enter_context(opener(segment))
-                if start_offset is not None:
-                    if os.fstat(handle.fileno()).st_size < expected.st_size:
-                        raise JsonlChainUnreadable(f"shortened chain segment {segment}")
-                    handle.seek(max(0, start_offset - (ends[index - 1] if index else 0)))
-                return segment, handle
-            except OSError as exc:
-                if strict:
-                    raise JsonlChainUnreadable(f"cannot read {segment}: {exc}") from exc
-                return None
+        def followed(entry: List[Any], owner: contextlib.ExitStack) -> Any:
+            """The captured live generation reopened by a later call: under its kept name, else by inode in the archive."""
+            with contextlib.suppress(FileNotFoundError):
+                handle = owner.enter_context(opener(entry[0]))
+                if os.path.samestat(os.fstat(handle.fileno()), entry[1]):
+                    return handle
+                handle.close()
+            for candidate, stat in listed():
+                with contextlib.suppress(FileNotFoundError):
+                    if os.path.samestat(stat or candidate.stat(), entry[1]):
+                        entry[0] = candidate
+                        break
+            else:
+                raise JsonlChainUnreadable(f"original live generation missing at {path}")
+            return owner.enter_context(opener(entry[0]))
 
-        def one_at_a_time() -> Iterator[Tuple[pathlib.Path, Any]]:
+        def pairs() -> Iterator[Tuple[pathlib.Path, Any]]:
             for index in range(first, stop):
-                with contextlib.ExitStack() as owner:
-                    if pair := opened(index, owner):
-                        yield pair
+                entry = entries[index]
+                with contextlib.ExitStack() if sequential else contextlib.nullcontext(stack) as owner:
+                    try:
+                        if entry[2]:  # the live generation
+                            handle = live_handle if live_handle is not None else followed(entry, owner)
+                        else:
+                            handle = owner.enter_context(opener(entry[0]))
+                        if start_offset is not None:
+                            if os.fstat(handle.fileno()).st_size < entry[1].st_size:
+                                raise JsonlChainUnreadable(f"shortened chain segment {entry[0]}")
+                            handle.seek(max(0, start_offset - (ends[index - 1] if index else 0)))
+                    except OSError as exc:
+                        if strict:
+                            raise JsonlChainUnreadable(f"cannot read {entry[0]}: {exc}") from exc
+                        continue
+                    yield entry[0], handle
 
-        if sequential:
-            yield stack.enter_context(contextlib.closing(one_at_a_time()))
-        else:
-            yield [pair for pair in (opened(index, stack) for index in range(first, stop)) if pair]
+        yield stack.enter_context(contextlib.closing(pairs())) if sequential else list(pairs())
 
 
 # ---------------------------------------------------------------------------
