@@ -367,6 +367,24 @@ def test_fit_catalog_supplies_both_options_without_another_read(setup, connected
     assert engine.requests[0]["options"][LIFETIME] == "1h"
 
 
+def test_fit_catalog_does_not_lend_old_options_to_a_build_that_replaced_it(connected, monkeypatch):
+    engine = _Engine([ROW])
+    asked = connected(engine)
+    answer, old_build = engine._answer, engine.build
+
+    def replace_during_read(kind, name, step, request):
+        response = answer(kind, name, step, request)
+        if kind == "model-sources" and engine.build == old_build:
+            engine.build = ("7.2.1", "build-two")
+            engine.selected = {"source": "claude", "models": [{**ROW, "supportedOptions": [LIFETIME]}]}
+        return response
+
+    monkeypatch.setattr(engine, "_answer", replace_during_read)
+    assert model_catalog("claude", requested_model=LISTED)["models"] == [ROW]
+    assert _offered() == (LIFETIME,), "the replacement's catalog must be read, not the earlier build's options"
+    assert sum("model-sources" in path for path in asked) == 2
+
+
 def test_a_build_is_asked_once_and_one_without_the_options_again_later(connected, monkeypatch):
     now = 1_000.0
     monkeypatch.setattr(source, "time", SimpleNamespace(monotonic=lambda: now))
