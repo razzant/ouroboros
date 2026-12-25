@@ -83,6 +83,8 @@ def test_the_address_an_answer_shows_opens_the_same_file(environment, monkeypatc
             'read': reg.execute('read_file', {'root': root, 'path': str(target)}),
             'miss': reg.execute('read_file', {'root': root, 'path': str(target.with_name('gone.md'))}).replace('gone.md', 'film.md'),
             'search': (found := reg.execute('search_code', {'root': root, 'path': str(target.parent), 'query': body})),
+            'list': '\n'.join(json.loads(reg.execute('list_files', {'root': root, 'path': str(target.parent)}))),
+            'tree': '\n'.join(json.loads(reg.execute('list_files', {'root': root, 'path': str(target.parent), 'depth': 2}))['entries']),
         }
         for verb, answer in answers.items():
             word = next(word for word in answer.split() if 'film.md' in word)

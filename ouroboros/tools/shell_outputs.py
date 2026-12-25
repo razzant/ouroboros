@@ -453,7 +453,7 @@ def _snapshot_declared_outputs(
         except Exception as exc:
             if unread is None:
                 raise
-            named = "" if str(raw_item) in str(exc) else f" ({raw_item})"
+            named = "" if getattr(exc, "filename", None) else f" ({raw_item})"
             unread.append(f"{type(exc).__name__}: {exc}{named}")
     return snapshots
 
@@ -650,7 +650,7 @@ def _register_process_outputs(
         before = (before_outputs or {}).get(str(source), (False, -1, ""))
         after = _fingerprint_output(source, resolved_output=resolved)
         if changed_only and (str(source) not in (before_outputs or {}) or before == after or not after[0]):
-            known = "unchanged by" if before == after else "could not be read after"
+            known = "unchanged by" if after[0] else "could not be read after"
             notes.append(f"{known if str(source) in (before_outputs or {}) else 'no pre-run state for'} "
                          f"the failed command, not registered: {text}")
             continue

@@ -354,7 +354,9 @@ class _ListingMiss(_ListingFailure):
     marked refusal to list, never an error string inside an ok-shaped listing."""
 
 
-def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500, logical_root: Optional[pathlib.Path] = None) -> List[str]:
+def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500, logical_root: Optional[pathlib.Path] = None,
+              head: str = "") -> List[str]:
+    """The entries of ``rel`` as paths from ``root``, each after ``head``, what a call needs before them."""
     work = work_domain.is_work(root)  # a work folder by its spelling: listed from held descriptors, never followed
     target = work_domain.settle(root / safe_relpath(rel))
     # CONFINE to the root before any iterdir: a resolved target that escapes (e.g. an
@@ -374,7 +376,7 @@ def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500, logical_root
             raise _ListingFailure(f"Source container entries unavailable for {rel}: {exc}") from exc
         if virtual:
             prefix = safe_relpath(rel).strip("/")
-            head = "" if prefix in ("", ".") else f"{prefix}/"
+            head += "" if prefix in ("", ".") else f"{prefix}/"
             items = [f"{head}{name}{'/' if is_dir else ''}" for name, is_dir in virtual[:max_entries]]
             if len(virtual) > max_entries:
                 items.append(f"...(truncated at {max_entries})")
@@ -399,7 +401,7 @@ def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500, logical_root
             items.append(f"...(truncated at {max_entries})")
             break
         is_d = kinds.get(entry.name) == "dir" if work else (entry.name in v_dirs or entry.is_dir())
-        items.append(entry.relative_to(root).as_posix() + ("/" if is_d else ""))
+        items.append(head + entry.relative_to(root).as_posix() + ("/" if is_d else ""))
     if v_gap:
         items.append(v_gap)
     return items
@@ -457,8 +459,8 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
     base, target, user_files = binding.base_path, binding.target_path, binding.root == "user_files"
     work = work_domain.is_work(target)  # each folder listed from held descriptors: a link named, never followed
 
-    def shown(entry: pathlib.Path) -> str:  # an outside-home user_files tree has no home-relative form
-        return str(entry) if not entry.is_relative_to(base) else entry.relative_to(base).as_posix()
+    def shown(entry: pathlib.Path) -> str:
+        return _own_path(entry, binding)
 
     from ouroboros.task_source_views import logical_virtual_path, merge_virtual_tree_entries, tree_virtual_dir_entries
 
@@ -759,11 +761,15 @@ def read_admission(ctx: ToolContext, root: str, path: str, *, bucket: str = "", 
     return normalized, binding, refusal or None
 
 
-def _root_display_path(root: str, target: pathlib.Path, binding: ResolvedResourceBinding) -> str:
-    """The address a read or a search gives what it opened, one that a call takes back: from the root's own folder, or
-    whole where that folder does not hold it (outside the home, a file of an earlier task)."""
+def _own_path(target: pathlib.Path, binding: ResolvedResourceBinding) -> str:
+    """The path a read, a search or a listing shows, one that a call takes back: from the root's own folder, or whole
+    where that folder does not hold it (outside the home, a file of an earlier task)."""
     own = binding.logical_base_path or binding.base_path
-    return f"{root}:{target.relative_to(own).as_posix() if target.is_relative_to(own) else target}"
+    return target.relative_to(own).as_posix() if target.is_relative_to(own) else str(target)
+
+
+def _root_display_path(root: str, target: pathlib.Path, binding: ResolvedResourceBinding) -> str:
+    return f"{root}:{_own_path(target, binding)}"
 
 
 def _stamp_read_view(ctx: ToolContext, target: Any, opened: str, opened_root: str,
@@ -941,12 +947,13 @@ def _list_files(
             lister = _data_list if normalized == "runtime_data" else _repo_list
             return lister(ctx, binding, max_entries)
         if normalized == "user_files":
-            items = _list_user_files_dir(ctx, binding.base_path, binding.target_path, max_entries)
+            items = _list_user_files_dir(ctx, binding.logical_base_path or binding.base_path, binding.target_path, max_entries)
             return json.dumps(items, ensure_ascii=False, indent=2)
         from ouroboros.task_source_views import logical_virtual_path
 
         rel = binding.target_path.relative_to(binding.base_path).as_posix() or "."
-        items = _list_dir(binding.base_path, rel, max_entries, logical_virtual_path(ctx, binding, binding.base_path))
+        items = _list_dir(binding.base_path, rel, max_entries, logical_virtual_path(ctx, binding, binding.base_path),
+                          head="" if binding.logical_base_path is None else f"{binding.base_path.as_posix()}/")
         return json.dumps(items, ensure_ascii=False, indent=2)
     except _ListingMiss as exc:
         # A miss is discovery, not a failed tool: the same warning code the
