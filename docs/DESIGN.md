@@ -2767,9 +2767,9 @@ device without one (new, or its storage blocked) shows Send until that read. Tex
 a file restores equal-width Send; empty Enter never calls. The dictation mic hides
 during the call and returns with the draft intact. The glass keeps the composer's
 fixed corner as it becomes a card; End remains visible in phone and keyboard
-views. Show is hidden only where nothing can be captured (the Telegram mini app, the Linux desktop app,
-a browser with neither screen nor camera capture); a model without vision keeps it and reads the saved
-pictures. A hidden room's mark names and reopens it; docked, it clears the version's touch targets.
+views. Show is hidden where nothing can be captured (the Telegram mini app, the Linux desktop app, a
+browser with neither screen nor camera capture); a model without vision keeps it and has `vlm_query`
+describe the saved pictures. A hidden room's mark names and reopens it; docked, it clears the version's touch targets.
 
 Calls (beta) settings default to Gemini, with calls off independently of keys.
 Engine, model and voice choices come from loaded catalogs; an unavailable choice

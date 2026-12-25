@@ -1,5 +1,5 @@
-"""When my human's words for a place reach the author of a letter there: with the first call that names it, once, and
-again when they changed.
+"""When my human's words for a place reach the author of a letter there: at the latest with the first call that names it,
+once, and again when they changed.
 
 The words themselves and their rendering are ``place_guard``'s (``authored_notes``, ``destination_line``); here is only
 when a work is told them. They ride the results of its calls as host annotations, in every mode (its own work with

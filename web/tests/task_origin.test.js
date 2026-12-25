@@ -498,7 +498,7 @@ test('a nested child\'s origin is its parent\'s: it shows no line and no rows of
 });
 
 
-test('isCardConvertible follows the server and offers an ordinary Main card before its first answer; leavesMain names only work no conversation started, that told nobody anything and ended clean', async () => {
+test('isCardConvertible follows the server and, until the server has said, offers an ordinary Main card; leavesMain names only work no conversation started, that told nobody anything and ended clean', async () => {
     const { isCardConvertible, leavesMain, noteOrigin } = await import('../modules/task_origin.js');
     const { syncReviewGateItem } = await import('../modules/review_gate_card.js');
     const { syncHistoryRetentionItem } = await import('../modules/history_retention.js');

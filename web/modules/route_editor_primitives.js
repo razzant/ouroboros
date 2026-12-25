@@ -1,5 +1,6 @@
-// Neutral route-editor primitives of the agents catalog. A row is saved as
-// `api_model` or `agent_session` with `credential_profile_id`; the older
+// Neutral route-editor primitives shared by the agents catalog, Models, setup and
+// the composer's model list. An agent's row is saved as `api_model` or
+// `agent_session`, a pinned account as `credential_profile_id`; the older
 // `api_chat` and `profile_id` are only read.
 
 import { accountRows, accountName, accountModelUnsupported } from './claudexor_status_store.js';
