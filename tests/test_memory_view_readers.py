@@ -129,7 +129,7 @@ def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_
     remote, local = capture(rooms['beta']), capture(room)
     printed = next(line for line in mv.render_room(remote).splitlines()
                    if '«Both replies settled.»: 2 words read and folded' in line)
-    assert (f"[memory_read(room_id='{room}', rows=true, from='{_short(tmp_path, first_reply)}', "
+    assert (f"[2026-09-10 00:04Z → 2026-09-10 00:07Z; memory_read(room_id='{room}', rows=true, from='{_short(tmp_path, first_reply)}', "
             f"to='{_short(tmp_path, last_reply)}')]") in printed
     parts = memory_composition(remote, mv.FULL_VIEW)['blocks']['room']['parts']
     fold = next(s for p in parts if p['kind'] == 'conversation_fold' for s in p['sources'] if s['room_id'] == str(room))
