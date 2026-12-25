@@ -937,7 +937,7 @@ _DELEGATION_LEAD_WORDS = {
                           "sessions/Continue may carry whole eligible linked rows",
                           "Shared: inherited_attachment_paths=[] skips opening copies",
                           "First session start: persistent=owner's verbatim opt-in",
-                          "access='readonly'", "prefix write", "continue_from", "subagent_id", "input_files", "[staged]",
+                          "access='readonly'", "prefix write", "input_files", "[staged]", "worktree root, never a subfolder",
                           "message any task in-tree", "interim reports", "when to stop"],
     "delegate_start": ["knowledge_notes", "knowledge_read", "whole", "declared", "reselect",
                        "retry_of without selectors", "look up or replay the saved request and receipt",

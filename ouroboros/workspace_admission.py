@@ -45,11 +45,13 @@ log = logging.getLogger(__name__)
 class WorkspaceRootError(ValueError):
     """A workspace_root that is missing, overlapping, or has invalid Git geometry. An overlap refusal keeps the guard's
     own reason (``overlap``): the Ouroboros root it overlaps and whether the path lies ``inside`` it or holds it
-    (``around``), so a caller names what works instead without resolving the path again (``child_source_hint``)."""
+    (``around``); a folder inside a repository keeps that repository's root (``git_root``) and the overlap that would
+    refuse that root in turn (``git_root_holds``), if any. So a caller names what works instead without resolving the
+    path again (``child_source_hint``)."""
 
-    def __init__(self, message: str, *, overlap: tuple[str, str] = ("", "")) -> None:
+    def __init__(self, message: str, *, overlap: tuple[str, str] = ("", ""), git_root: str = "", git_root_holds: str = "") -> None:
         super().__init__(message)
-        self.overlap = overlap
+        self.overlap, self.git_root, self.git_root_holds = overlap, git_root, git_root_holds
 
 
 def has_git_metadata(root: pathlib.Path, *, mount_boundary: Optional[pathlib.Path] = None) -> bool:
@@ -160,7 +162,12 @@ def _check_managed_git_root(address: str, git_root: str,
                             *, git_missing: bool) -> bool:
     if git_root:
         if git_root != address:
-            raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}")
+            from ouroboros import work_domain
+            try:  # a call names folders as the service does; a root outside the mappings is none it can name
+                named = str(work_domain.mapped_host_path(git_root))
+            except ValueError:
+                named = ""
+            raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}", git_root=named)
         return True
     stderr = (result.stderr or "") if result is not None else ""
     if git_missing or stderr.strip().startswith("fatal: not a git repository"):
@@ -329,7 +336,13 @@ def inspect_workspace_root(
             raise WorkspaceRootError(f"workspace_root Git worktree could not be resolved: {reason}")
         return WorkspaceAdmission(root)
     if not matches_git_root(root, git_root):
-        raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}")
+        holds = ""
+        try:  # would the root itself be admitted: asked as for the folder above, a copy source's own area included
+            _refuse_protected_overlap(git_root, system_repo_dir=system_repo_dir, drive_root=drive_root, admitted=copy_source_area)
+        except WorkspaceRootError as refused:
+            holds = refused.overlap[0]
+        raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}",
+                                 git_root=str(git_root), git_root_holds=holds)
     if str(git_root) != str(root):
         _refuse_protected_overlap(git_root, system_repo_dir=system_repo_dir, drive_root=drive_root,
                                   admitted=copy_source_area)
@@ -428,11 +441,19 @@ def folders_overlap(folder: pathlib.Path, target: pathlib.Path) -> str:
 
 
 def child_source_hint(exc: BaseException, *, operation: str = "in_place", own_task_drive: Any = "") -> str:
-    """What works instead for a writing child's folder the guard refused for overlapping runtime data, worded for its
+    """What works instead for a writing child's folder the guard refused: inside a repository, the argument that takes its
+    root; for overlapping runtime data, worded for its
     geometry (``WorkspaceRootError.overlap``) and the ``operation`` that would use it: ``copy`` (a worktree child's copy
     source, which may lie in this work's own task drive ``own_task_drive``: ``validate_workspace_root``), ``in_place``
     (a child writing the folder itself) or ``delegated`` (a delegated writer, whose results land in the folder); else
     ``""``: every other refusal keeps its own text."""
+    git_root = getattr(exc, "git_root", "")
+    if git_root and git_root == git_root.strip() and operation != "delegated":  # a call's folder is read without its outer spaces
+        if held := exc.git_root_holds:  # a home under Git, say: its root is no folder a child can take
+            return f". {git_root} overlaps the {held}, so no writing child takes it; a repository of its own (git init) makes the folder a root."
+        takes = (f"A worktree child copies the whole repository: workspace_root={git_root}" if operation == "copy" else
+                 f"A child writing in place takes the whole worktree: write_root={git_root}, workspace_root the same or omitted")
+        return f". {takes}, with the subfolder named in its objective."
     label, side = getattr(exc, "overlap", ("", ""))
     if label != "Ouroboros data drive" or side not in ("inside", "around"):
         return ""
@@ -794,16 +815,12 @@ def compose_workspace_block(
            "until it exists again.\n" if unavailable else "")
         + f"workspace_mode: {workspace_mode or 'external'}\n"
         f"memory_mode: {memory_mode}\n"
-        "Use read_file, write_file, list_files, search_code, vcs_read, and run_command against this target workspace, not the Ouroboros system repo.\n"
         f"{render_workspace_preflight_summary(workspace_preflight)}\n"
-        "Before editing, account for target-repo docs or root-level instructions if present.\n"
-        "Project-local dependency installs are allowed in external workspace tasks; system/global installs are for runtime_mode=pro or cyber_pro and must be noninteractive.\n"
-        "When work naturally splits into independent branches, or while a long build/download/test is running, use schedule_subagent for a focused parallel handoff instead of serializing every branch yourself.\n"
-        "Before finalizing, re-read the original task and verify each explicit requirement through the interface/path/format/service the task names; do not treat a weaker surrogate self-test as completion.\n"
-        "Final summaries belong in the final answer, not new repo markdown files unless requested.\n"
-        "Task-local git is allowed when the task requires it (clone, branch, commit, push to task-local remotes); "
-        "Ouroboros still protects its own repo/data paths. Git results use the preflight base; "
-        "ordinary-folder work stays on site with captured output references, without a Git patch or full rollback promise.\n"
+        "The project's own instructions, where its root has them (AGENTS.md, CONTRIBUTING.md, README), come before the first edit.\n"
+        "Dependencies may be installed inside the project; a system-wide or global install is for runtime_mode=pro or cyber_pro and must run without prompts.\n"
+        "Task-local Git (clone, branch, commit, push to task-local remotes) is allowed when the task needs it; Ouroboros still protects its own repo and data paths.\n"
+        "A Git folder's changes are compared with the preflight base; an ordinary folder's stay in place with captured output references, without a Git patch or a promise of full rollback.\n"
+        "The account of the work belongs in the final answer; a summary file nobody asked for is one more change to the project.\n"
     )
 
 

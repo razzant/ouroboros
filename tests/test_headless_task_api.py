@@ -119,8 +119,10 @@ def test_task_api_enqueue_workspace_creates_child_drive(tmp_path, monkeypatch):
     assert "/tmp/forged-child" not in json.dumps(result["metadata"])
     assert result["metadata"]["workspace_preflight"]["git"]["head"] == ""
     assert any(item["kind"] == "workspace_preflight" for item in result["artifacts"])
-    assert "workspace_preflight:" in captured[0]["text"]
-    assert "target workspace, not the Ouroboros system repo" in captured[0]["text"]
+    text = captured[0]["text"]
+    assert "workspace_preflight:" in text and "come before the first edit" in text
+    # Written once, at admission: facts of this work's folder, never a choice a later setting would make wrong.
+    assert "schedule_subagent" not in text
 
 
 def test_task_api_admission_refusal_is_terminal_not_scheduled_phantom(tmp_path, monkeypatch):
