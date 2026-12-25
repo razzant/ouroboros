@@ -217,7 +217,7 @@ export function createPlusMenu({ button, hostItems = [] }) {
  * says whether the owner's own gesture took the room off its newest row (the phone fold reads it: composer_fold.js).
  */
 export function createComposer({ page, byId, ws, replies, chatSessionId, isMain, chatId, projectId, storeKey,
-    durableDraft = false, refreshState, openSettings = null, onLayout, onSent, readingBack }) {
+    durableDraft = false, refreshState, openSettings = null, onLayout, onSent, readingBack, waiting }) {
     const input = byId('input');
     const sendBtn = byId('send');
     const plusBtn = byId('plus');
@@ -582,7 +582,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     ownerControls = createComposerOwnerControls({ row: page.querySelector('.chat-toolbar-row'), box: page, byId, apiFetch, showToast,
         projectId, chatId, saveEffortRange: apiClient.ownerEffortRange,
         saveSubagentsMode: apiClient.ownerSubagentsMode, saveChatModel: apiClient.ownerChatModel,
-        openSettings: (tab) => openSettings?.(tab), refreshState, onLayout, readingBack,
+        openSettings: (tab) => openSettings?.(tab), refreshState, onLayout, readingBack, waiting,
         modelDeps: { onNewWork: () => syncSendWord() } });
 
     // Rooms outside the bounded sidebar still read their settings.

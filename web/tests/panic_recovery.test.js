@@ -427,6 +427,8 @@ test('a long list shows its first rows and one Show all; Choose all counts every
 test('Main\'s pill counts the Panic choice as one action and lands on its first box, never on Resume', async (t) => {
     const env = installDom();
     document.body = env.mount;
+    document.defaultView = { innerWidth: 1200, innerHeight: 800, getComputedStyle: () => ({ getPropertyValue: () => '' }),
+        addEventListener() {}, removeEventListener() {} };  // the pill's list floats over the page
     t.after(() => restoreDom(env.prior));
     const box = (top, height) => ({ top, bottom: top + height, height, left: 0, right: 600, width: 600 });
     const page = document.createElement('div');
@@ -467,9 +469,11 @@ test('Main\'s pill counts the Panic choice as one action and lands on its first 
     assert.equal(pill.hidden, false);
     assert.equal(pill.querySelector('.chat-question-nav-count').textContent, '2');
     assert.equal(pill.querySelector('.chat-question-nav-word').textContent, ' actions', 'the choice is one action beside the row');
+    // Two wait, so the press opens their list; the choice's row says the message's own sentence and leads to it.
     pill.click();
-    await settle();
-    pill.click();
+    const row = env.mount.querySelectorAll('.waiting-row').find(node => node.children[0].textContent === 'Stopped by Panic');
+    assert.equal(row.children[1].textContent, 'Choose which to resume. The others stay stopped.');
+    row.click();
     await settle();
     const panicMessage = one(feed, node => node.classList?.contains('panic-recovery'));
     const first = one(panicMessage, node => node.tagName === 'INPUT');
