@@ -1275,7 +1275,7 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
     if record is not None and record.get("state") == "started" and record.get("run_id"):
         observed = _attach_only_run(root, request, slot, operation_id, str(record["run_id"]), record,
                                     usage_ctx, prompt_ref, wait, raise_source_busy=raise_source_busy, stop=stop,
-                                    producer=producer)
+                                    **({"producer": producer} if producer else {}))
         if observed is not None and observed is not False:
             return observed, COLLECTED
         if wait is not None:
@@ -1522,9 +1522,9 @@ def _collect_pending_row(root: Any, request: Any, slot: Any, row: dict, usage_ct
         return _observe_delegated_review(root, request, slot, row, operation_id, lookup_only=lookup_only, prompt_ref=prompt_ref,
                                          delivery_status=getattr(recovered, "http_status", None), held_refusal=held_refusal,
                                          controller_known=earlier_pending or state != "unknown", usage_ctx=usage_ctx,
-                                         raise_source_busy=raise_source_busy, decide_claim=decide_claim,
-                                         unattended=unattended and bool(lookup_only or state in {"dead", "local"}), wait=wait,
-                                         stop=stop, producer=getattr(recovered, "_producer_payload", None))
+                                         raise_source_busy=raise_source_busy, decide_claim=decide_claim, wait=wait, stop=stop,
+                                         unattended=unattended and bool(lookup_only or state in {"dead", "local"}),
+                                         **({"producer": recovered._producer_payload} if hasattr(recovered, "_producer_payload") else {}))
     if state in {"alive", "unknown"}:
         return _frozen_actor(row, slot), DEFERRED  # another process owns or may own this worker
     return _row_actor(slot, operation_id, row, state="custody_lost", reason=(

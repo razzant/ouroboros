@@ -775,8 +775,8 @@ def _run_retrieving_review(
                 prompt_body = {"request": asdict(request), "slot": asdict(slot), **executor.prompt_payload()}
             prompt_ref = persist_call(record_root, task_id=record_task, call_id=f"{assignment.call_id}_prompt",
                 call_type="deep_self_review_prompt", payload=prompt_body, keep_raw=False if row.is_session else None,
-                manifest={**manifest, "review_operation_binding": binding,
-                          "session_prompt_sha256": sha256_text(prompt_body["session_prompt"])} if row.is_session else manifest)
+                manifest={**manifest, "review_operation_binding": binding, **({"session_prompt_sha256": sha256_text(sent)}
+                          if isinstance(sent := prompt_body.get("session_prompt"), str) else {})} if row.is_session else manifest)
 
     def keep_response(message, usage, *, failed=False):
         try:

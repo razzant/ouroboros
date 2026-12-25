@@ -890,7 +890,7 @@ class ReviewCoordinator:
         suffix = "error" if actor.status == "error" else "response"
         try:
             return publish_review_producer(
-                persist_call, self._custody_drive_root(), request, actor, call_type=f"{call_type}_{suffix}", payload=payload,
+                persist_call, self._custody_drive_root(), request, actor, call_id, call_type=f"{call_type}_{suffix}", payload=payload,
                 manifest={"surface": request.surface, "slot_id": actor.slot_id,
                           "model": actor.model, "producer_complete": True,
                           **({"status": "error"} if actor.status == "error" else {}),

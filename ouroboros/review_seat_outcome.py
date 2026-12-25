@@ -813,7 +813,7 @@ def _producer_sources(payload):
     )
 
 
-def publish_review_producer(write, root, request, actor, *, call_type, payload, manifest, wait=None):
+def publish_review_producer(write, root, request, actor, operation, *, call_type, payload, manifest, wait=None):
     """Publish one session operation monotonically. Re-read the winner under the short CAS writer lock;
     the engine read, verdict extraction and ledger publication are all outside it."""
     from contextlib import nullcontext
@@ -823,7 +823,7 @@ def publish_review_producer(write, root, request, actor, *, call_type, payload, 
     from ouroboros.review_records import ReviewActorRecord
     from ouroboros.utils import json_update_lock
 
-    task_id, operation = request.task_id or "review", actor.operation_id
+    task_id = request.task_id or "review"
     suffix = "error" if actor.status == "error" else "response"
     binding = actor.recovery_binding
     bound = bool(binding.get("pending_invocation_id"))
@@ -880,7 +880,7 @@ def retain_collected_outcome(root, request, slot, actor, *, transcript="", trans
                **({"session_transcript_gap": transcript_gap} if transcript_gap else {})}
     try:
         actor.response_ref = publish_review_producer(
-            persist_call, root, request, actor,
+            persist_call, root, request, actor, actor.operation_id,
             call_type=f"{request.surface}_review_collected", wait=wait,
             payload={"message": message, "error": actor.error},
             manifest={"surface": request.surface, "slot_id": slot.slot_id, "collection": "attach_only_observation",

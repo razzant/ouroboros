@@ -878,15 +878,20 @@ def retire_after_review_producer(drive, run_id, settlement):
 
     from ouroboros import delegate_custody as custody
     from ouroboros.claudexor_daemon import read_owned_gateway
-    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_custody_current import registration_snapshot, run
     from ouroboros.delegate_custody_usage import project_retirement_lock
-    from ouroboros.execution_domain import run_gateway
+    from ouroboros.execution_domain import registration_engine, run_gateway
 
     try:
         entry = run(drive, run_id) if run_id else None
         if not (entry and entry.settled and entry.project_id and not entry.project_persistent
                 and (entry.review_owned or entry.source == "deep_self_review") and entry.registration_outcome in ("", "kept")):
             return
+        if not entry.project_owned:
+            rows, _, owed = registration_snapshot(drive, entry.project_id, entry)
+            if not owed and not any(row.project_owned and registration_engine(row) == registration_engine(entry)
+                                    for row in rows.values()):
+                return  # nothing here owes this registration's release, so the engine is not asked for one
         with project_retirement_lock(drive, entry.project_id, engine=entry, timeout_sec=0):
             with closing(run_gateway(entry, read_owned_gateway)) as gateway:
                 custody.retire_registration_locked(drive, gateway, entry, workspace_timeout_sec=0)

@@ -1204,8 +1204,8 @@ def collect_session_output(root, gateway, entry, detail, *, binding, timeout_sec
     return text, earlier, None
 
 
-def full_session_text(gateway: Any, run_id: str, detail: Dict[str, Any], *, checkpoint: Optional[tuple] = None) -> str:
-    return full_session_answer(gateway, run_id, detail, checkpoint=checkpoint)[0]
+def full_session_text(gateway: Any, run_id: str, detail: Dict[str, Any], *, checkpoint: Optional[tuple] = None, store: str = "") -> str:
+    return full_session_answer(gateway, run_id, detail, checkpoint=checkpoint, store=store)[0]
 
 
 def full_session_answer(gateway: Any, run_id: str, detail: Dict[str, Any], *, checkpoint: Optional[tuple] = None, store: str = "",
@@ -1374,7 +1374,7 @@ def stopped_review_failure(gateway: Any, run_id: str, detail: Dict[str, Any], su
     if stop:
         failure.failure_details = {**dict(failure.failure_details or {}), **redact_projection(stop).value}
     try:
-        failure.review_partial_output = full_session_answer(gateway, run_id, detail, store=store)[0]
+        failure.review_partial_output = full_session_text(gateway, run_id, detail, store=store)
     except Exception as exc:  # an unreadable output is a named gap beside the typed failure
         failure.review_partial_output_gap = f"{type(exc).__name__}: {exc}"
         failure.review_partial_output_retry = str(getattr(exc, "final_retry", "") or "")
