@@ -647,8 +647,9 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
                            requested_model: Optional[str] = None,
                            timeout_sec: Optional[float] = None,
                            view: Optional[str] = None, include_admission: bool = False,
-                           credit_client: str = "") -> Dict[str, Any]:
-        """Preserve the exact-profile catalog envelope; an omitted pin means engine Auto."""
+                           credit_client: str = "", include_model_limits: bool = False) -> Dict[str, Any]:
+        """Preserve the exact-profile catalog envelope; an omitted pin means engine Auto. With ``include_model_limits``
+        a row may state the limits a login's last answer gave, marked by its own ``limitsObservation``."""
         path = f"/v2/model-sources/{quote(str(source), safe='')}/models"
         query = {}
         if view is not None:
@@ -661,6 +662,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
             query["includeAdmission"] = "true"
         if credit_client:
             query["creditClient"] = credit_client
+        if include_model_limits:
+            query["includeModelLimits"] = "true"
         if query:
             path += "?" + urlencode(query)
         return _model_object(self._request("GET", path, **({"timeout_sec": timeout_sec} if timeout_sec is not None else {})))
@@ -731,24 +734,29 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
 
     def create_model_operation(self, request_ref: Dict[str, Any], *,
                                idempotency_key: str, capture_failure_evidence: bool = False,
-                               capture_effort_evidence: bool = False, credit_approval: Optional[dict] = None) -> Dict[str, Any]:
-        """Create or rejoin exactly one caller-identified generation; never mint a retry key."""
+                               capture_effort_evidence: bool = False, include_model_limits: bool = False,
+                               credit_approval: Optional[dict] = None) -> Dict[str, Any]:
+        """Create or rejoin exactly one caller-identified generation; never mint a retry key. The result's shape
+        (``include_model_limits``: its ``modelLimits``) is chosen here; its own read takes no parameter."""
         return self._post_model_operation("/v2/model-operations", request_ref, idempotency_key,
-                                          capture_failure_evidence, capture_effort_evidence, credit_approval)
+                                          capture_failure_evidence, capture_effort_evidence, include_model_limits, credit_approval)
 
     def lookup_model_operation(self, request_ref: Dict[str, Any], *, idempotency_key: str,
                                credit_approval: dict, capture_failure_evidence: bool = False,
-                               capture_effort_evidence: bool = False, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
-        """Read an exact previously accepted create on an engine declaring this noncreating POST."""
-        return self._post_model_operation(MODEL_OPERATION_LOOKUP_PATH, request_ref, idempotency_key,
-                                          capture_failure_evidence, capture_effort_evidence, credit_approval, timeout_sec)
+                               capture_effort_evidence: bool = False, include_model_limits: bool = False,
+                               timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+        """Read an exact previously accepted create on an engine declaring this noncreating POST; every choice of that
+        create is repeated, for the engine compares them with the ones its key was first used with."""
+        return self._post_model_operation(MODEL_OPERATION_LOOKUP_PATH, request_ref, idempotency_key, capture_failure_evidence,
+                                          capture_effort_evidence, include_model_limits, credit_approval, timeout_sec)
 
     def _post_model_operation(self, path, request_ref, idempotency_key, capture_failure_evidence,
-                              capture_effort_evidence, credit_approval, timeout_sec=None):
+                              capture_effort_evidence, include_model_limits, credit_approval, timeout_sec=None):
         key = _model_idempotency_key(idempotency_key)
         query = "&".join(f"{name}=true" for name, enabled in (
             ("captureFailureEvidence", capture_failure_evidence),
-            ("captureEffortEvidence", capture_effort_evidence)) if enabled)
+            ("captureEffortEvidence", capture_effort_evidence),
+            ("includeModelLimits", include_model_limits)) if enabled)
         return _model_operation(self._request(
             "POST", path + (f"?{query}" if query else ""),
             json_body={"request": _model_payload_ref(request_ref),

@@ -14,7 +14,7 @@ import { parseModelSource, composeModelSource, catalogEntryIdentity, apiConnecti
     isSubscriptionSource, subscriptionDraftBinding, refusedModelPin, engineModelSources, remoteCatalogItems, remoteProfileOptions, remoteProfiles } from './route_editor_primitives.js';
 import { buildModelIndex, describeRoute, modelContextNote, routeNoteInto, routeWords, windowWords } from './chat_model_routes.js';
 import { sourcePresentation } from './harness_presentation.js';
-import { CLAUDE_SOURCE_ID, CLAUDE_SOURCE_KEY } from './claude_model_source.js';
+import { CLAUDE_SOURCE_ID, CLAUDE_SOURCE_KEY, claudeMainStep } from './claude_model_source.js';
 import { rowById } from './settings_rows.js';
 import { dropTransport, modelCatalog, revisionIn } from './model_catalog_store.js';
 import { canChooseTier, confirmMainUltrafast, redundantStandard, routeTiers, tierBinding, tierChoices, tierNamed, tierWord } from './processing_choice.js';
@@ -28,7 +28,7 @@ import { SHELL_ICONS } from './page_icons.js';
 import { MODEL_CONTEXT_KEY, bindWindowField, fallbackBody, fallbackEntries, followerOptions, inheritTargetOf, modelRoleLocal,
     localFallbackValue, markChosenTiers, modelRoleMap, modelRoleOption, modelRoleRow, modelRoleRows, modelRoleTarget, modelRoleValue, modelRolesDraft, modelWindowDraft, moveRoleOptions,
     retainedTierOf, roleBody, roleBreaksFollow, tickLocal, roleFormRoute, roleOptionSource, writeModelKeys } from './model_role_values.js';
-import { writeHtml } from './kept_rows.js';
+import { writeHtml, writeText } from './kept_rows.js';
 
 export { MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, fallbackBody, fallbackEntries, inheritTargetOf, modelContextNote, modelRoleMap, roleBody, routeWords, writeModelKeys };
 export { parseModelSource, composeModelSource, sourceChoice, sourceFromChoice } from './route_editor_primitives.js';
@@ -253,12 +253,13 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     }
     // Why a saved subscription choice cannot answer: this engine lists no such source, or its pinned account (another
     // computer's for its engine) cannot serve a model. Said under the row, since a narrow screen cuts the select's own words.
-    function blockedNote(row, read, profiles) {
+    // `stepped`: Main's own line already says the next step for Claude Code (claudeMainStep).
+    function blockedNote(row, read, profiles, stepped = false) {
         const source = sourceId(row);
         if (heldLocal(row) || !(source || remoteOf(row))) return '';
         if (source && read?.errors?.some((error) => error?.code === 'model_source_unavailable' && error.source_id === source)) {
             const name = sourcePresentation(source, descriptors()).label;
-            return source === CLAUDE_SOURCE_ID
+            return source === CLAUDE_SOURCE_ID && !stepped
                 ? fmt('This engine does not offer {name}. See Settings › Accounts and keys › {name}. Your selection is kept.', { name })
                 : fmt('This engine does not offer {name}. Your selection is kept.', { name });
         }
@@ -432,8 +433,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const isFallback = row.slot.slot === 'fallback';
         const inputId = inputIdFor(row);
         const described = mainNote && row.slot.slot === 'main' ? ` aria-describedby="${escapeHtml(hostId)}-main-note"` : '';
-        // Filled and shown by updateCatalogViews while Main's source is this computer's Claude Code.
-        const claude = mainNote && row.slot.slot === 'main' ? '<div class="ui-field-help" data-model-claude-note hidden></div>' : '';
+        // Filled by updateCatalogViews: what a Claude Code turned on still waits for, and, while Main's source is this
+        // computer's Claude Code, its note.
+        const claude = mainNote && row.slot.slot === 'main' ? '<div class="ui-status ui-field-help" data-model-claude-step hidden></div><div class="ui-field-help" data-model-claude-note hidden></div>' : '';
         // Alone on its page a role is a form: each control under its own word.
         const field = (label, control) => (only ? `<div class="ui-field model-role-field"><span>${label}</span>${control}</div>` : control);
         const source = selectHtml(`data-model-role-source aria-label="${escapeHtml(row.slot.label)} source"`, sourceGroupsFor(row), sourceChoice(row.source));
@@ -543,6 +545,15 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 readHostCatalog ? (ownSources || general) && (() => readHostCatalog({ sources: ownSources, catalog: general }))
                     : ownSources ? () => catalogs.read('view=sources', { force: true }) : legacy && general && (() => refreshModelCatalog().then(() => refreshCatalogs({ force: 'unanswered' })))].filter(Boolean);
             node.querySelector('[data-model-role-retry]').hidden = local || !row.reads.length;
+            const stepNode = node.querySelector('[data-model-claude-step]');
+            // `catalogs.get` first drops a former engine's list, so the step never speaks from it.
+            const step = stepNode && !local ? claudeMainStep({ settings, daemon: store.snapshot?.daemon, statusError: store.error,
+                sources: catalogs.get('view=sources')?.current }) : null;
+            if (stepNode) {
+                stepNode.hidden = !step;
+                writeText(stepNode, step?.text || '');
+                if (step) stepNode.dataset.tone = step.tone;
+            }
             const claudeNote = node.querySelector('[data-model-claude-note]');
             if (claudeNote) {
                 claudeNote.hidden = local || sourceId(row) !== CLAUDE_SOURCE_ID;
@@ -607,7 +618,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const sourceIssue = local ? '' : whole ? 'This core lists all models together.' : !sourcesFailed ? ''
                 : cause ? fmt('Subscription sources could not be read: {cause}.', { cause }) : 'Subscription sources could not be read.';
             const choosing = !local && Boolean(choiceNote(row)) && keyNote(row) === choiceNote(row);
-            const blocked = blockedNote(row, read, remote ? remoteProfiles(remoteEngines, remote.engine, remoteHarness) : profiles[credentialHarness]);
+            const blocked = blockedNote(row, read, remote ? remoteProfiles(remoteEngines, remote.engine, remoteHarness) : profiles[credentialHarness], Boolean(step));
             status.classList.toggle('ui-status', choosing || Boolean(blocked));
             if (choosing || blocked) status.dataset.tone = 'warn'; else delete status.dataset.tone;
             const away = remoteNote(row);

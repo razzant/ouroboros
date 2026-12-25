@@ -390,7 +390,7 @@ export const ROWS = [
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_PROMPT_CACHE_TTL', keys: ['OUROBOROS_PROMPT_CACHE_TTL'], page: 'models', fold: true,
         name: 'Prompt cache kept for', meta: 'On Anthropic routes, between calls.',
-        more: 'One hour keeps the large stable part of a request cached across long waits and review cycles; a cache write then bills at twice the base input price, not 1.25 times. Default sends no lifetime of its own. Codex and other OpenAI routes keep their own cache lifetime, which this does not reach.',
+        more: 'One hour asks to keep the stable part across long waits and reviews. On the Anthropic API, a one-hour write costs twice the base input price instead of 1.25 times. Claude Code receives the request when its engine offers this option. Default sends no lifetime of its own. Codex and other OpenAI routes keep their own cache lifetime, which this does not reach.',
         control: { kind: 'strip', options: [{ value: 'default', label: 'Default' }, { value: '5m', label: '5 min' }, { value: '1h', label: '1 hour' }] },
         aliases: ['Prompt Cache TTL', 'cache'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
@@ -504,9 +504,9 @@ export const ROWS = [
             + 'continue inside a call and use more of them. ' + CLAUDE_USAGE_NOTICE + '\n\n'
             + 'A text reply that is cut off and resumed returns no text. Images go inline, up to 5 MiB each, and only '
             + 'the newest 20 of a conversation; a PDF, audio or video file is left out with a note.\n\n'
-            + 'The source reports no context window, output limit, input types or money cost. In Models, set the Main '
-            + 'model\'s Context window to the limit your account confirms for that exact model, including any [1m] '
-            + 'suffix. No output limit is sent to it, so Max output tokens only affects the '
+            + 'Leave the Main model’s Context window blank for automatic sizing. Before the engine reports a limit, '
+            + 'Ouroboros plans for up to 1M tokens including the reply. You can enter a limit your account confirms '
+            + 'for that model, including any [1m] suffix. No output limit is sent, so Max output tokens only affects the '
             + 'room Ouroboros keeps for a reply. A request that still does not fit is shortened, in Low context if '
             + 'needed, and that work stays in Low until it ends.\n\n'
             + 'Every client of this Claudexor that has its token can use the source, through a tunnel too: keep the '

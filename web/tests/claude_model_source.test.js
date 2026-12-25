@@ -5,11 +5,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { CLAUDE_SOURCE_KEY, SOURCES_QUERY, claudeSourceLine, mainUsesClaude, mountClaudeModelSource, sourceOffered } from '../modules/claude_model_source.js';
+import { CLAUDE_SOURCE_KEY, SOURCES_QUERY, claudeMainStep, claudeSourceLine, mainUsesClaude, mountClaudeModelSource, sourceOffered } from '../modules/claude_model_source.js';
 import { createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
 import { createModelCatalogStore } from '../modules/model_catalog_store.js';
 import { MODEL_CATALOG_TIMEOUT_MS, watchEngineModelCatalog } from '../modules/settings_catalog.js';
-import { CONFIRMS, forgetSettingRows, outcomeLine, readSettings } from '../modules/settings_controls.js';
+import { CONFIRMS, forgetSettingRows, outcomeLine, readSettings, settingsSnapshot } from '../modules/settings_controls.js';
 import { rowById } from '../modules/settings_rows.js';
 import { setup } from './dashboard_dom_fixture.js';
 
@@ -29,6 +29,9 @@ const RESTART = /restart.*Claudexor.*apply/i;
 const REQUEST_RISK = /stop.*active and queued model requests/i;
 const LAUNCH = /from the launch environment.*saved here/i;
 const SAVED_WAIT = /saved.*next starts Claudexor/i;
+// Where Restart Claudexor stands for a reader of the card, and for one of the Main model in Models.
+const PLACE = '(above|in Settings › Accounts and keys › Claude Code)';
+const RECOVERY = /still recovering after its start.*model sources are read here when it is ready/i;
 
 test('the row is one switch on the Claude Code page, asked before it turns on, saying when it applies', async () => {
     const row = rowById(CLAUDE_SOURCE_KEY);
@@ -38,7 +41,7 @@ test('the row is one switch on the Claude Code page, asked before it turns on, s
     for (const fact of [/own use.*this computer/i, /Anthropic.*terms.*your account/i, /no confirmation/i]) assert.match(row.meta, fact);
     assert.doesNotMatch(row.meta, /has not approved/, 'what Anthropic decided is not claimed');
     for (const fact of [/unmodified claude program/i, /same plan limits.*agents and reviews/i, /5 MiB/i, /newest 20/i,
-        /PDF.*audio.*video.*left out/i, /Main.*Context window.*your account confirms.*\[1m\]/i,
+        /PDF.*audio.*video.*left out/i, /Main.*Context window.*automatic sizing.*1M.*including the reply.*your account confirms.*\[1m\]/i,
         /no output limit is sent.*Max output tokens.*room.*reply/i, /stays in Low until it ends/i,
         /token private/i, /own claude\.ai account.*profile managed by this Claudexor/i,
         /terminal login.*API keys.*manually supplied OAuth.*won’t work/i]) assert.match(row.more, fact);
@@ -100,7 +103,6 @@ test('the line keeps the saved choice and the engine apart, in each state the fa
     // While the sources are still being read nothing is claimed about them.
     assert.equal(line(true, running(), null), null);
     assert.equal(line(false, running(), null), null);
-    assert.equal(line(true, { state: 'stale', last_error: 'refused' }, null), null);
     // A running engine can still offer Claude Code to other clients, whatever Main's route.
     const reading = (desired) => claudeSourceLine({ desired, daemon: running(), reading: true });
     for (const value of [true, false]) {
@@ -120,9 +122,11 @@ test('the line keeps the saved choice and the engine apart, in each state the fa
     const NOT_SET_UP = { items: [], errors: [], model_sources: [] };
     assert.match(line(true, { state: 'not_provisioned' }, NOT_SET_UP).text, /not started.*add.*Claude Code account/i);
     assert.equal(line(false, { state: 'not_provisioned' }, NOT_SET_UP), null);
-    const stale = line(true, { state: 'stale', last_error: 'daemon_unreachable: refused' }, NOT_SET_UP);
-    assert.match(stale.text, UNREAD_SOURCES, 'an empty list from an engine not running says nothing about what it offers');
-    assert.equal(stale.details, 'daemon_unreachable: refused');
+    for (const answer of [null, NOT_SET_UP]) {
+        const stale = line(true, { state: 'stale', last_error: 'daemon_unreachable: refused' }, answer);
+        assert.match(stale.text, /not running.*start it with this choice.*Restart Claudexor/i, 'its empty list says nothing about what it offers');
+        assert.equal(stale.details, 'daemon_unreachable: refused');
+    }
     assert.equal(line(true, null, WITHOUT), null, 'the engine status not read yet: nothing guessed');
     assert.equal(line(true, null, OFFERED), null);
     assert.equal(line(false, {}, WITHOUT), null);
@@ -132,6 +136,77 @@ test('the line keeps the saved choice and the engine apart, in each state the fa
     const foreignUnknown = line(true, { state: 'running', ownership_problem: 'foreign' }, null).text;
     assert.match(foreignUnknown, /does not manage.*switch does not change/i);
     assert.doesNotMatch(foreignUnknown, /offers? Claude Code/i);
+});
+
+/** What the card says of a saved On, and what Models says beside the Main model, for the same engine facts. */
+const bothPlaces = (daemon, { answer = null, ...rest } = {}) => {
+    const card = claudeSourceLine({ desired: true, daemon, answer, ...rest });
+    const step = claudeMainStep({ settings: { [CLAUDE_SOURCE_KEY]: true }, daemon, sources: answer, statusError: rest.statusError });
+    if (step) assert.deepEqual([Object.keys(step), step.text.startsWith('Claude Code is turned on. ')], [['tone', 'text'], true]);
+    return [card, step];
+};
+
+test('an owed Restart is told by the start fact before any list is read, on the card and beside Main in Models', () => {
+    for (const [fact, why] of [[{ given: false }, 'was started without it'],
+        [{ given: false, refused: 'settings_unreadable' }, 'started without Claude Code because this setting could not be read then']]) {
+        for (const read of [{}, { reading: true }, { answer: FAILED }, { answer: { error: 'timeout' } }, { answer: WITHOUT }]) {
+            for (const said of bothPlaces(running({ claude_model_source: fact }), read)) {
+                assert.equal(said.tone, 'warn');
+                assert.match(said.text, new RegExp(`${why}\\. Restart Claudexor ${PLACE} to apply it\\.$`));
+            }
+        }
+    }
+    const [card, step] = bothPlaces(running({ claude_model_source: { given: false } }));
+    assert.match(card.text, /Restart Claudexor above/);
+    assert.match(step.text, /Restart Claudexor in Settings › Accounts and keys › Claude Code/);
+    // A start that took the choice, or one nobody saw, owes nothing until the engine's own list lacks the source.
+    for (const claude_model_source of [{ given: true }, null]) {
+        assert.deepEqual(bothPlaces(running({ claude_model_source })), [null, null]);
+        for (const said of bothPlaces(running({ claude_model_source }), { answer: WITHOUT })) {
+            assert.match(said.text, claude_model_source ? /lists no Claude Code models\. Check its version/ : /does not offer it yet\. Restart Claudexor/);
+        }
+    }
+    // Models says nothing of a source that is offered, turned off, or not known to be turned on.
+    const owed = { settings: { [CLAUDE_SOURCE_KEY]: 'true' }, daemon: running({ claude_model_source: { given: false } }) };
+    assert.ok(claudeMainStep(owed));
+    for (const quiet of [{ sources: OFFERED }, { settings: { [CLAUDE_SOURCE_KEY]: false } }, { settings: null }, { daemon: null }]) {
+        assert.equal(claudeMainStep({ ...owed, ...quiet }), null);
+    }
+});
+
+test('an engine that recovers, is silent, not running, not ours or not read is said as that, each with its own next step', () => {
+    const recovering = (fact) => running({ servingMode: 'recovery_only', claude_model_source: fact });
+    const silent = { state: 'stale', self_started: true, claude_model_source: { given: true }, last_error: 'no answer' };
+    const stopped = new RegExp(`not running\\. To start it with this choice, use Restart Claudexor ${PLACE}\\.$`);
+    for (const [daemon, tone, words, extra] of [
+        [recovering({ given: true }), 'muted', RECOVERY],
+        [recovering({ given: true }), 'muted', RECOVERY, { answer: FAILED }],
+        [recovering({ given: false }), 'warn', new RegExp(`started without it\\. It is still recovering: when it is ready, restart Claudexor ${PLACE} to apply it\\.$`)],
+        [silent, 'muted', /is not answering\. Its model sources are read here once it does\.$/],
+        [{ state: 'stale', last_error: 'daemon_recovery_only: late' }, 'muted', stopped],  // the state decides, never its words
+        [{ state: 'foreign_daemon' }, 'muted', stopped],
+        [{ state: 'running', ownership_problem: 'other home' }, 'warn', /Ouroboros does not manage this Claudexor, so (this switch|that choice) does not change it\.$/],
+        [{ state: 'not_provisioned' }, 'muted', new RegExp('starts with this choice when you add a Claude Code account (here|in Settings › Accounts and keys › Claude Code)\\.$')],
+        [recovering({ given: false }), 'warn', UNREAD_STATUS, { statusError: 'HTTP 502' }],
+    ]) {
+        for (const said of bothPlaces(daemon, extra)) {
+            assert.equal(said.tone, tone, said.text);
+            assert.match(said.text, words);
+        }
+    }
+    // A state that says nothing of the start claims nothing; a list that failed has its own line in Models.
+    assert.deepEqual(bothPlaces({ state: 'unreachable' }), [null, null]);
+    const [failed, step] = bothPlaces({ state: 'unreachable' }, { answer: FAILED });
+    assert.match(failed.text, UNREAD_SOURCES);
+    assert.equal(step, null);
+    // Off: other clients can still use a recovering engine's source; the rest matters only where Main goes to it.
+    const off = (daemon, mainUses = false) => claudeSourceLine({ desired: false, daemon, mainUses });
+    assert.match(off(recovering({ given: false })).text, RECOVERY);
+    for (const daemon of [silent, { state: 'stale' }]) assert.equal(off(daemon), null);
+    assert.match(off(silent, true).text, /not answering/);
+    const stranded = off({ state: 'stale' }, true);
+    assert.equal(stranded.tone, 'warn');
+    assert.match(stranded.text, /not running.*Main.*uses Claude Code.*choose another source.*Models/i);
 });
 
 test('the line says which model requests Restart cuts off, and only a count of none is silent', () => {
@@ -275,6 +350,7 @@ test('a lost Off write and lost readback leave no restart advice from old On', a
     });
     await view.toggle(false);
     assert.equal(view.line().hidden, true);
+    assert.equal(claudeMainStep({ settings: settingsSnapshot(), daemon: view.store.snapshot.daemon }), null, 'nor in Models');
     assert.equal(view.input().disabled, true);
     assert.equal(view.posts.length, 2);
     view.readback.failure = '';
@@ -496,10 +572,11 @@ function restartable(t, { stored = true } = {}) {
     // Every start of this engine names the same facts: nothing in the status tells one from the next.
     const status = { daemon: running({ claude_model_source: { given: true } }), config_dir: '/home/agent', harnesses: [],
         profiles: {}, quota: [], reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' } };
-    const world = { answer: WITHOUT, held: null, down: false, catalogReads: 0, sources: [] };
+    const world = { answer: WITHOUT, held: null, down: false, catalogReads: 0, sources: [], daemon: {}, facts: {} };
     const store = createClaudexorStatusStore({ doc: null, fetchImpl: async (_url, init = {}) => {
-        if (init.method === 'POST') return response({ status, restart: { stop: 'stopped', serving: true, error: null } });
-        return world.down ? response({ error: 'gone' }, 503) : response(status);
+        const now = { ...status, ...world.facts, daemon: { ...status.daemon, ...world.daemon } };
+        if (init.method === 'POST') return response({ status: now, restart: { stop: 'stopped', serving: !world.daemon.servingMode, error: null } });
+        return world.down ? response({ error: 'gone' }, 503) : response(now);
     } });
     const section = env.document.createElement('section');
     env.mount.appendChild(section);
@@ -539,6 +616,42 @@ test('after Restart the former engine answer does not stay while the new one is 
     await view.store.refresh();
     await settle();
     assert.equal(view.world.catalogReads, 2);
+});
+
+test('an engine still recovering after Restart is asked for no list; once it serves its sources are read, once', async (t) => {
+    const { world, store, line, env } = restartable(t);
+    world.daemon = { claude_model_source: { given: false } };
+    await store.refresh();
+    await settle();
+    assert.match(line(), /started without it\. Restart Claudexor above/);
+    const asked = () => [world.sources.length, world.catalogReads];
+    const [own, shared] = asked();
+    world.daemon = { servingMode: 'recovery_only' };  // the new start took the choice and still recovers
+    await store.restart('once');
+    await settle();
+    assert.match(line(), RECOVERY);
+    await store.refresh();
+    env.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'accounts/claude' } });
+    await settle();
+    assert.match(line(), RECOVERY);
+    assert.deepEqual(asked(), [own, shared], 'it has nothing to list yet');
+    world.daemon = { servingMode: null };  // the read of its mode is lost: its refusals name the recovery, then time out too
+    for (const error of ['daemon_recovery_only', 'daemon_unreachable']) {
+        world.facts = { reads: { catalog: 'failed', accounts: 'failed', quota: 'failed' },
+            facets: { catalog: { error }, accounts: { error }, quota: { error } } };
+        await store.refresh();
+        await settle();
+        assert.match(line(), RECOVERY, error);
+        assert.deepEqual(asked(), [own, shared], `${error}: its recovery is not over`);
+    }
+    world.daemon = { servingMode: 'normal' };
+    world.facts = {};
+    world.answer = OFFERED;
+    await store.refresh();
+    await store.refresh();
+    await settle();
+    assert.match(line(), NAMED);
+    assert.deepEqual(asked(), [own + 1, shared + 1]);
 });
 
 test('a status that stops reading ends the engine words until it reads again', async (t) => {

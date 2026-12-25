@@ -2326,6 +2326,59 @@ test('Main on Claude Code says whose limits it spends, its conditions folded in 
     assert.deepEqual([note(light), note(setup)], [null, null]);
 });
 
+// A Claude Code turned on that this engine does not have yet is not in the source list: Main's page says the next step
+// from the status alone, so a list not read hides nothing, and follows the reads made anyway.
+test('Main says what a Claude Code turned on still waits for, before and after the list is read, and only there', async (t) => {
+    const saved = { OUROBOROS_MODEL: 'claudexor::codex=gpt-test', OUROBOROS_CLAUDE_MODEL_SOURCE: true };
+    const engine = (given, extra = {}) => ({ daemon: { state: 'running', self_started: true, claude_model_source: { given }, ...extra } });
+    const without = { items: [], model_sources: NO_CLAUDE, read_state: 'ok' };
+    const offered = { ...without, model_sources: [...NO_CLAUDE, { id: 'claude', label: 'Claude', credentialHarness: 'claude' }] };
+    const owed = 'Claude Code is turned on. The running Claudexor was started without it. '
+        + 'Restart Claudexor in Settings › Accounts and keys › Claude Code to apply it.';
+    const open = async (settings, { daemon = engine(false), answer = () => without, ...options } = {}) => {
+        const store = { snapshot: daemon, error: '', accountsKnown: true, subscribe(listener) { store.changed = listener; return () => {}; } };
+        const page = await readsPage(t, settings, { mainNote: true, store, answer, ...options });
+        page.editor.mount();
+        const node = page.host.querySelector('[data-model-claude-step]');
+        return { ...page, store, node, said: () => (node.hidden ? null : [node.dataset.tone, node.textContent]),
+            now: (snapshot, error = '') => { Object.assign(store, { snapshot, error }); store.changed(); } };
+    };
+    // The list failed, then has no Claude Code, then a new start recovers, lists none either and at last offers it.
+    let list = new Error('engine offline');
+    const page = await open(saved, { answer: () => list });
+    assert.deepEqual(page.said(), ['warn', owed]);
+    list = without;
+    await page.editor.refreshCatalogs({ force: true });
+    assert.deepEqual(page.said(), ['warn', owed]);
+    page.reads.length = 0;
+    page.now(engine(true, { servingMode: 'recovery_only' }));
+    assert.deepEqual(page.said(), ['muted', 'Claude Code is turned on. Claudexor is still recovering after its start. '
+        + 'Its model sources are read here when it is ready.']);
+    page.now(engine(true, { servingMode: 'recovery_only' }), 'HTTP 502');
+    assert.match(page.said()[1], /Could not read Claudexor’s status\. Claude Code availability is unknown\.$/);
+    assert.deepEqual([page.reads, page.changes()], [[], 0], 'the step follows the status, reads nothing and changes no draft');
+    page.now(engine(true));
+    await page.editor.refreshCatalogs({ force: true });
+    assert.deepEqual(page.said(), ['warn', 'Claude Code is turned on. Claudexor was started with Claude Code on but lists no '
+        + 'Claude Code models. Check its version in Settings › Accounts and keys › Claude Code.']);
+    list = offered;
+    await page.editor.refreshCatalogs({ force: true });
+    assert.equal(page.said(), null);
+
+    // Main already on Claude Code: the step beside it says where, so the refusal under the row does not say it again.
+    const refused = await open({ ...saved, OUROBOROS_MODEL: 'claudexor::claude=claude-opus-5-6[1m]' }, {
+        answer: (url) => (url.includes('source_id=claude') ? { items: [], model_sources: NO_CLAUDE,
+            errors: [{ source_id: 'claude', code: 'model_source_unavailable', error: 'not provided' }] } : without) });
+    assert.deepEqual(refused.said(), ['warn', owed]);
+    assert.equal(refused.status(), 'This engine does not offer Claude Code. Your selection is kept.');
+
+    // Turned off, or Main on the local runtime: nothing waits here. Another role and setup's list have no such line.
+    assert.equal((await open({ ...saved, OUROBOROS_CLAUDE_MODEL_SOURCE: false })).said(), null);
+    assert.equal((await open({ ...saved, USE_LOCAL_MAIN: true })).said(), null);
+    assert.equal((await open(saved, { slot: 'light' })).node, null);
+    assert.equal((await open(saved, { only: false, slots: ['main'], mainNote: false })).node, null);
+});
+
 test('a saved account that no model source can use says so', async (t) => {
     const account = { profile: { harness_id: 'codex', profile_id: 'work-key', display_name: 'Work key',
         credential_kind: 'api_key', enabled: true } };
