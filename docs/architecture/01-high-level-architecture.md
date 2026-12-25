@@ -40,7 +40,7 @@ The entry's state is `on`, `off`, `other_copy` when it starts another copy of th
 
 **Keep running after the window is closed** (`OUROBOROS_DESKTOP_KEEP_RUNNING`) is offered where the app can live without a window (`OUROBOROS_DESKTOP_BACKGROUND=1`, Windows and macOS). With it on, a start at sign-in shows only the icon, unless the icon fails, a state cannot be read or my human has asked for the window (§9). I see both choices as `runtime_env.autostart` and `runtime_env.keep_running_after_close`.
 
-**While there is unfinished work,** the server's duty `stay_awake` (§5) asks the computer not to fall asleep from idleness (`stay_awake.py`). It uses a power assertion on macOS, a power request on Windows and `gnome-session-inhibit` in a GNOME session, and asks no other Linux desktop, no server machine and never the computer under a container. Work that only waits for a set time or a limit's reset counts only while the computer is known to be on mains power; work that waits for a person never counts. During a restart the launcher asks, because the old server's request ended with that server; apart from these two, nobody asks. Each holds at most one named request, which ends with its process and at the latest 600 seconds after its last renewal.
+**While there is unfinished work,** the server's duty `stay_awake` (§5.1) asks the computer not to fall asleep from idleness (`stay_awake.py`). It uses a power assertion on macOS, a power request on Windows and `gnome-session-inhibit` in a GNOME session, and asks no other Linux desktop, no server machine and never the computer under a container. Work that only waits for a set time or a limit's reset counts only while the computer is known to be on mains power; work that waits for a person never counts. During a restart the launcher asks, because the old server's request ended with that server; apart from these two, nobody asks. Each holds at most one named request, which ends with its process and at the latest 600 seconds after its last renewal.
 
 There is no setting for this. The screen still goes dark, a closed lid or Sleep still puts the computer to sleep, and a Windows laptop with Modern Standby drops the request on battery. `runtime_env.unattended` tells me whether this computer may fall asleep under my work when nobody is there.
 
@@ -92,7 +92,7 @@ Where a Mac or Linux gives none of these, the date that `ps` prints counts, alwa
 
 When a command ends, its result is returned at once, even if some of its processes still run. The host makes sure of their end later: when the task that ran the command finishes, when a worker is idle, or at a stop, and on Linux also at the next command tracked in this way (`tracked_start`). While it cannot tell whether any are left, they stay recorded, and an idle worker that owns them is not let go. On Windows a handle is not cut to 32 bits, and a failed call to end a Job leaves the stop unconfirmed. A Panic can end by group or Job only what the process running the stop holds itself, because a saved record cannot carry a Job's handle; it reaches the rest through the records and the mark of the installation (§9 "Panic path").
 
-**Elsewhere:** bundled programs are described under **CLI / Headless Boundary**, and §6.6 says how quiet connections are kept open. The pinned Node is in `node_runtime.py`, which is loaded only when asked for.
+**Elsewhere:** bundled programs are described under **CLI / Headless Boundary**, and §6.12 says how quiet connections are kept open. The pinned Node is in `node_runtime.py`, which is loaded only when asked for.
 
 ### Gateway Boundary v1
 
@@ -217,7 +217,7 @@ The launcher uses this folder unless a setting names another one (§7.1). So doe
 │   │   ├── update_letter.json ← description of an update
 │   │   ├── update_material.json ← the checked range of changes it is written from
 │   │   ├── projects.json ← the Projects, deleted ones included
-│   │   ├── projects.json.committed ← a copy to restore them from, valid only while `projects.json.lock` confirms it (§6.5)
+│   │   ├── projects.json.committed ← a copy to restore them from, valid only while `projects.json.lock` confirms it (§6.15)
 │   │   ├── project_task_bindings.json ← an older version's list of each Project's tasks; imported at boot into current.sqlite
 │   │   ├── ui_preferences.json ← my human's interface choices (layout, widgets, voice, pinned models) and what they have seen
 │   │   ├── i18n/<tag>.json ← translations of the interface, beside `<tag>.pending.json`

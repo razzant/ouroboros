@@ -24,6 +24,8 @@ import { remoteImpactText, updateEffectsText } from './update_effects.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { mountTabSettings, setDashboardAnswerText } from './dashboard.js';
 import { livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
+import { isTelegramHost } from './host_telegram.js';
+import { REOPEN_AFTER_RESTART } from './telegram_reopen.js';
 import { bindScrollFade, restoreFocusWithoutReveal, syncFoldStops } from './scroll_fade.js';
 
 // Known non-state warnings are folded into their verdict states; everything
@@ -169,7 +171,8 @@ export function channelVerdict(data = {}, phase = '', appVersion = '', checkFail
     if (phase === 'checking') return { ...base, state: 'checking', tone: 'neutral', headline: 'Checking the official channel…', hint: '', action: check };
     if (phase === 'preflighting') return { ...base, state: 'preflighting', tone: 'neutral', headline: 'Preparing the update…', hint: '', action: { id: 'update', label: 'Preparing…', disabled: true } };
     if (phase === 'updating') return { ...base, state: 'updating', tone: 'neutral', headline: 'Applying the update…', hint: '', action: { id: 'update', label: 'Updating…', disabled: true } };
-    if (phase === 'restarting') return { ...base, state: 'restarting', tone: 'ok', headline: 'Restarting the server…', hint: 'This page updates itself when the server is back.', action: { id: 'restart', label: 'Restarting…', disabled: true } };
+    if (phase === 'restarting') return { ...base, state: 'restarting', tone: 'ok', headline: 'Restarting the server…',
+        hint: isTelegramHost() ? REOPEN_AFTER_RESTART : 'This page updates itself when the server is back.', action: { id: 'restart', label: 'Restarting…', disabled: true } };
     if (phase === 'restart_required') return { ...base, state: 'restart_required', tone: 'warn', headline: 'The update needs a restart that could not be requested automatically.', hint: 'Restart Ouroboros to finish.', action: { id: 'restart', label: 'Restart now' } };
     // Distinct from restart_required (the update is applied, or recorded for the restart exit when its target lacks the
     // store, and only its restart is missing): here the operation did NOT complete — the runtime just cannot continue
