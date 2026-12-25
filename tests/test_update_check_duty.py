@@ -97,7 +97,6 @@ def _build_managed_repo(monkeypatch, tmp_path, *, channel="development", initial
     monkeypatch.setattr(config, "DATA_DIR", data)
     monkeypatch.setattr("ouroboros.server_process.server_source_baseline", lambda: _git(local, "rev-parse", "HEAD"))
     monkeypatch.setattr(llm.LLMClient, "chat", _no("probe must never call a model"))
-    monkeypatch.setattr(llm.LLMClient, "chat_async", _no("probe must never call a model"))
     monkeypatch.setattr(ul, "request_description", _no("probe must never request a description"))
     monkeypatch.setattr(update_qualification, "_get_json", _no("probe must never hit GitHub HTTP"))
     monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")

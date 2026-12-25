@@ -1,6 +1,5 @@
 """Runtime account and window selection using only inert subscription routes."""
 
-import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -52,8 +51,7 @@ def test_supervisor_route_wrapup_and_reprepare(model, override, expected):
                 assert resolve() == expected
 
 
-@pytest.mark.parametrize("async_send", [False, True])
-def test_supervisor_binding_is_the_account_passed_to_transport(monkeypatch, async_send):
+def test_supervisor_binding_is_the_account_passed_to_transport(monkeypatch):
     from ouroboros.llm import LLMClient
     from ouroboros.llm_substitution import send_account
     from ouroboros.model_wait import operation_wait_scope
@@ -70,19 +68,15 @@ def test_supervisor_binding_is_the_account_passed_to_transport(monkeypatch, asyn
         transport_accounts.append(send_account(target, messages, options)[0])
         return {"content": "toy"}, {}
 
-    async def receive_async(*args, **kwargs):
-        return receive(*args, **kwargs)
-
     monkeypatch.setattr(LLMClient, "_resolve_remote_target", resolve_target)
     monkeypatch.setattr(LLMClient, "_chat_remote", lambda _self, *args, **kwargs: receive(*args, **kwargs))
-    monkeypatch.setattr("ouroboros.llm_claudexor.chat_claudexor_async", receive_async)
     monkeypatch.setattr(vision_media, "bind_for_target", lambda rows, _model, target: (rows, target))
     client = LLMClient()
 
     def send(model):
         role, pin = task_model_binding(TASK, send_route=(model, False))
-        kwargs = dict(messages=[{"role": "user", "content": "toy"}], model=model, model_role=role, model_account_override=pin)
-        return asyncio.run(client.chat_async(**kwargs)) if async_send else client.chat(**kwargs)
+        return client.chat(messages=[{"role": "user", "content": "toy"}], model=model, model_role=role,
+                           model_account_override=pin)
 
     wait = SimpleNamespace(overrides={}, control_reason=lambda: None)
     with route_choice.live_route_scope(read_only_settings=SETTINGS), operation_wait_scope(wait):

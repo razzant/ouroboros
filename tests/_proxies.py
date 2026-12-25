@@ -1,9 +1,15 @@
 """An installation behind a proxy, as the model lanes meet it (``net_transport.reaches_directly``)."""
 from __future__ import annotations
 
+import importlib.util
+import os
+import sys
+import types
 import urllib.request
 
 import pytest
+
+from ouroboros import net_transport
 
 PROXY = "http://proxy.invalid:3128"
 
@@ -37,3 +43,26 @@ def behind_a_proxy(monkeypatch, proxy=PROXY, *, forked=False, exceptions="", sch
     for module in ("urllib.request", "requests.utils"):
         monkeypatch.setattr(f"{module}.proxy_bypass", lambda host: (
             bypass(host) if named() else asked(host in exceptions.split(","))))
+
+
+def windows_settings(monkeypatch, server):
+    """``ProxyServer`` = ``server`` in Windows' settings, on any platform: Python's own Windows half, read from its source
+    over a pretended registry, corrected as ``net_transport`` corrects it where it finds one."""
+    for name in [name for name in os.environ if name.lower().endswith("_proxy")]:  # any one hides the settings
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("OUROBOROS_PROXY_LOOKUP_FORBIDDEN", "0")
+    registry = {"ProxyEnable": 1, "ProxyServer": server, "ProxyOverride": "<local>"}
+    monkeypatch.setitem(sys.modules, "winreg", types.SimpleNamespace(
+        HKEY_CURRENT_USER=0, OpenKey=lambda *_: types.SimpleNamespace(Close=lambda: None),
+        QueryValueEx=lambda _key, name: (registry[name], 1)))
+    spec = importlib.util.spec_from_file_location("_urllib_request_of_windows", urllib.request.__file__)
+    windows = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as there:
+        there.setattr(sys, "platform", "win32")
+        there.setattr(os, "name", "nt")
+        spec.loader.exec_module(windows)
+    net_transport._read_socks_as_socks5(windows)
+    for module in ("urllib.request", "httpx._utils", "requests.utils"):
+        monkeypatch.setattr(f"{module}.getproxies", windows.getproxies)
+    for module in ("urllib.request", "requests.utils"):
+        monkeypatch.setattr(f"{module}.proxy_bypass", windows.proxy_bypass)

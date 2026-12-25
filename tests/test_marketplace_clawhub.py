@@ -10,6 +10,7 @@ archive validation; this file now covers registry-client boundaries.
 
 from __future__ import annotations
 
+import urllib.request
 from unittest import mock
 
 import pytest
@@ -17,6 +18,7 @@ import pytest
 from ouroboros.marketplace import clawhub as clawhub_mod
 from ouroboros.marketplace.clawhub import ClawHubClientError, info
 from tests._clawhub_registry import Registry
+from tests._proxies import PROXY, behind_a_proxy
 
 
 def _mock_response(body: bytes, *, status: int = 200, headers: dict | None = None):
@@ -86,6 +88,12 @@ def test_the_registry_follows_the_process_proxy_rule(monkeypatch, stated, worker
     if stated is not None:
         monkeypatch.setenv(utils.TRANSPORT_NO_PROXY_ENV, stated)
     assert clawhub_mod._active_opener() is no_proxy
+
+
+def test_a_process_told_not_to_ask_the_system_keeps_the_environments_proxy(monkeypatch):
+    behind_a_proxy(monkeypatch, forked=True)
+    [handler] = [each for each in clawhub_mod._build_opener(True).handlers if isinstance(each, urllib.request.ProxyHandler)]
+    assert handler.proxies["https"] == PROXY
 
 
 # ---------------------------------------------------------------------------

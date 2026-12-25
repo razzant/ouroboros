@@ -1080,8 +1080,9 @@ def test_restored_answer_observes_new_owner_clarification(tmp_path, monkeypatch,
     if followup:
         assert reasoning not in result
         replies = {row["tool_call_id"]: row["content"] for row in resumed._ctx.messages if row.get("role") == "tool"}
-        assert words in replies["more"]
-        assert ("NOT STARTED" if cut else words) in replies["last-read"]
+        on_page = words.replace("\n", "\n  ")  # a history page indents every line of a row's text
+        assert on_page in replies["more"]
+        assert ("NOT STARTED" if cut else on_page) in replies["last-read"]
         if cut:
             from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 

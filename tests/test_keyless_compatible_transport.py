@@ -7,7 +7,6 @@ request it received: its path and whether an ``Authorization`` header arrived.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import socketserver
 import threading
@@ -131,25 +130,10 @@ def _chat(client, **options):
             sdk.close()
 
 
-def _chat_async(client, **options):
-    async def call_and_close():
-        try:
-            return (await client.chat_async(messages=MESSAGES, model=MODEL, max_tokens=16, timeout=20,
-                                            **options))[0]["content"]
-        finally:
-            for sdk in client._async_remote_clients.values():
-                await sdk.close()
-
-    return asyncio.run(call_and_close())
-
-
 CONSUMERS = {
     "chat": lambda client, url: _chat(client),
     "chat-no-proxy": lambda client, url: _chat(client, no_proxy=True),
     "chat-stream": lambda client, url: _chat(client, stream=True),
-    "chat-async": lambda client, url: _chat_async(client),
-    "chat-async-no-proxy": lambda client, url: _chat_async(client, no_proxy=True),
-    "chat-async-stream": lambda client, url: _chat_async(client, stream=True),
     # Settings' provider test: a request-local mapping, a one-shot client and ``with_options``.
     "provider-test": lambda client, url: client.probe_provider_readiness(
         MODEL, settings={"OPENAI_COMPATIBLE_BASE_URL": url, CONSENT: url}, timeout=20)["ok"],
@@ -157,7 +141,7 @@ CONSUMERS = {
 }
 
 
-@pytest.mark.parametrize("consumer", chosen_rows(list(CONSUMERS), 0, 3, 6))
+@pytest.mark.parametrize("consumer", chosen_rows(list(CONSUMERS), 0, 3))
 def test_every_sdk_consumer_reaches_the_keyless_endpoint_without_a_credential(endpoint, monkeypatch, consumer):
     monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", endpoint.base_url)
     result = CONSUMERS[consumer](LLMClient(), endpoint.base_url)
@@ -180,45 +164,32 @@ def test_no_ambient_sdk_credential_reaches_the_keyless_endpoint(endpoint, monkey
     sdk = client._get_remote_client(target)
     # The ambient header is live in the client's defaults; the request still carries no credential.
     assert sdk.default_headers[header_name] == "Bearer ambient-custom" and sdk.api_key == ""
-    assert _chat(client) == "OK" and _chat_async(LLMClient()) == "OK"
-    assert len(endpoint.completions()) == 2
+    assert _chat(client) == "OK"
+    assert len(endpoint.completions()) == 1
     assert [r["authorization"] for r in endpoint.requests] == [None] * len(endpoint.requests)
 
 
-@pytest.mark.parametrize(("asynchronous", "header_name"), [
-    (False, "Authorization"),
-    (False, "AUTHORIZATION"),
-    (False, "authorization"),
-    (True, "authorization"),
-])
-def test_keyless_request_headers_cannot_restore_authorization(endpoint, header_name, asynchronous):
+@pytest.mark.parametrize("header_name", ["Authorization", "AUTHORIZATION", "authorization"])
+def test_keyless_request_headers_cannot_restore_authorization(endpoint, header_name):
     target = {"keyless": True, "api_key": ""}
-    sdk = openai_client_class(target, async_client=asynchronous)(base_url=endpoint.base_url, max_retries=0)
+    sdk = openai_client_class(target)(base_url=endpoint.base_url, max_retries=0)
     kwargs = {"model": "stub-model", "messages": MESSAGES,
               "extra_headers": {header_name: "Bearer synthetic-request"}}
-    if asynchronous:
-        async def run():
-            try:
-                await sdk.chat.completions.create(**kwargs)
-            finally:
-                await sdk.close()
-        asyncio.run(run())
-    else:
-        try:
-            sdk.chat.completions.create(**kwargs)
-        finally:
-            sdk.close()
+    try:
+        sdk.chat.completions.create(**kwargs)
+    finally:
+        sdk.close()
     assert endpoint.completions() and all(r["authorization"] is None for r in endpoint.requests)
 
 
 def test_a_key_on_the_route_is_always_sent(endpoint, monkeypatch):
     monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", endpoint.base_url)
     monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "compat-key")
-    assert _chat(LLMClient()) == _chat(LLMClient(), no_proxy=True) == _chat_async(LLMClient(), no_proxy=True) == "OK"
+    assert _chat(LLMClient()) == _chat(LLMClient(), no_proxy=True) == "OK"
     assert LLMClient().probe_provider_readiness(
         MODEL, settings={"OPENAI_COMPATIBLE_BASE_URL": endpoint.base_url, CONSENT: endpoint.base_url,
                          "OPENAI_COMPATIBLE_API_KEY": "compat-key"}, timeout=20)["ok"] is True
-    assert [r["authorization"] for r in endpoint.completions()] == ["Bearer compat-key"] * 4
+    assert [r["authorization"] for r in endpoint.completions()] == ["Bearer compat-key"] * 3
 
 
 def test_a_route_that_needs_its_key_still_refuses_before_any_http(endpoint, monkeypatch):
@@ -262,8 +233,7 @@ def test_keyed_sdk_routes_without_their_key_refuse_typed_before_the_sdk(model, l
 
     target = LLMClient()._resolve_remote_target(model, settings={})
     assert target["api_key"] == ""
-    for build in (lambda: openai_client_class(target), lambda: openai_client_class(target, async_client=True),
-                  lambda: LLMClient._new_remote_client(target)):
+    for build in (lambda: openai_client_class(target), lambda: LLMClient._new_remote_client(target)):
         with pytest.raises(CredentialMissing) as refused:
             build()
         assert refused.value.code == PROVIDER_POLICY_REFUSAL and _is_provider_policy_refusal(refused.value)

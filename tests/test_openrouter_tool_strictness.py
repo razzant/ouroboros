@@ -153,11 +153,11 @@ def _response_step():
     }}
 
 
-def _spec(method, transport, **kwargs):
+def _spec(transport, **kwargs):
     return {
         "env": {"OPENROUTER_API_KEY": "or-fixture-key"},
         "transport": transport,
-        "call": {"kind": "method", "name": method, "kwargs": {
+        "call": {"kind": "method", "name": "chat", "kwargs": {
             "model": _OPENAI_ON_OPENROUTER,
             "messages": [{"role": "user", "content": "call once"}],
             "tools": [_tool("read_task"), _tool("explicit_true", strict=True)],
@@ -188,20 +188,19 @@ def _assert_sealed_false_sends(observed, expected_sends):
     return wire
 
 
-@pytest.mark.parametrize(("no_proxy", "method"), [(False, "chat"), (True, "chat"), (True, "chat_async")])
-def test_physical_send_seals_explicit_false(method, no_proxy):
-    observed = _observe(_spec(method, [_response_step()], no_proxy=no_proxy))
+@pytest.mark.parametrize("no_proxy", [False, True])
+def test_physical_send_seals_explicit_false(no_proxy):
+    observed = _observe(_spec([_response_step()], no_proxy=no_proxy))
     wire = _assert_sealed_false_sends(observed, 1)
     assert wire["ladder_ordinal"] == 1 and wire["applied_actions"] == []
 
 
-@pytest.mark.parametrize("method", ["chat", "chat_async"])
-def test_wire_recovery_retry_keeps_explicit_false_sealed(method):
+def test_wire_recovery_retry_keeps_explicit_false_sealed():
     rejection = {
         "kind": "error", "status_code": 400,
         "message": "temperature: unsupported parameter for this endpoint",
     }
-    observed = _observe(_spec(method, [rejection, _response_step()], temperature=0.7))
+    observed = _observe(_spec([rejection, _response_step()], temperature=0.7))
     wire = _assert_sealed_false_sends(observed, 2)
     first, retried = (send["payload"] for send in observed["sends"])
     assert "temperature" in first and "temperature" not in retried

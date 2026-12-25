@@ -1,7 +1,6 @@
 """Main Ultrafast and its path through call receipts, review admission and inherited helper tiers."""
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 import time
@@ -105,15 +104,15 @@ def test_a_carrier_on_ultrafast_answers_for_the_roots_own_calls_and_says_so():
 # --- One call through a surface without a native Ultrafast carrier --------------------------------------------------
 
 
-@pytest.mark.parametrize(("provider", "asynchronous"), [("openai", False), ("openai", True), ("anthropic", False)])
-def test_an_api_call_on_ultrafast_sends_no_invented_native_field(transport, monkeypatch, provider, asynchronous):  # noqa: F811
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_an_api_call_on_ultrafast_sends_no_invented_native_field(transport, monkeypatch, provider):  # noqa: F811
     from tests._usage_store_testing import ledger_rows
 
     root, client, sent = transport
     monkeypatch.setenv("OPENAI_API_SURFACE", "chat_completions")
-    kwargs = dict(messages=[{"role": "user", "content": "unchanged input"}], model=f"{provider}::test-model",
-                  model_role="light", processing_preference="ultrafast", max_tokens=12)
-    message, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    message, usage = client.chat(messages=[{"role": "user", "content": "unchanged input"}],
+                                 model=f"{provider}::test-model", model_role="light", processing_preference="ultrafast",
+                                 max_tokens=12)
     assert message["content"] == "ok" and len(sent) == 1
     candidate = sent[0]["payload"] if provider == "anthropic" else sent[0]
     assert "service_tier" not in candidate and "speed" not in candidate and "processing_preference" not in candidate
@@ -332,14 +331,13 @@ def test_a_source_that_does_not_advertise_ultrafast_never_receives_it(setup, mon
     assert ledger(root)[-1]["processing"] == usage["processing"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_proved_pre_generation_ultrafast_refusal_retries_standard_once(setup, monkeypatch, asynchronous):  # noqa: F811
+def test_a_proved_pre_generation_ultrafast_refusal_retries_standard_once(setup, monkeypatch):  # noqa: F811
     root, gateway, client = setup
     _advertise(monkeypatch, "standard", "fast", "economy", "ultrafast")
     gateway.results = [refusal("ultrafast", "unsupported"), {**result(), "processing": receipt()}]
     gateway.dispatch = ["response_received", "response_received"]
-    kwargs = dict(messages=[{"role": "user", "content": "input"}], model=MODEL, processing_preference="ultrafast")
-    _message, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    _message, usage = client.chat(messages=[{"role": "user", "content": "input"}], model=MODEL,
+                                  processing_preference="ultrafast")
     first, second = [row[0] for row in gateway.uploads]
     assert first["options"]["processingPreference"] == "ultrafast"
     assert {**first, "options": {**first["options"], "processingPreference": "standard"}} == second

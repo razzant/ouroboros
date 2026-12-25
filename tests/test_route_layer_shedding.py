@@ -1,7 +1,6 @@
 """Targeted tests for Commit C3: wire differential mind layer shedding, observed_refusal, and honest preflight receipt."""
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from pathlib import Path
@@ -341,8 +340,7 @@ def test_shedding_guards_owner_words_single_send_inflight_402_output_and_pinned_
     assert sp.mind_layer_shed_kwargs(target_ss, {}, failure=_HttpError("midstream", status_code=400, model_output_received=True)) is None
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_shedding_rescues_a_call_under_pinned_settings(isolated_root, monkeypatch, asynchronous):
+def test_shedding_rescues_a_call_under_pinned_settings(isolated_root, monkeypatch):
     """Under a real OUROBOROS_SETTINGS_SHA256 pin the refused layer is left out of the same call and of the next one."""
     import hashlib
     from ouroboros import config as _cfg
@@ -367,11 +365,7 @@ def test_shedding_rescues_a_call_under_pinned_settings(isolated_root, monkeypatc
             raise _HttpError("No endpoints available", status_code=404)
         return _OkResponse("rescued")
 
-    async def create_async(**kwargs):
-        return create(**kwargs)
-
-    resp = (asyncio.run(client._create_chat_completion_with_retries_async(create_async, kwargs, target)) if asynchronous
-            else client._create_chat_completion_with_retries(create, kwargs, target))
+    resp = client._create_chat_completion_with_retries(create, kwargs, target)
     assert resp.model_dump()["choices"][0]["message"]["content"] == "rescued"
     # Pinned fallback cache now yields on next dispatch too!
     following = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")

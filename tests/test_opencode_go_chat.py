@@ -72,8 +72,8 @@ def assert_durable_price(scope, expected, final):
     assert (row.get("cost_usd"), bool(row["cost_final"])) == (expected, final)
 
 
-@pytest.mark.parametrize("delivery", ["sync", "async", "no_proxy_sync", "no_proxy_async"])
-def test_same_host_conversation_through_chat_tool_roundtrip(monkeypatch, isolated, delivery):
+@pytest.mark.parametrize("no_proxy", [False, True])
+def test_same_host_conversation_through_chat_tool_roundtrip(monkeypatch, isolated, no_proxy):
     sent = []
     tool = {"id": "one", "type": "function", "function": {"name": "measure", "arguments": "{}"}}
 
@@ -88,11 +88,8 @@ def test_same_host_conversation_through_chat_tool_roundtrip(monkeypatch, isolate
     client = client_for(monkeypatch, peer, GO_CHAT_BASE_URL + "/")
 
     def chat(messages, affinity, identity):
-        args = dict(messages=messages, model=MODEL, tools=TOOLS, max_tokens=128,
-                    cache_affinity=affinity, chat_conversation_id=identity, no_proxy=delivery.startswith("no_proxy"))
-        if delivery.endswith("async"):
-            return asyncio.run(client.chat_async(**args))[0]
-        return client.chat(**args)[0]
+        return client.chat(messages=messages, model=MODEL, tools=TOOLS, max_tokens=128, cache_affinity=affinity,
+                           chat_conversation_id=identity, no_proxy=no_proxy)[0]
 
     with ua.usage_scope(isolated):
         assistant = chat([MESSAGE], "first-cache-key", "acting-turn")
@@ -188,8 +185,7 @@ def test_auxiliary_role_without_a_bound_conversation_gets_fresh_sessions(monkeyp
     with ua.usage_scope(isolated):
         for _ in range(2):
             client.chat([MESSAGE], MODEL, model_role=role, max_tokens=32)
-        asyncio.run(client.chat_async([MESSAGE], MODEL, model_role=role, max_tokens=32))
-    assert len(set(sent)) == 3
+    assert len(set(sent)) == 2
 
 
 @pytest.mark.parametrize("last_cash,subtotal,partial,estimated,measured", [
@@ -472,15 +468,13 @@ def test_review_slots_keep_distinct_sessions_and_cash_knowledge_in_live_and_save
         assert (event["cost"], event["cost_estimated"], event["cost_final"]) == (cash, estimated, not estimated)
 
 
-@pytest.mark.parametrize("delivery", ["sync", "async"])
 @pytest.mark.parametrize("reported,complete,expected,final", [
     ({"cost": 0}, True, 0.0, True),
     ({}, False, None, False),
     ({"cost": 0}, False, 0.0, True),
     ({"cost": 0.02, "opencode": {"billing_source": "byok", "estimated": True}}, False, 0.02, False),
 ])
-def test_sdk_stream_policy_matches_durable_settlement(monkeypatch, isolated, delivery, reported, complete,
-                                                       expected, final):
+def test_sdk_stream_policy_matches_durable_settlement(monkeypatch, isolated, reported, complete, expected, final):
     sent, prices = [], []
     raw = {"prompt_tokens": 23, "completion_tokens": 4, "total_cost": 8, **reported}
     chunk = {"id": "synthetic-reply", "object": "chat.completion.chunk", "created": 0, "model": "example-model"}
@@ -508,9 +502,7 @@ def test_sdk_stream_policy_matches_durable_settlement(monkeypatch, isolated, del
     client = client_for(monkeypatch, peer)
 
     def chat():
-        kwargs = dict(max_tokens=128, stream=True)
-        return (asyncio.run(client.chat_async([MESSAGE], MODEL, **kwargs)) if delivery == "async"
-                else client.chat([MESSAGE], MODEL, **kwargs))
+        return client.chat([MESSAGE], MODEL, max_tokens=128, stream=True)
 
     with ua.usage_scope(isolated):
         if complete:
