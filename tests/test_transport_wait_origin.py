@@ -5,6 +5,7 @@ budget, Pause) end the wait. Shared fixtures live in ``tests/test_loop_transport
 
 from __future__ import annotations
 
+import contextlib
 import json
 import queue
 import time
@@ -15,8 +16,12 @@ import pytest
 
 import ouroboros.loop as loop_mod
 import ouroboros.loop_transport as loop_transport
+from ouroboros import reply_wait
 from ouroboros.config import get_finalization_grace_sec, get_task_idle_timeout_sec
 from ouroboros.loop import run_llm_loop
+from ouroboros.model_wait import task_model_wait_scope
+from ouroboros.remote_recipients import SEND_REFUSAL
+from ouroboros.reply_wait import CONNECTION, REPLY_WAIT_NOTICE_TEMPLATES, Waits
 from ouroboros.task_carrier import EXECUTOR_WORKER, LANE_CONVERSATION, LANE_PROJECT
 from ouroboros.tools.registry import ToolRegistry
 from tests.test_loop_transport_wait import (
@@ -40,6 +45,13 @@ CONVERSATIONS = {
     "messenger": {"is_direct_chat": True, "current_task_type": "presence", "task_metadata": {"_execution_owner": {
         "kind": "presence", "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER}}},
 }
+
+
+@pytest.fixture(autouse=True)
+def _no_spare_route(monkeypatch):
+    """These outages meet the primary alone: a chain in the environment that runs the tests would be walked first."""
+    for name in ("OUROBOROS_MODEL_FALLBACKS", "USE_LOCAL_FALLBACK"):
+        monkeypatch.delenv(name, raising=False)
 
 
 class _NoteRecorder:
@@ -94,7 +106,6 @@ def test_an_outage_past_the_silence_window_is_waited_out_alike_whatever_opened_t
     work waited out. The silence window (``OUROBOROS_TASK_IDLE_TIMEOUT_SEC``) dates attention; it ends nobody's wait."""
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")  # the redials are free rounds
-    monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     queued = _ride_out(tmp_path / "queued", monkeypatch, QUEUED, 26)
     assert queued.waited > 20 * 60 > get_task_idle_timeout_sec()
     assert [text.split(" after ")[0] for text in queued.notes.texts] == [ENTRY, "🌐 Provider connection restored"]  # nothing repeated
@@ -110,69 +121,187 @@ def test_an_outage_past_the_silence_window_is_waited_out_alike_whatever_opened_t
 ASKED = {"metadata": {"origin_message_ref": {"chat_id": 1}}}  # the owner's door began it
 AWAITED = {"their own turn": {**ASKED, "_is_direct_chat": True}, "work it promoted": ASKED}
 NOBODY_AWAITS = {"a turn of nobody's": {"_is_direct_chat": True}, "a helper": {**ASKED, "parent_task_id": "root"}}
+MESSENGER = {"kind": "telegram", "conversation_id": "42", "bot_id": "123"}  # the bot and chat that took the question
+CAUSE = "a provider connection"
 
 
-@pytest.mark.parametrize("fails, whose", [(3, "their own turn"), *((7, whose) for whose in {**AWAITED, **NOBODY_AWAITS})])
-def test_a_messenger_is_told_once_that_the_awaited_reply_waits_and_once_that_it_is_back(tmp_path, monkeypatch, fails, whose):
+def _mark(facts):
+    """What a note carries to the chat that asked: its address, proven before the note was written, and the mark."""
+    assert not facts or set(facts) <= {"transport", "notice"} and facts["transport"].items() >= {**MESSENGER, "host_address": "reply"}.items()
+    return facts and facts["transport"]["reply_wait"]
+
+
+LOST = {"round_id": "e:round:1", "round": 1, "failure_code": "provider_outcome_unknown", "physical_attempt_id": "lost"}
+
+
+@contextlib.contextmanager
+def _asked(tmp_path, chat=MESSENGER, **task):
+    """The work's wait owner, with the chat its reply was asked for in (``reply_wait.ReplyWait.chat``)."""
+    with task_model_wait_scope(task={"id": "t", **task}, drive_root=tmp_path, event_queue=None, worker_slot_held=False) as owner:
+        owner.reply_wait.chat = chat
+        yield owner
+
+
+@pytest.mark.parametrize("fails, whose, chat", [
+    (3, "their own turn", MESSENGER), *((7, whose, MESSENGER) for whose in {**AWAITED, **NOBODY_AWAITS}),
+    (7, "their own turn", {}), (7, "their own turn", None)])
+def test_a_messenger_is_told_once_that_the_awaited_reply_waits_and_once_that_it_is_back(tmp_path, monkeypatch, fails, whose, chat):
     """A messenger hides progress and has no card of the wait. A work whose reply the owner awaits marks the note at which
     its quick redials are spent and the one that the model answers; a break shorter than that marks nothing (that week a
-    chat turn's request failed once and went through hundreds of times)."""
-    from ouroboros.model_wait import task_model_wait_scope
-
+    chat turn's request failed once and went through hundreds of times). Asked for in the app (``{}``), the same notes
+    stay ordinary; of a messenger's question whose chat nothing proves (``None``), none is made for it."""
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")
-    monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
-    task = {"id": "t", **{**AWAITED, **NOBODY_AWAITS}[whose]}
-    with task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=None, worker_slot_held=False):
+    with _asked(tmp_path, chat, **{**AWAITED, **NOBODY_AWAITS}[whose]):
         turn = _ride_out(tmp_path / "turn", monkeypatch, CONVERSATIONS["chat"], fails)
-    said = list(zip((text.split(" after ")[0] for text in turn.notes.texts), turn.notes.incidents))
-    if fails == 7 and whose in AWAITED:
+    said = list(zip((text.split(" after ")[0] for text in turn.notes.texts), map(_mark, turn.notes.incidents)))
+    if fails == 7 and whose in AWAITED and chat is not None:
         assert said == [(ENTRY, None),
                         ("🌐 Still waiting for a provider connection — 1 min elapsed, 4 redials; will resume automatically. "
-                         "Next try in 60s.", {"reply_wait": "entered"}),
-                        ("🌐 Provider connection restored", {"reply_wait": "recovered"})]
+                         "Next try in 60s.", chat and "entered"),
+                        ("🌐 Provider connection restored", chat and "recovered")]
     else:
         assert said == [(ENTRY, None), ("🌐 Provider connection restored", None)]
 
 
-@pytest.mark.parametrize("told", [True, False])
-def test_a_told_wait_ends_aloud_whichever_model_answers(tmp_path, told):
-    """A configured route answered: the card says which, and a messenger that heard of the wait hears that it is over."""
-    notes = _NoteRecorder()
-    episode = loop_transport.TransportWaitEpisode(started_monotonic=time.monotonic() - 180, wait_iterations=6, reply_wait_told=told)
-    assert loop_transport.reconcile_transport_wait(
-        episode, _ctx(), msg_present=True, error_kind="", drive_logs=tmp_path, task_id="t", model="m", emit_progress=notes,
-        by_configured_route=True) is None
-    assert list(zip(notes.texts, notes.incidents)) == (
-        [("🌐 Model response received after 3.0 min — resuming.", {"reply_wait": "recovered"})] if told else [])
+@pytest.mark.parametrize("lost", [False, True], ids=["nothing lost", "a lost answer"])
+@pytest.mark.parametrize("outage", [True, False])
+@pytest.mark.parametrize("told", [None, Waits(CONNECTION), Waits("codex")], ids=["nothing", "an outage", "a spent quota"])
+def test_a_told_wait_ends_aloud_once_whichever_model_answers(tmp_path, told, outage, lost):
+    """A configured route answered: the card says which, and a messenger that heard of the wait hears that it is over. An
+    accepted answer says so with no outage open too, and an outage's own note only of an outage. One note says it all: that
+    of a lost answer, which says more, ends the told wait too."""
+    notes, usage = _NoteRecorder(), {"execution_id": "e", "llm_call_refs": [LOST] if lost else []}
+    episode = loop_transport.TransportWaitEpisode(started_monotonic=time.monotonic() - 180, wait_iterations=6) if outage else None
+    with _asked(tmp_path) as owner:
+        owner.reply_wait.told = told
+        for round_idx in (1, 2):
+            assert loop_transport.reconcile_transport_wait(
+                episode, _ctx(_accumulated_usage=usage), msg_present=True, error_kind="", drive_logs=tmp_path, task_id="t", model="m",
+                emit_progress=notes, by_configured_route=True, round_idx=round_idx) is None
+    ends = ("1 lost answer; unreported cost remains unknown. Model answered. Resuming." if lost else
+            "🌐 Model response received after 3.0 min — resuming." if outage and told == Waits(CONNECTION) else
+            REPLY_WAIT_NOTICE_TEMPLATES["answered"])
+    assert notes.texts == ([ends] if told or lost else [])
+    assert [_mark(facts) for facts in notes.incidents] == ["recovered" if told else None] * len(notes.texts)
 
 
-@pytest.mark.parametrize("cause", ["a confirmation only the owner gives", "lost answers"])
-def test_the_line_a_messenger_reads_first_stands_alone(tmp_path, monkeypatch, cause):
+@pytest.mark.parametrize("lost", [False, True], ids=["nothing lost", "a lost answer"])
+@pytest.mark.parametrize("met", ["at the start", "after a walk that failed", "before a walk that answers"])
+def test_a_missing_confirmation_is_asked_of_the_chat_where_the_wait_meets_it_and_once(tmp_path, monkeypatch, met, lost):
+    """Only the owner can end this wait: the words that say how reach the messenger at once, whatever was lost before, and no
+    later note of the wait repeats them. While a configured route may still answer, nothing is asked."""
+    _FakeClock(monkeypatch)
+    monkeypatch.setattr("ouroboros.model_wait.owner_awaits_current_call", lambda **_k: True)
+    ctx, notes = _ctx(active_model="m", _accumulated_usage={
+        "execution_id": "e", "llm_call_refs": [LOST] if lost else [], "_last_llm_error_kind": "transport_unavailable",
+        "_last_llm_failure": {"provider_code": SEND_REFUSAL}}), _NoteRecorder()
+
+    def reconcile(episode, answered=False, **walk):
+        return loop_transport.reconcile_transport_wait(
+            episode, ctx, msg_present=answered, error_kind="" if answered else "transport_unavailable", drive_logs=tmp_path,
+            task_id="t-i", model="m", emit_progress=notes, round_idx=1, by_configured_route=answered, **walk)
+
+    with _asked(tmp_path):
+        episode = None
+        if met != "at the start":
+            outage = loop_transport.TransportWaitEpisode(started_monotonic=loop_transport.time.monotonic(), wait_iterations=1)
+            episode = reconcile(outage, before_walk=True)
+            assert notes.texts == []
+        if met == "before a walk that answers":
+            reconcile(episode, answered=True)
+            assert notes.incidents == [None] * lost  # the lost answer's own note
+            return
+        for _lap in range(3):
+            episode = reconcile(episode)
+            assert _step(episode, tmp_path, SimpleNamespace(_ctx=ctx), notes)
+    asked, *later = zip(notes.texts, map(_mark, notes.incidents))
+    assert asked == (loop_transport.CONSENT_WAIT_WORDS + (" Stop cancels." if met == "at the start" and not lost else ""),
+                     "action_required")
+    assert [(text.partition(";")[0], facts) for text, facts in later] == [("1 lost answer", None)] * lost
+
+
+@pytest.mark.parametrize("consent, lost", [(True, False), (False, True), (True, True)],
+                         ids=["a confirmation only the owner gives", "lost answers", "both"])
+def test_the_line_a_messenger_reads_first_stands_alone(tmp_path, monkeypatch, consent, lost):
     """The earlier notes of the wait stayed on the card, so this one names what to do, or what is being waited for."""
     clock = _FakeClock(monkeypatch)
     monkeypatch.setattr("ouroboros.model_wait.owner_awaits_current_call", lambda **_k: True)
-    lost = {"round_id": "e:round:1", "round": 1, "failure_code": "provider_outcome_unknown", "physical_attempt_id": "lost"}
-    usage = {} if cause.startswith("a confirmation") else {"execution_id": "e", "llm_call_refs": [lost]}
+    usage = {"execution_id": "e", "llm_call_refs": [LOST]} if lost else {}
     episode = loop_transport.TransportWaitEpisode(started_monotonic=clock.now - 90, wait_iterations=6, noted_losses=1,
-                                                  consent_unconfirmed=not usage)
+                                                  consent_unconfirmed=consent)
     notes = _NoteRecorder()
-    assert _step(episode, tmp_path, SimpleNamespace(_ctx=_ctx(_accumulated_usage=usage, active_model="m")), notes,
-                 error_kind="provider_outcome_unknown" if usage else "transport_unavailable")
+    with _asked(tmp_path):
+        assert _step(episode, tmp_path, SimpleNamespace(_ctx=_ctx(_accumulated_usage=usage, active_model="m")), notes,
+                     error_kind="transport_unavailable" if consent else "provider_outcome_unknown")
     [said] = notes.texts
-    assert notes.incidents == [{"reply_wait": "entered"}]
-    if usage:
-        assert said.startswith("1 lost answer; ") and said.endswith(" Still waiting for the model.")
-    else:
-        assert said == loop_transport.CONSENT_WAIT_WORDS
+    assert [_mark(facts) for facts in notes.incidents] == ["action_required" if consent else "entered"]
+    assert said.startswith("1 lost answer; " if lost else "🌐 Still waiting for a confirmation to send to its server engine — ")
+    assert said.endswith(f" {loop_transport.CONFIRM_SEND_WORDS}." if consent else " Still waiting for the model.")
 
 
-def test_a_told_wait_stays_told_through_a_pause_and_a_long_pause_is_told_at_once(monkeypatch):
+def test_an_outage_note_that_the_queue_refused_told_nobody_and_is_offered_again_a_minute_later(tmp_path, monkeypatch):
+    clock, offered = _FakeClock(monkeypatch), []
+    monkeypatch.setattr(reply_wait, "time", loop_transport.time)
     monkeypatch.setattr("ouroboros.model_wait.owner_awaits_current_call", lambda **_k: True)
-    episode = loop_transport.TransportWaitEpisode(started_monotonic=0.0)
-    assert episode.reply_wait(59) is None and episode.reply_wait(1200) == {"reply_wait": "entered"}
-    restored = loop_transport.TransportWaitEpisode.resumed(episode.carried(10.0, 10.0), 20.0, 20.0)
-    assert restored.reply_wait_told and restored.reply_wait(1200) is None
+
+    def full(_text, *, incident=None, **_facts):
+        if incident is not None:
+            offered.append(clock.now)
+            return len(offered) == 3  # the first two were not enqueued
+
+    episode = loop_transport.TransportWaitEpisode(started_monotonic=clock.now)
+    with _asked(tmp_path) as owner:
+        for _lap in range(16):
+            assert owner.reply_wait.told == (Waits(CONNECTION, CAUSE) if len(offered) == 3 else None)
+            assert _step(episode, tmp_path, SimpleNamespace(_ctx=_ctx()), full)
+    assert len(offered) == 3 and offered[1] - offered[0] >= 60 and offered[2] - offered[1] >= 60
+
+
+@pytest.mark.parametrize("met, said", [
+    ("cccpppp", ["a provider connection", "the primary provider"]), ("cpcpcpcpcp", ["a provider connection"]),
+    ("cceeee", ["a provider connection", "the local Claudexor engine"]), ("cqcqcqq", ["a provider connection", "the model queue"]),
+], ids=["another refusal", "by turns", "the engine", "the install's own queue"])
+def test_a_told_outage_names_its_next_cause_once_that_one_lasts(tmp_path, monkeypatch, met, said):
+    clock, notes = _FakeClock(monkeypatch), _NoteRecorder()
+    monkeypatch.setattr(reply_wait, "time", loop_transport.time)
+    monkeypatch.setattr("ouroboros.model_wait.owner_awaits_current_call", lambda **_k: True)
+    episode = loop_transport.TransportWaitEpisode(started_monotonic=clock.now - 90, wait_iterations=6)
+    with _asked(tmp_path):
+        for cause in met:  # one try a minute
+            episode.wait_cause = "provider_transient" if cause == "p" else "transport_unavailable"
+            episode.engine_unanswered = cause == "e"
+            monkeypatch.setattr(loop_transport, "capacity_refusal", lambda _usage, full=cause == "q": full)
+            assert _step(episode, tmp_path, SimpleNamespace(_ctx=_ctx()), notes)
+    told = [text for text, facts in zip(notes.texts, notes.incidents) if facts]
+    assert [text.partition("Still waiting for ")[2].partition(" — ")[0] for text in told] == said
+
+
+@pytest.mark.parametrize("met, lines", [("cpppp", [1, 1, 0, 0, 0]), ("cpP", [1, 1, 0]), ("xccc", [1, 1, 0, 0])],
+                         ids=["another refusal that lasts", "then a long pause", "after a confirmation"])
+def test_the_app_reads_a_cause_when_it_changes_and_not_again_once_it_lasts(tmp_path, monkeypatch, met, lines):
+    """Asked for in the app, an outage's notes are ordinary progress: a change writes one, as ``reconcile_transport_wait``
+    dates it, and its lasting another minute or meeting a long pause writes none."""
+    clock, notes, written, before = _FakeClock(monkeypatch), _NoteRecorder(), [], met[0]
+    monkeypatch.setattr(reply_wait, "time", loop_transport.time)
+    monkeypatch.setattr("ouroboros.model_wait.owner_awaits_current_call", lambda **_k: True)
+    episode = loop_transport.TransportWaitEpisode(started_monotonic=clock.now - 90, wait_iterations=6)
+    with _asked(tmp_path, {}):
+        for cause in met:  # one try a minute
+            episode.note_due = cause.lower() == "p" != before.lower()
+            episode.wait_cause = "provider_transient" if cause.lower() == "p" else "transport_unavailable"
+            episode.consent_unconfirmed, before, had = cause == "x", cause, len(notes.texts)
+            if cause == "P":
+                episode.redial_at = clock.now + 1200
+            assert _step(episode, tmp_path, SimpleNamespace(_ctx=_ctx()), notes)
+            written.append(len(notes.texts) - had)
+    assert written == lines and not any(notes.incidents)
+
+
+def test_a_long_pause_is_told_at_once_and_an_outage_is_told_once(tmp_path):
+    with _asked(tmp_path) as owner:
+        told = [owner.reply_wait.on_connection(waited, pause, confirm=False) for waited, pause in ((59, 8), (0, 1200), (0, 1200), (600, 60))]
+    assert [_mark(facts) for facts in told] == [None, "entered", None, None]
 
 
 @pytest.mark.parametrize("deadline_in", [None, 7200, "now"], ids=["no deadline", "a deadline two hours off", "at its deadline"])
@@ -250,7 +379,6 @@ def test_no_mark_outlives_the_wait_however_it_ends(tmp_path, monkeypatch):
     """A leaf's hold takes the wait over between two requests, and a deadline ends another with its work: neither
     leaves the work marked as waiting for its model."""
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     _FakeClock(monkeypatch)
     failing, calls = _transport_failing_call(fail_times=2)
     registry, seen = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path), []
@@ -318,7 +446,6 @@ def test_direct_turn_mailbox_message_wakes_the_sleep_and_reaches_the_round_top(t
 
     monkeypatch.setattr(loop_mod, "call_llm_with_retry", fake_call)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     registry._ctx.is_direct_chat = True
     result, usage, _trace = run_llm_loop(**_loop_kwargs(tmp_path, registry, []))
