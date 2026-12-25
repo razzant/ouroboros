@@ -163,6 +163,14 @@ export function onboardingSettingsDraft({
     };
 }
 
+/** The draft as setup sends it. A provider field it opened blank and nobody filled is left out: it says nothing about
+ *  a key saved meanwhile in another window, and the server keeps what is saved for a field the body does not name. */
+export function withoutUntouchedBlanks(draft, initial, providerFields) {
+    const untouched = new Set(providerFields.filter((field) => !String(draft[field.settingKey] ?? '').trim()
+        && !String(initial[field.stateKey] ?? '').trim()).map((field) => field.settingKey));
+    return Object.fromEntries(Object.entries(draft).filter(([key]) => !untouched.has(key)));
+}
+
 /** Settings' local-only Fallback (`initialState.localFallbackOnly`) reads as Main's local label, which is no saved chain:
  *  a draft names it untouched in `propose_models` until an edit types, picks, adds or removes a Fallback route (the roles
  *  editor's `route`). From then on its text is the owner's, that very label included; it is never told by the text. */

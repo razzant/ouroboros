@@ -2656,6 +2656,21 @@ def test_start_without_the_read_token_keeps_a_newer_manual_key(onboarding, monke
     assert onboarding.saved()[api][0]["api_key"] == ("fixture-newer-api-key" if typed is None else typed)
 
 
+@pytest.mark.parametrize("sent,key", [
+    ({}, "fixture-newer-api-key"), ({"DEEPSEEK_API_KEY": ""}, ""), ({"DEEPSEEK_API_KEY": "fixture-typed-api-key"}, "fixture-typed-api-key"),
+], ids=["left-out", "cleared", "typed"])
+def test_start_keeps_a_built_in_key_the_page_never_showed(onboarding, sent, key):
+    """A page opened before a key existed leaves that blank field out (``withoutUntouchedBlanks``), so the key saved since
+    in another window stays, and an address with all that goes with it. A field the body names still clears or replaces."""
+    newer = {"DEEPSEEK_API_KEY": "fixture-newer-api-key", "OPENAI_COMPATIBLE_BASE_URL": "https://lab.example.invalid/v1",
+             "OPENAI_COMPATIBLE_API_KEY": "fixture-lab-key", "OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE": "15m"}
+    onboarding.settings_path.write_text(json.dumps(newer), encoding="utf-8")
+    response = onboarding.client.post("/api/onboarding/complete", json={**WIZARD_PAYLOAD, **sent})
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert {name: saved.get(name, "") for name in newer} == {**newer, "DEEPSEEK_API_KEY": key}
+
+
 @pytest.mark.parametrize("profile,launched", [
     ("kimi-code", False), ("kimi-payg", True), ("qwencloud", False), ("qwencloud", True),
 ])

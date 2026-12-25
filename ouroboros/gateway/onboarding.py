@@ -755,7 +755,7 @@ def _held_roles(body: Mapping[str, Any], settings: Mapping[str, Any],
     operator = operator_variables(skill_environ(), set(_role_keys()) - stored.keys() - {_SAFETY_KEY})
     held = {**operator, **{key: stored[key] for key in _role_keys() if key in stored and (stored[key] or key != _MAIN_KEY)}}
     lanes = local_routing_flags(str(body.get("LOCAL_ROUTING_MODE") or "").strip(),
-                                bool(str(body.get("LOCAL_MODEL_SOURCE") or "").strip()))
+                                bool(str(body.get("LOCAL_MODEL_SOURCE") or "").strip()), settings)
     for role, local in zip(("main", "light", "consciousness", "fallback"), lanes):
         if not local and box_checked(settings.get(f"USE_LOCAL_{role.upper()}")):
             held.pop(MODEL_ROLE_SETTINGS[role], None)

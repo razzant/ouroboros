@@ -2406,9 +2406,9 @@ test('a key typed on a fresh install carries Responses and its profile in the dr
 
 // Review R1 (C3): a model the local runtime serves is named Local in Summary, never by the cloud source its stored id implies.
 test('Summary names a model the local runtime serves as Local, and a cloud one by its source', async () => {
-    const summary = async (query, localRoutingMode) => {
+    const summary = async (query, localRoutingMode, ...saved) => {  // `saved`: the row a mixture made in Settings adds
         let html = '';
-        const bootstrap = { ...BOOTSTRAP, stepOrder: ['summary', ...BOOTSTRAP.stepOrder.filter((step) => step !== 'summary')],
+        const bootstrap = { ...BOOTSTRAP, contract: { ...BOOTSTRAP.contract, localRoutingModes: [...BOOTSTRAP.contract.localRoutingModes, ...saved] }, stepOrder: ['summary', ...BOOTSTRAP.stepOrder.filter((step) => step !== 'summary')],
             initialState: { ...BOOTSTRAP.initialState, localSource: '/models/local-test.gguf', localRoutingMode,
                 mainModel: 'google/gemini-3.8-flash', fallbackModel: 'openai/gpt-5.6-luna', automaticModels: [] } };
         await withWizard(bootstrap, query, ({ doc }) => { html = doc.getElementById('root').innerHTML; });
@@ -2421,6 +2421,8 @@ test('Summary names a model the local runtime serves as Local, and a cloud one b
     const fallbackOnly = await summary('local-fallback-summary', 'fallback');
     assert.match(row(fallbackOnly, 'Main'), /^OpenRouter · google\/gemini-3\.8-flash/);
     assert.match(row(fallbackOnly, 'Fallback'), /^Local · local-test\.gguf/);
+    const mixed = await summary('local-mixed-summary', 'saved', { value: 'saved', buttonLabel: 'As in Settings', label: 'As set in Settings', flags: [true, false, false, false] });
+    assert.deepEqual([row(mixed, 'Local routing'), row(mixed, 'Main').slice(0, 5), row(mixed, 'Fallback').slice(0, 10)], ['As set in Settings', 'Local', 'OpenRouter']);
 });
 
 // Review r4 (witness): a saved subscription source no connected account serves keeps the name its held record
@@ -2621,7 +2623,7 @@ const FRESH = { ...BOOTSTRAP, freshInstall: true };
 for (const plan of ['', 'payg', 'coding']) {
     test(`a fresh Z.ai-only setup (plan '${plan}') saves the image-capable Vision default`, async () => {
         const body = await finishFromAccounts(FRESH, `zai-fresh-${plan}`, { inputs: { 'zai-key': ZAI_KEY, 'zai-plan': plan } });
-        assert.deepEqual([body.ZAI_API_KEY, body.ZAI_PLAN, body.OUROBOROS_MODEL, body.OUROBOROS_MODEL_VISION],
+        assert.deepEqual([body.ZAI_API_KEY, body.ZAI_PLAN ?? '', body.OUROBOROS_MODEL, body.OUROBOROS_MODEL_VISION],
             [ZAI_KEY, plan, 'zai::glm-5.3', BOOTSTRAP.modelDefaults.zai.vision]);
         assert.equal(BOOTSTRAP.modelDefaults.zai.vision, 'zai::glm-5.3-flash');
     });
@@ -2642,6 +2644,16 @@ test('a reopened wizard saves an existing install\'s Vision as it was, blank or 
         const body = await finishFromAccounts({ ...BOOTSTRAP, freshInstall: false, initialState }, `zai-existing-${saved || 'blank'}`);
         assert.equal(body.OUROBOROS_MODEL_VISION, saved);
     }
+});
+
+test('Start leaves out a key field it opened blank and nobody filled, and sends a cleared and a typed one', async () => {
+    const saved = BOOTSTRAP.secretPlaceholder;
+    const initialState = { ...BOOTSTRAP.initialState, openrouterKey: saved, anthropicKey: saved, automaticModels: [] };
+    const body = await finishFromAccounts({ ...BOOTSTRAP, freshInstall: false, initialState }, 'untouched-blanks',
+        { inputs: { 'anthropic-key': '', 'zai-key': ZAI_KEY } });
+    const sent = Object.fromEntries(BOOTSTRAP.contract.providerFields.map(({ settingKey }) => settingKey)
+        .filter((key) => key in body).map((key) => [key, body[key]]));
+    assert.deepEqual(sent, { OPENROUTER_API_KEY: saved, ZAI_API_KEY: ZAI_KEY, ANTHROPIC_API_KEY: '' });
 });
 
 test('the Z.ai Vision default stays inside a Z.ai-only setup', async () => {
@@ -2839,7 +2851,7 @@ async function consentWalk(query, { stored = false, first, second, back = true, 
 }
 
 test('Back keeps the last visible consent choice of the built-in and a named compatible key: Start sends exactly it', async () => {
-    const lab = (body) => [body.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED, body.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab').continue_unconfirmed ?? ''];
+    const lab = (body) => [body.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED ?? '', body.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab').continue_unconfirmed ?? ''];
     const cases = [  // [what happens, stored, before Next, after Back, the boxes ticked on return, what Start sends]
         ['given in the first setup', false, true, undefined, [], [LAB, LAB_ROW], false],
         ['given, kept across Back', false, true, undefined, [true, true], [LAB, LAB_ROW]],

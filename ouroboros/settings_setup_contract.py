@@ -235,6 +235,7 @@ _LOCAL_ROUTING_MODES = _rows(("value", "buttonLabel", "label", "flags"), (
 _ACTIVE_LOCAL_KEYS = (
     "USE_LOCAL_MAIN", "USE_LOCAL_LIGHT", "USE_LOCAL_CONSCIOUSNESS", "USE_LOCAL_FALLBACK",
 )
+_SAVED_LOCAL_MIX = "saved"  # any other mixture, made in Settings: setup shows it and keeps it, and never makes one
 
 _BUDGET_NOTE = (
     "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; "
@@ -426,16 +427,21 @@ def derive_provider_profile(settings: dict) -> str:
     return kinds[0] if kinds else ("local" if _string(settings.get("LOCAL_MODEL_SOURCE")) else "openrouter")
 
 
+def _saved_local_flags(settings: Mapping[str, Any]) -> tuple[bool, ...]:
+    return tuple(_truthy(settings.get(key)) for key in _ACTIVE_LOCAL_KEYS)
+
+
 def derive_local_routing_mode(settings: dict) -> str:
-    flags = tuple(_truthy(settings.get(key)) for key in _ACTIVE_LOCAL_KEYS)
-    if flags == (True, True, True, True):
-        return "all"
-    return "fallback" if flags == (False, False, False, True) else "cloud"
+    flags = _saved_local_flags(settings)
+    known = next((item["value"] for item in _LOCAL_ROUTING_MODES if item["flags"] == flags), "")
+    return known or (_SAVED_LOCAL_MIX if _string(settings.get("LOCAL_MODEL_SOURCE")) else "cloud")
 
 
-def local_routing_flags(mode: str, has_local: bool = True) -> tuple[bool, bool, bool, bool]:
+def local_routing_flags(mode: str, has_local: bool, settings: Mapping[str, Any]) -> tuple[bool, ...]:
     if not has_local:
         return (False, False, False, False)
+    if mode == _SAVED_LOCAL_MIX:
+        return _saved_local_flags(settings)
     for item in _LOCAL_ROUTING_MODES:
         if item["value"] == mode:
             return tuple(bool(flag) for flag in item["flags"])  # type: ignore[return-value]
@@ -650,6 +656,10 @@ def build_setup_bootstrap(settings: dict, host_mode: str = "desktop", *, fresh_i
     normalized_host = "web" if host_mode == "web" else "desktop"
     offer = consciousness_offer(settings, enabled=consciousness_enabled, first_state=consciousness_first_state)
     optional = {"consciousness": offer["offered"], "skills": starter_choice}
+    contract, state = build_setup_contract(normalized_host), build_initial_setup_state(settings, normalized_host, document)
+    if state["localRoutingMode"] == _SAVED_LOCAL_MIX:
+        contract["localRoutingModes"].append({"value": _SAVED_LOCAL_MIX, "buttonLabel": "As in Settings",
+                                              "label": "As set in Settings", "flags": _saved_local_flags(settings)})
     return {
         "hostMode": normalized_host,
         # Display provenance only; completion re-proves install eligibility.
@@ -663,8 +673,8 @@ def build_setup_bootstrap(settings: dict, host_mode: str = "desktop", *, fresh_i
         # The wizard must recognize its own "already configured" marker without
         # hardcoding it: a prefilled credential field holds this string, not a key.
         "secretPlaceholder": CONFIGURED_SECRET_PLACEHOLDER,
-        "contract": build_setup_contract(normalized_host),
-        "initialState": build_initial_setup_state(settings, normalized_host, document),
+        "contract": contract,
+        "initialState": state,
         "consciousnessOffer": offer,
         "deployment": policy_state(),
     }
@@ -691,7 +701,10 @@ def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str
             return [], {}, typed, str(exc)
     for field in _PROVIDER_FIELDS:
         setting_key = field["settingKey"]
-        raw_value = data.get(setting_key)
+        if setting_key not in data:  # opened blank and left so, or unknown to this client: what is saved stays; '' clears
+            keys[setting_key] = _string(current_settings.get(setting_key))
+            continue
+        raw_value = data[setting_key]
         if raw_value is not None and not isinstance(raw_value, str):
             # A JSON object/array/number here is a malformed API post, never a
             # credential: str()-ing it would persist unusable garbage as a
@@ -710,8 +723,6 @@ def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str
         elif setting_key in secret_keys and value:
             typed.add(value)
         keys[setting_key] = value
-    if _COMPATIBLE_CONSENT not in data:  # a client that does not know the field keeps what is saved; '' withdraws it
-        keys[_COMPATIBLE_CONSENT] = _string(current_settings.get(_COMPATIBLE_CONSENT))
     return connections, keys, typed, None
 
 
@@ -806,7 +817,7 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
         return {}, "Confirm the Main model before starting Ouroboros."
     from ouroboros.remote_placement import save_route_error  # where a route may name another computer, as in Settings
 
-    use_local = dict(zip(_ACTIVE_LOCAL_KEYS, local_routing_flags(local_routing_mode, has_local)))
+    use_local = dict(zip(_ACTIVE_LOCAL_KEYS, local_routing_flags(local_routing_mode, has_local, current_settings)))
     judged = {**models, **use_local}
     if data.get("OUROBOROS_SUBAGENTS"):
         judged["OUROBOROS_SUBAGENTS"] = data["OUROBOROS_SUBAGENTS"]
@@ -836,7 +847,7 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
     if has_local and not has_remote and not any(use_local.values()):
         return {}, "Local-only setups must route at least one model to the local runtime."
 
-    prepared = dict(keys)
+    prepared = {key: value for key, value in keys.items() if key in data}
     if "OUROBOROS_CONNECTIONS" in data:
         prepared["OUROBOROS_CONNECTIONS"] = connections
     if not isinstance(data.get(TIERS_READ_FIELD, ""), str):
@@ -852,9 +863,7 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
     if _COMPATIBLE_CONSENT in data:
         canonical_builtin_consent(effective, data)  # a consent the body names is saved as the id of its endpoint
         prepared[_COMPATIBLE_CONSENT] = effective[_COMPATIBLE_CONSENT]
-    else:
-        prepared.pop(_COMPATIBLE_CONSENT, None)
-    if _string(current_settings.get("OPENAI_COMPATIBLE_BASE_URL")) and not _string(prepared.get("OPENAI_COMPATIBLE_BASE_URL")):
+    if _string(current_settings.get("OPENAI_COMPATIBLE_BASE_URL")) and not _string(effective.get("OPENAI_COMPATIBLE_BASE_URL")):
         prepared["OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE"] = ""  # goes with the address it was chosen for, as Settings' Remove
     from ouroboros.provider_connections import seed_new_api_surfaces
 

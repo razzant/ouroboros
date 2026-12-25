@@ -157,7 +157,7 @@ An interrupted Reset redirects `/onboarding` to the selected main interface. `/a
   - `providerFields`: credential, endpoint and consent inputs; `settingKey` is the settings key to send.
   - `modelSlots`: model roles; `settingKey`. A `managed` slot is fixed by a deployment policy: show it, send nothing for it.
   - `runtimeModes`: `value` is what the setting stores; under a deployment policy it lists only the Access levels it allows. The review-enforcement fields (`reviewModes`, `initialState.reviewEnforcement`) are gone with the retired setting.
-  - `localRoutingModes`.
+  - `localRoutingModes`: which roles run on the local model. When Settings holds another mixture, one more row, `saved`, describes it; sent back, it keeps each role as it is.
   - `budgetFields`: with defaults and minimums.
   - `subscriptionFields`: declarations the setup call accepts, not settings.
   - the step texts: `title` heads a step, the one-word `railTitle` names it in the rail.
@@ -198,7 +198,7 @@ To finish setup, send `POST /api/onboarding/complete`:
 - **Other refusals:** these follow §9's `saved` rules. Setup may preserve an existing Main Ultrafast binding, but cannot enable it or transfer it to a new model or account: `400 invalid_onboarding_settings`, `saved: false`. Finish with Default or Standard and confirm Ultrafast in Settings → Models.
 - **When the answer is unknown** (`saved: null`, a dropped connection, or a reply that is not the endpoint's JSON), read that save back with `GET /api/onboarding/complete?attempt=<attempt_id>` (`OnboardingAttemptResponse`, writes nothing). `saved: true` means the settings now hold this attempt's write; its `receipt`, once the whole completion has finished, is the success envelope to act on. `saved: false` repeats a refusal recorded before anything was written; `null` confirms nothing: still running, never received, or replaced by a later save. `GET /api/onboarding` cannot answer this: on a configured install it says 204 whatever happened to this save.
 
-**Mapping setup state to the save body.** For `providerFields`, `modelSlots` and `budgetFields`, copy `initialState[row.stateKey]` to `row.settingKey`. Fixed fields:
+**Mapping setup state to the save body.** For `providerFields`, `modelSlots` and `budgetFields`, copy `initialState[row.stateKey]` to `row.settingKey`. A provider field left out keeps what is saved, an empty one clears it, so leave out a field that opened empty and was not filled: its key may have been saved since in another window. Fixed fields:
 
 | Initial-state field | Completion-body key |
 |---|---|
