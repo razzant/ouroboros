@@ -465,6 +465,8 @@ _MAKE = {"cmd": ["make"], "cwd": "app"}
                  [_call("ext_7_r_slack_post", declared=_POST, channel="C2", text="x")], "loud", id="skill-another-channel"),
     pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1", text="x"),
                  [_call("ext_7_r_slack_post", declared=_POST, channel="C1", text="y")], "recovered", id="skill-same-channel"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1", outputs=["r.pdf"]),
+                 [_call("write_file", path="r.pdf")], "loud", id="skill-whose-own-argument-is-called-outputs"),
     pytest.param(_call("send_file", "error", file_path="a.pdf"), [_call("send_file", file_path="b.pdf")], "loud", id="another-file-sent"),
     pytest.param(_call("send_file", "argument_error", file_path="a.pdf"), [_call("send_file", file_path="out/a.pdf")],
                  "details", id="a-missing-file-then-its-right-path"),

@@ -372,15 +372,18 @@ def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
 def _call_files(call: Dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
     """``(named, written)``: the files one call names for its effect and those its own receipt says stand as it left
     them, each beside the root it was named under. An editor names them in ``path``, ``files[]``, ``edits[]`` or its
-    patch; a command, in its declared outputs, which stand in its own folder. A list the log cut names nothing."""
+    patch; a command, in its declared outputs, which stand in its own folder. A list the log cut names nothing, and so
+    does an argument of any other tool, whatever it is called."""
     from ouroboros.tool_access_types import _ALL_ROOTS
     from ouroboros.tools.edit_ops import patch_target_paths
 
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
     meta = call.get("tool_result_meta") if isinstance(call.get("tool_result_meta"), dict) else {}
     left: List[str] = []
-    folder = None
-    if str(call.get("tool") or "") in _ROOT_WRITE_TOOLS:
+    folder, tool = None, str(call.get("tool") or "")
+    if tool not in {*_ROOT_WRITE_TOOLS, "run_command", "run_script"}:
+        return set(), set()
+    if tool in _ROOT_WRITE_TOOLS:
         root = meta.get("logical_root") or args.get("root") or "active_workspace"
         lists = [_listed(args[key]) for key in ("files", "edits") if args.get(key) is not None]
         paths = [] if None in lists else [
