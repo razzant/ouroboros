@@ -239,6 +239,31 @@ class TestWireProjection:
         )
         assert client._pop_effort_clamp_disclosure() is None
 
+    def test_projection_note_is_isolated_from_a_call_in_another_thread(self, monkeypatch):
+        # Seats of one panel call one client at once: a whole call of another seat runs between
+        # the two halves of this one, and each reads its own note.
+        import threading
+
+        client = LLMClient()
+        target = self._target(monkeypatch)
+        other = []
+
+        def build(effort):
+            client._build_remote_kwargs(
+                target, [{"role": "user", "content": "hi"}], effort, 256, "auto", None, None,
+            )
+
+        def whole_call():
+            build("high")
+            other.append(client._pop_effort_clamp_disclosure())
+
+        build("medium")
+        thread = threading.Thread(target=whole_call)
+        thread.start()
+        thread.join(20)
+        own = client._pop_effort_clamp_disclosure()
+        assert other == [None] and (own["requested"], own["applied"]) == ("medium", "high")
+
     def test_provider_usage_cannot_spoof_the_effort_note(self, monkeypatch):
         client = LLMClient()
         target = self._target(monkeypatch)

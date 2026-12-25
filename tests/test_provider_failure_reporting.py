@@ -1753,6 +1753,34 @@ def test_aborted_ladder_discards_staged_reasoning_pin(monkeypatch):
     assert "reasoning_pin" not in usage
 
 
+def test_overlapping_ladders_keep_their_pin_notes_apart(monkeypatch):
+    """Two calls on ONE client in two threads (seats of one panel): a whole call of the other, which discards, stages
+    and reads its own note, runs between the send of this one and its reading, and takes nothing of it."""
+    import threading
+    from ouroboros.llm import LLMClient
+
+    client = LLMClient()
+    monkeypatch.setattr(client, "_get_supported_parameters", lambda _m: None)
+    plain = [{"role": "user", "content": "q"}]
+    sealed = [*plain, {"role": "assistant", "reasoning_details": [{"type": "reasoning.encrypted", "data": "b"}]}]
+
+    def sent(model, messages):
+        target = client._resolve_remote_target(model)
+        kwargs = client._build_remote_kwargs(target, messages, "medium", 128, "auto", None, None)
+        body = {"id": model, "provider": "P", "usage": {"prompt_tokens": 1},
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        answer = client._create_chat_completion_with_retries(
+            lambda **_kw: SimpleNamespace(model_dump=lambda: body), kwargs, target)
+        return lambda: client._normalize_remote_response(answer.model_dump(), target, skip_cost_fetch=True)[1]
+
+    other, read = [], sent("z-ai/glm-4.6", sealed)
+    thread = threading.Thread(target=lambda: other.append(sent("deepseek/deepseek-v4-flash-0731", plain)()))
+    thread.start()
+    thread.join(20)
+    assert read()["reasoning_pin"] == {"sealed": True, "artifact": "encrypted"}
+    assert len(other) == 1 and "reasoning_pin" not in other[0]
+
+
 def _api_error_rows(logs):
     path = logs / "events.jsonl"
     return [row for row in map(json.loads, path.read_text(encoding="utf-8").splitlines())
