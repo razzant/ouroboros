@@ -1379,7 +1379,6 @@ from ouroboros.loop_delivery import (  # noqa: E402, F401 -- intentional public 
     _ensure_explicit_acceptance_binding,
     _forced_unaccepted_binding,
     _live_delivery_candidate,
-    with_kept_answer,
     _current_delivery_candidate,
     _degrade_retained_delivery_candidate,
     _merge_finalization_trace,

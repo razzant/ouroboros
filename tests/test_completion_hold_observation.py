@@ -417,9 +417,10 @@ def test_a_stop_pressed_beside_new_words_still_ends_the_work_whichever_drain_rea
     answer, the round top after a finish and a stop's own drain each read both at once and nothing repeats the control:
     Stop now ends the turn with no further call, and the wrap-up's one call reads the words before anything leaves. So
     it does for an answer that was kept but not chosen, because its batch also read something. Where that call gives
-    nothing, the older answer still goes, to its human or to the parent, and says what it has not read."""
+    nothing, the older answer still goes, to its human or to the parent, and says what it has not read; a program gets
+    the line of the answer that read the words, or none."""
     from ouroboros import cancel_intents
-    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION, selected_final_answer
     from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, write_owner_message
     from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, owner_stop_control_id
     from tests.test_helper_owner_words_flow import LATEST, _carried_mail, _late_row
@@ -434,6 +435,7 @@ def test_a_stop_pressed_beside_new_words_still_ends_the_work_whichever_drain_rea
     turn.registry._ctx.owner_message_admission_agent = SimpleNamespace(_busy=True, _current_task_id=task,
                                                                         _accepting_owner_messages=True)
     said = LATEST if words == "carried" else "And leave the prices out."
+    older, newer = "Before the words.\nFINAL ANSWER: 100", "After the words.\nFINAL ANSWER: 80"
 
     def first():
         if words == "carried":
@@ -447,28 +449,29 @@ def test_a_stop_pressed_beside_new_words_still_ends_the_work_whichever_drain_rea
             assert write_owner_message(tmp_path, REASON_OWNER_REQUESTED_FINALIZATION, task, kind=KIND_FINALIZE_NOW,
                                        msg_id=owner_stop_control_id(intent))
         if form == "prose":
-            return {"content": "Before the words."}
-        chosen = finish("Before the words.", action="stop" if form == "stop" else "finish",
+            return {"content": older}
+        chosen = finish(older, action="stop" if form == "stop" else "finish",
                         **({"rationale": "Unfinished"} if form == "stop" else {}))
         if form == "beside-a-read":
             chosen["tool_calls"].insert(0, tool_call("chat_history"))
         return chosen
 
     unanswered = pressed == "wrap_up_unanswered"
-    text, usage, _trace = turn.run([first, {"content": "" if unanswered else "After the words."},
-                                    {"content": "One more ordinary round."}])
+    text, usage, trace = turn.run([first, {"content": "" if unanswered else newer},
+                                   {"content": "One more ordinary round."}])
 
     assert usage["reason_code"] == REASON_OWNER_REQUESTED_FINALIZATION
+    assert selected_final_answer(text, trace) == ("80" if pressed == "wrap_up" else "")
     if pressed == "stop_now":
         assert len(turn.calls) == 1 and "no further work was done" in text
         return
     assert len(turn.calls) == 2
     if unanswered and words == "mine":  # the host's own line, over the answer it could not have renewed
         assert text.startswith("⚠️ The owner requested finalize-then-stop; no final answer could be produced")
-        assert text.endswith("\n\nThe last complete answer, written before the newest words arrived:\n\n> Before the words.")
+        assert text.endswith("written before the newest words arrived:\n\n> Before the words.\n> FINAL ANSWER: 100")
     else:
-        assert text == ("Before the words." if unanswered else "After the words.")
-        assert ("UNREAD WORDS" in str(usage.get("terminal_host_notice"))) is unanswered
+        assert text == (older if unanswered else newer)
+        assert ("it has not read them" in str(usage.get("terminal_host_notice"))) is unanswered
     last = json.dumps(turn.calls[1], ensure_ascii=False)
     assert said in last and "[OWNER_STOP]" in last
 
@@ -1769,6 +1772,7 @@ def test_old_hash_after_work_requires_one_informed_reselection(turn, work_again)
     assert text == report and len(turn.calls) == len(script)
     assert [row["reason"] for row in holds(turn.root)] == [
         "finalization_nudge", *(["evidence_changed"] * (2 if work_again else 1))]
+    assert "evidence changed after this answer was prepared" in str(turn.calls[-1]), "it is told why it chooses again"
     assert _trace["delivery_candidate"]["evidence_current"] is True
     # Review 8 (GLM): the explicit final publishes "candidate", as upstream's replacement did; a restore reads it as an
     # answer to deliver (owner_wait), while "selected" would arm control and ask the author to select again.

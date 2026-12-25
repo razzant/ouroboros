@@ -550,13 +550,15 @@ def _carried_mail(tmp_path, task_id, row, address, *, went_to="", **passive):
                        canonical_root=tmp_path, host_carried={"went_to": went_to, **passive})
 
 
-@pytest.mark.parametrize("standing", ["addressed", "reply", "context", "answered"])
+@pytest.mark.parametrize("standing", ["addressed", "one_read_failed", "no_read_works", "reply", "context", "answered"])
 def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_a_context_row(tmp_path, monkeypatch, standing):
     """The delivery close reads a carried row: addressed, the final is held once and one round reads it, with the
     corpus, its hash and the seal untouched; so it is for my human's Reply to the helper's work, which the work's own
     drain mails to its tree as any row that reached it. Context (a row that went to another work, or one the source
-    room answered), nothing holds. A sealed close leaves the row unread mail."""
+    room answered), nothing holds. A sealed close leaves the row unread mail. A read of the mailbox that fails is tried
+    again before the answer leaves; where none works, the answer goes with that said."""
     import threading
+    from ouroboros import owner_mailbox
     from ouroboros.loop_messages import owner_source_sha256
     from ouroboros.owner_relay import ROUTED_BY_HEAD
     from ouroboros.task_results import write_task_result
@@ -581,7 +583,12 @@ def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_
         row, address = _late_row(tmp_path)
     fact = {"context": {"went_to": "sibling"},
             "answered": {"went_to": ROUTED_BY_HEAD, "handled_by_source_room": True}}.get(standing, {})
-    hashes = []
+    hashes, reads, read_mail = [], [], owner_mailbox._mail_text
+
+    def unreadable(path):
+        if path.name == "helper.jsonl" and (reads.append(path) or standing == "no_read_works" or len(reads) == 1):
+            raise OSError("the disk is busy")
+        return read_mail(path)
 
     def first():
         hashes.append(owner_source_sha256(turn.registry._ctx))
@@ -589,11 +596,19 @@ def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_
             _drain(_root(tmp_path))
         else:
             _carried_mail(tmp_path, "helper", row, address, **fact)
+        if "read" in standing:
+            monkeypatch.setattr(owner_mailbox, "_mail_text", unreadable)
         return {"role": "assistant", "content": "Initial draft"}
 
-    text, _usage, _trace = turn.run([first, {"role": "assistant", "content": "Draft after reading"}])
+    text, usage, _trace = turn.run([first, {"role": "assistant", "content": "Draft after reading"}])
+    monkeypatch.setattr(owner_mailbox, "_mail_text", read_mail)
     assert owner_source_sha256(turn.registry._ctx) == hashes[0]  # the acknowledgement hash never moved
-    if standing in ("addressed", "reply"):
+    assert ("mailbox could not be read" in str(usage.get("terminal_host_notice"))) is (standing == "no_read_works")
+    if standing == "no_read_works":
+        assert text == "Initial draft" and len(turn.calls) == 1 and len(reads) > 1
+        assert [entry["kind"] for entry in drain_owner_entries(tmp_path, "helper")] == ["relay_entry"]  # still unread mail
+        return
+    if standing in ("addressed", "one_read_failed", "reply"):
         assert text == "Draft after reading" and len(turn.calls) == 2
         [row_held] = holds(tmp_path)
         assert (row_held["reason"], row_held["subreason"], row_held["answer_sha256"]) == (
@@ -647,7 +662,7 @@ def test_the_forced_rail_never_replaces_a_helpers_final_with_the_fallback_for_a_
         ctx, prompt="finalize", fallback_text="fallback", reason_code="round_limit",
         single_semantic_turn=rail == "one_turn")
     read = rail == "two_turns"  # a reply that is the last one goes without the row, and says so to whoever gets it
-    assert ("UNREAD WORDS" in str(usage.get("terminal_host_notice"))) is not read
+    assert ("it has not read them" in str(usage.get("terminal_host_notice"))) is not read
     assert returned_trace["delivery_candidate"]["owner_source_current"] is read
     assert calls == (2 if rail == "two_turns" else 1) and text == f"forced draft {calls}"
     assert "Resume the task" not in text and "blind resend" not in text

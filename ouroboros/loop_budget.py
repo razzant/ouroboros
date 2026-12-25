@@ -138,7 +138,7 @@ def _check_budget_limits(
         if own_stop or lost:
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
             _loop()._finalize_forced_services(ctx, trace)
-            return no_call_answer(ctx, trace, _loop().with_kept_answer(ctx, finish_reason), "budget_exhausted", source="budget_host_fallback",
+            return no_call_answer(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback",
                                   **({"host_words": True} if own_stop else {}))
         return _loop()._forced_final_answer(
             ctx, prompt=("[BUDGET LIMIT] Total budget exhausted. Produce your best final answer NOW "
@@ -254,8 +254,7 @@ def _check_budget_limits(
                     reason_text=task_pacing.wrapup_unaffordable_text(deciding, cost_ceiling, global_remaining),
                     context_view=continuation_view)
                 return no_call_answer(
-                    ctx, trace, _loop().with_kept_answer(
-                        ctx, task_pacing.wrapup_unaffordable_text(deciding, cost_ceiling, global_remaining)),
+                    ctx, trace, task_pacing.wrapup_unaffordable_text(deciding, cost_ceiling, global_remaining),
                     "budget_exhausted", source="budget_wrapup_unaffordable",
                 )
             if wrapup_fits is True and _second_reservation_fits(
@@ -267,7 +266,7 @@ def _check_budget_limits(
                                            scope=pause_scope, reason_text=finish_reason, context_view=continuation_view)
                 if lost:
                     accumulated_usage.update(execution_status="failed", reason_code="budget_exhausted")
-                    return no_call_answer(ctx, trace, _loop().with_kept_answer(ctx, finish_reason), "budget_exhausted", source="budget_host_fallback")
+                    return no_call_answer(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback")
                 return _loop()._forced_final_answer(
                     ctx, prompt=priced_prompt, _prompt_prepared=True,
                     fallback_text=finish_reason, reason_code="budget_exhausted",
@@ -312,7 +311,7 @@ def _check_budget_limits(
             accumulated_usage.update(execution_status="cancelled" if own_stop else "failed", reason_code="budget_exhausted")
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
             _loop()._finalize_forced_services(ctx, trace)
-            return no_call_answer(ctx, trace, _loop().with_kept_answer(ctx, finish_reason), "budget_exhausted", source="budget_host_fallback",
+            return no_call_answer(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback",
                                   **({"host_words": True} if own_stop else {}))
         return _loop()._forced_final_answer(
             ctx,
@@ -480,7 +479,7 @@ def _soft_land_exhausted_ceiling(
     if task_pacing.wrapup_reservation_fits(request=request, **admission, allow_ordinary_lookup=True) is False:
         limit_ctx.accumulated_usage["cost_stop_rail"] = "wrapup_reservation_last_fit"
         return _loop()._forced_fallback_result(
-            limit_ctx, trace, _loop().with_kept_answer(limit_ctx, soft_land_reason), "budget_exhausted",
+            limit_ctx, trace, soft_land_reason, "budget_exhausted",
             source="budget_wrapup_unaffordable",
         )
     return _loop()._forced_final_answer(
@@ -646,7 +645,7 @@ def _handle_budget_exceeded(
     if latched := selected_final_answer("", ctx.llm_trace).strip():
         ctx.accumulated_usage["_best_effort_extracted"] = True
         if limit_ctx is not None:
-            return no_call_answer(limit_ctx, ctx.llm_trace, latched, "budget_exhausted", source="budget_latched_fallback")
+            return no_call_answer(limit_ctx, ctx.llm_trace, latched, "budget_exhausted", source="budget_latched_fallback", fresh=True)
         return latched, ctx.accumulated_usage, ctx.llm_trace
     from ouroboros.delivery_seal import words_overtook
 
@@ -665,8 +664,8 @@ def _handle_budget_exceeded(
         )
     )
     if limit_ctx is not None:
-        return no_call_answer(limit_ctx, ctx.llm_trace, _loop().with_kept_answer(limit_ctx, message), "budget_exhausted",
-                              source="budget_host_fallback", **({"host_words": True} if own_stop else {}))
+        return no_call_answer(limit_ctx, ctx.llm_trace, message, "budget_exhausted", source="budget_host_fallback",
+                              **({"host_words": True} if own_stop else {}))
     if own_stop:
         ctx.accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_HOST_NOTICE
     return message, ctx.accumulated_usage, ctx.llm_trace

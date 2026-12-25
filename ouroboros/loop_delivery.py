@@ -454,17 +454,17 @@ def _live_delivery_candidate(ctx: _RoundLimitContext) -> Optional[DeliveryCandid
     return candidate if isinstance(candidate, DeliveryCandidate) else None
 
 
-def with_kept_answer(ctx: _RoundLimitContext, line: str) -> str:
-    """The host's line of an ending that has no newer answer, over the complete answer kept so far, quoted. An answer that
-    newer words or work overtook is neither lost nor passed off as an answer to them: the words stay unanswered (a host
-    text never answers: ``unanswered_owner_mail``) and its ``FINAL ANSWER:`` line is no program's result. A silent answer
-    stays unspoken; a current one goes by itself. Asked when the text is given: what lands during a last call counts."""
+def quoted_kept_answer(ctx: _RoundLimitContext) -> str:
+    """The complete answer kept so far, quoted, for under the host's line of an ending that has no newer one; empty with
+    nothing kept, or a silent answer. One that newer words or work overtook is neither lost nor passed off as an answer to
+    them: the words stay unanswered (a host text never answers: ``unanswered_owner_mail``), and its ``FINAL ANSWER:`` line
+    is no program's result, whatever line break stands before it."""
     kept = _live_delivery_candidate(ctx)
-    if kept is None or kept.quiet or kept.full_text == line:  # a provider's ending already speaks its words
-        return line
+    if kept is None or kept.quiet:
+        return ""
     unread = delivery_seal.words_overtook(getattr(getattr(ctx, "tools", None), "_ctx", None), kept)
     since = "the newest words arrived" if unread else "the work last changed"
-    return f"{line}\n\nThe last complete answer, written before {since}:\n\n> " + kept.full_text.replace("\n", "\n> ")
+    return f"\n\nThe last complete answer, written before {since}:\n\n> " + "> ".join(kept.full_text.splitlines(keepends=True))
 
 
 def _current_delivery_candidate(
@@ -1306,9 +1306,10 @@ def _no_tool_final_answer(
             if candidate.control_episode_seen or sealed:
                 _loop()._arm_delivery_control(tools, limit_ctx, llm_trace, control="owner_revision_required")
 
-    admitted = admission_lock is not None and admission_agent is not None
+    admitted, mail_gap = admission_lock is not None and admission_agent is not None, ""
 
     def owner_input():  # close admission, drain once: False lets the answer go on, anything else is this exit's return
+        nonlocal mail_gap
         before_directives = len(getattr(tools._ctx, "_owner_directives", []) or [])
         sealed = bool(getattr(tools._ctx, "_task_acceptance_sealed_fence_token", None))
         provisional_assistant = {"role": "assistant", "content": content} if content else None
@@ -1326,6 +1327,8 @@ def _no_tool_final_answer(
                 )
         if provisional_assistant is not None and messages[-1] is provisional_assistant:
             messages.pop()
+        mail_gap = ("⚠️ This work's mailbox could not be read when this answer left: newer words may be waiting in it."
+                    if post_controls.get("mailbox_read_failed") else "")
         from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, presence_stop_now
         pressed = (str(post_controls.get("finalize_now") or "").splitlines() or [""])[0].strip()
         if pressed == REASON_OWNER_STOPPED_DIRECT_TURN or presence_stop_now(tools._ctx):
@@ -1374,9 +1377,11 @@ def _no_tool_final_answer(
             incomplete = not evidence_fingerprint or evidence_fingerprint.startswith(_PARTIAL_EVIDENCE_PREFIX)
             if candidate.full_text:
                 messages.append({"role": "assistant", "content": candidate.full_text})
-            llm_trace["reasoning_notes"].append(
-                "Delivery evidence cannot be fully verified; restate the complete answer with the gap."
-                if incomplete else "Delivery evidence changed after the answer was retained; a complete replacement answer is required.")
+            _loop()._append_or_merge_user_message(messages, "[SYSTEM NOTICE] Completion held: " + (
+                "some of this work's evidence cannot be read now, so this answer (shown above) cannot be checked against it. "
+                "The answer was not sent. Choose it again, or restate it with the gap." if incomplete else
+                "this work's evidence changed after this answer was prepared (shown above): later work, a helper's result, a "
+                "review or a stopped service. The answer was not sent. Choose it again only if it still holds."), slot=tools._ctx)
             from ouroboros.delivery_facts import evidence_notice_control
             _loop()._arm_delivery_control(tools, limit_ctx, llm_trace,
                                           control=evidence_notice_control(evidence_revision, evidence_fingerprint))
@@ -1414,7 +1419,7 @@ def _no_tool_final_answer(
     # flag types the clause the notice states, as the forced rails do (one degraded_reason slot cannot hold it beside
     # an unsettled child); the marks go on the live candidate and on the trace its fresh pass just published.
     set_terminal_plan_review_open(limit_ctx.accumulated_usage, plan_suffix)
-    set_terminal_host_notice(limit_ctx.accumulated_usage, plan_suffix, orphan, gap)
+    set_terminal_host_notice(limit_ctx.accumulated_usage, plan_suffix, orphan, gap, mail_gap)
     if isinstance(candidate, DeliveryCandidate) and (not candidate.degraded or candidate.degraded_reason in _SUFFIX_MARKS):
         mark = ("host_child_status_suffix" if orphan else  # other owners' degradation marks are preserved
                 "plan_review_advisory" if plan_suffix and not _plan_review_only_awaited(llm_trace) else "")

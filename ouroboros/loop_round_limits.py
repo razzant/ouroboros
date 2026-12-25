@@ -11,6 +11,7 @@ import json
 import copy
 import pathlib
 import queue
+import time
 
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -291,9 +292,12 @@ def _drain_incoming_messages(
         if owner_ctx:
             owner_ctx._loop_mailbox_seen_ids = _owner_msg_seen
         attempt = getattr(owner_ctx, "task_attempt", None) or (1 if owner_ctx is not None else None)
-        status = {}
-        entries = drain_owner_entries(drive_root, task_id, _owner_msg_seen, attempt, _read_status=status)
-        if place_live_runs and status.get("read_failed"):
+        for pause in (0.05, 0.25, 1.0):  # a failed read is tried again: it may hide the words a ready answer waits for
+            entries = drain_owner_entries(drive_root, task_id, _owner_msg_seen, attempt, _read_status=(status := {}))
+            if not status.get("read_failed"):
+                break
+            time.sleep(pause)
+        else:
             controls["mailbox_read_failed"] = True
         for entry in entries:
             kind = entry.get("kind") or KIND_OWNER_TEXT
@@ -932,8 +936,9 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext, reply: Any = None) ->
             ctx, llm_trace, candidate.full_text, REASON_OWNER_REQUESTED_FINALIZATION,
             retained_source="owner_stop_retained_candidate", provider_notice=notice,
         )
-    return _loop()._forced_fallback_result(ctx, llm_trace, _loop().with_kept_answer(
-        ctx, f"⏹ {'A restart or shutdown' if host else 'The owner'} stopped this chat turn; no further work was done.{notice}"),
+    return _loop()._forced_fallback_result(
+        ctx, llm_trace,
+        f"⏹ {'A restart or shutdown' if host else 'The owner'} stopped this chat turn; no further work was done.{notice}",
         REASON_OWNER_REQUESTED_FINALIZATION, source="owner_stopped_direct_turn",
     )
 
@@ -949,7 +954,7 @@ def _handle_owner_stop_finalization(
         _loop()._finalize_forced_services(ctx, llm_trace)
         ctx.accumulated_usage.update(execution_status="failed", reason_code=REASON_OWNER_REQUESTED_FINALIZATION)
         return _loop()._forced_fallback_result(
-            ctx, llm_trace, candidate.full_text if candidate is not None else _loop().with_kept_answer(ctx, fallback),
+            ctx, llm_trace, candidate.full_text if candidate is not None else fallback,
             REASON_OWNER_REQUESTED_FINALIZATION,
             **({"retained_source": "owner_stop_retained_candidate"} if candidate is not None
                else {"source": "owner_stop_window_elapsed"}),
@@ -1184,9 +1189,8 @@ def _handle_model_wait_control(
     _loop()._finalize_forced_services(ctx, trace)
     ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
     line = "⚠️ The model wait ended on the task's stop or deadline; no further model call was made."
-    fallback = (_loop().with_kept_answer(ctx, line) if _loop()._live_delivery_candidate(ctx) is not None else
-                _loop()._last_assistant_text(ctx.messages) or line)
-    result = no_call_answer(ctx, trace, fallback, reason_code, source="model_wait_control",
+    fallback = "" if _loop()._live_delivery_candidate(ctx) is not None else _loop()._last_assistant_text(ctx.messages)
+    result = no_call_answer(ctx, trace, fallback or line, reason_code, source="model_wait_control",
                             retained_source="model_wait_retained_candidate")
     result[2].setdefault("forced_finalization", {}).update(
         control_reason=reason, operation_id=str(getattr(error, "operation_id", "") or ""),
